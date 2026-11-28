@@ -14,7 +14,7 @@ use ritornel_contract::{
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
 
-use super::{Backend, Folder, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
+use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
 use crate::Bounds;
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
@@ -87,6 +87,9 @@ fn fixture(name: &str) -> PathBuf {
 struct Rig {
     core: Core,
     clock: Arc<SetClock>,
+    /// How far the monotonic clock is ahead of the wall clock: the wall
+    /// clock set back leaves it where it was.
+    set_back_ms: i64,
     scratch: Scratch,
     session: Arc<Session>,
     watch: Watch,
@@ -132,6 +135,7 @@ impl Rig {
             watch: Watch::new(Box::new(fake.clone()), &run),
             core,
             clock,
+            set_back_ms: 0,
             scratch,
             session,
             fake,
@@ -196,12 +200,24 @@ impl Rig {
             .unwrap();
     }
 
+    /// Moves both clocks on to the wall clock's `now_ms`.
     fn at(&self, now_ms: i64) {
         self.clock.set(now_ms);
     }
 
-    fn now(&self) -> i64 {
-        ritornel_engine::Clock::now_ms(&*self.clock)
+    /// Sets the wall clock back by `by_ms`, as a person or the network
+    /// may: the monotonic clock does not move.
+    fn set_back(&mut self, by_ms: i64) {
+        self.set_back_ms += by_ms;
+        self.clock.set(self.now().wall_ms - by_ms);
+    }
+
+    fn now(&self) -> Now {
+        let wall_ms = ritornel_engine::Clock::now_ms(&*self.clock);
+        Now {
+            wall_ms,
+            mono_ms: wall_ms + self.set_back_ms,
+        }
     }
 
     /// The system says these paths changed, now. It returns whether the
@@ -300,6 +316,28 @@ impl Rig {
     fn status(&self) -> Value {
         self.call("server.status", json!({}))["watch"].clone()
     }
+}
+
+#[test]
+fn a_clock_set_back_while_changes_settle_does_not_hold_the_rescan_up() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.jobs().len(), 1);
+    rig.at(T0 + 10 * SECOND);
+    rig.put("Tin Weather/03.flac", "g2.flac");
+    rig.changed(&[rig.music().join("Tin Weather/03.flac")]);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 1);
+    assert_eq!(rig.status()["folders"][0]["pendingSince"], T0 + 10 * SECOND);
+    // The wall clock goes back an hour, and the folder stays quiet for as
+    // long as a rescan waits, by the clock that does not go back.
+    rig.set_back(HOUR);
+    rig.at(rig.now().wall_ms + 4 * SECOND);
+    rig.look();
+    let jobs = rig.jobs();
+    assert_eq!(jobs.len(), 2, "the rescan went when the folder was quiet");
+    assert!(jobs[1].params_json.contains(r#""trigger":"change""#));
+    rig.run_jobs();
+    assert_eq!(rig.last_scan().new, 1);
 }
 
 #[test]
@@ -1127,8 +1165,12 @@ fn a_stale_import_completion_from_an_earlier_epoch_is_ignored() {
     };
     let fake = Shared::default();
     let mut watch = Watch::in_epoch(Box::new(fake), &run, 2);
-    watch.refresh(vec![folder.clone()], T0);
-    tick(&rig.core, &mut watch, T0);
+    let now = Now {
+        wall_ms: T0,
+        mono_ms: T0,
+    };
+    watch.refresh(vec![folder.clone()], now);
+    tick(&rig.core, &mut watch, now);
     let asked = watch.take_imports();
     assert_eq!(asked.len(), 1);
     let current_id = asked[0].0;

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ritornel_contract::{AutoRun, AutoTrigger, Id, JobState, WatchState, WatchedKind};
 use ritornel_engine::folder_id;
@@ -49,6 +49,18 @@ const IDLE: Duration = Duration::from_secs(60);
 /// before it acts on them. What finds the channel full is not kept: every
 /// folder is rescanned instead.
 pub(crate) const SIGNALS: usize = 4096;
+
+/// A moment, by two clocks. The wall clock's time is what the status shows
+/// and what jobs are stamped with. The monotonic one never runs back, as
+/// the wall clock does when it is set, so it is what a folder's changes
+/// settle by: a clock set back never holds a rescan up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Now {
+    /// Unix milliseconds.
+    pub(crate) wall_ms: i64,
+    /// Milliseconds since the watching thread began.
+    pub(crate) mono_ms: i64,
+}
 
 /// How this run watches.
 #[derive(Debug, Clone)]
@@ -269,10 +281,12 @@ struct Watched {
     real: PathBuf,
     state: WatchState,
     detail: Option<String>,
-    /// The first and the last change not yet taken in, and what the first
-    /// was.
+    /// The first and the last change not yet taken in, by the wall clock
+    /// and by the monotonic one, and what the first was.
     first_ms: Option<i64>,
     last_ms: Option<i64>,
+    first_mono_ms: Option<i64>,
+    last_mono_ms: Option<i64>,
     trigger: AutoTrigger,
     /// A rescan or an import is running that started before the changes:
     /// they wait for it to end.
@@ -281,9 +295,10 @@ struct Watched {
     importing: Option<ImportId>,
     /// The last import of a picture folder, which is no job.
     imported: Option<AutoRun>,
-    /// When the folder was first found. The timer leaves a new one alone a
-    /// moment, as whoever added it may be about to scan it.
-    seen_ms: i64,
+    /// When the folder was first found, by the monotonic clock. The timer
+    /// leaves a new one alone a moment, as whoever added it may be about to
+    /// scan it.
+    seen_mono_ms: i64,
     /// Which folder was watched: its device and inode (on Windows, its
     /// volume and file index). A disk mounted again
     /// is another folder at the same path, and its old watch hears nothing.
@@ -358,16 +373,19 @@ fn arm(registry: &mut Registry, watched: &mut Watched, afresh: bool) {
 }
 
 impl Watched {
-    fn mark(&mut self, now_ms: i64, trigger: AutoTrigger) {
+    fn mark(&mut self, now: Now, trigger: AutoTrigger) {
         if self.first_ms.is_none() || trigger == AutoTrigger::Lost {
             self.trigger = trigger;
         }
-        self.first_ms.get_or_insert(now_ms);
-        self.last_ms = Some(now_ms);
+        self.first_ms.get_or_insert(now.wall_ms);
+        self.last_ms = Some(now.wall_ms);
+        self.first_mono_ms.get_or_insert(now.mono_ms);
+        self.last_mono_ms = Some(now.mono_ms);
     }
 
     fn clear(&mut self) {
         (self.first_ms, self.last_ms, self.busy) = (None, None, false);
+        (self.first_mono_ms, self.last_mono_ms) = (None, None);
     }
 
     /// Whether `path` is this folder itself.
@@ -487,7 +505,7 @@ impl Watch {
 
     /// Takes the folders as they now are: watches new ones, forgets gone
     /// ones, and notices one that went offline or came back.
-    pub(crate) fn refresh(&mut self, found: Vec<Folder>, now_ms: i64) {
+    pub(crate) fn refresh(&mut self, found: Vec<Folder>, now: Now) {
         let keys: Vec<Key> = found.iter().map(Folder::key).collect();
         let gone: Vec<Key> = self
             .folders
@@ -542,11 +560,13 @@ impl Watch {
                         detail: None,
                         first_ms: None,
                         last_ms: None,
+                        first_mono_ms: None,
+                        last_mono_ms: None,
                         trigger: AutoTrigger::Change,
                         busy: false,
                         importing: None,
                         imported: None,
-                        seen_ms: now_ms,
+                        seen_mono_ms: now.mono_ms,
                         id: None,
                         rearm: false,
                     },
@@ -563,7 +583,7 @@ impl Watch {
                     // away. One that is new is the timer's.
                     if !fresh {
                         info!(root = %watched.folder.name, "a folder that was offline is back");
-                        watched.mark(now_ms, AutoTrigger::Returned);
+                        watched.mark(now, AutoTrigger::Returned);
                     }
                 }
                 (WatchState::Watching | WatchState::Polling, false) => {
@@ -598,7 +618,7 @@ impl Watch {
                             root = %watched.folder.name,
                             "a folder is another folder now, as a disk mounted again is: it is watched afresh"
                         );
-                        watched.mark(now_ms, AutoTrigger::Returned);
+                        watched.mark(now, AutoTrigger::Returned);
                     }
                 }
                 (WatchState::Offline, false) => {}
@@ -625,7 +645,7 @@ impl Watch {
     /// Takes in what the system said. It returns whether the folders
     /// should be looked at again: the system lost track of one, or one may
     /// have gone with a folder it is inside.
-    pub(crate) fn signal(&mut self, signal: Signal, now_ms: i64) -> bool {
+    pub(crate) fn signal(&mut self, signal: Signal, now: Now) -> bool {
         match signal {
             Signal::Changed(paths) => {
                 let mut look = false;
@@ -640,15 +660,15 @@ impl Watch {
                             if watched.state != WatchState::Offline {
                                 // Its watch may have gone with it.
                                 watched.rearm = true;
-                                watched.mark(now_ms, AutoTrigger::Change);
+                                watched.mark(now, AutoTrigger::Change);
                             }
                         } else if watched.is_root(&path) {
                             look = true;
                             if watched.state != WatchState::Offline {
-                                watched.mark(now_ms, AutoTrigger::Change);
+                                watched.mark(now, AutoTrigger::Change);
                             }
                         } else if watched.state != WatchState::Offline && watched.covers(&path) {
-                            watched.mark(now_ms, AutoTrigger::Change);
+                            watched.mark(now, AutoTrigger::Change);
                         }
                     }
                 }
@@ -675,7 +695,7 @@ impl Watch {
                     folders.filter(|watched| watched.state != WatchState::Offline && lost(watched))
                 {
                     watched.rearm = true;
-                    watched.mark(now_ms, AutoTrigger::Lost);
+                    watched.mark(now, AutoTrigger::Lost);
                 }
                 true
             }
@@ -712,32 +732,35 @@ impl Watch {
         std::mem::take(&mut self.imports)
     }
 
-    /// The folders whose changes have settled: quiet for long enough, or
-    /// changing for longer than a rescan waits.
+    /// The folders whose changes have settled, by the monotonic clock's
+    /// `now_ms`: quiet for long enough, or changing for longer than a
+    /// rescan waits.
     pub(crate) fn settled(&self, now_ms: i64) -> Vec<Key> {
         self.folders
             .values()
             .filter(|watched| watched.state != WatchState::Offline)
-            .filter(|watched| match (watched.first_ms, watched.last_ms) {
-                (Some(first), Some(last)) => {
-                    now_ms - last >= self.quiet_ms || now_ms - first >= self.longest_ms
-                }
-                _ => false,
-            })
+            .filter(
+                |watched| match (watched.first_mono_ms, watched.last_mono_ms) {
+                    (Some(first), Some(last)) => {
+                        now_ms - last >= self.quiet_ms || now_ms - first >= self.longest_ms
+                    }
+                    _ => false,
+                },
+            )
             .map(|watched| watched.folder.key())
             .collect()
     }
 
-    /// How long until a folder's changes settle: the thread sleeps no
-    /// longer. A folder waiting on a running scan or import is woken when
-    /// it ends.
+    /// How long after the monotonic clock's `now_ms` a folder's changes
+    /// settle: the thread sleeps no longer. A folder waiting on a running
+    /// scan or import is woken when it ends.
     fn next_wait(&self, now_ms: i64) -> Option<Duration> {
         self.folders
             .values()
             .filter(|watched| !watched.busy && watched.state != WatchState::Offline)
             .filter_map(|watched| {
-                let due =
-                    (watched.last_ms? + self.quiet_ms).min(watched.first_ms? + self.longest_ms);
+                let due = (watched.last_mono_ms? + self.quiet_ms)
+                    .min(watched.first_mono_ms? + self.longest_ms);
                 Some(Duration::from_millis(
                     u64::try_from(due - now_ms).unwrap_or(0),
                 ))
@@ -792,10 +815,10 @@ pub(crate) enum Rescan {
 /// One look by the thread: rescans what has settled, asks for picture
 /// folders that changed to be imported, and rescans what the timer says is
 /// due. The first look is the hub's start.
-pub(crate) fn tick(core: &Core, watch: &mut Watch, now_ms: i64) {
+pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
     let start = !watch.started;
     watch.started = true;
-    for key in watch.settled(now_ms) {
+    for key in watch.settled(now.mono_ms) {
         let Some(watched) = watch.folders.get_mut(&key) else {
             continue;
         };
@@ -833,7 +856,7 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now_ms: i64) {
         if watched.state == WatchState::Offline
             || watched.first_ms.is_some()
             || watched.importing.is_some()
-            || !start && now_ms.saturating_sub(watched.seen_ms) < quiet_ms
+            || !start && now.mono_ms.saturating_sub(watched.seen_mono_ms) < quiet_ms
         {
             continue;
         }
@@ -846,10 +869,9 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now_ms: i64) {
             // An import that changes nothing writes nothing, so a picture
             // folder is looked at when the hub starts whatever its age.
             None => {
-                let due = watched
-                    .imported
-                    .as_ref()
-                    .is_none_or(|last| now_ms.saturating_sub(last.started_at) >= ms(RESCAN_EVERY));
+                let due = watched.imported.as_ref().is_none_or(|last| {
+                    now.wall_ms.saturating_sub(last.started_at) >= ms(RESCAN_EVERY)
+                });
                 if due {
                     due_imports.push((key.clone(), folder));
                 }
@@ -1052,11 +1074,16 @@ fn watch(core: &Core, lines: &Lines, stop: &AtomicBool) {
     // The folders are read again when woken, and at least every minute.
     let mut look = true;
     let mut looked_ms = i64::MIN;
+    let began = Instant::now();
+    let now = || Now {
+        wall_ms: core.now_ms(),
+        mono_ms: ms(began.elapsed()),
+    };
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let now_ms = core.now_ms();
+        let at = now();
         let wait = match core.watch_off() {
             Some(why) => {
                 if state.take().is_some() {
@@ -1082,20 +1109,20 @@ fn watch(core: &Core, lines: &Lines, stop: &AtomicBool) {
                 for (key, id, run) in lines.imported.try_iter() {
                     watch.imported(&key, id, run);
                 }
-                if look || now_ms.saturating_sub(looked_ms) >= ms(IDLE) {
+                if look || at.mono_ms.saturating_sub(looked_ms) >= ms(IDLE) {
                     if let Some(found) = core.watched_folders() {
-                        watch.refresh(found, now_ms);
+                        watch.refresh(found, at);
                     }
-                    (look, looked_ms) = (false, now_ms);
+                    (look, looked_ms) = (false, at.mono_ms);
                 }
-                tick(core, watch, now_ms);
+                tick(core, watch, at);
                 for ask in watch.take_imports() {
                     // The importer has gone only if the server is stopping.
                     let _ = lines.asks.send(ask);
                 }
                 watching.show(None, watch.shown());
                 watch
-                    .next_wait(core.now_ms())
+                    .next_wait(now().mono_ms)
                     .map_or(IDLE, |wait| wait.min(IDLE))
             }
         };
@@ -1107,10 +1134,10 @@ fn watch(core: &Core, lines: &Lines, stop: &AtomicBool) {
         // Events that come while watching is off are dropped: the timer
         // covers them when it is turned on again. Waking, or the system
         // losing track, has the folders looked at again either way.
-        let now_ms = core.now_ms();
+        let at = now();
         for signal in signals {
             let again = match state.as_mut() {
-                Some(watch) => watch.signal(signal, now_ms),
+                Some(watch) => watch.signal(signal, at),
                 None => matches!(signal, Signal::Wake | Signal::Lost(..)),
             };
             look |= again;
@@ -1122,7 +1149,7 @@ fn watch(core: &Core, lines: &Lines, stop: &AtomicBool) {
             look = true;
             if let Some(watch) = state.as_mut() {
                 let why = "too many changes came at once to hear each".to_owned();
-                look |= watch.signal(Signal::Lost(Vec::new(), why), now_ms);
+                look |= watch.signal(Signal::Lost(Vec::new(), why), at);
             }
         }
     }
