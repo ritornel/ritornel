@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 use ritornel_domain::layout;
 
 use crate::Error;
-use crate::media::is_folder_image;
+use crate::media::{MAX_PICTURE_BYTES, is_folder_image};
 use crate::platform::{Folder, Kind, entry_missing, met_a_link, refused};
 
 /// The extensions of the files a scan takes to be audio. A file Symphonia
@@ -213,6 +213,11 @@ fn list(
         if is_audio(text) {
             walked.files.push(seen);
         } else if is_folder_image(text) {
+            // One too large to read is no folder image, so that a rescan
+            // finds the images that were recorded.
+            if seen.size > MAX_PICTURE_BYTES as u64 {
+                continue;
+            }
             walked.images.entry(rel.to_owned()).or_default().push(seen);
         } else if layout::kind(text).is_some() && seen.size <= layout::SIDECAR_MAX_BYTES {
             walked.sidecars.push(seen);
@@ -323,23 +328,45 @@ fn parts(rel: &str) -> Vec<&str> {
 /// `.` or `..` is refused, and so is anything but a regular file; a pipe
 /// does not hold the open up.
 pub(crate) fn open_under(root: &Path, rel: &str) -> std::io::Result<File> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts
-        .iter()
-        .any(|part| part.is_empty() || *part == "." || *part == "..")
-    {
-        return Err(refused("not a plain path"));
-    }
-    let Some((name, dirs)) = parts.split_last() else {
-        return Err(refused("no path"));
-    };
+    let (name, dirs) = plain(rel)?;
     let file = Folder::open_root(root)?
-        .open_folder(dirs)?
+        .open_folder(&dirs)?
         .open(name, true)?;
     if !file.metadata()?.is_file() {
         return Err(refused("not a regular file"));
     }
     Ok(file)
+}
+
+/// The name and the folders of `rel`, a path the walk found: refused if it
+/// has an empty part, `.` or `..`.
+fn plain(rel: &str) -> std::io::Result<(&str, Vec<&str>)> {
+    let mut dirs: Vec<&str> = rel.split('/').collect();
+    if dirs
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(refused("not a plain path"));
+    }
+    let name = dirs.pop().ok_or_else(|| refused("no path"))?;
+    Ok((name, dirs))
+}
+
+/// Whether the file at `rel` under `root` is where [`open_under`] would
+/// look for it now, for what opens it by its path, as the player does: a
+/// plain path, none of whose folders below the root is a link. A link
+/// put in place of a folder since the walk, which the scan would not
+/// follow, is refused, and so is a folder that cannot be opened to see
+/// what it is. Only one that is not there is not refused: the open that
+/// follows says it is missing.
+pub(crate) fn confined(root: &Path, rel: &str) -> bool {
+    let Ok((_, dirs)) = plain(rel) else {
+        return false;
+    };
+    match Folder::open_root(root).and_then(|root| root.open_folder(&dirs)) {
+        Ok(_) => true,
+        Err(error) => entry_missing(&error),
+    }
 }
 
 /// Reads the file at `rel` under `root` whole, as [`open_under`] opens it,
@@ -853,6 +880,42 @@ mod tests {
         // A path that climbs out is refused before anything is opened.
         let climbs = read_under(&root, "../outside/Album/rip.log", 1 << 20).unwrap_err();
         assert_eq!(climbs.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_path_is_confined_only_while_no_folder_below_the_root_is_a_link() {
+        use crate::platform::{link_file, set_listable};
+        let scratch = Scratch::new();
+        let root = scratch.path().join("root");
+        let outside = scratch.path().join("outside");
+        flacs(&root.join("Artist"), &["Album/01.flac"]);
+        flacs(&outside, &["Album/01.flac"]);
+        link_file(
+            &root.join("Artist/Album/01.flac"),
+            &root.join("linked.flac"),
+        );
+        assert!(confined(&root, "Artist/Album/01.flac"));
+        // A link to a file is followed, as the walk follows it, and a file
+        // or folder that is not there is left for the open to say so.
+        assert!(confined(&root, "linked.flac"));
+        assert!(confined(&root, "Artist/Album/gone.flac"));
+        assert!(confined(&root, "Artist/Gone/01.flac"));
+        assert!(!confined(&root, "../outside/Album/01.flac"));
+        assert!(!confined(&root, "Artist//Album/01.flac"));
+        assert!(!confined(&root, ""));
+        // A folder that cannot be opened to see what it is is not taken for
+        // confined.
+        set_listable(&root.join("Artist"), false);
+        let denied = confined(&root, "Artist/Album/01.flac");
+        set_listable(&root.join("Artist"), true);
+        assert!(!denied);
+
+        // A folder replaced by a link to one outside the root, after the
+        // walk, is refused, as the scan refuses it.
+        replace_with_link(&root, "Artist", &outside, &scratch.path().join("moved"));
+        assert!(under(&root, "Artist/Album/01.flac").is_file());
+        assert!(!confined(&root, "Artist/Album/01.flac"));
+        assert!(open_under(&root, "Artist/Album/01.flac").is_err());
     }
 
     #[test]

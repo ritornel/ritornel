@@ -16,10 +16,10 @@ use ritornel_client::contract::methods::{
     AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, HistoryTrack, LibrarySearch,
 };
 use ritornel_client::contract::{
-    AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistRow, ErrorCode, FILTER_VERSION,
-    Filter, Id, ImportPicturesParams, ListKind, ListOpenParams, ListOpened, MAX_SEARCH_RESULTS,
-    NoParams, PictureFolder, Predicate, Query, RecordType, Row, SearchParams, SearchResults, Shelf,
-    SongRow, Sort, SortKey, TrackHistoryParams, Window,
+    AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistPage, ArtistRow, ErrorCode,
+    FILTER_VERSION, Filter, Id, ImportPicturesParams, ListKind, ListOpenParams, ListOpened,
+    MAX_SEARCH_RESULTS, NoParams, PictureFolder, Predicate, Query, RecordType, Row, SearchParams,
+    SearchResults, Shelf, SongRow, Sort, SortKey, TrackHistoryParams, Window,
 };
 use ritornel_server::Bounds;
 
@@ -74,6 +74,28 @@ fn open(kind: ListKind, predicate: Predicate, sort: Option<SortKey>) -> ListOpen
             limit: 500,
         }),
         replaces: None,
+    }
+}
+
+/// An artist's page once its picture's colour is known. The first read of
+/// a page whose cover has not been made has none: a cover thread works it
+/// out from the picture, for the next read.
+async fn coloured_artist(client: &Client, artist_id: Id) -> ArtistPage {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let page = client
+            .call::<ArtistGet>(&ArtistGetParams { artist_id })
+            .await
+            .unwrap();
+        if page.art_color.is_some() {
+            return page;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the colour of the artist's picture was never worked out"
+        );
+        // sleep: between looks; no event says the colour is kept.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
@@ -532,12 +554,19 @@ async fn an_artist_is_their_row_with_the_colour_of_their_picture(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
     let calla = artist(&client, "Calla Brandt").await;
-    let page = client
+    // No cover of the picture has been made: the call does not wait for
+    // the picture to be read and decoded to answer.
+    let first = client
         .call::<ArtistGet>(&ArtistGetParams {
             artist_id: calla.artist_id,
         })
         .await
         .unwrap();
+    assert_eq!(
+        (first.artist.clone(), first.art_color),
+        (calla.clone(), None)
+    );
+    let page = coloured_artist(&client, calla.artist_id).await;
     assert_eq!(page.artist, calla);
     let art = page.artist.art_id.unwrap();
     let color = page.art_color.expect("a painted cover has a colour");
@@ -654,14 +683,8 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
     // Their row and their page draw them with it, in its colour.
     let trio = artist(&client, "Bram Kowal Trio").await;
     assert!(trio.portrait && trio.art_id.is_some());
-    let page = client
-        .call::<ArtistGet>(&ArtistGetParams {
-            artist_id: trio.artist_id,
-        })
-        .await
-        .unwrap();
+    let page = coloured_artist(&client, trio.artist_id).await;
     assert_eq!(page.artist, trio);
-    assert!(page.art_color.is_some());
 
     // A folder that is not a picture folder is refused.
     let elsewhere = ImportPicturesParams {

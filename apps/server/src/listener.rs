@@ -672,10 +672,10 @@ async fn audio(
     let pace = core.audio_pace();
     // Reading the library and opening the file wait on the disk.
     let opened = tokio::task::spawn_blocking(move || {
-        let (path, scanned) = core.master(appearance, item, revision)?;
-        let file = std::fs::File::open(path).ok()?;
+        let (copy, roots) = core.master(appearance, item, revision)?;
+        let file = copy.open(&roots)?.ok()?;
         let now = FileFacts::of(&file.metadata().ok()?);
-        Some((file, now, scanned))
+        Some((file, now, copy.facts()))
     })
     .await;
     let Ok(Some((file, now, scanned))) = opened else {

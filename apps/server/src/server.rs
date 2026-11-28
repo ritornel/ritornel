@@ -12,7 +12,7 @@ use ritornel_engine::transcode::{
 };
 use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
 use tokio::sync::mpsc::{Receiver, Sender};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
@@ -264,8 +264,24 @@ impl Server {
         }
 
         let restored_held = if let Some(library) = &library {
-            history_rule(library, &steps)?;
-            corrections_rule(library)?;
+            // Each is one transaction, so one that fails leaves the library
+            // as it was. The server does not start on it: what it would
+            // serve is derived under another build's rules, while what it
+            // derived from then on would be under this one's.
+            history_rule(library, &steps).inspect_err(|failed| {
+                error!(
+                    error = %failed,
+                    "the listening history could not be derived again under this build's play \
+                     rule: the library is unchanged, and the server does not start on it"
+                );
+            })?;
+            corrections_rule(library).inspect_err(|failed| {
+                error!(
+                    error = %failed,
+                    "the corrections evidence and proposals could not be worked out again by \
+                     this build: the library is unchanged, and the server does not start on it"
+                );
+            })?;
             // A scrobble a dead run was sending may have arrived: it is
             // never sent again.
             let abandoned = library.abandon_sending()?;

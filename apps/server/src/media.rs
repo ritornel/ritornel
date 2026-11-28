@@ -14,12 +14,13 @@
 //! they are looking at, and drops a request whose client has gone before
 //! it starts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use ritornel_contract::Id;
 use ritornel_engine::Entropy;
 use subtle::ConstantTimeEq;
 use tracing::warn;
@@ -106,11 +107,40 @@ struct Job {
     work: Box<dyn FnOnce() + Send>,
 }
 
+/// The most colours that wait to be worked out. What is asked for past it
+/// is not queued: the next read of its page asks again.
+const COLORS_WAITING: usize = 64;
+
 #[derive(Default)]
 struct Queue {
     /// Newest last: a thread takes from the end.
     waiting: Vec<Job>,
+    /// The colours to work out, oldest first, each by the picture it is of.
+    /// No one waits for one, so one is taken only when no request waits.
+    colors: VecDeque<(Id, Box<dyn FnOnce() + Send>)>,
+    /// The colour a thread is working out. There is one at a time, which
+    /// leaves the other threads to requests.
+    coloring: Option<Id>,
     stopping: bool,
+}
+
+impl Queue {
+    /// Takes the next work: the newest request that is still wanted, or
+    /// else the oldest colour, unless one is being worked out. Those
+    /// cancelled are dropped on the way.
+    fn take(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        while let Some(job) = self.waiting.pop() {
+            if !job.cancelled.load(Ordering::SeqCst) {
+                return Some(job.work);
+            }
+        }
+        if self.coloring.is_some() {
+            return None;
+        }
+        let (art, work) = self.colors.pop_front()?;
+        self.coloring = Some(art);
+        Some(work)
+    }
 }
 
 #[derive(Default)]
@@ -125,7 +155,8 @@ impl Shared {
     }
 }
 
-/// Threads that make covers, newest request first.
+/// Threads that make covers, newest request first, and work out colours
+/// when no request waits.
 pub(crate) struct CoverPool {
     shared: Arc<Shared>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -181,12 +212,27 @@ impl CoverPool {
         CancelOnDrop(cancelled)
     }
 
+    /// Queues `work`, which works out the colour of `art` and keeps it, to
+    /// be done when no request waits. It is not queued if that colour is
+    /// queued or being worked out already, or if [`COLORS_WAITING`] are.
+    pub(crate) fn submit_color(&self, art: Id, work: impl FnOnce() + Send + 'static) {
+        let mut queue = self.shared.lock();
+        let asked = queue.coloring == Some(art) || queue.colors.iter().any(|(has, _)| *has == art);
+        if asked || queue.stopping || queue.colors.len() >= COLORS_WAITING {
+            return;
+        }
+        queue.colors.push_back((art, Box::new(work)));
+        drop(queue);
+        self.shared.ready.notify_one();
+    }
+
     /// Stops taking work, drops what is waiting, and waits for what is in
     /// hand to finish.
     pub(crate) fn stop(&self) {
         let mut queue = self.shared.lock();
         queue.stopping = true;
         queue.waiting.clear();
+        queue.colors.clear();
         drop(queue);
         self.shared.ready.notify_all();
         let threads =
@@ -202,32 +248,24 @@ impl Drop for CoverPool {
         let mut queue = self.shared.lock();
         queue.stopping = true;
         queue.waiting.clear();
+        queue.colors.clear();
         drop(queue);
         self.shared.ready.notify_all();
     }
 }
 
-/// One thread's loop: the newest request that is still wanted, until the
-/// pool stops.
+/// One thread's loop: the next work there is, until the pool stops.
 fn work(shared: &Shared) {
     loop {
-        let job = {
+        let (work, color) = {
             let mut queue = shared.lock();
             loop {
                 if queue.stopping {
                     return;
                 }
-                // The newest that is still wanted. Those cancelled are
-                // dropped on the way.
-                let mut found = None;
-                while let Some(job) = queue.waiting.pop() {
-                    if !job.cancelled.load(Ordering::SeqCst) {
-                        found = Some(job);
-                        break;
-                    }
-                }
-                if let Some(job) = found {
-                    break job;
+                let coloring = queue.coloring;
+                if let Some(work) = queue.take() {
+                    break (work, queue.coloring != coloring);
                 }
                 queue = shared
                     .ready
@@ -239,8 +277,14 @@ fn work(shared: &Shared) {
         // answered as failed when its work is dropped. The thread goes on
         // to the next, so that the pool does not shrink one panic at a time
         // until no cover is ever made.
-        if std::panic::catch_unwind(AssertUnwindSafe(job.work)).is_err() {
+        if std::panic::catch_unwind(AssertUnwindSafe(work)).is_err() {
             warn!("making a cover panicked");
+        }
+        // Panicked or not, the next colour may be taken, by this thread or
+        // by one that waits while this one takes a request.
+        if color {
+            shared.lock().coloring = None;
+            shared.ready.notify_one();
         }
     }
 }
@@ -319,5 +363,83 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(made.recv_timeout(Duration::from_secs(60)), Ok(()));
         pool.stop();
+    }
+
+    #[test]
+    fn a_colour_is_worked_out_once_at_a_time_and_after_every_request() {
+        let wait = Duration::from_secs(60);
+        let pool = CoverPool::start(2);
+        let art = |byte: u8| Id::from_bytes([byte; 16]);
+        let (done, order) = mpsc::channel();
+        // Holds both threads: one on a request, one on a colour.
+        let (took, taken) = mpsc::channel();
+        let hold = || {
+            let (release, held) = mpsc::channel::<()>();
+            let took = took.clone();
+            let work = move || {
+                took.send(()).unwrap();
+                let _ = held.recv();
+            };
+            (release, work)
+        };
+        let (free_color, color) = hold();
+        pool.submit_color(art(1), color);
+        taken.recv_timeout(wait).unwrap();
+        let (free_request, request) = hold();
+        let _busy = pool.submit(request);
+        taken.recv_timeout(wait).unwrap();
+
+        let ask = |byte: u8| {
+            let done = done.clone();
+            pool.submit_color(art(byte), move || {
+                done.send(format!("colour {byte}")).unwrap()
+            });
+        };
+        // The one being worked out, and one queued twice: each is once.
+        ask(1);
+        ask(2);
+        ask(2);
+        let request = done.clone();
+        let _wanted = pool.submit(move || request.send("request".to_owned()).unwrap());
+        // The thread let go takes the request, and no second colour while
+        // the first is in hand.
+        free_request.send(()).unwrap();
+        assert_eq!(order.recv_timeout(wait).unwrap(), "request");
+        assert_eq!(pool.shared.lock().coloring, Some(art(1)));
+        assert_eq!(pool.shared.lock().colors.len(), 1);
+        free_color.send(()).unwrap();
+        assert_eq!(order.recv_timeout(wait).unwrap(), "colour 2");
+
+        // One that panics lets the next go, and may be asked for again.
+        pool.submit_color(art(3), || panic!("a picture that cannot be decoded"));
+        ask(4);
+        assert_eq!(order.recv_timeout(wait).unwrap(), "colour 4");
+        ask(3);
+        assert_eq!(order.recv_timeout(wait).unwrap(), "colour 3");
+        pool.stop();
+        assert!(order.try_recv().is_err(), "none was worked out twice");
+    }
+
+    #[test]
+    fn the_colours_that_wait_are_bounded_and_dropped_when_the_pool_stops() {
+        let pool = CoverPool::start(1);
+        let (release, held) = mpsc::channel::<()>();
+        let (took, taken) = mpsc::channel();
+        let _busy = pool.submit(move || {
+            took.send(()).unwrap();
+            let _ = held.recv();
+        });
+        taken.recv_timeout(Duration::from_secs(60)).unwrap();
+        for n in 0..2 * COLORS_WAITING {
+            let byte = u8::try_from(n).unwrap();
+            pool.submit_color(Id::from_bytes([byte; 16]), || ());
+        }
+        assert_eq!(pool.shared.lock().colors.len(), COLORS_WAITING);
+        let shared = Arc::clone(&pool.shared);
+        release.send(()).unwrap();
+        pool.stop();
+        assert!(shared.lock().colors.is_empty());
+        pool.submit_color(Id::from_bytes([9; 16]), || ());
+        assert!(shared.lock().colors.is_empty(), "a stopped pool takes none");
     }
 }

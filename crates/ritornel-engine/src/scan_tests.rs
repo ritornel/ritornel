@@ -760,6 +760,503 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
 }
 
 #[test]
+fn a_file_copied_twice_with_its_own_gone_moves_to_neither_copy() {
+    // However the paths sort, and whichever step reads each copy.
+    for (first, second) in [
+        ("A Copy/02.flac", "Z Copy/02.flac"),
+        ("Tin Weather/one.flac", "Tin Weather/two.flac"),
+    ] {
+        let mut rig = Rig::new();
+        rig.put("Tin Weather/02.flac", "b.flac");
+        rig.scan();
+        let item = rig.one("SELECT id FROM source_item");
+        let root = rig.root();
+        for copy in [first, second] {
+            std::fs::create_dir_all(root.join(copy).parent().unwrap()).unwrap();
+            std::fs::copy(root.join("Tin Weather/02.flac"), root.join(copy)).unwrap();
+        }
+        std::fs::remove_file(root.join("Tin Weather/02.flac")).unwrap();
+
+        let source = rig.main.clone();
+        let settings = ScanSettings {
+            batch_files: 1,
+            ..ScanSettings::default()
+        };
+        let summary = rig.try_scan(&source, settings).unwrap();
+        assert_eq!(
+            (summary.moved, summary.new, summary.missing),
+            (0, 2, 1),
+            "{first} and {second}"
+        );
+        // The item stays where it was, missing, with what it had: neither
+        // copy takes it.
+        assert_eq!(
+            rig.rows(
+                "SELECT id, provider_key, missing_since_ms IS NOT NULL FROM source_item
+                 WHERE retired_at_ms IS NULL ORDER BY id"
+            ),
+            [
+                format!("{item}|Tin Weather/02.flac|1"),
+                format!("{}|{first}|0", item.parse::<i64>().unwrap() + 1),
+                format!("{}|{second}|0", item.parse::<i64>().unwrap() + 2),
+            ]
+        );
+        assert_eq!(
+            rig.one(&format!(
+                "SELECT count(*) FROM source_item_revision WHERE source_item_id = {item}"
+            )),
+            "1"
+        );
+        // And then nothing: the next scan is quiet.
+        let revision = rig.revision();
+        rig.scan();
+        assert_eq!(rig.revision(), revision);
+    }
+}
+
+#[test]
+fn copies_either_side_of_a_path_other_audio_took_are_both_new() {
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/02.flac", "b.flac");
+    rig.scan();
+    let item = rig.one("SELECT id FROM source_item");
+    // Other audio takes the item's path, and its own audio is at two new
+    // paths, one that sorts before it and one after. The known path is read
+    // first, so that both are known to have the audio of an item whose file
+    // left its path.
+    for copy in ["A Copy/02.flac", "Z Copy/02.flac"] {
+        rig.put(copy, "b.flac");
+    }
+    rig.put("Tin Weather/02.flac", "a.retagged.flac");
+
+    let summary = rig.scan();
+    assert_eq!((summary.moved, summary.new), (0, 2));
+    // The path's new audio is judged as replaced audio, as with no copy
+    // anywhere, and neither copy took the item.
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM source_item WHERE provider_key LIKE '% Copy/02.flac' AND id = {item}"
+        )),
+        "0"
+    );
+    assert_eq!(
+        rig.rows(
+            "SELECT provider_key FROM source_item WHERE retired_at_ms IS NULL ORDER BY provider_key"
+        ),
+        ["A Copy/02.flac", "Tin Weather/02.flac", "Z Copy/02.flac"]
+    );
+}
+
+/// Every item, with where it is, its audio and the song it is bound to.
+fn every_item(rig: &Rig) -> Vec<String> {
+    rig.rows(
+        "SELECT si.id, si.provider_key, si.missing_since_ms IS NOT NULL,
+                si.retired_at_ms IS NOT NULL, sr.audio_asset_id, a.recording_id
+         FROM source_item si
+         JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+         ORDER BY si.id",
+    )
+}
+
+/// Cuts a scan of `after` off after each of its steps in turn, takes it up
+/// again, and holds what it leaves to what one not cut off leaves.
+fn cut_off_anywhere(before: &[(&str, &str)], after: &[(&str, Option<&str>)], batch_files: usize) {
+    let changed = || {
+        let mut rig = Rig::new();
+        for (path, fixture) in before {
+            rig.put(path, fixture);
+        }
+        rig.scan();
+        for (path, fixture) in after {
+            match fixture {
+                Some(fixture) => rig.put(path, fixture),
+                None => std::fs::remove_file(rig.root().join(path)).unwrap(),
+            }
+        }
+        rig
+    };
+    let settings = ScanSettings {
+        batch_files,
+        ..ScanSettings::default()
+    };
+    let mut whole = changed();
+    let source = whole.main.clone();
+    let summary = whole.try_scan(&source, settings).unwrap();
+    for step in 1.. {
+        let mut rig = changed();
+        let source = rig.main.clone();
+        let cut_off = ScanSettings {
+            fail_after_step: Some(step),
+            ..settings
+        };
+        match rig.try_scan(&source, cut_off) {
+            Err(Error::FailPoint) => {}
+            // The scan has no such step.
+            done => {
+                done.unwrap();
+                assert!(step > 2, "the scan is cut off somewhere");
+                return;
+            }
+        }
+        let resumed = rig.resume(settings).unwrap();
+        assert_eq!(every_item(&rig), every_item(&whole), "after step {step}");
+        assert_eq!(
+            (resumed.moved, resumed.new, resumed.retired),
+            (summary.moved, summary.new, summary.retired),
+            "after step {step}"
+        );
+    }
+}
+
+#[test]
+fn a_scan_cut_off_among_unclear_moves_settles_them_as_one_that_was_not() {
+    // A file's audio is at a known path and at a new one, its own path gone:
+    // neither takes its item, though once the new one is recorded the known
+    // one is the only file left with it.
+    cut_off_anywhere(
+        &[("A/01.flac", "a.flac"), ("B/01.flac", "b.flac")],
+        &[
+            ("A/01.flac", None),
+            ("B/01.flac", Some("a.flac")),
+            ("C/01.flac", Some("a.flac")),
+        ],
+        1,
+    );
+    // Two items have the audio that is now at a third's path, and another's
+    // file moved onto the path of one of them, whose item is retired: the
+    // other is then the only one left with it.
+    cut_off_anywhere(
+        &[
+            ("X/01.flac", "a.flac"),
+            ("Y/01.flac", "a.flac"),
+            ("R/01.flac", "b.flac"),
+            ("Z/01.flac", "g2.flac"),
+        ],
+        &[
+            ("X/01.flac", Some("g2.flac")),
+            ("Y/01.flac", None),
+            ("Z/01.flac", None),
+            ("R/01.flac", Some("a.flac")),
+        ],
+        1,
+    );
+    // Files replaced by other songs, by the same song again, and by each
+    // other's copies, recorded one group at a time.
+    cut_off_anywhere(
+        &[
+            ("A/01.flac", "a.flac"),
+            ("B/01.flac", "b.flac"),
+            ("C/01.flac", "g2.flac"),
+            ("D/01.mp3", "a.mp3"),
+        ],
+        &[
+            ("A/01.flac", Some("b.flac")),
+            ("B/01.flac", Some("b.compilation.flac")),
+            ("C/01.flac", Some("a.retagged.flac")),
+            ("D/01.mp3", Some("a.retagged.mp3")),
+        ],
+        1,
+    );
+    // Two copies at new paths, beside a move that is clear.
+    cut_off_anywhere(
+        &[("A/01.flac", "a.flac"), ("B/01.flac", "b.flac")],
+        &[
+            ("A/01.flac", None),
+            ("C/01.flac", Some("a.flac")),
+            ("D/01.flac", Some("a.flac")),
+            ("B/01.flac", None),
+            ("E/01.flac", Some("b.flac")),
+        ],
+        1,
+    );
+}
+
+/// A WAV of its own audio for each `n`.
+fn wav(n: u8) -> Vec<u8> {
+    let samples: Vec<u8> = (0..800_u16)
+        .flat_map(|at| [n, at.to_le_bytes()[0]])
+        .collect();
+    let mut bytes = b"RIFF".to_vec();
+    let size = |len: usize| u32::try_from(len).unwrap().to_le_bytes();
+    bytes.extend(size(36 + samples.len()));
+    bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    bytes.extend(8000_u32.to_le_bytes());
+    bytes.extend(16000_u32.to_le_bytes());
+    bytes.extend(b"\x02\0\x10\0data");
+    bytes.extend(size(samples.len()));
+    bytes.extend(samples);
+    bytes
+}
+
+/// A rig with a scanned folder of seven files, renamed since.
+fn renamed_folder() -> Rig {
+    let mut rig = Rig::new();
+    let root = rig.root();
+    std::fs::create_dir_all(root.join("Old")).unwrap();
+    for n in 1..=7 {
+        std::fs::write(root.join(format!("Old/{n}.wav")), wav(n)).unwrap();
+    }
+    assert_eq!(rig.scan().new, 7);
+    std::fs::rename(root.join("Old"), root.join("New")).unwrap();
+    rig
+}
+
+#[test]
+fn a_renamed_folder_is_recorded_in_batches_and_holds_no_more_than_it_may() {
+    // Held whole, in part, and by their paths alone.
+    for staged_bytes in [64 << 20, 2_000, 0] {
+        let mut rig = renamed_folder();
+        let items = rig.rows("SELECT id FROM source_item ORDER BY id");
+        let from = rig.revision();
+        let source = rig.main.clone();
+        let settings = ScanSettings {
+            batch_files: 3,
+            staged_bytes,
+            ..ScanSettings::default()
+        };
+        let summary = rig.try_scan(&source, settings).unwrap();
+        assert_eq!((summary.moved, summary.new, summary.missing), (7, 0, 0));
+        assert_eq!(
+            rig.rows("SELECT id FROM source_item ORDER BY id"),
+            items,
+            "each kept its item"
+        );
+        assert_eq!(
+            rig.rows(&format!(
+                "SELECT count(*) FROM source_item_revision WHERE rev > {from}
+                 GROUP BY rev ORDER BY rev"
+            )),
+            ["3", "3", "1"]
+        );
+        assert_eq!(
+            rig.one("SELECT count(*) FROM source_item WHERE provider_key NOT LIKE 'New/%'"),
+            "0"
+        );
+        assert_eq!(rig.scan().unchanged, 7);
+    }
+}
+
+/// Scans a folder whose files were renamed, holding none of what is read,
+/// and runs `edit` once every file is read and before any move is recorded.
+fn edited_before_its_move(rig: &mut Rig, edit: impl FnOnce(&mut Rig)) -> ScanSummary {
+    let settings = ScanSettings {
+        batch_files: 100,
+        staged_bytes: 0,
+        ..ScanSettings::default()
+    };
+    let new = NewJob {
+        kind: "scan",
+        dedupe_key: rig.main.name.clone(),
+        target_kind: "source",
+        target: rig.main.public_id,
+        params_json: "{}".to_owned(),
+        session: None,
+    };
+    let command = rig.command();
+    rig.server.start_job(command, "scan.start", new).unwrap();
+    let job = rig.server.claim_job(id(0xcc)).unwrap().unwrap();
+    let row = job.id;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut run = crate::ScanRun::open(job, &rig.server, &rig.library, settings).unwrap();
+    // The walk, and the read of every file.
+    for _ in 0..2 {
+        assert!(run.prepare(&stop, &mut |_| {}).unwrap());
+        assert_eq!(run.commit(&rig.library).unwrap(), None);
+    }
+    edit(rig);
+    let summary = loop {
+        assert!(run.prepare(&stop, &mut |_| {}).unwrap());
+        if let Some(summary) = run.commit(&rig.library).unwrap() {
+            break summary;
+        }
+    };
+    let skipped = run.take_items();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0].1, "skipped");
+    rig.server
+        .finish_job(row, JobState::Succeeded, None)
+        .unwrap();
+    summary
+}
+
+#[test]
+fn a_file_changed_before_its_move_is_recorded_is_left_to_the_next_scan() {
+    let mut rig = renamed_folder();
+    let summary = edited_before_its_move(&mut rig, |rig| {
+        std::fs::write(rig.root().join("New/4.wav"), wav(40)).unwrap();
+    });
+    // Its item is where it was, and not taken for gone.
+    assert_eq!((summary.moved, summary.new, summary.missing), (6, 0, 0));
+    let item = "SELECT provider_key, missing_since_ms IS NOT NULL FROM source_item
+                WHERE provider_key LIKE 'Old/%'";
+    assert_eq!(rig.rows(item), ["Old/4.wav|0"]);
+    // The next scan finds the file as it is now.
+    let summary = rig.scan();
+    assert_eq!((summary.moved, summary.new, summary.missing), (0, 1, 1));
+    assert_eq!(rig.rows(item), ["Old/4.wav|1"]);
+}
+
+#[test]
+fn a_file_retagged_before_its_move_is_recorded_is_left_to_the_next_scan() {
+    let mut rig = Rig::new();
+    rig.put("Old/01.flac", "a.flac");
+    rig.scan();
+    let rename = |rig: &Rig| {
+        std::fs::rename(rig.root().join("Old"), rig.root().join("New")).unwrap();
+    };
+    rename(&rig);
+    // The same audio under other tags: another size and time.
+    let summary = edited_before_its_move(&mut rig, |rig| {
+        rig.put("New/01.flac", "a.retagged.flac");
+    });
+    assert_eq!((summary.moved, summary.new, summary.missing), (0, 0, 0));
+    let item = "SELECT id, provider_key, missing_since_ms IS NOT NULL FROM source_item";
+    assert_eq!(rig.rows(item), ["1|Old/01.flac|0"]);
+    // The next scan moves it, with the size and time of what it read.
+    assert_eq!(rig.scan().moved, 1);
+    assert_eq!(rig.rows(item), ["1|New/01.flac|0"]);
+    let file = std::fs::metadata(rig.root().join("New/01.flac")).unwrap();
+    assert_eq!(
+        rig.one("SELECT size_bytes, mtime_ms FROM source_item"),
+        format!("{}|{}", file.len(), crate::walk::mtime_ms(&file))
+    );
+    assert_eq!(rig.scan().unchanged, 1);
+
+    // One whose time alone changed is not what was read either.
+    std::fs::rename(rig.root().join("New"), rig.root().join("Old")).unwrap();
+    let summary = edited_before_its_move(&mut rig, |rig| {
+        let file = rig.root().join("Old/01.flac");
+        rig.stamp(&file);
+    });
+    assert_eq!((summary.moved, summary.missing), (0, 0));
+    assert_eq!(rig.scan().moved, 1);
+}
+
+/// A rig of five scanned files, each with other audio at its path since,
+/// and a sixth whose audio is at one more path and at a new one.
+fn replaced_files() -> Rig {
+    let mut rig = Rig::new();
+    let root = rig.root();
+    std::fs::create_dir_all(root.join("Gone")).unwrap();
+    for n in 1..=5 {
+        std::fs::write(root.join(format!("{n}.wav")), wav(n)).unwrap();
+    }
+    rig.put("6.flac", "b.flac");
+    rig.put("Gone/01.flac", "a.flac");
+    assert_eq!(rig.scan().new, 7);
+    for n in 1..=5 {
+        let path = root.join(format!("{n}.wav"));
+        std::fs::write(&path, wav(n + 100)).unwrap();
+        rig.stamp(&path);
+    }
+    std::fs::remove_file(root.join("Gone/01.flac")).unwrap();
+    rig.put("6.flac", "a.flac");
+    rig.put("7.flac", "a.flac");
+    rig
+}
+
+#[test]
+fn replaced_files_are_judged_together_and_recorded_in_batches() {
+    for staged_bytes in [64 << 20, 0] {
+        let mut rig = replaced_files();
+        let from = rig.revision();
+        let source = rig.main.clone();
+        let settings = ScanSettings {
+            batch_files: 2,
+            staged_bytes,
+            ..ScanSettings::default()
+        };
+        let summary = rig.try_scan(&source, settings).unwrap();
+        assert_eq!((summary.moved, summary.new, summary.missing), (0, 1, 1));
+        assert_eq!(summary.changed + summary.retired, 6);
+        // The copy at the new path goes with the one at the known path.
+        assert_eq!(
+            rig.rows(&format!(
+                "SELECT count(*) FROM source_item_revision WHERE rev > {from}
+                 GROUP BY rev ORDER BY rev"
+            )),
+            ["2", "2", "2", "1"]
+        );
+        assert_eq!(rig.scan().unchanged, 7);
+    }
+}
+
+#[test]
+fn a_scan_cut_off_among_replaced_files_keeps_what_was_judged_of_the_rest() {
+    let settings = ScanSettings {
+        batch_files: 2,
+        ..ScanSettings::default()
+    };
+    let mut rig = replaced_files();
+    let source = rig.main.clone();
+    // The first step marks the file that is gone, and the second records
+    // the first of the replaced files.
+    let cut_off = ScanSettings {
+        fail_after_step: Some(2),
+        ..settings
+    };
+    assert!(matches!(
+        rig.try_scan(&source, cut_off),
+        Err(Error::FailPoint)
+    ));
+    // The step's result holds the verdicts of the five left: each is of
+    // another song. To show that they are what is recorded, rather than the
+    // files judged again without those recorded, each is turned round.
+    let verdicts = "SELECT sum(json_extract(verdict.value, '$.kept') = 0), count(*)
+                    FROM library_command command,
+                         json_each(command.result_json, '$.checkpoint.verdicts') verdict
+                    WHERE command.rev = (SELECT max(rev) FROM library_command)";
+    assert_eq!(rig.one(verdicts), "5|5");
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test.turn",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write.connection().execute_batch(
+                    "UPDATE library_command
+                     SET result_json = replace(result_json, '\"kept\":false', '\"kept\":true')
+                     WHERE rev = (SELECT max(rev) FROM library_command)",
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let retired = "SELECT count(*) FROM source_item
+                   WHERE retired_at_ms IS NOT NULL AND provider_key LIKE '%.wav'";
+    rig.resume(settings).unwrap();
+    assert_eq!(rig.one(retired), "0");
+    assert_eq!(rig.scan().unchanged, 7);
+}
+
+#[test]
+fn a_folder_image_too_large_to_read_leaves_a_rescan_quiet() {
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/01.flac", "b.flac");
+    let image = rig.root().join("Tin Weather/cover.jpg");
+    std::fs::write(&image, b"a small picture").unwrap();
+    rig.scan();
+    let pictures = "SELECT count(*) FROM revision_picture rp
+                    JOIN source_item si ON si.current_revision_id = rp.revision_id";
+    assert_eq!(rig.one(pictures), "1");
+    // It grows past what a picture may be: the file is read again without
+    // it, once.
+    let file = std::fs::File::options().write(true).open(&image).unwrap();
+    file.set_len(crate::media::MAX_PICTURE_BYTES as u64 + 1)
+        .unwrap();
+    drop(file);
+    assert_eq!(rig.scan().changed, 1);
+    assert_eq!(rig.one(pictures), "0");
+    let revision = rig.revision();
+    let summary = rig.scan();
+    assert_eq!((summary.unchanged, summary.changed), (1, 0));
+    assert_eq!(rig.revision(), revision);
+}
+
+#[test]
 fn a_file_renamed_into_a_moved_files_old_path_keeps_its_item() {
     let mut rig = Rig::new();
     rig.put("Tin Weather/02.flac", "b.flac");

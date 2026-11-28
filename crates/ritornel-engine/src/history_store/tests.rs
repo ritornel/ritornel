@@ -4871,3 +4871,184 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
     at.rebuild(PlayRule::CURRENT, false);
     assert_eq!(at.library.derived_history().unwrap(), incremental);
 }
+
+#[test]
+fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_nothing_changes() {
+    let at = library();
+    let period = |zone: &str, from_ms: Option<i64>, to_ms: Option<i64>| ZonePeriodRow {
+        zone: zone.to_owned(),
+        from_ms,
+        to_ms,
+    };
+    let set = |periods: Vec<ZonePeriodRow>| {
+        at.library.set_zone_periods(
+            WriteRequest {
+                method: "history.setZones",
+                command: None,
+                client: None,
+            },
+            at.listener,
+            periods,
+            |changed| changed.to_string(),
+        )
+    };
+    // Periods that overlap are what a person sets: one from a day on, and
+    // a trip inside it. The one that began last holds.
+    let kept = vec![
+        period("Europe/London", None, None),
+        period("America/New_York", Some(T0), None),
+        period("Asia/Tokyo", Some(T0 + MINUTE), Some(T0 + 60 * MINUTE)),
+    ];
+    set(kept.clone()).unwrap();
+    let refused = [
+        vec![period("Europe/London", Some(T0), Some(T0 - 1))],
+        vec![period("Europe/London", Some(T0), Some(T0))],
+        vec![
+            period("Europe/London", Some(T0), None),
+            period("Europe/Paris", Some(T0), None),
+        ],
+        vec![
+            period("Europe/London", None, None),
+            period("Europe/Paris", None, None),
+        ],
+        vec![
+            period("Europe/London", Some(T0), Some(T0 + MINUTE)),
+            period("Europe/London", Some(T0), Some(T0 + MINUTE)),
+        ],
+        vec![period("Invented/Harbour", None, None)],
+    ];
+    let rows = || {
+        at.library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT group_concat(id || ':' || rev) FROM listener_zone_period",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let before = rows();
+    for periods in refused {
+        let error = set(periods.clone()).unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)), "{periods:?}: {error}");
+    }
+    // Nothing of a refused set was written.
+    assert_eq!(rows(), before);
+    let mut read = at.library.zone_periods_of(at.listener).unwrap();
+    let mut expected = kept;
+    read.sort_by(|a, b| a.zone.cmp(&b.zone));
+    expected.sort_by(|a, b| a.zone.cmp(&b.zone));
+    assert_eq!(read, expected);
+}
+
+/// An `INSERT OR REPLACE`, or an `UPDATE OR REPLACE`, removes the row it
+/// replaces without its delete trigger, which SQLite does not fire for it: on a table whose rows are
+/// kept, with a `_no_delete` trigger and no `_no_replace` one, it would
+/// silently rewrite what is meant never to change. No statement of the
+/// engine's or the server's does. A table with a `_no_replace` trigger
+/// refuses it itself, which its own tests show.
+#[test]
+fn no_statement_replaces_a_row_of_a_table_that_keeps_its_rows() {
+    let at = library();
+    let kept: std::collections::BTreeSet<String> = at
+        .library
+        .read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger'
+                 GROUP BY tbl_name
+                 HAVING sum(name LIKE '%\\_no\\_delete' ESCAPE '\\') > 0
+                    AND sum(name LIKE '%\\_no\\_replace' ESCAPE '\\') = 0",
+            )?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    for table in [
+        "history_observation",
+        "observation_listen",
+        "source_item_revision",
+    ] {
+        assert!(kept.contains(table), "{table} keeps its rows: {kept:?}");
+    }
+    let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for top in [engine.join("src"), engine.join("../../apps/server/src")] {
+        let mut todo = vec![top];
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
+                let words: Vec<&str> = text
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                let replaced = (words.windows(3))
+                    .filter_map(|at| match at {
+                        ["replace", "into", table] => Some(*table),
+                        _ => None,
+                    })
+                    .chain(words.windows(4).filter_map(|at| match at {
+                        ["update", "or", "replace", table] => Some(*table),
+                        _ => None,
+                    }));
+                for table in replaced.filter(|table| kept.contains(*table)) {
+                    found.push(format!("{}: {table}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
+    let at = library();
+    let request = || WriteRequest {
+        method: "history.setZones",
+        command: Some(crate::Command {
+            id: Id::from_bytes([0x5a; 16]),
+            fingerprint: crate::Fingerprint::of("history.setZones", b"two alike"),
+        }),
+        client: None,
+    };
+    // An older build took two periods of the same span.
+    at.library.write(request(), |_| Ok("3".to_owned())).unwrap();
+    let alike = |zone: &str| ZonePeriodRow {
+        zone: zone.to_owned(),
+        from_ms: Some(T0),
+        to_ms: None,
+    };
+    let set = |request| {
+        let periods = vec![alike("Europe/London"), alike("Europe/Paris")];
+        at.library
+            .set_zone_periods(request, at.listener, periods, |changed| changed.to_string())
+    };
+    assert_eq!(set(request()).unwrap(), "3");
+    // The same periods in a command of its own are refused, and leave no
+    // receipt: the command, put right, is taken.
+    let fresh = || WriteRequest {
+        command: Some(crate::Command {
+            id: Id::from_bytes([0x5b; 16]),
+            fingerprint: crate::Fingerprint::of("history.setZones", b"two alike"),
+        }),
+        ..request()
+    };
+    assert!(matches!(set(fresh()), Err(Error::Invalid(_))));
+    assert_eq!(at.library.zone_periods_of(at.listener).unwrap(), []);
+    at.library
+        .set_zone_periods(
+            fresh(),
+            at.listener,
+            vec![alike("Europe/Paris")],
+            |changed| changed.to_string(),
+        )
+        .unwrap();
+}
