@@ -121,18 +121,10 @@ pub(crate) struct Migrated {
     pub(crate) version: i64,
 }
 
-/// Brings a database up to the newest of `migrations`.
-///
-/// Nothing is changed unless the database is one this program can take
-/// forward: empty, or holding a ledger whose every entry is a shipped
-/// migration with the checksum it had when it was applied. Each migration
-/// then runs in a transaction of its own with its ledger row, so a failure
-/// leaves the database at the migration before it.
-pub(crate) fn run(
-    connection: &mut Connection,
-    migrations: &[Migration],
-    clock: &dyn Clock,
-) -> Result<Migrated, Error> {
+fn pending_slice<'a>(
+    connection: &Connection,
+    migrations: &'a [Migration],
+) -> Result<(i64, usize, &'a [Migration]), Error> {
     let recorded = recorded(connection)?;
     let known = migrations.last().map_or(0, |last| last.version);
     if let Some(&(newest, _)) = recorded.last()
@@ -158,13 +150,48 @@ pub(crate) fn run(
             _ => {}
         }
     }
+    Ok((known, recorded.len(), shipped.as_slice()))
+}
 
-    if shipped.len() == 0 {
+/// Checks that an existing database is already at the newest of `migrations`
+/// without applying any migrations or writing to the database.
+pub(crate) fn verify(connection: &Connection, migrations: &[Migration]) -> Result<Migrated, Error> {
+    let (known, recorded_count, remaining) = pending_slice(connection, migrations)?;
+    if recorded_count == 0 {
+        return Err(Error::Invalid("this database has not been initialized yet"));
+    }
+    if !remaining.is_empty() {
+        return Err(Error::Invalid(
+            "this database needs migration; start `ritornel-server serve` once so its \
+             pre-migration backup runs first",
+        ));
+    }
+    Ok(Migrated {
+        applied: 0,
+        version: known,
+    })
+}
+
+/// Brings a database up to the newest of `migrations`.
+///
+/// Nothing is changed unless the database is one this program can take
+/// forward: empty, or holding a ledger whose every entry is a shipped
+/// migration with the checksum it had when it was applied. Each migration
+/// then runs in a transaction of its own with its ledger row, so a failure
+/// leaves the database at the migration before it.
+pub(crate) fn run(
+    connection: &mut Connection,
+    migrations: &[Migration],
+    clock: &dyn Clock,
+) -> Result<Migrated, Error> {
+    let (known, _, remaining) = pending_slice(connection, migrations)?;
+    if remaining.is_empty() {
         return Ok(Migrated {
             applied: 0,
             version: known,
         });
     }
+    let shipped = remaining.iter();
     // SQL migrations can fold search text exactly as queries do.
     connection.create_scalar_function(
         "search_fold",

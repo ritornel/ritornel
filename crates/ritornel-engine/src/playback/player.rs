@@ -130,6 +130,8 @@ enum Opened {
     Failed(RenderError),
     /// None is here yet, and one can be fetched.
     Elsewhere,
+    /// The catalog could not be reached right now; no track is to blame.
+    Unavailable(String),
 }
 
 /// Which way a skip goes.
@@ -586,6 +588,37 @@ impl Player {
         self.status
     }
 
+    /// What the current entry shows, if anything.
+    pub fn current_display(&self) -> Option<TrackDisplay> {
+        self.display.clone()
+    }
+
+    /// Applies fresh rating/loved values for the current track, read off the
+    /// player lock. Returns whether the displayed state changed.
+    pub fn apply_said_again(&mut self, appearance: Id, rating: Option<i64>, loved: bool) -> bool {
+        let Some(display) = &mut self.display else {
+            return false;
+        };
+        if display.appearance != appearance {
+            return false;
+        }
+        let changed = (display.rating, display.loved) != (rating, loved);
+        if changed {
+            display.rating = rating;
+            display.loved = loved;
+            self.revision += 1;
+        }
+        changed
+    }
+
+    /// Sets the listener when none is known yet (for example, fetched from a
+    /// hub before taking the player lock).
+    pub fn set_listener(&mut self, listener: Id) {
+        if self.listener.is_none() {
+            self.listener = Some(listener);
+        }
+    }
+
     pub fn state(&self) -> PlayerState {
         let current = self.current.and_then(|index| {
             let entry = self.queue.get(index)?;
@@ -909,7 +942,15 @@ impl Player {
             if held && self.recorder.held().is_none() {
                 self.save(server, events);
             }
-            self.display = library.track(entry.appearance)?;
+            if let Some(track) = library.track(entry.appearance)? {
+                self.display = Some(track);
+            } else if self
+                .display
+                .as_ref()
+                .is_none_or(|track| track.appearance != entry.appearance)
+            {
+                self.display = None;
+            }
             match opened {
                 Opened::Elsewhere => {
                     // It plays once its master is here: the fetch is done
@@ -922,15 +963,46 @@ impl Player {
                         self.resume_listen,
                     );
                 }
+                Opened::Unavailable(why) => {
+                    // The hub did not answer and no cached copy is here: do
+                    // not blame the track or advance through the queue.
+                    events.push(PlayerEvent::Failed {
+                        entry: entry.entry_id,
+                        reason: why,
+                    });
+                    self.status = Status::Paused;
+                    self.paused_buffering = true;
+                    return server.save_place(
+                        self.entry_row(),
+                        self.position_ms,
+                        self.resume_listen,
+                    );
+                }
                 Opened::Loaded(loaded) => {
                     self.loaded = Some(*loaded);
                     self.reopened_stale = false;
                     self.output_failing = None;
+                    self.clear_failed(server, events)?;
+                    // Consume the one-shot fetched copy so subsequent opens
+                    // (jumps, skips, repeats, resumes after output close)
+                    // always revalidate against the hub while online. When an
+                    // immediately following distinct entry shares this exact
+                    // appearance (e.g. the same track queued twice in a row),
+                    // let the immediate `prepare_next` reuse the copy just
+                    // validated and then forget it.
+                    let repeating_same = self
+                        .following()
+                        .and_then(|index| self.queue.get(index))
+                        .is_some_and(|next| next.entry_id == entry.entry_id);
+                    if repeating_same {
+                        self.forget_fetched_appearance(entry.appearance);
+                    }
                     // Before it plays, so that its decoder has the next
                     // before it can reach its end, however short it is.
                     if prepare_first {
                         self.prepare_next(server, Some(library))?;
                     }
+                    self.forget_fetched_appearance(entry.appearance);
                     self.renderer.play();
                     self.status = Status::Playing;
                     self.failures_in_a_row = 0;
@@ -1006,6 +1078,10 @@ impl Player {
             Ok(copies) => (copies, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        let hub_unreachable = match &unreadable {
+            Some(Error::HubUnreachable(why)) => Some(why.clone()),
+            _ => None,
+        };
         // Where the hub offers none that is here, a copy fetched for it
         // before is tried first, so it plays whether or not the hub still
         // answers.
@@ -1017,6 +1093,9 @@ impl Player {
             match (kept.is_empty(), failed, unreadable) {
                 (true, Some((_, why)), _) => {
                     return Ok(Opened::Failed(RenderError::new("no_copy_reachable", why)));
+                }
+                (true, None, Some(Error::HubUnreachable(why))) => {
+                    return Ok(Opened::Unavailable(why));
                 }
                 (true, None, Some(error)) => {
                     return Ok(Opened::Failed(RenderError::new(
@@ -1086,6 +1165,8 @@ impl Player {
         }
         Ok(if elsewhere {
             Opened::Elsewhere
+        } else if let Some(why) = hub_unreachable {
+            Opened::Unavailable(why)
         } else {
             Opened::Failed(failure)
         })
@@ -1223,6 +1304,7 @@ impl Player {
         self.resume_listen = None;
         self.start_reason = StartReason::UserPick;
         self.failures_in_a_row = 0;
+        self.fetched.clear();
         events.push(PlayerEvent::Queue(self.queue_revision));
         self.start(server, library, &mut events)?;
         self.changed(&mut events);
@@ -1294,7 +1376,8 @@ impl Player {
         self.taken_at = None;
         match (self.status, &self.loaded) {
             (Status::Playing | Status::Buffering, _) => {}
-            (Status::Paused, Some(_)) => {
+            (Status::Paused, Some(loaded)) => {
+                let loaded = loaded.clone();
                 // A stale output would stall: it is closed, and opened again.
                 if !self.output_closed && self.renderer.stale() {
                     self.close_output(&mut events);
@@ -1310,6 +1393,11 @@ impl Player {
                         self.changed(&mut events);
                         return self.receipt(server, request, events);
                     }
+                } else if let Err(failure) = self.renderer.check_unchanged(loaded.span) {
+                    self.fail_track(server, library, &failure, &mut events)
+                        .inspect_err(|_| self.status = Status::Paused)?;
+                    self.changed(&mut events);
+                    return self.receipt(server, request, events);
                 }
                 self.renderer.play();
                 // Through an output opened again, it is said to begin once
@@ -1356,6 +1444,7 @@ impl Player {
             self.status = Status::Stopped;
             self.position_ms = 0;
             self.resume_listen = None;
+            self.fetched.clear();
             self.changed(&mut events);
         }
         self.receipt(server, request, events)
@@ -1487,6 +1576,7 @@ impl Player {
             };
             match (direction, before) {
                 (Direction::Next, _) => {
+                    self.fetched.clear();
                     self.leave(server, EndReason::Next, &mut events);
                     match self.queue.after(index) {
                         Some(next) => {
@@ -1502,10 +1592,12 @@ impl Player {
                     }
                 }
                 (Direction::Previous, Some(before)) if self.position() <= RESTART_AFTER_MS => {
+                    self.fetched.clear();
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
                 (Direction::Previous, _) => {
+                    self.fetched.clear();
                     let cut = EndReason::Previous;
                     self.seek_to(0, cut, server, Some(library), &mut events)?;
                 }
@@ -1526,6 +1618,13 @@ impl Player {
     ) -> Result<Vec<PlayerEvent>, Error> {
         let mut events = Vec::new();
         self.sync(server, &mut events);
+        if self.loaded.is_some()
+            && self
+                .entry()
+                .is_some_and(|entry| entry.failed_reason.is_some())
+        {
+            self.clear_failed(server, &mut events)?;
+        }
         if self.start_handoff {
             match self.status {
                 Status::Buffering => {
@@ -1750,7 +1849,27 @@ impl Player {
             ..loaded
         });
         self.output_failing = None;
+        self.clear_failed(server, events)?;
         Ok(true)
+    }
+
+    /// Clears a prior failure on the current entry once it plays, here and
+    /// in the store, and says the queue changed.
+    fn clear_failed(
+        &mut self,
+        server: &ServerStore,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<(), Error> {
+        let Some(entry) = self.current.and_then(|index| self.queue.get_mut(index)) else {
+            return Ok(());
+        };
+        if entry.failed_reason.is_none() {
+            return Ok(());
+        }
+        server.clear_failed(entry.row)?;
+        entry.failed_reason = None;
+        events.push(PlayerEvent::Queue(self.queue_revision));
+        Ok(())
     }
 
     /// Marks the current entry with why it could not be played, here and
@@ -1955,7 +2074,11 @@ impl Player {
             None => {}
         }
         let roots = roots(server)?;
-        let mut copies = library.copies(entry.appearance, self.setup.server_id)?;
+        let mut copies = match library.copies(entry.appearance, self.setup.server_id) {
+            Ok(copies) => copies,
+            Err(Error::HubUnreachable(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
         if !copies.iter().any(|copy| copy.path(&roots).is_some()) {
             drop(copies.splice(0..0, self.fetched_copy(entry.appearance)));
         }
@@ -1977,6 +2100,7 @@ impl Player {
             let span = self.next_span();
             match self.renderer.queue_next(&path, copy.facts, span) {
                 Ok(Some(format)) => {
+                    self.forget_fetched(copy);
                     let duration_ms = duration_of(copy, &format);
                     let listen = Started {
                         track_duration_ms: duration_ms,
@@ -2135,6 +2259,48 @@ impl Player {
         Ok(events)
     }
 
+    /// A fetch asked for by [`wanted`](Self::wanted) failed because the hub
+    /// did not answer. Unlike [`fetched`](Self::fetched) with an error, no
+    /// track is blamed: a buffering entry pauses where it is without being
+    /// marked failed, and a prefetched next entry is tried again when its
+    /// turn comes.
+    pub fn fetched_unreachable(
+        &mut self,
+        fetch: Fetch,
+        why: String,
+        server: &ServerStore,
+    ) -> Result<Vec<PlayerEvent>, Error> {
+        let mut events = Vec::new();
+        self.sync(server, &mut events);
+        let waiting = self.status == Status::Buffering && self.fetching == Some(fetch);
+        let next = self.following().and_then(|index| self.queue.get(index));
+        let next_asked = self.loaded.is_some()
+            && self.prepared.is_none()
+            && next.is_some_and(|next| next.entry_id == fetch.entry);
+        let asked_next = self.fetching_next == Some(fetch);
+        if asked_next {
+            self.fetching_next = None;
+        }
+        if waiting {
+            self.fetching = None;
+            events.push(PlayerEvent::Failed {
+                entry: fetch.entry,
+                reason: why,
+            });
+            self.status = Status::Paused;
+            self.paused_buffering = true;
+            server.save_place(self.entry_row(), self.position_ms, self.resume_listen)?;
+            self.changed(&mut events);
+        } else if next_asked && asked_next {
+            self.prepared = Some(Prepared {
+                entry_id: fetch.entry,
+                loaded: None,
+                display: None,
+            });
+        }
+        Ok(events)
+    }
+
     /// The copy fetched for an appearance, if one is kept.
     fn fetched_copy(&self, appearance: Id) -> Vec<Copy> {
         self.fetched
@@ -2159,6 +2325,11 @@ impl Player {
     /// forgotten.
     fn forget_fetched(&mut self, copy: &Copy) {
         self.fetched.retain(|(_, kept)| kept != copy);
+    }
+
+    /// Consumes any one-shot fetched copy kept for `appearance` once opened.
+    fn forget_fetched_appearance(&mut self, appearance: Id) {
+        self.fetched.retain(|(kept, _)| *kept != appearance);
     }
 
     /// A fetch of the master `entry` plays, as an attempt of its own.

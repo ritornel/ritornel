@@ -298,7 +298,8 @@ impl Core {
                 .as_ref()
                 .and_then(|track| track.title.clone())
                 .filter(|_| playback.status != PlaybackStatus::Stopped),
-            output: (playback.output.sample_rate_hz > 0).then(|| playback.output.clone()),
+            output: (playback.output.sample_rate_hz > 0 || playback.output.problem.is_some())
+                .then(|| playback.output.clone()),
         };
         if self.players.local.send_if_modified(|current| {
             if let Some((rev, held)) = current {
@@ -690,6 +691,57 @@ mod tests {
             matches!(&frames[..], [ritornel_contract::Frame::Notification(n)] if
             n.params == Some(serde_json::json!({"topic":"queue","player":id,"queueRevision":9})))
         );
+    }
+
+    #[test]
+    fn a_broken_output_with_zero_sample_rate_is_still_reported_in_players_list() {
+        use ritornel_contract::{
+            OutputInfo, OutputMode, OutputProblem, PlaybackState, PlaybackStatus, Repeat,
+        };
+
+        let (core, _scratch) = crate::testing::core();
+        let make_state = |sample_rate_hz: u32, problem: Option<OutputProblem>| PlaybackState {
+            revision: 1,
+            status: PlaybackStatus::Paused,
+            entry_id: None,
+            index: None,
+            track: None,
+            copy: None,
+            position_ms: 0,
+            duration_ms: None,
+            volume: 1.0,
+            muted: false,
+            shuffle: false,
+            repeat: Repeat::Off,
+            output: OutputInfo {
+                name: "USB DAC".to_owned(),
+                mode: OutputMode::Shared,
+                sample_rate_hz,
+                channels: 0,
+                problem,
+            },
+            queue_revision: 0,
+            queue_length: 0,
+        };
+
+        // Closed/unopened output with no problem is omitted.
+        core.player_state_changed(&make_state(0, None));
+        let listed = core.players_list().unwrap().players;
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].output.is_none());
+
+        // Broken output whose sample rate is 0 must still surface its problem.
+        let problem = OutputProblem {
+            since: 1_700_000_000_000,
+            detail: "device unplugged".to_owned(),
+        };
+        core.player_state_changed(&make_state(0, Some(problem.clone())));
+        let listed = core.players_list().unwrap().players;
+        assert_eq!(listed.len(), 1);
+        let output = listed[0].output.as_ref().expect("broken output kept");
+        assert_eq!(output.name, "USB DAC");
+        assert_eq!(output.sample_rate_hz, 0);
+        assert_eq!(output.problem.as_ref(), Some(&problem));
     }
 
     #[test]

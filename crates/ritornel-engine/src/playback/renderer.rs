@@ -251,6 +251,13 @@ pub trait Renderer: Debug + Send {
     fn cancel_next(&mut self) -> bool {
         true
     }
+
+    /// Verifies that the file backing loaded span `of` has not changed since
+    /// it was opened. Used before resuming on a kept-open output so a file
+    /// rewritten during a short pause is not played under a stale identity.
+    fn check_unchanged(&self, _of: u64) -> Result<(), RenderError> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -792,6 +799,14 @@ pub(crate) mod fake {
             state.playing = false;
             // A lost output is let go, as `OnDemand` lets it go.
             state.gone |= state.lost;
+        }
+
+        fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
+            let state = self.state();
+            if state.rewritten && state.loaded.as_ref().is_some_and(|span| span.span == of) {
+                return Err(RenderError::new("file_changed", "it was written to"));
+            }
+            Ok(())
         }
 
         fn drain(&mut self) -> Vec<Event> {

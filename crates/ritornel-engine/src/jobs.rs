@@ -921,6 +921,7 @@ mod tests {
         let pending = crate::playback::PendingMove {
             movement,
             attempt: id(10),
+            created_at_ms: 0,
         };
         store.begin_move(command(1, "move")).unwrap();
         store.expect_load(pending).unwrap();

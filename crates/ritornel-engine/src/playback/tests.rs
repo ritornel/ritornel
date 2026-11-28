@@ -4348,3 +4348,350 @@ fn a_shutdown_before_release_delivers_both_the_pause_and_the_actual_close() {
     assert_eq!((pause, ended), (mono, mono + 90_000));
     assert_eq!(rig.server.handoff_pause(listen).unwrap(), None);
 }
+
+#[test]
+fn a_file_rewritten_during_a_short_pause_is_refused_on_resume() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    rig.pause();
+    // Stay well below CLOSE_OUTPUT_AFTER_MS (30 s) so the output stays open.
+    rig.wait(5_000);
+    rig.fake.rewrite_loaded();
+    rig.resume();
+    let queue = rig.queue();
+    assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
+    assert_eq!(queue[1].2, None);
+    assert_eq!(rig.fake.loads().last(), Some(&(file(1), 0)));
+    let [listen] = rig.staged().try_into().unwrap();
+    assert_eq!(listen.ended.unwrap().end_reason.as_str(), "error");
+}
+
+#[test]
+fn a_stale_failed_reason_is_cleared_once_the_entry_plays() {
+    let mut rig = Rig::new();
+    rig.fake.broken(file(0), "missing");
+    rig.play(0);
+    // Entry 0 failed and the player moved on to entry 1.
+    assert_eq!(rig.queue()[0].2.as_deref(), Some("missing"));
+    assert_eq!(rig.queue()[1].2, None);
+    // Restore file 0 and jump back to entry 0.
+    rig.fake.track(file(0), ALBUM[0].length_ms.unsigned_abs());
+    let first_entry = rig.queue()[0].0;
+    let request = rig.request("playback.jump");
+    rig.player
+        .jump(request, first_entry, &rig.server, Some(&rig.library))
+        .unwrap();
+    assert_eq!(rig.player.status(), Status::Playing);
+    assert_eq!(rig.queue()[0].2, None);
+    // Persisted in server.db as well.
+    let stored = rig.server.queue().unwrap();
+    assert_eq!(stored[0].failed_reason, None);
+}
+
+#[test]
+fn a_silent_hub_pauses_without_marking_entries_failed_or_tripping_failure_stop() {
+    use crate::Error;
+
+    struct SilentCatalog {
+        listener: Id,
+    }
+    impl super::Catalog for SilentCatalog {
+        fn track(&self, _: Id) -> Result<Option<super::TrackDisplay>, Error> {
+            Ok(None)
+        }
+        fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<super::TrackDisplay>>, Error> {
+            Ok(vec![None; appearances.len()])
+        }
+        fn copies(&self, _: Id, _: Id) -> Result<Vec<super::Copy>, Error> {
+            Err(Error::HubUnreachable("hub did not answer".to_owned()))
+        }
+        fn first_listener(&self) -> Result<Option<Id>, Error> {
+            Ok(Some(self.listener))
+        }
+        fn unknown_appearance(&self, _: &[Id]) -> Result<Option<Id>, Error> {
+            Ok(None)
+        }
+        fn said_again(&self, _: &mut super::TrackDisplay) -> Result<(), Error> {
+            Ok(())
+        }
+        fn release_tracks(&self, _: Id) -> Result<Option<Vec<super::TrackDisplay>>, Error> {
+            Ok(None)
+        }
+    }
+
+    let mut rig = Rig::new();
+    let listener = rig.library.first_listener().unwrap().unwrap();
+    let silent = SilentCatalog { listener };
+    let request = rig.request("playback.play");
+    let what = super::PlayTracks {
+        tracks: rig.tracks.clone(),
+        start: Some(0),
+        context: (ContextKind::Manual, None),
+        actor: None,
+        shuffle: None,
+        known: true,
+    };
+    rig.player
+        .play(request, what, &rig.server, Some(&silent))
+        .unwrap();
+    // Paused on entry 0, NOT stopped after 3 failures and NOT marked no_copy_reachable.
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert_eq!(rig.player.state().current.unwrap().index, 0);
+    assert!(rig.queue().iter().all(|(_, _, reason)| reason.is_none()));
+
+    // Once the catalog answers again, resume plays entry 0 cleanly.
+    rig.resume();
+    assert_eq!(rig.player.status(), Status::Playing);
+    assert_eq!(rig.player.state().current.unwrap().index, 0);
+}
+
+#[test]
+fn fetched_unreachable_pauses_buffering_without_marking_entry_failed() {
+    use crate::Error;
+
+    struct ElsewhereCatalog {
+        listener: Id,
+    }
+    impl super::Catalog for ElsewhereCatalog {
+        fn track(&self, _: Id) -> Result<Option<super::TrackDisplay>, Error> {
+            Ok(None)
+        }
+        fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<super::TrackDisplay>>, Error> {
+            Ok(vec![None; appearances.len()])
+        }
+        fn copies(&self, _: Id, _: Id) -> Result<Vec<super::Copy>, Error> {
+            Ok(vec![super::Copy::elsewhere(
+                Id::from_bytes([1; 16]),
+                1,
+                Id::from_bytes([2; 16]),
+                180_000,
+            )])
+        }
+        fn first_listener(&self) -> Result<Option<Id>, Error> {
+            Ok(Some(self.listener))
+        }
+        fn unknown_appearance(&self, _: &[Id]) -> Result<Option<Id>, Error> {
+            Ok(None)
+        }
+        fn said_again(&self, _: &mut super::TrackDisplay) -> Result<(), Error> {
+            Ok(())
+        }
+        fn release_tracks(&self, _: Id) -> Result<Option<Vec<super::TrackDisplay>>, Error> {
+            Ok(None)
+        }
+    }
+
+    let mut rig = Rig::new();
+    let listener = rig.library.first_listener().unwrap().unwrap();
+    let elsewhere = ElsewhereCatalog { listener };
+    let request = rig.request("playback.play");
+    let what = super::PlayTracks {
+        tracks: rig.tracks.clone(),
+        start: Some(0),
+        context: (ContextKind::Manual, None),
+        actor: None,
+        shuffle: None,
+        known: true,
+    };
+    rig.player
+        .play(request, what, &rig.server, Some(&elsewhere))
+        .unwrap();
+    assert_eq!(rig.player.status(), Status::Buffering);
+    let fetch = rig.player.wanted().unwrap();
+
+    let events = rig
+        .player
+        .fetched_unreachable(fetch, "hub unreachable".to_owned(), &rig.server)
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, super::PlayerEvent::Failed { .. }))
+    );
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert_eq!(rig.player.state().current.unwrap().index, 0);
+    assert!(rig.queue().iter().all(|(_, _, reason)| reason.is_none()));
+}
+
+#[test]
+fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
+    use crate::Error;
+
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(60_000);
+    rig.stop();
+    let [staged] = rig.staged().try_into().unwrap();
+    let listen_id = staged.started.listen_id;
+
+    let first = super::deliver_listens_to(
+        &rig.server,
+        &|_, _| Err(Error::RejectedListen("unknown appearance".to_owned())),
+        &*rig.clock,
+        &|| rig.stamps(),
+        &|| Ok(()),
+        super::MAX_BACKOFF_MS,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(first.quarantined.len(), 1);
+    assert_eq!(first.quarantined[0].0, listen_id);
+    assert_eq!(first.next_due_ms, None);
+
+    // Advancing the clock far into the future still schedules zero retries.
+    rig.wait(3_600_000);
+    let called = std::sync::atomic::AtomicUsize::new(0);
+    let second = super::deliver_listens_to(
+        &rig.server,
+        &|_, _| {
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::Ingested::Stored(1))
+        },
+        &*rig.clock,
+        &|| rig.stamps(),
+        &|| Ok(()),
+        super::MAX_BACKOFF_MS,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(second.delivered.is_empty());
+    assert_eq!(second.next_due_ms, None);
+    let listed = rig.server.outbox_listens(true).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].listen_id, listen_id);
+    assert_eq!(listed[0].status, super::OutboxStatus::Quarantined);
+}
+
+#[test]
+fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_plays_on() {
+    use std::io::Write;
+    use std::path::Path;
+
+    use crate::Error;
+
+    struct DiskCatalog {
+        listener: Id,
+        appearance: Id,
+        copy: super::Copy,
+    }
+    impl super::Catalog for DiskCatalog {
+        fn track(&self, _: Id) -> Result<Option<super::TrackDisplay>, Error> {
+            Ok(None)
+        }
+        fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<super::TrackDisplay>>, Error> {
+            Ok(vec![None; appearances.len()])
+        }
+        fn copies(&self, appearance: Id, _: Id) -> Result<Vec<super::Copy>, Error> {
+            if appearance == self.appearance {
+                Ok(vec![self.copy.clone()])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn first_listener(&self) -> Result<Option<Id>, Error> {
+            Ok(Some(self.listener))
+        }
+        fn unknown_appearance(&self, _: &[Id]) -> Result<Option<Id>, Error> {
+            Ok(None)
+        }
+        fn said_again(&self, _: &mut super::TrackDisplay) -> Result<(), Error> {
+            Ok(())
+        }
+        fn release_tracks(&self, _: Id) -> Result<Option<Vec<super::TrackDisplay>>, Error> {
+            Ok(None)
+        }
+    }
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
+    let other_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/b.flac");
+    let dir = tempfile::Builder::new()
+        .prefix("ritornel-resume-check-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("track.flac");
+    let before = dir.path().join("before.flac");
+    std::fs::copy(&fixture, &path).unwrap();
+    let initial_facts = super::FileFacts::of(&std::fs::metadata(&path).unwrap());
+
+    let mut rig = Rig::new();
+    let listener = rig.library.first_listener().unwrap().unwrap();
+    let appearance = rig.tracks[0];
+    let setup = super::PlayerSetup {
+        server_id: id(1),
+        run: id(2),
+        clock: Arc::clone(&rig.clock) as Arc<dyn Clock>,
+        timekeeper: Arc::clone(&rig.keeper) as Arc<dyn crate::Timekeeper>,
+        entropy: rig.entropy.clone(),
+        checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
+        close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
+        fail_at_position_ms: None,
+        fail_saves_after_ms: None,
+    };
+    let (mut player, _) = super::Player::restore(
+        setup,
+        Box::new(super::OnDemand::new(super::Output::Null { speed: 1 })),
+        &rig.server,
+        Some(&rig.library),
+    )
+    .unwrap();
+    let catalog = DiskCatalog {
+        listener,
+        appearance,
+        copy: super::Copy::fetched(
+            Id::from_bytes([1; 16]),
+            1,
+            Id::from_bytes([2; 16]),
+            500,
+            path.clone(),
+            initial_facts,
+        ),
+    };
+    let req = rig.request("playback.play");
+    player
+        .play(
+            req,
+            super::PlayTracks {
+                tracks: vec![appearance],
+                start: Some(0),
+                context: (ContextKind::Manual, None),
+                actor: None,
+                shuffle: None,
+                known: true,
+            },
+            &rig.server,
+            Some(&catalog),
+        )
+        .unwrap();
+    let req = rig.request("playback.pause");
+    player.pause(req, &rig.server).unwrap();
+
+    // Case 1: Moving the open file aside and placing a different file at its
+    // path leaves the open handle untouched, so a short-pause resume plays on
+    // across every platform (Unix and Windows alike).
+    std::fs::rename(&path, &before).unwrap();
+    std::fs::copy(&other_fixture, &path).unwrap();
+    let req = rig.request("playback.resume");
+    player.resume(req, &rig.server, Some(&catalog)).unwrap();
+    assert_eq!(player.status(), Status::Playing);
+    assert_eq!(player.window(super::Order::Queue, 0, 10).entries[0].2, None);
+
+    // Case 2: Pause again and write to the moved-aside open file itself; the
+    // open-FD `Opened::unchanged()` check catches it and marks `file_changed`.
+    let req = rig.request("playback.pause");
+    player.pause(req, &rig.server).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&before)
+        .and_then(|mut file| file.write_all(b"rewritten-bytes"))
+        .unwrap();
+    let req = rig.request("playback.resume");
+    player.resume(req, &rig.server, Some(&catalog)).unwrap();
+    assert_eq!(
+        player.window(super::Order::Queue, 0, 10).entries[0]
+            .2
+            .as_deref(),
+        Some("file_changed")
+    );
+}

@@ -186,6 +186,36 @@ impl ServerStore {
         Self::open_at(Location::File(path.to_owned()), clock, entropy)
     }
 
+    /// Opens an existing `server.db` at `path` only if it is already at the
+    /// current schema version. Never creates a missing file or applies
+    /// migrations (so local maintenance commands never migrate without the
+    /// server's pre-migration backup).
+    pub fn open_existing(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<Self, Error> {
+        let meta = std::fs::metadata(path).map_err(Error::Io)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(Error::Invalid("server.db is missing or empty"));
+        }
+        sqlite::assert_version()?;
+        let location = Location::File(path.to_owned());
+        let ro = location.open(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let migrated = migrate::verify(&ro, migrate::SERVER)?;
+        drop(ro);
+        let writer = Writer::start(&location, "server.db writer")?;
+        let reader = Reader::open(&location)?;
+        Ok(Self {
+            writer,
+            reader,
+            clock,
+            entropy,
+            migrated,
+            cancels: Arc::default(),
+        })
+    }
+
     /// Opens a new, empty database in memory, for tests.
     pub fn open_in_memory(clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) -> Result<Self, Error> {
         Self::open_at(Location::memory(), clock, entropy)
@@ -312,10 +342,30 @@ impl ServerStore {
     /// and returns the identity as it now is: `None` if the server has none
     /// yet. This is the server's own claim. The library's hub pointer is
     /// what decides, and it is written first, in `library.db`.
+    ///
+    /// Refuses if the server is already a satellite, holds a hub link, or
+    /// already claims a different library. Re-claiming the same library as
+    /// hub is idempotent.
     pub fn claim_library(&self, library_id: Id) -> Result<Option<ServerIdentity>, Error> {
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(identity) = read_identity(&transaction)? else {
+                return Ok(None);
+            };
+            if identity.role == Role::Hub && identity.library_id == Some(library_id) {
+                return Ok(Some(identity));
+            }
+            let has_hub_link: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_link WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )?;
+            if identity.role != Role::Unassigned || has_hub_link {
+                return Err(Error::Invalid(
+                    "this server already holds a library or is linked to a hub",
+                ));
+            }
             transaction.execute(
                 "UPDATE server_identity SET role = 'hub', library_id = ?1 WHERE id = 1",
                 [library_id.as_bytes()],
@@ -888,6 +938,36 @@ mod tests {
         assert!(store.is_local_credential(&token.unwrap()).unwrap());
         // Claiming it again is the same claim.
         assert_eq!(store.claim_library(library).unwrap(), Some(claimed));
+
+        // Claiming a different library on an existing hub is refused.
+        let other = Id::from_bytes([0x2c; 16]);
+        assert!(matches!(store.claim_library(other), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn claiming_a_library_is_refused_on_a_linked_satellite() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        store.ensure_identity("kitchen").unwrap();
+        let hub = Id::from_bytes([0x31; 16]);
+        let library = Id::from_bytes([0x32; 16]);
+        store
+            .link_to_hub(&crate::HubLink {
+                hub,
+                hub_public_key: [0x44; 32],
+                hub_name: "desk".to_owned(),
+                library_id: library,
+                hub_epoch: 1,
+                routes: vec!["127.0.0.1:4747".to_owned()],
+                token: SessionToken::new("a".repeat(64)),
+                linked_at_ms: T0,
+            })
+            .unwrap();
+        assert_eq!(store.identity().unwrap().unwrap().role, Role::Satellite);
+        assert!(matches!(
+            store.claim_library(Id::from_bytes([0x33; 16])),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(store.identity().unwrap().unwrap().role, Role::Satellite);
     }
 
     #[test]

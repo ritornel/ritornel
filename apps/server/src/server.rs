@@ -802,7 +802,7 @@ mod tests {
             let invite = h
                 .call_raw(
                     "link.invite",
-                    json!({"routes":[hub.endpoint().to_string()]}),
+                    json!({"routes":[hub.endpoint().to_string()], "role": "personal"}),
                 )
                 .await
                 .unwrap();
