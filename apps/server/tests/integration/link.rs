@@ -1563,6 +1563,7 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
             .call::<LinkPing>(&LinkPingParams {
                 playing: true,
                 player: None,
+                audio_problem: None,
             })
             .await
             .unwrap();
@@ -1570,6 +1571,7 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
             .call::<LinkPing>(&LinkPingParams {
                 playing: true,
                 player: None,
+                audio_problem: None,
             })
             .await
             .unwrap_err();
@@ -4032,6 +4034,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .call::<LinkPing>(&LinkPingParams {
                 playing: false,
                 player: None,
+                audio_problem: None,
             })
             .await
             .unwrap();

@@ -1519,6 +1519,8 @@ mod tests {
                     backup: None,
                     record: None,
                     hub: None,
+                    advertised_routes: None,
+                    audio_problem: None,
                 }
             }
 

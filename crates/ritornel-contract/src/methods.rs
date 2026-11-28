@@ -758,6 +758,19 @@ methods! {
     /// `library.revisions`: paged `library_revision` write log, newest first.
     LibraryRevisions: "library.revisions", Query, needs: [StatusRead],
     LibraryRevisionsParams => LibraryRevisionsPage;
+
+    /// `inspect.runtime`: on-demand process, audio pipeline, satellite link,
+    /// and outbox telemetry. Routable to a linked satellite through the hub
+    /// via `serverId`.
+    InspectRuntime: "inspect.runtime", Query, needs: [StatusRead, ServerManage],
+    InspectRuntimeParams => RuntimeSnapshot;
+
+    /// `server.logs`: bounded tail of structured JSONL log entries in
+    /// chronological order. Routable to a linked satellite through the hub
+    /// via `serverId`. Requires `folders:manage` because log lines can carry
+    /// host paths.
+    ServerLogsCall: "server.logs", Query, needs: [StatusRead, ServerManage, FoldersManage],
+    ServerLogsParams => ServerLogs;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -885,7 +898,9 @@ mod tests {
                 "inspect.entity",
                 "inspect.play",
                 "inspect.conflicts",
-                "library.revisions"
+                "library.revisions",
+                "inspect.runtime",
+                "server.logs"
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

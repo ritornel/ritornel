@@ -107,6 +107,42 @@ pub(crate) fn ran_on(said: &[Event]) -> bool {
     })
 }
 
+/// Live output pipeline metrics when an audio output is currently open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputRuntime {
+    /// Device or output name.
+    pub name: String,
+    /// Output sample rate in Hz.
+    pub sample_rate_hz: u32,
+    /// Output channel count.
+    pub channels: u32,
+    /// Whether the active decoder is resampling to match the output rate.
+    pub resampling: bool,
+    /// Ring buffer capacity between decoder and callback, in frames.
+    pub ring_capacity_frames: u64,
+    /// Current frames buffered in the ring.
+    pub ring_fill_frames: u64,
+}
+
+/// Unreported glitch deltas currently sitting on an open audio output (before
+/// the next periodic diagnostics flush), read in memory without mutating
+/// renderer state or emitting log lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingAudioGlitches {
+    /// Unreported ring underruns on the active output.
+    pub underruns: u64,
+    /// Unreported silence frames substituted during underruns.
+    pub underrun_frames: u64,
+    /// Unreported late audio callbacks.
+    pub late_callbacks: u64,
+    /// Unreported backend stream errors.
+    pub stream_errors: u64,
+    /// Unreported bad packets skipped by the decoder.
+    pub bad_packets: u64,
+    /// Unreported callback events dropped because the event ring filled.
+    pub dropped_callback_events: u64,
+}
+
 /// How far the span in hand has played: for the position, and for a
 /// listen saved while it plays. Its count is final only in its `Ended`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -257,6 +293,18 @@ pub trait Renderer: Debug + Send {
     /// rewritten during a short pause is not played under a stale identity.
     fn check_unchanged(&self, _of: u64) -> Result<(), RenderError> {
         Ok(())
+    }
+
+    /// Live output pipeline specification and ring buffer fill when the output
+    /// is currently open.
+    fn output_runtime(&self) -> Option<OutputRuntime> {
+        None
+    }
+
+    /// Reads unreported glitch deltas on an open output purely in memory,
+    /// without mutating renderer state or emitting log lines.
+    fn pending_glitches(&self) -> PendingAudioGlitches {
+        PendingAudioGlitches::default()
     }
 }
 

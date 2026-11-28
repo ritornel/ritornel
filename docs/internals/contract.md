@@ -209,13 +209,20 @@ Developer tools inspect `library.db` and `server.db` through six read-only RPCs 
 - **`inspect.conflicts`** (`status:read`, `library:read`): pages `history_ingest_conflict`, stuck/refused/unknown `history_delivery` rows, and waiting `outbox` items (`lastError` omitted without `folders:manage`). On a satellite, forwarded to the hub (inspect a satellite's own `outbox` via `inspect.table` on `db: "server"`).
 - **`library.revisions`** (`status:read`): pages the `library_revision` write log newest first. On a satellite, forwarded to the hub.
 
+## Runtime and log diagnostics
+
+Two separate read-only RPCs report live process/pipeline diagnostics and bounded log tails (`apps/server/src/dispatch/inspect.rs`, `apps/server/src/logs.rs`):
+
+- **`inspect.runtime`** (`status:read`, `server:manage`): returns an on-demand runtime snapshot (`RuntimeSnapshot` in `crates/ritornel-contract/src/inspect.rs`) with monotonic process uptime, version, contract version, outbox depths (`pending`, `ready`, `quarantined`), bounded data-directory storage breakdown (`StorageStatus`: `availableBytes`, `totalBytes`, `libraryDbBytes`, `serverDbBytes`, `cacheBytes`, `localBackupsBytes` covering `<data-dir>/backups` only, `logsBytes`, and `truncated`), local audio pipeline counters, active output spec, and output problem when the server has a player, and satellite link/master-pull metrics when linked to a hub. On a hub, `serverId` routes the snapshot to a connected satellite over its presence socket. Refused from satellite link sessions.
+- **`server.logs`** (`status:read`, `server:manage`, `folders:manage`): returns a bounded chronological tail of structured JSONL log entries (`ServerLogs` in `crates/ritornel-contract/src/server.rs`, default `limit` 100, max 500, optional `minLevel` and `sinceMs`, bounded disk scan, per-entry size cap, and payload caps). Requires `folders:manage` because log lines can carry host filesystem paths. On a hub, `serverId` routes the read to a connected satellite over its presence socket. Refused from satellite link sessions.
+
 ## Method summary
 
 The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (see `contract/contract.ts` for exact field types):
 
 | Area | Methods |
 |---|---|
-| Session & server | `server.hello`, `server.status`, `servers.list`, `players.list`, `events.subscribe`, `events.unsubscribe`, `server.backup`, `record.dismiss`, `server.settings`, `server.setSettings` |
+| Session & server | `server.hello`, `server.status`, `server.logs`, `servers.list`, `players.list`, `events.subscribe`, `events.unsubscribe`, `server.backup`, `record.dismiss`, `server.settings`, `server.setSettings` |
 | Transcoding | `transcode.start`, `transcode.prune` |
 | Linking | `link.invite`, `link.join`, `link.unlink`, `link.rotate`, `link.status`, `link.tracks`, `link.copies`, `link.listen`, `link.event`, `link.ping`, `link.renew`, `link.confirm`, `link.handoff` |
 | Library & sources | `library.create`, `sources.list`, `sources.add`, `sources.tracks`, `scan.start`, `library.stats`, `library.setWatching`, `library.settings`, `library.setSettings`, `artists.importPictures`, `artists.pictureFolders` |
@@ -225,7 +232,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.track`, `history.stream`, `history.rebuild`, `history.zones`, `history.setZones`, `history.export`, `ratings.set` |
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
 | Imports | `imports.stage`, `imports.dryRun`, `imports.apply`, `imports.undo`, `imports.get`, `imports.list` |
-| Inspection | `inspect.db`, `inspect.table`, `inspect.entity`, `inspect.play`, `inspect.conflicts`, `library.revisions` |
+| Inspection | `inspect.db`, `inspect.table`, `inspect.entity`, `inspect.play`, `inspect.conflicts`, `inspect.runtime`, `library.revisions` |
 
 ## Decisions
 

@@ -309,6 +309,7 @@ impl Server {
         } else {
             false
         };
+        let audio_telemetry = Arc::new(playback::AudioTelemetry::default());
         let player = playback::restore(
             &store,
             library.as_ref(),
@@ -317,6 +318,7 @@ impl Server {
             boot_id,
             &clock,
             &entropy,
+            Arc::clone(&audio_telemetry),
         )?;
         // Drain local staged/outbox listens into a restored library before
         // background workers start so Last.fm restore reconciliation sees them.
@@ -337,6 +339,7 @@ impl Server {
         let core = Arc::new(Core::new(
             stores, &identity, dir, verifier, clock, entropy, bounds,
         )?);
+        core.set_audio_telemetry(audio_telemetry);
         if let Some(player) = player {
             core.set_player(player);
         }

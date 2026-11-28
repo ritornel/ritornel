@@ -85,15 +85,17 @@ pub(super) fn classify_on_satellite(method: &str) -> Option<Route> {
     Some(match method {
         // The satellite's own: its session, status, settings, backups,
         // player, queue and link.
-        "server.hello" | "server.status" | "servers.list" | "players.list" | "events.subscribe"
-        | "events.unsubscribe" | "media.token" | "server.backup" | "server.settings"
-        | "server.setSettings" | "inspect.db" | "inspect.table" | "playback.get"
-        | "playback.play" | "playback.pause" | "playback.resume" | "playback.stop"
-        | "playback.seek" | "playback.skip" | "playback.jump" | "playback.set" | "queue.window"
-        | "queue.add" | "queue.remove" | "queue.move" | "queue.clear" | "link.invite"
-        | "link.join" | "link.unlink" | "link.rotate" | "link.status" | "link.tracks"
-        | "link.copies" | "link.listen" | "link.event" | "link.handoff" | "link.ping"
-        | "link.renew" | "link.confirm" => Route::Here,
+        "server.hello" | "server.status" | "server.logs" | "servers.list" | "players.list"
+        | "events.subscribe" | "events.unsubscribe" | "media.token" | "server.backup"
+        | "server.settings" | "server.setSettings" | "inspect.db" | "inspect.table"
+        | "inspect.runtime" | "playback.get" | "playback.play" | "playback.pause"
+        | "playback.resume" | "playback.stop" | "playback.seek" | "playback.skip"
+        | "playback.jump" | "playback.set" | "queue.window" | "queue.add" | "queue.remove"
+        | "queue.move" | "queue.clear" | "link.invite" | "link.join" | "link.unlink"
+        | "link.rotate" | "link.status" | "link.tracks" | "link.copies" | "link.listen"
+        | "link.event" | "link.handoff" | "link.ping" | "link.renew" | "link.confirm" => {
+            Route::Here
+        }
         // The hub's library: read, changed and scanned there.
         "sources.list"
         | "scan.start"
@@ -1347,6 +1349,7 @@ impl Core {
         if let Some(summary) = params.player {
             self.player_reported(peer, session, summary)?;
         }
+        self.peer_pinged(peer, session, params.audio_problem);
         Ok(LinkPinged {
             kept_awake: self.linked_server_pinged(peer, params.playing),
         })
@@ -1537,12 +1540,19 @@ impl Core {
             // again, holds more than one, and is listed with the first.
             .filter(|session| self.link_sessions.is_current(session.peer, session.session))
             .filter(|session| listed.insert(session.peer))
-            .map(|session| SatelliteStatus {
-                server_id: session.peer,
-                name: session.label,
-                linked_at_ms: session.created_at_ms,
-                permissions: session.permissions.to_vec(),
-                token_role: session.permissions.exact_role(session.role),
+            .map(|session| {
+                let health = self.peer_health(session.peer);
+                SatelliteStatus {
+                    server_id: session.peer,
+                    name: session.label,
+                    linked_at_ms: session.created_at_ms,
+                    permissions: session.permissions.to_vec(),
+                    token_role: session.permissions.exact_role(session.role),
+                    reachable: health.reachable,
+                    last_seen_at_ms: health.last_seen_at_ms,
+                    version: health.version,
+                    audio_problem: health.audio_problem,
+                }
             })
             .collect();
         let (awake, kept_awake) = self.awake();
@@ -1620,6 +1630,7 @@ mod tests {
             // The hub hands a queue off to a satellite, never the other way.
             ("link.handoff", json!({})),
             ("server.status", json!({})),
+            ("server.logs", json!({})),
             ("server.settings", json!({})),
             ("server.setSettings", json!({})),
             ("server.backup", json!({})),
@@ -1627,6 +1638,7 @@ mod tests {
             ("media.token", json!({})),
             ("inspect.db", json!({})),
             ("inspect.table", json!({})),
+            ("inspect.runtime", json!({})),
             ("transcode.start", json!({})),
             ("lastfm.signInStart", json!({})),
             ("sources.add", json!({})),

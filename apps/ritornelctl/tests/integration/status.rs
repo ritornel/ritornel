@@ -116,6 +116,7 @@ fn status_prints_what_the_running_server_reports_and_fails_once_it_has_stopped()
     assert!(transcode["workers"]["value"].as_u64().unwrap() >= 1);
     assert!(transcode["encoders"].is_array());
     assert!(transcode["profiles"]["value"]["mp3-v0"].is_object());
+    assert!(json.get("storage").is_none());
     let free = json["freeDisk"]["dataBytes"].as_u64().unwrap();
     assert!(free > 0);
     assert_eq!(
@@ -491,6 +492,71 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
         json!({ "value": "Kitchen Speakers", "setBy": "default" })
     );
     assert_eq!(shown["cacheBytes"]["setBy"], "file");
+    let stopped = server.end("TERM");
+    assert_eq!(stopped.code, Some(0), "{stopped:?}");
+}
+
+#[test]
+fn inspect_runtime_and_logs_report_from_the_running_server() {
+    let scratch = scratch();
+    let data_dir = scratch.data_dir();
+    let dir = data_dir.to_str().unwrap();
+    let server = start(&data_dir);
+
+    let rt_text = run(ritornelctl(&["inspect", "runtime", "--data-dir", dir]));
+    assert_eq!((rt_text.code, rt_text.stderr.as_str()), (Some(0), ""));
+    assert!(
+        rt_text.stdout.contains(&server.server_id),
+        "{}",
+        rt_text.stdout
+    );
+    assert!(rt_text.stdout.contains("Role"), "{}", rt_text.stdout);
+    assert!(rt_text.stdout.contains("Outbox"), "{}", rt_text.stdout);
+    assert!(rt_text.stdout.contains("Storage"), "{}", rt_text.stdout);
+
+    let rt_json = run(ritornelctl(&[
+        "inspect",
+        "runtime",
+        "--data-dir",
+        dir,
+        "--json",
+    ]));
+    assert_eq!((rt_json.code, rt_json.stderr.as_str()), (Some(0), ""));
+    let snap: Value = serde_json::from_str(&rt_json.stdout).unwrap();
+    assert_eq!(snap["serverId"], server.server_id.as_str());
+    assert_eq!(
+        snap["contractVersion"],
+        ritornel_client::contract::CONTRACT_VERSION
+    );
+    assert_eq!(snap["outbox"]["quarantined"], 0);
+    assert!(snap["storage"]["availableBytes"].as_u64().unwrap() > 0);
+    assert!(
+        snap["storage"]["totalBytes"].as_u64().unwrap()
+            >= snap["storage"]["availableBytes"].as_u64().unwrap()
+    );
+    assert!(snap["storage"]["serverDbBytes"].as_u64().unwrap() > 0);
+    assert!(snap["storage"].get("libraryDbBytes").is_none());
+    assert_eq!(snap["storage"]["truncated"], false);
+
+    let logs_json = run(ritornelctl(&[
+        "logs",
+        "--data-dir",
+        dir,
+        "--limit",
+        "20",
+        "--level",
+        "info",
+        "--json",
+    ]));
+    assert_eq!((logs_json.code, logs_json.stderr.as_str()), (Some(0), ""));
+    let tail: Value = serde_json::from_str(&logs_json.stdout).unwrap();
+    assert_eq!(tail["serverId"], server.server_id.as_str());
+    assert!(!tail["entries"].as_array().unwrap().is_empty());
+
+    let logs_text = run(ritornelctl(&["logs", "--data-dir", dir, "--limit", "5"]));
+    assert_eq!((logs_text.code, logs_text.stderr.as_str()), (Some(0), ""));
+    assert!(!logs_text.stdout.is_empty());
+
     let stopped = server.end("TERM");
     assert_eq!(stopped.code, Some(0), "{stopped:?}");
 }

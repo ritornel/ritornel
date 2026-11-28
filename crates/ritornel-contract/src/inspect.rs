@@ -918,3 +918,203 @@ pub struct LibraryRevisionsPage {
     /// Revision log entries, newest first (`rev DESC`).
     pub revisions: Vec<LibraryRevisionEntry>,
 }
+
+/// The params of `inspect.runtime`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct InspectRuntimeParams {
+    /// Target satellite server ID when asking a hub to inspect a linked
+    /// satellite. Omitting it (or naming this server) inspects this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub server_id: Option<Id>,
+}
+
+/// Outbox row counts by delivery readiness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxDepths {
+    /// Non-quarantined outbox rows awaiting delivery (both ready and backed off).
+    pub pending: u64,
+    /// Non-quarantined outbox rows currently due (`next_attempt_at_ms <= now`).
+    pub ready: u64,
+    /// Permanently rejected outbox rows quarantined until retried or discarded.
+    pub quarantined: u64,
+}
+
+/// A since-boot diagnostic counter with the Unix millisecond timestamp when it
+/// was last incremented.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCounter {
+    /// Cumulative count since this server process started.
+    pub count: u64,
+    /// Unix millisecond timestamp when this counter was last seen incrementing.
+    /// Left out while `count == 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_seen_at_ms: Option<i64>,
+}
+
+/// Bounded disk-room and data-directory storage breakdown on
+/// `inspect.runtime`. Only inspects the server's own data directory paths,
+/// never music roots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStatus {
+    /// Bytes available to this server on the data directory's filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub available_bytes: Option<u64>,
+    /// Total capacity in bytes of the data directory's filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub total_bytes: Option<u64>,
+    /// Bytes used by `library.db` (including `-wal` and `-shm`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub library_db_bytes: Option<u64>,
+    /// Bytes used by `server.db` (including `-wal` and `-shm`).
+    pub server_db_bytes: u64,
+    /// Bytes used under `<data-dir>/cache/`.
+    pub cache_bytes: u64,
+    /// Bytes used under `<data-dir>/backups/` (local pre-migration fallback
+    /// backups only; does not inspect an external `backup_dir`).
+    pub local_backups_bytes: u64,
+    /// Bytes used under `<data-dir>/logs/`.
+    pub logs_bytes: u64,
+    /// Whether any subdirectory walk hit its entry or depth bound or
+    /// encountered unreadable directories or entries before visiting every
+    /// file.
+    pub truncated: bool,
+}
+
+/// Live audio output specification and ring fill when an output is open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveOutputRuntime {
+    /// Output name (`default`, `null`, or the hardware device name).
+    pub name: String,
+    /// Output sample rate in Hz.
+    pub sample_rate_hz: u32,
+    /// Output channel count.
+    pub channels: u32,
+    /// Whether the active decoder is resampling to match the output rate.
+    pub resampling: bool,
+    /// Ring buffer capacity between decoder and callback, in frames.
+    pub ring_capacity_frames: u64,
+    /// Current frames buffered in the ring.
+    pub ring_fill_frames: u64,
+}
+
+/// Audio pipeline since-boot diagnostic counters and active output state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AudioRuntime {
+    /// Ring buffer underrun callbacks since boot.
+    pub underruns: RuntimeCounter,
+    /// Missing frames filled with silence during underruns since boot.
+    pub underrun_frames: RuntimeCounter,
+    /// Audio callbacks arriving past their expected deadline since boot.
+    pub late_callbacks: RuntimeCounter,
+    /// Backend audio stream errors reported since boot.
+    pub stream_errors: RuntimeCounter,
+    /// Corrupt packets skipped by the decoder since boot.
+    pub bad_packets: RuntimeCounter,
+    /// Callback-to-control events dropped because the event ring was full.
+    pub dropped_callback_events: RuntimeCounter,
+    /// Active output specification and ring fill when open. Left out while the
+    /// output is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub output: Option<ActiveOutputRuntime>,
+    /// Active output failure, when the output could not be opened or went away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub problem: Option<crate::OutputProblem>,
+}
+
+/// One completed master audio pull's size and transfer duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct MasterPullSample {
+    /// Bytes transferred from the hub.
+    pub bytes: u64,
+    /// Transfer duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Satellite uplink and master-pull telemetry (`inspect.runtime`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRuntime {
+    /// Most recently completed master pull from the hub, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_pull: Option<MasterPullSample>,
+    /// Slowest master pull from the hub since boot (by duration, breaking ties
+    /// by bytes), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub worst_pull: Option<MasterPullSample>,
+    /// Number of times a master was served from the local audio cache without
+    /// pulling over the network.
+    pub cache_hits: u64,
+    /// Number of times a master was missing from the local audio cache and had
+    /// to be pulled from the hub.
+    pub cache_misses: u64,
+    /// Number of cached master files currently in `cache/audio/`.
+    pub cached_entries: u64,
+    /// Total bytes of cached master files currently in `cache/audio/`.
+    pub cached_bytes: u64,
+    /// Number of times this satellite reconnected to its hub after an outage.
+    pub reconnects: u64,
+    /// Round-trip time of the most recent hub presence ping (`link.ping`) in
+    /// milliseconds, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_rtt_ms: Option<u64>,
+}
+
+/// On-demand runtime, storage, audio pipeline, link, and outbox telemetry
+/// (`inspect.runtime`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSnapshot {
+    /// Server ID of the server that produced this snapshot.
+    pub server_id: Id,
+    /// Display name of the server that produced this snapshot.
+    pub name: String,
+    /// Role of the server (`unassigned`, `hub`, `satellite`).
+    pub role: crate::ServerRole,
+    /// When this server process started, in Unix milliseconds.
+    pub started_at_ms: i64,
+    /// Monotonic milliseconds elapsed since this server process started.
+    pub uptime_ms: u64,
+    /// Server build display version.
+    pub version: String,
+    /// Contract version spoken by this server.
+    pub contract_version: u32,
+    /// Outbox depths for listen delivery on this server.
+    pub outbox: OutboxDepths,
+    /// Bounded disk-room and data-directory storage breakdown.
+    pub storage: StorageStatus,
+    /// Audio pipeline telemetry. Left out on servers with no audio output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub audio: Option<AudioRuntime>,
+    /// Satellite uplink and master-pull telemetry. Left out on hubs and
+    /// unassigned servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub link: Option<LinkRuntime>,
+}

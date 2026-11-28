@@ -188,6 +188,10 @@ pub(crate) struct Shared {
     late_callbacks: AtomicU64,
     last_callback_gap_ns: AtomicU64,
     dropped_events: AtomicU64,
+    /// Capacity of the active decode-to-callback ring in frames (0 when empty).
+    ring_capacity_frames: AtomicU64,
+    /// Approximate frames buffered in the active ring as last observed by the callback.
+    ring_fill_frames: AtomicU64,
     /// Errors the output's stream reported.
     pub(crate) stream_errors: AtomicU64,
     /// Whether the stream reported an error it cannot go on from: its
@@ -252,6 +256,19 @@ impl Shared {
             last_callback_gap_ns: self.last_callback_gap_ns.load(Ordering::SeqCst),
             dropped_events: self.dropped_events.load(Ordering::Relaxed),
         })
+    }
+
+    pub(super) fn ring_frames(&self) -> (u64, u64) {
+        (
+            self.ring_capacity_frames.load(Ordering::Relaxed),
+            self.ring_fill_frames.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(super) fn set_ring_frames(&self, capacity_frames: u64, fill_frames: u64) {
+        self.ring_capacity_frames
+            .store(capacity_frames, Ordering::Relaxed);
+        self.ring_fill_frames.store(fill_frames, Ordering::Relaxed);
     }
 
     fn snapshot<T>(&self, read: impl Fn() -> T) -> T {
@@ -618,6 +635,13 @@ impl Callback {
                 .is_some_and(|feed| !feed.ring.is_abandoned());
         let missing = if starved { requested - written } else { 0 };
         let late = late && (written > 0 || starved);
+        let (ring_capacity, ring_fill) = self.feed.as_ref().map_or((0, 0), |feed| {
+            (
+                (feed.ring.buffer().capacity() / self.channels) as u64,
+                (feed.ring.slots() / self.channels) as u64,
+            )
+        });
+        self.shared.set_ring_frames(ring_capacity, ring_fill);
         self.shared.publish(
             self.span,
             self.consumed,
@@ -964,14 +988,14 @@ mod tests {
 
     #[test]
     fn polling_reports_deltas_and_flushes_pending_glitches_at_close() {
-        use super::super::{AudioDiagnostic, AudioRenderer, Output};
+        use super::super::{AudioDiagnostic, AudioRenderer, Output, Report};
         use std::cell::RefCell;
         use std::time::Duration;
         thread_local! { static REPORTS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) }; }
         let mut output = AudioRenderer::open(Output::Null { speed: 1 }).unwrap();
         let mut rig = Rig::new(1);
         output.shared = Arc::clone(&rig.shared);
-        output.report = |report| {
+        output.report = Report::new(|report| {
             if let AudioDiagnostic::Callback {
                 delta: glitches, ..
             } = report
@@ -980,7 +1004,7 @@ mod tests {
                     reports.push((glitches.underruns, glitches.underrun_frames))
                 });
             }
-        };
+        });
         let (ring, _producer) = feed(&[0.5], &[]);
         rig.install(7, ring, false);
         rig.send(Message::Play);

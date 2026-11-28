@@ -68,6 +68,15 @@ fn render(status: &ServerStatus) -> String {
         None => lines.push(("Library", "none".to_owned())),
     }
     lines.push(("Free disk, data", free));
+    if let Some(routes) = &status.advertised_routes
+        && !routes.is_empty()
+    {
+        let escaped: Vec<String> = routes.iter().map(|r| server::safe_text(r)).collect();
+        lines.push(("Advertised routes", escaped.join(", ")));
+    }
+    if let Some(problem) = &status.audio_problem {
+        lines.push(("Audio problem", server::safe_text(problem)));
+    }
     if let Some(log_path) = &status.log_path {
         lines.push(("Log path", log_path.clone()));
     }
@@ -257,6 +266,8 @@ mod tests {
             backup: None,
             record: None,
             hub: None,
+            advertised_routes: None,
+            audio_problem: None,
         }
     }
 

@@ -189,6 +189,8 @@ export const METHODS = {
   "inspect.play": { kind: "query", needs: ["library:read"], linkOnly: false },
   "inspect.conflicts": { kind: "query", needs: ["status:read", "library:read"], linkOnly: false },
   "library.revisions": { kind: "query", needs: ["status:read"], linkOnly: false },
+  "inspect.runtime": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false },
+  "server.logs": { kind: "query", needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false },
 } as const;
 
 /** Every topic a client can subscribe to. */
@@ -306,6 +308,8 @@ export type MethodMap = {
   "inspect.play": { params: InspectPlayParams; result: PlayProvenance };
   "inspect.conflicts": { params: InspectConflictsParams; result: ConflictsReport };
   "library.revisions": { params: LibraryRevisionsParams; result: LibraryRevisionsPage };
+  "inspect.runtime": { params: InspectRuntimeParams; result: RuntimeSnapshot };
+  "server.logs": { params: ServerLogsParams; result: ServerLogs };
 };
 
 /** The name of a method. */
@@ -357,6 +361,36 @@ export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: 
 
 /** A frame a server sends a client. */
 export type ServerFrame = ResponseFrame | EventFrame;
+
+/**
+ * Live audio output specification and ring fill when an output is open.
+ */
+export type ActiveOutputRuntime = {
+  /**
+   * Output name (`default`, `null`, or the hardware device name).
+   */
+  name: string,
+  /**
+   * Output sample rate in Hz.
+   */
+  sampleRateHz: number,
+  /**
+   * Output channel count.
+   */
+  channels: number,
+  /**
+   * Whether the active decoder is resampling to match the output rate.
+   */
+  resampling: boolean,
+  /**
+   * Ring buffer capacity between decoder and callback, in frames.
+   */
+  ringCapacityFrames: number,
+  /**
+   * Current frames buffered in the ring.
+   */
+  ringFillFrames: number,
+};
 
 /**
  * The params of `album.get`.
@@ -992,6 +1026,45 @@ export type ArtistRow = {
    * Whether `artId` is their portrait, not a cover.
    */
   portrait: boolean,
+};
+
+/**
+ * Audio pipeline since-boot diagnostic counters and active output state.
+ */
+export type AudioRuntime = {
+  /**
+   * Ring buffer underrun callbacks since boot.
+   */
+  underruns: RuntimeCounter,
+  /**
+   * Missing frames filled with silence during underruns since boot.
+   */
+  underrunFrames: RuntimeCounter,
+  /**
+   * Audio callbacks arriving past their expected deadline since boot.
+   */
+  lateCallbacks: RuntimeCounter,
+  /**
+   * Backend audio stream errors reported since boot.
+   */
+  streamErrors: RuntimeCounter,
+  /**
+   * Corrupt packets skipped by the decoder since boot.
+   */
+  badPackets: RuntimeCounter,
+  /**
+   * Callback-to-control events dropped because the event ring was full.
+   */
+  droppedCallbackEvents: RuntimeCounter,
+  /**
+   * Active output specification and ring fill when open. Left out while the
+   * output is closed.
+   */
+  output?: ActiveOutputRuntime,
+  /**
+   * Active output failure, when the output could not be opened or went away.
+   */
+  problem?: OutputProblem,
 };
 
 /**
@@ -3193,6 +3266,17 @@ export type InspectPlayParams = {
 };
 
 /**
+ * The params of `inspect.runtime`.
+ */
+export type InspectRuntimeParams = {
+  /**
+   * Target satellite server ID when asking a hub to inspect a linked
+   * satellite. Omitting it (or naming this server) inspects this server.
+   */
+  serverId?: string,
+};
+
+/**
  * The params of `inspect.table`: paged read of one allowlisted table.
  */
 export type InspectTableParams = {
@@ -4764,6 +4848,10 @@ export type LinkPingParams = {
    * Current playback status, track title and output, from the presence connection alone.
    */
   player?: PlayerSummary,
+  /**
+   * Coarse output or audio glitch note on this satellite, when present.
+   */
+  audioProblem?: string,
 };
 
 /**
@@ -4861,6 +4949,48 @@ export type LinkRotateParams = {
    * The command's ID, made by the client.
    */
   idempotencyKey: string,
+};
+
+/**
+ * Satellite uplink and master-pull telemetry (`inspect.runtime`).
+ */
+export type LinkRuntime = {
+  /**
+   * Most recently completed master pull from the hub, if any.
+   */
+  lastPull?: MasterPullSample,
+  /**
+   * Slowest master pull from the hub since boot (by duration, breaking ties
+   * by bytes), if any.
+   */
+  worstPull?: MasterPullSample,
+  /**
+   * Number of times a master was served from the local audio cache without
+   * pulling over the network.
+   */
+  cacheHits: number,
+  /**
+   * Number of times a master was missing from the local audio cache and had
+   * to be pulled from the hub.
+   */
+  cacheMisses: number,
+  /**
+   * Number of cached master files currently in `cache/audio/`.
+   */
+  cachedEntries: number,
+  /**
+   * Total bytes of cached master files currently in `cache/audio/`.
+   */
+  cachedBytes: number,
+  /**
+   * Number of times this satellite reconnected to its hub after an outage.
+   */
+  reconnects: number,
+  /**
+   * Round-trip time of the most recent hub presence ping (`link.ping`) in
+   * milliseconds, when measured.
+   */
+  lastRttMs?: number,
 };
 
 /**
@@ -5161,6 +5291,40 @@ export type ListenOn = {
 export type ListenTaken = "stored" | "duplicate" | "conflict";
 
 /**
+ * One structured JSONL log entry returned by `server.logs`.
+ */
+export type LogEntry = {
+  /**
+   * Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).
+   */
+  ts: string,
+  /**
+   * Entry timestamp as Unix milliseconds.
+   */
+  tsMs: number,
+  /**
+   * Severity level.
+   */
+  level: LogLevel,
+  /**
+   * Server run boot ID, when present on the line.
+   */
+  bootId?: string,
+  /**
+   * Rust logging target, when present on the line.
+   */
+  target?: string,
+  /**
+   * Human-readable log message.
+   */
+  message: string,
+  /**
+   * Additional structured fields carried on the log line.
+   */
+  fields: { [key in string]: JsonValue },
+};
+
+/**
  * The least severe level the server logs.
  */
 export type LogLevel = "error" | "warn" | "info" | "debug" | "trace";
@@ -5219,6 +5383,20 @@ export type LookupParams = {
    * Ask again about a disc that has a reply already.
    */
   again: boolean,
+};
+
+/**
+ * One completed master audio pull's size and transfer duration.
+ */
+export type MasterPullSample = {
+  /**
+   * Bytes transferred from the hub.
+   */
+  bytes: number,
+  /**
+   * Transfer duration in milliseconds.
+   */
+  durationMs: number,
 };
 
 /**
@@ -5327,6 +5505,24 @@ export type OnThisDayParams = {
    * The day, as `MM-DD`. The default is today, where the server is.
    */
   day?: string,
+};
+
+/**
+ * Outbox row counts by delivery readiness.
+ */
+export type OutboxDepths = {
+  /**
+   * Non-quarantined outbox rows awaiting delivery (both ready and backed off).
+   */
+  pending: number,
+  /**
+   * Non-quarantined outbox rows currently due (`next_attempt_at_ms <= now`).
+   */
+  ready: number,
+  /**
+   * Permanently rejected outbox rows quarantined until retried or discarded.
+   */
+  quarantined: number,
 };
 
 /**
@@ -6359,6 +6555,10 @@ export type PresenceHello = {
    * Initial state when this satellite has a player.
    */
   player?: PlayerSummary,
+  /**
+   * Coarse output or audio glitch note on this satellite, when present.
+   */
+  audioProblem?: string,
 };
 
 /**
@@ -7261,6 +7461,74 @@ export type RpcError = {
 };
 
 /**
+ * A since-boot diagnostic counter with the Unix millisecond timestamp when it
+ * was last incremented.
+ */
+export type RuntimeCounter = {
+  /**
+   * Cumulative count since this server process started.
+   */
+  count: number,
+  /**
+   * Unix millisecond timestamp when this counter was last seen incrementing.
+   * Left out while `count == 0`.
+   */
+  lastSeenAtMs?: number,
+};
+
+/**
+ * On-demand runtime, storage, audio pipeline, link, and outbox telemetry
+ * (`inspect.runtime`).
+ */
+export type RuntimeSnapshot = {
+  /**
+   * Server ID of the server that produced this snapshot.
+   */
+  serverId: string,
+  /**
+   * Display name of the server that produced this snapshot.
+   */
+  name: string,
+  /**
+   * Role of the server (`unassigned`, `hub`, `satellite`).
+   */
+  role: ServerRole,
+  /**
+   * When this server process started, in Unix milliseconds.
+   */
+  startedAtMs: number,
+  /**
+   * Monotonic milliseconds elapsed since this server process started.
+   */
+  uptimeMs: number,
+  /**
+   * Server build display version.
+   */
+  version: string,
+  /**
+   * Contract version spoken by this server.
+   */
+  contractVersion: number,
+  /**
+   * Outbox depths for listen delivery on this server.
+   */
+  outbox: OutboxDepths,
+  /**
+   * Bounded disk-room and data-directory storage breakdown.
+   */
+  storage: StorageStatus,
+  /**
+   * Audio pipeline telemetry. Left out on servers with no audio output.
+   */
+  audio?: AudioRuntime,
+  /**
+   * Satellite uplink and master-pull telemetry. Left out on hubs and
+   * unassigned servers.
+   */
+  link?: LinkRuntime,
+};
+
+/**
  * A satellite, as its hub knows it.
  */
 export type SatelliteStatus = {
@@ -7285,6 +7553,26 @@ export type SatelliteStatus = {
    * The named role matching its permissions, if unchanged from it.
    */
   tokenRole?: TokenRole,
+  /**
+   * Whether this satellite currently holds an active presence connection to
+   * the hub.
+   */
+  reachable: boolean,
+  /**
+   * When this satellite was last seen by the hub (handshake, ping, or call),
+   * in Unix milliseconds. Left out if not yet seen in this run.
+   */
+  lastSeenAtMs?: number,
+  /**
+   * The satellite's build display version from its most recent `server.hello`,
+   * when known.
+   */
+  version?: string,
+  /**
+   * Coarse output or audio glitch note reported by this satellite's player,
+   * when present.
+   */
+  audioProblem?: string,
 };
 
 /**
@@ -7534,6 +7822,57 @@ export type ServerInfo = {
 };
 
 /**
+ * The result of `server.logs`: bounded tail of structured log entries in
+ * chronological order (oldest first, ending with the most recent match).
+ */
+export type ServerLogs = {
+  /**
+   * Server ID of the server whose logs were read.
+   */
+  serverId: string,
+  /**
+   * Display name of the server whose logs were read.
+   */
+  name: string,
+  /**
+   * Matching log entries in chronological order (oldest to newest).
+   */
+  entries: Array<LogEntry>,
+  /**
+   * Whether entries were omitted because reading hit the entry limit, disk
+   * scan byte cap, response byte budget, skipped an oversized entry, or
+   * encountered unreadable log files or I/O errors.
+   */
+  truncated: boolean,
+};
+
+/**
+ * The params of `server.logs`: bounded tail of structured server logs.
+ */
+export type ServerLogsParams = {
+  /**
+   * Target satellite server ID when asking a hub for a linked satellite's
+   * logs. Omitting it (or naming this server) reads this server's logs.
+   */
+  serverId?: string,
+  /**
+   * Maximum entries to return (1..=[`MAX_LOG_LIMIT`], defaults to
+   * [`DEFAULT_LOG_LIMIT`]).
+   */
+  limit?: number,
+  /**
+   * Minimum severity level to include (`error`, `warn`, `info`, `debug`,
+   * `trace`).
+   */
+  minLevel?: LogLevel,
+  /**
+   * Only include entries whose timestamp is at or after this Unix
+   * millisecond instant.
+   */
+  sinceMs?: number,
+};
+
+/**
  * A server's own record of its role. The library's hub pointer decides
  * which server is the hub ("Server identity and hub role" in
  * docs/internals/linking.md).
@@ -7667,6 +8006,18 @@ export type ServerStatus = {
    * then the hub's. Left out on any other server.
    */
   hub?: HubStatus,
+  /**
+   * Routes this hub offers for satellite linking and reachability
+   * (`host:port`), when running as a hub listening on the private network.
+   * Left out when not a hub or listening on loopback only.
+   */
+  advertisedRoutes?: Array<string>,
+  /**
+   * Coarse note when the local player's output is failing or has
+   * experienced recent audio glitches. Left out when healthy or when this
+   * server has no player.
+   */
+  audioProblem?: string,
 };
 
 /**
@@ -8211,6 +8562,49 @@ export type SpotifyStream = {
    * How that device played it, when the row says.
    */
   via?: PlayedVia,
+};
+
+/**
+ * Bounded disk-room and data-directory storage breakdown on
+ * `inspect.runtime`. Only inspects the server's own data directory paths,
+ * never music roots.
+ */
+export type StorageStatus = {
+  /**
+   * Bytes available to this server on the data directory's filesystem.
+   */
+  availableBytes?: number,
+  /**
+   * Total capacity in bytes of the data directory's filesystem.
+   */
+  totalBytes?: number,
+  /**
+   * Bytes used by `library.db` (including `-wal` and `-shm`), when present.
+   */
+  libraryDbBytes?: number,
+  /**
+   * Bytes used by `server.db` (including `-wal` and `-shm`).
+   */
+  serverDbBytes: number,
+  /**
+   * Bytes used under `<data-dir>/cache/`.
+   */
+  cacheBytes: number,
+  /**
+   * Bytes used under `<data-dir>/backups/` (local pre-migration fallback
+   * backups only; does not inspect an external `backup_dir`).
+   */
+  localBackupsBytes: number,
+  /**
+   * Bytes used under `<data-dir>/logs/`.
+   */
+  logsBytes: number,
+  /**
+   * Whether any subdirectory walk hit its entry or depth bound or
+   * encountered unreadable directories or entries before visiting every
+   * file.
+   */
+  truncated: boolean,
 };
 
 /**

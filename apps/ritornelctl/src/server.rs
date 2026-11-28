@@ -104,6 +104,27 @@ pub(crate) fn ask_for<T>(
     answer.map_err(|failed| failed.map_or(Error::TimedOut, Error::Client))
 }
 
+/// Escapes control characters and Unicode bidirectional/line-separator
+/// controls so untrusted text from a server stays on one line and cannot inject
+/// terminal escape sequences.
+pub(crate) fn safe_text(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            let _ = write!(out, "{}", c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Prints an answer: as JSON, in the shape the server sent it in, or as
 /// `render` writes it for a person. `json` is `serde_json::to_string_pretty`.
 pub(crate) fn print<T>(

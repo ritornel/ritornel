@@ -10,12 +10,14 @@
 //! secret stays out of a line because its type cannot be printed: the
 //! `Debug` of a token or a key is a fixed redaction.
 
+use std::collections::BTreeMap;
 use std::fmt::{Debug, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ritornel_contract::{LogEntry, LogLevel};
 use ritornel_engine::{Clock, Id};
 use tracing::field::{Field, Visit};
 use tracing::span;
@@ -352,6 +354,409 @@ pub(crate) fn utc(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
+/// Maximum bytes scanned from disk for one `server.logs` call.
+const MAX_TAIL_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum estimated payload bytes returned by one `server.logs` call, keeping
+/// responses well below `MAX_MESSAGE_BYTES`.
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Chunk size used when reading log files backwards from the end.
+const TAIL_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum byte length for any individual string field in a returned log entry
+/// (for example a captured panic backtrace).
+const MAX_FIELD_BYTES: usize = 32 * 1024;
+
+/// Maximum serialized byte size of a single log entry returned by
+/// `server.logs`. Entries exceeding this cap (for example one carrying dozens
+/// of large fields) are skipped with `truncated: true` so they cannot hide
+/// older entries.
+const MAX_ENTRY_BYTES: usize = 64 * 1024;
+
+/// Slack subtracted from `since_ms` before stopping the reverse log scan early,
+/// so a brief backward wall-clock step (such as a reboot before NTP sync) does
+/// not silently hide newer pre-crash entries written just before it.
+const CLOCK_STEP_SLACK_MS: i64 = 60 * 60 * 1_000;
+
+/// Parses a UTC timestamp formatted by [`utc`] (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
+/// back into Unix milliseconds.
+pub(crate) fn parse_utc(text: &str) -> Option<i64> {
+    let bytes: &[u8; 24] = text.as_bytes().try_into().ok()?;
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || bytes.get(19) != Some(&b'.')
+        || bytes.get(23) != Some(&b'Z')
+    {
+        return None;
+    }
+    let year: i64 = text.get(0..4)?.parse().ok()?;
+    let month: i64 = text.get(5..7)?.parse().ok()?;
+    let day: i64 = text.get(8..10)?.parse().ok()?;
+    let hour: i64 = text.get(11..13)?.parse().ok()?;
+    let minute: i64 = text.get(14..16)?.parse().ok()?;
+    let second: i64 = text.get(17..19)?.parse().ok()?;
+    let milli: i64 = text.get(20..23)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+        || !(0..1000).contains(&milli)
+    {
+        return None;
+    }
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms = days
+        .checked_mul(DAY_MS)?
+        .checked_add(hour * 3_600_000 + minute * 60_000 + second * 1_000 + milli)?;
+    (utc(ms) == text).then_some(ms)
+}
+
+/// Reads up to `limit` recent structured log entries from `dir`, returned in
+/// chronological order (oldest to newest), along with whether matching older
+/// entries or unread log bytes were truncated by the limit or byte caps.
+///
+/// Missing or unreadable directories return an empty list without failing.
+pub(crate) fn tail(
+    dir: &Path,
+    limit: usize,
+    min_level: Option<LogLevel>,
+    since_ms: Option<i64>,
+) -> (Vec<LogEntry>, bool) {
+    tail_with_caps(
+        dir,
+        limit,
+        min_level,
+        since_ms,
+        MAX_TAIL_SCAN_BYTES,
+        MAX_RESPONSE_BYTES,
+    )
+}
+
+fn tail_with_caps(
+    dir: &Path,
+    limit: usize,
+    min_level: Option<LogLevel>,
+    since_ms: Option<i64>,
+    max_scan_bytes: u64,
+    max_response_bytes: usize,
+) -> (Vec<LogEntry>, bool) {
+    tail_with_caps_and_chunk(
+        dir,
+        limit,
+        min_level,
+        since_ms,
+        max_scan_bytes,
+        max_response_bytes,
+        TAIL_CHUNK_BYTES,
+    )
+}
+
+fn tail_with_caps_and_chunk(
+    dir: &Path,
+    limit: usize,
+    min_level: Option<LogLevel>,
+    since_ms: Option<i64>,
+    max_scan_bytes: u64,
+    max_response_bytes: usize,
+    chunk_bytes: usize,
+) -> (Vec<LogEntry>, bool) {
+    if limit == 0 {
+        return (Vec::new(), false);
+    }
+    let read_dir = match fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(_) => return (Vec::new(), true),
+    };
+    let mut truncated = false;
+    let mut files: Vec<(i64, PathBuf)> = Vec::new();
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            truncated = true;
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            truncated = true;
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(day) = name.to_str().and_then(log_day) else {
+            continue;
+        };
+        files.push((day, entry.path()));
+    }
+    // Newest day first.
+    files.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+
+    let chunk_size = chunk_bytes.max(1);
+    let chunk_size_u64 = u64::try_from(chunk_size).unwrap_or(u64::MAX);
+    let mut scan_remaining = max_scan_bytes;
+    let mut response_bytes = 0usize;
+    let mut collected = Vec::new();
+
+    'files: for (day_start_ms, path) in files {
+        if since_ms.is_some_and(|since| {
+            day_start_ms.saturating_add(DAY_MS) <= since.saturating_sub(CLOCK_STEP_SLACK_MS)
+        }) {
+            break;
+        }
+        if scan_remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            truncated = true;
+            continue;
+        };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+            truncated = true;
+            continue;
+        };
+        if file_len == 0 {
+            continue;
+        }
+
+        let mut offset = file_len;
+        let mut trailing: Vec<u8> = Vec::new();
+        let mut hit_scan_cap = false;
+
+        while offset > 0 {
+            if scan_remaining == 0 {
+                hit_scan_cap = true;
+                break;
+            }
+            let to_read_u64 = offset.min(chunk_size_u64).min(scan_remaining);
+            let to_read = usize::try_from(to_read_u64).unwrap_or(chunk_size);
+            offset -= to_read_u64;
+            scan_remaining -= to_read_u64;
+
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                truncated = true;
+                break;
+            }
+            let mut chunk = vec![0u8; to_read];
+            if file.read_exact(&mut chunk).is_err() {
+                truncated = true;
+                break;
+            }
+            if !trailing.is_empty() {
+                chunk.extend_from_slice(&trailing);
+                trailing.clear();
+            }
+
+            let mut end = chunk.len();
+            while let Some(pos) = chunk
+                .get(..end)
+                .and_then(|slice| slice.iter().rposition(|&b| b == b'\n'))
+            {
+                let line = chunk.get(pos + 1..end).unwrap_or_default();
+                end = pos;
+                match consider_line(
+                    line,
+                    limit,
+                    min_level,
+                    since_ms,
+                    max_response_bytes,
+                    &mut response_bytes,
+                    &mut collected,
+                    &mut truncated,
+                ) {
+                    LineAction::Continue => {}
+                    LineAction::ReachedSince => break 'files,
+                    LineAction::Truncated => {
+                        truncated = true;
+                        break 'files;
+                    }
+                }
+            }
+            if let Some(head) = chunk.get(..end) {
+                trailing.extend_from_slice(head);
+            }
+        }
+
+        if hit_scan_cap {
+            truncated = true;
+            break 'files;
+        }
+        if !trailing.is_empty() {
+            match consider_line(
+                &trailing,
+                limit,
+                min_level,
+                since_ms,
+                max_response_bytes,
+                &mut response_bytes,
+                &mut collected,
+                &mut truncated,
+            ) {
+                LineAction::Continue => {}
+                LineAction::ReachedSince => break 'files,
+                LineAction::Truncated => {
+                    truncated = true;
+                    break 'files;
+                }
+            }
+        }
+    }
+
+    collected.reverse();
+    (collected, truncated)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineAction {
+    Continue,
+    ReachedSince,
+    Truncated,
+}
+
+enum ParsedLine {
+    Entry(LogEntry),
+    OlderThanSince,
+    Skip,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consider_line(
+    raw: &[u8],
+    limit: usize,
+    min_level: Option<LogLevel>,
+    since_ms: Option<i64>,
+    max_response_bytes: usize,
+    response_bytes: &mut usize,
+    collected: &mut Vec<LogEntry>,
+    truncated: &mut bool,
+) -> LineAction {
+    let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if trimmed.is_empty() {
+        return LineAction::Continue;
+    }
+    let entry = match parse_log_line(trimmed, min_level, since_ms) {
+        ParsedLine::Entry(entry) => entry,
+        ParsedLine::OlderThanSince => return LineAction::ReachedSince,
+        ParsedLine::Skip => return LineAction::Continue,
+    };
+    if collected.len() >= limit {
+        return LineAction::Truncated;
+    }
+    let entry_bytes = serde_json::to_vec(&entry)
+        .map(|bytes| bytes.len())
+        .unwrap_or(trimmed.len());
+    if entry_bytes > MAX_ENTRY_BYTES || entry_bytes > max_response_bytes {
+        *truncated = true;
+        return LineAction::Continue;
+    }
+    if *response_bytes + entry_bytes > max_response_bytes {
+        return LineAction::Truncated;
+    }
+    *response_bytes += entry_bytes;
+    collected.push(entry);
+    LineAction::Continue
+}
+
+fn truncate_string(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("... [truncated]");
+}
+
+fn cap_value_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => truncate_string(text, MAX_FIELD_BYTES),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                cap_value_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                cap_value_strings(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_log_line(raw: &[u8], min_level: Option<LogLevel>, since_ms: Option<i64>) -> ParsedLine {
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice::<serde_json::Value>(raw)
+    else {
+        return ParsedLine::Skip;
+    };
+    let Some(serde_json::Value::String(ts)) = obj.remove("ts") else {
+        return ParsedLine::Skip;
+    };
+    let Some(ts_ms) = parse_utc(&ts) else {
+        return ParsedLine::Skip;
+    };
+    if let Some(since) = since_ms {
+        if ts_ms < since.saturating_sub(CLOCK_STEP_SLACK_MS) {
+            return ParsedLine::OlderThanSince;
+        }
+        if ts_ms < since {
+            return ParsedLine::Skip;
+        }
+    }
+    let Some(serde_json::Value::String(level_str)) = obj.remove("level") else {
+        return ParsedLine::Skip;
+    };
+    let Some(parsed_level) = LogLevel::parse(&level_str) else {
+        return ParsedLine::Skip;
+    };
+    if min_level.is_some_and(|min| parsed_level.severity() < min.severity()) {
+        return ParsedLine::Skip;
+    }
+    let boot_id = match obj.remove("boot_id") {
+        Some(serde_json::Value::String(id)) => Some(id),
+        _ => None,
+    };
+    let target = match obj.remove("target") {
+        Some(serde_json::Value::String(target)) => Some(target),
+        _ => None,
+    };
+    let mut message = match obj.remove("message") {
+        Some(serde_json::Value::String(msg)) => msg,
+        _ => String::new(),
+    };
+    truncate_string(&mut message, MAX_FIELD_BYTES);
+    let mut fields = BTreeMap::new();
+    for (k, mut v) in obj {
+        cap_value_strings(&mut v);
+        fields.insert(k, v);
+    }
+    ParsedLine::Entry(LogEntry {
+        ts,
+        ts_ms,
+        level: parsed_level,
+        boot_id,
+        target,
+        message,
+        fields,
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -676,13 +1081,280 @@ pub(crate) mod tests {
 
     #[test]
     fn formats_known_instants() {
-        assert_eq!(utc(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(utc(-1), "1969-12-31T23:59:59.999Z");
-        assert_eq!(utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
-        assert_eq!(utc(951_868_799_999), "2000-02-29T23:59:59.999Z");
-        assert_eq!(utc(1_709_251_199_000), "2024-02-29T23:59:59.000Z");
-        assert_eq!(utc(1_735_689_600_000), "2025-01-01T00:00:00.000Z");
-        assert_eq!(utc(4_102_444_799_999), "2099-12-31T23:59:59.999Z");
-        assert_eq!(utc(T0), "2026-11-15T22:33:02.123Z");
+        for (ms, text) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (951_868_799_999, "2000-02-29T23:59:59.999Z"),
+            (1_709_251_199_000, "2024-02-29T23:59:59.000Z"),
+            (1_735_689_600_000, "2025-01-01T00:00:00.000Z"),
+            (4_102_444_799_999, "2099-12-31T23:59:59.999Z"),
+            (T0, "2026-11-15T22:33:02.123Z"),
+        ] {
+            assert_eq!(utc(ms), text);
+            assert_eq!(parse_utc(text), Some(ms));
+        }
+        assert_eq!(parse_utc("2026-02-31T00:00:00.000Z"), None);
+        assert_eq!(parse_utc("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn tail_handles_missing_and_empty_dirs() {
+        let scratch = Scratch::new();
+        assert_eq!(
+            tail(&scratch.path().join("missing"), 100, None, None),
+            (Vec::new(), false)
+        );
+        assert_eq!(tail(scratch.path(), 100, None, None), (Vec::new(), false));
+    }
+
+    #[test]
+    fn tail_returns_chronological_entries_across_days_with_filters_and_caps() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        logging(dir, Level::DEBUG, |clock| {
+            debug!("day1-debug");
+            clock.0.store(T0 + 1_000, Ordering::SeqCst);
+            info!(step = 1_u32, "day1-info");
+            clock.0.store(T0 + 2_000, Ordering::SeqCst);
+            warn!("day1-warn");
+            clock.0.store(T0 + DAY, Ordering::SeqCst);
+            info!("day2-info");
+            clock.0.store(T0 + DAY + 1_000, Ordering::SeqCst);
+            error!(code = 42_u32, "day2-error");
+        });
+        // Non-server files and malformed lines are ignored.
+        fs::write(
+            dir.join("notes.jsonl"),
+            "{\"ts\":\"2026-11-16T22:33:05.000Z\",\"level\":\"error\",\"message\":\"ignored\"}\n",
+        )
+        .unwrap();
+        let mut day2 = OpenOptions::new()
+            .append(true)
+            .open(dir.join("server.2026-11-16.jsonl"))
+            .unwrap();
+        writeln!(day2, "not-valid-json").unwrap();
+
+        let (all, truncated) = tail(dir, 10, None, None);
+        assert!(!truncated);
+        let msgs: Vec<&str> = all.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            [
+                "day1-debug",
+                "day1-info",
+                "day1-warn",
+                "day2-info",
+                "day2-error"
+            ]
+        );
+        assert_eq!(all[4].fields.get("code"), Some(&json!(42)));
+
+        // Limit truncates older entries and preserves chronological order.
+        let (last_two, truncated) = tail(dir, 2, None, None);
+        assert!(truncated);
+        let msgs: Vec<&str> = last_two.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["day2-info", "day2-error"]);
+
+        // Minimum severity filter.
+        let (warns, truncated) = tail(dir, 10, Some(LogLevel::Warn), None);
+        assert!(!truncated);
+        let msgs: Vec<&str> = warns.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["day1-warn", "day2-error"]);
+
+        // Since timestamp filter skips older day files and entries.
+        let (recent, truncated) = tail(dir, 10, None, Some(T0 + DAY));
+        assert!(!truncated);
+        let msgs: Vec<&str> = recent.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["day2-info", "day2-error"]);
+
+        // Byte-scan cap truncates cleanly without loading entire large files.
+        let (capped, truncated) = tail_with_caps(dir, 100, None, None, 200, MAX_RESPONSE_BYTES);
+        assert!(truncated);
+        assert!(capped.len() <= 2);
+
+        // Response-byte cap bounds payload size.
+        let (resp_capped, truncated) =
+            tail_with_caps(dir, 100, None, None, MAX_TAIL_SCAN_BYTES, 250);
+        assert!(truncated);
+        assert!(resp_capped.len() < 5);
+    }
+
+    #[test]
+    fn tail_handles_chunk_boundaries_splitting_multibyte_utf8() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        logging(dir, Level::INFO, |clock| {
+            info!("café ♫ première");
+            clock.0.store(T0 + 1_000, Ordering::SeqCst);
+            info!("日本語テスト — résumé");
+            clock.0.store(T0 + 2_000, Ordering::SeqCst);
+            info!("über ♪ finale");
+        });
+        // Tiny chunk sizes force reads to cut across multi-byte UTF-8 sequences
+        // and JSON lines repeatedly.
+        for chunk in [7usize, 13, 29, 37] {
+            let (entries, truncated) = tail_with_caps_and_chunk(
+                dir,
+                10,
+                None,
+                None,
+                MAX_TAIL_SCAN_BYTES,
+                MAX_RESPONSE_BYTES,
+                chunk,
+            );
+            assert!(!truncated, "chunk={chunk}");
+            let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(
+                msgs,
+                ["café ♫ première", "日本語テスト — résumé", "über ♪ finale"],
+                "chunk={chunk}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tail_skips_symlinked_log_files() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        let outside = scratch.path().join("outside.jsonl");
+        fs::write(
+            &outside,
+            format!(
+                "{{\"ts\":\"{}\",\"level\":\"error\",\"message\":\"secret-outside\"}}\n",
+                utc(T0)
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("server.2026-11-15.jsonl")).unwrap();
+
+        let (entries, truncated) = tail(dir, 10, None, None);
+        assert!(entries.is_empty());
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn tail_handles_partial_and_unterminated_last_lines() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        let path = dir.join("server.2026-11-15.jsonl");
+        let valid_first = format!(
+            "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"first\"}}\n",
+            utc(T0)
+        );
+        let valid_unterminated = format!(
+            "{{\"ts\":\"{}\",\"level\":\"warn\",\"message\":\"no-newline\"}}",
+            utc(T0 + 1_000)
+        );
+        fs::write(&path, format!("{valid_first}{valid_unterminated}")).unwrap();
+        let (entries, truncated) = tail(dir, 10, None, None);
+        assert!(!truncated);
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["first", "no-newline"]);
+
+        // Now append a torn JSON fragment at EOF (simulating a mid-write crash).
+        fs::write(
+            &path,
+            format!("{valid_first}{valid_unterminated}\n{{\"ts\":\"2026-11-15T22:33:05.000Z\",\"level\":\"err"),
+        )
+        .unwrap();
+        let (entries, truncated) = tail(dir, 10, None, None);
+        assert!(!truncated);
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["first", "no-newline"]);
+    }
+
+    #[test]
+    fn tail_stops_cleanly_at_since_ms_without_false_truncation() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        let path = dir.join("server.2026-11-15.jsonl");
+        let mut content = String::new();
+        // Write ~2 KiB of older entries (> 2 hours before cutoff, past the
+        // clock-step slack window), followed by two recent entries.
+        let old_base = T0 - 2 * CLOCK_STEP_SLACK_MS;
+        for i in 0..30_i64 {
+            content.push_str(&format!(
+                "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"old-{i:02}-{}\"}}\n",
+                utc(old_base + i * 1_000),
+                "x".repeat(40)
+            ));
+        }
+        let cutoff = T0;
+        content.push_str(&format!(
+            "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"recent-1\"}}\n",
+            utc(cutoff)
+        ));
+        content.push_str(&format!(
+            "{{\"ts\":\"{}\",\"level\":\"warn\",\"message\":\"recent-2\"}}\n",
+            utc(cutoff + 1_000)
+        ));
+        fs::write(&path, content).unwrap();
+
+        // Scan cap is much smaller than the file (400 bytes vs ~2.5 KiB), but
+        // large enough to cover the recent entries plus the first older line.
+        let (entries, truncated) =
+            tail_with_caps_and_chunk(dir, 100, None, Some(cutoff), 400, MAX_RESPONSE_BYTES, 128);
+        assert!(
+            !truncated,
+            "stopping at since_ms must not falsely report truncation"
+        );
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["recent-1", "recent-2"]);
+    }
+
+    #[test]
+    fn tail_tolerates_backward_clock_step_within_slack_window() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        let path = dir.join("server.2026-11-15.jsonl");
+        // Base at 20:00:00Z so all minute offsets stay on 2026-11-15.
+        let base = parse_utc("2026-11-15T20:00:00.000Z").unwrap();
+        let min = 60_000_i64;
+        let mut content = String::new();
+        for (offset_min, msg) in [(0, "m00"), (40, "m40"), (10, "m10"), (50, "m50")] {
+            content.push_str(&format!(
+                "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"{msg}\"}}\n",
+                utc(base + offset_min * min),
+            ));
+        }
+        fs::write(&path, content).unwrap();
+
+        let (entries, truncated) = tail(dir, 100, None, Some(base + 30 * min));
+        assert!(!truncated);
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["m40", "m50"]);
+    }
+
+    #[test]
+    fn tail_skips_oversized_single_entry_and_still_returns_older_entries() {
+        let scratch = Scratch::new();
+        let dir = scratch.path();
+        let path = dir.join("server.2026-11-15.jsonl");
+        let older = format!(
+            "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"older-normal\"}}\n",
+            utc(T0)
+        );
+        // Build one giant entry carrying 20 × 30 KiB fields (~600 KiB total),
+        // well past MAX_ENTRY_BYTES and MAX_RESPONSE_BYTES.
+        let mut giant = serde_json::Map::new();
+        giant.insert("ts".to_owned(), json!(utc(T0 + 1_000)));
+        giant.insert("level".to_owned(), json!("error"));
+        giant.insert("message".to_owned(), json!("giant-entry"));
+        for i in 0..20 {
+            giant.insert(format!("f{i:02}"), json!("a".repeat(30 * 1024)));
+        }
+        let giant_line = format!("{}\n", serde_json::Value::Object(giant));
+        let newer = format!(
+            "{{\"ts\":\"{}\",\"level\":\"warn\",\"message\":\"newer-normal\"}}\n",
+            utc(T0 + 2_000)
+        );
+        fs::write(&path, format!("{older}{giant_line}{newer}")).unwrap();
+
+        let (entries, truncated) = tail(dir, 10, None, None);
+        assert!(truncated, "skipping an oversized entry must set truncated");
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["older-normal", "newer-normal"]);
     }
 }
