@@ -8,6 +8,7 @@ use ritornel_domain::history::{ContextKind, EndReason, StartReason};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::jobs::receipt;
+use crate::link_store::{LISTEN_LIBRARY, mark_listen};
 use crate::playback::queue::{QueueWrite, Repeat};
 use crate::{Command, Error, Id, ServerStore};
 
@@ -134,6 +135,9 @@ pub(crate) struct Started {
     pub(crate) context_kind: ContextKind,
     pub(crate) context_ref: Option<Id>,
     pub(crate) shuffle: bool,
+    /// The library it is marked as heard from, once the player has left it
+    /// (`link_store::LISTEN_LIBRARY`), and not yet when it was staged.
+    pub(crate) library: Option<Id>,
 }
 
 /// What a listen has heard so far: what each checkpoint saves.
@@ -332,6 +336,7 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             context_kind: parsed(row.get(21)?, ContextKind::parse)?,
             context_ref: optional_id(row, 22)?,
             shuffle: row.get(23)?,
+            library: None,
         },
         heard: Heard {
             ms_played: row.get(16)?,
@@ -529,9 +534,15 @@ fn upsert(
             ended.map(|ended| ended.ended_at_ms),
             ended.and_then(|ended| ended.ended_mono_ms),
         ])?;
+    if written == 0 {
+        return Ok(());
+    }
+    if let Some(library) = started.library {
+        mark_listen(transaction, started.listen_id, library)?;
+    }
     match ended {
-        Some(_) if written > 0 => deliver(transaction, started.listen_id, now_ms),
-        _ => Ok(()),
+        Some(_) => deliver(transaction, started.listen_id, now_ms),
+        None => Ok(()),
     }
 }
 
@@ -744,6 +755,18 @@ impl ServerStore {
         })
     }
 
+    /// The player plays for no listener now, and starts `current` again from
+    /// its beginning.
+    pub(crate) fn leave_listener(&self, current: Option<i64>) -> Result<(), Error> {
+        self.transact(move |transaction, now_ms, _| {
+            transaction.execute(
+                "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
+                [],
+            )?;
+            save_place(transaction, current, 0, None, now_ms)
+        })
+    }
+
     /// Records why an entry could not be played.
     pub(crate) fn mark_failed(&self, entry: i64, reason: String) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
@@ -862,32 +885,59 @@ impl ServerStore {
         })
     }
 
-    /// The deliveries due by `now_ms`, oldest first, and when the next one
-    /// that is not due yet (and not quarantined) will be.
+    /// The deliveries to `library` due by `now_ms`, oldest first, and when
+    /// the next one that is not due yet (and not quarantined) will be. A
+    /// listen marked as another library's, as unlinking marks those that
+    /// wait, is left where it is.
     pub(crate) fn due_deliveries(
         &self,
+        library: Id,
         now_ms: i64,
         limit: u32,
     ) -> Result<(Vec<Delivery>, Option<i64>), Error> {
+        const FOR_IT: &str = "NOT EXISTS (
+            SELECT 1 FROM server_setting
+            WHERE key = ?4 || hex(outbox.dedupe_key) AND value_json != json_quote(?5))";
+        let library = library.to_string();
         self.read(|connection| {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare(&format!(
                 "SELECT id, dedupe_key, attempts FROM outbox
                  WHERE kind = ?1 AND next_attempt_at_ms <= ?2 AND next_attempt_at_ms < ?3
-                 ORDER BY id LIMIT ?4",
-            )?;
+                   AND {FOR_IT}
+                 ORDER BY id LIMIT ?6"
+            ))?;
             let due = statement
-                .query_map((DELIVER_LISTEN, now_ms, QUARANTINED_AT_MS, limit), |row| {
-                    Ok(Delivery {
-                        row: row.get(0)?,
-                        listen_id: id(row, 1)?,
-                        attempts: row.get(2)?,
-                    })
-                })?
+                .query_map(
+                    (
+                        DELIVER_LISTEN,
+                        now_ms,
+                        QUARANTINED_AT_MS,
+                        LISTEN_LIBRARY,
+                        &library,
+                        limit,
+                    ),
+                    |row| {
+                        Ok(Delivery {
+                            row: row.get(0)?,
+                            listen_id: id(row, 1)?,
+                            attempts: row.get(2)?,
+                        })
+                    },
+                )?
                 .collect::<Result<_, _>>()?;
             let next: Option<i64> = connection.query_row(
-                "SELECT min(next_attempt_at_ms) FROM outbox
-                 WHERE kind = ?1 AND next_attempt_at_ms > ?2 AND next_attempt_at_ms < ?3",
-                (DELIVER_LISTEN, now_ms, QUARANTINED_AT_MS),
+                &format!(
+                    "SELECT min(next_attempt_at_ms) FROM outbox
+                     WHERE kind = ?1 AND next_attempt_at_ms > ?2 AND next_attempt_at_ms < ?3
+                       AND {FOR_IT}"
+                ),
+                (
+                    DELIVER_LISTEN,
+                    now_ms,
+                    QUARANTINED_AT_MS,
+                    LISTEN_LIBRARY,
+                    &library,
+                ),
                 |row| row.get(0),
             )?;
             Ok((due, next))
@@ -917,10 +967,7 @@ impl ServerStore {
                 "DELETE FROM listen_staging WHERE listen_id = ?1 AND ended_at_utc_ms IS NOT NULL",
                 [listen_id.as_bytes()],
             )?;
-            transaction.execute(
-                "DELETE FROM server_setting WHERE key=?1",
-                [format!("handoff.shutdown.{listen_id}")],
-            )?;
+            forget_settings(transaction, listen_id)?;
             Ok(())
         })
     }
@@ -1085,10 +1132,7 @@ impl ServerStore {
                      WHERE listen_id = ?1 AND ended_at_utc_ms IS NOT NULL",
                     [listen_id.as_bytes()],
                 )?;
-                transaction.execute(
-                    "DELETE FROM server_setting WHERE key = ?1",
-                    [format!("handoff.shutdown.{listen_id}")],
-                )?;
+                forget_settings(transaction, *listen_id)?;
             }
             Ok(targets)
         })
@@ -1123,6 +1167,19 @@ impl ServerStore {
                 .map(Id::from_bytes))
         })
     }
+}
+
+/// Forgets what `server_setting` keeps of a listen that is no longer staged.
+fn forget_settings(transaction: &Transaction<'_>, listen_id: Id) -> Result<(), Error> {
+    transaction.execute(
+        "DELETE FROM server_setting WHERE key IN (?1, ?2 || hex(?3))",
+        (
+            format!("handoff.shutdown.{listen_id}"),
+            LISTEN_LIBRARY,
+            listen_id.as_bytes(),
+        ),
+    )?;
+    Ok(())
 }
 
 fn select_outbox_ids(
@@ -1265,6 +1322,7 @@ mod tests {
                 context_kind: ContextKind::Artist,
                 context_ref: None,
                 shuffle: false,
+                library: None,
             },
             heard: Heard {
                 ranges_json: "[]".to_owned(),
@@ -1452,6 +1510,7 @@ mod tests {
             context_kind: ContextKind::Album,
             context_ref: None,
             shuffle: false,
+            library: None,
         };
         // Saved as it opened, and again five seconds in: the second save
         // says what the first did, and more.

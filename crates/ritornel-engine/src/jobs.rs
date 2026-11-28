@@ -294,7 +294,9 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     // A hub persists move.<key> until it releases the source. The destination
     // may be offline when the hub probes a lost load reply. Only the latest
     // load needs this protection: the hub resolves it before it can send
-    // another load to the same destination.
+    // another load to the same destination. An attempt to renew a link is
+    // kept for good: it may be sent again for as long as the link session it
+    // renewed, which no time ends.
     connection.execute(
         "WITH latest_load AS (
              SELECT command_id FROM command_receipt WHERE method = 'link.handoff.load'
@@ -307,6 +309,7 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
                  FROM server_setting WHERE key GLOB 'handoff.take.*'
          )
          DELETE FROM command_receipt WHERE created_at_ms < ?1
+           AND method != 'link.renew'
            AND command_id NOT IN (SELECT command_id FROM handoff WHERE command_id IS NOT NULL)
            AND NOT EXISTS (
                SELECT 1 FROM job WHERE public_id = unhex(command_receipt.result_json, '-')
@@ -929,6 +932,7 @@ mod tests {
             (2, "link.handoff.load"),
             (3, "link.handoff.load"),
             (4, "link.handoff.take"),
+            (6, "link.renew"),
         ] {
             store
                 .record_command(command(byte, method), method, "null".to_owned(), None)
@@ -959,6 +963,7 @@ mod tests {
         store.prune_receipts().unwrap();
         assert!(!kept(1, "move"));
         assert!(!kept(4, "link.handoff.take"));
+        assert!(kept(6, "link.renew"));
     }
 
     #[test]

@@ -843,6 +843,7 @@ impl Player {
             context_kind: entry.context_kind,
             context_ref: entry.context_ref,
             shuffle: self.queue.shuffled(),
+            library: None,
         })
     }
 
@@ -1448,6 +1449,35 @@ impl Player {
             self.changed(&mut events);
         }
         self.receipt(server, request, events)
+    }
+
+    /// The library this player played from is no longer this server's to
+    /// play: stops, and forgets whose listens it records and what it knew of
+    /// the tracks. The queue stays, for a server that is linked to the
+    /// library again. A listen of `library` that cannot be saved now is marked
+    /// as its own when it is. Returns what changed.
+    pub fn leave_library(
+        &mut self,
+        server: &ServerStore,
+        library: Option<Id>,
+    ) -> Result<Vec<PlayerEvent>, Error> {
+        let mut events = Vec::new();
+        self.sync(server, &mut events);
+        if let Some(library) = library {
+            self.recorder.leaves(library);
+        }
+        self.leave(server, EndReason::Stopped, &mut events);
+        self.paused_buffering = false;
+        self.status = Status::Stopped;
+        self.position_ms = 0;
+        self.resume_listen = None;
+        self.fetching = None;
+        self.fetched.clear();
+        self.display = None;
+        self.listener = None;
+        server.leave_listener(self.entry_row())?;
+        self.changed(&mut events);
+        Ok(events)
     }
 
     /// Moves the entry named to `position_ms`. A seek that names another

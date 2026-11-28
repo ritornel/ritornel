@@ -44,7 +44,9 @@
 //! ritornelctl lastfm report [--limit <n>]
 //! ritornelctl lastfm scrobbling <on | off>
 //! ritornelctl link invite [--route <host:port>]... [--role <role>]
-//! ritornelctl link join <link>
+//! ritornelctl link join --link-file <path> | <link>
+//! ritornelctl link unlink [<server>]
+//! ritornelctl link rotate
 //! ritornelctl link status
 //! ritornelctl settings
 //! ritornelctl settings awake <while-active [<minutes>] | always | never>
@@ -137,7 +139,9 @@ Usage:
   ritornelctl lastfm report [--limit <n>] [--data-dir <dir>] [--json]
   ritornelctl lastfm scrobbling <on | off> [--data-dir <dir>] [--json]
   ritornelctl link invite [--route <host:port>]... [--role <role>] [--data-dir <dir>] [--json]
-  ritornelctl link join <link> [--data-dir <dir>] [--json]
+  ritornelctl link join --link-file <path> | <link> [--data-dir <dir>] [--json]
+  ritornelctl link unlink [<server>] [--data-dir <dir>] [--json]
+  ritornelctl link rotate [--data-dir <dir>] [--json]
   ritornelctl link status [--data-dir <dir>] [--json]
   ritornelctl settings [--data-dir <dir>] [--json]
   ritornelctl settings awake <while-active [<minutes>] | always | never>
@@ -343,8 +347,22 @@ Commands:
                    reached, an address or a name such as a tailnet's, in
                    place of the routes it finds: its .local name and its
                    addresses
-  link join <link> Make this server, which holds no library, the satellite
-                   of the hub that made the link
+  link join --link-file <path>
+                   Make this server, which holds no library, the satellite
+                   of the hub that made the link. The link is read from the
+                   file, or with - from the standard input, so its secret is
+                   in no command line: `link join <link>` works too, and
+                   leaves it in the shell's history and the list of
+                   processes. A satellite joins its own hub again, as after
+                   the hub unlinked it or was restored
+  link unlink [<server>]
+                   On a hub, end the link of the satellite of that name or
+                   ID: its token opens nothing more, and its listens stay.
+                   On a satellite, with no server named, end its own link,
+                   whether or not the hub answers, so that it may join
+                   again. The hub lists it until it is unlinked there too
+  link rotate      On a satellite, replace its link's token with a new one
+                   from its hub, which then ends the old one
   link status      Show this server's hub, or its satellites, and when it
                    keeps its machine awake
   settings         Show the running server's settings, a satellite's own on
@@ -510,6 +528,8 @@ pub(crate) enum Error {
     Job(&'static str),
     /// There was nothing to do it to.
     Nothing(&'static str),
+    /// The file a link is in could not be read.
+    LinkFile(std::io::Error),
     /// The server was asked to stop and had not when the wait ended.
     StillStopping,
 }
@@ -538,6 +558,7 @@ impl fmt::Display for Error {
             Self::PlayFolder(error) => write!(f, "cannot play that folder: {error}"),
             Self::Job(state) => write!(f, "the job {state}"),
             Self::Nothing(what) => f.write_str(what),
+            Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
             Self::StillStopping => f.write_str("the server was asked to stop and has not yet"),
         }
     }
@@ -648,6 +669,8 @@ pub(crate) enum ServerCommand {
 pub(crate) enum LinkCommand {
     Invite(InviteArgs),
     Join(JoinArgs),
+    Unlink(UnlinkArgs),
+    Rotate(ServerArgs),
     Status(ServerArgs),
 }
 
@@ -703,7 +726,20 @@ pub(crate) struct InviteArgs {
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct JoinArgs {
     /// The link `link invite` made on the hub.
-    pub(crate) link: String,
+    #[arg(required_unless_present = "link_file", conflicts_with = "link_file")]
+    pub(crate) link: Option<String>,
+    /// The file the link is in, or `-` for the standard input.
+    #[arg(long)]
+    pub(crate) link_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+/// What `link unlink` takes.
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct UnlinkArgs {
+    /// The satellite, by its name or its ID.
+    pub(crate) target: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -1929,6 +1965,31 @@ mod tests {
         }
         // Looking made nothing.
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn link_join_takes_a_link_or_a_file_and_not_both() {
+        let join = |line: &[&str]| parse(args(&[&["link", "join"], line].concat()));
+        assert_eq!(
+            join(&["--link-file", "-"]).unwrap().command,
+            Command::Link(LinkCommand::Join(JoinArgs {
+                link_file: Some("-".into()),
+                ..JoinArgs::default()
+            }))
+        );
+        assert_eq!(
+            join(&["ritornel://a"]).unwrap().command,
+            Command::Link(LinkCommand::Join(JoinArgs {
+                link: Some("ritornel://a".to_owned()),
+                ..JoinArgs::default()
+            }))
+        );
+        for wrong in [&[][..], &["ritornel://a", "--link-file", "invite"]] {
+            let (code, _, err) = program(&[&["link", "join"], wrong].concat());
+            assert_eq!(code, EXIT_USAGE, "{err}");
+            // What was typed, which may be a secret, is not said back.
+            assert!(!err.contains("ritornel://"), "{err}");
+        }
     }
 
     #[test]

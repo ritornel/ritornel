@@ -400,7 +400,7 @@ fn pull(core: &Core, stop: &AtomicBool, cancel: &tokio::sync::watch::Receiver<bo
                     warn!(appearance = %fetch.appearance, %why, "a master could not be pulled from the hub");
                 }
                 if !stop.load(Ordering::SeqCst) {
-                    core.master_fetched(fetch, outcome);
+                    core.master_fetched(&hub, fetch, outcome);
                 }
             }
             None => core.pulls().wait(PULL_IDLE),

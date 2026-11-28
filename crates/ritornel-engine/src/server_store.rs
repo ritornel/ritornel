@@ -951,16 +951,22 @@ mod tests {
         let hub = Id::from_bytes([0x31; 16]);
         let library = Id::from_bytes([0x32; 16]);
         store
-            .link_to_hub(&crate::HubLink {
-                hub,
-                hub_public_key: [0x44; 32],
-                hub_name: "desk".to_owned(),
-                library_id: library,
-                hub_epoch: 1,
-                routes: vec!["127.0.0.1:4747".to_owned()],
-                token: SessionToken::new("a".repeat(64)),
-                linked_at_ms: T0,
-            })
+            .link_to_hub(
+                &crate::HubLink {
+                    hub,
+                    hub_public_key: [0x44; 32],
+                    hub_name: "desk".to_owned(),
+                    library_id: library,
+                    hub_epoch: 1,
+                    routes: vec!["127.0.0.1:4747".to_owned()],
+                    token: SessionToken::new("a".repeat(64)),
+                    linked_at_ms: T0,
+                },
+                crate::Command {
+                    id: Id::from_bytes([0x55; 16]),
+                    fingerprint: crate::Fingerprint::of("link.join", &[]),
+                },
+            )
             .unwrap();
         assert_eq!(store.identity().unwrap().unwrap().role, Role::Satellite);
         assert!(matches!(
