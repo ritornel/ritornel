@@ -55,7 +55,7 @@ A hub owns `library.db`. A satellite is another server that plays and records th
 
 ## Ending and renewing a link
 
-`apps/server/src/dispatch/link.rs` carries out each of these and `crates/ritornel-engine/src/link_store.rs` stores it. `Core::linking` is held while a hub's link sessions change and `Core::own_link` while a satellite's own link does, so `server.db` and what a server holds in memory agree; neither is held while waiting on the other server. A satellite's player is held too while the library it plays from changes (`Core::change_library`), and what is read through a link is kept only while that link holds (`Uplink::while_linked`), so nothing still on its way from one hub is kept after this server has left it.
+`apps/server/src/dispatch/link.rs` carries out each of these and `crates/ritornel-engine/src/link_store.rs` stores it. `Core::linking` is held while a hub's link sessions change and `Core::own_link` while a satellite's own link does, so `server.db` and what a server holds in memory agree; neither is held while waiting on the other server. A satellite's player is held too while the library it plays from changes (`Core::leave_library`, `Core::take_library`), and what is read through a link is kept only while that link holds (`Uplink::while_linked`), so nothing still on its way from one hub is kept after this server has left it.
 
 | To | On | Run |
 |---|---|---|

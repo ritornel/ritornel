@@ -1329,43 +1329,50 @@ async fn a_join_again_after_unlinking_here_ends_the_old_link_at_the_hub() {
     .await;
 }
 
+/// Begins a join on the server `desk` whose hub grants it, and holds the grant
+/// back: until the relay is let go, it is under way.
+async fn delayed_join(
+    scratch: &Scratch,
+    hub: &Server,
+    hub_client: &Client,
+    desk: &Server,
+) -> (
+    Relay,
+    tokio::task::JoinHandle<Result<LinkStatus, ritornel_client::Error>>,
+) {
+    let relay = Relay::to(scratch, "hub", hub).await;
+    let slow = hub_client
+        .call::<LinkInvite>(&LinkInviteParams {
+            routes: vec![relay.address.to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .link;
+    // What the hub sends after its proof, which is asked for first, is held.
+    *relay.holds_after.lock().unwrap() = Some(br#""proof":""#);
+    let granted = active(scratch) + 1;
+    let caller = client(scratch, "desk", desk).await;
+    let joining = tokio::spawn(async move { join(&caller, &slow).await });
+    while active(scratch) < granted {
+        // sleep: between looks; the test's WAIT bounds them.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (relay, joining)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_does_not_replace_a_link_made_while_its_hub_answered() {
     bounded(async {
         let scratch = Scratch::new();
-        let hub = start(&scratch, "hub").await;
-        let hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
-        let desk = start(&scratch, "desk").await;
-        let desk_client = client(&scratch, "desk", &desk).await;
-        join(&desk_client, &invite(&hub, &hub_client).await)
-            .await
-            .unwrap();
-        // A join through a relay that goes silent with the hub's grant held
-        // back: what holds is the answer to the request before it.
-        let relay = Relay::to(&scratch, "hub", &hub).await;
-        let slow = hub_client
-            .call::<LinkInvite>(&LinkInviteParams {
-                routes: vec![relay.address.to_string()],
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .link;
-        *relay.holds_after.lock().unwrap() = Some(br#""proof":""#);
-        let joining = {
-            let caller = client(&scratch, "desk", &desk).await;
-            tokio::spawn(async move { join(&caller, &slow).await })
-        };
-        while active(&scratch) < 2 {
-            // sleep: between looks; the test's WAIT bounds them.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
+        let (relay, joining) = delayed_join(&scratch, &hub, &hub_client, &desk).await;
         // Meanwhile the link there is rotates.
         rotate(&desk_client, key()).await.unwrap();
         let now = token(&scratch);
         relay.hold(false);
         let refused = joining.await.unwrap().unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
         assert_eq!(
             reason(&refused).as_deref(),
             Some("link_changed"),
@@ -1373,6 +1380,44 @@ async fn a_join_does_not_replace_a_link_made_while_its_hub_answered() {
         );
         assert_eq!(token(&scratch), now);
         assert!(takes(&hub, &now).await);
+        forwards(&desk_client).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_does_not_land_after_another_was_made_and_ended_while_its_hub_answered() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = two(&scratch).await;
+        let (relay, joining) = delayed_join(&scratch, &hub, &hub_client, &desk).await;
+        // Meanwhile it is linked, at which the hub ends what it granted
+        // before, and unlinked: it is as it was, and the grant is worth
+        // nothing.
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        unlink(&desk_client, None).await.unwrap();
+        relay.hold(false);
+        let refused = joining.await.unwrap().unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
+        assert_eq!(
+            reason(&refused).as_deref(),
+            Some("link_changed"),
+            "{refused}"
+        );
+        assert_eq!(status(&desk_client).await.role, ServerRole::Unassigned);
+        assert_eq!(
+            server_db(&scratch, "desk")
+                .query_row("SELECT count(*) FROM hub_link", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // It joins as any unassigned server does.
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
         forwards(&desk_client).await;
     })
     .await;

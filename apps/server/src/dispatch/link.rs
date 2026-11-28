@@ -655,7 +655,10 @@ impl Core {
                 "that is not a link from `ritornelctl link invite`",
             )
         })?;
-        let before = stores.server.hub_link().map_err(internal)?;
+        let (changes, before) = {
+            let changing = lock(&self.own_link);
+            (*changing, stores.server.hub_link().map_err(internal)?)
+        };
         match &before {
             None if lock(&self.this).role == ServerRole::Unassigned => {}
             Some(held) if held.hub == invite.hub && held.hub_public_key == invite.key => {}
@@ -731,15 +734,14 @@ impl Core {
             linked_at_ms: self.clock.now_ms(),
         };
         {
-            let _changing = lock(&self.own_link);
+            let mut changing = lock(&self.own_link);
             // Carried out by another call meanwhile.
             if carried_out(stores, command)? {
                 return self.link_status(stores);
             }
-            // The link this join set out from. One made, replaced or ended
-            // while the hub answered is newer than what it granted.
-            let token = |link: &Option<HubLink>| link.as_ref().map(|link| link.token.hash());
-            if token(&stores.server.hub_link().map_err(internal)?) != token(&before) {
+            // A link made, replaced or ended while the hub answered is newer
+            // than what it granted, though there be none again.
+            if *changing != changes {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     "this server's link changed while it was joining: join again if it is still \
@@ -787,6 +789,7 @@ impl Core {
             if !linked {
                 return self.link_status(stores);
             }
+            *changing += 1;
             let mut this = lock(&self.this);
             self.changed(&mut this);
         }
@@ -851,11 +854,12 @@ impl Core {
         // The receipt and the role are read with the link held still, so that
         // the command sent twice at once is carried out once and answered
         // twice.
-        let changing = lock(&self.own_link);
+        let mut changing = lock(&self.own_link);
         if !carried_out(stores, command)? {
             let role = lock(&self.this).role;
             if role == ServerRole::Satellite {
                 self.leave_hub(stores, params.server_id, command)?;
+                *changing += 1;
             } else if let Some(satellite) = params.server_id {
                 self.unlink_satellite(stores, satellite, command)?;
             } else if role == ServerRole::Hub {
@@ -1104,7 +1108,7 @@ impl Core {
             asked => asked?,
         };
         let new = SessionToken::new(renewed.token);
-        let _changing = lock(&self.own_link);
+        let mut changing = lock(&self.own_link);
         if !self.follows(uplink) {
             return Err(link_changed());
         }
@@ -1113,7 +1117,10 @@ impl Core {
             .replace_link_token(&old, &new, command)
             .map_err(|error| failed(Error::Store(error)))?
         {
-            Some(true) => uplink.set_token(new),
+            Some(true) => {
+                *changing += 1;
+                uplink.set_token(new);
+            }
             Some(false) => return Err(link_changed()),
             // Carried out by another call meanwhile, with its own token.
             None => {}

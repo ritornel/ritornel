@@ -228,8 +228,10 @@ pub(crate) struct Core {
     linking: Mutex<Vec<crate::link::Peer>>,
     /// Held while this server's own link to a hub changes, so that
     /// `server.db` and `uplink` agree. Never held while waiting on the hub:
-    /// a satellite is unlinked whether or not its hub answers.
-    own_link: Mutex<()>,
+    /// a satellite is unlinked whether or not its hub answers. It counts the
+    /// changes made, so that a join, which does wait on the hub, finds out
+    /// whether one was made meanwhile.
+    own_link: Mutex<u64>,
     /// Held by a rotation of this server's link token from its first call to
     /// the hub to its last, so that there is one at a time.
     rotating: Mutex<()>,
