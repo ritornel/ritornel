@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use ritornel_client::Credential;
 use ritornel_contract::methods::{LinkCopiesCall, LinkTracksCall, Method};
 use ritornel_contract::{
     ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams, RpcError,
     TrackSummary, route,
 };
-use ritornel_engine::Error;
 use ritornel_engine::playback::{Catalog, Copy, FileFacts, TrackDisplay};
+use ritornel_engine::{Error, SessionToken};
 use tracing::{info, warn};
 
 use crate::uplink::Uplink;
@@ -243,6 +244,13 @@ impl HubCache {
     /// Takes the recorded failure kind for `appearance`, if any.
     pub(crate) fn take_fetch_failure(&self, appearance: Id) -> Option<FetchFailure> {
         self.lock().fetch_failures.remove(&appearance)
+    }
+
+    /// Forgets everything known of the hub's library, on disk too: this
+    /// server is no longer linked to it.
+    pub(crate) fn clear(&self) {
+        *self.lock() = CacheState::default();
+        self.persist_latest();
     }
 
     /// Serializes disk writes under `persist_lock`, taking a fresh snapshot of
@@ -534,11 +542,29 @@ impl HubCatalog {
         Err(last)
     }
 
-    /// The master, pulled from the hub if it is not kept here already.
+    /// The master, pulled from the hub if it is not kept here already. A
+    /// pull cut off by the link's token being replaced, which ends what the
+    /// old one had open, is made again with the new one.
     fn pull(
         &self,
         appearance: Id,
         copy: &HubCopy,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PathBuf, Error> {
+        let token = self.uplink.token();
+        let pulled = self.pull_once(appearance, copy, &token, cancel);
+        let now = self.uplink.token();
+        if pulled.is_err() && now.hash() != token.hash() && !*cancel.borrow() {
+            return self.pull_once(appearance, copy, &now, cancel);
+        }
+        pulled
+    }
+
+    fn pull_once(
+        &self,
+        appearance: Id,
+        copy: &HubCopy,
+        token: &SessionToken,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<PathBuf, Error> {
         let kept = self.kept(copy);
@@ -559,7 +585,7 @@ impl HubCatalog {
             copy.source_item_id,
             copy.revision
         );
-        let credential = self.uplink.credential();
+        let credential = Credential::new(token.expose());
         let started = std::time::Instant::now();
         let mut cancel = cancel.clone();
         let pulled = self.uplink.block_on(async {
@@ -593,7 +619,11 @@ impl HubCatalog {
         // it wrote to, are dropped by now.
         let Some(pulled) = pulled.flatten() else {
             discard(&part);
-            return Err(stopping());
+            return Err(if self.uplink.ended() {
+                Error::HubUnreachable("the link to the hub has ended".to_owned())
+            } else {
+                stopping()
+            });
         };
         match pulled {
             Ok(bytes) if bytes == copy.size_bytes => {
@@ -647,6 +677,20 @@ fn discard(part: &Path) {
             warn!(%error, path = %part.display(), "a partial master could not be removed");
         }
         _ => {}
+    }
+}
+
+/// Lets every master kept in `cache` go: they are of a hub this server is
+/// no longer linked to.
+pub(crate) fn empty(cache: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Err(error) = std::fs::remove_file(&path) {
+            warn!(%error, path = %path.display(), "a kept master could not be let go");
+        }
     }
 }
 

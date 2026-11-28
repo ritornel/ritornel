@@ -15,6 +15,8 @@ use ritornel_contract::{
 };
 use ritornel_engine::{Client, Entropy, LinkSession, SessionToken, Signer, SubjectKind};
 
+use tokio::sync::watch;
+
 use crate::Listen;
 use crate::session::{Caller, SessionGrant};
 
@@ -94,9 +96,18 @@ impl Peer {
 
 /// The link sessions a hub has issued, by the hash of their tokens. A
 /// request's token is checked against them in memory, as the local
-/// credential is.
+/// credential is. A satellite holds one, and two from when it renews its
+/// token until it uses the new one.
 #[derive(Debug, Default)]
-pub(crate) struct LinkSessions(RwLock<HashMap<[u8; 32], Peer>>);
+pub(crate) struct LinkSessions(RwLock<HashMap<[u8; 32], Active>>);
+
+/// A link session that has not been revoked.
+#[derive(Debug)]
+struct Active {
+    peer: Peer,
+    /// Dropped with it, which ends whatever HTTP request it has under way.
+    ended: watch::Sender<()>,
+}
 
 impl LinkSessions {
     pub(crate) fn new(sessions: Vec<LinkSession>) -> Self {
@@ -104,26 +115,44 @@ impl LinkSessions {
         for session in sessions {
             held.add(
                 session.token_hash,
-                session.peer,
-                session.session,
-                SessionGrant::custom(session.role, session.permissions),
+                Peer {
+                    server: session.peer,
+                    session: session.session,
+                    grant: SessionGrant::custom(session.role, session.permissions),
+                },
             );
         }
         held
     }
 
-    /// Takes a session in, ending any the same satellite held before.
-    pub(crate) fn add(&self, token_hash: [u8; 32], server: Id, session: Id, grant: SessionGrant) {
-        let mut held = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        held.retain(|_, peer| peer.server != server);
-        held.insert(
-            token_hash,
-            Peer {
-                server,
-                session,
-                grant,
-            },
-        );
+    /// Takes a session in, beside any the satellite holds.
+    pub(crate) fn add(&self, token_hash: [u8; 32], peer: Peer) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                token_hash,
+                Active {
+                    peer,
+                    ended: watch::Sender::new(()),
+                },
+            );
+    }
+
+    /// Ends the sessions that `which` picks, and returns their public IDs.
+    pub(crate) fn end(&self, which: impl Fn(&Peer) -> bool) -> Vec<Id> {
+        let mut ended = Vec::new();
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, active| {
+                let ends = which(&active.peer);
+                if ends {
+                    ended.push(active.peer.session);
+                }
+                !ends
+            });
+        ended
     }
 
     /// The satellite whose link session `token` is, if it is one.
@@ -134,16 +163,36 @@ impl LinkSessions {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&token.hash())
-            .copied()
+            .map(|active| active.peer)
     }
 
-    /// Whether `session` is still the active link session for `server`.
+    /// Whether `session` is still an active link session of `server`.
     pub(crate) fn is_current(&self, server: Id, session: Id) -> bool {
+        self.held(|peer| peer.server == server && peer.session == session) > 0
+    }
+
+    /// How many active sessions `server` holds.
+    pub(crate) fn of(&self, server: Id) -> usize {
+        self.held(|peer| peer.server == server)
+    }
+
+    fn held(&self, which: impl Fn(&Peer) -> bool) -> usize {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .any(|peer| peer.server == server && peer.session == session)
+            .filter(|active| which(&active.peer))
+            .count()
+    }
+
+    /// What closes when `session` ends. `None` if it has.
+    pub(crate) fn ended(&self, session: Id) -> Option<watch::Receiver<()>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find(|active| active.peer.session == session)
+            .map(|active| active.ended.subscribe())
     }
 }
 
@@ -595,27 +644,35 @@ mod tests {
     }
 
     #[test]
-    fn a_satellite_holds_one_link_session() {
+    fn a_link_session_is_held_until_it_ends_and_then_says_so() {
         let sessions = LinkSessions::default();
-        let grant = SessionGrant::for_role(ritornel_contract::TokenRole::Personal);
-        let (peer, other) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
-        let (old, new) = (SessionToken::new("old"), SessionToken::new("new"));
-        sessions.add(old.hash(), peer, Id::from_bytes([3; 16]), grant);
-        sessions.add(
-            SessionToken::new("o").hash(),
-            other,
-            Id::from_bytes([4; 16]),
-            grant,
-        );
-        sessions.add(new.hash(), peer, Id::from_bytes([5; 16]), grant);
-        assert_eq!(sessions.peer(&old), None);
-        assert_eq!(sessions.peer(&new).map(|peer| peer.server), Some(peer));
-        assert_eq!(
-            sessions
-                .peer(&SessionToken::new("o"))
-                .map(|peer| peer.server),
-            Some(other)
-        );
+        let held = |server, session| Peer {
+            server: Id::from_bytes([server; 16]),
+            session: Id::from_bytes([session; 16]),
+            grant: SessionGrant::for_role(ritornel_contract::TokenRole::Personal),
+        };
+        let (old, new, other) = (held(1, 3), held(1, 5), held(2, 4));
+        let token = |peer: Peer| SessionToken::new(peer.session.to_string());
+        for peer in [old, new, other] {
+            sessions.add(token(peer).hash(), peer);
+        }
+        // Both of one satellite's work, while it replaces one with the other.
+        assert_eq!(sessions.of(old.server), 2);
+        assert_eq!(sessions.peer(&token(old)), Some(old));
+        assert_eq!(sessions.peer(&token(new)), Some(new));
+        let ending = sessions.ended(old.session).unwrap();
+        let staying = sessions.ended(new.session).unwrap();
+
+        let ended = sessions.end(|peer| peer.session == old.session);
+        assert_eq!(ended, [old.session]);
+        assert_eq!(sessions.peer(&token(old)), None);
+        assert!(!sessions.is_current(old.server, old.session));
+        assert!(ending.has_changed().is_err());
+        assert!(sessions.ended(old.session).is_none());
+        // The others stay.
+        assert_eq!(staying.has_changed().ok(), Some(false));
+        assert!(sessions.is_current(new.server, new.session));
+        assert_eq!(sessions.peer(&token(other)), Some(other));
     }
 
     #[test]

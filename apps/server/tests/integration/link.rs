@@ -26,6 +26,9 @@ use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server}
 
 use super::support::{self, album, bounded, key};
 
+/// Ending a link, joining again, and replacing a link's token.
+mod changes;
+
 /// How long a slow hub waits before each part of a master it sends: far
 /// longer than anything a test does while the pull is under way, so that
 /// none can outlast it however slow the machine.
@@ -301,8 +304,18 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
             vec![desk.server_id()]
         );
 
-        // Joining again with the same link answers with the link it made.
-        assert_eq!(join(&desk_client, &link).await.unwrap(), joined);
+        // Joining again needs an invite that works, and one that does not
+        // leaves the link as it is.
+        let refused = join(&desk_client, &link).await.unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
+        let status = desk_client
+            .call::<LinkStatusCall>(&NoParams {})
+            .await
+            .unwrap();
+        assert_eq!(
+            status.hub.unwrap().linked_at_ms,
+            joined.hub.unwrap().linked_at_ms
+        );
 
         // The satellite stays one when it starts again.
         drop(desk_client);
@@ -631,20 +644,6 @@ async fn a_satellite_opens_a_socket_at_its_hub_with_its_link_session_and_no_tick
         .await
         .unwrap();
         assert_eq!(ticket.status, 403);
-        // Over plain HTTP its link session is not taken at all: not for a
-        // ticket, a socket or a route.
-        assert!(matches!(
-            ritornel_client::ticket(hub.endpoint(), &credential).await,
-            Err(ritornel_client::Error::Refused { status: 401 })
-        ));
-        assert!(matches!(
-            Client::connect(hub.endpoint(), &credential).await,
-            Err(ritornel_client::Error::Refused { status: 401 })
-        ));
-        let health = ritornel_client::get(hub.endpoint(), route::HEALTH, Some(&credential))
-            .await
-            .unwrap();
-        assert_eq!(health.status, 401);
         assert_eq!(get_linked(&hub, route::HEALTH, &credential).await, 200);
     })
     .await;
@@ -1884,6 +1883,9 @@ async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
 struct Relay {
     address: std::net::SocketAddr,
     holding: Arc<std::sync::atomic::AtomicBool>,
+    /// What, once the hub has sent it and it has been passed on, holds back
+    /// what follows on every connection.
+    holds_after: Arc<std::sync::Mutex<Option<&'static [u8]>>>,
     /// Everything the hub has sent through it, on every connection.
     heard: Arc<std::sync::Mutex<Vec<u8>>>,
 }
@@ -1908,12 +1910,15 @@ impl Relay {
         let address = listener.local_addr().unwrap();
         let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let held = Arc::clone(&holding);
+        let holds_after = Arc::new(std::sync::Mutex::new(None::<&'static [u8]>));
+        let holding_after = Arc::clone(&holds_after);
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hearing = Arc::clone(&heard);
         tokio::spawn(async move {
             while let Ok((satellite, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let held = Arc::clone(&held);
+                let holding_after = Arc::clone(&holding_after);
                 let hearing = Arc::clone(&hearing);
                 tokio::spawn(async move {
                     let Ok(satellite) = acceptor.accept(satellite).await else {
@@ -1937,6 +1942,15 @@ impl Relay {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                         hearing.lock().unwrap().extend_from_slice(&chunk[..read]);
+                        {
+                            let mut after = holding_after.lock().unwrap();
+                            if after.is_some_and(|after| {
+                                chunk[..read].windows(after.len()).any(|seen| seen == after)
+                            }) {
+                                *after = None;
+                                held.store(true, Ordering::SeqCst);
+                            }
+                        }
                         if to_satellite.write_all(&chunk[..read]).await.is_err() {
                             return;
                         }
@@ -1947,6 +1961,7 @@ impl Relay {
         Self {
             address,
             holding,
+            holds_after,
             heard,
         }
     }

@@ -158,6 +158,8 @@ export const METHODS = {
   "record.dismiss": { kind: "command", needs: ["library:write"], linkOnly: false },
   "link.invite": { kind: "session", needs: ["access:manage"], linkOnly: false },
   "link.join": { kind: "command", needs: ["access:manage"], linkOnly: false },
+  "link.unlink": { kind: "command", needs: ["access:manage"], linkOnly: false },
+  "link.rotate": { kind: "command", needs: ["access:manage"], linkOnly: false },
   "link.status": { kind: "query", needs: ["status:read"], linkOnly: false },
   "link.tracks": { kind: "query", needs: ["library:read"], linkOnly: true },
   "link.copies": { kind: "query", needs: ["library:read"], linkOnly: true },
@@ -165,6 +167,8 @@ export const METHODS = {
   "link.event": { kind: "session", needs: ["library:read", "status:read"], linkOnly: true },
   "link.handoff": { kind: "session", needs: ["playback:control"], linkOnly: true },
   "link.ping": { kind: "session", needs: ["status:read"], linkOnly: true },
+  "link.renew": { kind: "session", needs: [], linkOnly: true },
+  "link.confirm": { kind: "session", needs: [], linkOnly: true },
   "server.settings": { kind: "query", needs: ["server:manage"], linkOnly: false },
   "server.setSettings": { kind: "command", needs: ["server:manage"], linkOnly: false },
   "corrections.discs": { kind: "query", needs: ["folders:manage"], linkOnly: false },
@@ -271,6 +275,8 @@ export type MethodMap = {
   "record.dismiss": { params: DismissParams; result: Dismissed };
   "link.invite": { params: LinkInviteParams; result: LinkInvite };
   "link.join": { params: LinkJoinParams; result: LinkStatus };
+  "link.unlink": { params: LinkUnlinkParams; result: LinkStatus };
+  "link.rotate": { params: LinkRotateParams; result: LinkStatus };
   "link.status": { params: NoParams; result: LinkStatus };
   "link.tracks": { params: LinkTracksParams; result: LinkTracks };
   "link.copies": { params: LinkCopiesParams; result: LinkCopies };
@@ -278,6 +284,8 @@ export type MethodMap = {
   "link.event": { params: LinkPlayerEvent; result: NoParams };
   "link.handoff": { params: LinkHandoffParams; result: HandoffResult };
   "link.ping": { params: LinkPingParams; result: LinkPinged };
+  "link.renew": { params: LinkRenewParams; result: LinkRenewed };
+  "link.confirm": { params: NoParams; result: NoParams };
   "server.settings": { params: NoParams; result: ServerSettings };
   "server.setSettings": { params: SetServerSettingsParams; result: ServerSettingsSet };
   "corrections.discs": { params: DiscsParams; result: DiscList };
@@ -4785,6 +4793,28 @@ export type LinkPlayerEvent = { "topic": "playback" } & PlaybackEvent | { "topic
 };
 
 /**
+ * The params of `link.renew`.
+ */
+export type LinkRenewParams = {
+  /**
+   * The signature, as 128 hex digits, of [`link_renew_proof`] with the
+   * key the satellite proved when it joined.
+   */
+  proof: string,
+};
+
+/**
+ * The result of `link.renew`.
+ */
+export type LinkRenewed = {
+  /**
+   * The new link session's token. The one the satellite holds works
+   * until this one is used.
+   */
+  token: string,
+};
+
+/**
  * What a satellite sends to `POST /v1/link` to join: the invite's secret
  * and who it is.
  */
@@ -4819,7 +4849,18 @@ export type LinkRequest = {
 };
 
 /**
- * The result of `link.status`, and of `link.join`.
+ * The params of `link.rotate`.
+ */
+export type LinkRotateParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  idempotencyKey: string,
+};
+
+/**
+ * The result of `link.status`, `link.join`, `link.unlink` and
+ * `link.rotate`.
  */
 export type LinkStatus = {
   /**
@@ -4879,6 +4920,21 @@ export type LinkTracksParams = {
    * order.
    */
   release?: string,
+};
+
+/**
+ * The params of `link.unlink`.
+ */
+export type LinkUnlinkParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  idempotencyKey: string,
+  /**
+   * On a hub, the satellite to unlink. On a satellite, left out or its
+   * hub's ID.
+   */
+  serverId?: string,
 };
 
 /**
@@ -7212,7 +7268,8 @@ export type SatelliteStatus = {
    */
   name: string,
   /**
-   * When it joined, as Unix milliseconds.
+   * When its link session was issued, as Unix milliseconds: when it
+   * joined, or last rotated its token.
    */
   linkedAtMs: number,
   /**

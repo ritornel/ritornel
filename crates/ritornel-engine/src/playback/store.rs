@@ -744,6 +744,18 @@ impl ServerStore {
         })
     }
 
+    /// The player plays for no listener now, and starts `current` again from
+    /// its beginning.
+    pub(crate) fn leave_listener(&self, current: Option<i64>) -> Result<(), Error> {
+        self.transact(move |transaction, now_ms, _| {
+            transaction.execute(
+                "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
+                [],
+            )?;
+            save_place(transaction, current, 0, None, now_ms)
+        })
+    }
+
     /// Records why an entry could not be played.
     pub(crate) fn mark_failed(&self, entry: i64, reason: String) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {

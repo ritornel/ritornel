@@ -44,6 +44,8 @@ pub(crate) fn is_activity(method: &str) -> bool {
             | "events.unsubscribe"
             | "link.ping"
             | "link.event"
+            | "link.renew"
+            | "link.confirm"
             | "players.list"
     )
 }
@@ -72,6 +74,12 @@ impl Activity {
         } else {
             self.playing.remove(&server);
         }
+    }
+
+    /// `server` is no longer linked.
+    pub(crate) fn forget(&mut self, server: Id) {
+        self.called.remove(&server);
+        self.playing.remove(&server);
     }
 
     fn plays(&self, now_ms: i64) -> bool {
@@ -176,6 +184,8 @@ mod tests {
             "events.unsubscribe",
             "link.ping",
             "link.event",
+            "link.renew",
+            "link.confirm",
             "players.list",
         ] {
             assert!(!is_activity(kept), "{kept}");
@@ -188,6 +198,15 @@ mod tests {
     #[test]
     fn the_default_is_while_active_for_thirty_minutes() {
         assert_eq!(Awake::default(), WHILE_ACTIVE);
+    }
+
+    #[test]
+    fn a_server_unlinked_keeps_nothing_awake() {
+        let mut activity = Activity::default();
+        activity.called(server(1), 1_000);
+        activity.pinged(server(1), true, 1_000);
+        activity.forget(server(1));
+        assert!(!keeps_awake(WHILE_ACTIVE, &activity, 1_000));
     }
 
     #[test]

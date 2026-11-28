@@ -23,13 +23,13 @@ use ritornel_contract::methods::{
     JobsCancel, JobsGet, JobsList, LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish,
     LastfmSignInStart, LastfmSignOut, LastfmStatusCall, LastfmSync, LibraryCreate,
     LibraryRevisions, LibrarySearch, LibrarySetSettings, LibrarySetWatching, LibrarySettingsCall,
-    LibraryStats, LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing, LinkStatusCall,
-    LinkTracksCall, ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall,
-    MediaTokenCall, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume,
-    PlaybackSeek, PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove,
-    QueueRemove, QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup, ServerHello,
-    ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, SourcesList,
-    SourcesTracks, TracksGet,
+    LibraryStats, LinkConfirm, LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing,
+    LinkRenew, LinkRotate, LinkStatusCall, LinkTracksCall, LinkUnlink, ListClose, ListLocate,
+    ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, Method, PlaybackGet, PlaybackJump,
+    PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSkip,
+    PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove, QueueWindow, RatingsSet,
+    RecordDismiss, ScanStart, ServerBackup, ServerHello, ServerSetSettings, ServerSettingsCall,
+    ServerStatus, ServersList, SourcesAdd, SourcesList, SourcesTracks, TracksGet,
 };
 use ritornel_contract::{
     ART_SIZES, CONTRACT_VERSION, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams, Id,
@@ -221,9 +221,17 @@ pub(crate) struct Core {
     /// The catalogue the library is asked about at, once the server has
     /// started, on a server built with one.
     catalogue: std::sync::OnceLock<Arc<dyn ritornel_source::Catalogue>>,
-    /// Serializes `POST /v1/link` key checks, invite redemption, and session
-    /// publication so concurrent joins or re-pairings cannot race.
+    /// Held while a satellite's link sessions change, so that `server.db` and
+    /// `link_sessions` agree: a join's key checks, invite redemption and
+    /// publication, a renewal, and a revocation.
     linking: Mutex<()>,
+    /// Held while this server's own link to a hub changes, so that
+    /// `server.db` and `uplink` agree. Never held while waiting on the hub:
+    /// a satellite is unlinked whether or not its hub answers.
+    own_link: Mutex<()>,
+    /// Held by a rotation of this server's link token from its first call to
+    /// the hub to its last, so that there is one at a time.
+    rotating: Mutex<()>,
     /// Held by a lookup from its receipt's check to its commit, so that no
     /// two lookups ask the same thing at once.
     lookup: Mutex<()>,
@@ -356,6 +364,8 @@ impl Core {
             awake: Mutex::default(),
             naming: Mutex::default(),
             linking: Mutex::default(),
+            own_link: Mutex::default(),
+            rotating: Mutex::default(),
             clock,
             entropy,
             bounds,
@@ -719,8 +729,8 @@ impl Core {
         mut wire: W,
     ) -> Result<(), W> {
         // One lock for the check and for the task, so that a stop sees
-        // either none of this or all of it, and a link re-pairing that ran
-        // `close_linked` cannot be raced by an upgrade holding a revoked token.
+        // either none of this or all of it, and a link session that ended, with
+        // its sockets closed, cannot be raced by an upgrade holding its token.
         let mut sessions = lock(&self.sessions);
         if let Some(peer) = peer
             && !self.link_sessions.is_current(peer.server, peer.session)
@@ -742,13 +752,18 @@ impl Core {
         Ok(())
     }
 
-    /// Closes every session that is the link of the satellite `peer`.
-    pub(crate) fn close_linked(&self, peer: Id) {
+    /// Closes every open session that is one of the link sessions `ended`.
+    fn close_linked(&self, ended: &[Id]) {
         for session in lock(&self.sessions).open.values() {
-            if session.peer() == Some(peer) {
+            if session.public_id().is_some_and(|id| ended.contains(&id)) {
                 session.close();
             }
         }
+    }
+
+    /// The sessions open now.
+    fn open_sessions(&self) -> Vec<Arc<Session>> {
+        lock(&self.sessions).open.values().cloned().collect()
     }
 
     /// Ends a session whose transport has gone.
@@ -958,6 +973,13 @@ impl Core {
                 "this server has no such method",
             ));
         };
+        // A call that was waiting its turn as its link session was revoked.
+        if session.peer().is_some() && session.is_closed() {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the session has closed",
+            ));
+        }
         if !session.greeted() && row.name != ServerHello::NAME {
             return Err(
                 RpcError::new(ErrorCode::Invalid, "the first call is server.hello")
@@ -1279,6 +1301,12 @@ impl Core {
             LinkJoin::NAME => {
                 run::<LinkJoin>(params, |params| self.link_join(stores, session, &params))
             }
+            LinkUnlink::NAME => {
+                run::<LinkUnlink>(params, |params| self.link_unlink(stores, session, &params))
+            }
+            LinkRotate::NAME => {
+                run::<LinkRotate>(params, |params| self.link_rotate(stores, session, &params))
+            }
             LinkStatusCall::NAME => run::<LinkStatusCall>(params, |_| self.link_status(stores)),
             LinkTracksCall::NAME => {
                 run::<LinkTracksCall>(params, |params| self.link_tracks(stores, &params))
@@ -1293,6 +1321,13 @@ impl Core {
                 run::<methods::LinkEvent>(params, |report| self.link_event(session, report))
             }
             LinkPing::NAME => run::<LinkPing>(params, |params| self.link_ping(session, params)),
+            LinkRenew::NAME => {
+                run::<LinkRenew>(params, |params| self.link_renew(stores, session, &params))
+            }
+            LinkConfirm::NAME => run::<LinkConfirm>(params, |_| {
+                self.link_confirm(stores, session)?;
+                Ok(ritornel_contract::NoParams {})
+            }),
             ServerSettingsCall::NAME => {
                 run::<ServerSettingsCall>(params, |_| self.server_settings(stores, show_paths))
             }
@@ -1447,6 +1482,11 @@ impl Core {
                 )
                 .with_detail("field", field));
             }
+        }
+        // A satellite that says hello with a new token keeps it, though it
+        // stopped before it could say so.
+        if let Err(error) = self.link_confirm(stores, session) {
+            warn!(error = %error.message, "a satellite's old link session could not be ended");
         }
         if let Some(presence) = &hello.presence {
             self.player_connected(stores, session, hello, presence)?;

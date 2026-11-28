@@ -2,14 +2,24 @@
 //! satellite the one `hub_link` row, and on a hub a session for each
 //! satellite. See "Hub and satellites" in docs/internals/linking.md.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use ritornel_contract::{PermissionSet, TokenRole};
 
+use crate::jobs::{receipt, record_receipt};
 use crate::server_store::{
     ServerIdentity, permissions_from_json, permissions_to_json, read_identity,
 };
-use crate::{Client, Error, Id, LibraryStore, ServerStore, SessionToken, WriteRequest, new_id};
+use crate::{
+    Client, Command, Error, Id, LibraryStore, ServerStore, SessionToken, WriteRequest, new_id,
+};
+
+/// What each command on a link is kept as, in its receipt. What it answers is
+/// the link as it then is, so the receipt says only that it was carried out.
+const JOIN_METHOD: &str = "link.join";
+const UNLINK_METHOD: &str = "link.unlink";
+const ROTATE_METHOD: &str = "link.rotate";
+const CARRIED_OUT: &str = "true";
 
 /// A satellite's link to its hub.
 #[derive(Debug, Clone)]
@@ -30,6 +40,27 @@ pub struct HubLink {
     pub token: SessionToken,
     /// When the satellite joined, as Unix milliseconds.
     pub linked_at_ms: i64,
+}
+
+impl HubLink {
+    /// Whether `other` is a link to the same library at the same hub, under
+    /// the same key.
+    pub fn is_of(&self, other: &HubLink) -> bool {
+        (self.hub, self.hub_public_key, self.library_id)
+            == (other.hub, other.hub_public_key, other.library_id)
+    }
+}
+
+/// A link session issued in place of another.
+#[derive(Debug, Clone)]
+pub struct RenewedSession {
+    /// Its public ID.
+    pub session: Id,
+    /// Its token, returned here only.
+    pub token: SessionToken,
+    /// The sessions it took the place of at once: ones issued before it and
+    /// never used.
+    pub revoked: Vec<Id>,
 }
 
 /// One satellite's session at a hub.
@@ -61,25 +92,37 @@ impl ServerStore {
         self.read(read_hub_link)
     }
 
-    /// Makes this server a satellite of the hub `link` names: records the
-    /// link, the role and the library in one transaction, and returns the
-    /// identity as it now is. A server that already holds a library, or is
-    /// linked already, is refused and left as it was.
-    pub fn link_to_hub(&self, link: &HubLink) -> Result<ServerIdentity, Error> {
+    /// Makes this server a satellite of the hub `link` names, for the
+    /// command `command`: records the link, the role, the library and the
+    /// receipt in one transaction, and returns the identity as it now is.
+    ///
+    /// A satellite of that hub and library, under the key it pinned, has its
+    /// link replaced: the token, the routes, the hub's epoch and its name. A
+    /// server that holds a library, or is linked to another hub or library,
+    /// is refused and left as it was.
+    pub fn link_to_hub(&self, link: &HubLink, command: Command) -> Result<ServerIdentity, Error> {
         let link = link.clone();
-        self.transact(move |transaction, _, _| {
+        self.transact(move |transaction, now_ms, _| {
             let identity =
                 read_identity(transaction)?.ok_or(Error::Corrupt("a server with no identity"))?;
-            if identity.role != crate::Role::Unassigned || read_hub_link(transaction)?.is_some() {
-                return Err(Error::Invalid(
-                    "this server already holds a library or is linked to a hub",
-                ));
+            match (identity.role, read_hub_link(transaction)?) {
+                (crate::Role::Unassigned, None) => {}
+                (crate::Role::Satellite, Some(held)) if held.is_of(&link) => {}
+                _ => {
+                    return Err(Error::Invalid(
+                        "this server already holds a library or is linked to another hub",
+                    ));
+                }
             }
             transaction.execute(
                 "INSERT INTO hub_link
                    (id, hub_server_id, hub_public_key, hub_name, library_id, hub_epoch,
                     routes_json, token, linked_at_ms)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (id) DO UPDATE SET
+                   hub_name = excluded.hub_name, hub_epoch = excluded.hub_epoch,
+                   routes_json = excluded.routes_json, token = excluded.token,
+                   linked_at_ms = excluded.linked_at_ms",
                 (
                     link.hub.as_bytes(),
                     link.hub_public_key,
@@ -95,7 +138,60 @@ impl ServerStore {
                 "UPDATE server_identity SET role = 'satellite', library_id = ?1 WHERE id = 1",
                 [link.library_id.as_bytes()],
             )?;
+            record_receipt(transaction, &command, JOIN_METHOD, CARRIED_OUT, now_ms)?;
             read_identity(transaction)?.ok_or(Error::Corrupt("a server with no identity"))
+        })
+    }
+
+    /// Ends this server's link to its hub, for the command `command`: the
+    /// link is removed and the server holds no library, in one transaction.
+    /// The player's listener goes too, since it is the hub's library's.
+    ///
+    /// Returns the identity as it now is, or `None` if the command was
+    /// carried out before, and changes nothing then. A server with no link
+    /// is refused as [`Error::NotFound`].
+    pub fn unlink_from_hub(&self, command: Command) -> Result<Option<ServerIdentity>, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            if receipt(transaction, &command)?.is_some() {
+                return Ok(None);
+            }
+            if transaction.execute("DELETE FROM hub_link WHERE id = 1", [])? == 0 {
+                return Err(Error::NotFound("a link to a hub"));
+            }
+            transaction.execute(
+                "UPDATE server_identity SET role = 'unassigned', library_id = NULL WHERE id = 1",
+                [],
+            )?;
+            transaction.execute(
+                "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
+                [],
+            )?;
+            record_receipt(transaction, &command, UNLINK_METHOD, CARRIED_OUT, now_ms)?;
+            read_identity(transaction)?
+                .ok_or(Error::Corrupt("a server with no identity"))
+                .map(Some)
+        })
+    }
+
+    /// Replaces the token of this server's link with `new`, for the command
+    /// `command`, if the link still holds `old`. Whether it did: a link
+    /// ended or made again meanwhile is left as it is.
+    pub fn replace_link_token(
+        &self,
+        old: &SessionToken,
+        new: &SessionToken,
+        command: Command,
+    ) -> Result<bool, Error> {
+        let (old, new) = (old.clone(), new.clone());
+        self.transact(move |transaction, now_ms, _| {
+            let replaced = transaction.execute(
+                "UPDATE hub_link SET token = ?1 WHERE id = 1 AND token = ?2",
+                (new.expose(), old.expose()),
+            )? > 0;
+            if replaced {
+                record_receipt(transaction, &command, ROTATE_METHOD, CARRIED_OUT, now_ms)?;
+            }
+            Ok(replaced)
         })
     }
 
@@ -149,10 +245,11 @@ impl ServerStore {
                     "a server of this ID is linked already, with another key",
                 ));
             }
-            transaction.execute(
-                "UPDATE session SET revoked_at_ms = ?1
-                 WHERE peer_server_pid = ?2 AND revoked_at_ms IS NULL",
-                (now_ms, peer.as_bytes()),
+            revoke(
+                transaction,
+                now_ms,
+                "peer_server_pid = ?2",
+                &[peer.as_bytes()],
             )?;
             let token = SessionToken::generate(entropy)?;
             let session = new_id(now_ms, entropy)?;
@@ -173,6 +270,114 @@ impl ServerStore {
                 ),
             )?;
             Ok((session, token))
+        })
+    }
+
+    /// Issues another link session to the satellite that holds `current`,
+    /// with the same key, name and grant. `current` stays until the new one
+    /// is confirmed ([`confirm_link_session`](Self::confirm_link_session)).
+    /// One issued after `current` and never confirmed, as when its answer
+    /// was lost, is revoked in its place.
+    ///
+    /// `None` if `current` is not a link session, or has been revoked.
+    pub fn renew_link_session(&self, current: Id) -> Result<Option<RenewedSession>, Error> {
+        self.transact(move |transaction, now_ms, entropy| {
+            let held: Option<(i64, [u8; 16])> = transaction
+                .query_row(
+                    "SELECT id, peer_server_pid FROM session
+                     WHERE public_id = ?1 AND revoked_at_ms IS NULL
+                       AND peer_server_pid IS NOT NULL",
+                    [current.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((row, peer)) = held else {
+                return Ok(None);
+            };
+            let revoked = revoke(
+                transaction,
+                now_ms,
+                "peer_server_pid = ?2 AND id > ?3",
+                &[&peer, &row],
+            )?;
+            let token = SessionToken::generate(entropy)?;
+            let session = new_id(now_ms, entropy)?;
+            transaction.execute(
+                "INSERT INTO session
+                   (public_id, subject_kind, label, kind, role, permissions_json, token_hash,
+                    created_at_ms, peer_server_pid, peer_public_key)
+                 SELECT ?1, subject_kind, label, kind, role, permissions_json, ?2, ?3,
+                        peer_server_pid, peer_public_key
+                 FROM session WHERE id = ?4",
+                (session.as_bytes(), token.hash(), now_ms, row),
+            )?;
+            Ok(Some(RenewedSession {
+                session,
+                token,
+                revoked,
+            }))
+        })
+    }
+
+    /// The satellite that holds the link session `session` has used it:
+    /// revokes the sessions issued to it before, and returns them. None for
+    /// a session that has been revoked itself.
+    pub fn confirm_link_session(&self, session: Id) -> Result<Vec<Id>, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            revoke(
+                transaction,
+                now_ms,
+                "EXISTS (
+                    SELECT 1 FROM session AS used
+                    WHERE used.public_id = ?2 AND used.revoked_at_ms IS NULL
+                      AND used.peer_server_pid = session.peer_server_pid
+                      AND used.id > session.id)",
+                &[session.as_bytes()],
+            )
+        })
+    }
+
+    /// Revokes the link session `session`. Whether it was active.
+    pub fn revoke_link_session(&self, session: Id) -> Result<bool, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            let revoked = revoke(
+                transaction,
+                now_ms,
+                "peer_server_pid IS NOT NULL AND public_id = ?2",
+                &[session.as_bytes()],
+            )?;
+            Ok(!revoked.is_empty())
+        })
+    }
+
+    /// Ends the link of the satellite `peer`, for the command `command`:
+    /// revokes every link session it holds, in one transaction with the
+    /// receipt. What the library has of it, its listens above all, is not
+    /// this file's and stays.
+    ///
+    /// Returns the sessions revoked, or `None` if the command was carried
+    /// out before, and changes nothing then. A server that holds no link
+    /// session is refused as [`Error::NotFound`].
+    pub fn unlink_satellite(&self, peer: Id, command: Command) -> Result<Option<Vec<Id>>, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            if receipt(transaction, &command)?.is_some() {
+                return Ok(None);
+            }
+            let revoked = revoke(
+                transaction,
+                now_ms,
+                "peer_server_pid = ?2",
+                &[peer.as_bytes()],
+            )?;
+            if revoked.is_empty() {
+                return Err(Error::NotFound("a link session of that server"));
+            }
+            transaction.execute(
+                "DELETE FROM server_setting WHERE key = 'player.' || hex(?1)",
+                [peer.as_bytes()],
+            )?;
+            record_receipt(transaction, &command, UNLINK_METHOD, CARRIED_OUT, now_ms)?;
+            Ok(Some(revoked))
         })
     }
 
@@ -217,7 +422,8 @@ impl ServerStore {
         })
     }
 
-    /// The link sessions that have not been revoked, oldest first.
+    /// The link sessions that have not been revoked, oldest first. A
+    /// satellite holds one, and two while it replaces its token.
     pub fn link_sessions(&self) -> Result<Vec<LinkSession>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare(
@@ -319,6 +525,27 @@ impl LibraryStore {
     }
 }
 
+/// Revokes the sessions that `which` picks and that are not revoked yet,
+/// and returns their public IDs. `which` is this module's own SQL, whose
+/// parameters `params` begin at `?2`.
+fn revoke(
+    transaction: &Transaction<'_>,
+    now_ms: i64,
+    which: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Id>, Error> {
+    let mut statement = transaction.prepare(&format!(
+        "UPDATE session SET revoked_at_ms = ?1
+         WHERE revoked_at_ms IS NULL AND {which} RETURNING public_id"
+    ))?;
+    let mut all: Vec<&dyn rusqlite::ToSql> = vec![&now_ms];
+    all.extend(params);
+    let revoked = statement
+        .query_map(all.as_slice(), |row| Ok(Id::from_bytes(row.get(0)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(revoked)
+}
+
 fn read_hub_link(connection: &Connection) -> Result<Option<HubLink>, Error> {
     let row = connection
         .query_row(
@@ -363,7 +590,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{CountingEntropy, FixedClock};
-    use crate::{Role, ServerStore};
+    use crate::{Fingerprint, Role, ServerStore};
 
     fn store() -> ServerStore {
         let store = ServerStore::open_in_memory(
@@ -391,11 +618,18 @@ mod tests {
         }
     }
 
+    fn command(id: u8) -> Command {
+        Command {
+            id: Id::from_bytes([id; 16]),
+            fingerprint: Fingerprint::of("link.test", &[]),
+        }
+    }
+
     #[test]
-    fn joining_makes_a_server_a_satellite_once() {
+    fn joining_makes_a_server_a_satellite_of_one_hub() {
         let store = store();
         assert!(store.hub_link().unwrap().is_none());
-        let identity = store.link_to_hub(&link()).unwrap();
+        let identity = store.link_to_hub(&link(), command(1)).unwrap();
         assert_eq!(identity.role, Role::Satellite);
         assert_eq!(identity.library_id, Some(link().library_id));
         let kept = store.hub_link().unwrap().unwrap();
@@ -419,16 +653,229 @@ mod tests {
             (expected.hub_epoch, expected.routes)
         );
         assert_eq!(kept.token.expose(), expected.token.expose());
-        // A second join, to this hub or another, is refused.
-        assert!(matches!(store.link_to_hub(&link()), Err(Error::Invalid(_))));
+        assert!(store.stored_result(command(1)).unwrap().is_some());
+
+        // Joined again, the same hub and library under the same key: what
+        // may differ is replaced.
+        let again = HubLink {
+            hub_name: "loft".to_owned(),
+            hub_epoch: 7,
+            routes: vec!["10.0.0.2:4747".to_owned()],
+            token: SessionToken::new("b".repeat(64)),
+            linked_at_ms: 2_000,
+            ..link()
+        };
+        let identity = store.link_to_hub(&again, command(2)).unwrap();
+        assert_eq!(identity.role, Role::Satellite);
+        let kept = store.hub_link().unwrap().unwrap();
+        assert_eq!(
+            (kept.hub_name, kept.hub_epoch, kept.routes),
+            (again.hub_name, again.hub_epoch, again.routes)
+        );
+        assert_eq!(
+            (kept.token.expose(), kept.linked_at_ms),
+            (again.token.expose(), 2_000)
+        );
+
+        // Another hub, another library or another key is refused, and
+        // changes nothing.
+        for (at, other) in [
+            HubLink {
+                hub: Id::from_bytes([9; 16]),
+                ..link()
+            },
+            HubLink {
+                library_id: Id::from_bytes([9; 16]),
+                ..link()
+            },
+            HubLink {
+                hub_public_key: [9; 32],
+                ..link()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let command = command(10 + u8::try_from(at).unwrap());
+            assert!(matches!(
+                store.link_to_hub(&other, command),
+                Err(Error::Invalid(_))
+            ));
+            assert!(store.stored_result(command).unwrap().is_none());
+        }
+        assert_eq!(
+            store.hub_link().unwrap().unwrap().token.expose(),
+            again.token.expose()
+        );
     }
 
     #[test]
     fn a_hub_does_not_join_another() {
         let store = store();
         store.claim_library(Id::from_bytes([0x44; 16])).unwrap();
-        assert!(matches!(store.link_to_hub(&link()), Err(Error::Invalid(_))));
+        assert!(matches!(
+            store.link_to_hub(&link(), command(1)),
+            Err(Error::Invalid(_))
+        ));
         assert!(store.hub_link().unwrap().is_none());
+        // Nor has it a link to end.
+        assert!(matches!(
+            store.unlink_from_hub(command(2)),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(store.identity().unwrap().unwrap().role, Role::Hub);
+    }
+
+    #[test]
+    fn unlinking_a_satellite_is_carried_out_once_and_lets_it_join_any_hub() {
+        let store = store();
+        assert!(matches!(
+            store.unlink_from_hub(command(1)),
+            Err(Error::NotFound(_))
+        ));
+        store.link_to_hub(&link(), command(2)).unwrap();
+        store.set_listener(Id::from_bytes([0x66; 16])).unwrap();
+        let identity = store.unlink_from_hub(command(3)).unwrap().unwrap();
+        assert_eq!(
+            (identity.role, identity.library_id),
+            (Role::Unassigned, None)
+        );
+        assert!(store.hub_link().unwrap().is_none());
+        assert_eq!(store.playback_listener().unwrap(), None);
+
+        let other = HubLink {
+            hub: Id::from_bytes([9; 16]),
+            library_id: Id::from_bytes([8; 16]),
+            ..link()
+        };
+        store.link_to_hub(&other, command(4)).unwrap();
+        // The command again does not end the link made since.
+        assert!(store.unlink_from_hub(command(3)).unwrap().is_none());
+        assert_eq!(store.hub_link().unwrap().unwrap().hub, other.hub);
+    }
+
+    #[test]
+    fn a_links_token_is_replaced_only_where_it_is_the_one_expected() {
+        let store = store();
+        store.link_to_hub(&link(), command(1)).unwrap();
+        let (held, new) = (link().token, SessionToken::new("c".repeat(64)));
+        assert!(!store.replace_link_token(&new, &held, command(2)).unwrap());
+        assert!(store.stored_result(command(2)).unwrap().is_none());
+        assert!(store.replace_link_token(&held, &new, command(3)).unwrap());
+        assert!(store.stored_result(command(3)).unwrap().is_some());
+        let kept = store.hub_link().unwrap().unwrap();
+        assert_eq!(kept.token.expose(), new.expose());
+        // Nothing else of the link changed.
+        assert!(kept.is_of(&link()));
+        assert_eq!(kept.linked_at_ms, link().linked_at_ms);
+    }
+
+    /// Issues `peer` a session, as joining does.
+    fn joined(store: &ServerStore, peer: Id) -> Id {
+        let player = PermissionSet::for_role(TokenRole::Player);
+        store
+            .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Player), player)
+            .unwrap()
+            .0
+    }
+
+    fn active(store: &ServerStore) -> Vec<Id> {
+        let sessions = store.link_sessions().unwrap();
+        sessions.iter().map(|held| held.session).collect()
+    }
+
+    #[test]
+    fn a_renewed_session_is_like_the_old_and_ends_it_once_confirmed() {
+        let store = store();
+        let peer = Id::from_bytes([0x55; 16]);
+        let other = joined(&store, Id::from_bytes([0x56; 16]));
+        let old = joined(&store, peer);
+        let new = store.renew_link_session(old).unwrap().unwrap();
+        assert!(new.revoked.is_empty());
+        assert_eq!(active(&store), [other, old, new.session]);
+        let sessions = store.link_sessions().unwrap();
+        let (held, renewed) = (&sessions[1], &sessions[2]);
+        assert_eq!(renewed.token_hash, new.token.hash());
+        assert_ne!(renewed.token_hash, held.token_hash);
+        assert_eq!(
+            (renewed.peer, renewed.public_key, &renewed.label),
+            (held.peer, held.public_key, &held.label)
+        );
+        assert_eq!(
+            (renewed.role, renewed.permissions),
+            (held.role, held.permissions)
+        );
+
+        // The old one used confirms nothing of the new.
+        assert!(store.confirm_link_session(old).unwrap().is_empty());
+        assert_eq!(active(&store), [other, old, new.session]);
+        assert_eq!(store.confirm_link_session(new.session).unwrap(), [old]);
+        assert_eq!(active(&store), [other, new.session]);
+        // Again, and by the one that ended, changes nothing.
+        assert!(store.confirm_link_session(new.session).unwrap().is_empty());
+        assert!(store.confirm_link_session(old).unwrap().is_empty());
+        assert!(store.renew_link_session(old).unwrap().is_none());
+        assert_eq!(active(&store), [other, new.session]);
+        // The local credential is neither renewed nor confirmed.
+        let local = store.local_session().unwrap().unwrap();
+        assert!(store.renew_link_session(local).unwrap().is_none());
+        assert!(store.confirm_link_session(local).unwrap().is_empty());
+        assert!(!store.revoke_link_session(local).unwrap());
+    }
+
+    #[test]
+    fn a_renewal_whose_answer_was_lost_gives_way_to_the_next() {
+        let store = store();
+        let old = joined(&store, Id::from_bytes([0x55; 16]));
+        let lost = store.renew_link_session(old).unwrap().unwrap();
+        let new = store.renew_link_session(old).unwrap().unwrap();
+        assert_eq!(new.revoked, [lost.session]);
+        assert_eq!(active(&store), [old, new.session]);
+        assert_eq!(store.confirm_link_session(new.session).unwrap(), [old]);
+    }
+
+    #[test]
+    fn joining_again_ends_a_renewal_under_way() {
+        let store = store();
+        let peer = Id::from_bytes([0x55; 16]);
+        let old = joined(&store, peer);
+        let new = store.renew_link_session(old).unwrap().unwrap();
+        let again = joined(&store, peer);
+        assert_eq!(active(&store), [again]);
+        assert!(store.confirm_link_session(new.session).unwrap().is_empty());
+        assert_eq!(active(&store), [again]);
+    }
+
+    #[test]
+    fn a_hub_unlinks_a_satellite_once_and_by_name() {
+        let store = store();
+        let (peer, other) = (Id::from_bytes([0x55; 16]), Id::from_bytes([0x56; 16]));
+        let old = joined(&store, peer);
+        let staying = joined(&store, other);
+        let new = store.renew_link_session(old).unwrap().unwrap();
+        store.set_peer_player(peer, true).unwrap();
+        let revoked = store.unlink_satellite(peer, command(1)).unwrap().unwrap();
+        assert_eq!(revoked.len(), 2);
+        assert!(revoked.contains(&old) && revoked.contains(&new.session));
+        assert_eq!(active(&store), [staying]);
+
+        // It may be linked again, with the key it proved and no other, and
+        // the command again does not end that. It announced no player since.
+        assert_eq!(store.peer_public_key(peer).unwrap(), Some([7; 32]));
+        let again = joined(&store, peer);
+        assert!(store.unlink_satellite(peer, command(1)).unwrap().is_none());
+        assert_eq!(active(&store), [staying, again]);
+        assert!(!store.link_sessions().unwrap()[1].has_player);
+
+        let unknown = Id::from_bytes([0x57; 16]);
+        assert!(matches!(
+            store.unlink_satellite(unknown, command(2)),
+            Err(Error::NotFound(_))
+        ));
+        assert!(store.stored_result(command(2)).unwrap().is_none());
+        assert!(store.revoke_link_session(again).unwrap());
+        assert!(!store.revoke_link_session(again).unwrap());
+        assert_eq!(active(&store), [staying]);
     }
 
     #[test]

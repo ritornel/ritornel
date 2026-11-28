@@ -60,7 +60,31 @@ pub struct LinkJoinParams {
     pub link: String,
 }
 
-/// The result of `link.status`, and of `link.join`.
+/// The params of `link.unlink`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkUnlinkParams {
+    /// The command's ID, made by the client.
+    pub idempotency_key: Id,
+    /// On a hub, the satellite to unlink. On a satellite, left out or its
+    /// hub's ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub server_id: Option<Id>,
+}
+
+/// The params of `link.rotate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRotateParams {
+    /// The command's ID, made by the client.
+    pub idempotency_key: Id,
+}
+
+/// The result of `link.status`, `link.join`, `link.unlink` and
+/// `link.rotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -166,7 +190,8 @@ pub struct SatelliteStatus {
     pub server_id: Id,
     /// Its name when it joined. Text from another machine: display only.
     pub name: String,
-    /// When it joined, as Unix milliseconds.
+    /// When its link session was issued, as Unix milliseconds: when it
+    /// joined, or last rotated its token.
     pub linked_at_ms: i64,
     /// The permissions granted to this satellite's link session.
     #[serde(default)]
@@ -340,6 +365,46 @@ pub struct LinkPinged {
     pub kept_awake: bool,
 }
 
+/// The params of `link.renew`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRenewParams {
+    /// The signature, as 128 hex digits, of [`link_renew_proof`] with the
+    /// key the satellite proved when it joined.
+    pub proof: String,
+}
+
+/// The result of `link.renew`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRenewed {
+    /// The new link session's token. The one the satellite holds works
+    /// until this one is used.
+    pub token: String,
+}
+
+/// The token is a secret.
+impl fmt::Debug for LinkRenewed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkRenewed").finish_non_exhaustive()
+    }
+}
+
+/// What a satellite signs to renew its link session: a fixed label, the
+/// hub's ID, its own, and the SHA-256 of the token it holds. The signature
+/// is good for replacing that token alone.
+pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32]) -> Vec<u8> {
+    const LABEL: &[u8] = b"ritornel link renew proof v1\0";
+    let mut message = Vec::with_capacity(LABEL.len() + 16 + 16 + 32);
+    message.extend_from_slice(LABEL);
+    message.extend_from_slice(hub.as_bytes());
+    message.extend_from_slice(satellite.as_bytes());
+    message.extend_from_slice(token_hash);
+    message
+}
+
 /// What a satellite sends to `POST /v1/link` to join: the invite's secret
 /// and who it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,6 +550,25 @@ mod tests {
         ]
         .concat();
         assert_ne!(proof, before);
+    }
+
+    #[test]
+    fn a_renewal_proof_names_the_hub_the_satellite_and_the_token_it_replaces() {
+        let hub = Id::from_bytes([1; 16]);
+        let satellite = Id::from_bytes([2; 16]);
+        let proof = link_renew_proof(hub, satellite, &[9; 32]);
+        assert!(proof.starts_with(b"ritornel link renew proof v1\0"));
+        for other in [
+            link_renew_proof(satellite, satellite, &[9; 32]),
+            link_renew_proof(hub, hub, &[9; 32]),
+            link_renew_proof(hub, satellite, &[8; 32]),
+        ] {
+            assert_ne!(proof, other);
+        }
+        let renewed = LinkRenewed {
+            token: "secret".to_owned(),
+        };
+        assert!(!format!("{renewed:?}").contains("secret"));
     }
 
     fn invite() -> InviteLink {

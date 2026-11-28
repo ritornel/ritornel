@@ -499,6 +499,11 @@ impl Core {
         // another listener while `first_listener` was in flight is never
         // overwritten on disk or in memory.
         let mut player = lock(&self.player);
+        // The link this listener was read through has ended meanwhile: the
+        // player plays for no one now.
+        if self.uplink().is_none() {
+            return Ok(());
+        }
         if let Some(existing) = stores.server.playback_listener().map_err(refused)? {
             self.hub_cache.record_listener(existing);
             if let Some(player) = player.as_mut() {
@@ -533,6 +538,31 @@ impl Core {
             return Err(RpcError::new(ErrorCode::NotFound, "no such track"));
         }
         Ok(true)
+    }
+
+    /// This server is no longer a satellite: its player stops, for no
+    /// listener, and what it kept of the hub's library is let go. The queue
+    /// stays, and so do listens the hub has not taken.
+    pub(super) fn leave_hub_library(&self, stores: &Stores) {
+        if self.has_player() {
+            let left = self.with_player(stores, |player, server, _| {
+                Ok(((), player.leave_library(server)?))
+            });
+            if let Err(error) = left {
+                error!(error = %error.message, "the player could not be stopped as its link ended");
+            }
+        }
+        self.forget_hub_library();
+    }
+
+    /// Lets go of what is kept here of a hub's library: the masters pulled,
+    /// their index, and its covers.
+    pub(super) fn forget_hub_library(&self) {
+        self.hub_cache.clear();
+        crate::hub_catalog::empty(&self.audio_cache());
+        if let Err(error) = self.covers.clear() {
+            warn!(%error, "the hub's covers could not be let go");
+        }
     }
 
     /// Where a satellite keeps the masters it pulls.

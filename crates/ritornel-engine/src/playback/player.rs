@@ -1450,6 +1450,27 @@ impl Player {
         self.receipt(server, request, events)
     }
 
+    /// The library this player played from is no longer this server's to
+    /// play: stops, and forgets whose listens it records and what it knew of
+    /// the tracks. The queue stays, for a server that is linked to the
+    /// library again. Returns what changed.
+    pub fn leave_library(&mut self, server: &ServerStore) -> Result<Vec<PlayerEvent>, Error> {
+        let mut events = Vec::new();
+        self.sync(server, &mut events);
+        self.leave(server, EndReason::Stopped, &mut events);
+        self.paused_buffering = false;
+        self.status = Status::Stopped;
+        self.position_ms = 0;
+        self.resume_listen = None;
+        self.fetching = None;
+        self.fetched.clear();
+        self.display = None;
+        self.listener = None;
+        server.leave_listener(self.entry_row())?;
+        self.changed(&mut events);
+        Ok(events)
+    }
+
     /// Moves the entry named to `position_ms`. A seek that names another
     /// entry than the current one changes nothing, so a late retry cannot
     /// move the wrong track. A track that cannot be moved in, because its

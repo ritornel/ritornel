@@ -10,6 +10,7 @@ use ritornel_contract::{
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
+use tracing::error;
 
 use super::{Core, Stores, link::untrusted_name, lock};
 use crate::session::Session;
@@ -462,6 +463,31 @@ impl Core {
                 self.publish(&Event::Players);
             }
         }
+    }
+
+    /// Forgets the player of the satellite `peer`, which is no longer linked:
+    /// its presence, and that it announced a player. One that has been linked
+    /// again meanwhile is left as it is.
+    pub(super) fn player_unlinked(&self, stores: &Stores, peer: Id) {
+        {
+            // A hello under way has registered by now, and one after this
+            // finds its session closed.
+            let _registering = lock(&self.players.registering);
+            if self.link_sessions.of(peer) > 0 {
+                return;
+            }
+            if let Err(error) = stores.server.set_peer_player(peer, false) {
+                error!(%error, satellite = %peer, "an unlinked satellite's player could not be forgotten");
+            }
+            lock(&self.players.peers).remove(&peer);
+        }
+        #[cfg(feature = "lastfm")]
+        if let Some(lastfm) = self.lastfm() {
+            lastfm.cancel_now_playing(peer);
+        }
+        // A move to or from it ends.
+        self.moves.player_available();
+        self.publish(&Event::Players);
     }
 
     pub(super) fn player_renamed(&self, peer: Id, name: &str) {
