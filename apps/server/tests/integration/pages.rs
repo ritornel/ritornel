@@ -77,7 +77,6 @@ fn open(kind: ListKind, predicate: Predicate, sort: Option<SortKey>) -> ListOpen
     }
 }
 
-/// The artist of this name.
 /// An artist's page once its picture's colour is known. The first read of
 /// a page whose cover has not been made has none: a cover thread works it
 /// out from the picture, for the next read.
@@ -100,6 +99,7 @@ async fn coloured_artist(client: &Client, artist_id: Id) -> ArtistPage {
     }
 }
 
+/// The artist of this name.
 async fn artist(client: &Client, name: &str) -> ArtistRow {
     let found = client
         .list_open(&ListOpenParams {

@@ -42,18 +42,16 @@ impl Core {
         let sources = library.picture_sources(art).ok()?;
         let roots = stores.server.roots().ok()?;
         let covers = self.covers.clone();
-        self.cover_pool
-            .submit(move || {
-                let started = std::time::Instant::now();
-                let color = covers.color_from(art, &roots, &sources);
-                debug!(
-                    art = %art,
-                    found = color.is_ok(),
-                    ms = started.elapsed().as_secs_f64() * 1000.0,
-                    "worked out a cover's colour"
-                );
-            })
-            .keep();
+        self.cover_pool.submit_color(art, move || {
+            let started = std::time::Instant::now();
+            let color = covers.color_from(art, &roots, &sources);
+            debug!(
+                art = %art,
+                found = color.is_ok(),
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "worked out a cover's colour"
+            );
+        });
         None
     }
 
