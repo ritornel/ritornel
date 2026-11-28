@@ -207,6 +207,15 @@ fn online_satellite(
 }
 
 impl Core {
+    /// Whether `player` is one this hub's links have announced, reachable
+    /// or not.
+    #[cfg(feature = "media-session")]
+    pub(super) fn is_linked_player(&self, player: Id) -> bool {
+        lock(&self.players.peers)
+            .get(&player)
+            .is_some_and(|peer| peer.has_player)
+    }
+
     /// Refuse an absent target before doing library work. Sending the call
     /// checks the current presence session again after the resolution.
     pub(super) fn require_online_player(&self, target: Id) -> Result<(), RpcError> {

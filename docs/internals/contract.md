@@ -94,6 +94,10 @@ The hub gives the source three seconds to pause and the destination three second
 
 `link.handoff` carries the internal `take`, `load` and `release` steps on the satellite's verified connection to its hub. Ordinary client calls are forbidden. The hub calls its own player directly. See [Queue and session](playback.md#queue-and-session) for the snapshot and listen recording.
 
+### Media target
+
+`playback.setMediaTarget` says which player the OS media controls of the server's own machine show and control: a `player` ID from `players.list`, or none for the server's own. It needs `playback:control`, is always answered by the server called, and is never forwarded: a satellite answers it itself, and a link session is refused it. A hub returns `not_found` for a player that has never been linked to it. The result holds the `player` the controls follow after the call, which is none on a server with no media session. Nothing is written, so the call takes no idempotency key and the choice ends with the server. See [OS integration](playback.md#os-integration) for the calls that set it implicitly and what ends it.
+
 ### Transport-neutral dispatcher
 
 `Core::dispatch` takes a decoded `Frame` and a `Session` and returns an `Option<Frame>` without knowing anything about sockets. Both the WebSocket transport (`listener.rs`) and the in-memory test transport (`apps/server/src/memory.rs`) run through `Core::receive`, enforcing `MAX_MESSAGE_BYTES` (1 MiB) and full JSON text encoding/decoding (`Frame::encode` / `Frame::decode`). Production clients always connect over HTTP/WebSocket; the in-memory channel is used only by tests.
@@ -228,7 +232,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Library & sources | `library.create`, `sources.list`, `sources.add`, `sources.tracks`, `scan.start`, `library.stats`, `library.setWatching`, `library.settings`, `library.setSettings`, `artists.importPictures`, `artists.pictureFolders` |
 | Jobs & identity | `jobs.list`, `jobs.get`, `jobs.cancel`, `identity.dryRun`, `identity.review` |
 | Browse & media | `list.open`, `list.window`, `list.sections`, `list.locate`, `list.close`, `library.search`, `album.get`, `artist.get`, `tracks.get`, `media.token` |
-| Playback & queue | `playback.get`, `playback.play`, `playback.pause`, `playback.resume`, `playback.stop`, `playback.seek`, `playback.skip`, `playback.jump`, `playback.set`, `playback.move`, `queue.window`, `queue.add`, `queue.remove`, `queue.move`, `queue.clear` |
+| Playback & queue | `playback.get`, `playback.play`, `playback.pause`, `playback.resume`, `playback.stop`, `playback.seek`, `playback.skip`, `playback.jump`, `playback.set`, `playback.move`, `playback.setMediaTarget`, `queue.window`, `queue.add`, `queue.remove`, `queue.move`, `queue.clear` |
 | History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.track`, `history.stream`, `history.rebuild`, `history.zones`, `history.setZones`, `history.export`, `ratings.set` |
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
 | Imports | `imports.stage`, `imports.dryRun`, `imports.apply`, `imports.undo`, `imports.get`, `imports.list` |

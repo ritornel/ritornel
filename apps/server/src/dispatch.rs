@@ -68,6 +68,8 @@ mod link;
 mod lists;
 #[cfg(feature = "media-session")]
 mod media_keys;
+#[cfg(feature = "media-session")]
+mod media_target;
 mod pages;
 mod playback;
 mod players;
@@ -83,6 +85,9 @@ pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
 use lists::Fanout;
+pub(crate) use lists::NoCover;
+#[cfg(feature = "media-session")]
+pub(crate) use media_target::run as follow_player;
 pub(crate) use settings::StartUp;
 
 /// Client-supplied log text stays readable on a single line in a terminal.
@@ -263,6 +268,9 @@ pub(crate) struct Core {
     /// The system's media session, once `serve` has started one.
     #[cfg(feature = "media-session")]
     media_session: std::sync::OnceLock<crate::media_session::MediaSession>,
+    /// The other player it shows and controls, if any.
+    #[cfg(feature = "media-session")]
+    media_target: media_target::MediaTargets,
 }
 
 /// How many threads make covers: enough to keep a screenful coming, and
@@ -411,6 +419,8 @@ impl Core {
             signs: Mutex::default(),
             #[cfg(feature = "media-session")]
             media_session: std::sync::OnceLock::new(),
+            #[cfg(feature = "media-session")]
+            media_target: media_target::MediaTargets::default(),
         })
     }
 
@@ -805,6 +815,8 @@ impl Core {
         if let Some(uplink) = self.uplink() {
             uplink.forget(session.id());
         }
+        #[cfg(feature = "media-session")]
+        self.media_asker_closed(session);
     }
 
     /// Stops taking calls: every session is closed, which makes its
@@ -987,7 +999,14 @@ impl Core {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        self.call_with_known_tracks(session, method, params, false)
+        #[cfg(feature = "media-session")]
+        let plays = media_target::plays_on(method, params.as_ref());
+        let answer = self.call_with_known_tracks(session, method, params, false)?;
+        #[cfg(feature = "media-session")]
+        if let Some(player) = plays {
+            self.media_follows_play(session, player);
+        }
+        Ok(answer)
     }
 
     fn call_with_known_tracks(
@@ -1124,6 +1143,11 @@ impl Core {
             }
             methods::PlaybackMove::NAME => {
                 return run::<methods::PlaybackMove>(params, |p| self.move_playback(p));
+            }
+            methods::PlaybackSetMediaTarget::NAME => {
+                return run::<methods::PlaybackSetMediaTarget>(params, |p| {
+                    self.set_media_target(session, p)
+                });
             }
             EventsSubscribe::NAME => {
                 return run::<EventsSubscribe>(params, |p| {
@@ -1459,6 +1483,18 @@ impl Core {
                 format!("{} is in the method table and has no handler", row.name),
             )),
         }
+    }
+
+    /// This server was built with no media session, so it has no keys to
+    /// point at a player.
+    #[cfg(not(feature = "media-session"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn set_media_target(
+        &self,
+        _: &Session,
+        _: ritornel_contract::MediaTarget,
+    ) -> Result<ritornel_contract::MediaTarget, RpcError> {
+        Ok(ritornel_contract::MediaTarget { player: None })
     }
 
     fn change_subscription(

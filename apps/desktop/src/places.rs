@@ -1428,6 +1428,11 @@ pub(crate) mod tests {
         });
         assert_eq!(volume, Some(0.7));
 
+        // This machine's media keys went with it.
+        until(cx, "pointed the media keys at the living room", |_| {
+            asked.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+        });
+
         // Back here, the living room's events are let go.
         rig.places.update(cx, |places, cx| places.choose(HERE, cx));
         until(cx, "came back here", |cx| target(&rig, cx).is_none());
@@ -1437,10 +1442,62 @@ pub(crate) mod tests {
                 .iter()
                 .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
         });
+        assert_eq!(
+            asked.of("playback.setMediaTarget"),
+            [json!({ "player": LIVING_ROOM }), json!({})]
+        );
         let back = asked.of("playback.move");
         assert_eq!(back.len(), 2);
         assert_eq!(back[1]["from"], json!(LIVING_ROOM.to_string()));
         assert_eq!(back[1]["to"], json!(HERE.to_string()));
+    }
+
+    #[gpui::test]
+    fn the_media_keys_follow_the_place_into_a_new_session_and_stay_when_the_window_closes(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = rig(cx, None);
+        let (net, asked) = hub(places(), Answers::default());
+        connect(&rig, net, cx);
+        until(cx, "read the places and the player", |cx| listed(&rig, cx));
+        // Played on here, the keys are left where they are.
+        rig.places
+            .update(cx, |places, cx| places.choose(LIVING_ROOM, cx));
+        until(cx, "pointed the media keys at the living room", |_| {
+            asked.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+        });
+
+        // A server started again has forgotten them.
+        let (net, again) = hub(places(), Answers::default());
+        rig.link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+        connect(&rig, net, cx);
+        until(cx, "pointed the new server's media keys there", |_| {
+            again.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+        });
+        until(cx, "followed the living room in the new session", |_| {
+            !again.of("events.subscribe").is_empty()
+        });
+
+        // The window closes: its place is let go of, and the keys are not.
+        let Rig {
+            link,
+            player,
+            places,
+        } = rig;
+        drop((link, player, places));
+        cx.update(|_| {});
+        until(cx, "let the living room go", |_| {
+            again
+                .of("events.unsubscribe")
+                .iter()
+                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+        });
+        for asked in [asked, again] {
+            assert_eq!(
+                asked.of("playback.setMediaTarget"),
+                [json!({ "player": LIVING_ROOM })]
+            );
+        }
     }
 
     #[gpui::test]
