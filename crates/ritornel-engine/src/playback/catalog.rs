@@ -9,6 +9,7 @@
 
 use ritornel_domain::selection::{self, Candidate};
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -189,13 +190,30 @@ impl Copy {
     }
 
     /// Where it is on this machine, given this server's roots by name:
-    /// `None` for a root this server does not have.
+    /// `None` for a root this server does not have, and for a path the
+    /// scan would not open now, such as one a folder of which has been
+    /// replaced by a link since it was read (`walk::confined`).
     pub fn path(&self, roots: &HashMap<String, PathBuf>) -> Option<PathBuf> {
         match &self.location {
             Location::Root { root, rel_path } => {
-                Some(crate::walk::under(roots.get(root)?, rel_path))
+                let root = roots.get(root)?;
+                crate::walk::confined(root, rel_path).then(|| crate::walk::under(root, rel_path))
             }
             Location::File(path) => Some(path.clone()),
+            Location::Elsewhere => None,
+        }
+    }
+
+    /// Opens it, given this server's roots by name: a file in a root as the
+    /// scan opens it, so that no folder below the root is followed if it has
+    /// become a link, however that changes meanwhile. `None` for a root this
+    /// server does not have, and for a copy that is elsewhere.
+    pub fn open(&self, roots: &HashMap<String, PathBuf>) -> Option<std::io::Result<File>> {
+        match &self.location {
+            Location::Root { root, rel_path } => {
+                Some(crate::walk::open_under(roots.get(root)?, rel_path))
+            }
+            Location::File(path) => Some(File::open(path)),
             Location::Elsewhere => None,
         }
     }
@@ -607,5 +625,50 @@ impl LibraryStore {
             }
             Ok(ordered)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Scratch;
+
+    #[test]
+    fn a_copy_under_a_folder_replaced_by_a_link_has_no_path_as_the_scan_has_none() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("music");
+        let outside = scratch.path().join("outside");
+        for folder in [root.join("Artist/Album"), outside.join("Album")] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("01.flac"), b"not played here").unwrap();
+        }
+        let copy = Copy {
+            source_item: Id::from_bytes([1; 16]),
+            revision_no: 1,
+            asset: Id::from_bytes([2; 16]),
+            duration_ms: 0,
+            location: Location::Root {
+                root: "music".to_owned(),
+                rel_path: "Artist/Album/01.flac".to_owned(),
+            },
+            facts: FileFacts {
+                size_bytes: 15,
+                mtime_ms: 0,
+            },
+        };
+        let roots = HashMap::from([("music".to_owned(), root.clone())]);
+        let path = crate::walk::under(&root, "Artist/Album/01.flac");
+        assert_eq!(copy.path(&roots), Some(path.clone()));
+        assert_eq!(copy.path(&HashMap::new()), None);
+        assert!(copy.open(&roots).unwrap().is_ok());
+        assert!(copy.open(&HashMap::new()).is_none());
+
+        // Its folder becomes a link to one outside the root: the same path
+        // now reaches a file the scan never read, and is not played.
+        std::fs::rename(root.join("Artist"), scratch.path().join("moved")).unwrap();
+        crate::platform::link_folder(&outside, &root.join("Artist"));
+        assert!(path.is_file());
+        assert_eq!(copy.path(&roots), None);
+        assert!(copy.open(&roots).unwrap().is_err());
     }
 }

@@ -203,6 +203,46 @@ fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
 }
 
 #[test]
+fn a_picture_whose_folder_became_a_link_out_of_its_root_is_not_read() {
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/01.flac", "a.flac");
+    rig.put("Other/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    let image = super::scale(&image::DynamicImage::new_rgb8(40, 30), 1024).unwrap();
+    std::fs::write(root.join("Other/cover.jpg"), &image).unwrap();
+    rig.scan();
+    let arts: Vec<Id> = rig
+        .library
+        .read(|db| {
+            let mut statement = db.prepare("SELECT public_id FROM picture ORDER BY id")?;
+            let rows = statement.query_map([], |row| Ok(Id::from_bytes(row.get(0)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(arts.len(), 2);
+    // Each folder is moved out of the root, and a link to it put in its
+    // place: the same bytes are there by the same path, outside the root.
+    let outside = root.join("../outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for folder in ["Tin Weather", "Other"] {
+        std::fs::rename(root.join(folder), outside.join(folder)).unwrap();
+        crate::platform::link_folder(&outside.join(folder), &root.join(folder));
+    }
+    assert!(root.join("Other/cover.jpg").is_file());
+    let cache = Covers::new(&root.join("../cache")).unwrap();
+    for art in arts {
+        assert!(
+            matches!(
+                cache.render(&rig.library, &rig.server, art, 64),
+                Err(CoverError::NotFound)
+            ),
+            "{art}"
+        );
+        assert_eq!(cache.quick_color(art), None);
+    }
+}
+
+#[test]
 fn repeated_folder_art_leaves_room_for_a_readable_copy() {
     let mut rig = Rig::new();
     for n in 0..9 {
@@ -287,6 +327,43 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
     // A picture that is not there has none to give.
     assert!(matches!(
         covers.color(&library.store, &library.servers, Id::from_bytes([3; 16])),
+        Err(CoverError::NotFound)
+    ));
+}
+
+#[test]
+fn a_quick_colour_comes_from_the_cache_or_a_cover_made_and_never_from_the_source() {
+    let library = library(10);
+    let covers = covers(&library);
+    let art = arts(&library)[0];
+    // Nothing made yet: it would take the source, so there is none quickly.
+    assert_eq!(covers.quick_color(art), None);
+    assert_eq!(covers.cached_color(art), None);
+    // A cover made, with its colour lost: worked out from the cover alone.
+    covers
+        .render(&library.store, &library.servers, art, 64)
+        .unwrap();
+    assert!(
+        covers.cached_color(art).is_some(),
+        "kept when the cover was made"
+    );
+    std::fs::remove_file(covers.color_path(art)).unwrap();
+    let quick = covers.quick_color(art).expect("from the cover made");
+    assert!(quick.is_some(), "a painted cover has a colour");
+    assert_eq!(covers.cached_color(art), Some(quick));
+    // From its source, by what the library says of it, as a cover thread
+    // works it out.
+    let other = arts(&library)[1];
+    let sources = library.store.picture_sources(other).unwrap();
+    let roots = library.servers.roots().unwrap();
+    let color = covers.color_from(other, &roots, &sources).unwrap();
+    assert_eq!(covers.quick_color(other), Some(color));
+    assert!(matches!(
+        covers.color_from(other, &roots, &[]),
+        Ok(found) if found == color
+    ));
+    assert!(matches!(
+        covers.color_from(Id::from_bytes([3; 16]), &roots, &[]),
         Err(CoverError::NotFound)
     ));
 }

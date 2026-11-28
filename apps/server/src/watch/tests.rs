@@ -14,7 +14,7 @@ use ritornel_contract::{
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
 
-use super::{Backend, Folder, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
+use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
 use crate::Bounds;
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
@@ -87,6 +87,9 @@ fn fixture(name: &str) -> PathBuf {
 struct Rig {
     core: Core,
     clock: Arc<SetClock>,
+    /// How far the monotonic clock is ahead of the wall clock: the wall
+    /// clock set back leaves it where it was.
+    set_back_ms: i64,
     scratch: Scratch,
     session: Arc<Session>,
     watch: Watch,
@@ -132,6 +135,7 @@ impl Rig {
             watch: Watch::new(Box::new(fake.clone()), &run),
             core,
             clock,
+            set_back_ms: 0,
             scratch,
             session,
             fake,
@@ -196,12 +200,24 @@ impl Rig {
             .unwrap();
     }
 
+    /// Moves both clocks on to the wall clock's `now_ms`.
     fn at(&self, now_ms: i64) {
         self.clock.set(now_ms);
     }
 
-    fn now(&self) -> i64 {
-        ritornel_engine::Clock::now_ms(&*self.clock)
+    /// Sets the wall clock back by `by_ms`, as a person or the network
+    /// may: the monotonic clock does not move.
+    fn set_back(&mut self, by_ms: i64) {
+        self.set_back_ms += by_ms;
+        self.clock.set(self.now().wall_ms - by_ms);
+    }
+
+    fn now(&self) -> Now {
+        let wall_ms = ritornel_engine::Clock::now_ms(&*self.clock);
+        Now {
+            wall_ms,
+            mono_ms: wall_ms + self.set_back_ms,
+        }
     }
 
     /// The system says these paths changed, now. It returns whether the
@@ -297,9 +313,44 @@ impl Rig {
             .collect()
     }
 
+    /// Claims the queued scan, as the worker does before it walks.
+    fn claim(&self, boot: Id) -> ritornel_engine::Job {
+        let job = self
+            .core
+            .with_stores(|stores| stores.server().claim_job(boot).unwrap().unwrap())
+            .unwrap();
+        self.core
+            .watching()
+            .unwrap()
+            .scan_claimed(job.public_id, self.now().mono_ms);
+        job
+    }
+
     fn status(&self) -> Value {
         self.call("server.status", json!({}))["watch"].clone()
     }
+}
+
+#[test]
+fn a_clock_set_back_while_changes_settle_does_not_hold_the_rescan_up() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.jobs().len(), 1);
+    rig.at(T0 + 10 * SECOND);
+    rig.put("Tin Weather/03.flac", "g2.flac");
+    rig.changed(&[rig.music().join("Tin Weather/03.flac")]);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 1);
+    assert_eq!(rig.status()["folders"][0]["pendingSince"], T0 + 10 * SECOND);
+    // The wall clock goes back an hour, and the folder stays quiet for as
+    // long as a rescan waits, by the clock that does not go back.
+    rig.set_back(HOUR);
+    rig.at(rig.now().wall_ms + 4 * SECOND);
+    rig.look();
+    let jobs = rig.jobs();
+    assert_eq!(jobs.len(), 2, "the rescan went when the folder was quiet");
+    assert!(jobs[1].params_json.contains(r#""trigger":"change""#));
+    rig.run_jobs();
+    assert_eq!(rig.last_scan().new, 1);
 }
 
 #[test]
@@ -466,9 +517,7 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     rig.changed(&[rig.music().join("Tin Weather/01.flac")]);
     scan(&mut rig);
     rig.at(T0 + 31 * SECOND);
-    rig.core
-        .with_stores(|stores| stores.server().claim_job(boot).unwrap())
-        .unwrap();
+    rig.claim(boot);
     rig.at(T0 + 40 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 3);
@@ -490,9 +539,7 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     // have a scan of their own.
     rig.at(T0 + 50 * SECOND);
     scan(&mut rig);
-    rig.core
-        .with_stores(|stores| stores.server().claim_job(boot).unwrap())
-        .unwrap();
+    rig.claim(boot);
     rig.at(T0 + 51 * SECOND);
     rig.changed(&[rig.music().join("Tin Weather/01.flac")]);
     rig.at(T0 + 60 * SECOND);
@@ -517,6 +564,38 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     let jobs = rig.jobs();
     assert_eq!(jobs.len(), 5);
     assert_eq!(jobs[4].state, JobState::Queued);
+}
+
+#[test]
+fn a_change_after_a_running_scan_began_is_not_passed_over_when_the_clock_goes_back() {
+    let mut rig = Rig::new();
+    rig.at(T0 + 10 * SECOND);
+    let mut params = rig.key();
+    params["sourceId"] = json!(rig.source);
+    rig.call("scan.start", params);
+    let running = rig.claim(Id::from_bytes([0xb1; 16]));
+    // The scan has walked the folder when the wall clock goes back a
+    // little, and a file changes: by the wall clock, before the scan began.
+    rig.set_back(3 * SECOND);
+    rig.at(rig.now().wall_ms + SECOND);
+    rig.put("Tin Weather/03.flac", "g2.flac");
+    rig.changed(&[rig.music().join("Tin Weather/03.flac")]);
+    assert!(rig.now().wall_ms < running.started_at_ms.unwrap());
+    rig.at(rig.now().wall_ms + 5 * SECOND);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2, "the change waits for the scan to end");
+    rig.core
+        .with_stores(|stores| {
+            stores
+                .server()
+                .finish_job(running.id, JobState::Succeeded, None)
+                .unwrap();
+        })
+        .unwrap();
+    rig.look();
+    assert_eq!(rig.jobs().len(), 3, "and then has a scan of its own");
+    rig.run_jobs();
+    assert_eq!(rig.last_scan().new, 1);
 }
 
 #[test]
@@ -1127,8 +1206,12 @@ fn a_stale_import_completion_from_an_earlier_epoch_is_ignored() {
     };
     let fake = Shared::default();
     let mut watch = Watch::in_epoch(Box::new(fake), &run, 2);
-    watch.refresh(vec![folder.clone()], T0);
-    tick(&rig.core, &mut watch, T0);
+    let now = Now {
+        wall_ms: T0,
+        mono_ms: T0,
+    };
+    watch.refresh(vec![folder.clone()], now);
+    tick(&rig.core, &mut watch, now);
     let asked = watch.take_imports();
     assert_eq!(asked.len(), 1);
     let current_id = asked[0].0;

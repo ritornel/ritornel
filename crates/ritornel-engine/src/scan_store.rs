@@ -83,20 +83,30 @@ fn source(row: &rusqlite::Row<'_>, hub: Id) -> rusqlite::Result<Source> {
     })
 }
 
-fn unhex(text: &str) -> Vec<u8> {
-    let digits: Vec<u8> = text
-        .chars()
-        .filter_map(|c| c.to_digit(16))
-        .filter_map(|d| u8::try_from(d).ok())
-        .collect();
-    digits
+/// The bytes a hash of `len` bytes, written as hex, stands for. Anything
+/// but exactly `2 * len` hex digits is not a hash this program wrote.
+fn unhex(text: &str, len: usize) -> Result<Vec<u8>, Error> {
+    let malformed = Error::Corrupt("a hash that is not hex of its length");
+    if text.len() != 2 * len {
+        return Err(malformed);
+    }
+    text.as_bytes()
         .chunks(2)
-        .filter_map(|pair| match pair {
-            [high, low] => Some(high * 16 + low),
-            _ => None,
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .filter(|pair| pair.bytes().all(|digit| digit.is_ascii_hexdigit()))
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
         })
-        .collect()
+        .collect::<Option<Vec<u8>>>()
+        .ok_or(malformed)
 }
+
+/// The length of an audio hash and a picture's, in bytes: BLAKE3's.
+const HASH_BYTES: usize = 32;
+
+/// The length of a FLAC's MD5, in bytes.
+const MD5_BYTES: usize = 16;
 
 fn signed(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
@@ -124,7 +134,7 @@ impl<'a> Recorder<'a> {
         let Some(audio) = &payload.audio else {
             return Ok(None);
         };
-        let (connection, hash) = (self.write.connection(), unhex(&audio.hash));
+        let (connection, hash) = (self.write.connection(), unhex(&audio.hash, HASH_BYTES)?);
         let existing: Option<i64> = connection
             .prepare_cached(
                 "SELECT id FROM audio_asset WHERE hash_scheme = ?1 AND audio_hash = ?2",
@@ -153,7 +163,11 @@ impl<'a> Recorder<'a> {
                 self.write.new_id()?.as_bytes(),
                 audio.hash_scheme,
                 &hash,
-                audio.flac_md5.as_deref().map(unhex),
+                audio
+                    .flac_md5
+                    .as_deref()
+                    .map(|md5| unhex(md5, MD5_BYTES))
+                    .transpose()?,
                 &audio.codec,
                 audio.sample_rate.unwrap_or(0),
                 layout,
@@ -167,7 +181,7 @@ impl<'a> Recorder<'a> {
     }
 
     fn picture(&self, picture: &Picture) -> Result<i64, Error> {
-        let (connection, hash) = (self.write.connection(), unhex(&picture.hash));
+        let (connection, hash) = (self.write.connection(), unhex(&picture.hash, HASH_BYTES)?);
         let existing: Option<i64> = connection
             .prepare_cached("SELECT id FROM picture WHERE content_hash = ?1")?
             .query_row([&hash], |row| row.get(0))
@@ -501,7 +515,7 @@ impl LibraryStore {
 
     /// The asset with this audio hash, given as hex, if the library has it.
     pub(crate) fn asset_of(&self, scheme: u32, hash: &str) -> Result<Option<i64>, Error> {
-        let hash = unhex(hash);
+        let hash = unhex(hash, HASH_BYTES)?;
         self.read(|connection| {
             Ok(connection
                 .query_row(
@@ -655,5 +669,28 @@ impl LibraryStore {
             }
             Ok(rows.len().to_string())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_is_exactly_its_length_in_hex_or_corrupt() {
+        assert_eq!(unhex("00ff7a", 3).unwrap(), [0x00, 0xff, 0x7a]);
+        assert_eq!(unhex("00FF7A", 3).unwrap(), [0x00, 0xff, 0x7a]);
+        assert_eq!(
+            unhex(&"ab".repeat(HASH_BYTES), HASH_BYTES).unwrap(),
+            [0xab; 32]
+        );
+        for malformed in [
+            "", "00ff7", "00ff7a00", "00 ff7a", "00ff7g", "0xff7a", "+0ff7a", "00ffé",
+        ] {
+            assert!(
+                matches!(unhex(malformed, 3), Err(Error::Corrupt(_))),
+                "{malformed:?}"
+            );
+        }
     }
 }

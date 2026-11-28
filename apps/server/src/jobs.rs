@@ -171,7 +171,14 @@ fn work(core: &Core, boot: Id, scan: ScanSettings, stop: &Arc<AtomicBool>) {
                 stores.server().claim_job(boot)
             });
             match claimed {
-                Some(Ok(Some(job))) => caught(core, job, |job| run(core, job, scan, stop)),
+                Some(Ok(Some(job))) => {
+                    if job.kind == "scan"
+                        && let Some(watching) = core.watching()
+                    {
+                        watching.scan_claimed(job.public_id, watching.mono_ms());
+                    }
+                    caught(core, job, |job| run(core, job, scan, stop));
+                }
                 Some(Ok(None)) => break,
                 Some(Err(failed)) => {
                     error!(error = %failed, "no job could be claimed");

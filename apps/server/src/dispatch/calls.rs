@@ -21,6 +21,7 @@ use ritornel_engine::{
 
 use super::{Core, Stores, failed, fingerprint, lock, revision};
 use crate::Error;
+use crate::backup::Backups;
 
 /// How many jobs `jobs.list` returns, and how many failed items `jobs.get`.
 const LISTED: u32 = 100;
@@ -303,7 +304,8 @@ impl Core {
     /// the root is; then `library.db` gets the root's name and its source,
     /// with the command's receipt, in one transaction. A server that stops
     /// between the two has a path for a root the library does not know,
-    /// which changes nothing, and the call sent again finishes it.
+    /// which changes nothing, and the call sent again finishes it. A backup
+    /// waits for both, so none holds the source without its path.
     pub(super) fn sources_add(
         &self,
         stores: &Stores,
@@ -380,6 +382,7 @@ impl Core {
             client: self.client(),
         };
         let (command_id, name, path) = (params.idempotency_key, name, params.path.clone());
+        let _both = self.backups().map(Backups::writing_both);
         let written = Self::library(stores, |library| {
             stores.server.add_root(&name, &path).map_err(stored)?;
             let receipt = move |source: &ritornel_engine::Source, rev: i64| {
@@ -475,6 +478,8 @@ impl Core {
             client: self.client(),
         };
         let command_id = params.idempotency_key;
+        // As `sources.add` does, so that no backup holds one half of it.
+        let _both = self.backups().map(Backups::writing_both);
         let written = Self::library(stores, |library| {
             stores
                 .server

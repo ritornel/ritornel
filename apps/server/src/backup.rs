@@ -22,7 +22,11 @@
 //! while it is taken. The two are copied one after the other, not at one
 //! moment: a listen open in the copy of `server.db` may already be in the
 //! copy of `library.db`, which keeps its own and records the other as a
-//! conflict when the listen is delivered after a restore. The folder is
+//! conflict when the listen is delivered after a restore. A root, written
+//! to `server.db` and then to `library.db` by `sources.add` and
+//! `artists.importPictures`, is never half in a backup: those writes hold
+//! [`Backups::writing_both`], and a backup waits for them and holds them
+//! off while it copies. The folder is
 //! written under a name that begins with a dot and is renamed once
 //! everything in it is whole, so a folder with the plain name is a backup
 //! that finished.
@@ -40,7 +44,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use ritornel_contract::local::Preparing;
 use ritornel_contract::{BackupReason, Id};
@@ -255,6 +259,9 @@ pub(crate) struct About {
 pub(crate) struct Backups {
     place: Option<PathBuf>,
     taking: Mutex<()>,
+    /// Held to read by a write to both databases, and to write by a backup
+    /// while it copies them.
+    both: RwLock<()>,
 }
 
 impl Backups {
@@ -262,7 +269,16 @@ impl Backups {
         Self {
             place,
             taking: Mutex::new(()),
+            both: RwLock::new(()),
         }
+    }
+
+    /// Held by a write that changes `server.db` and then `library.db`, as
+    /// adding a root does, for as long as it writes them: a backup waits for
+    /// it, so that no backup holds one database's half of it without the
+    /// other's.
+    pub(crate) fn writing_both(&self) -> RwLockReadGuard<'_, ()> {
+        self.both.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The folder backups go to, if one is named.
@@ -280,6 +296,7 @@ impl Backups {
     ) -> Result<Taken, BackupError> {
         let place = self.place.as_deref().ok_or(BackupError::NoPlace)?;
         let _taking = self.taking.try_lock().map_err(|_| BackupError::Busy)?;
+        let _both = self.both.write().unwrap_or_else(PoisonError::into_inner);
         to_place(dir, place, at_ms, reason, about)
     }
 }
@@ -1600,6 +1617,79 @@ mod tests {
             std::fs::read_dir(dir.root().join("later")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn a_backup_waits_for_a_root_written_to_both_databases_and_holds_both_halves() {
+        use ritornel_engine::{LibraryStore, WriteRequest};
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let request = |method| WriteRequest {
+            method,
+            command: None,
+            client: None,
+        };
+        let (library, _) = LibraryStore::create(
+            &dir.library_db(),
+            &identity,
+            request("library.create"),
+            |_| String::new(),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        let place = elsewhere(&scratch);
+        let backups = Backups::new(Some(place));
+        let (half, halfway) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let (backups, server, library, dir) = (&backups, &server, &library, &dir);
+        let taken = std::thread::scope(|scope| {
+            // A root is added as `sources.add` adds one: `server.db`, then
+            // `library.db`. A backup is asked for between the two.
+            scope.spawn(move || {
+                let both = backups.writing_both();
+                server.add_root("music", "/invented/music").unwrap();
+                half.send(()).unwrap();
+                going.recv().unwrap();
+                library
+                    .add_source(request("sources.add"), "music", |_, _| String::new())
+                    .unwrap();
+                drop(both);
+            });
+            halfway.recv().unwrap();
+            scope.spawn(move || {
+                let taken = backups.take(dir, AT, BackupReason::OnDemand, About::default());
+                done.send(taken).unwrap();
+            });
+            // Given time to, the backup does not finish while the root is
+            // half written: it waits for the other half. The wait proves
+            // only that, and is far longer than a backup of two empty
+            // databases takes.
+            let early = finished.recv_timeout(std::time::Duration::from_millis(500));
+            go.send(()).unwrap();
+            assert!(early.is_err(), "a backup finished with a root half written");
+            finished.recv().unwrap().unwrap()
+        });
+        let copied_server = ServerStore::open(
+            &taken.path.join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert_eq!(
+            copied_server.roots().unwrap(),
+            [("music".to_owned(), "/invented/music".to_owned())]
+        );
+        let copied_library = rusqlite::Connection::open(taken.path.join("library.db")).unwrap();
+        let name: String = copied_library
+            .query_row("SELECT name FROM library_root", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "music");
     }
 
     fn backup(dir: &DataDir, place: &Path, about: About) -> Result<Taken, BackupError> {

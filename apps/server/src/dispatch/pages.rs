@@ -24,9 +24,11 @@ fn not_found(what: &str) -> RpcError {
 }
 
 impl Core {
-    /// The colour of a picture: from the cover cache, or else worked out
-    /// now from the picture and kept there. A picture that cannot be read
-    /// has none: the page is drawn without it.
+    /// The colour of a picture: from the cover cache, or from a cover of it
+    /// already made, which is small. Working it out from the picture's
+    /// source reads a file and decodes it whole, so that is left to a cover
+    /// thread, which keeps it for the next read of the page, and this page
+    /// is drawn without it. A picture that cannot be read has none.
     fn art_color(
         &self,
         stores: &Stores,
@@ -34,17 +36,23 @@ impl Core {
         art: Option<Id>,
     ) -> Option<ArtColor> {
         let art = art?;
-        if let Some(known) = self.covers.cached_color(art) {
+        if let Some(known) = self.covers.quick_color(art) {
             return known;
         }
-        let started = std::time::Instant::now();
-        let color = self.covers.color(library, &stores.server, art);
-        debug!(
-            art = %art,
-            ms = started.elapsed().as_secs_f64() * 1000.0,
-            "worked out a cover's colour"
-        );
-        color.ok().flatten()
+        let sources = library.picture_sources(art).ok()?;
+        let roots = stores.server.roots().ok()?;
+        let covers = self.covers.clone();
+        self.cover_pool.submit_color(art, move || {
+            let started = std::time::Instant::now();
+            let color = covers.color_from(art, &roots, &sources);
+            debug!(
+                art = %art,
+                found = color.is_ok(),
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "worked out a cover's colour"
+            );
+        });
+        None
     }
 
     pub(super) fn artist_get(

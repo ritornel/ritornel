@@ -121,7 +121,7 @@ pub struct Rendered {
 }
 
 /// The cover cache: `covers/` and `tmp/` under the cache root.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Covers {
     covers: PathBuf,
     tmp: PathBuf,
@@ -175,6 +175,23 @@ impl Covers {
         }
     }
 
+    /// The colour of `art` if it is quick to have: from the cache, or else
+    /// worked out from the smallest cover of it the cache has, which is
+    /// never larger than the largest of [`ART_SIZES`], and kept. `None` when
+    /// it would take its source, read and decoded whole, which
+    /// [`Covers::color_from`] does off the caller's way.
+    pub fn quick_color(&self, art: Id) -> Option<Option<ArtColor>> {
+        if let Some(known) = self.cached_color(art) {
+            return Some(known);
+        }
+        // A colour is taken from a few pixels, so any size will do.
+        let made = ART_SIZES.iter().find_map(|size| self.cached(art, *size))?;
+        let decoded = image::load_from_memory(&made).ok()?;
+        let color = color_of(&decoded);
+        self.store_color(art, color);
+        Some(color)
+    }
+
     /// The colour of `art`: from the cache, or else worked out from the
     /// smallest cover of it the cache has, or from its source, and kept.
     /// `Ok(None)` for a picture that is close to grey all over.
@@ -184,23 +201,30 @@ impl Covers {
         servers: &ServerStore,
         art: Id,
     ) -> Result<Option<ArtColor>, CoverError> {
+        if let Some(known) = self.quick_color(art) {
+            return Ok(known);
+        }
+        let sources = library.picture_sources(art)?;
+        self.color_from(art, &servers.roots()?, &sources)
+    }
+
+    /// The colour of `art`, worked out from the first of `sources` that
+    /// still has the picture, read from the roots this server has a path
+    /// for, `roots`, and kept. It reads a file and decodes it whole, so it
+    /// is for a thread that may wait: the server runs it on a cover thread.
+    pub fn color_from(
+        &self,
+        art: Id,
+        roots: &[(String, String)],
+        sources: &[Source],
+    ) -> Result<Option<ArtColor>, CoverError> {
         if let Some(known) = self.cached_color(art) {
             return Ok(known);
         }
-        // A cover already made is a smaller picture to decode than its
-        // source. A colour is taken from a few pixels, so any will do.
-        let made = ART_SIZES.iter().find_map(|size| self.cached(art, *size));
-        let bytes = match made {
-            Some(bytes) => bytes,
-            None => {
-                let sources = library.picture_sources(art)?;
-                let roots = servers.roots()?;
-                sources
-                    .iter()
-                    .find_map(|source| read_source(&roots, source))
-                    .ok_or(CoverError::NotFound)?
-            }
-        };
+        let bytes = sources
+            .iter()
+            .find_map(|source| read_source(roots, source))
+            .ok_or(CoverError::NotFound)?;
         let decoded = image::load_from_memory(&bytes).map_err(|error| {
             CoverError::Failed(format!("the picture could not be decoded: {error}"))
         })?;
@@ -400,23 +424,35 @@ pub(crate) fn scale(decoded: &image::DynamicImage, size: u32) -> Result<Vec<u8>,
 }
 
 /// The picture's bytes from one source, if that source still has them.
-/// `roots` are the roots this server has a path for.
+/// `roots` are the roots this server has a path for. Each file is opened as
+/// the scan opens it, so no link put in place of a folder since leads the
+/// read out of its root, and none is read past the size a scan reads.
 fn read_source(roots: &[(String, String)], source: &Source) -> Option<Vec<u8>> {
     let (_, root) = roots.iter().find(|(name, _)| *name == source.root)?;
-    let file = crate::walk::under(Path::new(root), &source.path);
+    let root = Path::new(root);
     let same = |bytes: &Vec<u8>| blake3::hash(bytes).as_bytes().as_slice() == source.hash;
     match &source.place {
-        Place::FolderImage(name) => std::fs::read(file.parent()?.join(name)).ok().filter(same),
+        Place::FolderImage(name) => {
+            let image = match crate::walk::folder_of(&source.path) {
+                "" => name.clone(),
+                folder => format!("{folder}/{name}"),
+            };
+            let cap = crate::media::MAX_PICTURE_BYTES;
+            crate::walk::read_under(root, &image, cap as u64)
+                .ok()
+                .filter(|bytes| bytes.len() <= cap)
+                .filter(same)
+        }
         // A portrait is read as it was imported: inside its folder, a
         // regular file of bounded size.
         Place::Whole => crate::artist_pictures::read_inside(
-            Path::new(root),
+            root,
             &source.path,
             crate::artist_pictures::PORTRAIT_CAP,
         )
         .ok()
         .filter(same),
-        Place::Embedded => crate::media::embedded_picture(&file, &source.hash),
+        Place::Embedded => crate::media::embedded_picture(root, &source.path, &source.hash),
     }
 }
 
