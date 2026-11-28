@@ -472,13 +472,19 @@ impl Core {
         self.changed(&mut this);
         drop(this);
         self.publish(&Event::Players);
-        if self
-            .uplink()
-            .is_some_and(|uplink| uplink.status().answers == Some(true))
-        {
-            let now = self.clock.now_ms();
-            let _ = self.with_stores(|stores| stores.server.reschedule_transient_deliveries(now));
-            self.deliveries.wake();
+    }
+
+    /// Reschedules backed-off (non-quarantined) outbox deliveries after the
+    /// hub transitions from unreachable back to answering, then wakes the
+    /// delivery worker. Must run on a blocking thread.
+    pub(crate) fn reschedule_deliveries(&self) {
+        let now = self.clock.now_ms();
+        match self.with_stores(|stores| stores.server.reschedule_transient_deliveries(now)) {
+            Some(Ok(_)) => self.deliveries.wake(),
+            Some(Err(error)) => {
+                warn!(%error, "could not reschedule outbox deliveries after hub returned");
+            }
+            None => {}
         }
     }
 

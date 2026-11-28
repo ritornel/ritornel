@@ -21,8 +21,7 @@ pub(crate) const DELIVER_LISTEN: &str = "history.ingest";
 pub const QUARANTINED_AT_MS: i64 = i64::MAX;
 
 /// Delivery state of a listen waiting in `server.db`'s outbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxStatus {
     /// Waiting for its first delivery attempt.
     Pending,
@@ -43,20 +42,17 @@ impl OutboxStatus {
     }
 }
 
-/// One listen waiting in `server.db`'s outbox, with its staged record when present.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// One listen waiting in `server.db`'s outbox, with its reconstructed staged
+/// record or why reconstruction failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxListen {
     pub listen_id: Id,
     pub status: OutboxStatus,
     pub attempts: i64,
     pub created_at_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_at_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub record: Option<crate::ListenRecord>,
+    pub record: Result<crate::ListenRecord, String>,
 }
 
 /// Which outbox listens a local maintenance command acts on.
@@ -979,25 +975,39 @@ impl ServerStore {
     /// or JSONL export.
     pub fn outbox_listens(&self, quarantined_only: bool) -> Result<Vec<OutboxListen>, Error> {
         self.read(move |connection| {
-            let sql = if quarantined_only {
-                "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
-                 FROM outbox WHERE kind = ?1 AND next_attempt_at_ms >= ?2 ORDER BY id"
+            let rows: Vec<(Id, i64, i64, i64, Option<String>)> = if quarantined_only {
+                let mut statement = connection.prepare(
+                    "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
+                     FROM outbox WHERE kind = ?1 AND next_attempt_at_ms >= ?2 ORDER BY id",
+                )?;
+                statement
+                    .query_map((DELIVER_LISTEN, QUARANTINED_AT_MS), |row| {
+                        Ok((
+                            id(row, 0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?
             } else {
-                "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
-                 FROM outbox WHERE kind = ?1 AND next_attempt_at_ms <= ?2 ORDER BY id"
+                let mut statement = connection.prepare(
+                    "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
+                     FROM outbox WHERE kind = ?1 ORDER BY id",
+                )?;
+                statement
+                    .query_map([DELIVER_LISTEN], |row| {
+                        Ok((
+                            id(row, 0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?
             };
-            let mut statement = connection.prepare(sql)?;
-            let rows: Vec<(Id, i64, i64, i64, Option<String>)> = statement
-                .query_map((DELIVER_LISTEN, QUARANTINED_AT_MS), |row| {
-                    Ok((
-                        id(row, 0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })?
-                .collect::<Result<_, _>>()?;
             let mut out = Vec::with_capacity(rows.len());
             for (listen_id, attempts, created_at_ms, next_attempt_at_ms, last_error) in rows {
                 let quarantined = next_attempt_at_ms == QUARANTINED_AT_MS;
@@ -1016,7 +1026,7 @@ impl ServerStore {
                     )
                     .optional()?;
                 let record = match staged {
-                    Some(ref staged) if staged.ended.is_some() => {
+                    Some(ref staged) => {
                         let actor = match staged.started.actor_session {
                             Some(row) => connection
                                 .query_row(
@@ -1041,9 +1051,9 @@ impl ServerStore {
                         } else {
                             None
                         };
-                        super::outbox::record(staged, actor, pause).ok()
+                        super::outbox::record(staged, actor, pause).map_err(|err| err.to_string())
                     }
-                    _ => None,
+                    None => Err("staged listen row is missing".to_owned()),
                 };
                 out.push(OutboxListen {
                     listen_id,

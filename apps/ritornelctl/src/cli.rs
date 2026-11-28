@@ -679,16 +679,22 @@ pub(crate) struct AwakeArgs {
     pub(crate) server: ServerArgs,
 }
 
+/// The role granted by `ritornelctl link invite --role`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum InviteRole {
+    Player,
+    Personal,
+}
+
 /// What `link invite` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct InviteArgs {
     /// Where the hub is reached, in order.
     #[arg(long)]
     pub(crate) route: Vec<String>,
-    /// The role to grant the joining satellite: `player` (default), `personal`,
-    /// or `monitor`.
-    #[arg(long)]
-    pub(crate) role: Option<String>,
+    /// The role to grant the joining satellite: `player` (default) or `personal`.
+    #[arg(long, value_enum)]
+    pub(crate) role: Option<InviteRole>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -1182,6 +1188,9 @@ fn usage(error: &clap::Error) -> Error {
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation if names(error, "--data-dir") => {
             "--data-dir needs a directory"
+        }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation if names(error, "--role") => {
+            "--role must be player or personal"
         }
         _ => "the command line is wrong; try `ritornelctl --help`",
     })
@@ -1924,22 +1933,24 @@ mod tests {
 
     #[test]
     fn link_invite_accepts_role_override_and_rejects_unknown_roles() {
-        for role in ["player", "personal", "monitor"] {
-            let parsed = parse(args(&["link", "invite", "--role", role])).unwrap();
+        for (raw, expected) in [
+            ("player", InviteRole::Player),
+            ("personal", InviteRole::Personal),
+        ] {
+            let parsed = parse(args(&["link", "invite", "--role", raw])).unwrap();
             assert_eq!(
                 parsed.command,
                 Command::Link(LinkCommand::Invite(InviteArgs {
                     route: Vec::new(),
-                    role: Some(role.to_owned()),
+                    role: Some(expected),
                     server: ServerArgs::default(),
                 }))
             );
         }
-        let (code, _, err) = program(&["link", "invite", "--role", "guest"]);
-        assert_eq!(code, EXIT_USAGE);
-        assert_eq!(
-            err,
-            "ritornelctl: --role must be player, personal or monitor\n"
-        );
+        for rejected in ["guest", "monitor", "owner"] {
+            let (code, _, err) = program(&["link", "invite", "--role", rejected]);
+            assert_eq!(code, EXIT_USAGE);
+            assert_eq!(err, "ritornelctl: --role must be player or personal\n");
+        }
     }
 }

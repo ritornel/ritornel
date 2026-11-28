@@ -4566,6 +4566,9 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
 
 #[test]
 fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_plays_on() {
+    use std::io::Write;
+    use std::path::Path;
+
     use crate::Error;
 
     struct DiskCatalog {
@@ -4601,21 +4604,38 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
         }
     }
 
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
+    let other_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/b.flac");
     let dir = tempfile::Builder::new()
         .prefix("ritornel-resume-check-")
         .tempdir()
         .unwrap();
     let path = dir.path().join("track.flac");
-    std::fs::write(&path, b"original-audio-bytes").unwrap();
+    let before = dir.path().join("before.flac");
+    std::fs::copy(&fixture, &path).unwrap();
     let initial_facts = super::FileFacts::of(&std::fs::metadata(&path).unwrap());
 
-    // Case 1: In-place rewrite (same inode, different size) during a short pause
-    // must be caught on resume and mark the entry file_changed.
     let mut rig = Rig::new();
     let listener = rig.library.first_listener().unwrap().unwrap();
     let appearance = rig.tracks[0];
-    rig.fake.track(&path, 180_000);
-    rig.fake.replace(&path, initial_facts);
+    let setup = super::PlayerSetup {
+        server_id: id(1),
+        run: id(2),
+        clock: Arc::clone(&rig.clock) as Arc<dyn Clock>,
+        timekeeper: Arc::clone(&rig.keeper) as Arc<dyn crate::Timekeeper>,
+        entropy: rig.entropy.clone(),
+        checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
+        close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
+        fail_at_position_ms: None,
+        fail_saves_after_ms: None,
+    };
+    let (mut player, _) = super::Player::restore(
+        setup,
+        Box::new(super::OnDemand::new(super::Output::Null { speed: 1 })),
+        &rig.server,
+        Some(&rig.library),
+    )
+    .unwrap();
     let catalog = DiskCatalog {
         listener,
         appearance,
@@ -4623,13 +4643,13 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
             Id::from_bytes([1; 16]),
             1,
             Id::from_bytes([2; 16]),
-            180_000,
+            500,
             path.clone(),
             initial_facts,
         ),
     };
     let req = rig.request("playback.play");
-    rig.player
+    player
         .play(
             req,
             super::PlayTracks {
@@ -4644,66 +4664,34 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
             Some(&catalog),
         )
         .unwrap();
-    rig.pass(5_000);
-    rig.pause();
-    rig.wait(5_000);
-    // Rewrite in place (same inode).
-    std::fs::write(&path, b"rewritten-in-place-with-longer-payload").unwrap();
-    let req = rig.request("playback.resume");
-    rig.player.resume(req, &rig.server, Some(&catalog)).unwrap();
-    assert_eq!(rig.queue()[0].2.as_deref(), Some("file_changed"));
+    let req = rig.request("playback.pause");
+    player.pause(req, &rig.server).unwrap();
 
-    // Case 2: Atomic rename replacement (new inode on Unix) leaves the open fd's
-    // inode intact, so short-pause resume plays on cleanly.
-    #[cfg(unix)]
-    {
-        let path2 = dir.path().join("track2.flac");
-        std::fs::write(&path2, b"original-audio-bytes").unwrap();
-        let facts2 = super::FileFacts::of(&std::fs::metadata(&path2).unwrap());
-        let mut rig2 = Rig::new();
-        let listener2 = rig2.library.first_listener().unwrap().unwrap();
-        let appearance2 = rig2.tracks[0];
-        rig2.fake.track(&path2, 180_000);
-        rig2.fake.replace(&path2, facts2);
-        let catalog2 = DiskCatalog {
-            listener: listener2,
-            appearance: appearance2,
-            copy: super::Copy::fetched(
-                Id::from_bytes([3; 16]),
-                1,
-                Id::from_bytes([4; 16]),
-                180_000,
-                path2.clone(),
-                facts2,
-            ),
-        };
-        let req = rig2.request("playback.play");
-        rig2.player
-            .play(
-                req,
-                super::PlayTracks {
-                    tracks: vec![appearance2],
-                    start: Some(0),
-                    context: (ContextKind::Manual, None),
-                    actor: None,
-                    shuffle: None,
-                    known: true,
-                },
-                &rig2.server,
-                Some(&catalog2),
-            )
-            .unwrap();
-        rig2.pass(5_000);
-        rig2.pause();
-        rig2.wait(5_000);
-        let replacement = dir.path().join("track2.flac.new");
-        std::fs::write(&replacement, b"atomically-replaced-with-longer-payload").unwrap();
-        std::fs::rename(&replacement, &path2).unwrap();
-        let req = rig2.request("playback.resume");
-        rig2.player
-            .resume(req, &rig2.server, Some(&catalog2))
-            .unwrap();
-        assert_eq!(rig2.player.status(), Status::Playing);
-        assert_eq!(rig2.queue()[0].2, None);
-    }
+    // Case 1: Moving the open file aside and placing a different file at its
+    // path leaves the open handle untouched, so a short-pause resume plays on
+    // across every platform (Unix and Windows alike).
+    std::fs::rename(&path, &before).unwrap();
+    std::fs::copy(&other_fixture, &path).unwrap();
+    let req = rig.request("playback.resume");
+    player.resume(req, &rig.server, Some(&catalog)).unwrap();
+    assert_eq!(player.status(), Status::Playing);
+    assert_eq!(player.window(super::Order::Queue, 0, 10).entries[0].2, None);
+
+    // Case 2: Pause again and write to the moved-aside open file itself; the
+    // open-FD `Opened::unchanged()` check catches it and marks `file_changed`.
+    let req = rig.request("playback.pause");
+    player.pause(req, &rig.server).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&before)
+        .and_then(|mut file| file.write_all(b"rewritten-bytes"))
+        .unwrap();
+    let req = rig.request("playback.resume");
+    player.resume(req, &rig.server, Some(&catalog)).unwrap();
+    assert_eq!(
+        player.window(super::Order::Queue, 0, 10).entries[0]
+            .2
+            .as_deref(),
+        Some("file_changed")
+    );
 }

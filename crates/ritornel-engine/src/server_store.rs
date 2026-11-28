@@ -186,6 +186,36 @@ impl ServerStore {
         Self::open_at(Location::File(path.to_owned()), clock, entropy)
     }
 
+    /// Opens an existing `server.db` at `path` only if it is already at the
+    /// current schema version. Never creates a missing file or applies
+    /// migrations (so local maintenance commands never migrate without the
+    /// server's pre-migration backup).
+    pub fn open_existing(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<Self, Error> {
+        let meta = std::fs::metadata(path).map_err(Error::Io)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(Error::Invalid("server.db is missing or empty"));
+        }
+        sqlite::assert_version()?;
+        let location = Location::File(path.to_owned());
+        let ro = location.open(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let migrated = migrate::verify(&ro, migrate::SERVER)?;
+        drop(ro);
+        let writer = Writer::start(&location, "server.db writer")?;
+        let reader = Reader::open(&location)?;
+        Ok(Self {
+            writer,
+            reader,
+            clock,
+            entropy,
+            migrated,
+            cancels: Arc::default(),
+        })
+    }
+
     /// Opens a new, empty database in memory, for tests.
     pub fn open_in_memory(clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) -> Result<Self, Error> {
         Self::open_at(Location::memory(), clock, entropy)

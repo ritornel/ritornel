@@ -3764,26 +3764,34 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .await
             .unwrap_err();
         assert_eq!(code(&err), Some(ErrorCode::Forbidden));
-        // Invites lacking status:read (such as Guest or library:read-only custom sets) are refused
-        // because a linked satellite needs status:read to ping and maintain presence.
-        let err = hub_client
-            .call::<LinkInvite>(&LinkInviteParams {
+        // Invites lacking library:read or status:read (such as Guest, Monitor, or
+        // single-permission custom sets) are refused because a linked satellite
+        // needs library:read to pull tracks/audio and status:read to ping.
+        for bad in [
+            LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
                 role: Some(TokenRole::Guest),
                 permissions: None,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::Invalid));
-        let err = hub_client
-            .call::<LinkInvite>(&LinkInviteParams {
+            },
+            LinkInviteParams {
+                routes: vec![hub.endpoint().to_string()],
+                role: Some(TokenRole::Monitor),
+                permissions: None,
+            },
+            LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
                 role: None,
                 permissions: Some(vec![Permission::LibraryRead]),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::Invalid));
+            },
+            LinkInviteParams {
+                routes: vec![hub.endpoint().to_string()],
+                role: None,
+                permissions: Some(vec![Permission::StatusRead]),
+            },
+        ] {
+            let err = hub_client.call::<LinkInvite>(&bad).await.unwrap_err();
+            assert_eq!(code(&err), Some(ErrorCode::Invalid), "{bad:?}");
+        }
         // Passing both role and permissions, or empty permissions, is invalid.
         let err = hub_client
             .call::<LinkInvite>(&LinkInviteParams {
@@ -3859,28 +3867,6 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             );
         }
 
-        // Now invite a Monitor satellite and verify the reverse on HTTP routes.
-        let monitor_server = start(&scratch, "monitor").await;
-        let monitor_local = client(&scratch, "monitor", &monitor_server).await;
-        let monitor_invite = hub_client
-            .call::<LinkInvite>(&LinkInviteParams {
-                routes: vec![hub.endpoint().to_string()],
-                role: Some(TokenRole::Monitor),
-                permissions: None,
-            })
-            .await
-            .unwrap()
-            .link;
-        join(&monitor_local, &monitor_invite).await.unwrap();
-        let monitor_token = {
-            let db =
-                rusqlite::Connection::open(scratch.data_dir("monitor").join("server.db")).unwrap();
-            db.query_row("SELECT token FROM hub_link", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .unwrap()
-        };
-        let monitor_cred = Credential::new(&monitor_token);
         // Owner cannot invite a satellite with hub-machine administration roles/permissions.
         let err = hub_client
             .call::<LinkInvite>(&LinkInviteParams {
@@ -3895,11 +3881,41 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .call::<LinkInvite>(&LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
                 role: None,
-                permissions: Some(vec![Permission::LibraryRead, Permission::FoldersManage]),
+                permissions: Some(vec![
+                    Permission::LibraryRead,
+                    Permission::StatusRead,
+                    Permission::FoldersManage,
+                ]),
             })
             .await
             .unwrap_err();
         assert_eq!(code(&err), Some(ErrorCode::Forbidden));
+
+        // Verify a legacy/persisted Monitor link session (lacking library:read)
+        // still enforces HTTP 403 and WS Forbidden on library/audio/cache calls.
+        drop(limited_inviter);
+        drop(hub_client);
+        hub.stop().await.unwrap();
+        let monitor_cred = {
+            let store = ritornel_engine::ServerStore::open(
+                &scratch.data_dir("hub").join("server.db"),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+            )
+            .unwrap();
+            let signer = ritornel_engine::Signer::from_seed([0x77; 32]);
+            let (_, token) = store
+                .issue_link_session(
+                    key(),
+                    signer.public_key(),
+                    "monitor",
+                    Some(TokenRole::Monitor),
+                    PermissionSet::for_role(TokenRole::Monitor),
+                )
+                .unwrap();
+            Credential::new(token.expose())
+        };
+        let hub = start(&scratch, "hub").await;
 
         // Monitor has status:read -> /v1/health is 200.
         assert_eq!(get_linked(&hub, route::HEALTH, &monitor_cred).await, 200);
@@ -3948,7 +3964,6 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         }
         drop(monitor_ws);
 
-        monitor_server.stop().await.unwrap();
         desk.stop().await.unwrap();
         hub.stop().await.unwrap();
     })
@@ -4183,37 +4198,97 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
 #[tokio::test(flavor = "multi_thread")]
 async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     bounded(async {
         let scratch = Scratch::new();
-        let hub = Server::start_run(
-            HeldDir::take(scratch.data_dir("hub")).unwrap(),
-            Listen::on_port(0),
-            Arc::new(SystemClock),
-            Arc::new(OsEntropy),
-            Bounds::default(),
-            Run {
-                audio_pace: Some(Duration::from_secs(5)),
-                ..Run::default()
-            },
-        )
-        .await
-        .unwrap();
+        let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client.create_library(key()).await.unwrap();
         scan(&scratch, &mut hub_client).await;
+
+        // Loopback TCP proxy between satellite and hub that can stall all
+        // forwarded traffic mid-session (freezing `link.tracks` / `link.copies`
+        // RPCs in flight) while keeping sockets open.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let hub_addr = hub.endpoint();
+        let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+        let (stalled_tx, mut stalled_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let proxy = tokio::spawn(async move {
+            loop {
+                let Ok((client_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut rx = pause_rx.clone();
+                let stalled = stalled_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(server_stream) = tokio::net::TcpStream::connect(hub_addr).await else {
+                        return;
+                    };
+                    let (mut cr, mut cw) = client_stream.into_split();
+                    let (mut sr, mut sw) = server_stream.into_split();
+                    let mut rx_a = rx.clone();
+                    let a = async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = cr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if *rx_a.borrow() {
+                                let _ = stalled.send(());
+                                if rx_a.wait_for(|paused| !*paused).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let b = async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = sr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if *rx.borrow() && rx.wait_for(|paused| !*paused).await.is_err() {
+                                break;
+                            }
+                            if cw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        () = a => {},
+                        () = b => {},
+                    }
+                });
+            }
+        });
+
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
-        let desk_client = client(&scratch, "desk", &desk).await;
-        join(&desk_client, &invite(&hub, &hub_client).await)
+        let desk_play = client(&scratch, "desk", &desk).await;
+        let desk_ctl = client(&scratch, "desk", &desk).await;
+        let invite = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![proxy_addr.to_string()],
+                ..Default::default()
+            })
             .await
-            .unwrap();
+            .unwrap()
+            .link;
+        join(&desk_play, &invite).await.unwrap();
+
         let listed = hub_client.list_open(&songs()).await.unwrap();
         let Row::Song(song) = &listed.rows[0] else {
             panic!("expected scanned song");
         };
         let first = song.appearance_id;
 
-        desk_client
+        // Play once so desk is actively playing.
+        desk_play
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player: None,
                 idempotency_key: key(),
@@ -4224,19 +4299,50 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             })
             .await
             .unwrap();
+        loop {
+            let state = desk_ctl
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
 
-        // While the hub pull is stalled, local controls must not wait on the player lock.
+        // Freeze the proxy so the next `playback.play`'s `link.tracks` validation
+        // RPC stalls in flight.
+        pause_tx.send(true).unwrap();
+        let play_call = tokio::spawn({
+            async move {
+                desk_play
+                    .call::<PlaybackPlay>(&PlaybackPlayParams {
+                        player: None,
+                        idempotency_key: key(),
+                        source: PlaySource::Tracks { ids: vec![first] },
+                        start: Some(0),
+                        context: None,
+                        shuffle: None,
+                    })
+                    .await
+            }
+        });
+        // Wait until the stalled call has actually sent bytes into the frozen proxy.
+        stalled_rx.recv().await.unwrap();
+
+        // While `link.tracks` is stalled mid-flight, local playback controls on a
+        // second client must not block on the player lock.
         let started = std::time::Instant::now();
-        let state = desk_client
+        let state = desk_ctl
             .call::<PlaybackGet>(&PlaybackGetParams::default())
             .await
             .unwrap();
-        assert_eq!(state.status, PlaybackStatus::Buffering);
-        desk_client
+        assert_eq!(state.status, PlaybackStatus::Playing);
+        desk_ctl
             .call_raw("playback.pause", json!({"idempotencyKey": key()}))
             .await
             .unwrap();
-        desk_client
+        desk_ctl
             .call_raw(
                 "playback.set",
                 json!({"idempotencyKey": key(), "volume": 0.4}),
@@ -4244,9 +4350,148 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             .await
             .unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(1),
             "local playback controls blocked for {:?}",
             started.elapsed()
+        );
+        assert!(
+            !play_call.is_finished(),
+            "link.tracks call should still be stalled while local controls finished"
+        );
+
+        // Unpause the proxy so the in-flight play completes cleanly.
+        pause_tx.send(false).unwrap();
+        play_call.await.unwrap().unwrap();
+        proxy.abort();
+
+        drop(desk_ctl);
+        drop(hub_client);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        let audio_file = scratch
+            .0
+            .0
+            .join("music")
+            .join("Tin Weather")
+            .join("01.flac")
+            .canonicalize()
+            .unwrap();
+        let tracked = hub_client
+            .call_raw("sources.tracks", json!({"path": audio_file}))
+            .await
+            .unwrap();
+        let appearance: ritornel_contract::Id =
+            serde_json::from_value(tracked["tracks"][0]["appearanceId"].clone()).unwrap();
+
+        // Play once so revision 1 is pulled into the satellite's cache.
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![appearance],
+                },
+                start: Some(0),
+                context: None,
+                shuffle: Some(false),
+            })
+            .await
+            .unwrap();
+        loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        desk_client
+            .call_raw("playback.stop", json!({"idempotencyKey": key()}))
+            .await
+            .unwrap();
+
+        // Replace the hub's audio file for `appearance` with `a.id3v1.flac`
+        // (same tags/appearance, different bytes & size) and rescan so the hub
+        // bumps the copy's revision on the same source item.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let replacement = fixtures.join("a.id3v1.flac");
+        let replacement_size = std::fs::metadata(&replacement).unwrap().len();
+        std::fs::copy(&replacement, &audio_file).unwrap();
+        // Bump mtime so the scanner always treats the file as modified even within the same ms.
+        let future = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&audio_file)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let sources = hub_client.call_raw("sources.list", json!({})).await.unwrap();
+        let source_id: ritornel_contract::Id =
+            serde_json::from_value(sources["sources"][0]["sourceId"].clone()).unwrap();
+        hub_client.subscribe(&[Topic::Jobs]).await.unwrap();
+        let job = hub_client.start_scan(key(), source_id).await.unwrap().job;
+        loop {
+            if let Event::Jobs(event) = hub_client.next_event().await.unwrap()
+                && event.job.job_id == job.job_id
+                && event.job.state.ended()
+            {
+                break;
+            }
+        }
+
+        // Playing again while the hub is online must revalidate against the hub
+        // and fetch revision 2 rather than silently serving stale revision 1.
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![appearance],
+                },
+                start: Some(0),
+                context: None,
+                shuffle: Some(false),
+            })
+            .await
+            .unwrap();
+        loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let index_path = scratch
+            .data_dir("desk")
+            .join("cache")
+            .join("audio-index.json");
+        let index_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let copies = index_json["copies"][appearance.to_string()]
+            .as_array()
+            .expect("cached copies for appearance");
+        assert!(
+            copies.iter().any(|c| {
+                c["revision"].as_i64().unwrap_or(0) >= 2
+                    && c["sizeBytes"].as_u64() == Some(replacement_size)
+            }),
+            "expected revalidated revision >= 2 with size {replacement_size} in audio-index.json: {index_json}"
         );
 
         drop(desk_client);
@@ -4438,16 +4683,42 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         join(&d, &invite(&hub, &controller).await).await.unwrap();
         wait_for_player(&mut controller, desk.server_id()).await;
 
+        // Link a second real player (`away`), then take it offline so the hub
+        // knows it as an away linked player (`ErrorCode::Unavailable`), not an
+        // unlinked unknown ID (`ErrorCode::Unsupported`).
+        let away = start_playing_with(&scratch, "away", 1, None).await;
+        let away_id = away.server_id();
+        let away_client = client(&scratch, "away", &away).await;
+        join(&away_client, &invite(&hub, &controller).await)
+            .await
+            .unwrap();
+        wait_for_player(&mut controller, away_id).await;
+        drop(away_client);
+        away.stop().await.unwrap();
+        loop {
+            let players = controller
+                .call_raw("players.list", json!({}))
+                .await
+                .unwrap();
+            if players["players"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["playerId"] == away_id.to_string() && p["reachable"] == false)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
         let state = move_track(&controller, tone).await;
-        // Inject a stale move journal (older than STALE_MOVE_AGE_MS) pointing
-        // from hub to an offline/missing player so a naive hub would stay wedged
-        // returning Busy forever.
+        // Inject a stale UNACCEPTED move journal (older than STALE_MOVE_AGE_MS)
+        // targeting the known-but-offline player `away`.
         let stale_key = key();
-        let ghost = key();
         let stale_move = ritornel_contract::PlaybackMoveParams {
             idempotency_key: stale_key,
             from: hub.server_id(),
-            to: ghost,
+            to: away_id,
             entry_id: key(),
         };
         let stale_journal = ritornel_engine::playback::PendingMove {
@@ -4483,7 +4754,7 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
             store.expect_load(stale_journal).unwrap();
         }
 
-        // A new move from hub to desk clears the stale journal and succeeds.
+        // A new move from hub to desk clears the stale unaccepted journal and succeeds.
         let fresh = json!({
             "idempotencyKey": key(),
             "entryId": state["entryId"],
@@ -4507,6 +4778,177 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         drop(d);
         drop(controller);
         desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_reconnect() {
+    use ritornel_contract::{Request, Response, RpcError};
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut controller, tone) = move_hub(&scratch).await;
+        let hub_id = hub.server_id();
+        let desk = start(&scratch, "desk").await;
+        let desk_id = desk.server_id();
+        let d = client(&scratch, "desk", &desk).await;
+        join(&d, &invite(&hub, &controller).await).await.unwrap();
+        drop(d);
+        desk.stop().await.unwrap();
+
+        let (peer, mut requests) = scripted_peer(&scratch, &hub).await;
+        wait_for_player(&mut controller, desk_id).await;
+        let respond = |c: &Client, r: Request, outcome| {
+            c.respond(Response {
+                id: Some(r.id),
+                outcome,
+            })
+            .unwrap()
+        };
+
+        // Capture a real HandoffSnapshot from the hub via a refused outbound move.
+        let entry_id = move_track(&controller, tone).await["entryId"].clone();
+        let outbound = json!({
+            "idempotencyKey": key(),
+            "entryId": entry_id,
+            "from": hub_id,
+            "to": desk_id,
+        });
+        let (refused, snapshot) =
+            tokio::join!(controller.call_raw("playback.move", outbound), async {
+                let r = requests.recv().await.unwrap();
+                let snapshot = r.params.as_ref().unwrap()["snapshot"].clone();
+                respond(
+                    &peer,
+                    r,
+                    Err(RpcError::new(ErrorCode::Invalid, "capture snapshot")),
+                );
+                snapshot
+            });
+        assert_eq!(code(&refused.unwrap_err()), Some(ErrorCode::Invalid));
+
+        // Now move inbound from `desk` to `hub`: hub loads locally and marks the
+        // move `Done`, then attempts Release. Drop `peer` before answering Release.
+        let move_key = key();
+        let inbound = json!({
+            "idempotencyKey": move_key,
+            "entryId": entry_id,
+            "from": desk_id,
+            "to": hub_id,
+        });
+        let (moved, ()) = tokio::join!(controller.call_raw("playback.move", inbound), async {
+            loop {
+                let r = requests.recv().await.unwrap();
+                if r.params.as_ref().unwrap()["step"] == "take" {
+                    respond(&peer, r, Ok(json!({"step": "taken", "snapshot": snapshot})));
+                    break;
+                }
+                respond(&peer, r, Ok(json!({"step": "notLoaded"})));
+            }
+        });
+        assert_eq!(moved.unwrap()["status"], "done");
+        loop {
+            let r = requests.recv().await.unwrap();
+            if r.params.as_ref().unwrap()["step"] == "release" {
+                break;
+            }
+            respond(&peer, r, Ok(json!({"step": "notLoaded"})));
+        }
+        drop(peer);
+        drop(controller);
+        hub.stop().await.unwrap();
+
+        // Age the confirmed `Done` journal far past STALE_MOVE_AGE_MS.
+        {
+            let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
+            let raw: String = db
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [format!("move.{move_key}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut parsed: ritornel_engine::playback::PendingMove =
+                serde_json::from_str(&raw).unwrap();
+            parsed.created_at_ms = 1_000;
+            db.execute(
+                "UPDATE server_setting SET value_json = ?2 WHERE key = ?1",
+                (
+                    format!("move.{move_key}"),
+                    serde_json::to_string(&parsed).unwrap(),
+                ),
+            )
+            .unwrap();
+        }
+
+        // Restart hub while `desk` remains offline.
+        let hub = start_playing_with(&scratch, "hub", 1, None).await;
+        let mut controller = client(&scratch, "hub", &hub).await;
+
+        // An overlapping move involving `desk` must return Unavailable (busy)
+        // rather than dropping the confirmed `Done` journal.
+        let blocked = controller
+            .call_raw(
+                "playback.move",
+                json!({
+                    "idempotencyKey": key(),
+                    "from": hub_id,
+                    "to": desk_id,
+                    "entryId": entry_id,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&blocked), Some(ErrorCode::Unavailable));
+        let still_there: i64 =
+            rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM server_setting WHERE key = ?1",
+                    [format!("move.{move_key}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(
+            still_there, 1,
+            "confirmed Done handoff journal must never age out while source is offline"
+        );
+
+        // Reconnect `desk`: hub reconciles and sends Release, then clears the journal.
+        let (peer, mut requests) = scripted_peer(&scratch, &hub).await;
+        wait_for_player(&mut controller, desk_id).await;
+        loop {
+            let release = requests.recv().await.unwrap();
+            if release.params.as_ref().unwrap()["step"] == "release" {
+                assert_eq!(
+                    release.params.as_ref().unwrap()["movement"]["idempotencyKey"],
+                    json!(move_key)
+                );
+                respond(&peer, release, Ok(json!({"step": "released"})));
+                break;
+            }
+            respond(&peer, release, Ok(json!({"step": "notLoaded"})));
+        }
+        loop {
+            let left: i64 = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM server_setting WHERE key = ?1",
+                    [format!("move.{move_key}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if left == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        drop(peer);
+        drop(controller);
         hub.stop().await.unwrap();
     })
     .await;

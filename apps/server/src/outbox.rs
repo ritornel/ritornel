@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
-use ritornel_engine::playback::{OutboxListen, OutboxSelection, OutboxStatus};
+use ritornel_engine::playback::{OutboxListen, OutboxSelection};
 use ritornel_engine::{Clock, Entropy, Id, OsEntropy, ServerStore, SystemClock};
 use serde::Serialize;
 
 use crate::data_dir::{self, HeldDir};
+use crate::error::io_error;
 use crate::{Env, Error};
 
 /// The arguments of `ritornel-server outbox`.
@@ -69,6 +70,7 @@ struct MutateArgs {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ListedRow<'a> {
     listen_id: Id,
     status: &'static str,
@@ -81,31 +83,27 @@ struct ListedRow<'a> {
     ended_at_utc_ms: Option<i64>,
     ms_played: Option<i64>,
     end_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_error: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ExportRow<'a> {
     listen_id: Id,
     status: &'static str,
     attempts: i64,
     created_at_ms: i64,
     last_error: Option<&'a str>,
-    record: Option<&'a ritornel_engine::ListenRecord>,
+    record: &'a ritornel_engine::ListenRecord,
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct MutationSummary {
     action: &'static str,
     affected: usize,
     listen_ids: Vec<Id>,
-}
-
-fn status_str(status: OutboxStatus) -> &'static str {
-    match status {
-        OutboxStatus::Pending => "pending",
-        OutboxStatus::Retrying => "retrying",
-        OutboxStatus::Quarantined => "quarantined",
-    }
 }
 
 fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
@@ -140,32 +138,37 @@ fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
 fn open_existing(
     data_dir: Option<&std::path::Path>,
     env: Env<'_>,
-) -> Result<Option<(HeldDir, ServerStore)>, Error> {
+) -> Result<(HeldDir, ServerStore), Error> {
     let resolved = data_dir::resolve(data_dir, env)?;
-    let held = HeldDir::take(resolved)?;
+    let held = HeldDir::take_existing(resolved)?;
     let db = held.dir().server_db();
-    if !db.exists() {
-        return Ok(None);
+    if !db.is_file() {
+        return Err(io_error("open", &db)(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no server.db in data directory",
+        )));
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let entropy: Arc<dyn Entropy> = Arc::new(OsEntropy);
-    let store = ServerStore::open(&db, clock, entropy)?;
-    Ok(Some((held, store)))
+    let store = ServerStore::open_existing(&db, clock, entropy)?;
+    Ok((held, store))
 }
 
 fn listed_row(item: &OutboxListen) -> ListedRow<'_> {
+    let record = item.record.as_ref().ok();
     ListedRow {
         listen_id: item.listen_id,
-        status: status_str(item.status),
+        status: item.status.as_str(),
         attempts: item.attempts,
         created_at_ms: item.created_at_ms,
         next_attempt_at_ms: item.next_attempt_at_ms,
         last_error: item.last_error.as_deref(),
-        appearance_id: item.record.as_ref().map(|r| r.appearance),
-        started_at_utc_ms: item.record.as_ref().map(|r| r.started_at_ms),
-        ended_at_utc_ms: item.record.as_ref().map(|r| r.ended_at_ms),
-        ms_played: item.record.as_ref().map(|r| r.ms_played),
-        end_reason: item.record.as_ref().map(|r| r.end_reason.as_str()),
+        appearance_id: record.map(|r| r.appearance),
+        started_at_utc_ms: record.map(|r| r.started_at_ms),
+        ended_at_utc_ms: record.map(|r| r.ended_at_ms),
+        ms_played: record.map(|r| r.ms_played),
+        end_reason: record.map(|r| r.end_reason.as_str()),
+        record_error: item.record.as_ref().err().map(String::as_str),
     }
 }
 
@@ -173,10 +176,8 @@ fn listed_row(item: &OutboxListen) -> ListedRow<'_> {
 pub(crate) fn run(args: &OutboxArgs, env: Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     match &args.command {
         OutboxCommand::List(list) => {
-            let items = match open_existing(list.data_dir.as_deref(), env)? {
-                Some((_held, store)) => store.outbox_listens(list.quarantined)?,
-                None => Vec::new(),
-            };
+            let (_held, store) = open_existing(list.data_dir.as_deref(), env)?;
+            let items = store.outbox_listens(list.quarantined)?;
             if list.json {
                 let rows: Vec<_> = items.iter().map(listed_row).collect();
                 let encoded = serde_json::to_string_pretty(&rows)
@@ -192,38 +193,39 @@ pub(crate) fn run(args: &OutboxArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
             } else {
                 for item in &items {
                     let id = item.listen_id;
-                    let status = status_str(item.status);
-                    let ms = item.record.as_ref().map_or(0, |r| r.ms_played);
-                    match &item.last_error {
-                        Some(why) => writeln!(
-                            out,
-                            "{id}  {status}  attempts={}  played_ms={ms}  error={why}",
-                            item.attempts
-                        ),
-                        None => writeln!(
-                            out,
-                            "{id}  {status}  attempts={}  played_ms={ms}",
-                            item.attempts
-                        ),
+                    let status = item.status.as_str();
+                    write!(out, "{id}  {status}  attempts={}", item.attempts)
+                        .map_err(Error::Output)?;
+                    match &item.record {
+                        Ok(record) => write!(out, "  played_ms={}", record.ms_played),
+                        Err(why) => write!(out, "  record_error={why}"),
                     }
                     .map_err(Error::Output)?;
+                    if let Some(why) = &item.last_error {
+                        write!(out, "  error={why}").map_err(Error::Output)?;
+                    }
+                    writeln!(out).map_err(Error::Output)?;
                 }
             }
             Ok(())
         }
         OutboxCommand::Export(export) => {
-            let Some((_held, store)) = open_existing(export.data_dir.as_deref(), env)? else {
-                return Ok(());
-            };
+            let (_held, store) = open_existing(export.data_dir.as_deref(), env)?;
             let items = store.outbox_listens(export.quarantined)?;
             for item in &items {
+                let record = item.record.as_ref().map_err(|why| {
+                    Error::Output(std::io::Error::other(format!(
+                        "cannot export listen {}: {why}",
+                        item.listen_id
+                    )))
+                })?;
                 let row = ExportRow {
                     listen_id: item.listen_id,
-                    status: status_str(item.status),
+                    status: item.status.as_str(),
                     attempts: item.attempts,
                     created_at_ms: item.created_at_ms,
                     last_error: item.last_error.as_deref(),
-                    record: item.record.as_ref(),
+                    record,
                 };
                 let line = serde_json::to_string(&row)
                     .map_err(|error| Error::Output(std::io::Error::other(error)))?;
@@ -233,18 +235,14 @@ pub(crate) fn run(args: &OutboxArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
         }
         OutboxCommand::Discard(discard) => {
             let selection = selection_of(discard)?;
-            let ids = match open_existing(discard.data_dir.as_deref(), env)? {
-                Some((_held, store)) => store.discard_outbox_listens(selection)?,
-                None => Vec::new(),
-            };
+            let (_held, store) = open_existing(discard.data_dir.as_deref(), env)?;
+            let ids = store.discard_outbox_listens(selection)?;
             write_mutation("discard", ids, discard.json, out)
         }
         OutboxCommand::Retry(retry) => {
             let selection = selection_of(retry)?;
-            let ids = match open_existing(retry.data_dir.as_deref(), env)? {
-                Some((_held, store)) => store.retry_outbox_listens(selection)?,
-                None => Vec::new(),
-            };
+            let (_held, store) = open_existing(retry.data_dir.as_deref(), env)?;
+            let ids = store.retry_outbox_listens(selection)?;
             write_mutation("retry", ids, retry.json, out)
         }
     }
@@ -409,7 +407,7 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let q_rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(q_rows.len(), 1);
-        assert_eq!(q_rows[0]["listen_id"], rejected_id.to_string());
+        assert_eq!(q_rows[0]["listenId"], rejected_id.to_string());
 
         // Export quarantined rows as JSONL.
         let (code, out, err) = cli(&["outbox", "export", "--quarantined", "--data-dir", dir]);
@@ -417,7 +415,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 1);
         let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(exported["listen_id"], rejected_id.to_string());
+        assert_eq!(exported["listenId"], rejected_id.to_string());
         assert_eq!(exported["record"]["msPlayed"], 120_000);
 
         // Retry quarantined row resets it to pending.
@@ -432,6 +430,7 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let retried: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(retried["affected"], 1);
+        assert_eq!(retried["listenIds"][0], rejected_id.to_string());
         let store = ServerStore::open(&db_path, clock.clone(), Arc::new(OsEntropy)).unwrap();
         let after_retry = store.outbox_listens(false).unwrap();
         assert_eq!(after_retry[1].status, OutboxStatus::Pending);
@@ -455,7 +454,7 @@ mod tests {
         assert_eq!(code, 0);
         let left: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0]["listen_id"], transient_id.to_string());
+        assert_eq!(left[0]["listenId"], transient_id.to_string());
 
         // Bad selection combinations exit with usage code.
         let (code, _, _) = cli(&["outbox", "discard", "--data-dir", dir]);
@@ -476,5 +475,87 @@ mod tests {
         let _held = HeldDir::take(data.clone()).unwrap();
         let (code, _, _) = cli(&["outbox", "list", "--data-dir", dir]);
         assert_eq!(code, EXIT_IN_USE);
+    }
+
+    #[test]
+    fn outbox_cli_refuses_missing_dir_and_unmigrated_db_without_modifying_disk() {
+        let scratch = Scratch::new();
+        let missing = scratch.path().join("does-not-exist");
+        let (code, _, err) = cli(&["outbox", "list", "--data-dir", missing.to_str().unwrap()]);
+        assert_ne!(code, 0);
+        assert!(!err.is_empty());
+        assert!(
+            !missing.exists(),
+            "outbox CLI must never create a missing data directory"
+        );
+
+        // Existing directory with no server.db fails cleanly without creating server.db.
+        let empty = scratch.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (code, _, err) = cli(&["outbox", "list", "--data-dir", empty.to_str().unwrap()]);
+        assert_ne!(code, 0);
+        assert!(!err.is_empty());
+        assert!(!empty.join("server.db").exists());
+
+        // A server.db at an older schema version is refused without running migrations.
+        let old_dir = scratch.path().join("old");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_db = old_dir.join("server.db");
+        {
+            let conn = rusqlite::Connection::open(&old_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migration (
+                    version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum BLOB NOT NULL,
+                    applied_at_ms INTEGER NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        }
+        let (code, _, err) = cli(&["outbox", "list", "--data-dir", old_dir.to_str().unwrap()]);
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("initialized") || err.contains("migration"),
+            "unexpected error: {err}"
+        );
+        // Verify no migration was applied.
+        let conn = rusqlite::Connection::open(&old_db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migration", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn outbox_cli_surfaces_corrupt_record_in_list_and_fails_export() {
+        let scratch = Scratch::new();
+        let data = scratch.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db_path = data.join("server.db");
+        let t0 = 1_794_776_400_000_i64;
+        let clock = Arc::new(SetClock::at(t0));
+        let store = ServerStore::open(&db_path, clock, Arc::new(OsEntropy)).unwrap();
+        drop(store);
+
+        let orphan = Id::from_bytes([0x33; 16]);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
+             VALUES ('history.ingest', ?1, ?2, ?2)",
+            rusqlite::params![orphan.as_bytes().as_slice(), t0],
+        )
+        .unwrap();
+        drop(conn);
+
+        let dir = data.to_str().unwrap();
+        let (code, out, err) = cli(&["outbox", "list", "--data-dir", dir, "--json"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["recordError"].as_str().is_some());
+
+        let (code, out, err) = cli(&["outbox", "export", "--data-dir", dir]);
+        assert_ne!(code, 0);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot export listen"), "err={err}");
     }
 }

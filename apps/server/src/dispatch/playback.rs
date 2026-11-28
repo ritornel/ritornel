@@ -382,7 +382,9 @@ impl Core {
     pub(crate) fn set_cache_bytes(&self, bytes: Option<u64>) {
         let bytes = bytes.unwrap_or(DEFAULT_CACHE_BYTES);
         let _ = self.cache_bytes.set(bytes);
-        crate::hub_catalog::tidy(&self.audio_cache(), bytes);
+        let cache = self.audio_cache();
+        crate::hub_catalog::tidy(&cache, bytes);
+        self.hub_cache.prune_missing(&cache);
     }
 
     /// Keeps whether the player plays, or is about to, for
@@ -434,7 +436,9 @@ impl Core {
                         .copied()
                         .unwrap_or(DEFAULT_CACHE_BYTES);
                     let kept = copy.path(&std::collections::HashMap::new());
-                    crate::hub_catalog::trim(&self.audio_cache(), limit, kept.as_deref());
+                    let cache = self.audio_cache();
+                    crate::hub_catalog::trim(&cache, limit, kept.as_deref());
+                    self.hub_cache.prune_missing(&cache);
                     Ok(((), player.fetched(fetch, Ok(copy), server, library)?))
                 }
                 Err(why) if failure_kind == Some(FetchFailure::Unreachable) => {
@@ -480,11 +484,23 @@ impl Core {
         let Some(hub) = self.hub_catalog() else {
             return Ok(());
         };
-        if let Some(listener) = hub.first_listener().map_err(refused)? {
-            stores.server.set_listener(listener).map_err(refused)?;
-            if let Some(player) = lock(&self.player).as_mut() {
-                player.set_listener(listener);
+        let Some(listener) = hub.first_listener().map_err(refused)? else {
+            return Ok(());
+        };
+        // Re-check under the player lock so a concurrent handoff that set
+        // another listener while `first_listener` was in flight is never
+        // overwritten on disk or in memory.
+        let mut player = lock(&self.player);
+        if let Some(existing) = stores.server.playback_listener().map_err(refused)? {
+            self.hub_cache.record_listener(existing);
+            if let Some(player) = player.as_mut() {
+                player.set_listener(existing);
             }
+            return Ok(());
+        }
+        stores.server.set_listener(listener).map_err(refused)?;
+        if let Some(player) = player.as_mut() {
+            player.set_listener(listener);
         }
         Ok(())
     }
@@ -875,6 +891,14 @@ impl Core {
         stores: &Stores,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
+        if !self.has_player() {
+            return Err(no_player());
+        }
+        if let Some(answer) =
+            Self::answered_before::<PlaybackResume>(stores, params.idempotency_key, params)?
+        {
+            return Ok(answer);
+        }
         self.ensure_satellite_listener(stores)?;
         self.transport::<PlaybackResume>(stores, params, |player, request, server, library| {
             player.resume(request, server, library)

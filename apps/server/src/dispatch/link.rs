@@ -203,8 +203,36 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
+const NOT_A_HUB_MESSAGE: &str = "this server is not a library's hub";
+
 fn not_a_hub() -> RpcError {
-    RpcError::new(ErrorCode::Invalid, "this server is not a library's hub")
+    RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE).with_detail("reason", "not_a_hub")
+}
+
+/// Whether a `link.listen` error from the hub means this specific listen record
+/// is permanently unacceptable and retrying it will never succeed. Session or
+/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), hub-role errors
+/// (`not_a_hub`), and regenerated send-stamp errors remain transient so
+/// re-linking or restoring the hub delivers queued listens.
+fn is_permanent_listen_rejection(error: &RpcError) -> bool {
+    match error.kind() {
+        ErrorCode::IdempotencyMismatch => true,
+        ErrorCode::Invalid => {
+            let reason = error
+                .data
+                .details
+                .get("reason")
+                .and_then(|value| value.as_str());
+            if matches!(
+                reason,
+                Some("not_a_hub" | "bad_send_stamps" | "hello_required")
+            ) {
+                return false;
+            }
+            error.message != NOT_A_HUB_MESSAGE
+        }
+        _ => false,
+    }
 }
 
 /// This server's roots, by name.
@@ -375,14 +403,16 @@ impl Core {
                 "a satellite link cannot hold hub-machine administration permissions",
             ));
         }
-        // A satellite link needs status:read to ping and maintain presence.
-        if !grant
-            .permissions
-            .contains(ritornel_contract::Permission::StatusRead)
-        {
+        // A satellite link needs library:read (to pull tracks and audio) and
+        // status:read (to ping and maintain presence).
+        let required = ritornel_contract::PermissionSet::from_slice(&[
+            ritornel_contract::Permission::LibraryRead,
+            ritornel_contract::Permission::StatusRead,
+        ]);
+        if !grant.permissions.is_superset_of(required) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
-                "a satellite link requires status:read to maintain presence",
+                "a satellite link requires library:read and status:read",
             ));
         }
         if !session.permissions().is_superset_of(grant.permissions) {
@@ -762,16 +792,22 @@ impl Core {
         // What another machine sends is checked before the record's
         // arithmetic sees it: no time or count beyond what any clock or
         // track reaches, and a record of the version this hub reads.
-        let stamps = [params.sent_at_ms, params.sent_mono_ms];
-        if !plausible(&params.record)
-            || stamps
-                .iter()
-                .any(|stamp| stamp.unsigned_abs() > MAX_PLAUSIBLE)
-        {
+        if !plausible(&params.record) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "that listen holds a number no clock or track reaches",
             ));
+        }
+        let stamps = [params.sent_at_ms, params.sent_mono_ms];
+        if stamps
+            .iter()
+            .any(|stamp| stamp.unsigned_abs() > MAX_PLAUSIBLE)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "that listen's send timestamp is outside the range any clock reaches",
+            )
+            .with_detail("reason", "bad_send_stamps"));
         }
         let record: ListenRecord = serde_json::from_value(params.record).map_err(|error| {
             RpcError::new(ErrorCode::Invalid, format!("that is not a listen: {error}"))
@@ -852,15 +888,12 @@ impl Core {
             };
             let answer = uplink
                 .call(LinkListen::NAME, serde_json::to_value(params)?)
-                .map_err(|error| match error.kind() {
-                    ErrorCode::Invalid
-                    | ErrorCode::Forbidden
-                    | ErrorCode::Unsupported
-                    | ErrorCode::NotFound
-                    | ErrorCode::IdempotencyMismatch => {
+                .map_err(|error| {
+                    if is_permanent_listen_rejection(&error) {
                         ritornel_engine::Error::RejectedListen(error.message)
+                    } else {
+                        ritornel_engine::Error::Playback(error.message)
                     }
-                    _ => ritornel_engine::Error::Playback(error.message),
                 })?;
             let listened: LinkListened = serde_json::from_value(answer)?;
             Ok(match listened.taken {
@@ -1026,5 +1059,43 @@ mod tests {
         assert_eq!(untrusted_name("  desk\u{7}\n"), "desk");
         assert_eq!(untrusted_name("\u{1b}"), "Ritornel server");
         assert_eq!(untrusted_name(&"x".repeat(500)).len(), MAX_CLIENT_TEXT);
+    }
+
+    #[test]
+    fn permanent_listen_rejection_only_quarantines_listen_specific_errors() {
+        // Permanent listen rejections:
+        assert!(is_permanent_listen_rejection(&RpcError::new(
+            ErrorCode::IdempotencyMismatch,
+            "idempotency mismatch",
+        )));
+        assert!(is_permanent_listen_rejection(&RpcError::new(
+            ErrorCode::Invalid,
+            "unknown listener",
+        )));
+        assert!(is_permanent_listen_rejection(&RpcError::new(
+            ErrorCode::Invalid,
+            "that is not a listen: missing field",
+        )));
+
+        // Transient / non-listen errors must stay retriable:
+        for error in [
+            not_a_hub(),
+            RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE),
+            RpcError::new(ErrorCode::Invalid, "bad stamps")
+                .with_detail("reason", "bad_send_stamps"),
+            RpcError::new(ErrorCode::Invalid, "say hello first")
+                .with_detail("reason", "hello_required"),
+            RpcError::new(ErrorCode::Forbidden, "revoked or wrong role"),
+            RpcError::new(ErrorCode::Unsupported, "contract mismatch"),
+            RpcError::new(ErrorCode::NotFound, "method not found"),
+            RpcError::new(ErrorCode::Unavailable, "hub unreachable"),
+            RpcError::new(ErrorCode::Conflict, "database busy"),
+            RpcError::new(ErrorCode::Internal, "transient failure"),
+        ] {
+            assert!(
+                !is_permanent_listen_rejection(&error),
+                "should stay transient: {error:?}"
+            );
+        }
     }
 }

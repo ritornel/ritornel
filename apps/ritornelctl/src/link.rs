@@ -10,8 +10,20 @@ use ritornel_client::contract::{
 };
 use ritornel_client::local;
 
-use crate::cli::{Error, LinkCommand};
+use crate::cli::{Error, InviteRole, LinkCommand};
 use crate::server;
+
+fn invite_params(args: &crate::cli::InviteArgs) -> LinkInviteParams {
+    let role = match args.role.unwrap_or(InviteRole::Player) {
+        InviteRole::Player => TokenRole::Player,
+        InviteRole::Personal => TokenRole::Personal,
+    };
+    LinkInviteParams {
+        routes: args.route.clone(),
+        role: Some(role),
+        ..Default::default()
+    }
+}
 
 pub(crate) fn link(
     command: &LinkCommand,
@@ -20,20 +32,7 @@ pub(crate) fn link(
 ) -> Result<(), Error> {
     match command {
         LinkCommand::Invite(args) => {
-            let role = match args.role.as_deref() {
-                None => None,
-                Some("player") => Some(TokenRole::Player),
-                Some("personal") => Some(TokenRole::Personal),
-                Some("monitor") => Some(TokenRole::Monitor),
-                Some(_) => {
-                    return Err(Error::Usage("--role must be player, personal or monitor"));
-                }
-            };
-            let params = LinkInviteParams {
-                routes: args.route.clone(),
-                role,
-                ..Default::default()
-            };
+            let params = invite_params(args);
             let invite = server::ask(&args.server, env, async |client| {
                 client.call::<Invite>(&params).await
             })?;
@@ -211,5 +210,16 @@ mod tests {
             text.contains("Hub answers       no: no answer in 4 seconds\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn default_invite_explicitly_requests_player_role() {
+        let params = invite_params(&crate::cli::InviteArgs::default());
+        assert_eq!(params.role, Some(TokenRole::Player));
+        let personal = invite_params(&crate::cli::InviteArgs {
+            role: Some(InviteRole::Personal),
+            ..Default::default()
+        });
+        assert_eq!(personal.role, Some(TokenRole::Personal));
     }
 }

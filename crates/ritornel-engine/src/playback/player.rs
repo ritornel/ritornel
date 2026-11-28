@@ -324,30 +324,6 @@ pub struct Done {
     pub events: Vec<PlayerEvent>,
 }
 
-/// Identifies the inode backing an open file on Unix so a kept-open output can
-/// distinguish an in-place rewrite (same inode, changed size/mtime) from an
-/// atomic rename replacement (different inode, open handle still reads the
-/// original file intact).
-#[cfg(unix)]
-type FileIdentity = (u64, u64);
-
-#[cfg(not(unix))]
-type FileIdentity = ();
-
-fn file_identity(path: &std::path::Path) -> Option<FileIdentity> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(metadata_identity(&metadata))
-}
-
-#[cfg(unix)]
-fn metadata_identity(metadata: &std::fs::Metadata) -> FileIdentity {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino())
-}
-
-#[cfg(not(unix))]
-fn metadata_identity(_metadata: &std::fs::Metadata) -> FileIdentity {}
-
 /// A track that is loaded in the renderer.
 #[derive(Debug, Clone)]
 struct Loaded {
@@ -359,8 +335,6 @@ struct Loaded {
     /// where it was once a closed output is opened again.
     path: PathBuf,
     facts: FileFacts,
-    /// The file's device/inode when opened, when it exists on disk.
-    file_id: Option<FileIdentity>,
     format: Format,
     duration_ms: i64,
     /// Where the span began.
@@ -1162,7 +1136,6 @@ impl Player {
                         listen,
                         ended: None,
                         rate: self.renderer.rate().max(1),
-                        file_id: file_identity(&path),
                         path,
                         facts: copy.facts,
                     })));
@@ -1316,6 +1289,7 @@ impl Player {
         self.resume_listen = None;
         self.start_reason = StartReason::UserPick;
         self.failures_in_a_row = 0;
+        self.fetched.clear();
         events.push(PlayerEvent::Queue(self.queue_revision));
         self.start(server, library, &mut events)?;
         self.changed(&mut events);
@@ -1404,7 +1378,7 @@ impl Player {
                         self.changed(&mut events);
                         return self.receipt(server, request, events);
                     }
-                } else if let Err(failure) = self.check_loaded_unchanged(&loaded) {
+                } else if let Err(failure) = self.renderer.check_unchanged(loaded.span) {
                     self.fail_track(server, library, &failure, &mut events)
                         .inspect_err(|_| self.status = Status::Paused)?;
                     self.changed(&mut events);
@@ -1455,6 +1429,7 @@ impl Player {
             self.status = Status::Stopped;
             self.position_ms = 0;
             self.resume_listen = None;
+            self.fetched.clear();
             self.changed(&mut events);
         }
         self.receipt(server, request, events)
@@ -1848,39 +1823,16 @@ impl Player {
         }
         let continues = self.open_listen();
         self.register(span, &listen, from_ms, continues);
-        let file_id = file_identity(&loaded.path);
         self.loaded = Some(Loaded {
             span,
             from_ms,
             ended: None,
             rate: self.renderer.rate().max(1),
-            file_id,
             ..loaded
         });
         self.output_failing = None;
         self.clear_failed(server, events)?;
         Ok(true)
-    }
-
-    /// Verifies that a loaded track's backing file still matches the facts
-    /// recorded when it was opened, before resuming on a kept-open output.
-    fn check_loaded_unchanged(&self, loaded: &Loaded) -> Result<(), RenderError> {
-        self.renderer.check_unchanged(loaded.span)?;
-        if let Some(expected_id) = loaded.file_id
-            && let Ok(metadata) = std::fs::metadata(&loaded.path)
-            && metadata_identity(&metadata) == expected_id
-            && FileFacts::of(&metadata) != loaded.facts
-        {
-            return Err(RenderError::new(
-                "file_changed",
-                format!(
-                    "{} is not the file the library last read: its size or time is not the same. \
-                     A rescan of its folder reads it again",
-                    loaded.path.display()
-                ),
-            ));
-        }
-        Ok(())
     }
 
     /// Clears a prior failure on the current entry once it plays, here and
@@ -2144,7 +2096,6 @@ impl Player {
                         listen,
                         ended: None,
                         rate: self.renderer.rate().max(1),
-                        file_id: file_identity(&path),
                         path,
                         facts: copy.facts,
                     });

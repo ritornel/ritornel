@@ -27,7 +27,6 @@ pub use catalog::{Catalog, Copy, TrackDisplay};
 pub use move_store::PendingMove;
 pub use outbox::{
     Delivered, Ingest, MAX_BACKOFF_MS, SendStamps, deliver_listens, deliver_listens_to,
-    export_record,
 };
 pub use player::{
     AddTracks, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Direction, Done, Fetch, NowPlaying,

@@ -20,8 +20,7 @@ pub use crate::history_store::SendStamps;
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;
 
-/// The longest a failed delivery waits before it is tried again, on a
-/// hub.
+/// The longest a failed delivery waits before it is tried again.
 pub const MAX_BACKOFF_MS: i64 = 5 * 60 * 1000;
 
 /// What a pass of deliveries did.
@@ -93,34 +92,6 @@ pub(crate) fn record(
         context_ref: started.context_ref,
         shuffle: started.shuffle,
     })
-}
-
-/// Builds the canonical [`ListenRecord`] for a closed staged listen in
-/// `server.db`, if it exists and is closed.
-pub fn export_record(
-    server: &ServerStore,
-    listen_id: crate::Id,
-) -> Result<Option<ListenRecord>, Error> {
-    let Some(staged) = server.staged_listen(listen_id)? else {
-        return Ok(None);
-    };
-    if staged.ended.is_none() {
-        return Ok(None);
-    }
-    let actor = match staged.started.actor_session {
-        Some(row) => server.session_public_id(row)?,
-        None => None,
-    };
-    let pause = if staged
-        .ended
-        .as_ref()
-        .is_some_and(|end| end.end_reason == ritornel_domain::history::EndReason::Shutdown)
-    {
-        server.handoff_pause(listen_id)?
-    } else {
-        None
-    };
-    record(&staged, actor, pause).map(Some)
 }
 
 /// Delivers the listens whose turn has come to the library, and removes

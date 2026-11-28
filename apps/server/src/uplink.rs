@@ -106,6 +106,9 @@ pub(crate) struct Uplink {
     /// Counts the times the hub began or stopped answering, for whoever
     /// tells this server's clients.
     changes: tokio::sync::watch::Sender<u64>,
+    /// Set when reachability transitions from `Some(false)` to `Some(true)`,
+    /// so backed-off outbox deliveries reschedule only after an actual outage.
+    recovered: std::sync::atomic::AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
     /// Once the server is stopping: when every wait on the hub ends,
@@ -136,6 +139,7 @@ impl Uplink {
             sessions: Arc::default(),
             cut: Arc::default(),
             changes: tokio::sync::watch::Sender::new(0),
+            recovered: std::sync::atomic::AtomicBool::new(false),
             own: Mutex::default(),
             stop_by: tokio::sync::watch::Sender::new(None),
         }
@@ -248,6 +252,13 @@ impl Uplink {
         self.changes.subscribe()
     }
 
+    /// Returns `true` once after the hub transitions from unreachable back to
+    /// answering.
+    pub(crate) fn take_recovered(&self) -> bool {
+        self.recovered
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// The hub, as `link.status` and `server.status` show it.
     pub(crate) fn status(&self) -> HubStatus {
         let reach = lock(&self.reach).clone();
@@ -295,6 +306,10 @@ impl Uplink {
     /// already open.
     fn answered(&self, route: Option<(String, SocketAddr)>) {
         let mut reach = lock(&self.reach);
+        if reach.answers == Some(false) {
+            self.recovered
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         if reach.answers != Some(true) {
             info!(hub = %self.link.hub, "the hub answers");
             reach.since_ms = Some(self.clock.now_ms());
@@ -831,6 +846,14 @@ async fn relay(
 /// hub is away, or back.
 const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
+async fn notify_hub_changed(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
+    core.hub_changed();
+    if uplink.take_recovered() {
+        let core = Arc::clone(core);
+        let _ = tokio::task::spawn_blocking(move || core.reschedule_deliveries()).await;
+    }
+}
+
 /// Maintains satellite presence and restores subscriptions when the hub returns.
 /// A server can join a library after startup, so wait until it has an uplink.
 pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
@@ -841,7 +864,7 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
         };
         let mut changes = uplink.changes();
         // What changed before this began to look is told as well.
-        core.hub_changed();
+        notify_hub_changed(&core, &uplink).await;
         let monitor = async {
             loop {
                 tokio::select! {
@@ -849,7 +872,7 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
                         if changed.is_err() { return; }
                         // Subscribe before telling clients the hub is back.
                         restore(&uplink).await;
-                        core.hub_changed();
+                        notify_hub_changed(&core, &uplink).await;
                     }
                     () = tokio::time::sleep(CHECK_EVERY) => restore(&uplink).await,
                 }
