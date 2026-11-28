@@ -2,6 +2,7 @@
 //! the server tells sessions after a library write. See "Large lists",
 //! "Events and subscriptions" and "Media" in docs/internals/contract.md.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Instant;
 
@@ -21,6 +22,18 @@ use tracing::{debug, error};
 use super::{Core, Stores, revision};
 use crate::session::Session;
 use crate::views::MAX_WINDOW_ROWS;
+
+/// The largest cover a satellite takes from its hub.
+const MAX_COVER_BYTES: usize = 16 << 20;
+
+/// Why a satellite's hub gave it no cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoCover {
+    /// There is none.
+    NotFound,
+    /// The hub did not answer, or refused.
+    Unavailable,
+}
 
 /// The sessions a library write is told to, without holding the server.
 #[derive(Debug, Default)]
@@ -330,6 +343,64 @@ impl Core {
     /// the caller's: this only says where it is.
     pub(crate) fn cover_path(&self, art: Id, size: u32) -> std::path::PathBuf {
         self.covers.path(art, size)
+    }
+
+    /// On a satellite, the cover `art` at `size` from its hub, over TLS
+    /// pinned to the hub's key on the route where the hub last answered.
+    /// It is kept where [`cover_path`](Self::cover_path) says, beside the
+    /// covers a hub would have made.
+    pub(crate) async fn cover_from_hub(
+        &self,
+        uplink: &Arc<crate::uplink::Uplink>,
+        art: Id,
+        size: u32,
+    ) -> Result<Vec<u8>, NoCover> {
+        /// Tells the file of one fetch from another's, so that two of one
+        /// cover never write the same file.
+        static FETCH: AtomicU64 = AtomicU64::new(0);
+
+        let route = uplink.route().ok_or(NoCover::Unavailable)?;
+        let path = format!("{}/{art}/{size}", ritornel_contract::route::ART);
+        let credential = uplink.credential();
+        let stream = uplink.dial(route).await.map_err(|_| NoCover::Unavailable)?;
+        let answer = ritornel_client::get_media_over(
+            stream,
+            route,
+            &path,
+            Some(&credential),
+            MAX_COVER_BYTES,
+        )
+        .await
+        .map_err(|_| NoCover::Unavailable)?;
+        match answer.status {
+            200 => {}
+            404 => return Err(NoCover::NotFound),
+            _ => return Err(NoCover::Unavailable),
+        }
+        let body = answer.body.clone();
+        let cached = self.cover_path(art, size);
+        let uplink = Arc::clone(uplink);
+        // Written beside it and moved into place, so a reader never finds
+        // half a cover, and only while the link it came through holds:
+        // unlinking lets go of every cover kept.
+        let kept = tokio::task::spawn_blocking(move || {
+            uplink.while_linked(|| {
+                if let Some(folder) = cached.parent() {
+                    std::fs::create_dir_all(folder)?;
+                }
+                let fetch = FETCH.fetch_add(1, Ordering::Relaxed);
+                let part = cached.with_extension(format!("{fetch}.part"));
+                std::fs::write(&part, body)?;
+                std::fs::rename(&part, &cached).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&part);
+                })
+            })
+        })
+        .await;
+        if !matches!(kept, Ok(Some(Ok(())))) {
+            debug!("a cover from the hub could not be kept");
+        }
+        Ok(answer.body)
     }
 
     /// Makes the cover `art` at `size`. It reads the database, a file and

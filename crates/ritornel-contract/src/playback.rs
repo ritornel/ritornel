@@ -272,6 +272,20 @@ pub struct PlaybackGetParams {
     pub player: Option<Id>,
 }
 
+/// The params and the result of `playback.setMediaTarget`: the player the
+/// machine's media keys control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTarget {
+    /// A player from `players.list`. Left out for the server's own. In a
+    /// result it is what the call came to: left out by a server that holds
+    /// no media session, whatever was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub player: Option<Id>,
+}
+
 /// The params of `playback.play`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

@@ -22,11 +22,12 @@ use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
     AlbumGet, EventsSubscribe, EventsUnsubscribe, ListClose, ListOpen, Method, PlaybackGet,
     PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, QueueAdd, QueueMove, QueueRemove, QueueWindow, RatingsSet,
+    PlaybackSetMediaTarget, PlaybackSkip, QueueAdd, QueueMove, QueueRemove, QueueWindow,
+    RatingsSet,
 };
 use ritornel_contract::{
     AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, ListKind,
-    ListOpenParams, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
+    ListOpenParams, MediaTarget, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
     PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackState, PlaybackStatus, Predicate, ProgressEvent, Query,
     QueueAddParams, QueueEntry, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams,
@@ -320,6 +321,11 @@ fn keep_state(
 /// Keeps a session following the events of the place `wanted` names, and
 /// of no other, telling `followed` each place once it is followed. It ends,
 /// letting the last place go, when `wanted`'s sender is dropped.
+///
+/// This machine's media keys go with the place (`playback.setMediaTarget`).
+/// They are left as they are for this computer to begin with, as a command
+/// may have pointed them elsewhere, and at the end, so that a place playing
+/// keeps them once the window has closed.
 async fn follow_places(
     client: Arc<ritornel_client::Client>,
     mut wanted: watch::Receiver<Option<Id>>,
@@ -330,8 +336,16 @@ async fn follow_places(
         topics: PLACE_TOPICS.to_vec(),
     };
     let mut held: Option<Id> = None;
+    let mut keys: Option<Id> = None;
     loop {
         let want = *wanted.borrow_and_update();
+        if want != keys {
+            // A server that cannot leaves the keys where they were, which
+            // the place played on does not depend on.
+            let target = MediaTarget { player: want };
+            let _ = client.call::<PlaybackSetMediaTarget>(&target).await;
+            keys = want;
+        }
         if want != held {
             if let Some(old) = held.take() {
                 let _ = client.call::<EventsUnsubscribe>(&topics(old)).await;

@@ -108,6 +108,7 @@ export const METHODS = {
   "media.token": { kind: "session", needs: ["library:read"], linkOnly: false },
   "playback.get": { kind: "query", needs: ["playback:control"], linkOnly: false },
   "playback.move": { kind: "command", needs: ["playback:control"], linkOnly: false },
+  "playback.setMediaTarget": { kind: "session", needs: ["playback:control"], linkOnly: false },
   "playback.play": { kind: "command", needs: ["playback:control"], linkOnly: false },
   "playback.pause": { kind: "command", needs: ["playback:control"], linkOnly: false },
   "playback.resume": { kind: "command", needs: ["playback:control"], linkOnly: false },
@@ -227,6 +228,7 @@ export type MethodMap = {
   "media.token": { params: NoParams; result: MediaToken };
   "playback.get": { params: PlaybackGetParams; result: PlaybackState };
   "playback.move": { params: PlaybackMoveParams; result: Receipt };
+  "playback.setMediaTarget": { params: MediaTarget; result: MediaTarget };
   "playback.play": { params: PlaybackPlayParams; result: PlaybackChanged };
   "playback.pause": { params: PlaybackCommandParams; result: PlaybackChanged };
   "playback.resume": { params: PlaybackCommandParams; result: PlaybackChanged };
@@ -5397,6 +5399,19 @@ export type MasterPullSample = {
    * Transfer duration in milliseconds.
    */
   durationMs: number,
+};
+
+/**
+ * The params and the result of `playback.setMediaTarget`: the player the
+ * machine's media keys control.
+ */
+export type MediaTarget = {
+  /**
+   * A player from `players.list`. Left out for the server's own. In a
+   * result it is what the call came to: left out by a server that holds
+   * no media session, whatever was asked.
+   */
+  player?: string,
 };
 
 /**

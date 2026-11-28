@@ -1,17 +1,25 @@
 //! What the system's media session asks of the player and shows of it.
 //! A key takes the path a contract call takes, with a command ID of its
-//! own. See "OS integration" in docs/internals/playback.md.
+//! own, and goes to the player the session shows (`media_target`). See "OS
+//! integration" in docs/internals/playback.md.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use ritornel_contract::{
-    Id, PlaybackCommandParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams,
-    PlaybackStatus, SkipDirection,
+use ritornel_contract::methods::{
+    PlaybackGet, PlaybackPause, PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSkip,
 };
+use ritornel_contract::{
+    Id, PlaybackCommandParams, PlaybackGetParams, PlaybackSeekParams, PlaybackSetParams,
+    PlaybackSkipParams, PlaybackStatus, RpcError, SkipDirection, TokenRole,
+};
+use ritornel_engine::playback::TrackDisplay;
 use tracing::warn;
 
 use super::Core;
 use crate::media_session::{Key, MediaSession};
+use crate::session::{Caller, Session, SessionGrant};
+use crate::uplink::Uplink;
 
 /// The size of the cover Now Playing is given.
 const COVER_SIZE: u32 = 512;
@@ -36,83 +44,99 @@ impl Core {
         }
     }
 
-    /// Carries out a media key. Play and pause name nothing, so a toggle
-    /// becomes whichever the player's state asks for; the others act on
-    /// the entry the player is on, but for a seek or a next that names its
-    /// own, which the player ignores once it has moved on from it.
+    /// Carries out a media key on the player the session shows. Play and
+    /// pause name nothing, so a toggle becomes whichever the player's state
+    /// asks for; the others act on the entry the player is on, but for a
+    /// seek or a next that names its own, which the player ignores once it
+    /// has moved on from it.
     pub(crate) fn media_key(&self, key: Key) {
-        let done = self.with_stores(|stores| {
-            let state = self.playback_get(stores)?;
-            let idempotency_key = ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
-                .map_err(super::playback::refused)?;
-            let command = PlaybackCommandParams {
-                player: None,
-                idempotency_key,
-            };
-            // Buffering is about to play, so the toggle pauses it.
-            let playing = matches!(
-                state.status,
-                PlaybackStatus::Playing | PlaybackStatus::Buffering
-            );
-            match (key, state.entry_id) {
-                (Key::Toggle, _) if playing => self.playback_pause(stores, &command),
-                (Key::Toggle | Key::Play, _) => self.playback_resume(stores, &command),
-                (Key::Pause, _) => self.playback_pause(stores, &command),
-                (Key::Volume(volume), _) => self.playback_set(
-                    stores,
-                    &PlaybackSetParams {
-                        player: None,
-                        idempotency_key,
-                        volume: Some(volume),
-                        muted: Some(false),
-                        shuffle: None,
-                        repeat: None,
-                    },
-                ),
-                (Key::NextFrom(from_entry_id), _)
-                | (Key::Next | Key::Previous, Some(from_entry_id)) => self.playback_skip(
-                    stores,
-                    &PlaybackSkipParams {
-                        player: None,
-                        idempotency_key,
-                        from_entry_id,
-                        direction: if key == Key::Previous {
-                            SkipDirection::Previous
-                        } else {
-                            SkipDirection::Next
-                        },
-                    },
-                ),
-                (Key::Seek(position_ms), Some(entry_id))
-                | (
-                    Key::SeekIn {
-                        entry: entry_id,
-                        position_ms,
-                    },
-                    _,
-                ) => self.playback_seek(
-                    stores,
-                    &PlaybackSeekParams {
-                        player: None,
-                        idempotency_key,
-                        entry_id,
-                        position_ms,
-                    },
-                ),
-                (_, None) => return Ok(()),
+        let done = match self.media_followed() {
+            Some((player, session)) => self.press(key, Some(player), &session),
+            None => {
+                // A session of the keys' own, which no client has.
+                let caller = Caller {
+                    client: None,
+                    grant: SessionGrant::for_role(TokenRole::Guest),
+                };
+                let session = Session::linked(0, caller, None);
+                session.greet();
+                self.press(key, None, &session)
             }
-            .map(|_| ())
-        });
-        if let Some(Err(error)) = done {
+        };
+        if let Err(error) = done {
             warn!(?key, %error, "a media key could not be carried out");
         }
     }
 
-    /// The cover of the release an appearance is on, as a file for Now
-    /// Playing, made in the cover cache if it is not there yet.
-    pub(crate) fn now_playing_cover(&self, appearance: Id) -> Option<PathBuf> {
-        self.with_library(|server, library| {
-            let art = library.track_art(appearance).ok()??;
+    fn press(&self, key: Key, player: Option<Id>, session: &Session) -> Result<(), RpcError> {
+        let state = self.ask::<PlaybackGet>(session, &PlaybackGetParams { player })?;
+        let idempotency_key = ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
+            .map_err(super::playback::refused)?;
+        let command = PlaybackCommandParams {
+            player,
+            idempotency_key,
+        };
+        // Buffering is about to play, so the toggle pauses it.
+        let playing = matches!(
+            state.status,
+            PlaybackStatus::Playing | PlaybackStatus::Buffering
+        );
+        match (key, state.entry_id) {
+            (Key::Toggle, _) if playing => self.ask::<PlaybackPause>(session, &command),
+            (Key::Toggle | Key::Play, _) => self.ask::<PlaybackResume>(session, &command),
+            (Key::Pause, _) => self.ask::<PlaybackPause>(session, &command),
+            (Key::Volume(volume), _) => self.ask::<PlaybackSet>(
+                session,
+                &PlaybackSetParams {
+                    player,
+                    idempotency_key,
+                    volume: Some(volume),
+                    muted: Some(false),
+                    shuffle: None,
+                    repeat: None,
+                },
+            ),
+            (Key::NextFrom(from_entry_id), _)
+            | (Key::Next | Key::Previous, Some(from_entry_id)) => self.ask::<PlaybackSkip>(
+                session,
+                &PlaybackSkipParams {
+                    player,
+                    idempotency_key,
+                    from_entry_id,
+                    direction: if key == Key::Previous {
+                        SkipDirection::Previous
+                    } else {
+                        SkipDirection::Next
+                    },
+                },
+            ),
+            (Key::Seek(position_ms), Some(entry_id))
+            | (
+                Key::SeekIn {
+                    entry: entry_id,
+                    position_ms,
+                },
+                _,
+            ) => self.ask::<PlaybackSeek>(
+                session,
+                &PlaybackSeekParams {
+                    player,
+                    idempotency_key,
+                    entry_id,
+                    position_ms,
+                },
+            ),
+            (_, None) => return Ok(()),
+        }
+        .map(|_| ())
+    }
+
+    /// The cover of the release a track is on, as a file for Now Playing,
+    /// made in the cover cache if it is not there yet. A satellite has only
+    /// those its hub has sent.
+    pub(crate) fn now_playing_cover(&self, track: &TrackDisplay) -> Option<PathBuf> {
+        let made = self.with_library(|server, library| {
+            let art = library.track_art(track.appearance).ok()??;
             let path = self.covers.path(art, COVER_SIZE);
             if !path.exists() {
                 self.covers
@@ -121,7 +145,17 @@ impl Core {
                     .ok()?;
             }
             Some(path)
+        });
+        made.unwrap_or_else(|| {
+            let path = self.covers.path(track.art?, COVER_SIZE);
+            path.exists().then_some(path)
         })
-        .flatten()
+    }
+
+    /// On a satellite, has the hub send a cover for Now Playing. Says
+    /// whether it is there.
+    pub(crate) async fn now_playing_cover_from_hub(&self, uplink: &Arc<Uplink>, art: Id) -> bool {
+        self.cover_from_hub(uplink, art, COVER_SIZE).await.is_ok()
+            && self.covers.path(art, COVER_SIZE).exists()
     }
 }

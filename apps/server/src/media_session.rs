@@ -2,9 +2,12 @@
 //! server process so they work with no window open. See "OS integration" in
 //! docs/internals/playback.md.
 //!
-//! A thread of its own owns the system's controls: it shows the player's
-//! state, and passes each key on to the player by the path a contract call
-//! takes. The system's own controls are `platform::MediaControls`:
+//! A thread of its own owns the system's controls and shows a player's
+//! state: this server's own, or another one it follows
+//! (`dispatch::media_target`). A second thread passes each key on to that
+//! player by the path a contract call takes, so that a player slow to
+//! answer holds up nothing shown. The system's own controls are
+//! `platform::MediaControls`:
 //!
 //! - macOS: souvlaki's Now Playing. The main thread blocks in the run loop,
 //!   which is all macOS needs to deliver the keys (`platform::wait`).
@@ -18,14 +21,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use ritornel_contract::{PlaybackState, PlaybackStatus};
 use ritornel_engine::Id;
-use ritornel_engine::playback::PlayerState;
+use ritornel_engine::playback::{NowPlaying, PlayerState, Status, TrackDisplay};
 use tokio::runtime::Handle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::dispatch::Core;
 use crate::platform::MediaControls;
+use crate::session::Session;
+
+/// How long a key waits for the ones before it. One that has waited longer
+/// is dropped: a player that could not be reached does not carry out, once
+/// it can be, every key pressed meanwhile.
+const KEY_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a satellite waits for its hub to send a cover.
+const COVER_WAIT: Duration = Duration::from_secs(10);
+
+/// The system's controls, as the thread drives them. Dropping them takes
+/// the player off the system's Now Playing and lets its keys go.
+pub(crate) trait Controls {
+    /// Shows the track the player is on, with its cover.
+    fn set_track(&mut self, state: &PlayerState, cover: Option<&Path>);
+
+    /// Shows the status and the position.
+    fn set_state(&mut self, state: &PlayerState);
+}
+
+impl Controls for MediaControls {
+    fn set_track(&mut self, state: &PlayerState, cover: Option<&Path>) {
+        Self::set_track(self, state, cover);
+    }
+
+    fn set_state(&mut self, state: &PlayerState) {
+        Self::set_state(self, state);
+    }
+}
 
 /// What a media key asks of the player.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,15 +91,22 @@ pub(crate) enum Key {
 pub(crate) type Keys = Arc<dyn Fn(Key) + Send + Sync>;
 
 enum Message {
-    State(Box<PlayerState>),
-    Key(Key),
+    /// The state of this server's own player.
+    Own(Box<PlayerState>),
+    /// The state of the player followed: `None` while it cannot be reached.
+    Followed(Option<Box<PlayerState>>),
+    /// No other player is followed any more.
+    ShowOwn,
+    /// The hub sent this cover.
+    Cover(Id),
     Stop,
 }
 
-/// The session's thread. Dropping it, or [`stop`](Self::stop), stops the
-/// thread.
+/// The session's threads. Dropping it, or [`stop`](Self::stop), stops them.
 #[derive(Debug)]
 pub(crate) struct MediaSession {
+    core: Weak<Core>,
+    runtime: Handle,
     send: Sender<Message>,
     /// Set as the session stops, so that the thread does not work through
     /// what is queued before the stop, opening the controls again.
@@ -79,23 +120,86 @@ impl MediaSession {
     /// the player first plays, so a server restored paused leaves the keys
     /// with whatever played last, as macOS does for every player.
     pub(crate) fn start(core: Weak<Core>, runtime: Handle) -> std::io::Result<Self> {
+        Self::start_on(core, runtime, MediaControls::open)
+    }
+
+    /// Starts the session on the controls `open` gives.
+    pub(crate) fn start_on<C: Controls>(
+        core: Weak<Core>,
+        runtime: Handle,
+        open: impl Fn(Keys, &Handle) -> Option<C> + Send + 'static,
+    ) -> std::io::Result<Self> {
         let (send, receive) = mpsc::channel();
-        let keys = send.clone();
+        let (press, pressed) = mpsc::channel::<(Instant, Key)>();
         let stopping = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stopping);
+        let keys: Keys = Arc::new(move |key| {
+            let _ = press.send((Instant::now(), key));
+        });
+        std::thread::Builder::new()
+            .name("ritornel-media-keys".to_owned())
+            .spawn({
+                let (core, stopping) = (core.clone(), Arc::clone(&stopping));
+                move || carry_out(&core, &pressed, &stopping)
+            })?;
         let thread = std::thread::Builder::new()
             .name("ritornel-media-session".to_owned())
-            .spawn(move || run(&core, &receive, &keys, &runtime, &stop))?;
+            .spawn({
+                let (core, runtime) = (core.clone(), runtime.clone());
+                let (covers, stopping) = (send.clone(), Arc::clone(&stopping));
+                move || {
+                    let shows = Shows {
+                        core,
+                        runtime,
+                        open: |runtime: &Handle| open(Arc::clone(&keys), runtime),
+                        covers,
+                        controls: None,
+                        shown: None,
+                        own: None,
+                        followed: None,
+                    };
+                    shows.run(&receive, &stopping);
+                }
+            })?;
         Ok(Self {
+            core,
+            runtime,
             send,
             stopping,
             thread: Mutex::new(Some(thread)),
         })
     }
 
-    /// Shows the player's state.
+    /// Shows the state of this server's own player, unless another is
+    /// followed.
     pub(crate) fn show(&self, state: &PlayerState) {
-        let _ = self.send.send(Message::State(Box::new(state.clone())));
+        self.send(Message::Own(Box::new(state.clone())));
+    }
+
+    /// Shows the state of the player followed, or nothing while it cannot
+    /// be reached.
+    pub(crate) fn show_followed(&self, state: Option<PlaybackState>) {
+        let state = state.map(|state| Box::new(player_state(state)));
+        self.send(Message::Followed(state));
+    }
+
+    /// Shows this server's own player again.
+    pub(crate) fn show_own(&self) {
+        self.send(Message::ShowOwn);
+    }
+
+    /// Follows `player` on `session`, on a thread of its own that ends when
+    /// the session closes.
+    pub(crate) fn follow(&self, player: Id, session: &Arc<Session>) -> std::io::Result<()> {
+        let (core, session) = (self.core.clone(), Arc::clone(session));
+        let runtime = self.runtime.clone();
+        std::thread::Builder::new()
+            .name("ritornel-media-follow".to_owned())
+            .spawn(move || crate::dispatch::follow_player(&core, &session, player, &runtime))
+            .map(|_| ())
+    }
+
+    fn send(&self, message: Message) {
+        let _ = self.send.send(message);
     }
 
     /// Stops the thread and waits for it, which takes the player off the
@@ -104,7 +208,7 @@ impl MediaSession {
     /// the bus is bounded: an attempt to connect, and each update.
     pub(crate) fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
-        let _ = self.send.send(Message::Stop);
+        self.send(Message::Stop);
         let thread = self
             .thread
             .lock()
@@ -119,69 +223,235 @@ impl MediaSession {
 impl Drop for MediaSession {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        let _ = self.send.send(Message::Stop);
+        self.send(Message::Stop);
     }
 }
 
-fn run(
-    core: &Weak<Core>,
-    receive: &Receiver<Message>,
-    keys: &Sender<Message>,
-    runtime: &Handle,
-    stopping: &AtomicBool,
-) {
-    let mut controls: Option<MediaControls> = None;
-    // The entry and track shown, so the metadata is sent once a track.
-    let mut shown: Option<(Id, Option<Id>)> = None;
-    while let Ok(message) = receive.recv() {
+/// Carries out each key in turn, until the controls that send them go.
+fn carry_out(core: &Weak<Core>, pressed: &Receiver<(Instant, Key)>, stopping: &AtomicBool) {
+    while let Ok((at, key)) = pressed.recv() {
+        let Some(core) = core.upgrade() else { return };
         if stopping.load(Ordering::Acquire) {
-            break;
+            return;
         }
-        match message {
-            Message::Stop => break,
-            Message::Key(key) => {
-                debug!(?key, "a media key");
-                if let Some(core) = core.upgrade() {
-                    core.media_key(key);
-                }
-            }
-            Message::State(state) => {
-                if controls.is_none() {
-                    if !state.status.wants_sound() {
-                        continue;
-                    }
-                    let keys = keys.clone();
-                    let keys: Keys = Arc::new(move |key| {
-                        let _ = keys.send(Message::Key(key));
-                    });
-                    controls = MediaControls::open(keys, runtime);
-                }
-                if let Some(controls) = &mut controls {
-                    show(core, controls, &state, &mut shown);
-                }
-            }
+        debug!(?key, "a media key");
+        if at.elapsed() > KEY_WAIT {
+            warn!(?key, "a media key waited too long to be carried out");
+        } else {
+            core.media_key(key);
         }
     }
 }
 
-/// Sends the state: the track when it has changed, and always the status
-/// with the position, from which macOS decides who has the keys.
-fn show(
-    core: &Weak<Core>,
-    controls: &mut MediaControls,
-    state: &PlayerState,
-    shown: &mut Option<(Id, Option<Id>)>,
-) {
-    let now = state.current.as_ref();
-    let showing = now.map(|now| (now.entry_id, now.track.as_ref().map(|t| t.appearance)));
-    if showing != *shown {
-        *shown = showing;
-        let cover = now
-            .and_then(|now| now.track.as_ref())
-            .and_then(|track| core.upgrade()?.now_playing_cover(track.appearance));
-        controls.set_track(state, cover.as_deref());
+/// A state, and when it was sent: one that plays has moved on since.
+struct Held {
+    state: PlayerState,
+    at: Instant,
+}
+
+impl Held {
+    fn new(state: Box<PlayerState>) -> Self {
+        Self {
+            state: *state,
+            at: Instant::now(),
+        }
     }
-    controls.set_state(state);
+
+    /// The state as it is by now.
+    fn now(&self) -> PlayerState {
+        let mut state = self.state.clone();
+        if state.status == Status::Playing {
+            let since = i64::try_from(self.at.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let at = state.position_ms.saturating_add(since);
+            state.position_ms = state.duration_ms.map_or(at, |end| at.min(end));
+        }
+        state
+    }
+}
+
+/// What the metadata was last sent for. A player just moved to may name its
+/// track, its cover and its length only once it has read them.
+#[derive(PartialEq)]
+struct Showing {
+    entry: Id,
+    /// The appearance and its title.
+    track: Option<(Id, Option<String>)>,
+    art: Option<Id>,
+    duration_ms: Option<i64>,
+}
+
+impl Showing {
+    fn of(state: &PlayerState) -> Option<Self> {
+        let now = state.current.as_ref()?;
+        Some(Self {
+            entry: now.entry_id,
+            track: now
+                .track
+                .as_ref()
+                .map(|track| (track.appearance, track.title.clone())),
+            art: art_of(state),
+            duration_ms: state.duration_ms,
+        })
+    }
+}
+
+/// What the session's thread holds.
+struct Shows<C, O> {
+    core: Weak<Core>,
+    runtime: Handle,
+    open: O,
+    covers: Sender<Message>,
+    controls: Option<C>,
+    /// What is shown, so the metadata is sent once a track.
+    shown: Option<Showing>,
+    /// This server's own player, once it has first played.
+    own: Option<Held>,
+    /// The player followed, if one is and it has been asked, and its state
+    /// while it can be reached.
+    followed: Option<Option<Held>>,
+}
+
+impl<C: Controls, O: Fn(&Handle) -> Option<C>> Shows<C, O> {
+    fn run(mut self, receive: &Receiver<Message>, stopping: &AtomicBool) {
+        while let Ok(first) = receive.recv() {
+            let mut next = Some(first);
+            // All that waits is taken before anything is shown: what is
+            // overtaken already is not.
+            while let Some(message) = next {
+                if stopping.load(Ordering::Acquire) || matches!(message, Message::Stop) {
+                    return;
+                }
+                self.take(message);
+                next = receive.try_recv().ok();
+            }
+            self.show();
+        }
+    }
+
+    fn take(&mut self, message: Message) {
+        match message {
+            Message::Own(state) => {
+                if self.own.is_some() || state.status.wants_sound() {
+                    self.own = Some(Held::new(state));
+                }
+            }
+            Message::Followed(state) => self.followed = Some(state.map(Held::new)),
+            Message::ShowOwn => self.followed = None,
+            Message::Cover(art) => {
+                let shows = self.state().and_then(|state| art_of(&state));
+                if shows == Some(art) {
+                    // Its metadata is sent again, with the cover.
+                    self.shown = None;
+                }
+            }
+            Message::Stop => {}
+        }
+    }
+
+    /// The state to show. A player followed is shown while it plays or is
+    /// paused, and this server's own from when it first plays.
+    fn state(&self) -> Option<PlayerState> {
+        let held = match &self.followed {
+            Some(followed) => followed
+                .as_ref()
+                .filter(|held| held.state.status != Status::Stopped),
+            None => self.own.as_ref(),
+        };
+        held.map(Held::now)
+    }
+
+    /// Shows the state: the track when it has changed, and always the
+    /// status with the position, from which macOS decides who has the keys.
+    fn show(&mut self) {
+        let Some(state) = self.state() else {
+            self.controls = None;
+            self.shown = None;
+            return;
+        };
+        if self.controls.is_none() {
+            self.controls = (self.open)(&self.runtime);
+        }
+        let Some(controls) = &mut self.controls else {
+            return;
+        };
+        let now = state.current.as_ref();
+        let showing = Showing::of(&state);
+        if showing != self.shown {
+            self.shown = showing;
+            let core = self.core.upgrade();
+            let track = now.and_then(|now| now.track.as_ref());
+            let cover = core
+                .as_ref()
+                .zip(track)
+                .and_then(|(core, track)| core.now_playing_cover(track));
+            controls.set_track(&state, cover.as_deref());
+            if let (None, Some(core), Some(art)) = (cover, core, art_of(&state)) {
+                fetch_cover(&core, art, &self.runtime, self.covers.clone());
+            }
+        }
+        controls.set_state(&state);
+    }
+}
+
+fn art_of(state: &PlayerState) -> Option<Id> {
+    state.current.as_ref()?.track.as_ref()?.art
+}
+
+/// On a satellite, asks the hub for a cover and says when it is there. A
+/// hub that is away leaves the track without one.
+fn fetch_cover(core: &Arc<Core>, art: Id, runtime: &Handle, covers: Sender<Message>) {
+    let Some(uplink) = core.uplink() else { return };
+    let core = Arc::downgrade(core);
+    runtime.spawn(async move {
+        let Some(core) = core.upgrade() else { return };
+        let fetched = core.now_playing_cover_from_hub(&uplink, art);
+        match tokio::time::timeout(COVER_WAIT, fetched).await {
+            Ok(true) => {
+                let _ = covers.send(Message::Cover(art));
+            }
+            Ok(false) | Err(_) => debug!(%art, "the hub sent no cover for Now Playing"),
+        }
+    });
+}
+
+/// What another player says of itself, as this server's own is shown.
+fn player_state(state: PlaybackState) -> PlayerState {
+    let signed = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
+    let track = state.track.map(|track| {
+        let mut shown = TrackDisplay::new(track.appearance_id);
+        shown.title = track.title;
+        shown.artist = track.artist;
+        shown.album = track.album;
+        shown.art = track.art_id;
+        shown
+    });
+    PlayerState {
+        revision: state.revision,
+        status: match state.status {
+            PlaybackStatus::Stopped => Status::Stopped,
+            PlaybackStatus::Playing => Status::Playing,
+            PlaybackStatus::Paused => Status::Paused,
+            PlaybackStatus::Buffering => Status::Buffering,
+        },
+        current: state.entry_id.map(|entry_id| NowPlaying {
+            entry_id,
+            index: state.index.map_or(0, |index| index as usize),
+            track,
+            format: None,
+        }),
+        position_ms: signed(state.position_ms),
+        duration_ms: state.duration_ms.map(signed),
+        queue_revision: signed(state.queue_revision),
+        queue_length: usize::try_from(state.queue_length).unwrap_or(usize::MAX),
+        shuffle: state.shuffle,
+        repeat: crate::dispatch::repeat_of(state.repeat),
+        output: Default::default(),
+        output_failing: None,
+        volume: state.volume,
+        muted: state.muted,
+        // A seek is told from the position alone.
+        seeks: 0,
+    }
 }
 
 /// A file URL for a path, escaped: the data directory has a space in it.
