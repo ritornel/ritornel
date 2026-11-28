@@ -16,8 +16,14 @@ use tracing::{debug, warn};
 
 use crate::media_session::{Key, Keys};
 
-/// souvlaki's controls, registered with the system.
-pub(crate) struct Controls(MediaControls);
+/// souvlaki's controls, registered with the system. Dropping them shows
+/// nothing playing and lets the keys go.
+pub(crate) struct Controls {
+    controls: MediaControls,
+    /// Whether the handlers pass keys on: no longer, once these are
+    /// dropped, though the system might still hold them.
+    open: Arc<AtomicBool>,
+}
 
 impl Controls {
     /// Registers with the system, with each key it delivers passed to
@@ -35,8 +41,12 @@ impl Controls {
                 return None;
             }
         };
+        let open = Arc::new(AtomicBool::new(true));
+        let opened = Arc::clone(&open);
         let attached = controls.attach(move |event| {
-            if let Some(key) = key_of(event) {
+            if let Some(key) = key_of(event)
+                && opened.load(Ordering::SeqCst)
+            {
                 keys(key);
             }
         });
@@ -45,7 +55,7 @@ impl Controls {
             return None;
         }
         debug!("the media session is open");
-        Some(Self(controls))
+        Some(Self { controls, open })
     }
 
     /// Shows the track the player is on, with its cover.
@@ -59,7 +69,7 @@ impl Controls {
             cover_url: cover.as_deref(),
             duration: state.duration_ms.map(millis),
         };
-        if let Err(error) = self.0.set_metadata(metadata) {
+        if let Err(error) = self.controls.set_metadata(metadata) {
             warn!(%error, "Now Playing could not be told the track");
         }
     }
@@ -74,9 +84,20 @@ impl Controls {
             Status::Paused => MediaPlayback::Paused { progress },
             Status::Stopped => MediaPlayback::Stopped,
         };
-        if let Err(error) = self.0.set_playback(playback) {
+        if let Err(error) = self.controls.set_playback(playback) {
             warn!(%error, "Now Playing could not be told the state");
         }
+    }
+}
+
+impl Drop for Controls {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::SeqCst);
+        // The system keeps what it was last shown, and the keys with it.
+        let _ = self.controls.set_metadata(MediaMetadata::default());
+        let _ = self.controls.set_playback(MediaPlayback::Stopped);
+        let _ = self.controls.detach();
+        debug!("the media session is closed");
     }
 }
 
@@ -148,6 +169,20 @@ pub(crate) fn wait<T: Send + 'static>(stopped: Receiver<T>) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "registers with the system's media controls: run it by hand"]
+    fn the_controls_are_let_go_and_taken_again() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for _ in 0..2 {
+            // Nothing is shown playing, so no other player loses the keys.
+            let controls = Controls::open(Arc::new(|_| {}), runtime.handle()).unwrap();
+            let open = Arc::clone(&controls.open);
+            assert!(open.load(Ordering::SeqCst));
+            drop(controls);
+            assert!(!open.load(Ordering::SeqCst));
+        }
+    }
 
     #[test]
     fn the_keys_macos_sends_are_the_players_commands() {

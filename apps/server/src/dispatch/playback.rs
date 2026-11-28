@@ -68,7 +68,7 @@ pub(super) fn signed(number: u64) -> i64 {
 }
 
 /// Repeat, as the engine has it.
-fn repeat_of(repeat: Repeat) -> engine::Repeat {
+pub(crate) fn repeat_of(repeat: Repeat) -> engine::Repeat {
     match repeat {
         Repeat::Off => engine::Repeat::Off,
         Repeat::All => engine::Repeat::All,
@@ -396,10 +396,17 @@ impl Core {
 
     /// Keeps whether the player plays, or is about to, for
     /// [`playing`](Core::playing): with the player held, so that two calls
-    /// cannot leave it as the earlier one found it.
+    /// cannot leave it as the earlier one found it. One that has begun to
+    /// takes the media keys back.
     fn note_sounding(&self, player: &Player) {
-        self.sounding
-            .store(player.status().wants_sound(), Ordering::Relaxed);
+        let sounds = player.status().wants_sound();
+        let sounded = self.sounding.swap(sounds, Ordering::Relaxed);
+        #[cfg(feature = "media-session")]
+        if sounds && !sounded {
+            self.media_plays_here();
+        }
+        #[cfg(not(feature = "media-session"))]
+        let _ = sounded;
     }
 
     /// For the tests alone: how long the audio route waits before each

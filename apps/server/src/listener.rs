@@ -66,7 +66,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
-use crate::dispatch::{Core, MAX_MESSAGE_BYTES};
+use crate::dispatch::{Core, MAX_MESSAGE_BYTES, NoCover};
 use crate::link::Peer;
 use crate::session::{Caller, SessionGrant};
 use crate::ticket::Tickets;
@@ -786,9 +786,6 @@ async fn audio(
         .into_response()
 }
 
-/// The largest cover a satellite takes from its hub.
-const MAX_COVER_BYTES: usize = 16 << 20;
-
 /// The largest body a satellite may send to join.
 const MAX_LINK_BODY: usize = 4 * 1024;
 
@@ -917,58 +914,16 @@ async fn art(
     // Reading a file waits on the disk, so it is not done on an async
     // worker either.
     let cached = core.cover_path(art, size);
-    let read = cached.clone();
-    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(read)).await {
+    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(cached)).await {
         return jpeg(bytes);
     }
-    // A satellite has no pictures: it asks its hub, over TLS pinned to the
-    // hub's key on the route where the hub last answered, and keeps what it
-    // is given beside the covers it would have made.
+    // A satellite has no pictures: it asks its hub, and keeps what it is
+    // given.
     if let Some(uplink) = core.uplink() {
-        let Some(route) = uplink.route() else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let path = format!("{}/{art}/{size}", route::ART);
-        let credential = uplink.credential();
-        // Over TLS pinned to the hub's key, as everything of the link is.
-        let fetched = match uplink.dial(route).await {
-            Ok(stream) => ritornel_client::get_media_over(
-                stream,
-                route,
-                &path,
-                Some(&credential),
-                MAX_COVER_BYTES,
-            )
-            .await
-            .map_err(|error| error.to_string()),
-            Err(why) => Err(why),
-        };
-        return match fetched {
-            Ok(answer) if answer.status == 200 => {
-                let body = answer.body.clone();
-                // Written beside it and moved into place, so a reader never
-                // finds half a cover, and only while the link it came through
-                // holds: unlinking lets go of every cover kept.
-                let kept = tokio::task::spawn_blocking(move || {
-                    uplink.while_linked(|| {
-                        if let Some(folder) = cached.parent() {
-                            std::fs::create_dir_all(folder)?;
-                        }
-                        let part = cached.with_extension("part");
-                        std::fs::write(&part, body)?;
-                        std::fs::rename(&part, &cached).inspect_err(|_| {
-                            let _ = std::fs::remove_file(&part);
-                        })
-                    })
-                })
-                .await;
-                if !matches!(kept, Ok(Some(Ok(())))) {
-                    debug!("a cover from the hub could not be kept");
-                }
-                jpeg(answer.body)
-            }
-            Ok(answer) if answer.status == 404 => StatusCode::NOT_FOUND.into_response(),
-            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        return match core.cover_from_hub(&uplink, art, size).await {
+            Ok(bytes) => jpeg(bytes),
+            Err(NoCover::NotFound) => StatusCode::NOT_FOUND.into_response(),
+            Err(NoCover::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
     }
     let (send, made) = tokio::sync::oneshot::channel();

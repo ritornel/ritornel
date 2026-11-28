@@ -513,8 +513,9 @@ impl Server {
         &self.core
     }
 
-    /// Starts the system's media session, for a server with a player on a
-    /// system that has one. Only `serve` does, on the main thread that then
+    /// Starts the system's media session, on a system that has one: for
+    /// this server's player, and for one it follows, which a server with no
+    /// player of its own may do as well. Only `serve` does, on the main thread that then
     /// runs the loop the session needs on macOS; a server in a test has
     /// none. MPRIS on Linux is served from `runtime`.
     #[cfg(feature = "media-session")]
@@ -522,7 +523,7 @@ impl Server {
         &self,
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), Error> {
-        if self.core.has_player() && crate::platform::HAS_MEDIA_SESSION {
+        if crate::platform::HAS_MEDIA_SESSION {
             let session = crate::media_session::MediaSession::start(
                 Arc::downgrade(&self.core),
                 runtime.clone(),

@@ -300,6 +300,12 @@ methods! {
     PlaybackMove: "playback.move", Command, needs: [PlaybackControl],
     PlaybackMoveParams => Receipt;
 
+    /// `playback.setMediaTarget`: which player this machine's media keys
+    /// control and its system shows as playing. Kept in memory, and always
+    /// about the server called: it is never forwarded.
+    PlaybackSetMediaTarget: "playback.setMediaTarget", Session, needs: [PlaybackControl],
+    MediaTarget => MediaTarget;
+
     /// `playback.play`: replaces the queue with what it names and plays it.
     PlaybackPlay: "playback.play", Command, needs: [PlaybackControl],
     PlaybackPlayParams => PlaybackChanged;
@@ -818,6 +824,7 @@ mod tests {
                 "media.token",
                 "playback.get",
                 "playback.move",
+                "playback.setMediaTarget",
                 "playback.play",
                 "playback.pause",
                 "playback.resume",
