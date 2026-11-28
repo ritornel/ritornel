@@ -406,7 +406,7 @@ impl Core {
                 .set_peer_player(peer, presence.has_player)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
         }
-        self.satellite_named(stores, peer, &hello.name);
+        self.satellite_named(stores, session, peer, &hello.name);
         let name = untrusted_name(&hello.name);
         let now = self.clock.now_ms();
         let mut peers = lock(&self.players.peers);
@@ -534,12 +534,8 @@ mod tests {
     use ritornel_contract::{OutputInfo, OutputMode, TokenRole, Topic};
 
     fn peer_session(core: &Core, peer: Id) -> Arc<Session> {
-        core.open(
-            &mut lock(&core.sessions),
-            SessionGrant::for_role(TokenRole::Personal),
-            Some(peer),
-        )
-        .unwrap()
+        core.open_link(peer, SessionGrant::for_role(TokenRole::Personal))
+            .unwrap()
     }
 
     fn hello(name: &str) -> HelloParams {

@@ -63,7 +63,7 @@ fn unsigned(number: i64) -> u64 {
     u64::try_from(number).unwrap_or(0)
 }
 
-fn signed(number: u64) -> i64 {
+pub(super) fn signed(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
 }
 
@@ -123,6 +123,11 @@ pub(super) fn refused(error: ritornel_engine::Error) -> RpcError {
         Engine::StaleQueue { current } => RpcError::new(
             ErrorCode::Conflict,
             "the queue has changed since that edit was decided: read it again",
+        )
+        .with_detail("currentRevision", unsigned(current)),
+        Engine::StaleZones { current } => RpcError::new(
+            ErrorCode::Conflict,
+            "the listening time zones have changed since that edit was decided: read them again",
         )
         .with_detail("currentRevision", unsigned(current)),
         other => RpcError::new(ErrorCode::Internal, other.to_string()),
@@ -843,7 +848,7 @@ impl Core {
             tracks,
             start,
             context: (context_kind(context.0), context.1),
-            actor: self.local_credential.session(),
+            actor: session.public_id(),
             shuffle: params.shuffle,
             known: already_known || validated,
         };
@@ -1121,7 +1126,7 @@ impl Core {
                 QueuePlace::After { entry_id } => Place::After(entry_id),
             },
             context: (context_kind(context.0), context.1),
-            actor: self.local_credential.session(),
+            actor: session.public_id(),
             play_if_empty: params.play_if_empty.unwrap_or(false),
         };
         let expected = params.expected_revision.map(signed);

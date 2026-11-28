@@ -1082,7 +1082,7 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
     let stamps = rig.stamps();
     let ingest = |record: &_, stamps| {
         sent.set(sent.get() + 1);
-        rig.library.ingest_listen(record, stamps)
+        rig.library.ingest_listen(record, stamps, None)
     };
     let pass = |stop: &dyn Fn() -> bool| {
         deliver_listens_to(
@@ -1127,7 +1127,7 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
     let stopping = std::cell::Cell::new(false);
     // The hub takes it, and the stop cuts the wait for its answer short.
     let cut = |record: &_, stamps| {
-        rig.library.ingest_listen(record, stamps)?;
+        rig.library.ingest_listen(record, stamps, None)?;
         stopping.set(true);
         Err(crate::Error::Playback("the server is stopping".to_owned()))
     };

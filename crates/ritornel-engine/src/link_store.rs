@@ -9,7 +9,7 @@ use ritornel_contract::{PermissionSet, TokenRole};
 use crate::server_store::{
     ServerIdentity, permissions_from_json, permissions_to_json, read_identity,
 };
-use crate::{Error, Id, LibraryStore, ServerStore, SessionToken, WriteRequest, new_id};
+use crate::{Client, Error, Id, LibraryStore, ServerStore, SessionToken, WriteRequest, new_id};
 
 /// A satellite's link to its hub.
 #[derive(Debug, Clone)]
@@ -274,13 +274,19 @@ impl LibraryStore {
     /// Adds the server `server` to the library's registry, with its player
     /// as a place listens come from, so that what it plays can be taken
     /// in. A server already there keeps its rows and takes the new name.
-    pub fn register_server(&self, server: Id, name: &str) -> Result<(), Error> {
+    /// `client` is the session it said its name through, if it has one yet.
+    pub fn register_server(
+        &self,
+        server: Id,
+        name: &str,
+        client: Option<Client>,
+    ) -> Result<(), Error> {
         let name = name.to_owned();
         self.write(
             WriteRequest {
                 method: REGISTER_METHOD,
                 command: None,
-                client: None,
+                client,
             },
             move |write| {
                 let (connection, rev) = (write.connection(), write.rev());

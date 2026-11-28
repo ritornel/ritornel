@@ -1980,7 +1980,7 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
     // A scrobble of that song, imported, binds to it.
     let account = rig
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
         records: vec![ritornel_source::ImportRecord {
@@ -2572,7 +2572,7 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
     let mut rig = Rig::new();
     let account = rig
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
         records: vec![ritornel_source::ImportRecord {
@@ -2612,7 +2612,6 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
             id(7),
             vec![stream],
             "ritornelctl 0.1.0".to_owned(),
-            None,
         )
         .unwrap();
     let bound = |rig: &Rig| {
@@ -2651,7 +2650,7 @@ fn a_scan_cut_off_after_its_resolve_judges_the_imported_tracks_when_it_is_taken_
     let mut rig = Rig::new();
     let account = rig
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
         records: vec![ritornel_source::ImportRecord {

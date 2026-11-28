@@ -132,6 +132,12 @@ pub enum Error {
         /// The queue's revision now.
         current: i64,
     },
+    /// The zones a listener was in were replaced on a revision of them they
+    /// have moved past, so nothing was written.
+    StaleZones {
+        /// The zones' revision now.
+        current: i64,
+    },
     /// The hub cannot take a listen: what it names does not hold together.
     BadListen(&'static str),
     /// A remote hub permanently rejected a listen (for example after a
@@ -244,6 +250,10 @@ impl fmt::Display for Error {
             Self::StaleQueue { current } => write!(
                 f,
                 "the queue has changed since that edit was decided: it is at revision {current}"
+            ),
+            Self::StaleZones { current } => write!(
+                f,
+                "the zones have changed since that set was decided: they are at revision {current}"
             ),
             Self::BadListen(what) => write!(f, "a listen the hub cannot take: {what}"),
             Self::RejectedListen(what) => write!(f, "the hub rejected the listen: {what}"),

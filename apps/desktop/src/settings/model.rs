@@ -6,9 +6,11 @@
 //! the `jobs` topic for scans and imports as they run. It talks through the
 //! app's one connection (`link.rs`), as the main window does.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +27,7 @@ use ritornel_contract::{
     JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryCreateParams, LibraryCreated,
     Method, NoParams, PictureFolders, ReceiptStatus, ScanStartParams, ScrobblingParams, ServerRole,
     ServerStatus, SetZonesParams, SignInFinishParams, Source, SourceAdded, SourcesAddParams,
-    WatchingParams, ZonePeriod,
+    WatchingParams, ZonePeriod, ZonePeriods,
 };
 
 use crate::link::{Link, LinkEvent};
@@ -88,13 +90,14 @@ pub(crate) enum Zones {
     Loading,
     NoLibrary,
     Failed(String),
-    Loaded(Vec<ZonePeriod>),
+    /// The periods, and the revision of them an edit is decided on.
+    Loaded(ZonePeriods),
 }
 
 impl Zones {
     pub(crate) fn loaded(&self) -> Option<&[ZonePeriod]> {
         match self {
-            Self::Loaded(periods) => Some(periods),
+            Self::Loaded(zones) => Some(&zones.periods),
             Self::Loading | Self::NoLibrary | Self::Failed(_) => None,
         }
     }
@@ -155,6 +158,10 @@ fn trouble(error: &Error) -> String {
     }
 }
 
+/// What is said of an edit of the zones that found them changed.
+const ZONES_CHANGED: &str =
+    "These time zones were changed somewhere else, and are shown as they are now. Try again.";
+
 /// What went wrong, in the words the window shows.
 pub(crate) struct Trouble(String);
 
@@ -164,7 +171,8 @@ impl From<Error> for Trouble {
     }
 }
 
-/// Whether the server said the name or the folder is taken.
+/// Whether the server said the name or the folder is taken, or that what an
+/// edit was decided on has changed.
 fn conflict(error: &Error) -> bool {
     matches!(error, Error::Call(rpc) if rpc.data.code == ErrorCode::Conflict)
 }
@@ -503,7 +511,7 @@ impl Model {
                 }
                 match found {
                     Ok(zones) => {
-                        model.zones = Zones::Loaded(zones.periods);
+                        model.zones = Zones::Loaded(zones);
                         model.chosen = None;
                         model.problems.remove(&Group::Zones);
                     }
@@ -1048,14 +1056,20 @@ impl Model {
     }
 
     /// Replaces the zones with `periods`, and reads back what the server keeps.
-    /// Never sends a replacement unless the current list has been read.
+    /// Never sends a replacement unless the current list has been read, and
+    /// the server takes it only while that list is still what it has. One
+    /// changed somewhere else is shown as it is now instead, and the task
+    /// says the zones were not saved, so a form that is open stays so.
     fn set_zones(&mut self, periods: Vec<ZonePeriod>, cx: &mut Context<Self>) -> Task<bool> {
-        if !self.zones.is_loaded() {
+        let Zones::Loaded(shown) = &self.zones else {
             return Task::ready(false);
-        }
+        };
+        let expected_revision = Some(shown.revision);
         self.zones_read += 1;
         let asked = self.zones_read;
-        self.doing(
+        let saved = Rc::new(Cell::new(false));
+        let says = Rc::clone(&saved);
+        let saving = self.doing(
             Busy::Zones,
             Group::Zones,
             cx,
@@ -1063,31 +1077,43 @@ impl Model {
                 let params = SetZonesParams {
                     idempotency_key: key()?,
                     periods,
+                    expected_revision,
                 };
-                ask::<HistorySetZones>(&net, params).await?;
-                match ask::<HistoryZones>(&net, NoParams {}).await {
-                    Ok(zones) => Ok(Ok(zones)),
-                    Err(error) => Ok(Err(trouble(&error))),
-                }
+                let saved = match ask::<HistorySetZones>(&net, params).await {
+                    Ok(_) => true,
+                    Err(error) if conflict(&error) => false,
+                    Err(error) => return Err(error.into()),
+                };
+                let read = ask::<HistoryZones>(&net, NoParams {}).await;
+                Ok((saved, read.map_err(|error| trouble(&error))))
             },
-            move |model, read, cx| {
-                model.read_lastfm(cx);
+            move |model, (saved, read), cx| {
+                says.set(saved);
+                if saved {
+                    model.read_lastfm(cx);
+                } else {
+                    model
+                        .problems
+                        .insert(Group::Zones, ZONES_CHANGED.to_owned());
+                }
                 if asked != model.zones_read {
                     return;
                 }
                 match read {
                     Ok(zones) => {
-                        model.zones = Zones::Loaded(zones.periods);
+                        model.zones = Zones::Loaded(zones);
                         model.chosen = None;
                     }
                     Err(reason) => {
                         model.zones = Zones::Failed(reason);
                         model.chosen = None;
                         model.adding = None;
+                        model.problems.remove(&Group::Zones);
                     }
                 }
             },
-        )
+        );
+        cx.spawn(async move |_, _| saving.await && saved.get())
     }
 
     /// Opens the form for a zone: the system's own, from today, or from
@@ -1421,6 +1447,7 @@ mod tests {
             has_library: bool,
             zones_error: Option<String>,
             zones: Vec<ZonePeriod>,
+            zones_revision: u64,
             sources: Vec<Source>,
             calls: HashMap<String, usize>,
             sent_zones: Vec<Vec<ZonePeriod>>,
@@ -1661,6 +1688,7 @@ mod tests {
                         } else {
                             ok(serde_json::to_value(ZonePeriods {
                                 periods: state.zones.clone(),
+                                revision: state.zones_revision,
                             }))
                         }
                     }
@@ -1677,7 +1705,15 @@ mod tests {
                                         RpcError::new(ErrorCode::Invalid, err.to_string())
                                     })
                                 }) {
+                                Ok(params)
+                                    if params
+                                        .expected_revision
+                                        .is_some_and(|at| at != state.zones_revision) =>
+                                {
+                                    Err(RpcError::new(ErrorCode::Conflict, "changed"))
+                                }
                                 Ok(params) => {
+                                    state.zones_revision += 1;
                                     state.sent_zones.push(params.periods.clone());
                                     state.zones = params.periods;
                                     ok(serde_json::to_value(ZonesSet {
@@ -1874,7 +1910,7 @@ mod tests {
             gate.release();
             wait_until(cx, "loaded zones", |cx| {
                 model.read_with(cx, |m, _| {
-                    m.zones == Zones::Loaded(vec![period("Europe/London", None)])
+                    m.zones.loaded() == Some(&vec![period("Europe/London", None)][..])
                 })
             });
             model.update(cx, |model, cx| {
@@ -1940,7 +1976,7 @@ mod tests {
             });
             wait_until(cx, "reloaded zones after retry", |cx| {
                 model.read_with(cx, |m, _| {
-                    m.zones == Zones::Loaded(vec![period("America/New_York", None)])
+                    m.zones.loaded() == Some(&vec![period("America/New_York", None)][..])
                 })
             });
             model.update(cx, |model, cx| {
@@ -2177,11 +2213,13 @@ mod tests {
             refresh_gate.release();
             wait_until(cx, "refresh completed", |cx| {
                 model.read_with(cx, |m, _| {
-                    m.zones
-                        == Zones::Loaded(vec![
-                            period("Asia/Tokyo", None),
-                            period("Europe/London", Some("2020-01-01")),
-                        ])
+                    m.zones.loaded()
+                        == Some(
+                            &vec![
+                                period("Asia/Tokyo", None),
+                                period("Europe/London", Some("2020-01-01")),
+                            ][..],
+                        )
                 })
             });
             assert_eq!(model.read_with(cx, |m, _| m.chosen), None);
@@ -2235,6 +2273,69 @@ mod tests {
                 Zones::Failed("Studio Mac does not answer".to_owned())
             );
         }
+
+        #[gpui::test]
+        fn zones_changed_somewhere_else_are_shown_and_never_written_over(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            cx.executor().allow_parking();
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+
+            let (net, events) = fake.connect(ServerRole::Hub);
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            wait_until(cx, "initial zones loaded", |cx| {
+                model.read_with(cx, |m, _| m.zones.is_loaded())
+            });
+
+            // Another client replaces them, and this one adds to what it read.
+            {
+                let mut state = fake.lock();
+                state.zones = vec![period("Europe/Paris", None)];
+                state.zones_revision += 1;
+            }
+            let adding = Adding {
+                zone: "Asia/Tokyo".to_owned(),
+                from: "2026-11-17".to_owned(),
+            };
+            model.update(cx, |model, cx| {
+                model.adding = Some(adding.clone());
+                model.add(cx);
+            });
+            wait_until(cx, "refused the stale save", |cx| {
+                fake.asked("history.setZones") == 1
+                    && model.read_with(cx, |m, _| !m.is_busy(Busy::Zones))
+            });
+            cx.run_until_parked();
+            // Nothing was written: the list is the other client's, what
+            // happened is said, and the form is as it was.
+            assert_eq!(fake.lock().sent_zones, Vec::<Vec<ZonePeriod>>::new());
+            model.read_with(cx, |m, _| {
+                assert_eq!(m.zones.loaded(), Some(&[period("Europe/Paris", None)][..]));
+                assert_eq!(
+                    m.problems.get(&Group::Zones).map(String::as_str),
+                    Some(ZONES_CHANGED)
+                );
+                assert_eq!(m.adding.as_ref(), Some(&adding));
+            });
+
+            // Tried again, it is added to the list as it is now.
+            model.update(cx, |model, cx| model.add(cx));
+            wait_until(cx, "saved the zone", |cx| {
+                model.read_with(cx, |m, _| !m.is_busy(Busy::Zones) && m.adding.is_none())
+            });
+            assert_eq!(
+                fake.lock().sent_zones,
+                vec![vec![
+                    period("Europe/Paris", None),
+                    period("Asia/Tokyo", Some("2026-11-17")),
+                ]]
+            );
+            assert!(model.read_with(cx, |m, _| !m.problems.contains_key(&Group::Zones)));
+        }
+
         #[gpui::test]
         fn a_status_read_that_answers_late_cannot_undo_a_newer_switch(
             cx: &mut gpui::TestAppContext,

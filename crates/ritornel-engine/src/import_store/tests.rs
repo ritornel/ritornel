@@ -39,7 +39,9 @@ fn rig() -> Rig {
     )
     .unwrap();
     let (appearances, _) = catalog(&library, server.server_id, &ALBUM);
-    let account = library.ensure_service_account("lastfm", "someone").unwrap();
+    let account = library
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
     Rig {
         library,
         account,
@@ -578,6 +580,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
                     client: None,
                 },
                 listener,
+                None,
                 periods,
                 |changed| changed.to_string(),
             )
@@ -597,7 +600,10 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
     };
     assert_eq!(set(vec![home, trip.clone()]), "1");
     assert_eq!(date(), "20090701");
-    assert_eq!(rig.library.zone_periods_of(listener).unwrap().len(), 2);
+    assert_eq!(
+        rig.library.zone_periods_of(listener).unwrap().periods.len(),
+        2
+    );
     let derived = rig.library.derived_history().unwrap();
     rig.library
         .rebuild_history(
@@ -618,6 +624,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
             client: None,
         },
         listener,
+        None,
         vec![ZonePeriodRow {
             zone: "Mars/Olympus".to_owned(),
             ..trip
@@ -1426,7 +1433,6 @@ fn apply(rig: &Rig, run: u8, streams: Vec<ritornel_contract::SpotifyStream>) -> 
             Id::from_bytes([run; 16]),
             streams,
             "ritornelctl 0.1.0".to_owned(),
-            None,
         )
         .unwrap()
         .0
@@ -1467,7 +1473,6 @@ fn an_apply_reports_what_it_did_as_the_dry_run_would_and_a_second_reports_nothin
             run,
             archive.clone(),
             "ritornelctl 0.1.0".to_owned(),
-            None,
         )
         .unwrap();
     let mut report = report.expect("an apply that writes reports what it did");
@@ -1477,13 +1482,7 @@ fn an_apply_reports_what_it_did_as_the_dry_run_would_and_a_second_reports_nothin
     assert_eq!(report, before);
     let (_, again) = rig
         .library
-        .apply_streams(
-            request(),
-            run,
-            archive,
-            "ritornelctl 0.1.0".to_owned(),
-            None,
-        )
+        .apply_streams(request(), run, archive, "ritornelctl 0.1.0".to_owned())
         .unwrap();
     assert!(again.is_none(), "a run applied before reports nothing");
 }
@@ -2151,7 +2150,6 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
             run_id,
             vec![stream(T0 - HOUR, 250_000, "Paper Kites")],
             "ritornelctl 0.1.0".to_owned(),
-            None,
             apply_cancel,
         )
     });
@@ -2210,6 +2208,7 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
                 batch: &batch,
                 full: false,
             },
+            None,
             sync_cancel,
         )
     });

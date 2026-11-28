@@ -116,7 +116,8 @@ pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
 pub use history_pages::Today;
 pub use history_store::{
     CorrectionTargets, INGEST_METHOD, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
-    ListenRow, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps, ZonePeriodRow,
+    ListenRow, ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps,
+    ZonePeriodRow,
 };
 pub use id::new_id;
 pub use identity_store::is_policy;

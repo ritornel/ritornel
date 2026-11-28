@@ -450,7 +450,11 @@ impl Server {
     /// as text, and where it receives them. It is for tests, which join
     /// `ritornel-client` to it.
     pub fn connect_in_memory(&self, role: TokenRole) -> (Sender<String>, Receiver<String>) {
-        memory::attach(&self.core, crate::session::SessionGrant::for_role(role))
+        memory::attach(
+            &self.core,
+            self.core
+                .as_owner(crate::session::SessionGrant::for_role(role)),
+        )
     }
 
     /// Opens a session on the in-memory transport with an arbitrary set of
@@ -461,7 +465,30 @@ impl Server {
     ) -> (Sender<String>, Receiver<String>) {
         memory::attach(
             &self.core,
-            crate::session::SessionGrant::custom(permissions.matching_role(), permissions),
+            self.core.as_owner(crate::session::SessionGrant::custom(
+                permissions.matching_role(),
+                permissions,
+            )),
+        )
+    }
+
+    /// As [`connect_in_memory_with`](Self::connect_in_memory_with), for the
+    /// session `client` names rather than the local owner's, for tests of
+    /// what a write is attributed to.
+    pub fn connect_in_memory_as(
+        &self,
+        client: ritornel_engine::Client,
+        permissions: PermissionSet,
+    ) -> (Sender<String>, Receiver<String>) {
+        memory::attach(
+            &self.core,
+            crate::session::Caller {
+                client: Some(client),
+                grant: crate::session::SessionGrant::custom(
+                    permissions.matching_role(),
+                    permissions,
+                ),
+            },
         )
     }
 

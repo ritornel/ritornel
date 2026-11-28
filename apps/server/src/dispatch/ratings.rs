@@ -7,11 +7,13 @@ use ritornel_engine::{Command, WriteRequest};
 
 use super::playback::refused;
 use super::{Core, Stores, fingerprint, revision};
+use crate::session::Session;
 
 impl Core {
     pub(super) fn ratings_set(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &RatingSetParams,
     ) -> Result<RatingSet, RpcError> {
         let key = params.idempotency_key;
@@ -21,7 +23,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<RatingsSet>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let rating = params.rating;
         let written = Self::library(stores, |library| {

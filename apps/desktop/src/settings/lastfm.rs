@@ -335,6 +335,7 @@ pub(super) fn render(
             );
         }
         Zones::Loaded(zones) => {
+            let zones = &zones.periods;
             for (index, period) in zones.iter().enumerate() {
                 let is_chosen = model.chosen == Some(index);
                 let model = entity.clone();

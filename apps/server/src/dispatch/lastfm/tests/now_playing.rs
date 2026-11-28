@@ -89,10 +89,9 @@ impl Hub {
     fn peer(&self, byte: u8, own: bool) -> Arc<Session> {
         let peer = self
             .core
-            .open(
-                &mut crate::dispatch::lock(&self.core.sessions),
+            .open_link(
+                Id::from_bytes([byte; 16]),
                 SessionGrant::for_role(TokenRole::Personal),
-                Some(Id::from_bytes([byte; 16])),
             )
             .unwrap();
         let hello = json!({

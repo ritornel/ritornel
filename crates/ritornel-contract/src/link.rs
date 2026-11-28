@@ -25,7 +25,7 @@ pub struct LinkInviteParams {
     /// multicast DNS name and the addresses it finds it has.
     #[serde(default)]
     pub routes: Vec<String>,
-    /// The named role to grant the joining satellite. Defaults to `personal`
+    /// The named role to grant the joining satellite. Defaults to `player`
     /// when neither `role` nor `permissions` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]

@@ -13,10 +13,10 @@ use ritornel_contract::{
     CONTRACT_VERSION, Id, InviteLink, LinkGranted, LinkRequest, NONCE_PARAM, PublicDescriptor,
     ServerRole, descriptor_proof, hex, link_request_proof,
 };
-use ritornel_engine::{Entropy, LinkSession, SessionToken, Signer};
+use ritornel_engine::{Client, Entropy, LinkSession, SessionToken, Signer, SubjectKind};
 
 use crate::Listen;
-use crate::session::SessionGrant;
+use crate::session::{Caller, SessionGrant};
 
 /// How long an invite works.
 pub(crate) const INVITE_LIFE: Duration = Duration::from_secs(10 * 60);
@@ -77,6 +77,19 @@ pub(crate) struct Peer {
     pub(crate) session: Id,
     /// The permissions granted to this satellite's link session.
     pub(crate) grant: SessionGrant,
+}
+
+impl Peer {
+    /// The satellite as the caller of what its link carries.
+    pub(crate) fn caller(&self) -> Caller {
+        Caller {
+            client: Some(Client {
+                session: self.session,
+                kind: SubjectKind::Server,
+            }),
+            grant: self.grant,
+        }
+    }
 }
 
 /// The link sessions a hub has issued, by the hash of their tokens. A
@@ -623,7 +636,7 @@ mod tests {
                 ritornel_contract::CONTRACT_VERSION,
                 ritornel_engine::LISTEN_RECORD_VERSION
             ),
-            (8, 1),
+            (9, 1),
             "the listen record changed: raise CONTRACT_VERSION too"
         );
     }

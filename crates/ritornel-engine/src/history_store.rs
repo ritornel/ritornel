@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::library_store::Write;
-use crate::{Error, Id, LibraryStore, WriteRequest};
+use crate::{Client, Error, Id, LibraryStore, WriteRequest};
 use ritornel_domain::scrobble::same_track;
 
 /// The version of a listen record's shape.
@@ -236,6 +236,17 @@ pub struct ZonePeriodRow {
     pub from_ms: Option<i64>,
     /// Until when, not included; `None` is open.
     pub to_ms: Option<i64>,
+}
+
+/// The zones a listener was in, and the revision an edit of them is decided
+/// on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListenerZones {
+    /// The periods.
+    pub periods: Vec<ZonePeriodRow>,
+    /// The library revision that last set them, and 0 if none has. Clearing
+    /// them is a set like any other.
+    pub revision: i64,
 }
 
 /// Where a page of recent plays ended: its last play's instant, when it
@@ -1757,27 +1768,29 @@ impl LibraryStore {
     /// sent again as it was writes nothing. See "Observations and derivation"
     /// in docs/internals/history.md.
     pub fn ingest(&self, observations: Observations<'_>) -> Result<IngestOutcome, Error> {
-        self.ingest_with(observations, None)
+        self.ingest_with(observations, None, None)
     }
 
-    /// As [`ingest`](Self::ingest), checking `cancel` inside `BEGIN IMMEDIATE`
-    /// before any mutation.
+    /// As [`ingest`](Self::ingest), for `client`, checking `cancel` inside
+    /// `BEGIN IMMEDIATE` before any mutation.
     pub fn ingest_guarded(
         &self,
         observations: Observations<'_>,
+        client: Option<Client>,
         cancel: crate::JobCancel,
     ) -> Result<IngestOutcome, Error> {
-        self.ingest_with(observations, Some(cancel))
+        self.ingest_with(observations, client, Some(cancel))
     }
 
     fn ingest_with(
         &self,
         observations: Observations<'_>,
+        client: Option<Client>,
         cancel: Option<crate::JobCancel>,
     ) -> Result<IngestOutcome, Error> {
         match observations {
             Observations::Listen { record, stamps } => Ok(IngestOutcome::Listen(
-                self.ingest_listen_with(record, stamps, PlayRule::CURRENT, cancel)?,
+                self.ingest_listen_with(record, stamps, PlayRule::CURRENT, client, cancel)?,
             )),
             Observations::Imports {
                 account,
@@ -1788,6 +1801,7 @@ impl LibraryStore {
                 batch,
                 full,
                 PlayRule::CURRENT,
+                client,
                 cancel,
             )?)),
         }
@@ -1796,13 +1810,16 @@ impl LibraryStore {
     /// Takes in one listen through [`ingest`](Self::ingest): stores it as
     /// an observation keyed on the playing server's endpoint and the
     /// listen's ID, and derives its play, in one transaction. A listen sent
-    /// again as it was writes nothing.
+    /// again as it was writes nothing. `client` is who sent it: a satellite's
+    /// session, or `None` for this server's own player. Who queued the track
+    /// is the record's.
     pub fn ingest_listen(
         &self,
         record: &ListenRecord,
         stamps: SendStamps,
+        client: Option<Client>,
     ) -> Result<Ingested, Error> {
-        match self.ingest(Observations::Listen { record, stamps })? {
+        match self.ingest_with(Observations::Listen { record, stamps }, client, None)? {
             IngestOutcome::Listen(ingested) => Ok(ingested),
             IngestOutcome::Imports(_) => Err(Error::Corrupt("a listen ingested as imports")),
         }
@@ -1816,7 +1833,7 @@ impl LibraryStore {
         stamps: SendStamps,
         rule: PlayRule,
     ) -> Result<Ingested, Error> {
-        self.ingest_listen_with(record, stamps, rule, None)
+        self.ingest_listen_with(record, stamps, rule, None, None)
     }
 
     fn ingest_listen_with(
@@ -1824,6 +1841,7 @@ impl LibraryStore {
         record: &ListenRecord,
         stamps: SendStamps,
         rule: PlayRule,
+        client: Option<Client>,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Ingested, Error> {
         if let Some(cancel) = &cancel {
@@ -1857,7 +1875,7 @@ impl LibraryStore {
             WriteRequest {
                 method: INGEST_METHOD,
                 command: None,
-                client: None,
+                client,
             },
             cancel,
             move |write| {
@@ -1940,22 +1958,31 @@ impl LibraryStore {
         Ok(written.result_json)
     }
 
-    /// The zones `listener` was in, by date, as the library has them.
-    pub fn zone_periods_of(&self, listener: Id) -> Result<Vec<ZonePeriodRow>, Error> {
+    /// The zones `listener` was in, by date, as the library has them, with
+    /// their revision.
+    pub fn zone_periods_of(&self, listener: Id) -> Result<ListenerZones, Error> {
         self.read(move |connection| {
+            // One statement, so that the periods and their revision are as of
+            // one commit.
             let mut statement = connection.prepare(
-                "SELECT zone_name, valid_from_ms, valid_to_ms FROM listener_zone_period
-                 WHERE listener_id = (SELECT id FROM listener WHERE public_id = ?1)
-                 ORDER BY valid_from_ms IS NOT NULL, valid_from_ms, id",
+                "SELECT l.zones_rev, p.zone_name, p.valid_from_ms, p.valid_to_ms
+                 FROM listener l LEFT JOIN listener_zone_period p ON p.listener_id = l.id
+                 WHERE l.public_id = ?1
+                 ORDER BY p.valid_from_ms IS NOT NULL, p.valid_from_ms, p.id",
             )?;
-            let rows = statement.query_map([listener.as_bytes()], |row| {
-                Ok(ZonePeriodRow {
-                    zone: row.get(0)?,
-                    from_ms: row.get(1)?,
-                    to_ms: row.get(2)?,
-                })
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let mut zones = ListenerZones::default();
+            let mut rows = statement.query([listener.as_bytes()])?;
+            while let Some(row) = rows.next()? {
+                zones.revision = row.get(0)?;
+                if let Some(zone) = row.get(1)? {
+                    zones.periods.push(ZonePeriodRow {
+                        zone,
+                        from_ms: row.get(2)?,
+                        to_ms: row.get(3)?,
+                    });
+                }
+            }
+            Ok(zones)
         })
     }
 
@@ -1970,10 +1997,16 @@ impl LibraryStore {
     /// does. A period that ends before it begins, or as it begins, is
     /// refused, and so are two that begin and end at the same times, since
     /// neither would be the more particular. A refused set writes nothing.
+    ///
+    /// `expected` is the revision of the periods the set was decided on:
+    /// when they have moved past it, the set is refused as
+    /// [`Error::StaleZones`]. A command carried out before is answered from
+    /// its receipt, whatever they have moved to since.
     pub fn set_zone_periods(
         &self,
         request: WriteRequest,
         listener: Id,
+        expected: Option<i64>,
         periods: Vec<ZonePeriodRow>,
         receipt: impl FnOnce(i64) -> String + Send + 'static,
     ) -> Result<String, Error> {
@@ -2001,17 +2034,24 @@ impl LibraryStore {
                 ));
             }
             let connection = write.connection();
-            let listener: i64 = connection
+            let (listener, current): (i64, i64) = connection
                 .query_row(
-                    "SELECT id FROM listener WHERE public_id = ?1",
+                    "SELECT id, zones_rev FROM listener WHERE public_id = ?1",
                     [listener.as_bytes()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
                 .ok_or(Error::NotFound("no such listener"))?;
+            if expected.is_some_and(|expected| expected != current) {
+                return Err(Error::StaleZones { current });
+            }
             connection.execute(
                 "DELETE FROM listener_zone_period WHERE listener_id = ?1",
                 [listener],
+            )?;
+            connection.execute(
+                "UPDATE listener SET zones_rev = ?1, rev = ?1 WHERE id = ?2",
+                (write.rev(), listener),
             )?;
             for period in &periods {
                 connection.execute(

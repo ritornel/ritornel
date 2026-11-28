@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 use crate::Error;
 use crate::dispatch::Core;
 use crate::error::io_error;
+use crate::jobs::AskedBy;
 use crate::platform::{create_private_dir, create_private_file};
 
 /// The kind of the job that dry runs a staged run.
@@ -95,9 +96,9 @@ pub(crate) struct Whole {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunJobParams {
     pub(crate) run_id: Id,
-    /// The session that asked, which an applied run records.
-    #[serde(default)]
-    pub(crate) session: Option<Id>,
+    /// Who asked, which the job's write is attributed to.
+    #[serde(flatten)]
+    pub(crate) asked_by: AskedBy,
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Error> {
@@ -568,19 +569,20 @@ fn finish(core: &Core, job: &ritornel_engine::Job, state: JobState, failure: Opt
 }
 
 /// The library write of a run's job: its one step, whose command a crash
-/// and a second claim of the job both find.
+/// and a second claim of the job both find, made for the client that asked
+/// for the job.
 fn step(
     job: &ritornel_engine::Job,
     method: &'static str,
-    run: Id,
+    params: &RunJobParams,
 ) -> ritornel_engine::WriteRequest {
     ritornel_engine::WriteRequest {
         method,
         command: Some(ritornel_engine::Command {
             id: ritornel_engine::step_command(job.public_id, 1),
-            fingerprint: ritornel_engine::Fingerprint::of(method, run.as_bytes()),
+            fingerprint: ritornel_engine::Fingerprint::of(method, params.run_id.as_bytes()),
         }),
-        client: None,
+        client: params.asked_by.client(),
     }
 }
 
@@ -673,11 +675,10 @@ fn apply_job(
     before_commit();
     let applied = core.with_library(|_, library| {
         library.apply_streams_guarded(
-            step(&job, ritornel_engine::APPLY_METHOD, run),
+            step(&job, ritornel_engine::APPLY_METHOD, &params),
             run,
             streams,
             reader,
-            params.session,
             cancel.clone(),
         )
     });
@@ -749,7 +750,7 @@ fn undo_job(
     before_commit();
     let undone = core.with_library(|_, library| {
         library.undo_streams_guarded(
-            step(&job, ritornel_engine::UNDO_METHOD, params.run_id),
+            step(&job, ritornel_engine::UNDO_METHOD, &params),
             params.run_id,
             cancel.clone(),
         )
