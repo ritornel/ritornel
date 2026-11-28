@@ -1965,6 +1965,11 @@ impl LibraryStore {
     /// the local dates of the plays it covers. `receipt` makes the result
     /// from how many plays changed. See "Local dates and zone periods" in
     /// docs/internals/history.md.
+    ///
+    /// Periods may overlap: where several hold, the one that began last
+    /// does. A period that ends before it begins, or as it begins, is
+    /// refused, and so are two that begin and end at the same times, since
+    /// neither would be the more particular. A refused set writes nothing.
     pub fn set_zone_periods(
         &self,
         request: WriteRequest,
@@ -1981,6 +1986,16 @@ impl LibraryStore {
             {
                 return Err(Error::Invalid("a period that ends before it begins"));
             }
+        }
+        let mut spans: Vec<_> = periods
+            .iter()
+            .map(|period| (period.from_ms, period.to_ms))
+            .collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair.first() == pair.last()) {
+            return Err(Error::Invalid(
+                "two periods that begin and end on the same days",
+            ));
         }
         let written = self.write(request, move |write| {
             let connection = write.connection();
