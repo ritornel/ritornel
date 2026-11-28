@@ -20,7 +20,15 @@ use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server}
 use super::support::{Scratch, album, bounded, key, token_in};
 
 async fn connect_owner(server: &Server, data_dir: &std::path::Path) -> Client {
-    let client = Client::connect(server.endpoint(), &Credential::new(token_in(data_dir)))
+    let mut endpoint = server.endpoint();
+    if endpoint.ip().is_unspecified() {
+        endpoint.set_ip(if endpoint.is_ipv6() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        });
+    }
+    let client = Client::connect(endpoint, &Credential::new(token_in(data_dir)))
         .await
         .unwrap();
     client
