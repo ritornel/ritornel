@@ -6,8 +6,8 @@
 //! with `unsupported` ("Audio pipeline" in docs/internals/playback.md).
 
 use std::path::Path;
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{
     Method, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
@@ -29,17 +29,18 @@ use ritornel_engine::playback::{
 use ritornel_engine::{Command, LibraryStore, ServerStore};
 use tracing::{error, warn};
 
-use crate::hub_catalog::{DEFAULT_CACHE_BYTES, HubCatalog};
+use crate::hub_catalog::{DEFAULT_CACHE_BYTES, FetchFailure, HubCatalog, LocalHubCatalog};
 
 use super::lists::expired;
 use super::{Core, Stores, fingerprint, lock};
 use crate::session::Session;
 
-/// What the player reads the library through: `library.db` on a hub, and
-/// the hub on a satellite.
-fn catalog<'a>(
+/// What the player reads the library through while the player lock is held:
+/// `library.db` on a hub, and the non-blocking local cache on a satellite so
+/// no hub RPC ever runs while `self.player` is locked.
+fn local_catalog<'a>(
     library: Option<&'a LibraryStore>,
-    hub: Option<&'a HubCatalog>,
+    hub: Option<&'a LocalHubCatalog>,
 ) -> Option<&'a dyn Catalog> {
     match (library, hub) {
         (Some(library), _) => Some(library),
@@ -115,7 +116,9 @@ pub(super) fn refused(error: ritornel_engine::Error) -> RpcError {
             ErrorCode::IdempotencyMismatch,
             "this idempotency key was used before with other params",
         ),
-        Engine::Playback(what) => RpcError::new(ErrorCode::Unavailable, what),
+        Engine::Playback(what) | Engine::HubUnreachable(what) => {
+            RpcError::new(ErrorCode::Unavailable, what)
+        }
         Engine::JobEnding => RpcError::new(ErrorCode::Conflict, Engine::JobEnding.to_string()),
         Engine::StaleQueue { current } => RpcError::new(
             ErrorCode::Conflict,
@@ -309,13 +312,13 @@ impl Core {
             .library
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let hub = self.hub_catalog();
+        let hub = self.hub_catalog().map(|hub| hub.local());
         let mut player = lock(&self.player);
         let player = player.as_mut().ok_or_else(no_player)?;
         let worked = work(
             player,
             &stores.server,
-            catalog(library.as_ref(), hub.as_ref()),
+            local_catalog(library.as_ref(), hub.as_ref()),
         );
         // Kept with the player held, whatever the call came to: a call that
         // failed may still have changed it.
@@ -343,12 +346,15 @@ impl Core {
                 .library
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let hub = self.hub_catalog();
+            let hub = self.hub_catalog().map(|hub| hub.local());
             let mut player = lock(&self.player);
             let Some(player) = player.as_mut() else {
                 return Ok(());
             };
-            let ticked = player.tick(&stores.server, catalog(library.as_ref(), hub.as_ref()));
+            let ticked = player.tick(
+                &stores.server,
+                local_catalog(library.as_ref(), hub.as_ref()),
+            );
             self.note_sounding(player);
             // The record's sign follows the player's saves, and nothing
             // else a tick can fail at.
@@ -418,9 +424,10 @@ impl Core {
     /// The cache is trimmed here, with the player held, so that nothing it
     /// is opening can be let go meanwhile.
     pub(crate) fn master_fetched(&self, fetch: Fetch, outcome: Result<engine::Copy, String>) {
+        let failure_kind = self.hub_cache.take_fetch_failure(fetch.appearance);
         let handed = self.with_stores(|stores| {
-            self.with_player(stores, |player, server, library| {
-                if let Ok(copy) = &outcome {
+            self.with_player(stores, |player, server, library| match outcome {
+                Ok(copy) => {
                     let limit = self
                         .cache_bytes
                         .get()
@@ -428,8 +435,12 @@ impl Core {
                         .unwrap_or(DEFAULT_CACHE_BYTES);
                     let kept = copy.path(&std::collections::HashMap::new());
                     crate::hub_catalog::trim(&self.audio_cache(), limit, kept.as_deref());
+                    Ok(((), player.fetched(fetch, Ok(copy), server, library)?))
                 }
-                Ok(((), player.fetched(fetch, outcome, server, library)?))
+                Err(why) if failure_kind == Some(FetchFailure::Unreachable) => {
+                    Ok(((), player.fetched_unreachable(fetch, why, server)?))
+                }
+                Err(why) => Ok(((), player.fetched(fetch, Err(why), server, library)?)),
             })
         });
         if let Some(Err(error)) = handed {
@@ -444,7 +455,60 @@ impl Core {
     /// On a satellite, the hub's library as its player reads it.
     pub(crate) fn hub_catalog(&self) -> Option<HubCatalog> {
         self.uplink()
-            .map(|uplink| HubCatalog::new(uplink, self.audio_cache()))
+            .map(|uplink| HubCatalog::new(uplink, self.audio_cache(), Arc::clone(&self.hub_cache)))
+    }
+
+    /// Ensures a satellite has a listener recorded before taking the player
+    /// lock, so player commands never issue a `link.tracks` RPC while holding
+    /// `self.player`.
+    pub(super) fn ensure_satellite_listener(&self, stores: &Stores) -> Result<(), RpcError> {
+        let has_library = stores
+            .library
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if has_library {
+            return Ok(());
+        }
+        if let Some(listener) = stores.server.playback_listener().map_err(refused)? {
+            self.hub_cache.record_listener(listener);
+            if let Some(player) = lock(&self.player).as_mut() {
+                player.set_listener(listener);
+            }
+            return Ok(());
+        }
+        let Some(hub) = self.hub_catalog() else {
+            return Ok(());
+        };
+        if let Some(listener) = hub.first_listener().map_err(refused)? {
+            stores.server.set_listener(listener).map_err(refused)?;
+            if let Some(player) = lock(&self.player).as_mut() {
+                player.set_listener(listener);
+            }
+        }
+        Ok(())
+    }
+
+    /// On a satellite, validates track appearances against the hub before
+    /// taking the player lock and warms `HubCache` with their summaries.
+    /// Returns `true` when validation was performed so `Player` skips
+    /// `unknown_appearance` under the lock.
+    fn validate_satellite_tracks(&self, stores: &Stores, tracks: &[Id]) -> Result<bool, RpcError> {
+        let has_library = stores
+            .library
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if has_library || tracks.is_empty() {
+            return Ok(false);
+        }
+        let Some(hub) = self.hub_catalog() else {
+            return Ok(false);
+        };
+        if hub.unknown_appearance(tracks).map_err(refused)?.is_some() {
+            return Err(RpcError::new(ErrorCode::NotFound, "no such track"));
+        }
+        Ok(true)
     }
 
     /// Where a satellite keeps the masters it pulls.
@@ -452,18 +516,24 @@ impl Core {
         self.dir.root().join("cache").join("audio")
     }
 
-    /// The songs of a view the session holds at the hub, in order: read
-    /// from the hub a window at a time, as the session's own calls are.
-    fn view_from_hub(&self, session: &Session, view: &str) -> Result<Vec<Id>, RpcError> {
+    /// The songs of a view the session holds at the hub, in order, preserving
+    /// `None` for gone rows so start-index checks match [`Self::songs_from_view`].
+    fn view_from_hub(&self, session: &Session, view: &str) -> Result<Vec<Option<Id>>, RpcError> {
         let (Some(uplink), Some(session)) = (self.uplink(), self.shared(session)) else {
             return Err(expired(view));
         };
-        let (mut ids, mut offset) = (Vec::new(), 0);
-        while offset < MAX_VIEW_FROM_HUB {
+        let (mut ids, mut offset) = (Vec::new(), 0_usize);
+        loop {
+            let remaining = MAX_VIEW_FROM_HUB.saturating_sub(offset);
+            let limit = if remaining == 0 {
+                1
+            } else {
+                remaining.min(MAX_WINDOW_ROWS)
+            };
             let params = serde_json::json!({
                 "view": view,
                 "offset": offset,
-                "limit": MAX_WINDOW_ROWS,
+                "limit": limit,
             });
             let window: ritornel_contract::ListWindow =
                 serde_json::from_value(uplink.forward(&session, "list.window", Some(params))?)
@@ -471,12 +541,19 @@ impl Core {
             if window.rows.is_empty() {
                 break;
             }
-            offset += window.rows.len();
+            if remaining == 0 || offset + window.rows.len() > MAX_VIEW_FROM_HUB {
+                return Err(RpcError::new(
+                    ErrorCode::Invalid,
+                    format!("a remote player accepts at most {MAX_VIEW_FROM_HUB} view rows"),
+                ));
+            }
+            let got = window.rows.len();
+            offset += got;
             for row in window.rows {
                 match row {
-                    ritornel_contract::Row::Song(song) => ids.push(song.appearance_id),
-                    // A row the library no longer has is left out.
-                    ritornel_contract::Row::Gone(_) => {}
+                    ritornel_contract::Row::Song(song) => ids.push(Some(song.appearance_id)),
+                    // Preserve gone slots so start checks match songs_from_view.
+                    ritornel_contract::Row::Gone(_) => ids.push(None),
                     _ => {
                         return Err(RpcError::new(
                             ErrorCode::Invalid,
@@ -484,6 +561,9 @@ impl Core {
                         ));
                     }
                 }
+            }
+            if got < limit {
+                break;
             }
         }
         Ok(ids)
@@ -630,16 +710,24 @@ impl Core {
         match source {
             PlaySource::Tracks { ids } => Ok((ids.clone(), (ContextKind::Manual, None), start)),
             PlaySource::Release { id } => {
-                let library = stores
-                    .library
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let hub = self.hub_catalog();
-                let tracks = catalog(library.as_ref(), hub.as_ref())
-                    .ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?
-                    .release_tracks(*id)
-                    .map_err(refused)?
-                    .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no such release"))?;
+                let local = {
+                    let library = stores
+                        .library
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    library
+                        .as_ref()
+                        .map(|library| library.release_tracks(*id).map_err(refused))
+                };
+                let tracks = match local {
+                    Some(result) => result?,
+                    None => self
+                        .hub_catalog()
+                        .ok_or_else(|| refused(ritornel_engine::Error::NoLibrary))?
+                        .release_tracks(*id)
+                        .map_err(refused)?,
+                }
+                .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "no such release"))?;
                 Ok((
                     tracks.iter().map(|track| track.appearance).collect(),
                     (ContextKind::Album, Some(*id)),
@@ -649,11 +737,26 @@ impl Core {
             // On a satellite the view is held at the hub, and read from it.
             PlaySource::View { view } if self.uplink().is_some() => {
                 let ids = self.view_from_hub(session, view)?;
-                let moved = start.map(|start| start.min(ids.len()));
-                Ok((ids, (ContextKind::Query, None), moved))
+                Self::resolve_view_ids(ids, start)
             }
             PlaySource::View { view } => Self::songs_from_view(stores, session, view, start, None),
         }
+    }
+
+    fn resolve_view_ids(ids: Vec<Option<Id>>, start: Option<usize>) -> Result<Resolved, RpcError> {
+        if let Some(start) = start
+            && ids.get(start).is_some_and(Option::is_none)
+        {
+            return Err(RpcError::new(ErrorCode::NotFound, "that song is gone"));
+        }
+        let moved = start.map(|start| {
+            ids.iter()
+                .take(start)
+                .filter(|found| found.is_some())
+                .count()
+        });
+        let tracks = ids.into_iter().flatten().collect();
+        Ok((tracks, (ContextKind::Query, None), moved))
     }
 
     pub(super) fn songs_from_view(
@@ -681,19 +784,7 @@ impl Core {
         let ids = Self::library(stores, |library| {
             library.song_ids(&resolved.ids).map_err(refused)
         })?;
-        if let Some(start) = start
-            && ids.get(start).is_some_and(Option::is_none)
-        {
-            return Err(RpcError::new(ErrorCode::NotFound, "that song is gone"));
-        }
-        let moved = start.map(|start| {
-            ids.iter()
-                .take(start)
-                .filter(|found| found.is_some())
-                .count()
-        });
-        let tracks = ids.into_iter().flatten().collect();
-        Ok((tracks, (ContextKind::Query, None), moved))
+        Self::resolve_view_ids(ids, start)
     }
 
     pub(super) fn playback_play(
@@ -713,6 +804,19 @@ impl Core {
         }
         let (tracks, default_context, start) =
             self.source_tracks(stores, session, &params.source, params.start)?;
+        let already_known = tracks_known
+            || matches!(
+                params.source,
+                PlaySource::View { .. } | PlaySource::Release { .. }
+            );
+        let validated = if !already_known {
+            self.validate_satellite_tracks(stores, &tracks)?
+        } else {
+            false
+        };
+        if !tracks.is_empty() {
+            self.ensure_satellite_listener(stores)?;
+        }
         let context = params
             .context
             .map_or(default_context, |context| (context.kind, context.reference));
@@ -722,7 +826,7 @@ impl Core {
             context: (context_kind(context.0), context.1),
             actor: self.local_credential.session(),
             shuffle: params.shuffle,
-            known: tracks_known || matches!(params.source, PlaySource::View { .. }),
+            known: already_known || validated,
         };
         let request = self.request::<PlaybackPlay>(params.idempotency_key, params)?;
         let done = self.with_player(stores, |player, server, library| {
@@ -771,6 +875,7 @@ impl Core {
         stores: &Stores,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
+        self.ensure_satellite_listener(stores)?;
         self.transport::<PlaybackResume>(stores, params, |player, request, server, library| {
             player.resume(request, server, library)
         })
@@ -846,14 +951,27 @@ impl Core {
             .iter()
             .map(|(_, appearance, _)| *appearance)
             .collect();
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let hub = self.hub_catalog();
-        let shown = match catalog(library.as_ref(), hub.as_ref()) {
-            Some(catalog) => catalog.tracks(&appearances).map_err(refused)?,
-            None => Vec::new(),
+        let local = {
+            let library = stores
+                .library
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            library
+                .as_ref()
+                .map(|library| library.tracks(&appearances).map_err(refused))
+        };
+        let shown = match local {
+            Some(result) => result?,
+            None => match self.hub_catalog() {
+                Some(hub) => match hub.tracks(&appearances) {
+                    Ok(tracks) => tracks,
+                    Err(ritornel_engine::Error::HubUnreachable(_)) => {
+                        hub.local().tracks(&appearances).map_err(refused)?
+                    }
+                    Err(error) => return Err(refused(error)),
+                },
+                None => Vec::new(),
+            },
         };
         let entries = page
             .entries
@@ -951,11 +1069,24 @@ impl Core {
         }
         let (tracks, default_context, _) =
             self.source_tracks(stores, session, &params.source, None)?;
+        let already_known = tracks_known
+            || matches!(
+                params.source,
+                PlaySource::View { .. } | PlaySource::Release { .. }
+            );
+        let validated = if !already_known {
+            self.validate_satellite_tracks(stores, &tracks)?
+        } else {
+            false
+        };
+        if !tracks.is_empty() {
+            self.ensure_satellite_listener(stores)?;
+        }
         let context = params
             .context
             .map_or(default_context, |context| (context.kind, context.reference));
         let what = AddTracks {
-            known: tracks_known || matches!(params.source, PlaySource::View { .. }),
+            known: already_known || validated,
             tracks,
             place: match params.place {
                 QueuePlace::Next => Place::Next,
@@ -1031,22 +1162,45 @@ impl Core {
     /// Reads again what the listener said of the playing song, after a
     /// rating was set, and tells the clients if it changed.
     pub(super) fn said_again(&self, stores: &Stores) {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let hub = self.hub_catalog();
-        let Some(library) = catalog(library.as_ref(), hub.as_ref()) else {
+        {
+            let library = stores
+                .library
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(library) = library.as_ref() {
+                let mut player = lock(&self.player);
+                let Some(player) = player.as_mut() else {
+                    return;
+                };
+                match player.said_again(library) {
+                    Ok(true) => self.publish_player(vec![PlayerEvent::State], Some(player.state())),
+                    Ok(false) => {}
+                    Err(failed) => {
+                        warn!(error = %failed, "the playing song's rating could not be read");
+                    }
+                }
+                return;
+            }
+        }
+        let Some(hub) = self.hub_catalog() else {
             return;
         };
+        let Some(mut display) = lock(&self.player)
+            .as_ref()
+            .and_then(Player::current_display)
+        else {
+            return;
+        };
+        if let Err(failed) = hub.said_again(&mut display) {
+            warn!(error = %failed, "the playing song's rating could not be read");
+            return;
+        }
         let mut player = lock(&self.player);
         let Some(player) = player.as_mut() else {
             return;
         };
-        match player.said_again(library) {
-            Ok(true) => self.publish_player(vec![PlayerEvent::State], Some(player.state())),
-            Ok(false) => {}
-            Err(failed) => warn!(error = %failed, "the playing song's rating could not be read"),
+        if player.apply_said_again(display.appearance, display.rating, display.loved) {
+            self.publish_player(vec![PlayerEvent::State], Some(player.state()));
         }
     }
 

@@ -26,10 +26,12 @@ use crate::session::Session;
 /// outgrows a frame.
 const MAX_TRACKS_ASKED: usize = 1000;
 
-/// How long a listen waits before it is sent again to a hub that did not
-/// take it. The hub not answering is the usual reason, and it is soon
-/// back, so a satellite tries more often than a hub retries its own disk.
-const HUB_BACKOFF_MS: i64 = 30_000;
+/// The longest a listen waits before it is tried again against a hub that
+/// could not be reached or had a transient error. When the hub begins
+/// answering again, [`Core::hub_changed`] reschedules transient rows at once,
+/// so the longer cap avoids hammering a troubled hub without delaying
+/// recovery.
+const HUB_BACKOFF_MS: i64 = ritornel_engine::playback::MAX_BACKOFF_MS;
 
 /// The largest number a listen from a satellite may hold: about 35,000
 /// years in milliseconds, far beyond any clock or track, and far enough
@@ -343,7 +345,7 @@ impl Core {
         }
         let grant = match (&params.role, &params.permissions) {
             (None, None) => {
-                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Personal)
+                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Player)
             }
             (Some(role), None) => crate::session::SessionGrant::for_role(*role),
             (None, Some(perms)) => {
@@ -371,6 +373,16 @@ impl Core {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "a satellite link cannot hold hub-machine administration permissions",
+            ));
+        }
+        // A satellite link needs status:read to ping and maintain presence.
+        if !grant
+            .permissions
+            .contains(ritornel_contract::Permission::StatusRead)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "a satellite link requires status:read to maintain presence",
             ));
         }
         if !session.permissions().is_superset_of(grant.permissions) {
@@ -840,7 +852,16 @@ impl Core {
             };
             let answer = uplink
                 .call(LinkListen::NAME, serde_json::to_value(params)?)
-                .map_err(|error| ritornel_engine::Error::Playback(error.message))?;
+                .map_err(|error| match error.kind() {
+                    ErrorCode::Invalid
+                    | ErrorCode::Forbidden
+                    | ErrorCode::Unsupported
+                    | ErrorCode::NotFound
+                    | ErrorCode::IdempotencyMismatch => {
+                        ritornel_engine::Error::RejectedListen(error.message)
+                    }
+                    _ => ritornel_engine::Error::Playback(error.message),
+                })?;
             let listened: LinkListened = serde_json::from_value(answer)?;
             Ok(match listened.taken {
                 // The hub's revision is the hub's: nothing here reads it.
@@ -849,15 +870,26 @@ impl Core {
                 ListenTaken::Conflict => Ingested::Conflict,
             })
         };
-        Some(deliver_listens_to(
-            &stores.server,
-            &send,
-            clock,
-            stamps,
-            after_ingest,
-            HUB_BACKOFF_MS,
-            &|| uplink.stopped(),
-        ))
+        Some(
+            deliver_listens_to(
+                &stores.server,
+                &send,
+                clock,
+                stamps,
+                after_ingest,
+                HUB_BACKOFF_MS,
+                &|| uplink.stopped(),
+            )
+            .inspect(|done| {
+                for (listen, reason) in &done.quarantined {
+                    warn!(
+                        listen_id = %listen,
+                        %reason,
+                        "a listen was permanently rejected by the hub and quarantined in the outbox; inspect or discard it with `ritornel-server outbox`"
+                    );
+                }
+            }),
+        )
     }
 
     /// `link.status`.

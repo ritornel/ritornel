@@ -27,6 +27,7 @@ pub use catalog::{Catalog, Copy, TrackDisplay};
 pub use move_store::PendingMove;
 pub use outbox::{
     Delivered, Ingest, MAX_BACKOFF_MS, SendStamps, deliver_listens, deliver_listens_to,
+    export_record,
 };
 pub use player::{
     AddTracks, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, Direction, Done, Fetch, NowPlaying,
@@ -37,3 +38,4 @@ pub use queue::Repeat;
 pub use renderer::{End, Event, FileFacts, Format, Progress, RenderError, Renderer};
 /// Why a track was queued, which every listen of it records.
 pub use ritornel_domain::history::ContextKind;
+pub use store::{OutboxListen, OutboxSelection, OutboxStatus, QUARANTINED_AT_MS};

@@ -6,7 +6,7 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{LinkInvite as Invite, LinkJoin, LinkStatusCall};
 use ritornel_client::contract::{
-    HubStatus, LinkInvite, LinkInviteParams, LinkJoinParams, LinkStatus, NoParams,
+    HubStatus, LinkInvite, LinkInviteParams, LinkJoinParams, LinkStatus, NoParams, TokenRole,
 };
 use ritornel_client::local;
 
@@ -20,8 +20,18 @@ pub(crate) fn link(
 ) -> Result<(), Error> {
     match command {
         LinkCommand::Invite(args) => {
+            let role = match args.role.as_deref() {
+                None => None,
+                Some("player") => Some(TokenRole::Player),
+                Some("personal") => Some(TokenRole::Personal),
+                Some("monitor") => Some(TokenRole::Monitor),
+                Some(_) => {
+                    return Err(Error::Usage("--role must be player, personal or monitor"));
+                }
+            };
             let params = LinkInviteParams {
                 routes: args.route.clone(),
+                role,
                 ..Default::default()
             };
             let invite = server::ask(&args.server, env, async |client| {

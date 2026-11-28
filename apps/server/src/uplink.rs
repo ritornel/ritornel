@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ritornel_client::contract::{
@@ -900,12 +901,63 @@ async fn answer_player_calls(
     }
 }
 
+/// Initial reconnect wait for a satellite's presence socket.
+const PRESENCE_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Maximum reconnect wait for a satellite's presence socket.
+const PRESENCE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Exponential backoff for the satellite presence loop. Resets to
+/// [`PRESENCE_BACKOFF_MIN`] only after a session was accepted (initial ping
+/// and player event reporting succeeded without refusal), so a refused role
+/// backs off cleanly instead of looping reconnects.
+#[derive(Debug, Clone, Copy)]
+struct PresenceBackoff {
+    next: std::time::Duration,
+}
+
+impl PresenceBackoff {
+    const fn new() -> Self {
+        Self {
+            next: PRESENCE_BACKOFF_MIN,
+        }
+    }
+
+    fn delay(&mut self, accepted: bool) -> std::time::Duration {
+        if accepted {
+            self.next = PRESENCE_BACKOFF_MIN;
+        }
+        let wait = self.next;
+        self.next = (2 * self.next).min(PRESENCE_BACKOFF_MAX);
+        wait
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportEnd {
+    Closed,
+    Refused,
+}
+
 /// Refreshes a hub watcher's snapshot on each connection and after a buffer overrun.
+#[cfg(test)]
 pub(crate) async fn send_player_events(
     core: &Arc<crate::dispatch::Core>,
     client: &Client,
     wait: std::time::Duration,
 ) -> Result<(), &'static str> {
+    let accepted = AtomicBool::new(false);
+    send_player_events_tracked(core, client, wait, &accepted)
+        .await
+        .map(|_| ())
+}
+
+async fn send_player_events_tracked(
+    core: &Arc<crate::dispatch::Core>,
+    client: &Client,
+    wait: std::time::Duration,
+    accepted: &AtomicBool,
+) -> Result<ReportEnd, &'static str> {
     use ritornel_contract::methods::LinkEvent;
     use tokio::sync::broadcast::error::RecvError;
     loop {
@@ -913,7 +965,7 @@ pub(crate) async fn send_player_events(
         let Ok((snapshot, mut live)) =
             tokio::task::spawn_blocking(move || source.player_feed()).await
         else {
-            return Ok(());
+            return Ok(ReportEnd::Closed);
         };
         let mut snapshot = snapshot.into_iter();
         loop {
@@ -924,16 +976,17 @@ pub(crate) async fn send_player_events(
                     Ok((id, event)) if id == core.server_id() => event,
                     Ok(_) => continue,
                     Err(RecvError::Lagged(_)) => break,
-                    Err(RecvError::Closed) => return Ok(()),
+                    Err(RecvError::Closed) => return Ok(ReportEnd::Closed),
                 }
             };
             match tokio::time::timeout(wait, client.call::<LinkEvent>(&event)).await {
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => accepted.store(true, Ordering::Release),
                 Ok(Err(ritornel_client::Error::Call(error))) => {
-                    // A refusal means the hub answered. An obsolete presence must register again.
+                    // A refusal means the hub answered. An obsolete or unpermitted
+                    // presence must back off before registering again.
                     warn!(%error, "the hub refused a player report");
                     if matches!(error.kind(), ErrorCode::Unavailable | ErrorCode::Forbidden) {
-                        return Ok(());
+                        return Ok(ReportEnd::Refused);
                     }
                 }
                 _ => {
@@ -948,23 +1001,27 @@ pub(crate) async fn send_player_events(
 /// carries library reads so a slow query cannot delay a heartbeat.
 async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
     let run = async {
-        let mut backoff = std::time::Duration::from_millis(250);
+        let mut backoff = PresenceBackoff::new();
         let mut name = uplink.name.subscribe();
         loop {
             name.borrow_and_update();
             let mut updates = core.player_updates();
             let player = updates.borrow().as_ref().map(|(_, state)| state.clone());
+            let has_player = player.is_some();
             let hello = PresenceHello {
-                has_player: player.is_some(),
+                has_player,
                 player,
                 // This player relies on its hub for Now Playing.
                 sends_now_playing: false,
             };
+            let mut accepted = false;
             if let Ok(mut client) = uplink.connect(Some(hello)).await
                 && let Some(requests) = client.take_requests()
             {
-                backoff = std::time::Duration::from_millis(250);
                 let mut events = client.take_events();
+                let ping_ok = AtomicBool::new(false);
+                let events_ok = AtomicBool::new(!has_player);
+                let refused = AtomicBool::new(false);
                 let report = async {
                     loop {
                         let player = updates
@@ -978,9 +1035,13 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                         )
                         .await
                         {
-                            Ok(Ok(_)) => uplink.answered(None),
+                            Ok(Ok(_)) => {
+                                ping_ok.store(true, Ordering::Release);
+                                uplink.answered(None);
+                            }
                             Ok(Err(ritornel_client::Error::Call(_))) => {
-                                // Even a refusal is an answer. Register again on a fresh socket.
+                                // Even a refusal is an answer. Back off before trying again.
+                                refused.store(true, Ordering::Release);
                                 uplink.answered(None);
                                 break;
                             }
@@ -1007,14 +1068,20 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                 };
                 tokio::select! {
                     () = report => (),
-                    result = send_player_events(core, &client, uplink.call_wait) => {
-                        if let Err(why) = result { uplink.lost(why); }
+                    result = send_player_events_tracked(core, &client, uplink.call_wait, &events_ok) => {
+                        match result {
+                            Ok(ReportEnd::Refused) => refused.store(true, Ordering::Release),
+                            Ok(ReportEnd::Closed) => (),
+                            Err(why) => uplink.lost(why),
+                        }
                     }
                     () = answer_player_calls(core, &client, requests) => uplink.lost("the presence connection closed"),
                 }
+                accepted = ping_ok.load(Ordering::Acquire)
+                    && events_ok.load(Ordering::Acquire)
+                    && !refused.load(Ordering::Acquire);
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (2 * backoff).min(std::time::Duration::from_secs(5));
+            tokio::time::sleep(backoff.delay(accepted)).await;
         }
     };
     tokio::select! {
@@ -1035,5 +1102,20 @@ mod wait_tests {
             super::wait_for("corrections.lookup", usual),
             crate::bounds::HUB_LOOKUP_WAIT
         );
+    }
+
+    #[test]
+    fn presence_backoff_resets_only_after_an_accepted_session() {
+        let mut backoff = super::PresenceBackoff::new();
+        assert_eq!(backoff.delay(false), Duration::from_millis(250));
+        assert_eq!(backoff.delay(false), Duration::from_millis(500));
+        assert_eq!(backoff.delay(false), Duration::from_secs(1));
+        assert_eq!(backoff.delay(false), Duration::from_secs(2));
+        assert_eq!(backoff.delay(false), Duration::from_secs(4));
+        assert_eq!(backoff.delay(false), Duration::from_secs(5));
+        assert_eq!(backoff.delay(false), Duration::from_secs(5));
+        // Only an accepted session resets back to the minimum wait.
+        assert_eq!(backoff.delay(true), Duration::from_millis(250));
+        assert_eq!(backoff.delay(false), Duration::from_millis(500));
     }
 }

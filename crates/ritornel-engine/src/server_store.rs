@@ -312,10 +312,30 @@ impl ServerStore {
     /// and returns the identity as it now is: `None` if the server has none
     /// yet. This is the server's own claim. The library's hub pointer is
     /// what decides, and it is written first, in `library.db`.
+    ///
+    /// Refuses if the server is already a satellite, holds a hub link, or
+    /// already claims a different library. Re-claiming the same library as
+    /// hub is idempotent.
     pub fn claim_library(&self, library_id: Id) -> Result<Option<ServerIdentity>, Error> {
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(identity) = read_identity(&transaction)? else {
+                return Ok(None);
+            };
+            if identity.role == Role::Hub && identity.library_id == Some(library_id) {
+                return Ok(Some(identity));
+            }
+            let has_hub_link: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_link WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )?;
+            if identity.role != Role::Unassigned || has_hub_link {
+                return Err(Error::Invalid(
+                    "this server already holds a library or is linked to a hub",
+                ));
+            }
             transaction.execute(
                 "UPDATE server_identity SET role = 'hub', library_id = ?1 WHERE id = 1",
                 [library_id.as_bytes()],
@@ -888,6 +908,36 @@ mod tests {
         assert!(store.is_local_credential(&token.unwrap()).unwrap());
         // Claiming it again is the same claim.
         assert_eq!(store.claim_library(library).unwrap(), Some(claimed));
+
+        // Claiming a different library on an existing hub is refused.
+        let other = Id::from_bytes([0x2c; 16]);
+        assert!(matches!(store.claim_library(other), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn claiming_a_library_is_refused_on_a_linked_satellite() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        store.ensure_identity("kitchen").unwrap();
+        let hub = Id::from_bytes([0x31; 16]);
+        let library = Id::from_bytes([0x32; 16]);
+        store
+            .link_to_hub(&crate::HubLink {
+                hub,
+                hub_public_key: [0x44; 32],
+                hub_name: "desk".to_owned(),
+                library_id: library,
+                hub_epoch: 1,
+                routes: vec!["127.0.0.1:4747".to_owned()],
+                token: SessionToken::new("a".repeat(64)),
+                linked_at_ms: T0,
+            })
+            .unwrap();
+        assert_eq!(store.identity().unwrap().unwrap().role, Role::Satellite);
+        assert!(matches!(
+            store.claim_library(Id::from_bytes([0x33; 16])),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(store.identity().unwrap().unwrap().role, Role::Satellite);
     }
 
     #[test]

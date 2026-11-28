@@ -14,6 +14,62 @@ use crate::{Command, Error, Id, ServerStore};
 /// The kind of outbox row that delivers a listen to the hub.
 pub(crate) const DELIVER_LISTEN: &str = "history.ingest";
 
+/// Sentinel `next_attempt_at_ms` marking an outbox row as quarantined after a
+/// permanent rejection from the hub. Quarantined rows are skipped by automatic
+/// delivery passes until retried or discarded, while remaining visible in
+/// record health and outbox inspection.
+pub const QUARANTINED_AT_MS: i64 = i64::MAX;
+
+/// Delivery state of a listen waiting in `server.db`'s outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    /// Waiting for its first delivery attempt.
+    Pending,
+    /// Backed off after a transient failure and will be retried automatically.
+    Retrying,
+    /// Permanently rejected by the hub and paused until exported, retried, or discarded.
+    Quarantined,
+}
+
+impl OutboxStatus {
+    /// Wire and display label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Retrying => "retrying",
+            Self::Quarantined => "quarantined",
+        }
+    }
+}
+
+/// One listen waiting in `server.db`'s outbox, with its staged record when present.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxListen {
+    pub listen_id: Id,
+    pub status: OutboxStatus,
+    pub attempts: i64,
+    pub created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::ListenRecord>,
+}
+
+/// Which outbox listens a local maintenance command acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxSelection {
+    /// Only these listen IDs.
+    Ids(Vec<Id>),
+    /// Every quarantined listen.
+    Quarantined,
+    /// Every listen currently in the outbox.
+    All,
+}
+
 /// One entry of the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -676,8 +732,13 @@ impl ServerStore {
         })
     }
 
+    /// The listener recorded on the player, if any.
+    pub fn playback_listener(&self) -> Result<Option<Id>, Error> {
+        Ok(self.playback_session()?.listener)
+    }
+
     /// Sets the listener on the player.
-    pub(crate) fn set_listener(&self, listener: Id) -> Result<(), Error> {
+    pub fn set_listener(&self, listener: Id) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
             transaction.execute(
                 "UPDATE playback_session SET listener_pid = ?1 WHERE id = 1",
@@ -693,6 +754,18 @@ impl ServerStore {
             transaction.execute(
                 "UPDATE queue_entry SET failed_reason = ?2 WHERE id = ?1",
                 (entry, &reason),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Clears a previously recorded failure on an entry once it opens cleanly.
+    pub(crate) fn clear_failed(&self, entry: i64) -> Result<(), Error> {
+        self.transact(move |transaction, _, _| {
+            transaction.execute(
+                "UPDATE queue_entry SET failed_reason = NULL
+                 WHERE id = ?1 AND failed_reason IS NOT NULL",
+                [entry],
             )?;
             Ok(())
         })
@@ -794,7 +867,7 @@ impl ServerStore {
     }
 
     /// The deliveries due by `now_ms`, oldest first, and when the next one
-    /// that is not due yet will be.
+    /// that is not due yet (and not quarantined) will be.
     pub(crate) fn due_deliveries(
         &self,
         now_ms: i64,
@@ -803,10 +876,11 @@ impl ServerStore {
         self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT id, dedupe_key, attempts FROM outbox
-                 WHERE kind = ?1 AND next_attempt_at_ms <= ?2 ORDER BY id LIMIT ?3",
+                 WHERE kind = ?1 AND next_attempt_at_ms <= ?2 AND next_attempt_at_ms < ?3
+                 ORDER BY id LIMIT ?4",
             )?;
             let due = statement
-                .query_map((DELIVER_LISTEN, now_ms, limit), |row| {
+                .query_map((DELIVER_LISTEN, now_ms, QUARANTINED_AT_MS, limit), |row| {
                     Ok(Delivery {
                         row: row.get(0)?,
                         listen_id: id(row, 1)?,
@@ -815,8 +889,9 @@ impl ServerStore {
                 })?
                 .collect::<Result<_, _>>()?;
             let next: Option<i64> = connection.query_row(
-                "SELECT min(next_attempt_at_ms) FROM outbox WHERE kind = ?1 AND next_attempt_at_ms > ?2",
-                (DELIVER_LISTEN, now_ms),
+                "SELECT min(next_attempt_at_ms) FROM outbox
+                 WHERE kind = ?1 AND next_attempt_at_ms > ?2 AND next_attempt_at_ms < ?3",
+                (DELIVER_LISTEN, now_ms, QUARANTINED_AT_MS),
                 |row| row.get(0),
             )?;
             Ok((due, next))
@@ -854,13 +929,14 @@ impl ServerStore {
         })
     }
 
-    /// A delivery failed: it is tried again at `next_at_ms`.
+    /// A delivery failed transiently: it is tried again at `next_at_ms`.
     pub(crate) fn delivery_failed(
         &self,
         row: i64,
         error: String,
         next_at_ms: i64,
     ) -> Result<(), Error> {
+        let next_at_ms = next_at_ms.min(QUARANTINED_AT_MS - 1);
         self.transact(move |transaction, _, _| {
             transaction.execute(
                 "UPDATE outbox SET attempts = attempts + 1, last_error = ?2, next_attempt_at_ms = ?3
@@ -868,6 +944,159 @@ impl ServerStore {
                 (row, &error, next_at_ms),
             )?;
             Ok(())
+        })
+    }
+
+    /// A delivery was permanently rejected by the hub: quarantine it so it is
+    /// not retried automatically while remaining inspectable and exportable.
+    pub(crate) fn delivery_quarantined(&self, row: i64, error: String) -> Result<(), Error> {
+        self.transact(move |transaction, _, _| {
+            transaction.execute(
+                "UPDATE outbox SET attempts = attempts + 1, last_error = ?2, next_attempt_at_ms = ?3
+                 WHERE id = ?1",
+                (row, &error, QUARANTINED_AT_MS),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Moves every backed-off (non-quarantined) delivery due at `now_ms`, used
+    /// when a satellite's hub begins answering again. Quarantined rows stay
+    /// paused.
+    pub fn reschedule_transient_deliveries(&self, now_ms: i64) -> Result<usize, Error> {
+        self.transact(move |transaction, _, _| {
+            let updated = transaction.execute(
+                "UPDATE outbox SET next_attempt_at_ms = ?2
+                 WHERE kind = ?1 AND next_attempt_at_ms > ?2 AND next_attempt_at_ms < ?3",
+                (DELIVER_LISTEN, now_ms, QUARANTINED_AT_MS),
+            )?;
+            Ok(updated)
+        })
+    }
+
+    /// Lists waiting listens in `server.db`'s outbox, oldest first, with each
+    /// staged [`ListenRecord`](crate::ListenRecord) reconstructed for inspection
+    /// or JSONL export.
+    pub fn outbox_listens(&self, quarantined_only: bool) -> Result<Vec<OutboxListen>, Error> {
+        self.read(move |connection| {
+            let sql = if quarantined_only {
+                "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
+                 FROM outbox WHERE kind = ?1 AND next_attempt_at_ms >= ?2 ORDER BY id"
+            } else {
+                "SELECT dedupe_key, attempts, created_at_ms, next_attempt_at_ms, last_error
+                 FROM outbox WHERE kind = ?1 AND next_attempt_at_ms <= ?2 ORDER BY id"
+            };
+            let mut statement = connection.prepare(sql)?;
+            let rows: Vec<(Id, i64, i64, i64, Option<String>)> = statement
+                .query_map((DELIVER_LISTEN, QUARANTINED_AT_MS), |row| {
+                    Ok((
+                        id(row, 0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (listen_id, attempts, created_at_ms, next_attempt_at_ms, last_error) in rows {
+                let quarantined = next_attempt_at_ms == QUARANTINED_AT_MS;
+                let status = if quarantined {
+                    OutboxStatus::Quarantined
+                } else if attempts > 0 {
+                    OutboxStatus::Retrying
+                } else {
+                    OutboxStatus::Pending
+                };
+                let staged: Option<Staged> = connection
+                    .query_row(
+                        &format!("SELECT {STAGED_COLUMNS} FROM listen_staging WHERE listen_id = ?1"),
+                        [listen_id.as_bytes()],
+                        staged,
+                    )
+                    .optional()?;
+                let record = match staged {
+                    Some(ref staged) if staged.ended.is_some() => {
+                        let actor = match staged.started.actor_session {
+                            Some(row) => connection
+                                .query_row(
+                                    "SELECT public_id FROM session WHERE id = ?1",
+                                    [row],
+                                    |r| r.get::<_, [u8; 16]>(0),
+                                )
+                                .optional()?
+                                .map(Id::from_bytes),
+                            None => None,
+                        };
+                        let pause = if staged.ended.as_ref().is_some_and(|end| {
+                            end.end_reason == ritornel_domain::history::EndReason::Shutdown
+                        }) {
+                            connection
+                                .query_row(
+                                    "SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key = ?1",
+                                    [format!("handoff.shutdown.{listen_id}")],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                        } else {
+                            None
+                        };
+                        super::outbox::record(staged, actor, pause).ok()
+                    }
+                    _ => None,
+                };
+                out.push(OutboxListen {
+                    listen_id,
+                    status,
+                    attempts,
+                    created_at_ms,
+                    next_attempt_at_ms: (!quarantined).then_some(next_attempt_at_ms),
+                    last_error,
+                    record,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Removes the selected listens from `outbox` along with their closed
+    /// `listen_staging` rows (never touching an open listen). Returns the IDs
+    /// actually discarded, in outbox order.
+    pub fn discard_outbox_listens(&self, selection: OutboxSelection) -> Result<Vec<Id>, Error> {
+        self.transact(move |transaction, _, _| {
+            let targets = select_outbox_ids(transaction, &selection)?;
+            for listen_id in &targets {
+                transaction.execute(
+                    "DELETE FROM outbox WHERE kind = ?1 AND dedupe_key = ?2",
+                    (DELIVER_LISTEN, listen_id.as_bytes()),
+                )?;
+                transaction.execute(
+                    "DELETE FROM listen_staging
+                     WHERE listen_id = ?1 AND ended_at_utc_ms IS NOT NULL",
+                    [listen_id.as_bytes()],
+                )?;
+                transaction.execute(
+                    "DELETE FROM server_setting WHERE key = ?1",
+                    [format!("handoff.shutdown.{listen_id}")],
+                )?;
+            }
+            Ok(targets)
+        })
+    }
+
+    /// Resets selected listens in `outbox` so the delivery worker tries them
+    /// again immediately with fresh backoff. Returns the IDs updated.
+    pub fn retry_outbox_listens(&self, selection: OutboxSelection) -> Result<Vec<Id>, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            let targets = select_outbox_ids(transaction, &selection)?;
+            for listen_id in &targets {
+                transaction.execute(
+                    "UPDATE outbox SET attempts = 0, next_attempt_at_ms = ?3
+                     WHERE kind = ?1 AND dedupe_key = ?2",
+                    (DELIVER_LISTEN, listen_id.as_bytes(), now_ms),
+                )?;
+            }
+            Ok(targets)
         })
     }
 
@@ -883,6 +1112,45 @@ impl ServerStore {
                 .optional()?
                 .map(Id::from_bytes))
         })
+    }
+}
+
+fn select_outbox_ids(
+    transaction: &Transaction<'_>,
+    selection: &OutboxSelection,
+) -> Result<Vec<Id>, Error> {
+    match selection {
+        OutboxSelection::Ids(ids) => {
+            let mut found = Vec::new();
+            let mut check =
+                transaction.prepare("SELECT 1 FROM outbox WHERE kind = ?1 AND dedupe_key = ?2")?;
+            for listen_id in ids {
+                if check.exists((DELIVER_LISTEN, listen_id.as_bytes()))?
+                    && !found.contains(listen_id)
+                {
+                    found.push(*listen_id);
+                }
+            }
+            Ok(found)
+        }
+        OutboxSelection::Quarantined => {
+            let mut statement = transaction.prepare(
+                "SELECT dedupe_key FROM outbox
+                 WHERE kind = ?1 AND next_attempt_at_ms >= ?2 ORDER BY id",
+            )?;
+            let rows = statement
+                .query_map((DELIVER_LISTEN, QUARANTINED_AT_MS), |row| id(row, 0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+        OutboxSelection::All => {
+            let mut statement =
+                transaction.prepare("SELECT dedupe_key FROM outbox WHERE kind = ?1 ORDER BY id")?;
+            let rows = statement
+                .query_map([DELIVER_LISTEN], |row| id(row, 0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
     }
 }
 

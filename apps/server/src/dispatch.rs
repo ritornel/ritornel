@@ -170,6 +170,10 @@ pub(crate) struct Core {
     runtime: Option<tokio::runtime::Handle>,
     /// On a satellite, its link to its hub.
     uplink: RwLock<Option<Arc<crate::uplink::Uplink>>>,
+    /// On a satellite, the local cache of hub copy metadata and track
+    /// summaries, shared with every [`crate::hub_catalog::HubCatalog`] so the player lock never
+    /// waits on hub RPCs and cached masters remain playable while offline.
+    hub_cache: Arc<crate::hub_catalog::HubCache>,
     /// Once the server is stopping: when every wait on its hub ends, on
     /// the link it has and on one a join still under way makes.
     hub_stop_by: std::sync::OnceLock<tokio::time::Instant>,
@@ -324,6 +328,9 @@ impl Core {
         };
         let staging = crate::imports::Staging::start(dir.imports())?;
         let cache = dir.cache()?;
+        let hub_cache = Arc::new(crate::hub_catalog::HubCache::open(Some(
+            cache.join("audio-index.json"),
+        )));
         let covers = ritornel_engine::covers::Covers::new(&cache).map_err(|error| Error::Io {
             doing: "prepare",
             path: cache.clone(),
@@ -344,6 +351,7 @@ impl Core {
             private_port: std::sync::OnceLock::new(),
             runtime,
             uplink: RwLock::new(uplink),
+            hub_cache,
             hub_stop_by: std::sync::OnceLock::new(),
             awake: Mutex::default(),
             naming: Mutex::default(),
@@ -464,6 +472,14 @@ impl Core {
         self.changed(&mut this);
         drop(this);
         self.publish(&Event::Players);
+        if self
+            .uplink()
+            .is_some_and(|uplink| uplink.status().answers == Some(true))
+        {
+            let now = self.clock.now_ms();
+            let _ = self.with_stores(|stores| stores.server.reschedule_transient_deliveries(now));
+            self.deliveries.wake();
+        }
     }
 
     /// Follows the wake setting `server.db` keeps: at start, and after

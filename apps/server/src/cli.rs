@@ -7,6 +7,9 @@
 //!                       [--cache-size <size>] [--volume-curve <curve>]
 //! ritornel-server service install [--data-dir <dir>]
 //! ritornel-server service uninstall | status
+//! ritornel-server outbox list | export [--quarantined] [--data-dir <dir>] [--json]
+//! ritornel-server outbox discard | retry (<listen-id>... | --quarantined | --all)
+//!                        [--data-dir <dir>] [--json]
 //! ```
 //!
 //! clap parses it. The help is [`USAGE`] and the messages are the fixed
@@ -32,6 +35,10 @@ Usage:
                         [--cache-size <size>] [--volume-curve <curve>]
   ritornel-server service install [--data-dir <dir>]
   ritornel-server service uninstall | status
+  ritornel-server outbox list [--quarantined] [--data-dir <dir>] [--json]
+  ritornel-server outbox export [--quarantined] [--data-dir <dir>]
+  ritornel-server outbox discard (<listen-id>... | --quarantined | --all) [--data-dir <dir>] [--json]
+  ritornel-server outbox retry (<listen-id>... | --quarantined | --all) [--data-dir <dir>] [--json]
 
 Commands:
   serve              Run until asked to stop: by SIGINT or SIGTERM, or
@@ -44,6 +51,10 @@ Commands:
                      leaves it playing. It replaces one installed before
   service uninstall  Stop the background service and remove it
   service status     Say whether it is installed and running
+  outbox list        Inspect undelivered listens waiting in server.db
+  outbox export      Write undelivered listens as JSON Lines to stdout
+  outbox discard     Remove selected listens from the local outbox
+  outbox retry       Clear quarantine/backoff on selected listens for retry
 
 Options:
   --data-dir <dir>      Where the server keeps everything it owns, created
@@ -132,6 +143,7 @@ struct Cli {
 enum Command {
     Serve(ServeArgs),
     Service(crate::service::ServiceArgs),
+    Outbox(crate::outbox::OutboxArgs),
     /// Developer-only, and not in the help: fills a library with an
     /// invented one. See `crate::invent`.
     #[command(hide = true)]
@@ -191,7 +203,7 @@ fn usage(error: &clap::Error) -> Error {
             "unknown argument; try `ritornel-server --help`"
         }
         ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-            "expected `ritornel-server serve` or `service`; try `ritornel-server --help`"
+            "expected `ritornel-server serve`, `service`, or `outbox`; try `ritornel-server --help`"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation
             if option.starts_with("--data-dir") =>
@@ -269,6 +281,9 @@ fn try_run(
         Ok(Cli {
             command: Command::Service(args),
         }) => crate::service::run(&args, env, out),
+        Ok(Cli {
+            command: Command::Outbox(args),
+        }) => crate::outbox::run(&args, env, out),
         Ok(Cli {
             command: Command::Invent(args),
         }) => crate::invent::run(&args, env, out),
@@ -421,7 +436,7 @@ mod tests {
             ),
             (
                 &[],
-                "expected `ritornel-server serve` or `service`; try `ritornel-server --help`",
+                "expected `ritornel-server serve`, `service`, or `outbox`; try `ritornel-server --help`",
             ),
             (&["serve", "--data-dir"], "--data-dir needs a directory"),
             (&["serve", "--data-dir", ""], "--data-dir needs a directory"),

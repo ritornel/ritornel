@@ -43,7 +43,7 @@
 //! ritornelctl lastfm sync [--full] [--no-wait]
 //! ritornelctl lastfm report [--limit <n>]
 //! ritornelctl lastfm scrobbling <on | off>
-//! ritornelctl link invite [--route <host:port>]...
+//! ritornelctl link invite [--route <host:port>]... [--role <role>]
 //! ritornelctl link join <link>
 //! ritornelctl link status
 //! ritornelctl settings
@@ -136,7 +136,7 @@ Usage:
   ritornelctl lastfm sync [--full] [--no-wait] [--data-dir <dir>] [--json]
   ritornelctl lastfm report [--limit <n>] [--data-dir <dir>] [--json]
   ritornelctl lastfm scrobbling <on | off> [--data-dir <dir>] [--json]
-  ritornelctl link invite [--route <host:port>]... [--data-dir <dir>] [--json]
+  ritornelctl link invite [--route <host:port>]... [--role <role>] [--data-dir <dir>] [--json]
   ritornelctl link join <link> [--data-dir <dir>] [--json]
   ritornelctl link status [--data-dir <dir>] [--json]
   ritornelctl settings [--data-dir <dir>] [--json]
@@ -337,9 +337,12 @@ Commands:
                    link another server joins with to become its satellite:
                    it browses this library, plays its music and sends its
                    listens here. The link works once, for ten minutes, and
-                   holds a secret. --route names where the hub is reached,
-                   an address or a name such as a tailnet's, in place of
-                   the routes it finds: its .local name and its addresses
+                   holds a secret. Defaults to the `player` role (read-only
+                   library and playback presence); pass --role personal for
+                   an interactive satellite. --route names where the hub is
+                   reached, an address or a name such as a tailnet's, in
+                   place of the routes it finds: its .local name and its
+                   addresses
   link join <link> Make this server, which holds no library, the satellite
                    of the hub that made the link
   link status      Show this server's hub, or its satellites, and when it
@@ -682,6 +685,10 @@ pub(crate) struct InviteArgs {
     /// Where the hub is reached, in order.
     #[arg(long)]
     pub(crate) route: Vec<String>,
+    /// The role to grant the joining satellite: `player` (default), `personal`,
+    /// or `monitor`.
+    #[arg(long)]
+    pub(crate) role: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -1913,5 +1920,26 @@ mod tests {
         }
         // Looking made nothing.
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn link_invite_accepts_role_override_and_rejects_unknown_roles() {
+        for role in ["player", "personal", "monitor"] {
+            let parsed = parse(args(&["link", "invite", "--role", role])).unwrap();
+            assert_eq!(
+                parsed.command,
+                Command::Link(LinkCommand::Invite(InviteArgs {
+                    route: Vec::new(),
+                    role: Some(role.to_owned()),
+                    server: ServerArgs::default(),
+                }))
+            );
+        }
+        let (code, _, err) = program(&["link", "invite", "--role", "guest"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(
+            err,
+            "ritornelctl: --role must be player, personal or monitor\n"
+        );
     }
 }

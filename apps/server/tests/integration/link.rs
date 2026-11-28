@@ -224,9 +224,14 @@ async fn post(hub: &Server, asked: &LinkRequest) -> (u16, String) {
 
 /// An invite from `hub`, offering its loopback address.
 async fn invite(hub: &Server, client: &Client) -> String {
+    invite_with_role(hub, client, None).await
+}
+
+async fn invite_with_role(hub: &Server, client: &Client, role: Option<TokenRole>) -> String {
     client
         .call::<LinkInvite>(&LinkInviteParams {
             routes: vec![hub.endpoint().to_string()],
+            role,
             ..Default::default()
         })
         .await
@@ -2635,9 +2640,12 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
         // player, which must read the track's title back from the hub.
         let other = start(&scratch, "other").await;
         let other_client = client(&scratch, "other", &other).await;
-        join(&other_client, &invite(&hub, &observer).await)
-            .await
-            .unwrap();
+        join(
+            &other_client,
+            &invite_with_role(&hub, &observer, Some(TokenRole::Personal)).await,
+        )
+        .await
+        .unwrap();
         let window = other_client
             .call_raw("queue.window", json!({"player":id}))
             .await
@@ -2932,9 +2940,12 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
         wait_for_player(&mut observer, desk.server_id()).await;
         let other = start(&scratch, "other").await;
         let controller = client(&scratch, "other", &other).await;
-        join(&controller, &invite(&hub, &observer).await)
-            .await
-            .unwrap();
+        join(
+            &controller,
+            &invite_with_role(&hub, &observer, Some(TokenRole::Personal)).await,
+        )
+        .await
+        .unwrap();
         let play = |view| {
             json!({
                 "player": desk.server_id(), "idempotencyKey": key(),
@@ -3087,10 +3098,20 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         h.create_library(key()).await.unwrap();
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let mut d = client(&scratch, "desk", &desk).await;
-        join(&d, &invite(&hub, &h).await).await.unwrap();
+        join(
+            &d,
+            &invite_with_role(&hub, &h, Some(TokenRole::Personal)).await,
+        )
+        .await
+        .unwrap();
         let other = start(&scratch, "other").await;
         let mut o = client(&scratch, "other", &other).await;
-        join(&o, &invite(&hub, &h).await).await.unwrap();
+        join(
+            &o,
+            &invite_with_role(&hub, &h, Some(TokenRole::Personal)).await,
+        )
+        .await
+        .unwrap();
         let id = desk.server_id();
         let hub_id = hub.server_id();
         let target = json!({"player":id,"topics":["playback"]});
@@ -3220,11 +3241,21 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         let (hub, mut h, tone) = move_hub(&scratch).await;
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let d = client(&scratch, "desk", &desk).await;
-        join(&d, &invite(&hub, &h).await).await.unwrap();
+        join(
+            &d,
+            &invite_with_role(&hub, &h, Some(TokenRole::Personal)).await,
+        )
+        .await
+        .unwrap();
         wait_for_player(&mut h, desk.server_id()).await;
         let other = start_playing_with(&scratch, "other", 1, None).await;
         let o = client(&scratch, "other", &other).await;
-        join(&o, &invite(&hub, &h).await).await.unwrap();
+        join(
+            &o,
+            &invite_with_role(&hub, &h, Some(TokenRole::Personal)).await,
+        )
+        .await
+        .unwrap();
         wait_for_player(&mut h, other.server_id()).await;
         for c in [&h, &d] {
             let refused = c.call_raw("link.handoff", json!({})).await.unwrap_err();
@@ -3706,10 +3737,10 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let scratch = Scratch::new();
         let (hub, hub_client, desk, desk_client) = two(&scratch).await;
 
-        // Caller with AccessManage + LibraryRead + PlaybackControl can invite Guest, not Monitor or Personal.
+        // Caller with AccessManage + LibraryRead + StatusRead can invite Player and Monitor, not Personal.
         let limited_inviter_perms = PermissionSet::from_slice(&[
             Permission::LibraryRead,
-            Permission::PlaybackControl,
+            Permission::StatusRead,
             Permission::AccessManage,
         ]);
         let (tx, rx) = hub.connect_in_memory_with(limited_inviter_perms);
@@ -3733,21 +3764,32 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .await
             .unwrap_err();
         assert_eq!(code(&err), Some(ErrorCode::Forbidden));
-        let err = limited_inviter
-            .call::<LinkInvite>(&LinkInviteParams {
-                routes: vec![hub.endpoint().to_string()],
-                role: Some(TokenRole::Monitor),
-                permissions: None,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::Forbidden));
-        // Passing both role and permissions, or empty permissions, is invalid.
+        // Invites lacking status:read (such as Guest or library:read-only custom sets) are refused
+        // because a linked satellite needs status:read to ping and maintain presence.
         let err = hub_client
             .call::<LinkInvite>(&LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
                 role: Some(TokenRole::Guest),
+                permissions: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), Some(ErrorCode::Invalid));
+        let err = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![hub.endpoint().to_string()],
+                role: None,
                 permissions: Some(vec![Permission::LibraryRead]),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), Some(ErrorCode::Invalid));
+        // Passing both role and permissions, or empty permissions, is invalid.
+        let err = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![hub.endpoint().to_string()],
+                role: Some(TokenRole::Player),
+                permissions: Some(vec![Permission::LibraryRead, Permission::StatusRead]),
             })
             .await
             .unwrap_err();
@@ -3762,17 +3804,17 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .unwrap_err();
         assert_eq!(code(&err), Some(ErrorCode::Invalid));
 
-        // Invite desk with Guest role (via the limited inviter).
-        let guest_invite = limited_inviter
+        // Default invite (no explicit role) grants the least-privilege Player role.
+        let player_invite = limited_inviter
             .call::<LinkInvite>(&LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
-                role: Some(TokenRole::Guest),
+                role: None,
                 permissions: None,
             })
             .await
             .unwrap()
             .link;
-        join(&desk_client, &guest_invite).await.unwrap();
+        join(&desk_client, &player_invite).await.unwrap();
 
         // Hub's link.status reports the satellite's granted role and permissions.
         let status = hub_client
@@ -3780,13 +3822,13 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .await
             .unwrap();
         assert_eq!(status.satellites.len(), 1);
-        assert_eq!(status.satellites[0].token_role, Some(TokenRole::Guest));
+        assert_eq!(status.satellites[0].token_role, Some(TokenRole::Player));
         assert_eq!(
             status.satellites[0].permissions,
-            vec![Permission::LibraryRead, Permission::PlaybackControl]
+            vec![Permission::LibraryRead, Permission::StatusRead]
         );
 
-        let guest_token = {
+        let player_token = {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
             db.query_row("SELECT token FROM hub_link", [], |row| {
@@ -3794,16 +3836,28 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             })
             .unwrap()
         };
-        let guest_cred = Credential::new(&guest_token);
-        // Guest lacks status:read -> /v1/health is 403.
-        assert_eq!(get_linked(&hub, route::HEALTH, &guest_cred).await, 403);
-        // Guest has library:read -> /v1/art/* is NOT 403 (404 for unknown art ID).
+        let player_cred = Credential::new(&player_token);
+        // Player has status:read -> /v1/health is 200.
+        assert_eq!(get_linked(&hub, route::HEALTH, &player_cred).await, 200);
+        // Player has library:read -> /v1/art/* is NOT 403 (404 for unknown art ID).
         let art_path = format!(
             "{}/{}/96",
             route::ART,
             ritornel_client::contract::Id::from_bytes([1; 16])
         );
-        assert_eq!(get_linked(&hub, &art_path, &guest_cred).await, 404);
+        assert_eq!(get_linked(&hub, &art_path, &player_cred).await, 404);
+        // Default Player satellite cannot invoke write/admin hub methods.
+        for forbidden_method in ["imports.apply", "corrections.confirm", "history.rebuild"] {
+            let err = desk_client
+                .call_raw(forbidden_method, serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                code(&err),
+                Some(ErrorCode::Forbidden),
+                "{forbidden_method} should be forbidden on default player satellite: {err}"
+            );
+        }
 
         // Now invite a Monitor satellite and verify the reverse on HTTP routes.
         let monitor_server = start(&scratch, "monitor").await;
@@ -3962,6 +4016,496 @@ async fn a_conflicting_peer_key_does_not_consume_the_invite() {
         join(&legit_client, &raw_invite).await.unwrap();
 
         legit.stop().await.unwrap();
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_failed_when_hub_is_silent()
+ {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let extra = scratch.0.0.join("music").join("Somebody Else");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
+        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        let listed = hub_client.list_open(&songs()).await.unwrap();
+        let tracks: Vec<_> = listed
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Song(song) => Some(song.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(tracks.len() >= 2, "need at least two scanned tracks");
+        let first = tracks[0].appearance_id;
+        let second = tracks[1].appearance_id;
+        let first_title = tracks[0].title.clone();
+
+        // Play track 0 so its master and metadata are cached on disk.
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks {
+                    ids: vec![first, second],
+                },
+                start: Some(0),
+                context: None,
+                shuffle: Some(false),
+            })
+            .await
+            .unwrap();
+        let started = loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing && state.position_ms > 0 {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(
+            started.track.as_ref().and_then(|t| t.title.clone()),
+            first_title
+        );
+
+        // Pause before track 1 is prefetched/cached, stop hub, and restart the
+        // satellite while the hub stays completely offline.
+        desk_client
+            .call_raw("playback.pause", json!({"idempotencyKey": key()}))
+            .await
+            .unwrap();
+        // Ensure only track 0 is cached (remove any prefetched file for track 1).
+        let second_entry = desk_client
+            .call_raw("queue.window", json!({}))
+            .await
+            .unwrap()["entries"][1]["entryId"]
+            .clone();
+        drop(desk_client);
+        desk.stop().await.unwrap();
+        drop(hub_client);
+        hub.stop().await.unwrap();
+
+        // Keep only the first cached master on disk if track 1 was prefetched.
+        let index_path = scratch
+            .data_dir("desk")
+            .join("cache")
+            .join("audio-index.json");
+        assert!(index_path.exists(), "audio-index.json should be persisted");
+        let mut index_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        if let Some(copies) = index_json
+            .get_mut("copies")
+            .and_then(serde_json::Value::as_object_mut)
+            && let Some(second_copies) = copies.remove(&second.to_string())
+            && let Some(arr) = second_copies.as_array()
+        {
+            for copy in arr {
+                if let (Some(si), Some(rev), Some(ext)) = (
+                    copy.get("sourceItemId").and_then(|v| v.as_str()),
+                    copy.get("revision").and_then(|v| v.as_i64()),
+                    copy.get("extension").and_then(|v| v.as_str()),
+                ) {
+                    let path = scratch
+                        .data_dir("desk")
+                        .join("cache")
+                        .join("audio")
+                        .join(format!("{si}-{rev}.{ext}"));
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        std::fs::write(&index_path, serde_json::to_vec(&index_json).unwrap()).unwrap();
+
+        let desk = start_playing_with(&scratch, "desk", 1, None).await;
+        let desk_client = client(&scratch, "desk", &desk).await;
+
+        // Track 0 plays offline from cache with its persisted title.
+        desk_client
+            .call_raw("playback.resume", json!({"idempotencyKey": key()}))
+            .await
+            .unwrap();
+        let resumed = loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(
+            resumed.track.as_ref().and_then(|t| t.title.clone()),
+            first_title
+        );
+
+        // Jumping to uncached track 1 while the hub is silent pauses cleanly
+        // without marking track 1 as no_copy_reachable.
+        desk_client
+            .call_raw(
+                "playback.jump",
+                json!({"idempotencyKey": key(), "entryId": second_entry}),
+            )
+            .await
+            .unwrap();
+        loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Paused {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let window = desk_client
+            .call_raw("queue.window", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(window["entries"][1]["failedReason"], json!(null));
+        assert_eq!(window["currentIndex"], json!(1));
+
+        drop(desk_client);
+        desk.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let hub = Server::start_run(
+            HeldDir::take(scratch.data_dir("hub")).unwrap(),
+            Listen::on_port(0),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            Bounds::default(),
+            Run {
+                audio_pace: Some(Duration::from_secs(5)),
+                ..Run::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut hub_client = client(&scratch, "hub", &hub).await;
+        hub_client.create_library(key()).await.unwrap();
+        scan(&scratch, &mut hub_client).await;
+        let desk = start_playing_with(&scratch, "desk", 1, None).await;
+        let desk_client = client(&scratch, "desk", &desk).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        let listed = hub_client.list_open(&songs()).await.unwrap();
+        let Row::Song(song) = &listed.rows[0] else {
+            panic!("expected scanned song");
+        };
+        let first = song.appearance_id;
+
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key(),
+                source: PlaySource::Tracks { ids: vec![first] },
+                start: Some(0),
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .unwrap();
+
+        // While the hub pull is stalled, local controls must not wait on the player lock.
+        let started = std::time::Instant::now();
+        let state = desk_client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .unwrap();
+        assert_eq!(state.status, PlaybackStatus::Buffering);
+        desk_client
+            .call_raw("playback.pause", json!({"idempotencyKey": key()}))
+            .await
+            .unwrap();
+        desk_client
+            .call_raw(
+                "playback.set",
+                json!({"idempotencyKey": key(), "volume": 0.4}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "local playback controls blocked for {:?}",
+            started.elapsed()
+        );
+
+        drop(desk_client);
+        drop(hub_client);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let extra = scratch.0.0.join("music").join("Somebody Else");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
+        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        let opened = desk_client.list_open(&songs()).await.unwrap();
+        assert!(opened.rows.len() >= 2, "need at least two rows");
+        let Row::Song(first) = &opened.rows[0] else {
+            panic!("expected song row 0");
+        };
+        let Row::Song(second) = &opened.rows[1] else {
+            panic!("expected song row 1");
+        };
+        let first_id = first.appearance_id;
+        let second_id = second.appearance_id;
+
+        // Retire only row 0's source_item(s) on the hub so list.window returns Row::Gone at index 0.
+        {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+            let retired = db
+                .execute(
+                    "UPDATE source_item SET retired_at_ms = 1
+                     WHERE id IN (
+                         SELECT a.source_item_id FROM assignment a
+                         JOIN track_appearance ta ON ta.id = a.appearance_id
+                         WHERE ta.public_id = ?1
+                     )",
+                    [first_id.as_bytes()],
+                )
+                .unwrap();
+            assert!(retired > 0);
+        }
+
+        // Starting on the gone row returns NotFound ("that song is gone"), matching the hub.
+        let gone_err = desk_client
+            .call_raw(
+                "playback.play",
+                json!({
+                    "idempotencyKey": key(),
+                    "source": {"type": "view", "view": opened.view},
+                    "start": 0,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&gone_err), Some(ErrorCode::NotFound));
+
+        // Starting at index 1 shifts past the gone row and plays second_id at queue index 0.
+        desk_client
+            .call_raw(
+                "playback.play",
+                json!({
+                    "idempotencyKey": key(),
+                    "source": {"type": "view", "view": opened.view},
+                    "start": 1,
+                }),
+            )
+            .await
+            .unwrap();
+        let window = desk_client
+            .call_raw("queue.window", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(window["currentIndex"], json!(0));
+        assert_eq!(
+            window["entries"][0]["track"]["appearanceId"],
+            json!(second_id)
+        );
+
+        drop(desk_client);
+        drop(hub_client);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_failure_or_leaked_journal()
+ {
+    use ritornel_contract::Response;
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut controller, tone) = move_hub(&scratch).await;
+        let desk = start(&scratch, "desk").await;
+        let id = desk.server_id();
+        let c = client(&scratch, "desk", &desk).await;
+        join(&c, &invite(&hub, &controller).await).await.unwrap();
+        drop(c);
+        desk.stop().await.unwrap();
+        let (peer, mut requests) = scripted_peer(&scratch, &hub).await;
+        wait_for_player(&mut controller, id).await;
+
+        // Case 1: Load times out (peer drops the Load request without replying),
+        // but target actually loaded it. Hub's immediate probe learns Loaded and
+        // returns Done instead of reporting a false failure.
+        let state = move_track(&controller, tone).await;
+        let movement = json!({
+            "idempotencyKey": key(),
+            "entryId": state["entryId"],
+            "from": hub.server_id(),
+            "to": id,
+        });
+        let (moved, ()) = tokio::join!(controller.call_raw("playback.move", movement), async {
+            let load = requests.recv().await.unwrap();
+            assert_eq!(load.params.as_ref().unwrap()["step"], "load");
+            assert!(load.params.as_ref().unwrap()["snapshot"].is_object());
+            // Do not reply to Load; wait for the hub's immediate probe after STEP_WAIT.
+            let probe = requests.recv().await.unwrap();
+            assert_eq!(probe.params.as_ref().unwrap()["step"], "load");
+            assert!(probe.params.as_ref().unwrap()["snapshot"].is_null());
+            peer.respond(Response {
+                id: Some(probe.id),
+                outcome: Ok(json!({"step": "loaded"})),
+            })
+            .unwrap();
+        });
+        assert_eq!(moved.unwrap()["status"], "done");
+        wait_empty(&controller).await;
+
+        // Case 2: Load times out and target did NOT load it. Hub's immediate probe
+        // fences the attempt (NotLoaded), forgets the journal, and returns Unavailable.
+        let state2 = move_track(&controller, tone).await;
+        let movement2 = json!({
+            "idempotencyKey": key(),
+            "entryId": state2["entryId"],
+            "from": hub.server_id(),
+            "to": id,
+        });
+        let (failed, ()) = tokio::join!(controller.call_raw("playback.move", movement2), async {
+            let load = requests.recv().await.unwrap();
+            assert_eq!(load.params.as_ref().unwrap()["step"], "load");
+            assert!(load.params.as_ref().unwrap()["snapshot"].is_object());
+            let probe = requests.recv().await.unwrap();
+            assert_eq!(probe.params.as_ref().unwrap()["step"], "load");
+            assert!(probe.params.as_ref().unwrap()["snapshot"].is_null());
+            peer.respond(Response {
+                id: Some(probe.id),
+                outcome: Ok(json!({"step": "notLoaded"})),
+            })
+            .unwrap();
+        });
+        assert_eq!(code(&failed.unwrap_err()), Some(ErrorCode::Unavailable));
+        let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
+        let leaked: i64 = db
+            .query_row(
+                "SELECT count(*) FROM server_setting WHERE key GLOB 'move.*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "probed NotLoaded must not leak a move journal");
+
+        drop(peer);
+        drop(controller);
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut controller, tone) = move_hub(&scratch).await;
+        let desk = start_playing_with(&scratch, "desk", 1, None).await;
+        let d = client(&scratch, "desk", &desk).await;
+        join(&d, &invite(&hub, &controller).await).await.unwrap();
+        wait_for_player(&mut controller, desk.server_id()).await;
+
+        let state = move_track(&controller, tone).await;
+        // Inject a stale move journal (older than STALE_MOVE_AGE_MS) pointing
+        // from hub to an offline/missing player so a naive hub would stay wedged
+        // returning Busy forever.
+        let stale_key = key();
+        let ghost = key();
+        let stale_move = ritornel_contract::PlaybackMoveParams {
+            idempotency_key: stale_key,
+            from: hub.server_id(),
+            to: ghost,
+            entry_id: key(),
+        };
+        let stale_journal = ritornel_engine::playback::PendingMove {
+            movement: stale_move,
+            attempt: key(),
+            created_at_ms: 1_000,
+        };
+        {
+            #[derive(Debug)]
+            struct OldClock(i64);
+            impl ritornel_engine::Clock for OldClock {
+                fn now_ms(&self) -> i64 {
+                    self.0
+                }
+            }
+            let old_clock = Arc::new(OldClock(1_000));
+            let store = ritornel_engine::ServerStore::open(
+                &scratch.data_dir("hub").join("server.db"),
+                old_clock,
+                Arc::new(OsEntropy),
+            )
+            .unwrap();
+            let fp = ritornel_engine::Fingerprint::of(
+                "playback.move",
+                &serde_json::to_vec(&stale_move).unwrap(),
+            );
+            store
+                .begin_move(ritornel_engine::Command {
+                    id: stale_key,
+                    fingerprint: fp,
+                })
+                .unwrap();
+            store.expect_load(stale_journal).unwrap();
+        }
+
+        // A new move from hub to desk clears the stale journal and succeeds.
+        let fresh = json!({
+            "idempotencyKey": key(),
+            "entryId": state["entryId"],
+            "from": hub.server_id(),
+            "to": desk.server_id(),
+        });
+        let receipt = controller.call_raw("playback.move", fresh).await.unwrap();
+        assert_eq!(receipt["status"], "done");
+        wait_empty(&controller).await;
+
+        let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM server_setting WHERE key = ?1",
+                [format!("move.{stale_key}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "stale move journal should have been cleared");
+
+        drop(d);
+        drop(controller);
         desk.stop().await.unwrap();
         hub.stop().await.unwrap();
     })

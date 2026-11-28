@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 pub struct PendingMove {
     pub movement: PlaybackMoveParams,
     pub attempt: Id,
+    /// When the load attempt was journaled, as Unix milliseconds. Zero for
+    /// journals recorded before this field existed, in which case
+    /// [`ServerStore::pending_moves`] falls back to `command_receipt.created_at_ms`.
+    #[serde(default)]
+    pub created_at_ms: i64,
 }
 
 impl ServerStore {
@@ -39,8 +44,11 @@ impl ServerStore {
 
     /// Remember whom to check before sending load. A lost answer is resolved
     /// by asking for its receipt, without replaying audio on either player.
-    pub fn expect_load(&self, pending: PendingMove) -> Result<(), Error> {
-        self.transact(move |tx, _, _| {
+    pub fn expect_load(&self, mut pending: PendingMove) -> Result<(), Error> {
+        self.transact(move |tx, now, _| {
+            if pending.created_at_ms == 0 {
+                pending.created_at_ms = now;
+            }
             tx.execute(
                 "INSERT INTO server_setting(key,value_json) VALUES (?1,?2)",
                 (
@@ -72,13 +80,29 @@ impl ServerStore {
     }
 
     pub fn pending_moves(&self) -> Result<Vec<PendingMove>, Error> {
+        use rusqlite::OptionalExtension;
         self.read(|db| {
             let mut q = db.prepare(
                 "SELECT value_json FROM server_setting WHERE key GLOB 'move.*' ORDER BY key",
             )?;
-            q.query_map([], |r| r.get::<_, String>(0))?
-                .map(|row| Ok(serde_json::from_str(&row?)?))
-                .collect()
+            let mut moves = Vec::new();
+            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                let mut pending: PendingMove = serde_json::from_str(&row?)?;
+                if pending.created_at_ms == 0
+                    && let Some(created) = db
+                        .query_row(
+                            "SELECT created_at_ms FROM command_receipt
+                             WHERE command_id = ?1 AND method = 'playback.move'",
+                            [pending.movement.idempotency_key.as_bytes()],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?
+                {
+                    pending.created_at_ms = created;
+                }
+                moves.push(pending);
+            }
+            Ok(moves)
         })
     }
 
