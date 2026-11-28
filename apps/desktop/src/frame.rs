@@ -280,7 +280,7 @@ pub(crate) fn title_bar(
                         .items_center()
                         .justify_center()
                         .text_color(theme::dim())
-                        .when(!can_go_back, |back| back.opacity(0.35))
+                        .when(!can_go_back, |back| back.opacity(theme::DISABLED))
                         .when(can_go_back, |back| {
                             back.hover(theme::hovered).active(theme::pressed)
                         })
@@ -358,15 +358,12 @@ fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> im
             // Over the page, as the search's results are, under the name
             // and ending where it ends.
             gpui::deferred(
-                div()
+                theme::card(12.)
                     .absolute()
                     .top(px(24.))
                     .right_0()
                     .w(px(300.))
                     .p(px(12.))
-                    .rounded(px(12.))
-                    .bg(theme::raised())
-                    .shadow(crate::search::shadow())
                     .whitespace_normal()
                     .text_size(px(13.))
                     .line_height(px(18.))

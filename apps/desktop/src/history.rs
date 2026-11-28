@@ -141,9 +141,13 @@ impl HistoryPage {
         let followed = cx.subscribe(
             link,
             |page: &mut Self, _, event: &LinkEvent, cx| match event {
-                // A library made since it connected can now be read.
+                // A library made since it connected can now be read. A new
+                // session, or one whose server has restored its library,
+                // may count from below the revision last read: what it
+                // says next is heard until the page is read again.
                 LinkEvent::Connected(net) | LinkEvent::Restated(net) => {
                     page.net = Some(Arc::clone(net));
+                    page.revision = 0;
                     if page.freshness.heard(false).is_some() {
                         page.load(cx);
                     }
@@ -750,14 +754,7 @@ impl Render for HistoryPage {
             .items_baseline()
             .gap(px(14.))
             .h(px(42.))
-            .child(crate::tracked::tracked(
-                "History",
-                30.,
-                42.,
-                FontWeight::BOLD,
-                theme::ink(),
-                -0.022,
-            ))
+            .child(crate::controls::page_title("History"))
             .when(years > 0, |heading| {
                 // The tracked name has no text baseline for the row to align
                 // by, so what stands beside it is set on the name's by hand.
@@ -912,5 +909,41 @@ impl Render for HistoryPage {
             .overflow_hidden()
             .on_scroll(cx.listener(Self::on_scroll))
             .child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ritornel_contract::LibraryEvent;
+
+    use super::*;
+
+    #[gpui::test]
+    fn a_new_session_hears_plays_counted_from_below_the_revision_last_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::places::tests::{Answers, hub};
+
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        // Read in a session whose library had counted far.
+        page.update(cx, |page, _| page.revision = 50);
+        // The next session's library, restored from a backup, counts from lower down.
+        let (net, _) = hub(Vec::new(), Answers::default());
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        let plays = LibraryEvent {
+            library_revision: 3,
+            changed: vec![LibraryChange::Stats],
+        };
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(plays)));
+        });
+        page.read_with(cx, |page, _| {
+            assert!(
+                page.quiet.is_some(),
+                "the plays are heard, to be read once they settle"
+            );
+        });
     }
 }

@@ -617,7 +617,7 @@ impl SearchBox {
         if risen < 1. {
             window.request_animation_frame();
         }
-        let mut card = div()
+        let mut card = theme::card(14.)
             .id("search-results")
             .absolute()
             // 46 below the window's top and 16 in from its right, as the
@@ -628,12 +628,9 @@ impl SearchBox {
             .max_h(px(620f32.min(height - 140.)))
             .overflow_y_scroll()
             .p(px(6.))
-            .rounded(px(14.))
-            .bg(theme::raised())
             .text_size(px(14.))
             .text_color(theme::ink())
             .opacity(risen)
-            .shadow(shadow())
             // A press in the list leaves the keys in the field.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
@@ -819,23 +816,6 @@ fn empty(text: &'static str) -> gpui::Div {
         .py(px(14.))
         .text_color(theme::dim())
         .child(text)
-}
-
-/// The dropdown card shadow, in each palette.
-pub(crate) fn shadow() -> Vec<BoxShadow> {
-    if theme::dark() {
-        vec![
-            theme::css_shadow(14., 40., gpui::rgba(0x00000073)),
-            BoxShadow::new(px(0.), px(0.), Hsla::from(gpui::rgba(0xffffff12)))
-                .spread_radius(px(1.)),
-        ]
-    } else {
-        vec![
-            theme::css_shadow(12., 34., gpui::rgba(0x1c223029)),
-            BoxShadow::new(px(0.), px(0.), Hsla::from(gpui::rgba(0x1c223012)))
-                .spread_radius(px(1.)),
-        ]
-    }
 }
 
 impl Render for SearchBox {

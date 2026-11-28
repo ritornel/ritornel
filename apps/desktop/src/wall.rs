@@ -918,7 +918,7 @@ impl Wall {
                         wall.jump(start);
                         cx.notify();
                     })),
-                None => button.opacity(0.35),
+                None => button.opacity(theme::DISABLED),
             }
         });
         let panel = div()
@@ -928,7 +928,7 @@ impl Wall {
             .p(px(10.))
             .rounded(px(14.))
             .bg(theme::raised())
-            .shadow(vec![theme::css_shadow(14., 40., gpui::rgba(0x00000073))])
+            .shadow(vec![theme::drop_shadow()])
             .border_1()
             .border_color(theme::line())
             .flex()
@@ -1059,7 +1059,7 @@ impl Wall {
             .py(px(9.))
             .rounded_full()
             .bg(theme::raised())
-            .shadow(vec![theme::css_shadow(14., 40., gpui::rgba(0x00000073))])
+            .shadow(vec![theme::drop_shadow()])
             .border_1()
             .border_color(theme::line())
             .flex()
@@ -2521,14 +2521,7 @@ fn name_row(gutter: f32, right: f32, y: f32, count: Option<String>) -> impl Into
         .items_baseline()
         .gap(px(14.))
         .h(px(42.))
-        .child(crate::tracked::tracked(
-            "Library",
-            30.,
-            42.,
-            FontWeight::BOLD,
-            theme::ink(),
-            -0.022,
-        ))
+        .child(crate::controls::page_title("Library"))
         .children(count.map(|count| {
             // The tracked name has no text baseline for the row to align
             // the count by, so the count is set on the name's by hand.
@@ -2663,30 +2656,6 @@ impl Wall {
     /// under it, which wall at the left and the order at the right, scrolling
     /// away with the wall.
     fn header(&self, gutter: f32, right: f32, y: f32, cx: &mut Context<Self>) -> AnyElement {
-        let segment = |kind: WallKind, label: &'static str, on: bool, cx: &mut Context<Self>| {
-            let base = div()
-                .id(label)
-                .flex()
-                .items_center()
-                .h(px(28.))
-                .px(px(13.))
-                .rounded(px(8.))
-                .whitespace_nowrap()
-                .on_click(cx.listener(move |wall, _, _, cx| wall.choose(kind, None, cx)));
-            if on {
-                base.bg(theme::raised())
-                    .text_color(theme::ink())
-                    .font_weight(FontWeight(600.))
-                    .shadow(vec![theme::css_shadow(1., 3., gpui::rgba(0x00000024))])
-                    .child(label)
-            } else {
-                base.text_color(theme::dim())
-                    .font_weight(FontWeight(500.))
-                    .hover(theme::hovered_ink)
-                    .active(theme::pressed)
-                    .child(label)
-            }
-        };
         let count = (self.view.is_some() && self.total > 0).then(|| self.kind.count(self.total));
         let choices = orders(self.kind);
         let order = self.order;
@@ -2700,23 +2669,13 @@ impl Wall {
                 .text_color(theme::dim())
                 .child("Sort by")
                 .child(
-                    // A native pop-up menu as wide as its longest order,
-                    // "Recently added".
-                    div()
-                        .id("sort")
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .w(px(141.))
-                        .h(px(30.))
-                        .pl(px(12.))
-                        .rounded(px(8.))
-                        .bg(theme::fill())
-                        .hover(theme::hovered_on_fill)
-                        .active(theme::pressed)
-                        .text_color(theme::ink())
-                        .font_weight(FontWeight(600.))
-                        .on_click(cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
+                    // As wide as its longest order, "Recently added". The
+                    // menu is the system's.
+                    crate::controls::pop_up(
+                        "sort",
+                        order.label,
+                        141.,
+                        cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
                             let window = window.window_handle();
                             let at = event.position();
                             let checked = choices.iter().position(|each| *each == order);
@@ -2733,19 +2692,13 @@ impl Wall {
                                 }
                             })
                             .detach();
-                        }))
-                        .child(order.label)
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(9.))
-                                .top(px(8.))
-                                // In the accent, as the system's pop-ups
-                                // have theirs.
-                                .child(crate::icons::icon("chevron", 14., theme::acc())),
-                        ),
+                        }),
+                    ),
                 )
         });
+        const KINDS: [(WallKind, &str); 2] =
+            [(WallKind::Artists, "Artists"), (WallKind::Albums, "Albums")];
+        let kinds = KINDS.map(|(kind, label)| (label, self.kind == kind));
         div()
             .absolute()
             .left(px(gutter))
@@ -2766,26 +2719,16 @@ impl Wall {
                     .items_center()
                     .gap(px(22.))
                     .h(px(52.))
-                    .child(
-                        div()
-                            .flex()
-                            .p(px(2.))
-                            .rounded(px(10.))
-                            .bg(theme::fill())
-                            .text_size(px(13.))
-                            .child(segment(
-                                WallKind::Artists,
-                                "Artists",
-                                self.kind == WallKind::Artists,
-                                cx,
-                            ))
-                            .child(segment(
-                                WallKind::Albums,
-                                "Albums",
-                                self.kind == WallKind::Albums,
-                                cx,
-                            )),
-                    )
+                    .child(crate::controls::segmented(
+                        "wall-kind",
+                        &kinds,
+                        cx,
+                        |wall: &mut Self, at, cx| {
+                            if let Some(&(kind, _)) = KINDS.get(at) {
+                                wall.choose(kind, None, cx);
+                            }
+                        },
+                    ))
                     .child(div().flex_1())
                     .children(sort),
             )

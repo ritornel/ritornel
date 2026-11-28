@@ -486,14 +486,11 @@ impl Popup {
             .map(|(row, item)| Self::row(depth, row, item, lit == Some(row), ticks, cx));
         let drawn = Rc::clone(&self.drawn);
         let tall = f32::from(window.viewport_size().height) - 16.;
-        div()
+        theme::card(10.)
             .relative()
             .occlude()
             .min_w(px(180.))
             .max_w(px(420.))
-            .rounded(px(10.))
-            .bg(theme::raised())
-            .shadow(crate::search::shadow())
             .child(
                 div()
                     .id(("menu-level", depth))
@@ -561,7 +558,7 @@ impl Popup {
             .gap(px(6.))
             .whitespace_nowrap()
             .when(lit && enabled, |row| row.bg(theme::fill2()))
-            .when(!enabled, |row| row.opacity(0.4))
+            .when(!enabled, |row| row.opacity(theme::DISABLED))
             .when(enabled, |element| {
                 element
                     .on_mouse_move(cx.listener(move |popup, _, _, cx| popup.hover(depth, row, cx)))
