@@ -143,22 +143,25 @@ impl Core {
     }
 
     /// Queues a rescan of a root, unless one that will see changes made at
-    /// `changed_ms` is queued or running already: a queued one will, and a
-    /// running one will if it started after them.
+    /// `changed_mono_ms` is queued or running already: a queued one will,
+    /// and a running one will if it was claimed after them, by the monotonic
+    /// clock. One not known to have been may have passed them over.
     pub(crate) fn auto_scan(
         &self,
         root: &str,
         source: Id,
         trigger: AutoTrigger,
-        changed_ms: Option<i64>,
+        changed_mono_ms: Option<i64>,
     ) -> Rescan {
         self.with_stores(|stores| {
             match stores.server().active_job("scan", root) {
                 Ok(Some(job)) => {
                     let sees = job.state == JobState::Queued
                         || job.state == JobState::Running
-                            && changed_ms.is_none_or(|changed| {
-                                job.started_at_ms.is_some_and(|started| started > changed)
+                            && changed_mono_ms.is_none_or(|changed| {
+                                self.watching().is_some_and(|watching| {
+                                    watching.claimed_after(job.public_id, changed)
+                                })
                             });
                     return if sees { Rescan::Joined } else { Rescan::Busy };
                 }

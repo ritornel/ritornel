@@ -50,15 +50,16 @@ const IDLE: Duration = Duration::from_secs(60);
 /// folder is rescanned instead.
 pub(crate) const SIGNALS: usize = 4096;
 
-/// A moment, by two clocks. The wall clock's time is what the status shows
-/// and what jobs are stamped with. The monotonic one never runs back, as
-/// the wall clock does when it is set, so it is what a folder's changes
-/// settle by: a clock set back never holds a rescan up.
+/// A moment, by two clocks. The wall clock's time is what the status shows.
+/// The monotonic one never runs back, as the wall clock does when it is
+/// set, so it is what a folder's changes settle by, and what says whether a
+/// running scan began after them: a clock set back never holds a rescan up,
+/// nor passes a change over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Now {
     /// Unix milliseconds.
     pub(crate) wall_ms: i64,
-    /// Milliseconds since the watching thread began.
+    /// Milliseconds since this run was told how it watches.
     pub(crate) mono_ms: i64,
 }
 
@@ -281,10 +282,9 @@ struct Watched {
     real: PathBuf,
     state: WatchState,
     detail: Option<String>,
-    /// The first and the last change not yet taken in, by the wall clock
-    /// and by the monotonic one, and what the first was.
+    /// The first change not yet taken in, by the wall clock, for the status;
+    /// the first and the last by the monotonic one; and what the first was.
     first_ms: Option<i64>,
-    last_ms: Option<i64>,
     first_mono_ms: Option<i64>,
     last_mono_ms: Option<i64>,
     trigger: AutoTrigger,
@@ -378,13 +378,12 @@ impl Watched {
             self.trigger = trigger;
         }
         self.first_ms.get_or_insert(now.wall_ms);
-        self.last_ms = Some(now.wall_ms);
         self.first_mono_ms.get_or_insert(now.mono_ms);
         self.last_mono_ms = Some(now.mono_ms);
     }
 
     fn clear(&mut self) {
-        (self.first_ms, self.last_ms, self.busy) = (None, None, false);
+        (self.first_ms, self.busy) = (None, false);
         (self.first_mono_ms, self.last_mono_ms) = (None, None);
     }
 
@@ -559,7 +558,6 @@ impl Watch {
                         state: WatchState::Offline,
                         detail: None,
                         first_ms: None,
-                        last_ms: None,
                         first_mono_ms: None,
                         last_mono_ms: None,
                         trigger: AutoTrigger::Change,
@@ -825,7 +823,7 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
         let (folder, trigger) = (watched.folder.clone(), watched.trigger);
         let name = &folder.name;
         match folder.source {
-            Some(source) => match core.auto_scan(name, source, trigger, watched.last_ms) {
+            Some(source) => match core.auto_scan(name, source, trigger, watched.last_mono_ms) {
                 Rescan::Busy => watched.busy = true,
                 Rescan::Failed(why) => {
                     // The timer tries again.
@@ -904,6 +902,11 @@ pub(crate) struct Watching {
     signals: Signals,
     receiver: Mutex<Option<Receiver<Signal>>>,
     shown: Mutex<(Option<String>, Vec<Shown>)>,
+    /// What this run's monotonic times are counted from.
+    began: Instant,
+    /// The last scan claimed, and when, by the monotonic clock: before its
+    /// walk. One worker runs scans, one at a time.
+    claimed: Mutex<Option<(Id, i64)>>,
 }
 
 impl Watching {
@@ -914,7 +917,29 @@ impl Watching {
             signals,
             receiver: Mutex::new(Some(receiver)),
             shown: Mutex::new((None, Vec::new())),
+            began: Instant::now(),
+            claimed: Mutex::new(None),
         }
+    }
+
+    /// The monotonic clock's time, in milliseconds.
+    pub(crate) fn mono_ms(&self) -> i64 {
+        ms(self.began.elapsed())
+    }
+
+    /// Takes in that the job `scan` was claimed at `mono_ms`, and has yet to
+    /// walk its folder.
+    pub(crate) fn scan_claimed(&self, scan: Id, mono_ms: i64) {
+        *self.claimed.lock().unwrap_or_else(PoisonError::into_inner) = Some((scan, mono_ms));
+    }
+
+    /// Whether the running job `scan` is known to have been claimed after
+    /// `mono_ms`, and so to see what changed by then.
+    pub(crate) fn claimed_after(&self, scan: Id, mono_ms: i64) -> bool {
+        self.claimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|(job, at)| job == scan && at > mono_ms)
     }
 
     pub(crate) fn run(&self) -> &WatchRun {
@@ -1074,10 +1099,9 @@ fn watch(core: &Core, lines: &Lines, stop: &AtomicBool) {
     // The folders are read again when woken, and at least every minute.
     let mut look = true;
     let mut looked_ms = i64::MIN;
-    let began = Instant::now();
     let now = || Now {
         wall_ms: core.now_ms(),
-        mono_ms: ms(began.elapsed()),
+        mono_ms: watching.mono_ms(),
     };
     loop {
         if stop.load(Ordering::SeqCst) {

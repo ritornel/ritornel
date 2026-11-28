@@ -313,6 +313,19 @@ impl Rig {
             .collect()
     }
 
+    /// Claims the queued scan, as the worker does before it walks.
+    fn claim(&self, boot: Id) -> ritornel_engine::Job {
+        let job = self
+            .core
+            .with_stores(|stores| stores.server().claim_job(boot).unwrap().unwrap())
+            .unwrap();
+        self.core
+            .watching()
+            .unwrap()
+            .scan_claimed(job.public_id, self.now().mono_ms);
+        job
+    }
+
     fn status(&self) -> Value {
         self.call("server.status", json!({}))["watch"].clone()
     }
@@ -504,9 +517,7 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     rig.changed(&[rig.music().join("Tin Weather/01.flac")]);
     scan(&mut rig);
     rig.at(T0 + 31 * SECOND);
-    rig.core
-        .with_stores(|stores| stores.server().claim_job(boot).unwrap())
-        .unwrap();
+    rig.claim(boot);
     rig.at(T0 + 40 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 3);
@@ -528,9 +539,7 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     // have a scan of their own.
     rig.at(T0 + 50 * SECOND);
     scan(&mut rig);
-    rig.core
-        .with_stores(|stores| stores.server().claim_job(boot).unwrap())
-        .unwrap();
+    rig.claim(boot);
     rig.at(T0 + 51 * SECOND);
     rig.changed(&[rig.music().join("Tin Weather/01.flac")]);
     rig.at(T0 + 60 * SECOND);
@@ -555,6 +564,38 @@ fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     let jobs = rig.jobs();
     assert_eq!(jobs.len(), 5);
     assert_eq!(jobs[4].state, JobState::Queued);
+}
+
+#[test]
+fn a_change_after_a_running_scan_began_is_not_passed_over_when_the_clock_goes_back() {
+    let mut rig = Rig::new();
+    rig.at(T0 + 10 * SECOND);
+    let mut params = rig.key();
+    params["sourceId"] = json!(rig.source);
+    rig.call("scan.start", params);
+    let running = rig.claim(Id::from_bytes([0xb1; 16]));
+    // The scan has walked the folder when the wall clock goes back a
+    // little, and a file changes: by the wall clock, before the scan began.
+    rig.set_back(3 * SECOND);
+    rig.at(rig.now().wall_ms + SECOND);
+    rig.put("Tin Weather/03.flac", "g2.flac");
+    rig.changed(&[rig.music().join("Tin Weather/03.flac")]);
+    assert!(rig.now().wall_ms < running.started_at_ms.unwrap());
+    rig.at(rig.now().wall_ms + 5 * SECOND);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2, "the change waits for the scan to end");
+    rig.core
+        .with_stores(|stores| {
+            stores
+                .server()
+                .finish_job(running.id, JobState::Succeeded, None)
+                .unwrap();
+        })
+        .unwrap();
+    rig.look();
+    assert_eq!(rig.jobs().len(), 3, "and then has a scan of its own");
+    rig.run_jobs();
+    assert_eq!(rig.last_scan().new, 1);
 }
 
 #[test]
