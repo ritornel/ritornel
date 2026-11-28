@@ -272,13 +272,10 @@ struct HoverCard {
 
 impl Render for HoverCard {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        theme::card(10.)
             .max_w(px(300.))
             .px(px(10.))
             .py(px(8.))
-            .rounded(px(10.))
-            .bg(theme::raised())
-            .shadow(crate::search::shadow())
             .text_size(px(12.5))
             .line_height(px(17.))
             .child(
@@ -513,7 +510,7 @@ impl Speaker {
             .py(px(5.))
             .px(px(THUMB_HELD / 2.))
             .relative()
-            .when(dimmed, |slider| slider.opacity(0.4))
+            .when(dimmed, |slider| slider.opacity(theme::DISABLED))
             .child(
                 div()
                     .relative()
@@ -645,7 +642,8 @@ impl Speaker {
                     _ => theme::fill(),
                 };
                 // What cannot be chosen fades, but its trouble is said whole.
-                let faded = |part: gpui::Div| part.when(!choosable, |part| part.opacity(0.45));
+                let faded =
+                    |part: gpui::Div| part.when(!choosable, |part| part.opacity(theme::DISABLED));
                 div()
                     .id(SharedString::from(format!("place-{id}")))
                     .h(px(46.))
@@ -741,7 +739,7 @@ impl Speaker {
             .max(4. * 48.);
         Some(
             gpui::deferred(
-                div()
+                theme::card(12.)
                     .id("picker")
                     // What is under the card takes no pointer while it is open.
                     .occlude()
@@ -751,9 +749,6 @@ impl Speaker {
                     .w(px(PICKER))
                     .p(px(6.))
                     .max_h(px(tallest))
-                    .rounded(px(12.))
-                    .bg(theme::raised())
-                    .shadow(crate::search::shadow())
                     .flex()
                     .flex_col()
                     // A click outside closes it; one on the speaker icon is
@@ -897,10 +892,7 @@ impl Render for Speaker {
                 if shown.tint > 0. {
                     button.bg(theme::fill2())
                 } else {
-                    button.bg(gpui::Rgba {
-                        a: 0.16,
-                        ..theme::acc()
-                    })
+                    button.bg(theme::lit())
                 }
             })
             .active(theme::pressed)
@@ -926,7 +918,7 @@ impl Render for Speaker {
                 .flex_none()
                 .flex()
                 .items_center()
-                .when(dimmed, |button| button.opacity(0.4))
+                .when(dimmed, |button| button.opacity(theme::DISABLED))
                 .child(
                     icon(
                         match waves(volume) {

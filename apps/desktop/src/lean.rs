@@ -381,6 +381,14 @@ struct Picture {
     since: Option<Instant>,
 }
 
+impl Picture {
+    /// Whether it lacks what a read that worked would have given it: its
+    /// ground, or the cover of a record that has one.
+    fn lacks(&self, art: Option<Id>) -> bool {
+        self.ground.is_none() || art.is_some() && self.large.is_none()
+    }
+}
+
 /// What the server said of a track, or `None` for nothing, which is said plainly.
 struct Read {
     appearance: Id,
@@ -463,6 +471,9 @@ pub(crate) struct LeanBack {
     shown_edge: Option<f32>,
     /// How each fact was set, by what it says and how wide it was set.
     sets: HashMap<(String, u32, u32), Set>,
+    /// Whether the picture shown is read again where it is missing, as
+    /// once a session begins: a cover that failed to come is asked for again.
+    picture_again: bool,
     /// What plays next.
     next: Option<QueueEntry>,
     watched: (Option<Id>, u64, bool),
@@ -487,10 +498,20 @@ impl LeanBack {
                         lean.read_facts(appearance, cx);
                     }
                     lean.read_next(cx);
+                    lean.read_pictures_again(cx);
                 }
                 LinkEvent::Away => lean.net = None,
-                // The same session: nothing it read has changed.
-                LinkEvent::Restated(net) => lean.net = Some(Arc::clone(net)),
+                // The same session, saying something new of itself, such
+                // as a library made or restored since: facts that could not
+                // be read, or that may have changed with it, are read again.
+                LinkEvent::Restated(net) => {
+                    lean.net = Some(Arc::clone(net));
+                    if let Some(appearance) = lean.appearance {
+                        lean.read_facts(appearance, cx);
+                    }
+                    lean.read_next(cx);
+                    lean.read_pictures_again(cx);
+                }
                 LinkEvent::Server(Event::Library(event)) => {
                     if let Some(appearance) = lean.appearance
                         && lean
@@ -539,6 +560,7 @@ impl LeanBack {
             glide: None,
             shown_edge: None,
             sets: HashMap::new(),
+            picture_again: false,
             next: None,
             watched: (None, u64::MAX, false),
             reading_next: None,
@@ -621,6 +643,12 @@ impl LeanBack {
             }
             self.read_facts(track.appearance_id, cx);
         }
+        cx.notify();
+    }
+
+    /// Asks for what the picture shown lacks, at its next drawing.
+    fn read_pictures_again(&mut self, cx: &mut Context<Self>) {
+        self.picture_again = true;
         cx.notify();
     }
 
@@ -793,9 +821,13 @@ impl LeanBack {
                 .unwrap_or(""),
             track.artist.as_deref().unwrap_or("")
         );
+        // Read again once, after a session begins: a picture shown without
+        // its cover or its ground is read again into its place.
+        let again = std::mem::take(&mut self.picture_again);
         // The ground, toned for this palette, for the record shown.
         if let Some(top) = self.pictures.last()
             && top.key == key
+            && !(again && top.lacks(track.art_id))
         {
             if top.ground.as_ref().is_some_and(|(_, toned)| *toned != dark)
                 && self.retoning.is_none()
@@ -819,7 +851,7 @@ impl LeanBack {
             }
             return;
         }
-        if self.reading.as_ref().is_some_and(|(at, _, _)| *at == key) {
+        if !again && self.reading.as_ref().is_some_and(|(at, _, _)| *at == key) {
             return;
         }
         let soft = theme::soft(&name);
@@ -1951,6 +1983,77 @@ impl Render for LeanBack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_without_its_ground_or_its_records_cover_lacks_something() {
+        let soft = (Hsla::default(), Hsla::default());
+        let picture = |large: bool, ground: bool| Picture {
+            key: String::new(),
+            soft,
+            fill: None,
+            large: large.then(|| Arc::new(RenderImage::new(Vec::new()))),
+            ground: ground.then(|| (Arc::new(RenderImage::new(Vec::new())), true)),
+            since: None,
+        };
+        let art = Some(Id::from_bytes([7; 16]));
+        assert!(picture(false, false).lacks(art));
+        assert!(picture(true, false).lacks(art));
+        assert!(picture(false, true).lacks(art));
+        assert!(!picture(true, true).lacks(art));
+        // A record with no cover has only its soft colours, and lacks nothing more.
+        assert!(!picture(false, true).lacks(None));
+    }
+
+    #[gpui::test]
+    fn facts_are_read_again_and_pictures_asked_for_again_when_the_server_restates(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::places::tests::{Answers, hub, rig, until};
+
+        let rig = rig(cx, None);
+        let answers = Answers::default();
+        let (net, _) = hub(Vec::new(), answers.clone());
+        let net = Arc::new(net);
+        let lean = gpui::AppContext::new(cx, |cx| {
+            LeanBack::new(rig.link.clone(), rig.player.clone(), cx)
+        });
+        rig.link
+            .update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::clone(&net))));
+        // The first read fails: nothing is said of the song but its name.
+        let appearance = Id::from_bytes([8; 16]);
+        lean.update(cx, |lean, cx| {
+            lean.picture_again = false;
+            lean.appearance = Some(appearance);
+            lean.read_facts(appearance, cx);
+        });
+        until(cx, "read the facts", |cx| {
+            lean.read_with(cx, |lean, _| lean.read.is_some())
+        });
+        lean.read_with(cx, |lean, _| {
+            assert!(lean.read.as_ref().is_some_and(|read| read.facts.is_none()));
+        });
+
+        let history = ritornel_contract::TrackHistory {
+            facts: vec![found()],
+            library_revision: 5,
+        };
+        let history = serde_json::to_value(history)
+            .unwrap_or_else(|error| unreachable!("a history writes: {error}"));
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("history.track".to_owned(), Ok(history)));
+        rig.link
+            .update(cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::clone(&net))));
+        lean.read_with(cx, |lean, _| assert!(lean.picture_again));
+        until(cx, "read the facts again", |cx| {
+            lean.read_with(cx, |lean, _| {
+                lean.read
+                    .as_ref()
+                    .is_some_and(|read| read.facts == Some(vec![found()]))
+            })
+        });
+    }
 
     fn bare() -> TrackSummary {
         TrackSummary {

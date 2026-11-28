@@ -10,7 +10,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use gpui::{Hsla, Rgba, StyleRefinement, Styled, WindowAppearance, hsla, px, rgba};
+use gpui::{
+    BoxShadow, Div, Hsla, Rgba, StyleRefinement, Styled, WindowAppearance, div, hsla, px, rgba,
+};
 
 use crate::accent::{self, Look};
 
@@ -351,6 +353,11 @@ pub(crate) fn follow_accent(system: Option<Rgba>) -> bool {
 const PRESSED: f32 = 0.8;
 /// How much a control solid with the ink keeps of itself under the pointer.
 const SOLID_HOVER: f32 = 0.88;
+/// How much a control that cannot be used now keeps of itself, its ground
+/// and what is on it alike. It takes neither hover nor press.
+pub(crate) const DISABLED: f32 = 0.35;
+// Pressed, a control still reads as one that can be used.
+const _: () = assert!(DISABLED < PRESSED);
 // A press shows past a hover.
 const _: () = assert!(SOLID_HOVER > PRESSED);
 /// How far a cover rises under the pointer, in points.
@@ -682,9 +689,57 @@ pub(crate) fn css_shadow(y: f32, blur: f32, color: impl Into<gpui::Hsla>) -> gpu
     gpui::BoxShadow::new(gpui::px(0.), gpui::px(y), color.into()).blur_radius(gpui::px(blur / 2.))
 }
 
+/// What a raised surface casts below it, in each palette: for one edged
+/// with `line` of its own, as the wall's letters and its type-to-find are.
+pub(crate) fn drop_shadow() -> BoxShadow {
+    drop_shadow_in(dark())
+}
+
+fn drop_shadow_in(dark: bool) -> BoxShadow {
+    if dark {
+        css_shadow(14., 40., rgba(0x00000073))
+    } else {
+        css_shadow(12., 34., rgba(0x1c223029))
+    }
+}
+
+/// A raised surface's shadow: what it casts, and a hairline round it.
+pub(crate) fn shadow() -> Vec<BoxShadow> {
+    let edge = if dark() { 0xffffff12 } else { 0x1c223012 };
+    vec![
+        drop_shadow(),
+        BoxShadow::new(px(0.), px(0.), Hsla::from(rgba(edge))).spread_radius(px(1.)),
+    ]
+}
+
+/// A card raised over the page, as a popover, a menu or a hover card is:
+/// `raised`, with its corners at `radius` and the raised shadow.
+pub(crate) fn card(radius: f32) -> Div {
+    div().rounded(px(radius)).bg(raised()).shadow(shadow())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_light_palette_casts_its_own_shadow_and_a_raised_card_wears_it() {
+        let (dark, light) = (drop_shadow_in(true), drop_shadow_in(false));
+        assert_ne!(
+            dark.color, light.color,
+            "the light palette's is not the dark's"
+        );
+        assert!(
+            light.color.a < dark.color.a,
+            "a light window's shadow is the softer"
+        );
+        let shadow = shadow();
+        assert_eq!(shadow.len(), 2);
+        assert_eq!(
+            shadow.first().map(|cast| cast.color),
+            Some(drop_shadow().color)
+        );
+    }
 
     #[test]
     fn a_pressed_control_s_words_still_show_on_the_palette_s_grounds() {

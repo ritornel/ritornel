@@ -133,14 +133,7 @@ pub(crate) fn not_built(tab: crate::stage::Tab, height: f32) -> AnyElement {
                 .absolute()
                 .top(px(20.))
                 .left(px(40.))
-                .child(crate::tracked::tracked(
-                    tab.label(),
-                    30.,
-                    42.,
-                    FontWeight::BOLD,
-                    theme::ink(),
-                    -0.022,
-                )),
+                .child(crate::controls::page_title(tab.label())),
         )
         .child(
             div()
