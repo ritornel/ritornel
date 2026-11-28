@@ -111,15 +111,16 @@ pub use imports::{
     TierJoins, is_track_uri,
 };
 pub use inspect::{
-    ColumnSchema, ConflictsReport, DbInspection, DbSummary, EntityProvenance, IndexSchema,
-    InspectConflictsParams, InspectDb, InspectEntityKind, InspectEntityParams, InspectOrder,
-    InspectPlayParams, InspectTableParams, InspectedAssignment, InspectedAudioAsset,
-    InspectedDelivery, InspectedIdentifierClaim, InspectedIdentityDecision,
-    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection, InspectedSourceItem,
-    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, LibraryRevisionsParams,
-    MAX_INSPECT_ROWS, MigrationSummary, PlayProvenance, QueueDepths, TableLayer, TableObjectKind,
-    TablePage, TableSchema,
+    ActiveOutputRuntime, AudioRuntime, ColumnSchema, ConflictsReport, DbInspection, DbSummary,
+    EntityProvenance, IndexSchema, InspectConflictsParams, InspectDb, InspectEntityKind,
+    InspectEntityParams, InspectOrder, InspectPlayParams, InspectRuntimeParams, InspectTableParams,
+    InspectedAssignment, InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim,
+    InspectedIdentityDecision, InspectedIdentityExclusion, InspectedIngestConflict,
+    InspectedMetadataClaim, InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection,
+    InspectedSourceItem, InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage,
+    LibraryRevisionsParams, LinkRuntime, MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary,
+    OutboxDepths, PlayProvenance, QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus,
+    TableLayer, TableObjectKind, TablePage, TableSchema,
 };
 pub use lastfm::{
     DeliveryCount, DoubtfulTrack, ImportSchedule, KeyParams, LastImport, LastfmReport,
@@ -165,11 +166,12 @@ pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
 pub use server::{
     AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason,
-    BackupStatus, ClientKind, Descriptor, DismissParams, Dismissed, FreeDisk, HelloParams,
-    LibraryStatus, Limits, MAX_CLIENT_TEXT, NONCE_PARAM, NoParams, PlayerInfo, PlayerSummary,
-    PlayersList, PresenceHello, PublicDescriptor, RecordProblem, RecordProblemKind, RecordStatus,
-    ServerInfo, ServerRole, ServerStatus, ServersList, Versions, WatchState, WatchStatus,
-    WatchedFolder, WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
+    BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams, Dismissed, FreeDisk,
+    HelloParams, LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM,
+    NoParams, PlayerInfo, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor,
+    RecordProblem, RecordProblemKind, RecordStatus, ServerInfo, ServerLogs, ServerLogsParams,
+    ServerRole, ServerStatus, ServersList, Versions, WatchState, WatchStatus, WatchedFolder,
+    WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
 };
 pub use settings::{
     LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, ServerSettings,

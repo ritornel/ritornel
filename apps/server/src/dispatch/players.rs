@@ -31,11 +31,23 @@ struct PeerPlayer {
     name: String,
     has_player: bool,
     since_ms: i64,
+    last_seen_at_ms: Option<i64>,
+    version: Option<String>,
+    audio_problem: Option<String>,
     newest_session: u64,
     #[cfg(feature = "lastfm")]
     sends_now_playing: bool,
     online: Option<Arc<Session>>,
     summary: Option<PlayerSummary>,
+}
+
+/// Fleet health snapshot for one linked satellite peer on a hub.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PeerHealth {
+    pub(super) reachable: bool,
+    pub(super) last_seen_at_ms: Option<i64>,
+    pub(super) version: Option<String>,
+    pub(super) audio_problem: Option<String>,
 }
 
 impl PeerPlayer {
@@ -47,11 +59,32 @@ impl PeerPlayer {
                 .is_some_and(|s| s.id() == session.id() && !s.is_closed())
     }
 
+    fn effective_audio_problem(&self) -> Option<String> {
+        self.summary
+            .as_ref()
+            .and_then(|s| s.output.as_ref())
+            .and_then(|o| o.problem.as_ref())
+            .map(|p| p.detail.clone())
+            .or_else(|| self.audio_problem.clone())
+    }
+
+    fn health(&self) -> PeerHealth {
+        PeerHealth {
+            reachable: self.online.is_some(),
+            last_seen_at_ms: self.last_seen_at_ms,
+            version: self.version.clone(),
+            audio_problem: self.effective_audio_problem(),
+        }
+    }
+
     fn away(name: String, has_player: bool, since_ms: i64) -> Self {
         Self {
             name,
             has_player,
             since_ms,
+            last_seen_at_ms: None,
+            version: None,
+            audio_problem: None,
             newest_session: 0,
             #[cfg(feature = "lastfm")]
             sends_now_playing: false,
@@ -133,6 +166,13 @@ fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
         .with_detail("sinceMs", since)
 }
 
+fn server_unreachable(name: &str, since: i64, problem: &str) -> RpcError {
+    RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
+        .with_detail("reason", "server_unreachable")
+        .with_detail("name", name.to_owned())
+        .with_detail("sinceMs", since)
+}
+
 fn online_player(
     peers: &BTreeMap<Id, PeerPlayer>,
     target: Id,
@@ -151,11 +191,61 @@ fn online_player(
     Ok((&peer.name, session))
 }
 
+fn online_satellite(
+    peers: &BTreeMap<Id, PeerPlayer>,
+    target: Id,
+) -> Result<(&str, &Arc<Session>), RpcError> {
+    let peer = peers.get(&target).ok_or_else(|| {
+        RpcError::new(ErrorCode::NotFound, "no such server is linked to this hub")
+            .with_detail("reason", "unknown_server")
+    })?;
+    let session = peer
+        .online
+        .as_ref()
+        .ok_or_else(|| server_unreachable(&peer.name, peer.since_ms, "cannot be reached"))?;
+    Ok((&peer.name, session))
+}
+
 impl Core {
     /// Refuse an absent target before doing library work. Sending the call
     /// checks the current presence session again after the resolution.
     pub(super) fn require_online_player(&self, target: Id) -> Result<(), RpcError> {
         online_player(&lock(&self.players.peers), target).map(|_| ())
+    }
+
+    pub(super) async fn call_satellite(
+        &self,
+        target: Id,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        let sent_at = self.clock.now_ms();
+        let (name, call) = {
+            let peers = lock(&self.players.peers);
+            let (name, session) = online_satellite(&peers, target)?;
+            let call = session
+                .queue_player_call(method, params)
+                .ok_or_else(|| server_unreachable(name, sent_at, "cannot be reached"))?;
+            (name.to_owned(), call)
+        };
+        call.answer_within(crate::bounds::PLAYER_CALL_WAIT)
+            .await
+            .unwrap_or_else(|| {
+                let peers = lock(&self.players.peers);
+                if let Some(away) = peers.get(&target).filter(|p| p.online.is_none()) {
+                    Err(server_unreachable(
+                        &away.name,
+                        away.since_ms,
+                        "cannot be reached",
+                    ))
+                } else {
+                    Err(server_unreachable(
+                        &name,
+                        sent_at,
+                        "did not answer the call",
+                    ))
+                }
+            })
     }
 
     pub(super) async fn call_player(
@@ -200,20 +290,35 @@ impl Core {
         session: &Session,
         request: ritornel_contract::Request,
     ) -> ritornel_contract::Response {
-        let outcome = if request.method == "link.handoff" {
-            super::run::<ritornel_contract::methods::LinkHandoff>(request.params, |p| {
-                self.local_handoff(p)
-            })
+        use ritornel_contract::methods::{InspectRuntime, LinkHandoff, Method, ServerLogsCall};
+        let has_field = |field: &str| {
+            request
+                .params
+                .as_ref()
+                .is_some_and(|p| p.get(field).is_some())
+        };
+        let outcome = if request.method == LinkHandoff::NAME {
+            super::run::<LinkHandoff>(request.params, |p| self.local_handoff(p))
+        } else if matches!(
+            request.method.as_str(),
+            InspectRuntime::NAME | ServerLogsCall::NAME
+        ) {
+            if has_field("serverId") {
+                Err(RpcError::new(
+                    ErrorCode::Invalid,
+                    "a forwarded call cannot name another server",
+                ))
+            } else if request.method == InspectRuntime::NAME {
+                super::run::<InspectRuntime>(request.params, |_| self.inspect_runtime())
+            } else {
+                super::run::<ServerLogsCall>(request.params, |p| self.server_logs(&p))
+            }
         } else if !is_player_method(&request.method) {
             Err(RpcError::new(
                 ErrorCode::Forbidden,
-                "the hub may only call this player and its queue",
+                "the hub may only call this player, its queue, or diagnostics",
             ))
-        } else if request
-            .params
-            .as_ref()
-            .is_some_and(|p| p.get("player").is_some())
-        {
+        } else if has_field("player") {
             Err(RpcError::new(
                 ErrorCode::Invalid,
                 "a forwarded call cannot name another player",
@@ -428,6 +533,12 @@ impl Core {
         p.newest_session = session.id();
         p.name = name;
         p.has_player = presence.has_player;
+        p.last_seen_at_ms = Some(now);
+        p.version = clean_optional_text(&hello.version);
+        p.audio_problem = presence
+            .audio_problem
+            .as_deref()
+            .and_then(clean_optional_text);
         p.summary = None;
         if !session.is_closed() {
             p.summary = presence.player.clone().map(clean);
@@ -458,6 +569,7 @@ impl Core {
             }
             p.since_ms = self.clock.now_ms();
             p.summary = None;
+            p.audio_problem = None;
             if p.has_player {
                 drop(peers);
                 self.publish(&Event::Players);
@@ -488,6 +600,56 @@ impl Core {
         // A move to or from it ends.
         self.moves.player_available();
         self.publish(&Event::Players);
+    }
+
+    pub(super) fn peer_hello(&self, peer: Id, name: &str, version: &str) {
+        let now = self.clock.now_ms();
+        let name = untrusted_name(name);
+        let version = clean_optional_text(version);
+        let mut peers = lock(&self.players.peers);
+        let p = peers
+            .entry(peer)
+            .or_insert_with(|| PeerPlayer::away(name.clone(), false, now));
+        p.last_seen_at_ms = Some(now);
+        if p.version != version {
+            p.version = version;
+        }
+    }
+
+    pub(super) fn peer_seen(&self, peer: Id) {
+        let now = self.clock.now_ms();
+        let mut peers = lock(&self.players.peers);
+        if let Some(p) = peers.get_mut(&peer) {
+            p.last_seen_at_ms = Some(now);
+        }
+    }
+
+    pub(super) fn peer_pinged(&self, peer: Id, session: &Session, audio_problem: Option<String>) {
+        let now = self.clock.now_ms();
+        let cleaned = audio_problem.as_deref().and_then(clean_optional_text);
+        let mut peers = lock(&self.players.peers);
+        if let Some(p) = peers.get_mut(&peer) {
+            p.last_seen_at_ms = Some(now);
+            if p.newest_session == session.id() && p.audio_problem != cleaned {
+                p.audio_problem = cleaned;
+            }
+        }
+    }
+
+    pub(super) fn peer_health(&self, peer: Id) -> PeerHealth {
+        lock(&self.players.peers)
+            .get(&peer)
+            .map_or_else(PeerHealth::default, PeerPlayer::health)
+    }
+
+    pub(super) fn local_output_problem(&self) -> Option<String> {
+        self.players
+            .local
+            .borrow()
+            .as_ref()
+            .and_then(|(_, summary)| summary.output.as_ref())
+            .and_then(|output| output.problem.as_ref())
+            .map(|problem| problem.detail.clone())
     }
 
     pub(super) fn player_renamed(&self, peer: Id, name: &str) {
@@ -529,6 +691,17 @@ fn stale() -> RpcError {
         ErrorCode::Unavailable,
         "this connection does not hold the player's presence",
     )
+}
+
+fn clean_optional_text(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn clean(mut summary: PlayerSummary) -> PlayerSummary {
@@ -578,6 +751,7 @@ mod tests {
                     output: None,
                     title: None,
                 }),
+                audio_problem: None,
             }),
         }
     }
@@ -782,6 +956,22 @@ mod tests {
             (
                 "playback.get",
                 json!({"player":core.server_id}),
+                ErrorCode::Invalid,
+            ),
+            (
+                "inspect.runtime",
+                json!({"serverId":null}),
+                ErrorCode::Invalid,
+            ),
+            (
+                "inspect.runtime",
+                json!({"serverId":core.server_id}),
+                ErrorCode::Invalid,
+            ),
+            ("server.logs", json!({"serverId":null}), ErrorCode::Invalid),
+            (
+                "server.logs",
+                json!({"serverId":core.server_id}),
                 ErrorCode::Invalid,
             ),
         ] {

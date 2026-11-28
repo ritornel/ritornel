@@ -19,17 +19,18 @@ use ritornel_contract::methods::{
     HistoryAlbums, HistoryArtist, HistoryArtists, HistoryExport, HistoryOnThisDay, HistoryRebuild,
     HistoryRecent, HistorySetZones, HistoryStreamCall, HistoryTrack, HistoryZones, IdentityDryRun,
     IdentityReview, ImportsApply, ImportsDryRun, ImportsGet, ImportsList, ImportsStage,
-    ImportsUndo, InspectConflicts, InspectDbCall, InspectEntity, InspectPlay, InspectTable,
-    JobsCancel, JobsGet, JobsList, LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish,
-    LastfmSignInStart, LastfmSignOut, LastfmStatusCall, LastfmSync, LibraryCreate,
-    LibraryRevisions, LibrarySearch, LibrarySetSettings, LibrarySetWatching, LibrarySettingsCall,
-    LibraryStats, LinkConfirm, LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing,
-    LinkRenew, LinkRotate, LinkStatusCall, LinkTracksCall, LinkUnlink, ListClose, ListLocate,
-    ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, Method, PlaybackGet, PlaybackJump,
-    PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSkip,
-    PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove, QueueWindow, RatingsSet,
-    RecordDismiss, ScanStart, ServerBackup, ServerHello, ServerSetSettings, ServerSettingsCall,
-    ServerStatus, ServersList, SourcesAdd, SourcesList, SourcesTracks, TracksGet,
+    ImportsUndo, InspectConflicts, InspectDbCall, InspectEntity, InspectPlay, InspectRuntime,
+    InspectTable, JobsCancel, JobsGet, JobsList, LastfmReportCall, LastfmSetScrobbling,
+    LastfmSignInFinish, LastfmSignInStart, LastfmSignOut, LastfmStatusCall, LastfmSync,
+    LibraryCreate, LibraryRevisions, LibrarySearch, LibrarySetSettings, LibrarySetWatching,
+    LibrarySettingsCall, LibraryStats, LinkConfirm, LinkCopiesCall, LinkInvite, LinkJoin,
+    LinkListen, LinkPing, LinkRenew, LinkRotate, LinkStatusCall, LinkTracksCall, LinkUnlink,
+    ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, Method,
+    PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
+    PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove,
+    QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup, ServerHello, ServerLogsCall,
+    ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, SourcesList,
+    SourcesTracks, TracksGet,
 };
 use ritornel_contract::{
     ART_SIZES, CONTRACT_VERSION, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams, Id,
@@ -144,6 +145,8 @@ impl Stores {
 #[derive(Debug)]
 pub(crate) struct Core {
     server_id: Id,
+    started_at_ms: i64,
+    started_at: std::time::Instant,
     players: players::Players,
     moves: handoff::Moves,
     schema_version: i64,
@@ -202,6 +205,8 @@ pub(crate) struct Core {
     job_events: Mutex<()>,
     /// The player, on a server with an audio output.
     player: Mutex<Option<ritornel_engine::playback::Player>>,
+    /// Since-boot audio pipeline diagnostic counters.
+    audio_telemetry: std::sync::OnceLock<Arc<crate::playback::AudioTelemetry>>,
     /// Whether there is one, read without waiting on it.
     has_player: std::sync::atomic::AtomicBool,
     /// What wakes the thread that delivers finished listens.
@@ -323,8 +328,9 @@ impl Core {
             .ok_or(Error::Store(ritornel_engine::Error::Corrupt(
                 "a running server with no identity",
             )))?;
+        let started_at_ms = clock.now_ms();
         let peers = stores.server.link_sessions().map_err(Error::Store)?;
-        let players = players::Players::new(clock.now_ms(), &peers);
+        let players = players::Players::new(started_at_ms, &peers);
         let link_sessions = crate::link::LinkSessions::new(peers);
         let runtime = tokio::runtime::Handle::try_current().ok();
         let uplink = match (stores.server.hub_link().map_err(Error::Store)?, &runtime) {
@@ -373,6 +379,8 @@ impl Core {
             entropy,
             bounds,
             server_id: identity.server_id,
+            started_at_ms,
+            started_at: std::time::Instant::now(),
             schema_version: stores.server.schema_version(),
             dir: dir.clone(),
             this: Mutex::new(This {
@@ -384,6 +392,7 @@ impl Core {
             sessions: Mutex::default(),
             jobs: crate::jobs::Wake::default(),
             player: Mutex::new(None),
+            audio_telemetry: std::sync::OnceLock::new(),
             has_player: std::sync::atomic::AtomicBool::new(false),
             deliveries: crate::playback::Wake::default(),
             pulls: crate::playback::Wake::default(),
@@ -648,6 +657,23 @@ impl Core {
                 hex::encode(&self.signer.sign(&descriptor_proof(self.server_id, nonce)))
             }),
         }
+    }
+
+    /// Attaches the shared audio telemetry collector created when restoring
+    /// the local player.
+    pub(crate) fn set_audio_telemetry(&self, telemetry: Arc<crate::playback::AudioTelemetry>) {
+        let _ = self.audio_telemetry.set(telemetry);
+    }
+
+    pub(crate) fn audio_telemetry(&self) -> &Arc<crate::playback::AudioTelemetry> {
+        self.audio_telemetry.get_or_init(Arc::default)
+    }
+
+    /// Coarse audio problem note for `server.status` and satellite presence
+    /// pings. Never takes the player lock.
+    pub(crate) fn audio_problem(&self) -> Option<String> {
+        self.local_output_problem()
+            .or_else(|| self.audio_telemetry().coarse_problem(self.clock.now_ms()))
     }
 
     fn info(&self, this: &This) -> ServerInfo {
@@ -1018,10 +1044,35 @@ impl Core {
             ));
         }
         // What a linked server asks keeps this hub awake for a while.
-        if let Some(peer) = session.peer()
-            && crate::awake::is_activity(row.name)
+        if let Some(peer) = session.peer() {
+            self.peer_seen(peer);
+            if crate::awake::is_activity(row.name) {
+                self.linked_server_called(peer);
+            }
+        }
+        // Route diagnostic calls targeting a linked satellite before taking the stores.
+        if matches!(method, InspectRuntime::NAME | ServerLogsCall::NAME)
+            && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
+            && !target.is_null()
         {
-            self.linked_server_called(peer);
+            let target: Id = serde_json::from_value(target.clone())
+                .map_err(|_| RpcError::new(ErrorCode::Invalid, "serverId must be a server ID"))?;
+            if let Some(Value::Object(fields)) = &mut params {
+                fields.remove("serverId");
+            }
+            if target != self.server_id {
+                if self.uplink().is_some() {
+                    return Err(RpcError::new(
+                        ErrorCode::Unsupported,
+                        "inspecting another server is available on the library hub",
+                    )
+                    .with_detail("reason", "on_the_hub"));
+                }
+                let rt = self.runtime.as_ref().ok_or_else(|| {
+                    RpcError::new(ErrorCode::Unavailable, "the server is stopping")
+                })?;
+                return rt.block_on(self.call_satellite(target, method, params));
+            }
         }
         // Route before taking the stores: a player may need this hub to answer
         // a library call before it can answer the controller.
@@ -1084,10 +1135,17 @@ impl Core {
                     self.change_subscription(session, p, false)
                 });
             }
+            InspectRuntime::NAME => {
+                return run::<InspectRuntime>(params, |_| self.inspect_runtime());
+            }
+            ServerLogsCall::NAME => {
+                return run::<ServerLogsCall>(params, |params| self.server_logs(&params));
+            }
             _ => {}
         }
         // Shutdown waits for local handlers to finish using the stores.
-        // Calls routed to the hub or another player have already returned.
+        // Calls routed to the hub or another player, and local diagnostics that
+        // do disk walks outside the stores lock, have already returned.
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores
             .as_ref()
@@ -1500,6 +1558,7 @@ impl Core {
             && hello.kind == ritornel_contract::ClientKind::Server
         {
             self.satellite_named(stores, session, peer, &hello.name);
+            self.peer_hello(peer, &hello.name, &hello.version);
         }
         info!(
             session = session.id(),
@@ -1568,6 +1627,12 @@ impl Core {
         let watch = self.watch_status(stores);
         let backup = self.backup_status(stores, show_paths);
         let record = self.record_status(stores);
+        let advertised_routes = if role == ServerRole::Hub {
+            let routes = self.offered_routes();
+            (!routes.is_empty()).then_some(routes)
+        } else {
+            None
+        };
         Ok(ritornel_contract::ServerStatus {
             transcode: self.transcode_status(stores)?,
             server_id: self.server_id,
@@ -1582,13 +1647,16 @@ impl Core {
             },
             library,
             free_disk: FreeDisk {
-                data_bytes: crate::platform::free_bytes(self.dir.root()),
+                data_bytes: crate::platform::disk_space(self.dir.root())
+                    .map(|(available, _)| available),
             },
             log_path: show_paths.then(|| self.dir.logs().to_string_lossy().into_owned()),
             watch: Some(watch),
             backup: Some(backup),
             record: Some(record),
             hub: self.uplink().map(|uplink| uplink.status()),
+            advertised_routes,
+            audio_problem: self.audio_problem(),
         })
     }
 

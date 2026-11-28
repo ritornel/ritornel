@@ -68,7 +68,7 @@ use other_unix as system;
 pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER};
 pub(crate) use system::{
     close_to_others, create_new_private_dir, create_owner_only, create_private_dir,
-    create_private_file, free_bytes, install_service, is_private, lock_shareable, no_hard_links,
+    create_private_file, disk_space, install_service, is_private, lock_shareable, no_hard_links,
     plain_path, rename_dir, rename_new_file, run_service, service_status, stay_awake, sync_dir,
     take_lock, uninstall_service, wait, watch_signals,
 };
@@ -286,8 +286,10 @@ mod tests {
     #[test]
     fn a_directory_that_exists_has_room_and_one_that_does_not_has_no_answer() {
         let scratch = Scratch::new();
-        assert!(free_bytes(scratch.path()).unwrap() > 0);
-        assert_eq!(free_bytes(&scratch.path().join("missing")), None);
+        let (available, total) = disk_space(scratch.path()).unwrap();
+        assert!(available > 0);
+        assert!(total >= available);
+        assert_eq!(disk_space(&scratch.path().join("missing")), None);
     }
 
     #[test]

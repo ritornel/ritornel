@@ -99,6 +99,35 @@ impl LogLevel {
             Self::Trace => "trace",
         }
     }
+
+    /// Parses a wire or log-line level name (case-insensitive).
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("error") {
+            Some(Self::Error)
+        } else if name.eq_ignore_ascii_case("warn") {
+            Some(Self::Warn)
+        } else if name.eq_ignore_ascii_case("info") {
+            Some(Self::Info)
+        } else if name.eq_ignore_ascii_case("debug") {
+            Some(Self::Debug)
+        } else if name.eq_ignore_ascii_case("trace") {
+            Some(Self::Trace)
+        } else {
+            None
+        }
+    }
+
+    /// Numeric severity rank (`trace` = 0 .. `error` = 4), so `entry.severity()
+    /// >= min.severity()` checks whether an entry meets a minimum level.
+    pub const fn severity(self) -> u8 {
+        match self {
+            Self::Trace => 0,
+            Self::Debug => 1,
+            Self::Info => 2,
+            Self::Warn => 3,
+            Self::Error => 4,
+        }
+    }
 }
 
 /// The result of `server.settings`: the settings of the server called,

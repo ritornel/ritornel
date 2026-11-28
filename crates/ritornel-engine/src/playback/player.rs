@@ -44,7 +44,7 @@ use crate::playback::catalog::{Catalog, Copy, TrackDisplay};
 use crate::playback::listen::{Recorder, Span};
 use crate::playback::queue::{Queue, Random, Repeat};
 use crate::playback::renderer::{
-    End, Event, FileFacts, Format, Progress, RenderError, Renderer, ReplayGain,
+    End, Event, FileFacts, Format, OutputRuntime, Progress, RenderError, Renderer, ReplayGain,
 };
 use crate::playback::store::{Change, Entry, Started, Wrote};
 use crate::timekeeping::Timekeeper;
@@ -657,6 +657,23 @@ impl Player {
     /// The listen that is open, by its ID.
     pub fn open_listen(&self) -> Option<Id> {
         self.recorder.open().map(|listen| listen.started.listen_id)
+    }
+
+    /// Returns the live output pipeline snapshot (when open), any current
+    /// output failure, and any unreported glitch deltas read in memory without
+    /// mutating renderer state or emitting logs.
+    pub fn output_runtime(
+        &self,
+    ) -> (
+        Option<OutputRuntime>,
+        Option<OutputFailing>,
+        super::renderer::PendingAudioGlitches,
+    ) {
+        (
+            self.renderer.output_runtime(),
+            self.output_failing.clone(),
+            self.renderer.pending_glitches(),
+        )
     }
 
     /// Whether the loaded track's audio has run out, and the next tick

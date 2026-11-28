@@ -67,6 +67,17 @@ pub enum OutboxSelection {
     All,
 }
 
+/// Outbox row counts broken down by delivery readiness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutboxDepths {
+    /// Non-quarantined outbox rows waiting for delivery (including backed-off rows).
+    pub pending: u64,
+    /// Non-quarantined outbox rows whose `next_attempt_at_ms` is due now.
+    pub ready: u64,
+    /// Outbox rows quarantined after permanent rejection.
+    pub quarantined: u64,
+}
+
 /// One entry of the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -955,6 +966,28 @@ impl ServerStore {
         })
     }
 
+    /// Outbox depths at `now_ms` across all outbox rows (`pending` counts
+    /// non-quarantined rows, `ready` counts non-quarantined rows due by
+    /// `now_ms`, and `quarantined` counts rows paused at [`QUARANTINED_AT_MS`]).
+    pub fn outbox_depths(&self, now_ms: i64) -> Result<OutboxDepths, Error> {
+        self.read(move |connection| {
+            let (pending, ready, quarantined): (i64, i64, i64) = connection.query_row(
+                "SELECT
+                     coalesce(sum(CASE WHEN next_attempt_at_ms < ?2 THEN 1 ELSE 0 END), 0),
+                     coalesce(sum(CASE WHEN next_attempt_at_ms <= ?1 AND next_attempt_at_ms < ?2 THEN 1 ELSE 0 END), 0),
+                     coalesce(sum(CASE WHEN next_attempt_at_ms >= ?2 THEN 1 ELSE 0 END), 0)
+                 FROM outbox",
+                (now_ms, QUARANTINED_AT_MS),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            Ok(OutboxDepths {
+                pending: u64::try_from(pending).unwrap_or(0),
+                ready: u64::try_from(ready).unwrap_or(0),
+                quarantined: u64::try_from(quarantined).unwrap_or(0),
+            })
+        })
+    }
+
     /// The hub has the listen: its staging row and its outbox row go, in
     /// one transaction.
     pub(crate) fn delivered(&self, listen_id: Id) -> Result<(), Error> {
@@ -1538,5 +1571,47 @@ mod tests {
         assert_eq!(closed.ended.unwrap().end_position_ms, 5_000);
         let session = store.playback_session().unwrap();
         assert_eq!((session.resume_listen, session.position_ms), (None, 42_000));
+    }
+
+    #[test]
+    fn outbox_depths_distinguishes_ready_backed_off_and_quarantined_rows() {
+        let store = ServerStore::open_in_memory(
+            Arc::new(FixedClock::at(T0)),
+            Arc::new(crate::testing::CountingEntropy::default()),
+        )
+        .unwrap();
+        assert_eq!(store.outbox_depths(T0).unwrap(), OutboxDepths::default());
+
+        store
+            .transact(|tx, _, _| {
+                for (tag, next_at) in [
+                    (0x01u8, T0 - 1_000),        // due (pending + ready)
+                    (0x02u8, T0),                // due now (pending + ready)
+                    (0x03u8, T0 + 60_000),       // backed off (pending only)
+                    (0x04u8, QUARANTINED_AT_MS), // quarantined
+                ] {
+                    tx.execute(
+                        "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        (
+                            DELIVER_LISTEN,
+                            Id::from_bytes([tag; 16]).as_bytes(),
+                            next_at,
+                            T0,
+                        ),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.outbox_depths(T0).unwrap(),
+            OutboxDepths {
+                pending: 3,
+                ready: 2,
+                quarantined: 1,
+            }
+        );
     }
 }

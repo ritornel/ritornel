@@ -200,6 +200,25 @@ pub struct SatelliteStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub token_role: Option<TokenRole>,
+    /// Whether this satellite currently holds an active presence connection to
+    /// the hub.
+    #[serde(default)]
+    pub reachable: bool,
+    /// When this satellite was last seen by the hub (handshake, ping, or call),
+    /// in Unix milliseconds. Left out if not yet seen in this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_seen_at_ms: Option<i64>,
+    /// The satellite's build display version from its most recent `server.hello`,
+    /// when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub version: Option<String>,
+    /// Coarse output or audio glitch note reported by this satellite's player,
+    /// when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub audio_problem: Option<String>,
 }
 
 /// The params of `link.tracks`.
@@ -353,6 +372,10 @@ pub struct LinkPingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub player: Option<crate::PlayerSummary>,
+    /// Coarse output or audio glitch note on this satellite, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub audio_problem: Option<String>,
 }
 
 /// The result of `link.ping`.

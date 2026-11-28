@@ -17,6 +17,7 @@ mod contract;
 mod launch;
 mod link;
 mod lists;
+mod observability;
 mod pages;
 mod playback;
 mod process;

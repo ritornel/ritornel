@@ -68,13 +68,13 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::error::{ContextKind, ErrorKind};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use ritornel_client::contract::SkipDirection;
 use ritornel_client::contract::local::Env;
 
 use crate::{
-    artists, backup, corrections, export, history, identity, jobs, lastfm, library, link, playback,
-    scan, settings, spotify, status,
+    artists, backup, corrections, export, history, identity, inspect, jobs, lastfm, library, link,
+    logs, playback, scan, settings, spotify, status,
 };
 
 const USAGE: &str = "\
@@ -83,6 +83,9 @@ running on a data directory, and never starts one.
 
 Usage:
   ritornelctl status [--dismiss] [--data-dir <dir>] [--json]
+  ritornelctl inspect runtime [--on <machine>] [--data-dir <dir>] [--json]
+  ritornelctl logs [--on <machine>] [--limit <n>] [--level <level>] [--since <ms>]
+                   [--data-dir <dir>] [--json]
   ritornelctl server stop [--data-dir <dir>] [--json]
   ritornelctl transcode encoders | stats | prune [--data-dir <dir>] [--json]
   ritornelctl transcode run --profile <name> [--derivative] <appearance>... [--data-dir <dir>] [--json]
@@ -159,6 +162,13 @@ Commands:
                    in history, each scrobble answered, each import done.
                    Scrobbles that ended unanswered or were not sent are
                    said until --dismiss sets them aside
+  inspect runtime  Show an on-demand snapshot of process uptime, outbox
+                   depths, audio pipeline health and active output, and on
+                   a satellite, master-pull and cache metrics. Use --on
+                   from a hub to inspect a linked satellite
+  logs             Tail recent structured server log entries in
+                   chronological order, capped at 500 entries. Use --on
+                   from a hub to read a linked satellite's logs
   server stop      Stop the server on the data directory, cleanly, as the
                    system does at shutdown: the player pauses and keeps its
                    place. Only the user's own server, on this machine. The
@@ -404,7 +414,8 @@ Commands:
                    is in force
 
 Options:
-  --on <name>           playback and queue commands: choose a player by name
+  --on <name>           playback, queue, inspect runtime, logs: choose a
+                        player or linked server by name or ID
   --name <name>         scan, artists pictures: the name the folder is
                         added under. With none it is the folder's own name
   --no-wait             scan: start the scan and return at once
@@ -584,6 +595,9 @@ struct Cli {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
     Status(StatusArgs),
+    #[command(subcommand)]
+    Inspect(InspectCommand),
+    Logs(LogsArgs),
     Backup(ServerArgs),
     #[command(subcommand)]
     Transcode(crate::transcode::TranscodeCommand),
@@ -658,6 +672,37 @@ pub(crate) struct SpotifyReadArgs {
     pub(crate) archive: PathBuf,
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum InspectCommand {
+    Runtime(ServerArgs),
+}
+
+/// Minimum log severity accepted by `ritornelctl logs --level`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum LogLevelArg {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// What `logs` takes.
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct LogsArgs {
+    /// Maximum entries to return (1..=500, default 100).
+    #[arg(long)]
+    pub(crate) limit: Option<u32>,
+    /// Minimum severity: error, warn, info, debug, or trace.
+    #[arg(long, value_enum)]
+    pub(crate) level: Option<LogLevelArg>,
+    /// Only return entries at or after this Unix-millisecond timestamp.
+    #[arg(long)]
+    pub(crate) since: Option<i64>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
@@ -1228,6 +1273,9 @@ fn usage(error: &clap::Error) -> Error {
         ErrorKind::InvalidValue | ErrorKind::ValueValidation if names(error, "--role") => {
             "--role must be player or personal"
         }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation if names(error, "--level") => {
+            "--level must be error, warn, info, debug, or trace"
+        }
         _ => "the command line is wrong; try `ritornelctl --help`",
     })
 }
@@ -1298,7 +1346,11 @@ fn try_run(
         Command::Volume(args) => playback::volume(&args, on, env, out),
         Command::Now(args) => playback::now(&args, on, env, out),
         Command::Queue(args) => playback::queue(&args, on, env, out),
-        _ if on.is_some() => Err(Error::Usage("--on needs a playback or queue command")),
+        Command::Inspect(command) => inspect::inspect(&command, on, env, out),
+        Command::Logs(args) => logs::logs(&args, on, env, out),
+        _ if on.is_some() => Err(Error::Usage(
+            "--on needs a playback, queue, inspect, or logs command",
+        )),
         Command::Status(args) => status::status(&args, env, out),
         Command::Server(ServerCommand::Stop(args)) => crate::server::stop(&args, env, out),
         Command::Transcode(command) => crate::transcode::run(command, env, out),
@@ -2012,6 +2064,72 @@ mod tests {
             let (code, _, err) = program(&["link", "invite", "--role", rejected]);
             assert_eq!(code, EXIT_USAGE);
             assert_eq!(err, "ritornelctl: --role must be player or personal\n");
+        }
+    }
+
+    #[test]
+    fn inspect_runtime_and_logs_parse_their_options() {
+        let parsed = parse(args(&[
+            "inspect",
+            "runtime",
+            "--on",
+            "living-room",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.on.as_deref(), Some("living-room"));
+        assert_eq!(
+            parsed.command,
+            Command::Inspect(InspectCommand::Runtime(ServerArgs {
+                data_dir: None,
+                json: true,
+            }))
+        );
+
+        let parsed = parse(args(&[
+            "logs",
+            "--on",
+            "desk",
+            "--limit",
+            "50",
+            "--level",
+            "warn",
+            "--since",
+            "1763744462000",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.on.as_deref(), Some("desk"));
+        assert_eq!(
+            parsed.command,
+            Command::Logs(LogsArgs {
+                limit: Some(50),
+                level: Some(LogLevelArg::Warn),
+                since: Some(1_763_744_462_000),
+                server: ServerArgs {
+                    data_dir: None,
+                    json: true,
+                },
+            })
+        );
+
+        for (line, expected) in [
+            (
+                &["logs", "--limit", "0"][..],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["logs", "--limit", "501"],
+                "--limit must be between 1 and 500",
+            ),
+            (
+                &["logs", "--level", "verbose"],
+                "--level must be error, warn, info, debug, or trace",
+            ),
+        ] {
+            let (code, _, err) = program(line);
+            assert_eq!(code, EXIT_USAGE, "{line:?}");
+            assert_eq!(err, format!("ritornelctl: {expected}\n"), "{line:?}");
         }
     }
 }

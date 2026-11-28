@@ -59,6 +59,10 @@ struct Reach {
     problem: Option<String>,
     /// When a connection was last tried and failed.
     failed_at_ms: Option<i64>,
+    /// Number of times the link recovered from an unreachable state since start.
+    reconnects: u64,
+    /// Round-trip time of the last `link.ping` answer, in milliseconds.
+    last_rtt_ms: Option<u64>,
 }
 
 /// How long after a failed try a call is answered at once, without trying
@@ -361,6 +365,17 @@ impl Uplink {
             .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
+    /// Reconnect count and last measured `link.ping` RTT (ms) since start.
+    pub(crate) fn metrics(&self) -> (u64, Option<u64>) {
+        let reach = lock(&self.reach);
+        (reach.reconnects, reach.last_rtt_ms)
+    }
+
+    fn record_rtt(&self, elapsed: std::time::Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        lock(&self.reach).last_rtt_ms = Some(ms);
+    }
+
     /// The hub, as `link.status` and `server.status` show it.
     pub(crate) fn status(&self) -> HubStatus {
         let reach = lock(&self.reach).clone();
@@ -407,14 +422,16 @@ impl Uplink {
     /// The hub answered: on a connection just opened to `route`, or on one
     /// already open.
     fn answered(&self, route: Option<(String, SocketAddr)>) {
+        let now = self.clock.now_ms();
         let mut reach = lock(&self.reach);
         if reach.answers == Some(false) {
+            reach.reconnects = reach.reconnects.saturating_add(1);
             self.recovered
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         if reach.answers != Some(true) {
             info!(hub = %self.link.hub, "the hub answers");
-            reach.since_ms = Some(self.clock.now_ms());
+            reach.since_ms = Some(now);
             self.changes.send_modify(|count| *count += 1);
         }
         reach.answers = Some(true);
@@ -1015,12 +1032,20 @@ async fn restore(uplink: &Arc<Uplink>) {
     let _ = tokio::task::spawn_blocking(move || uplink.restore()).await;
 }
 
-/// Handles incoming commands in order, independently of the presence socket's reader.
+/// Maximum concurrent read-only diagnostic calls (`inspect.runtime`,
+/// `server.logs`) running off the satellite presence loop.
+const MAX_CONCURRENT_DIAGNOSTICS: usize = 4;
+
+/// Handles incoming hub commands independently of the presence socket's reader:
+/// playback and handoff commands run strictly in arrival order, while read-only
+/// diagnostics (`inspect.runtime`, `server.logs`) run concurrently on bounded
+/// tasks so a slow log tail or disk walk cannot stall playback control.
 async fn answer_player_calls(
     core: &Arc<crate::dispatch::Core>,
-    client: &Client,
+    client: &Arc<Client>,
     mut requests: tokio::sync::mpsc::Receiver<ritornel_contract::Request>,
 ) {
+    use ritornel_contract::methods::{InspectRuntime, Method, ServerLogsCall};
     // A hub gets playback access on this satellite's player.
     // Its session has no library views or subscriptions from other clients,
     // and is none this server issued.
@@ -1033,7 +1058,38 @@ async fn answer_player_calls(
         None,
     ));
     session.greet();
+    let diag_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DIAGNOSTICS));
     while let Some(request) = requests.recv().await {
+        if matches!(
+            request.method.as_str(),
+            InspectRuntime::NAME | ServerLogsCall::NAME
+        ) {
+            let Ok(permit) = Arc::clone(&diag_permits).try_acquire_owned() else {
+                let busy = ritornel_contract::Response {
+                    id: Some(request.id),
+                    outcome: Err(RpcError::new(
+                        ErrorCode::Unavailable,
+                        "too many concurrent diagnostic requests on this satellite",
+                    )),
+                };
+                if client.respond(busy).is_err() {
+                    break;
+                }
+                continue;
+            };
+            let (core, session, client) =
+                (Arc::clone(core), Arc::clone(&session), Arc::clone(client));
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(response) =
+                    tokio::task::spawn_blocking(move || core.answer_hub_call(&session, request))
+                        .await
+                {
+                    let _ = client.respond(response);
+                }
+            });
+            continue;
+        }
         let (core, session) = (Arc::clone(core), Arc::clone(&session));
         let Ok(response) =
             tokio::task::spawn_blocking(move || core.answer_hub_call(&session, request)).await
@@ -1160,6 +1216,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                 player,
                 // This player relies on its hub for Now Playing.
                 sends_now_playing: false,
+                audio_problem: core.audio_problem(),
             };
             let mut accepted = false;
             let mut rotated = false;
@@ -1167,6 +1224,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                 && let Some(requests) = client.take_requests()
             {
                 let mut events = client.take_events();
+                let client = Arc::new(client);
                 let ping_ok = AtomicBool::new(false);
                 let events_ok = AtomicBool::new(!has_player);
                 let refused = AtomicBool::new(false);
@@ -1176,7 +1234,13 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                             .borrow_and_update()
                             .as_ref()
                             .map(|(_, state)| state.clone());
-                        let params = serde_json::json!({"playing":core.playing(), "player":player});
+                        let params = serde_json::to_value(ritornel_contract::LinkPingParams {
+                            playing: core.playing(),
+                            player,
+                            audio_problem: core.audio_problem(),
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                        let ping_started = std::time::Instant::now();
                         match tokio::time::timeout(
                             uplink.call_wait,
                             client.call_raw("link.ping", params),
@@ -1185,11 +1249,13 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                         {
                             Ok(Ok(_)) => {
                                 ping_ok.store(true, Ordering::Release);
+                                uplink.record_rtt(ping_started.elapsed());
                                 uplink.answered(None);
                             }
                             Ok(Err(ritornel_client::Error::Call(_))) => {
                                 // Even a refusal is an answer. Back off before trying again.
                                 refused.store(true, Ordering::Release);
+                                uplink.record_rtt(ping_started.elapsed());
                                 uplink.answered(None);
                                 break;
                             }
