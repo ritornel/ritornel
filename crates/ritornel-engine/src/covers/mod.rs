@@ -149,7 +149,11 @@ impl Covers {
     /// server no longer has.
     pub fn clear(&self) -> std::io::Result<()> {
         for entry in std::fs::read_dir(&self.covers)? {
-            std::fs::remove_file(entry?.path())?;
+            match std::fs::remove_file(entry?.path()) {
+                // One being written, and moved into place or let go since.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                removed => removed?,
+            }
         }
         Ok(())
     }

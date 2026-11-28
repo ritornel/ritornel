@@ -223,8 +223,9 @@ pub(crate) struct Core {
     catalogue: std::sync::OnceLock<Arc<dyn ritornel_source::Catalogue>>,
     /// Held while a satellite's link sessions change, so that `server.db` and
     /// `link_sessions` agree: a join's key checks, invite redemption and
-    /// publication, a renewal, and a revocation.
-    linking: Mutex<()>,
+    /// publication, a renewal, and a revocation. It holds the sessions ended
+    /// here whose revocation `server.db` has not taken yet.
+    linking: Mutex<Vec<Id>>,
     /// Held while this server's own link to a hub changes, so that
     /// `server.db` and `uplink` agree. Never held while waiting on the hub:
     /// a satellite is unlinked whether or not its hub answers.
@@ -817,6 +818,7 @@ impl Core {
     pub(crate) fn close_store(&self) -> Result<(), Error> {
         // The cover threads read the databases, so they stop first.
         self.cover_pool.stop();
+        self.finish_revocations();
         let stores = self
             .stores
             .write()
@@ -1484,10 +1486,9 @@ impl Core {
             }
         }
         // A satellite that says hello with a new token keeps it, though it
-        // stopped before it could say so.
-        if let Err(error) = self.link_confirm(stores, session) {
-            warn!(error = %error.message, "a satellite's old link session could not be ended");
-        }
+        // stopped before it could say so. It is not greeted while the ones
+        // before cannot be ended: it says hello again, and they are.
+        self.link_confirm(stores, session)?;
         if let Some(presence) = &hello.presence {
             self.player_connected(stores, session, hello, presence)?;
         }

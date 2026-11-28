@@ -317,8 +317,10 @@ impl Core {
             .library
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let hub = self.hub_catalog().map(|hub| hub.local());
         let mut player = lock(&self.player);
+        // Read with the player held, as unlinking ends the link with it held:
+        // nothing is played from a hub this server has left.
+        let hub = self.hub_catalog().map(|hub| hub.local());
         let player = player.as_mut().ok_or_else(no_player)?;
         let worked = work(
             player,
@@ -351,8 +353,8 @@ impl Core {
                 .library
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let hub = self.hub_catalog().map(|hub| hub.local());
             let mut player = lock(&self.player);
+            let hub = self.hub_catalog().map(|hub| hub.local());
             let Some(player) = player.as_mut() else {
                 return Ok(());
             };
@@ -430,11 +432,23 @@ impl Core {
     /// Hands the player a master pulled for it, or why it could not be.
     /// The cache is trimmed here, with the player held, so that nothing it
     /// is opening can be let go meanwhile.
-    pub(crate) fn master_fetched(&self, fetch: Fetch, outcome: Result<engine::Copy, String>) {
+    ///
+    /// One pulled through a link that has ended or been made again meanwhile
+    /// is not handed over: the player, if it waits for it still, asks for it
+    /// through the link there is.
+    pub(crate) fn master_fetched(
+        &self,
+        through: &HubCatalog,
+        fetch: Fetch,
+        outcome: Result<engine::Copy, String>,
+    ) {
         let failure_kind = self.hub_cache.take_fetch_failure(fetch.appearance);
         let mut trimmed_cache = false;
         let handed = self.with_stores(|stores| {
             self.with_player(stores, |player, server, library| match outcome {
+                _ if !self.uplink().is_some_and(|held| through.is_through(&held)) => {
+                    Ok(((), Vec::new()))
+                }
                 Ok(copy) => {
                     let limit = self
                         .cache_bytes
@@ -466,8 +480,16 @@ impl Core {
 
     /// On a satellite, the hub's library as its player reads it.
     pub(crate) fn hub_catalog(&self) -> Option<HubCatalog> {
-        self.uplink()
-            .map(|uplink| HubCatalog::new(uplink, self.audio_cache(), Arc::clone(&self.hub_cache)))
+        self.uplink().map(|uplink| self.catalog_through(uplink))
+    }
+
+    fn catalog_through(&self, uplink: Arc<crate::uplink::Uplink>) -> HubCatalog {
+        HubCatalog::new(uplink, self.audio_cache(), Arc::clone(&self.hub_cache))
+    }
+
+    /// Whether `uplink` is this server's link to its hub still.
+    pub(super) fn follows(&self, uplink: &Arc<crate::uplink::Uplink>) -> bool {
+        self.uplink().is_some_and(|held| Arc::ptr_eq(&held, uplink))
     }
 
     /// Ensures a satellite has a listener recorded before taking the player
@@ -489,9 +511,10 @@ impl Core {
             }
             return Ok(());
         }
-        let Some(hub) = self.hub_catalog() else {
+        let Some(uplink) = self.uplink() else {
             return Ok(());
         };
+        let hub = self.catalog_through(Arc::clone(&uplink));
         let Some(listener) = hub.first_listener().map_err(refused)? else {
             return Ok(());
         };
@@ -499,9 +522,9 @@ impl Core {
         // another listener while `first_listener` was in flight is never
         // overwritten on disk or in memory.
         let mut player = lock(&self.player);
-        // The link this listener was read through has ended meanwhile: the
-        // player plays for no one now.
-        if self.uplink().is_none() {
+        // The link this listener was read through has ended meanwhile, with
+        // the player held: it is not the player's to take.
+        if !self.follows(&uplink) {
             return Ok(());
         }
         if let Some(existing) = stores.server.playback_listener().map_err(refused)? {
@@ -540,19 +563,25 @@ impl Core {
         Ok(true)
     }
 
-    /// This server is no longer a satellite: its player stops, for no
-    /// listener, and what it kept of the hub's library is let go. The queue
-    /// stays, and so do listens the hub has not taken.
-    pub(super) fn leave_hub_library(&self, stores: &Stores) {
-        if self.has_player() {
-            let left = self.with_player(stores, |player, server, _| {
-                Ok(((), player.leave_library(server)?))
-            });
-            if let Err(error) = left {
-                error!(error = %error.message, "the player could not be stopped as its link ended");
-            }
+    /// Changes which library this server's player plays from, with `change`:
+    /// the player stops, for no listener, and is held until it is done, so
+    /// that nothing plays from either meanwhile. Its queue stays.
+    pub(super) fn change_library<T>(
+        &self,
+        stores: &Stores,
+        change: impl FnOnce() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let mut held = lock(&self.player);
+        let events = match held.as_mut() {
+            Some(player) => player.leave_library(&stores.server).map_err(refused)?,
+            None => Vec::new(),
+        };
+        let changed = change();
+        if let Some(player) = held.as_ref() {
+            self.note_sounding(player);
+            self.publish_player(events, Some(player.state()));
         }
-        self.forget_hub_library();
+        changed
     }
 
     /// Lets go of what is kept here of a hub's library: the masters pulled,

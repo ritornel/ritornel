@@ -151,8 +151,9 @@ async fn forwards(desk_client: &Client) {
     }
 }
 
-/// What the satellite `desk` signs to renew the token `held` at `hub`.
-fn proof(scratch: &Scratch, hub: Id, desk: Id, held: &str) -> String {
+/// What the satellite `desk` signs to renew the token `held` at `hub`, as
+/// the attempt `attempt`.
+fn proof(scratch: &Scratch, hub: Id, desk: Id, held: &str, attempt: Id) -> String {
     let seed: [u8; 32] = server_db(scratch, "desk")
         .query_row("SELECT signing_key FROM server_identity", [], |row| {
             row.get(0)
@@ -160,19 +161,29 @@ fn proof(scratch: &Scratch, hub: Id, desk: Id, held: &str) -> String {
         .unwrap();
     let hash = ritornel_engine::SessionToken::new(held).hash();
     let signer = ritornel_engine::Signer::from_seed(seed);
-    hex::encode(&signer.sign(&link_renew_proof(hub, desk, &hash)))
+    hex::encode(&signer.sign(&link_renew_proof(hub, desk, &hash, attempt)))
 }
 
 /// Asks the hub, on a socket of its own, for a token in place of `held`.
-async fn renew(scratch: &Scratch, hub: &Server, desk: Id, held: &str) -> String {
+async fn renew_as(
+    scratch: &Scratch,
+    hub: &Server,
+    desk: Id,
+    held: &str,
+    attempt: Id,
+) -> Result<String, ritornel_client::Error> {
     greeted(hub, held)
         .await
         .call::<LinkRenew>(&LinkRenewParams {
-            proof: proof(scratch, hub.server_id(), desk, held),
+            attempt,
+            proof: proof(scratch, hub.server_id(), desk, held, attempt),
         })
         .await
-        .unwrap()
-        .token
+        .map(|renewed| renewed.token)
+}
+
+async fn renew(scratch: &Scratch, hub: &Server, desk: Id, held: &str) -> String {
+    renew_as(scratch, hub, desk, held, key()).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -548,6 +559,225 @@ async fn a_satellite_refuses_its_hub_with_another_library() {
             "{refused}"
         );
         assert_eq!(token(&scratch), held);
+        // The link it has works, as it did before it tried.
+        assert!(takes(&hub, &held).await);
+        desk_client
+            .call::<LibraryStats>(&NoParams {})
+            .await
+            .unwrap();
+        assert_eq!(status(&hub_client).await.satellites.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_whose_answer_is_lost_leaves_the_link_there_was() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
+        let held = token(&scratch);
+        // The satellite's join, whose answer goes nowhere.
+        let seed: [u8; 32] = server_db(&scratch, "desk")
+            .query_row("SELECT signing_key FROM server_identity", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let parsed = InviteLink::parse(&invite(&hub, &hub_client).await).unwrap();
+        let signer = ritornel_engine::Signer::from_seed(seed);
+        let asked = LinkRequest {
+            secret: hex::encode(&parsed.secret),
+            server_id: desk.server_id(),
+            name: "desk".to_owned(),
+            public_key: hex::encode(&signer.public_key()),
+            proof: hex::encode(&signer.sign(&link_request_proof(
+                parsed.hub,
+                desk.server_id(),
+                CONTRACT_VERSION,
+                &parsed.secret,
+            ))),
+            contract_version: CONTRACT_VERSION,
+        };
+        assert_eq!(post(&hub, &asked).await.0, 200);
+        assert_eq!(active(&scratch), 2);
+        assert!(takes(&hub, &held).await);
+        forwards(&desk_client).await;
+        assert_eq!(status(&hub_client).await.satellites.len(), 1);
+        // Joined again for good, both end: the join returns once the hub has
+        // seen the new token used.
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        assert!(!takes(&hub, &held).await);
+        assert_eq!(active(&scratch), 1);
+        forwards(&desk_client).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listens_of_one_hubs_library_are_not_sent_to_another() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
+        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        // Pulled, so that it plays with the hub away.
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        delivered(&scratch).await;
+        let before = at_hub(&scratch, desk.server_id()).len();
+        let port = hub.endpoint().port();
+        drop(hub_client);
+        hub.stop().await.unwrap();
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![ids[0]] }).await;
+        assert_eq!(waiting(&scratch), 1);
+        unlink(&desk_client, None).await.unwrap();
+
+        // Another hub, whose library holds the same files.
+        let other = start(&scratch, "other").await;
+        let mut other_client = client(&scratch, "other", &other).await;
+        other_client.create_library(key()).await.unwrap();
+        scan(&scratch, &mut other_client).await;
+        join(&desk_client, &invite(&other, &other_client).await)
+            .await
+            .unwrap();
+        // What is heard there goes there, and the other listen does not: a
+        // pass that took the new one had it to send before.
+        let theirs = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Tracks {
+                ids: theirs.clone(),
+            },
+        )
+        .await;
+        while waiting(&scratch) > 1 {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let heard = |name: &str| -> Vec<Vec<u8>> {
+            rusqlite::Connection::open(scratch.data_dir(name).join("library.db"))
+                .unwrap()
+                .prepare("SELECT source_key FROM history_observation")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let outbox = || -> (Vec<u8>, i64, Option<String>) {
+            server_db(&scratch, "desk")
+                .query_row(
+                    "SELECT dedupe_key, attempts, last_error FROM outbox",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        let (held, attempts, _) = outbox();
+        // Never tried there: not refused, and not set aside.
+        assert_eq!(heard("other").len(), theirs.len());
+        assert!(!heard("other").contains(&held));
+        // Nor by the next run of this server.
+        drop(desk_client);
+        desk.stop().await.unwrap();
+        let desk = start_playing_with(&scratch, "desk", 100, None).await;
+        let mut desk_client = client(&scratch, "desk", &desk).await;
+        let theirs = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: theirs }).await;
+        while waiting(&scratch) > 1 {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!((outbox().0, outbox().1), (held.clone(), attempts));
+        assert!(!heard("other").contains(&held));
+
+        // Its own hub takes it, once it is joined again.
+        unlink(&desk_client, None).await.unwrap();
+        let hub = restart_hub(&scratch, port).await;
+        let hub_client = client(&scratch, "hub", &hub).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        delivered(&scratch).await;
+        assert_eq!(at_hub(&scratch, desk.server_id()).len(), before + 1);
+        assert!(heard("hub").contains(&held));
+        assert_eq!(staged(&scratch), 0);
+        // And nothing is left of what held it.
+        assert_eq!(
+            server_db(&scratch, "desk")
+                .query_row(
+                    "SELECT count(*) FROM server_setting WHERE key LIKE 'outbox.%'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    })
+    .await;
+}
+
+/// Makes every revocation in the hub's `server.db` fail, or work again.
+fn revoking(scratch: &Scratch, works: bool) {
+    server_db(scratch, "hub")
+        .execute_batch(if works {
+            "DROP TRIGGER no_revoking"
+        } else {
+            "CREATE TRIGGER no_revoking BEFORE UPDATE OF revoked_at_ms ON session
+             BEGIN SELECT RAISE(ABORT, 'invented'); END"
+        })
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_is_refused_while_the_token_before_cannot_be_ended() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, _hub_client, desk, desk_client) = linked(&scratch).await;
+        let id = desk.server_id();
+        drop(desk_client);
+        desk.stop().await.unwrap();
+        let old = token(&scratch);
+        let new = renew(&scratch, &hub, id, &old).await;
+        revoking(&scratch, false);
+        let socket = linked_socket(&hub, &Credential::new(&new)).await;
+        let refused = socket.hello(&hello()).await.unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Internal), "{refused}");
+        assert!(takes(&hub, &old).await);
+        // Said again once it can be, it is taken, and the old one ends.
+        revoking(&scratch, true);
+        socket.hello(&hello()).await.unwrap();
+        assert!(!takes(&hub, &old).await);
+        assert_eq!(active(&scratch), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exposed_token_the_database_could_not_revoke_is_revoked_later() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
+        drop(desk_client);
+        desk.stop().await.unwrap();
+        let held = token(&scratch);
+        revoking(&scratch, false);
+        let plain =
+            ritornel_client::get(hub.endpoint(), route::HEALTH, Some(&Credential::new(&held)))
+                .await
+                .unwrap();
+        assert_eq!(plain.status, 401);
+        // It opens nothing and is listed nowhere, though it is not revoked.
+        assert!(!takes(&hub, &held).await);
+        assert_eq!(status(&hub_client).await.satellites.len(), 0);
+        assert_eq!(active(&scratch), 1);
+        // The stop tries again, so the next run does not take it.
+        revoking(&scratch, true);
+        drop(hub_client);
+        let port = hub.endpoint().port();
+        hub.stop().await.unwrap();
+        assert_eq!(active(&scratch), 0);
+        let hub = restart_hub(&scratch, port).await;
+        assert!(!takes(&hub, &held).await);
     })
     .await;
 }
@@ -688,14 +918,19 @@ async fn both_tokens_work_until_the_new_one_is_used() {
         let socket = greeted(&hub, &old).await;
         let thief = ritornel_engine::Signer::from_seed([9; 32]);
         let hash = ritornel_engine::SessionToken::new(&old).hash();
+        let attempt = key();
         for wrong in [
             String::new(),
-            hex::encode(&thief.sign(&link_renew_proof(hub.server_id(), id, &hash))),
-            proof(&scratch, hub.server_id(), id, "another token"),
-            proof(&scratch, id, id, &old),
+            hex::encode(&thief.sign(&link_renew_proof(hub.server_id(), id, &hash, attempt))),
+            proof(&scratch, hub.server_id(), id, "another token", attempt),
+            proof(&scratch, id, id, &old, attempt),
+            proof(&scratch, hub.server_id(), id, &old, key()),
         ] {
             let refused = socket
-                .call::<LinkRenew>(&LinkRenewParams { proof: wrong })
+                .call::<LinkRenew>(&LinkRenewParams {
+                    attempt,
+                    proof: wrong,
+                })
                 .await
                 .unwrap_err();
             assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
@@ -710,11 +945,22 @@ async fn both_tokens_work_until_the_new_one_is_used() {
             assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{method}");
         }
 
-        // One whose answer is lost gives way to the next.
+        // One whose answer is lost ends with the old, once another is used.
         let lost = renew(&scratch, &hub, id, &old).await;
-        let new = renew(&scratch, &hub, id, &old).await;
-        assert!(!takes(&hub, &lost).await);
-        assert_eq!(active(&scratch), 2);
+        let new = renew_as(&scratch, &hub, id, &old, attempt).await.unwrap();
+        assert_eq!(active(&scratch), 3);
+        // The same request again is refused: it is given no token, and ends
+        // none that was.
+        let refused = renew_as(&scratch, &hub, id, &old, attempt)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason(&refused).as_deref(),
+            Some("attempt_used"),
+            "{refused}"
+        );
+        assert!(takes(&hub, &new).await && takes(&hub, &lost).await);
+        assert_eq!(active(&scratch), 3);
         // Listed once.
         assert_eq!(status(&hub_client).await.satellites.len(), 1);
 
@@ -725,7 +971,7 @@ async fn both_tokens_work_until_the_new_one_is_used() {
         socket.call::<LibraryStats>(&NoParams {}).await.unwrap();
         // So does the new, until it opens a session.
         assert!(takes(&hub, &new).await);
-        assert_eq!(active(&scratch), 2);
+        assert_eq!(active(&scratch), 3);
 
         // A hub that starts again takes both.
         let port = hub.endpoint().port();
@@ -739,7 +985,7 @@ async fn both_tokens_work_until_the_new_one_is_used() {
         assert!(takes(&hub, &old).await);
         confirmed.hello(&hello()).await.unwrap();
         closed(&mut socket).await;
-        assert!(!takes(&hub, &old).await);
+        assert!(!takes(&hub, &old).await && !takes(&hub, &lost).await);
         assert_eq!(active(&scratch), 1);
         // Confirmed in words as well, which changes nothing more.
         confirmed.call::<LinkConfirm>(&NoParams {}).await.unwrap();
@@ -802,12 +1048,16 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
         let (hub, hub_client, desk, desk_client) = linked_player(&scratch).await;
         // Each route a token may come to in the open, those that ask for no
         // credential among them.
-        for path in [
-            route::HEALTH,
-            route::DESCRIPTOR,
-            route::WS,
-            "/v1/nothing-here",
-            route::LINK,
+        // and each place a credential may ride.
+        let art = format!("{}/{}/64", route::ART, key());
+        for (path, in_query) in [
+            (route::HEALTH, None),
+            (route::DESCRIPTOR, None),
+            (route::WS, None),
+            ("/v1/nothing-here", None),
+            (route::LINK, None),
+            (route::WS, Some("ticket")),
+            (art.as_str(), Some("token")),
         ] {
             present(&hub_client, desk.server_id()).await;
             let held = token(&scratch);
@@ -832,6 +1082,12 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
                 .unwrap();
                 assert_eq!(post(&hub, &asked).await.0, 403);
                 answer.status
+            } else if let Some(name) = in_query {
+                let path = format!("{path}?{name}={held}");
+                ritornel_client::get(hub.endpoint(), &path, None)
+                    .await
+                    .unwrap()
+                    .status
             } else {
                 ritornel_client::get(hub.endpoint(), path, Some(&credential))
                     .await
@@ -878,14 +1134,6 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
             .unwrap();
         assert_eq!(status(&hub_client).await.satellites.len(), 1);
         forwards(&desk_client).await;
-
-        // The token is in no log.
-        let exposed = token(&scratch);
-        let logs = scratch.data_dir("hub").join("logs");
-        for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
-            let text = std::fs::read_to_string(entry.path()).unwrap();
-            assert!(!text.contains(&exposed));
-        }
     })
     .await;
 }
@@ -968,6 +1216,74 @@ async fn a_rotation_its_hub_does_not_confirm_is_finished_later_and_holds_up_no_u
         assert_eq!(status(&desk_client).await.role, ServerRole::Unassigned);
         assert!(waiting.await.unwrap().is_err());
         relay.hold(false);
+    })
+    .await;
+}
+
+/// The real `ritornel-server`, killed when the test is done with it.
+struct Program(std::process::Child);
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_token_seen_in_plain_http_is_in_no_log() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
+        drop((hub_client, desk_client));
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+        // The hub as its program runs it, with its log.
+        let data_dir = scratch.data_dir("hub");
+        let _program = Program(
+            std::process::Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
+                .args(["serve", "--listen", "127.0.0.1:0", "--data-dir"])
+                .arg(&data_dir)
+                .env("RITORNEL_LOG_LEVEL", "debug")
+                .env_remove("RITORNEL_BACKUP_DIR")
+                .env_remove("RITORNEL_NAME")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let endpoint = loop {
+            if let Ok(found) = ritornel_client::local::find(&data_dir).await
+                && found.connect().await.is_ok()
+            {
+                let named = std::fs::read(data_dir.join("server.json")).unwrap();
+                let named: ritornel_client::contract::local::ServerJson =
+                    serde_json::from_slice(&named).unwrap();
+                break named.endpoint;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let held = token(&scratch);
+        let plain = ritornel_client::get(endpoint, route::HEALTH, Some(&Credential::new(&held)))
+            .await
+            .unwrap();
+        assert_eq!(plain.status, 401);
+        let path = format!("{}?ticket={held}", route::WS);
+        ritornel_client::get(endpoint, &path, None).await.unwrap();
+        let logged = || -> String {
+            std::fs::read_dir(data_dir.join("logs"))
+                .unwrap()
+                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect()
+        };
+        while !logged().contains("link token came over plain HTTP") {
+            // sleep: the log is written behind the answer; the test's WAIT
+            // bounds the looks.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!logged().contains(&held));
+        assert_eq!(active(&scratch), 0);
     })
     .await;
 }

@@ -4797,6 +4797,11 @@ export type LinkPlayerEvent = { "topic": "playback" } & PlaybackEvent | { "topic
  */
 export type LinkRenewParams = {
   /**
+   * This attempt's ID, made by the satellite. The hub answers one once:
+   * its token is not kept, so the same attempt again is refused.
+   */
+  attempt: string,
+  /**
    * The signature, as 128 hex digits, of [`link_renew_proof`] with the
    * key the satellite proved when it joined.
    */

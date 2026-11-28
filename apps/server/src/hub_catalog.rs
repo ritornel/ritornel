@@ -416,6 +416,18 @@ impl HubCatalog {
         }
     }
 
+    /// Whether this reads the hub through `uplink`: the link there was when
+    /// it was made may have ended, or been made again, since.
+    pub(crate) fn is_through(&self, uplink: &Arc<Uplink>) -> bool {
+        Arc::ptr_eq(&self.uplink, uplink)
+    }
+
+    /// Keeps what was learnt of the hub's library, unless the link it was
+    /// learnt through is over.
+    fn learn(&self, learn: impl FnOnce(&HubCache)) {
+        self.uplink.while_linked(|| learn(&self.index));
+    }
+
     /// Returns a lock-safe local view backed only by [`HubCache`] and local
     /// disk, never issuing hub RPCs.
     pub(crate) fn local(&self) -> LocalHubCatalog {
@@ -483,20 +495,21 @@ impl HubCatalog {
                 if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
                     return Ok(copy);
                 }
-                self.index
-                    .record_fetch_failure(appearance, FetchFailure::Unreachable);
+                self.learn(|index| {
+                    index.record_fetch_failure(appearance, FetchFailure::Unreachable);
+                });
                 return Err(Error::HubUnreachable(why));
             }
             Offered::Failed(error) => {
-                self.index
-                    .record_fetch_failure(appearance, FetchFailure::NoCopy);
+                self.learn(|index| index.record_fetch_failure(appearance, FetchFailure::NoCopy));
                 return Err(error);
             }
         };
         if copies.is_empty() {
-            self.index.forget_copies(appearance);
-            self.index
-                .record_fetch_failure(appearance, FetchFailure::NoCopy);
+            self.learn(|index| {
+                index.forget_copies(appearance);
+                index.record_fetch_failure(appearance, FetchFailure::NoCopy);
+            });
             return Err(Error::Playback(
                 "the hub has no copy of this track".to_owned(),
             ));
@@ -513,7 +526,7 @@ impl HubCatalog {
                         all_unreachable = false;
                         continue;
                     };
-                    self.index.record_cached_copy(appearance, copy.clone());
+                    self.learn(|index| index.record_cached_copy(appearance, copy.clone()));
                     return Ok(Copy::fetched(
                         copy.source_item_id,
                         copy.revision,
@@ -531,14 +544,12 @@ impl HubCatalog {
                 }
             }
         }
-        self.index.record_fetch_failure(
-            appearance,
-            if all_unreachable {
-                FetchFailure::Unreachable
-            } else {
-                FetchFailure::NoCopy
-            },
-        );
+        let failure = if all_unreachable {
+            FetchFailure::Unreachable
+        } else {
+            FetchFailure::NoCopy
+        };
+        self.learn(|index| index.record_fetch_failure(appearance, failure));
         Err(last)
     }
 
@@ -620,14 +631,19 @@ impl HubCatalog {
         let Some(pulled) = pulled.flatten() else {
             discard(&part);
             return Err(if self.uplink.ended() {
-                Error::HubUnreachable("the link to the hub has ended".to_owned())
+                link_over()
             } else {
                 stopping()
             });
         };
         match pulled {
             Ok(bytes) if bytes == copy.size_bytes => {
-                std::fs::rename(&part, &kept)
+                let Some(renamed) = self.uplink.while_linked(|| std::fs::rename(&part, &kept))
+                else {
+                    discard(&part);
+                    return Err(link_over());
+                };
+                renamed
                     .inspect_err(|_| {
                         discard(&part);
                     })
@@ -666,6 +682,12 @@ impl HubCatalog {
 /// What a pull the server's stop ended says.
 fn stopping() -> Error {
     Error::Playback("the server is stopping".to_owned())
+}
+
+/// What a pull cut short by its link ending says: nothing is known of the
+/// track.
+fn link_over() -> Error {
+    Error::HubUnreachable("the link to the hub has ended".to_owned())
 }
 
 /// Removes what a pull that did not finish wrote. One that cannot be
@@ -790,7 +812,7 @@ impl Catalog for HubCatalog {
             shown.extend(read.tracks.iter().map(|track| track.as_ref().map(display)));
         }
         if !to_cache.is_empty() {
-            self.index.record_tracks(&to_cache);
+            self.learn(|index| index.record_tracks(&to_cache));
         }
         Ok(shown)
     }
@@ -804,7 +826,7 @@ impl Catalog for HubCatalog {
         let copies = match self.offered(appearance) {
             Offered::Answered(LinkCopies { copies }) => {
                 if copies.is_empty() {
-                    self.index.forget_copies(appearance);
+                    self.learn(|index| index.forget_copies(appearance));
                 }
                 copies
             }
@@ -820,7 +842,7 @@ impl Catalog for HubCatalog {
             let kept = self.kept(copy);
             if let Some(facts) = facts_of(&kept).filter(|facts| facts.size_bytes == copy.size_bytes)
             {
-                self.index.record_cached_copy(appearance, copy.clone());
+                self.learn(|index| index.record_cached_copy(appearance, copy.clone()));
                 return Ok(vec![Copy::fetched(
                     copy.source_item_id,
                     copy.revision,
@@ -848,7 +870,7 @@ impl Catalog for HubCatalog {
     fn first_listener(&self) -> Result<Option<Id>, Error> {
         let listener = self.read(&LinkTracksParams::default())?.listener;
         if let Some(listener) = listener {
-            self.index.record_listener(listener);
+            self.learn(|index| index.record_listener(listener));
         }
         Ok(listener)
     }
@@ -885,7 +907,7 @@ impl Catalog for HubCatalog {
             release: Some(release),
         })?;
         if let Some(tracks) = &read.release {
-            self.index.record_tracks(tracks);
+            self.learn(|index| index.record_tracks(tracks));
         }
         Ok(read
             .release

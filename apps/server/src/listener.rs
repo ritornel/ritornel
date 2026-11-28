@@ -459,19 +459,33 @@ async fn require_credential(
         .extensions()
         .get::<Secure>()
         .is_some_and(|secure| secure.0);
-    let presented = bearer(request.headers());
+    let authenticated = bearer(request.headers()).and_then(|token| core.authenticate(&token));
     // A link session's token is taken over TLS alone. One that came in the
-    // open, on any route, may have been read on its way: it is revoked before
-    // anything is answered, and the request goes on without it.
-    let authenticated = presented.and_then(|token| core.authenticate(&token));
-    let exposed = match authenticated {
-        Some((_, Some(peer))) if !secure => Some(peer),
-        _ => None,
+    // open, on any route and wherever a credential may ride, may have been
+    // read on its way: it is revoked before anything is answered, and the
+    // request goes on without it.
+    let exposed: Vec<Peer> = if secure {
+        Vec::new()
+    } else {
+        let in_query = [socket_ticket(&request), media_token(&request)]
+            .into_iter()
+            .flatten()
+            .filter_map(|token| core.authenticate(&SessionToken::new(token)));
+        authenticated
+            .into_iter()
+            .chain(in_query)
+            .filter_map(|(_, peer)| peer)
+            .collect()
     };
-    if let Some(peer) = exposed {
+    if !exposed.is_empty() {
         let core = Arc::clone(&core);
         // It writes `server.db`.
-        let _ = tokio::task::spawn_blocking(move || core.revoke_exposed(peer)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            for peer in exposed {
+                core.revoke_exposed(peer);
+            }
+        })
+        .await;
         // A join is refused where it is read, with the invite it names.
         if request.uri().path() != route::LINK {
             return unauthorized();
@@ -488,9 +502,7 @@ async fn require_credential(
     }
     // Each check is a comparison in memory. It reads no file and no
     // database, so a request costs an async worker nothing it could wait on.
-    let by_header = authenticated
-        .filter(|_| exposed.is_none())
-        .map(|(caller, peer)| (caller, peer, Presented::Header));
+    let by_header = authenticated.map(|(caller, peer)| (caller, peer, Presented::Header));
     let admitted = by_header
         .or_else(|| {
             socket_ticket(&request)
@@ -559,7 +571,9 @@ fn until(response: Response, ended: watch::Receiver<()>) -> Response {
             |sending| async {
                 let (mut chunks, mut ended) = sending?;
                 tokio::select! {
-                    // Nothing is sent on it: it closes.
+                    // First, so that nothing more is sent once it has closed.
+                    // Nothing is sent on it.
+                    biased;
                     _ = ended.changed() => {
                         Some((Err(axum::Error::new("the link session has ended")), None))
                     }
@@ -929,19 +943,22 @@ async fn art(
             Ok(answer) if answer.status == 200 => {
                 let body = answer.body.clone();
                 // Written beside it and moved into place, so a reader never
-                // finds half a cover.
+                // finds half a cover, and only while the link it came through
+                // holds: unlinking lets go of every cover kept.
                 let kept = tokio::task::spawn_blocking(move || {
-                    if let Some(folder) = cached.parent() {
-                        std::fs::create_dir_all(folder)?;
-                    }
-                    let part = cached.with_extension("part");
-                    std::fs::write(&part, body)?;
-                    std::fs::rename(&part, &cached).inspect_err(|_| {
-                        let _ = std::fs::remove_file(&part);
+                    uplink.while_linked(|| {
+                        if let Some(folder) = cached.parent() {
+                            std::fs::create_dir_all(folder)?;
+                        }
+                        let part = cached.with_extension("part");
+                        std::fs::write(&part, body)?;
+                        std::fs::rename(&part, &cached).inspect_err(|_| {
+                            let _ = std::fs::remove_file(&part);
+                        })
                     })
                 })
                 .await;
-                if !matches!(kept, Ok(Ok(()))) {
+                if !matches!(kept, Ok(Some(Ok(())))) {
                     debug!("a cover from the hub could not be kept");
                 }
                 jpeg(answer.body)

@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 use super::player::{Direction, PlayTracks, Player, PlayerSetup, Request, Status};
 use super::renderer::fake::Fake;
 use super::store::Staged;
-use super::{SendStamps, deliver_listens, deliver_listens_to};
+use super::{Destination, SendStamps, deliver_listens, deliver_listens_to};
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::timekeeping::fixed::FixedTimekeeper;
 use crate::{
@@ -1087,7 +1087,10 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
     let pass = |stop: &dyn Fn() -> bool| {
         deliver_listens_to(
             &rig.server,
-            &ingest,
+            &Destination {
+                library: rig.library.library_id(),
+                ingest: &ingest,
+            },
             &*rig.clock,
             &|| stamps,
             &|| Ok(()),
@@ -1100,7 +1103,10 @@ fn a_pass_told_to_stop_leaves_the_listens_it_has_not_sent_staged_and_due() {
     assert_eq!((first.delivered.len(), first.failed.len()), (1, 0));
     assert_eq!(first.next_due_ms, None);
     // The two left are as they were: not tried, so not put off.
-    let (due, _) = rig.server.due_deliveries(rig.clock.now_ms(), 100).unwrap();
+    let (due, _) = rig
+        .server
+        .due_deliveries(rig.library.library_id(), rig.clock.now_ms(), 100)
+        .unwrap();
     assert_eq!(due.len(), 2);
     assert!(due.iter().all(|delivery| delivery.attempts == 0));
     assert_eq!(rig.staged().len(), 2);
@@ -1133,7 +1139,10 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
     };
     let pass = deliver_listens_to(
         &rig.server,
-        &cut,
+        &Destination {
+            library: rig.library.library_id(),
+            ingest: &cut,
+        },
         &*rig.clock,
         &|| stamps,
         &|| Ok(()),
@@ -1142,7 +1151,10 @@ fn a_send_the_stop_cuts_short_is_left_as_it_was_and_taken_once_by_the_next_run()
     )
     .unwrap();
     assert_eq!(pass, super::Delivered::default());
-    let (due, _) = rig.server.due_deliveries(rig.clock.now_ms(), 100).unwrap();
+    let (due, _) = rig
+        .server
+        .due_deliveries(rig.library.library_id(), rig.clock.now_ms(), 100)
+        .unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].attempts, 0);
     assert!(rig.server.failing_deliveries().unwrap().is_none());
@@ -4527,7 +4539,10 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
 
     let first = super::deliver_listens_to(
         &rig.server,
-        &|_, _| Err(Error::RejectedListen("unknown appearance".to_owned())),
+        &Destination {
+            library: rig.library.library_id(),
+            ingest: &|_, _| Err(Error::RejectedListen("unknown appearance".to_owned())),
+        },
         &*rig.clock,
         &|| rig.stamps(),
         &|| Ok(()),
@@ -4544,9 +4559,12 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
     let called = std::sync::atomic::AtomicUsize::new(0);
     let second = super::deliver_listens_to(
         &rig.server,
-        &|_, _| {
-            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(crate::Ingested::Stored(1))
+        &Destination {
+            library: rig.library.library_id(),
+            ingest: &|_, _| {
+                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::Ingested::Stored(1))
+            },
         },
         &*rig.clock,
         &|| rig.stamps(),

@@ -10,7 +10,7 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     HubStatus, Id, LinkInvite, LinkInviteParams, LinkJoinParams, LinkRotateParams, LinkStatus,
-    LinkUnlinkParams, NoParams, TokenRole,
+    LinkUnlinkParams, NoParams, ServerRole, TokenRole,
 };
 use ritornel_client::local;
 
@@ -72,13 +72,16 @@ pub(crate) fn link(
             let status = server::ask(&args.server, env, async |client| {
                 let server_id = match target {
                     None => None,
-                    Some(target) => {
-                        let linked = client.call::<LinkStatusCall>(&NoParams {}).await?;
-                        match satellite(&linked, target) {
-                            Ok(satellite) => Some(satellite),
-                            Err(why) => return Ok(Err(why)),
+                    Some(target) => match target.parse() {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            let linked = client.call::<LinkStatusCall>(&NoParams {}).await?;
+                            match satellite(&linked, target) {
+                                Ok(satellite) => Some(satellite),
+                                Err(why) => return Ok(Err(why)),
+                            }
                         }
-                    }
+                    },
                 };
                 let status = client
                     .call::<LinkUnlink>(&LinkUnlinkParams {
@@ -94,7 +97,7 @@ pub(crate) fn link(
                 out,
                 &status,
                 serde_json::to_string_pretty,
-                |status| render_unlinked(status, target.is_some()),
+                render_unlinked,
             )
         }
         LinkCommand::Rotate(args) => {
@@ -163,11 +166,8 @@ fn first_line(from: &mut dyn BufRead) -> Result<String, Error> {
     Ok(String::new())
 }
 
-/// The satellite `target` names, by its ID or by a name one alone has.
+/// The satellite that alone has the name `target`.
 fn satellite(status: &LinkStatus, target: &str) -> Result<Id, &'static str> {
-    if let Ok(id) = target.parse() {
-        return Ok(id);
-    }
     let mut named = status
         .satellites
         .iter()
@@ -186,8 +186,10 @@ fn render_invite(invite: &LinkInvite) -> String {
     )
 }
 
-fn render_unlinked(status: &LinkStatus, satellite: bool) -> String {
-    let what = if satellite {
+/// On a hub, one of its satellites was unlinked; on any other server, which
+/// was a satellite, the server itself.
+fn render_unlinked(status: &LinkStatus) -> String {
+    let what = if status.role == ServerRole::Hub {
         "The satellite is unlinked. Its listens stay.\n"
     } else {
         "This server is no longer linked to its hub. The hub takes its token until it is unlinked \
@@ -376,8 +378,8 @@ mod tests {
     }
 
     #[test]
-    fn a_satellite_is_named_by_its_id_or_a_name_it_alone_has() {
-        use ritornel_client::contract::{Awake, SatelliteStatus, ServerRole};
+    fn a_satellite_is_named_by_a_name_it_alone_has() {
+        use ritornel_client::contract::{Awake, SatelliteStatus};
         let satellites = [(1, "Desk"), (2, "Attic"), (3, "Attic")]
             .map(|(id, name)| SatelliteStatus {
                 server_id: Id::from_bytes([id; 16]),
@@ -405,8 +407,13 @@ mod tests {
                 .unwrap_err()
                 .contains("no satellite")
         );
-        let id = Id::from_bytes([3; 16]);
-        assert_eq!(satellite(&status, &id.to_string()), Ok(id));
+        assert!(render_unlinked(&status).contains("The satellite is unlinked"));
+        let left = LinkStatus {
+            role: ServerRole::Unassigned,
+            satellites: Vec::new(),
+            ..status
+        };
+        assert!(render_unlinked(&left).contains("no longer linked to its hub"));
     }
 
     #[test]

@@ -370,6 +370,9 @@ pub struct LinkPinged {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRenewParams {
+    /// This attempt's ID, made by the satellite. The hub answers one once:
+    /// its token is not kept, so the same attempt again is refused.
+    pub attempt: Id,
     /// The signature, as 128 hex digits, of [`link_renew_proof`] with the
     /// key the satellite proved when it joined.
     pub proof: String,
@@ -393,15 +396,16 @@ impl fmt::Debug for LinkRenewed {
 }
 
 /// What a satellite signs to renew its link session: a fixed label, the
-/// hub's ID, its own, and the SHA-256 of the token it holds. The signature
-/// is good for replacing that token alone.
-pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32]) -> Vec<u8> {
+/// hub's ID, its own, the SHA-256 of the token it holds, and the attempt's
+/// ID. The signature is good for replacing that token, once.
+pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32], attempt: Id) -> Vec<u8> {
     const LABEL: &[u8] = b"ritornel link renew proof v1\0";
-    let mut message = Vec::with_capacity(LABEL.len() + 16 + 16 + 32);
+    let mut message = Vec::with_capacity(LABEL.len() + 16 + 16 + 32 + 16);
     message.extend_from_slice(LABEL);
     message.extend_from_slice(hub.as_bytes());
     message.extend_from_slice(satellite.as_bytes());
     message.extend_from_slice(token_hash);
+    message.extend_from_slice(attempt.as_bytes());
     message
 }
 
@@ -553,15 +557,17 @@ mod tests {
     }
 
     #[test]
-    fn a_renewal_proof_names_the_hub_the_satellite_and_the_token_it_replaces() {
+    fn a_renewal_proof_names_the_hub_the_satellite_the_token_it_replaces_and_the_attempt() {
         let hub = Id::from_bytes([1; 16]);
         let satellite = Id::from_bytes([2; 16]);
-        let proof = link_renew_proof(hub, satellite, &[9; 32]);
+        let attempt = Id::from_bytes([4; 16]);
+        let proof = link_renew_proof(hub, satellite, &[9; 32], attempt);
         assert!(proof.starts_with(b"ritornel link renew proof v1\0"));
         for other in [
-            link_renew_proof(satellite, satellite, &[9; 32]),
-            link_renew_proof(hub, hub, &[9; 32]),
-            link_renew_proof(hub, satellite, &[8; 32]),
+            link_renew_proof(satellite, satellite, &[9; 32], attempt),
+            link_renew_proof(hub, hub, &[9; 32], attempt),
+            link_renew_proof(hub, satellite, &[8; 32], attempt),
+            link_renew_proof(hub, satellite, &[9; 32], hub),
         ] {
             assert_ne!(proof, other);
         }

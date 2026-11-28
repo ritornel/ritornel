@@ -568,8 +568,8 @@ methods! {
     /// of the hub that made the link. It checks that the hub holds the key
     /// the link names before it sends anything. A satellite joins its own
     /// hub again, as after the hub was restored or unlinked it, and its
-    /// link is replaced in one step: what it holds stays until the hub has
-    /// granted the new one. Another hub is refused until this server is
+    /// link is replaced in one step: the link it holds works until the new
+    /// one is kept and used. Another hub is refused until this server is
     /// unlinked.
     LinkJoin: "link.join", Command, needs: [AccessManage],
     LinkJoinParams => LinkStatus;
@@ -631,7 +631,7 @@ methods! {
     /// `link.renew`: on a hub, issues a satellite another link session in
     /// place of the one it calls on, which holds until the new one is
     /// used. The satellite proves it holds its key, so a token alone does
-    /// not renew itself.
+    /// not renew itself, and each attempt is answered once.
     LinkRenew: "link.renew", Session, needs: [],
     LinkRenewParams => LinkRenewed, link_only: true;
 

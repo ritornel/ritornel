@@ -68,7 +68,11 @@ fn an_invite_is_read_from_a_file_or_the_standard_input_and_a_link_is_replaced_an
     assert_eq!(ended.code, Some(0), "{}", ended.stderr);
 
     // Unlinked on the satellite, and joined with the link itself.
-    let text = ok(&desk, &["link", "unlink"]);
+    let hub_id = json(&desk, &["link", "status"])["hub"]["serverId"].clone();
+    let (code, _, stderr) = ritornelctl(&desk, &["link", "unlink", "Hub"]);
+    assert_ne!(code, Some(0), "{stderr}");
+    // By its hub's ID, or with nothing named, it is its own link that ends.
+    let text = ok(&desk, &["link", "unlink", hub_id.as_str().unwrap()]);
     assert!(text.contains("no longer linked"), "{text}");
     assert_eq!(json(&desk, &["link", "status"])["role"], "unassigned");
     let (code, _, stderr) = ritornelctl(&desk, &["link", "unlink"]);

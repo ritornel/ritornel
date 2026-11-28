@@ -19,6 +19,7 @@ use crate::{
 const JOIN_METHOD: &str = "link.join";
 const UNLINK_METHOD: &str = "link.unlink";
 const ROTATE_METHOD: &str = "link.rotate";
+const RENEW_METHOD: &str = "link.renew";
 const CARRIED_OUT: &str = "true";
 
 /// A satellite's link to its hub.
@@ -49,18 +50,6 @@ impl HubLink {
         (self.hub, self.hub_public_key, self.library_id)
             == (other.hub, other.hub_public_key, other.library_id)
     }
-}
-
-/// A link session issued in place of another.
-#[derive(Debug, Clone)]
-pub struct RenewedSession {
-    /// Its public ID.
-    pub session: Id,
-    /// Its token, returned here only.
-    pub token: SessionToken,
-    /// The sessions it took the place of at once: ones issued before it and
-    /// never used.
-    pub revoked: Vec<Id>,
 }
 
 /// One satellite's session at a hub.
@@ -99,10 +88,18 @@ impl ServerStore {
     /// A satellite of that hub and library, under the key it pinned, has its
     /// link replaced: the token, the routes, the hub's epoch and its name. A
     /// server that holds a library, or is linked to another hub or library,
-    /// is refused and left as it was.
-    pub fn link_to_hub(&self, link: &HubLink, command: Command) -> Result<ServerIdentity, Error> {
+    /// is refused and left as it was. `None` if the command was carried out
+    /// before, and changes nothing then.
+    pub fn link_to_hub(
+        &self,
+        link: &HubLink,
+        command: Command,
+    ) -> Result<Option<ServerIdentity>, Error> {
         let link = link.clone();
         self.transact(move |transaction, now_ms, _| {
+            if receipt(transaction, &command)?.is_some() {
+                return Ok(None);
+            }
             let identity =
                 read_identity(transaction)?.ok_or(Error::Corrupt("a server with no identity"))?;
             match (identity.role, read_hub_link(transaction)?) {
@@ -139,13 +136,17 @@ impl ServerStore {
                 [link.library_id.as_bytes()],
             )?;
             record_receipt(transaction, &command, JOIN_METHOD, CARRIED_OUT, now_ms)?;
-            read_identity(transaction)?.ok_or(Error::Corrupt("a server with no identity"))
+            read_identity(transaction)?
+                .ok_or(Error::Corrupt("a server with no identity"))
+                .map(Some)
         })
     }
 
     /// Ends this server's link to its hub, for the command `command`: the
     /// link is removed and the server holds no library, in one transaction.
-    /// The player's listener goes too, since it is the hub's library's.
+    /// The player's listener goes too, since it is the hub's library's. Each
+    /// listen staged and not delivered is marked as that library's, so that
+    /// it waits for it and goes to no other (`due_deliveries`).
     ///
     /// Returns the identity as it now is, or `None` if the command was
     /// carried out before, and changes nothing then. A server with no link
@@ -155,9 +156,11 @@ impl ServerStore {
             if receipt(transaction, &command)?.is_some() {
                 return Ok(None);
             }
-            if transaction.execute("DELETE FROM hub_link WHERE id = 1", [])? == 0 {
+            let Some(link) = read_hub_link(transaction)? else {
                 return Err(Error::NotFound("a link to a hub"));
-            }
+            };
+            mark_listens_of(transaction, link.library_id)?;
+            transaction.execute("DELETE FROM hub_link WHERE id = 1", [])?;
             transaction.execute(
                 "UPDATE server_identity SET role = 'unassigned', library_id = NULL WHERE id = 1",
                 [],
@@ -175,15 +178,19 @@ impl ServerStore {
 
     /// Replaces the token of this server's link with `new`, for the command
     /// `command`, if the link still holds `old`. Whether it did: a link
-    /// ended or made again meanwhile is left as it is.
+    /// ended or made again meanwhile is left as it is. `None` if the command
+    /// was carried out before, and changes nothing then.
     pub fn replace_link_token(
         &self,
         old: &SessionToken,
         new: &SessionToken,
         command: Command,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<bool>, Error> {
         let (old, new) = (old.clone(), new.clone());
         self.transact(move |transaction, now_ms, _| {
+            if receipt(transaction, &command)?.is_some() {
+                return Ok(None);
+            }
             let replaced = transaction.execute(
                 "UPDATE hub_link SET token = ?1 WHERE id = 1 AND token = ?2",
                 (new.expose(), old.expose()),
@@ -191,7 +198,7 @@ impl ServerStore {
             if replaced {
                 record_receipt(transaction, &command, ROTATE_METHOD, CARRIED_OUT, now_ms)?;
             }
-            Ok(replaced)
+            Ok(Some(replaced))
         })
     }
 
@@ -215,9 +222,10 @@ impl ServerStore {
     /// Issues a link session for the satellite `peer`, which proved it
     /// holds `public_key`, labelled with its name, and returns its public ID
     /// and its token. The token is returned here only: the database keeps
-    /// its hash. A session the satellite held before is revoked in the same
-    /// transaction, so a satellite that joins again holds one session. A
-    /// server ID that was linked with another key is refused, so an invite
+    /// its hash. A session the satellite held before stays until the new one
+    /// is confirmed ([`confirm_link_session`](Self::confirm_link_session)),
+    /// so a satellite that joins again and cannot keep the new link has the
+    /// one it had. A server ID that was linked with another key is refused, so an invite
     /// cannot take over a satellite that is linked already.
     pub fn issue_link_session(
         &self,
@@ -245,12 +253,6 @@ impl ServerStore {
                     "a server of this ID is linked already, with another key",
                 ));
             }
-            revoke(
-                transaction,
-                now_ms,
-                "peer_server_pid = ?2",
-                &[peer.as_bytes()],
-            )?;
             let token = SessionToken::generate(entropy)?;
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
@@ -274,32 +276,34 @@ impl ServerStore {
     }
 
     /// Issues another link session to the satellite that holds `current`,
-    /// with the same key, name and grant. `current` stays until the new one
-    /// is confirmed ([`confirm_link_session`](Self::confirm_link_session)).
-    /// One issued after `current` and never confirmed, as when its answer
-    /// was lost, is revoked in its place.
+    /// with the same key, name and grant, for the attempt `attempt`.
+    /// `current`, and any other issued to it, stays until the new one is
+    /// confirmed ([`confirm_link_session`](Self::confirm_link_session)).
     ///
-    /// `None` if `current` is not a link session, or has been revoked.
-    pub fn renew_link_session(&self, current: Id) -> Result<Option<RenewedSession>, Error> {
+    /// `None` if `current` is not a link session, or has been revoked. An
+    /// attempt answered before is refused as [`Error::Invalid`]: its token
+    /// is not kept, and another would be given to whoever sent it again.
+    pub fn renew_link_session(
+        &self,
+        current: Id,
+        attempt: Command,
+    ) -> Result<Option<(Id, SessionToken)>, Error> {
         self.transact(move |transaction, now_ms, entropy| {
-            let held: Option<(i64, [u8; 16])> = transaction
+            if receipt(transaction, &attempt)?.is_some() {
+                return Err(Error::Invalid("this renewal was answered before"));
+            }
+            let held: Option<i64> = transaction
                 .query_row(
-                    "SELECT id, peer_server_pid FROM session
+                    "SELECT id FROM session
                      WHERE public_id = ?1 AND revoked_at_ms IS NULL
                        AND peer_server_pid IS NOT NULL",
                     [current.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )
                 .optional()?;
-            let Some((row, peer)) = held else {
+            let Some(row) = held else {
                 return Ok(None);
             };
-            let revoked = revoke(
-                transaction,
-                now_ms,
-                "peer_server_pid = ?2 AND id > ?3",
-                &[&peer, &row],
-            )?;
             let token = SessionToken::generate(entropy)?;
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
@@ -311,11 +315,8 @@ impl ServerStore {
                  FROM session WHERE id = ?4",
                 (session.as_bytes(), token.hash(), now_ms, row),
             )?;
-            Ok(Some(RenewedSession {
-                session,
-                token,
-                revoked,
-            }))
+            record_receipt(transaction, &attempt, RENEW_METHOD, CARRIED_OUT, now_ms)?;
+            Ok(Some((session, token)))
         })
     }
 
@@ -423,7 +424,8 @@ impl ServerStore {
     }
 
     /// The link sessions that have not been revoked, oldest first. A
-    /// satellite holds one, and two while it replaces its token.
+    /// satellite holds one, and more while it replaces its token or joins
+    /// again.
     pub fn link_sessions(&self) -> Result<Vec<LinkSession>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare(
@@ -523,6 +525,22 @@ impl LibraryStore {
         )?;
         Ok(())
     }
+}
+
+/// What marks a listen staged here as one for the library it was heard from,
+/// by the listen's ID in hex: while this server is not linked to that
+/// library, it waits. One with no mark is for the library there is.
+pub(crate) const LISTEN_LIBRARY: &str = "outbox.library.";
+
+/// Marks each listen staged and not marked yet as one for `library`.
+fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Error> {
+    transaction.execute(
+        "INSERT INTO server_setting (key, value_json)
+         SELECT ?1 || hex(listen_id), json_quote(?2) FROM listen_staging WHERE true
+         ON CONFLICT (key) DO NOTHING",
+        (LISTEN_LIBRARY, library.to_string()),
+    )?;
+    Ok(())
 }
 
 /// Revokes the sessions that `which` picks and that are not revoked yet,
@@ -629,7 +647,7 @@ mod tests {
     fn joining_makes_a_server_a_satellite_of_one_hub() {
         let store = store();
         assert!(store.hub_link().unwrap().is_none());
-        let identity = store.link_to_hub(&link(), command(1)).unwrap();
+        let identity = store.link_to_hub(&link(), command(1)).unwrap().unwrap();
         assert_eq!(identity.role, Role::Satellite);
         assert_eq!(identity.library_id, Some(link().library_id));
         let kept = store.hub_link().unwrap().unwrap();
@@ -665,7 +683,7 @@ mod tests {
             linked_at_ms: 2_000,
             ..link()
         };
-        let identity = store.link_to_hub(&again, command(2)).unwrap();
+        let identity = store.link_to_hub(&again, command(2)).unwrap().unwrap();
         assert_eq!(identity.role, Role::Satellite);
         let kept = store.hub_link().unwrap().unwrap();
         assert_eq!(
@@ -676,6 +694,18 @@ mod tests {
             (kept.token.expose(), kept.linked_at_ms),
             (again.token.expose(), 2_000)
         );
+
+        // The first command again changes nothing, and its key is not taken
+        // for another.
+        assert!(store.link_to_hub(&link(), command(1)).unwrap().is_none());
+        let reused = Command {
+            fingerprint: Fingerprint::of("link.other", &[]),
+            ..command(1)
+        };
+        assert!(matches!(
+            store.link_to_hub(&link(), reused),
+            Err(Error::CommandMismatch { .. })
+        ));
 
         // Another hub, another library or another key is refused, and
         // changes nothing.
@@ -759,10 +789,13 @@ mod tests {
         let store = store();
         store.link_to_hub(&link(), command(1)).unwrap();
         let (held, new) = (link().token, SessionToken::new("c".repeat(64)));
-        assert!(!store.replace_link_token(&new, &held, command(2)).unwrap());
+        let replace = |from, to, id| store.replace_link_token(from, to, command(id));
+        assert_eq!(replace(&new, &held, 2).unwrap(), Some(false));
         assert!(store.stored_result(command(2)).unwrap().is_none());
-        assert!(store.replace_link_token(&held, &new, command(3)).unwrap());
+        assert_eq!(replace(&held, &new, 3).unwrap(), Some(true));
         assert!(store.stored_result(command(3)).unwrap().is_some());
+        // The command again, though it names the token there is now.
+        assert_eq!(replace(&new, &held, 3).unwrap(), None);
         let kept = store.hub_link().unwrap().unwrap();
         assert_eq!(kept.token.expose(), new.expose());
         // Nothing else of the link changed.
@@ -779,6 +812,14 @@ mod tests {
             .0
     }
 
+    /// Renews `current`, as the attempt `attempt`.
+    fn renewed(store: &ServerStore, current: Id, attempt: u8) -> (Id, SessionToken) {
+        store
+            .renew_link_session(current, command(attempt))
+            .unwrap()
+            .unwrap()
+    }
+
     fn active(store: &ServerStore) -> Vec<Id> {
         let sessions = store.link_sessions().unwrap();
         sessions.iter().map(|held| held.session).collect()
@@ -790,12 +831,11 @@ mod tests {
         let peer = Id::from_bytes([0x55; 16]);
         let other = joined(&store, Id::from_bytes([0x56; 16]));
         let old = joined(&store, peer);
-        let new = store.renew_link_session(old).unwrap().unwrap();
-        assert!(new.revoked.is_empty());
-        assert_eq!(active(&store), [other, old, new.session]);
+        let (new, token) = renewed(&store, old, 1);
+        assert_eq!(active(&store), [other, old, new]);
         let sessions = store.link_sessions().unwrap();
         let (held, renewed) = (&sessions[1], &sessions[2]);
-        assert_eq!(renewed.token_hash, new.token.hash());
+        assert_eq!(renewed.token_hash, token.hash());
         assert_ne!(renewed.token_hash, held.token_hash);
         assert_eq!(
             (renewed.peer, renewed.public_key, &renewed.label),
@@ -808,41 +848,62 @@ mod tests {
 
         // The old one used confirms nothing of the new.
         assert!(store.confirm_link_session(old).unwrap().is_empty());
-        assert_eq!(active(&store), [other, old, new.session]);
-        assert_eq!(store.confirm_link_session(new.session).unwrap(), [old]);
-        assert_eq!(active(&store), [other, new.session]);
+        assert_eq!(active(&store), [other, old, new]);
+        assert_eq!(store.confirm_link_session(new).unwrap(), [old]);
+        assert_eq!(active(&store), [other, new]);
         // Again, and by the one that ended, changes nothing.
-        assert!(store.confirm_link_session(new.session).unwrap().is_empty());
+        assert!(store.confirm_link_session(new).unwrap().is_empty());
         assert!(store.confirm_link_session(old).unwrap().is_empty());
-        assert!(store.renew_link_session(old).unwrap().is_none());
-        assert_eq!(active(&store), [other, new.session]);
+        assert!(store.renew_link_session(old, command(2)).unwrap().is_none());
+        assert_eq!(active(&store), [other, new]);
         // The local credential is neither renewed nor confirmed.
         let local = store.local_session().unwrap().unwrap();
-        assert!(store.renew_link_session(local).unwrap().is_none());
+        assert!(
+            store
+                .renew_link_session(local, command(3))
+                .unwrap()
+                .is_none()
+        );
         assert!(store.confirm_link_session(local).unwrap().is_empty());
         assert!(!store.revoke_link_session(local).unwrap());
     }
 
     #[test]
-    fn a_renewal_whose_answer_was_lost_gives_way_to_the_next() {
+    fn a_renewal_whose_answer_was_lost_ends_once_another_is_confirmed() {
         let store = store();
         let old = joined(&store, Id::from_bytes([0x55; 16]));
-        let lost = store.renew_link_session(old).unwrap().unwrap();
-        let new = store.renew_link_session(old).unwrap().unwrap();
-        assert_eq!(new.revoked, [lost.session]);
-        assert_eq!(active(&store), [old, new.session]);
-        assert_eq!(store.confirm_link_session(new.session).unwrap(), [old]);
+        let (lost, _) = renewed(&store, old, 1);
+        let (new, _) = renewed(&store, old, 2);
+        assert_eq!(active(&store), [old, lost, new]);
+        assert_eq!(store.confirm_link_session(new).unwrap(), [old, lost]);
+        assert_eq!(active(&store), [new]);
     }
 
     #[test]
-    fn joining_again_ends_a_renewal_under_way() {
+    fn a_renewal_sent_again_issues_nothing_and_ends_nothing() {
+        let store = store();
+        let old = joined(&store, Id::from_bytes([0x55; 16]));
+        let (new, _) = renewed(&store, old, 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                store.renew_link_session(old, command(1)),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(active(&store), [old, new]);
+    }
+
+    #[test]
+    fn joining_again_ends_what_was_issued_before_once_it_is_confirmed() {
         let store = store();
         let peer = Id::from_bytes([0x55; 16]);
         let old = joined(&store, peer);
-        let new = store.renew_link_session(old).unwrap().unwrap();
+        let (new, _) = renewed(&store, old, 1);
         let again = joined(&store, peer);
-        assert_eq!(active(&store), [again]);
-        assert!(store.confirm_link_session(new.session).unwrap().is_empty());
+        // Until then each works, so a join that fails costs nothing.
+        assert_eq!(active(&store), [old, new, again]);
+        assert_eq!(store.confirm_link_session(again).unwrap(), [old, new]);
+        assert!(store.confirm_link_session(new).unwrap().is_empty());
         assert_eq!(active(&store), [again]);
     }
 
@@ -852,11 +913,11 @@ mod tests {
         let (peer, other) = (Id::from_bytes([0x55; 16]), Id::from_bytes([0x56; 16]));
         let old = joined(&store, peer);
         let staying = joined(&store, other);
-        let new = store.renew_link_session(old).unwrap().unwrap();
+        let (new, _) = renewed(&store, old, 9);
         store.set_peer_player(peer, true).unwrap();
         let revoked = store.unlink_satellite(peer, command(1)).unwrap().unwrap();
         assert_eq!(revoked.len(), 2);
-        assert!(revoked.contains(&old) && revoked.contains(&new.session));
+        assert!(revoked.contains(&old) && revoked.contains(&new));
         assert_eq!(active(&store), [staying]);
 
         // It may be linked again, with the key it proved and no other, and
@@ -891,6 +952,7 @@ mod tests {
             .unwrap();
         assert_ne!(first, second);
         assert_ne!(first_token.expose(), second_token.expose());
+        assert_eq!(store.confirm_link_session(second).unwrap(), [first]);
         let sessions = store.link_sessions().unwrap();
         assert_eq!(sessions.len(), 1);
         let held = sessions.first().unwrap();

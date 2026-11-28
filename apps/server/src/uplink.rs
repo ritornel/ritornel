@@ -95,6 +95,9 @@ pub(crate) struct Uplink {
     token: tokio::sync::watch::Sender<SessionToken>,
     /// Whether this server is no longer linked, or is linked anew.
     over: AtomicBool,
+    /// Held while something of the hub's is kept here, so that nothing is
+    /// once [`end`](Self::end) has returned.
+    keeping: Mutex<()>,
     name: tokio::sync::watch::Sender<String>,
     runtime: Handle,
     clock: Arc<dyn Clock>,
@@ -138,6 +141,7 @@ impl Uplink {
         Self {
             token: tokio::sync::watch::Sender::new(link.token.clone()),
             over: AtomicBool::new(false),
+            keeping: Mutex::default(),
             link,
             name: tokio::sync::watch::Sender::new(name),
             runtime,
@@ -166,11 +170,15 @@ impl Uplink {
     }
 
     /// This link is over: no call is made on it from here on, every wait on
-    /// the hub ends, and its connections close.
+    /// the hub ends, its connections close, and nothing more of the hub's is
+    /// kept here through it.
     pub(crate) fn end(&self) {
         // First, so that a connection being made as this clears them is not
         // kept.
-        self.over.store(true, Ordering::SeqCst);
+        {
+            let _keeping = lock(&self.keeping);
+            self.over.store(true, Ordering::SeqCst);
+        }
         self.stop_by.send_modify(|by| {
             let now = tokio::time::Instant::now();
             *by = Some(by.map_or(now, |by| by.min(now)));
@@ -183,6 +191,14 @@ impl Uplink {
     /// Whether this link is over, rather than the server stopping.
     pub(crate) fn ended(&self) -> bool {
         self.over.load(Ordering::SeqCst)
+    }
+
+    /// Keeps something of the hub's here, with `keep`, unless this link is
+    /// over: what was read through it is then of a library this server may
+    /// no longer be linked to, and is let go. `keep` waits on no hub.
+    pub(crate) fn while_linked<T>(&self, keep: impl FnOnce() -> T) -> Option<T> {
+        let _keeping = lock(&self.keeping);
+        (!self.ended()).then(keep)
     }
 
     /// Whether the time a stop gave the hub has run out.
@@ -1217,7 +1233,11 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                     && !refused.load(Ordering::Acquire);
             }
             if !rotated {
-                tokio::time::sleep(backoff.delay(accepted)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(backoff.delay(accepted)) => (),
+                    // There is a new one to try, which may be why.
+                    _ = token.changed() => (),
+                }
             }
         }
     };
@@ -1239,6 +1259,31 @@ mod wait_tests {
             super::wait_for("corrections.lookup", usual),
             crate::bounds::HUB_LOOKUP_WAIT
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_kept_through_a_link_that_is_over() {
+        use ritornel_engine::{HubLink, Id, SessionToken, SystemClock};
+        let uplink = super::Uplink::new(
+            HubLink {
+                hub: Id::from_bytes([1; 16]),
+                hub_public_key: [2; 32],
+                hub_name: "attic".to_owned(),
+                library_id: Id::from_bytes([3; 16]),
+                hub_epoch: 1,
+                routes: Vec::new(),
+                token: SessionToken::new("held"),
+                linked_at_ms: 0,
+            },
+            "desk".to_owned(),
+            tokio::runtime::Handle::current(),
+            std::sync::Arc::new(SystemClock),
+            Duration::from_secs(8),
+        );
+        assert_eq!(uplink.while_linked(|| 1), Some(1));
+        uplink.end();
+        assert!(uplink.ended() && uplink.stopped());
+        assert_eq!(uplink.while_linked(|| 1), None);
     }
 
     #[test]

@@ -112,7 +112,10 @@ pub fn deliver_listens(
 ) -> Result<Delivered, Error> {
     deliver_listens_to(
         server,
-        &|record, stamps| library.ingest_listen(record, stamps, None),
+        &Destination {
+            library: library.library_id(),
+            ingest: &|record, stamps| library.ingest_listen(record, stamps, None),
+        },
         clock,
         stamps,
         after_ingest,
@@ -124,8 +127,17 @@ pub fn deliver_listens(
 /// What takes a listen in: the library's ingest, here or at the hub.
 pub type Ingest<'a> = &'a dyn Fn(&ListenRecord, SendStamps) -> Result<Ingested, Error>;
 
-/// Delivers listens as [`deliver_listens`] does, to whatever `ingest`
-/// sends them to, waiting at most `max_backoff_ms` before a failed one is
+/// Where listens are delivered.
+#[allow(missing_debug_implementations)]
+pub struct Destination<'a> {
+    /// The library that takes them in. A listen heard from another waits.
+    pub library: crate::Id,
+    /// What takes one in.
+    pub ingest: Ingest<'a>,
+}
+
+/// Delivers listens as [`deliver_listens`] does, to wherever `to` takes
+/// them, waiting at most `max_backoff_ms` before a failed one is
 /// tried again.
 ///
 /// `stop` is asked before each listen is sent, and after one fails. Once
@@ -134,7 +146,7 @@ pub type Ingest<'a> = &'a dyn Fn(&ListenRecord, SendStamps) -> Result<Ingested, 
 /// due, for the next run, and no next pass is asked for in this one.
 pub fn deliver_listens_to(
     server: &ServerStore,
-    ingest: Ingest<'_>,
+    to: &Destination<'_>,
     clock: &dyn Clock,
     stamps: &dyn Fn() -> SendStamps,
     after_ingest: &dyn Fn() -> Result<(), Error>,
@@ -142,7 +154,7 @@ pub fn deliver_listens_to(
     stop: &dyn Fn() -> bool,
 ) -> Result<Delivered, Error> {
     let now = clock.now_ms();
-    let (due, mut next_due_ms) = server.due_deliveries(now, PER_PASS)?;
+    let (due, mut next_due_ms) = server.due_deliveries(to.library, now, PER_PASS)?;
     // A full pass may have left more that are due already: the next pass
     // is due at once.
     if due.len() >= PER_PASS as usize {
@@ -173,7 +185,7 @@ pub fn deliver_listens_to(
                 };
                 record(&staged, actor, pause)
             })
-            .and_then(|record| ingest(&record, stamps()));
+            .and_then(|record| (to.ingest)(&record, stamps()));
         match sent {
             Ok(ingested) => {
                 after_ingest()?;

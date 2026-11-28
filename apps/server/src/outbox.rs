@@ -301,7 +301,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use ritornel_engine::playback::{OutboxStatus, deliver_listens_to};
+    use ritornel_engine::playback::{Destination, OutboxStatus, deliver_listens_to};
     use ritornel_engine::{Clock, Error as EngineError, Id, OsEntropy, SendStamps, ServerStore};
 
     use crate::cli::run;
@@ -386,14 +386,17 @@ mod tests {
         };
         let done = deliver_listens_to(
             &store,
-            &|record, _| {
-                if record.listen_id == rejected_id {
-                    Err(EngineError::RejectedListen(
-                        "unknown listener on restored hub".to_owned(),
-                    ))
-                } else {
-                    Err(EngineError::Playback("hub offline".to_owned()))
-                }
+            &Destination {
+                library: Id::from_bytes([0x77; 16]),
+                ingest: &|record, _| {
+                    if record.listen_id == rejected_id {
+                        Err(EngineError::RejectedListen(
+                            "unknown listener on restored hub".to_owned(),
+                        ))
+                    } else {
+                        Err(EngineError::Playback("hub offline".to_owned()))
+                    }
+                },
             },
             &*clock,
             &stamps,
