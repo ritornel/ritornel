@@ -138,11 +138,21 @@ impl std::fmt::Debug for CoverPool {
 }
 
 /// Sets its flag when it is dropped: a request whose client has gone.
-pub(crate) struct CancelOnDrop(Arc<AtomicBool>);
+pub(crate) struct CancelOnDrop(Option<Arc<AtomicBool>>);
+
+impl CancelOnDrop {
+    /// Lets the work run whether or not whoever asked for it still waits:
+    /// work that keeps what it makes, for whoever asks next.
+    pub(crate) fn keep(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        if let Some(cancelled) = &self.0 {
+            cancelled.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -178,7 +188,7 @@ impl CoverPool {
         }
         drop(queue);
         self.shared.ready.notify_one();
-        CancelOnDrop(cancelled)
+        CancelOnDrop(Some(cancelled))
     }
 
     /// Stops taking work, drops what is waiting, and waits for what is in
