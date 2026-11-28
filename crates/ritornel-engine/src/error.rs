@@ -124,6 +124,8 @@ pub enum Error {
     Invalid(&'static str),
     /// The output failed.
     Playback(String),
+    /// The hub could not be reached for a transient playback lookup.
+    HubUnreachable(String),
     /// A queue edit was decided on a revision of the queue it has moved
     /// past, so it changed nothing.
     StaleQueue {
@@ -132,6 +134,9 @@ pub enum Error {
     },
     /// The hub cannot take a listen: what it names does not hold together.
     BadListen(&'static str),
+    /// A remote hub permanently rejected a listen (for example after a
+    /// backup restore) and retrying it would never succeed.
+    RejectedListen(String),
     /// A write that only worked out what it would do, and was rolled back
     /// on purpose: the derived history before and after. It never reaches
     /// a caller.
@@ -235,11 +240,13 @@ impl fmt::Display for Error {
             Self::PlanStale => f.write_str("the library changed while a resolution was planned"),
             Self::NotFound(what) | Self::Invalid(what) => f.write_str(what),
             Self::Playback(what) => write!(f, "the output: {what}"),
+            Self::HubUnreachable(what) => write!(f, "the hub did not answer: {what}"),
             Self::StaleQueue { current } => write!(
                 f,
                 "the queue has changed since that edit was decided: it is at revision {current}"
             ),
             Self::BadListen(what) => write!(f, "a listen the hub cannot take: {what}"),
+            Self::RejectedListen(what) => write!(f, "the hub rejected the listen: {what}"),
             Self::RolledBack(..) => f.write_str("a dry run, rolled back"),
             Self::Unchanged => f.write_str("nothing changed, so nothing was written"),
             Self::JobStopped(crate::JobStop::Cancelled) => f.write_str("the job was cancelled"),

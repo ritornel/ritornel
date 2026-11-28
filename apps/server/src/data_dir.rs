@@ -228,6 +228,33 @@ impl HeldDir {
         Ok(Self { dir, _lock: lock })
     }
 
+    /// Takes the lock of an existing data directory without creating missing
+    /// directories or databases. Fails with `Error::Io` (`NotFound`) if the
+    /// directory does not exist, or [`Error::InUse`] if another server holds
+    /// its lock.
+    pub(crate) fn take_existing(root: PathBuf) -> Result<Self, Error> {
+        if !root.is_dir() {
+            return Err(io_error("open", &root)(std::io::Error::new(
+                ErrorKind::NotFound,
+                "data directory does not exist",
+            )));
+        }
+        let dir = DataDir { root };
+        let lock = DirLock::acquire(dir.root(), &dir.lock_file()).map_err(|error| match error {
+            Error::InUse {
+                dir: root,
+                pid: Some(pid),
+                ..
+            } => Error::InUse {
+                endpoint: server_json::endpoint_of(&dir.server_json(), pid),
+                dir: root,
+                pid: Some(pid),
+            },
+            other => other,
+        })?;
+        Ok(Self { dir, _lock: lock })
+    }
+
     pub(crate) fn dir(&self) -> &DataDir {
         &self.dir
     }

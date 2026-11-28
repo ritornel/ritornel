@@ -278,6 +278,7 @@ impl Player {
         self.position_ms = position;
         self.display = None;
         self.fetching = None;
+        self.fetched.clear();
         self.start_reason = StartReason::Resume;
         self.failures_in_a_row = 0;
         self.paused_buffering = !s.playing;

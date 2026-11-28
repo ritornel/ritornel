@@ -4,13 +4,16 @@
 //! done off the player ([`HubCatalog::fetch`]), which answers meanwhile.
 //! See "Hub and satellites" in docs/internals/linking.md.
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use ritornel_contract::methods::{LinkCopiesCall, LinkTracksCall, Method};
 use ritornel_contract::{
-    HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams, RpcError,
+    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams, RpcError,
     TrackSummary, route,
 };
 use ritornel_engine::Error;
@@ -22,10 +25,302 @@ use crate::uplink::Uplink;
 /// The most tracks one `link.tracks` asks for.
 const TRACKS_PER_CALL: usize = 500;
 
+/// The most uncached track summaries kept in memory for quick local display.
+/// Summaries belonging to on-disk cached masters are never evicted by this cap.
+const MAX_MEMORY_TRACKS: usize = 4_096;
+
 /// The most the cache of pulled masters holds, in bytes, unless the
 /// `cache_size` setting says otherwise. The oldest go first once it holds
 /// more.
 pub(crate) const DEFAULT_CACHE_BYTES: u64 = 2 << 30;
+
+/// Why a background pull of an appearance failed, so the player can tell a
+/// silent hub apart from a missing copy without changing the pull thread's
+/// string outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchFailure {
+    /// The hub could not be reached or dropped the pull mid-transfer.
+    Unreachable,
+    /// The hub answered that no copy exists, or every copy failed definitively.
+    NoCopy,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedCache {
+    #[serde(default)]
+    copies: HashMap<Id, Vec<HubCopy>>,
+    #[serde(default)]
+    tracks: HashMap<Id, TrackSummary>,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    copies: HashMap<Id, Vec<HubCopy>>,
+    tracks: HashMap<Id, TrackSummary>,
+    listener: Option<Id>,
+    fetch_failures: HashMap<Id, FetchFailure>,
+}
+
+/// Offline fallback index of cached masters on disk and their track summaries,
+/// persisted beside `cache/audio/` as `cache/audio-index.json`.
+///
+/// While the hub is online, playback always revalidates copies and metadata
+/// against the hub off the player lock (`HubCatalog::fetch`). When the hub is
+/// unreachable, this index keeps already-cached masters and their titles
+/// playable without network calls.
+#[derive(Debug)]
+pub(crate) struct HubCache {
+    index_path: Option<PathBuf>,
+    state: Mutex<CacheState>,
+    /// Serializes writes to `index_path` so concurrent off-lock callers always
+    /// publish snapshots in generation order and never race on a temp file.
+    persist_lock: Mutex<()>,
+    persist_seq: AtomicU64,
+}
+
+impl HubCache {
+    /// Opens the cached catalog index at `index_path` if present, ignoring a
+    /// missing or unreadable file so a corrupt cache never blocks startup.
+    pub(crate) fn open(index_path: Option<PathBuf>) -> Self {
+        let mut state = CacheState::default();
+        if let Some(path) = &index_path {
+            match std::fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice::<PersistedCache>(&bytes) {
+                    Ok(persisted) => {
+                        state.copies = persisted.copies;
+                        state.tracks = persisted.tracks;
+                    }
+                    Err(error) => {
+                        warn!(%error, path = %path.display(), "the cached audio index could not be read; starting empty");
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(%error, path = %path.display(), "the cached audio index could not be opened; starting empty");
+                }
+            }
+        }
+        Self {
+            index_path,
+            state: Mutex::new(state),
+            persist_lock: Mutex::new(()),
+            persist_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns a cached master on disk for `appearance`, if one is known and
+    /// its size still matches what the hub advertised.
+    pub(crate) fn cached_copy(&self, appearance: Id, cache_dir: &Path) -> Option<Copy> {
+        let copies = {
+            let state = self.lock();
+            state.copies.get(&appearance).cloned()?
+        };
+        for copy in &copies {
+            let kept = kept_path(cache_dir, copy);
+            if let Some(facts) = facts_of(&kept).filter(|facts| facts.size_bytes == copy.size_bytes)
+            {
+                return Some(Copy::fetched(
+                    copy.source_item_id,
+                    copy.revision,
+                    copy.asset_id,
+                    copy.duration_ms,
+                    kept,
+                    facts,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Returns cached display metadata for `appearance`, if known.
+    pub(crate) fn track(&self, appearance: Id) -> Option<TrackDisplay> {
+        self.lock().tracks.get(&appearance).map(display)
+    }
+
+    /// Returns the cached default listener, if known.
+    pub(crate) fn listener(&self) -> Option<Id> {
+        self.lock().listener
+    }
+
+    /// Records the default listener read from the hub.
+    pub(crate) fn record_listener(&self, listener: Id) {
+        self.lock().listener = Some(listener);
+    }
+
+    /// Records the on-disk cached copy for `appearance`, replacing any older
+    /// revision list for that appearance, and persists the on-disk index.
+    pub(crate) fn record_cached_copy(&self, appearance: Id, copy: HubCopy) {
+        let changed = {
+            let mut state = self.lock();
+            let desired = vec![copy];
+            let differs = state.copies.get(&appearance) != Some(&desired);
+            if differs {
+                state.copies.insert(appearance, desired);
+            }
+            differs
+        };
+        if changed {
+            self.persist_latest();
+        }
+    }
+
+    /// Removes any cached copy entry for `appearance` (for example, when the
+    /// hub confirms no copies exist).
+    pub(crate) fn forget_copies(&self, appearance: Id) {
+        let changed = {
+            let mut state = self.lock();
+            let removed = state.copies.remove(&appearance).is_some();
+            if removed {
+                trim_uncached_tracks(&mut state);
+            }
+            removed
+        };
+        if changed {
+            self.persist_latest();
+        }
+    }
+
+    /// Prunes entries whose audio file is no longer present in `cache_dir` so
+    /// `audio-index.json` stays aligned with disk eviction.
+    pub(crate) fn prune_missing(&self, cache_dir: &Path) {
+        let changed = {
+            let mut state = self.lock();
+            let mut changed = false;
+            state.copies.retain(|_, copies| {
+                let before = copies.len();
+                copies.retain(|copy| {
+                    let kept = kept_path(cache_dir, copy);
+                    facts_of(&kept).is_some_and(|facts| facts.size_bytes == copy.size_bytes)
+                });
+                if copies.len() != before {
+                    changed = true;
+                }
+                !copies.is_empty()
+            });
+            if changed {
+                trim_uncached_tracks(&mut state);
+            }
+            changed
+        };
+        if changed {
+            self.persist_latest();
+        }
+    }
+
+    /// Records track summaries read from the hub. Persists to disk only when a
+    /// summary belonging to an on-disk cached master changed.
+    pub(crate) fn record_tracks(&self, summaries: &[TrackSummary]) {
+        let persist = {
+            let mut state = self.lock();
+            let mut persist = false;
+            for summary in summaries {
+                let id = summary.appearance_id;
+                let differs = state.tracks.get(&id) != Some(summary);
+                if differs {
+                    state.tracks.insert(id, summary.clone());
+                    if state.copies.contains_key(&id) {
+                        persist = true;
+                    }
+                }
+            }
+            trim_uncached_tracks(&mut state);
+            persist
+        };
+        if persist {
+            self.persist_latest();
+        }
+    }
+
+    /// Records why the most recent background pull of `appearance` failed.
+    pub(crate) fn record_fetch_failure(&self, appearance: Id, failure: FetchFailure) {
+        self.lock().fetch_failures.insert(appearance, failure);
+    }
+
+    /// Takes the recorded failure kind for `appearance`, if any.
+    pub(crate) fn take_fetch_failure(&self, appearance: Id) -> Option<FetchFailure> {
+        self.lock().fetch_failures.remove(&appearance)
+    }
+
+    /// Serializes disk writes under `persist_lock`, taking a fresh snapshot of
+    /// only on-disk cached masters and their summaries inside the lock so older
+    /// writers can never overwrite newer state.
+    fn persist_latest(&self) {
+        let Some(path) = &self.index_path else {
+            return;
+        };
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let persisted = {
+            let state = self.lock();
+            let tracks = state
+                .copies
+                .keys()
+                .filter_map(|id| state.tracks.get(id).map(|summary| (*id, summary.clone())))
+                .collect();
+            PersistedCache {
+                copies: state.copies.clone(),
+                tracks,
+            }
+        };
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            warn!(%error, path = %parent.display(), "the cache directory could not be created");
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&persisted) else {
+            return;
+        };
+        let seq = self.persist_seq.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        let write = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write {
+            warn!(%error, path = %temp.display(), "the cached audio index could not be written");
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        if let Err(error) = std::fs::rename(&temp, path) {
+            warn!(%error, path = %path.display(), "the cached audio index could not be replaced");
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+}
+
+/// Keeps the in-memory track summary map bounded to [`MAX_MEMORY_TRACKS`]
+/// uncached entries while never evicting metadata belonging to an on-disk
+/// cached master.
+fn trim_uncached_tracks(state: &mut CacheState) {
+    let uncached = state
+        .tracks
+        .keys()
+        .filter(|id| !state.copies.contains_key(id))
+        .count();
+    if uncached <= MAX_MEMORY_TRACKS {
+        return;
+    }
+    let excess = uncached - MAX_MEMORY_TRACKS;
+    let evict: Vec<Id> = state
+        .tracks
+        .keys()
+        .filter(|id| !state.copies.contains_key(id))
+        .take(excess)
+        .copied()
+        .collect();
+    for id in evict {
+        state.tracks.remove(&id);
+    }
+}
 
 /// The hub's library, as a satellite's player reads it.
 #[derive(Debug)]
@@ -33,11 +328,52 @@ pub(crate) struct HubCatalog {
     uplink: Arc<Uplink>,
     /// Where pulled masters are kept.
     cache: PathBuf,
+    /// Offline fallback index of cached copies and track summaries.
+    index: Arc<HubCache>,
+}
+
+/// A non-blocking view of [`HubCatalog`] used while the player lock is held:
+/// never issues hub RPCs. While the hub is online, returns `Copy::elsewhere`
+/// so the pull thread revalidates copies and metadata off the player lock;
+/// when the hub is away, serves cached masters directly from disk.
+#[derive(Debug)]
+pub(crate) struct LocalHubCatalog {
+    uplink: Arc<Uplink>,
+    cache: PathBuf,
+    index: Arc<HubCache>,
+}
+
+/// What asking the hub for an appearance's copies came to.
+enum Offered {
+    Answered(LinkCopies),
+    Unreachable(String),
+    Failed(Error),
 }
 
 /// A call the hub refused or could not be asked, as the player reports it.
 fn failed(error: &RpcError) -> Error {
-    Error::Playback(error.message.clone())
+    if error.kind() == ErrorCode::Unavailable {
+        Error::HubUnreachable(error.message.clone())
+    } else {
+        Error::Playback(error.message.clone())
+    }
+}
+
+/// Where a master is kept once pulled: one file per revision, named so that a
+/// decoder that goes by the extension finds it.
+fn kept_path(cache: &Path, copy: &HubCopy) -> PathBuf {
+    let extension: String = copy
+        .extension
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    let name = format!("{}-{}", copy.source_item_id, copy.revision);
+    if extension.is_empty() {
+        cache.join(name)
+    } else {
+        cache.join(format!("{name}.{extension}"))
+    }
 }
 
 /// A track as the hub showed it.
@@ -64,8 +400,22 @@ fn facts_of(path: &Path) -> Option<FileFacts> {
 }
 
 impl HubCatalog {
-    pub(crate) fn new(uplink: Arc<Uplink>, cache: PathBuf) -> Self {
-        Self { uplink, cache }
+    pub(crate) fn new(uplink: Arc<Uplink>, cache: PathBuf, index: Arc<HubCache>) -> Self {
+        Self {
+            uplink,
+            cache,
+            index,
+        }
+    }
+
+    /// Returns a lock-safe local view backed only by [`HubCache`] and local
+    /// disk, never issuing hub RPCs.
+    pub(crate) fn local(&self) -> LocalHubCatalog {
+        LocalHubCatalog {
+            uplink: Arc::clone(&self.uplink),
+            cache: self.cache.clone(),
+            index: Arc::clone(&self.index),
+        }
     }
 
     fn call<M: Method>(&self, params: &M::Params) -> Result<M::Result, Error> {
@@ -84,26 +434,23 @@ impl HubCatalog {
     /// Where a master is kept once pulled: one file per revision, named so
     /// that a decoder that goes by the extension finds it.
     fn kept(&self, copy: &HubCopy) -> PathBuf {
-        let extension: String = copy
-            .extension
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(8)
-            .collect();
-        let name = format!("{}-{}", copy.source_item_id, copy.revision);
-        if extension.is_empty() {
-            self.cache.join(name)
-        } else {
-            self.cache.join(format!("{name}.{extension}"))
-        }
+        kept_path(&self.cache, copy)
     }
 
-    /// The copies the hub offers of an appearance, best first: none while
-    /// it does not answer.
-    fn offered(&self, appearance: Id) -> Option<LinkCopies> {
-        self.call::<LinkCopiesCall>(&LinkCopiesParams { appearance })
-            .inspect_err(|error| warn!(%error, "a track's copies could not be read from the hub"))
-            .ok()
+    /// The copies the hub offers of an appearance, best first, distinguishing
+    /// a hub that did not answer from a refusal or an empty copy list.
+    fn offered(&self, appearance: Id) -> Offered {
+        match self.call::<LinkCopiesCall>(&LinkCopiesParams { appearance }) {
+            Ok(copies) => Offered::Answered(copies),
+            Err(Error::HubUnreachable(why)) => {
+                warn!(%why, "a track's copies could not be read from the hub");
+                Offered::Unreachable(why)
+            }
+            Err(error) => {
+                warn!(%error, "the hub refused a track's copies");
+                Offered::Failed(error)
+            }
+        }
     }
 
     /// Pulls the first of the hub's copies of an appearance that can be
@@ -117,12 +464,37 @@ impl HubCatalog {
         appearance: Id,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<Copy, Error> {
-        let Some(LinkCopies { copies }) = self.offered(appearance) else {
-            return Err(Error::Playback(
-                "the hub did not say where this track is".to_owned(),
-            ));
+        let copies = match self.offered(appearance) {
+            Offered::Answered(LinkCopies { copies }) => {
+                // Revalidate display metadata while the hub is online so
+                // retagged titles/albums/artists stay fresh.
+                let _ = self.tracks(&[appearance]);
+                copies
+            }
+            Offered::Unreachable(why) => {
+                if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
+                    return Ok(copy);
+                }
+                self.index
+                    .record_fetch_failure(appearance, FetchFailure::Unreachable);
+                return Err(Error::HubUnreachable(why));
+            }
+            Offered::Failed(error) => {
+                self.index
+                    .record_fetch_failure(appearance, FetchFailure::NoCopy);
+                return Err(error);
+            }
         };
+        if copies.is_empty() {
+            self.index.forget_copies(appearance);
+            self.index
+                .record_fetch_failure(appearance, FetchFailure::NoCopy);
+            return Err(Error::Playback(
+                "the hub has no copy of this track".to_owned(),
+            ));
+        }
         let mut last = Error::Playback("the hub has no copy of this track".to_owned());
+        let mut all_unreachable = true;
         for copy in &copies {
             if *cancel.borrow() {
                 return Err(stopping());
@@ -130,8 +502,10 @@ impl HubCatalog {
             match self.pull(appearance, copy, cancel) {
                 Ok(path) => {
                     let Some(facts) = facts_of(&path) else {
+                        all_unreachable = false;
                         continue;
                     };
+                    self.index.record_cached_copy(appearance, copy.clone());
                     return Ok(Copy::fetched(
                         copy.source_item_id,
                         copy.revision,
@@ -141,9 +515,22 @@ impl HubCatalog {
                         facts,
                     ));
                 }
-                Err(error) => last = error,
+                Err(error) => {
+                    if !matches!(error, Error::HubUnreachable(_)) {
+                        all_unreachable = false;
+                    }
+                    last = error;
+                }
             }
         }
+        self.index.record_fetch_failure(
+            appearance,
+            if all_unreachable {
+                FetchFailure::Unreachable
+            } else {
+                FetchFailure::NoCopy
+            },
+        );
         Err(last)
     }
 
@@ -161,7 +548,7 @@ impl HubCatalog {
         if facts_of(&kept).is_some_and(|facts| facts.size_bytes == copy.size_bytes) {
             return Ok(kept);
         }
-        let route_to = self.uplink.route().ok_or(Error::Playback(
+        let route_to = self.uplink.route().ok_or(Error::HubUnreachable(
             "the link has no route to the hub".to_owned(),
         ))?;
         std::fs::create_dir_all(&self.cache).map_err(Error::Io)?;
@@ -178,7 +565,11 @@ impl HubCatalog {
         let pulled = self.uplink.block_on(async {
             // Over TLS pinned to the hub's key, as everything of the link is.
             let pull = async {
-                let stream = self.uplink.dial(route_to).await?;
+                let stream = self
+                    .uplink
+                    .dial(route_to)
+                    .await
+                    .map_err(|error| (true, error))?;
                 ritornel_client::download_over(
                     stream,
                     route_to,
@@ -188,7 +579,10 @@ impl HubCatalog {
                     copy.size_bytes,
                 )
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| {
+                    let transient = matches!(error, ritornel_client::Error::Transport(_));
+                    (transient, error.to_string())
+                })
             };
             tokio::select! {
                 pulled = pull => Some(pulled),
@@ -223,7 +617,13 @@ impl HubCatalog {
                     copy.size_bytes
                 )))
             }
-            Err(error) => {
+            Err((true, error)) => {
+                discard(&part);
+                Err(Error::HubUnreachable(format!(
+                    "the master could not be pulled from the hub: {error}"
+                )))
+            }
+            Err((false, error)) => {
                 discard(&part);
                 Err(Error::Playback(format!(
                     "the master could not be pulled from the hub: {error}"
@@ -314,14 +714,14 @@ pub(crate) fn tidy(cache: &Path, limit: u64) {
 }
 
 impl Catalog for HubCatalog {
-    /// What a track shows, or nothing while the hub does not answer: what
-    /// plays from a copy kept here plays on, untitled, rather than stop.
+    /// What a track shows, falling back to cached metadata while the hub does
+    /// not answer so what plays from cache keeps its title.
     fn track(&self, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
         match self.tracks(&[appearance]) {
             Ok(tracks) => Ok(tracks.into_iter().flatten().next()),
             Err(error) => {
                 warn!(%error, "what a track shows could not be read from the hub");
-                Ok(None)
+                Ok(self.index.track(appearance))
             }
         }
     }
@@ -329,6 +729,7 @@ impl Catalog for HubCatalog {
     /// Asked a few hundred at a time, so no answer outgrows a frame.
     fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<TrackDisplay>>, Error> {
         let mut shown = Vec::with_capacity(appearances.len());
+        let mut to_cache = Vec::new();
         for chunk in appearances.chunks(TRACKS_PER_CALL) {
             let read = self.read(&LinkTracksParams {
                 appearances: chunk.to_vec(),
@@ -339,23 +740,43 @@ impl Catalog for HubCatalog {
                     "the hub answered for other tracks than were asked".to_owned(),
                 ));
             }
+            for summary in read.tracks.iter().flatten() {
+                to_cache.push(summary.clone());
+            }
             shown.extend(read.tracks.iter().map(|track| track.as_ref().map(display)));
+        }
+        if !to_cache.is_empty() {
+            self.index.record_tracks(&to_cache);
         }
         Ok(shown)
     }
 
     /// The first of the hub's copies that is kept here, or, where none
     /// is, the first as one to be fetched. The hub has chosen their order.
-    /// While the hub does not answer there is none: the track is not
-    /// played, and what plays now plays on.
+    /// While the hub does not answer, a cached master already on disk still
+    /// plays; otherwise returns [`Error::HubUnreachable`] so the player does
+    /// not mistake hub silence for a missing track.
     fn copies(&self, appearance: Id, _server: Id) -> Result<Vec<Copy>, Error> {
-        let Some(LinkCopies { copies }) = self.offered(appearance) else {
-            return Ok(Vec::new());
+        let copies = match self.offered(appearance) {
+            Offered::Answered(LinkCopies { copies }) => {
+                if copies.is_empty() {
+                    self.index.forget_copies(appearance);
+                }
+                copies
+            }
+            Offered::Unreachable(why) => {
+                if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
+                    return Ok(vec![copy]);
+                }
+                return Err(Error::HubUnreachable(why));
+            }
+            Offered::Failed(error) => return Err(error),
         };
         for copy in &copies {
             let kept = self.kept(copy);
             if let Some(facts) = facts_of(&kept).filter(|facts| facts.size_bytes == copy.size_bytes)
             {
+                self.index.record_cached_copy(appearance, copy.clone());
                 return Ok(vec![Copy::fetched(
                     copy.source_item_id,
                     copy.revision,
@@ -381,16 +802,29 @@ impl Catalog for HubCatalog {
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {
-        Ok(self.read(&LinkTracksParams::default())?.listener)
+        let listener = self.read(&LinkTracksParams::default())?.listener;
+        if let Some(listener) = listener {
+            self.index.record_listener(listener);
+        }
+        Ok(listener)
     }
 
     fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error> {
-        let shown = self.tracks(appearances)?;
-        Ok(appearances
-            .iter()
-            .zip(shown.iter())
-            .find(|(_, track)| track.is_none())
-            .map(|(appearance, _)| *appearance))
+        match self.tracks(appearances) {
+            Ok(shown) => Ok(appearances
+                .iter()
+                .zip(shown.iter())
+                .find(|(_, track)| track.is_none())
+                .map(|(appearance, _)| *appearance)),
+            Err(Error::HubUnreachable(_))
+                if appearances
+                    .iter()
+                    .all(|id| self.index.cached_copy(*id, &self.cache).is_some()) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn said_again(&self, track: &mut TrackDisplay) -> Result<(), Error> {
@@ -406,9 +840,60 @@ impl Catalog for HubCatalog {
             appearances: Vec::new(),
             release: Some(release),
         })?;
+        if let Some(tracks) = &read.release {
+            self.index.record_tracks(tracks);
+        }
         Ok(read
             .release
             .map(|tracks| tracks.iter().map(display).collect()))
+    }
+}
+
+impl Catalog for LocalHubCatalog {
+    fn track(&self, appearance: Id) -> Result<Option<TrackDisplay>, Error> {
+        Ok(self.index.track(appearance))
+    }
+
+    fn tracks(&self, appearances: &[Id]) -> Result<Vec<Option<TrackDisplay>>, Error> {
+        Ok(appearances
+            .iter()
+            .map(|appearance| self.index.track(*appearance))
+            .collect())
+    }
+
+    fn copies(&self, appearance: Id, _server: Id) -> Result<Vec<Copy>, Error> {
+        // Use the offline cache directly only when the hub is known to be away.
+        // While the hub is online (or not yet known away), always hand off to
+        // the pull thread off the player lock so `link.copies` revalidates the
+        // current revision and metadata (hitting local disk without re-downloading
+        // when the revision matches).
+        if self.uplink.away()
+            && let Some(copy) = self.index.cached_copy(appearance, &self.cache)
+        {
+            return Ok(vec![copy]);
+        }
+        Ok(vec![Copy::elsewhere(
+            Id::from_bytes([0; 16]),
+            0,
+            Id::from_bytes([0; 16]),
+            0,
+        )])
+    }
+
+    fn first_listener(&self) -> Result<Option<Id>, Error> {
+        Ok(self.index.listener())
+    }
+
+    fn unknown_appearance(&self, _appearances: &[Id]) -> Result<Option<Id>, Error> {
+        Ok(None)
+    }
+
+    fn said_again(&self, _track: &mut TrackDisplay) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn release_tracks(&self, _release: Id) -> Result<Option<Vec<TrackDisplay>>, Error> {
+        Ok(None)
     }
 }
 
@@ -416,7 +901,7 @@ impl Catalog for HubCatalog {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{tidy, trim};
+    use super::{HubCache, tidy, trim};
     use crate::testing::Scratch;
 
     #[test]
@@ -464,5 +949,137 @@ mod tests {
         // lowered since is kept to, sparing the newest.
         tidy(&cache, 100);
         assert_eq!(left(), ["c.flac"]);
+    }
+
+    #[test]
+    fn hub_cache_prunes_evicted_files_and_persists_cleanly_under_concurrent_writes() {
+        use ritornel_contract::{HubCopy, Id};
+
+        let scratch = Scratch::new();
+        let cache_dir = scratch.path().join("audio");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let index_path = scratch.path().join("audio-index.json");
+        let cache = std::sync::Arc::new(HubCache::open(Some(index_path.clone())));
+
+        std::thread::scope(|scope| {
+            for i in 1_u8..=8 {
+                let cache = std::sync::Arc::clone(&cache);
+                let cache_dir = cache_dir.clone();
+                scope.spawn(move || {
+                    let appearance = Id::from_bytes([i; 16]);
+                    let source_item = Id::from_bytes([i + 100; 16]);
+                    let file_path = cache_dir.join(format!("{source_item}-1.flac"));
+                    std::fs::write(&file_path, vec![i; 64]).unwrap();
+                    cache.record_cached_copy(
+                        appearance,
+                        HubCopy {
+                            source_item_id: source_item,
+                            revision: 1,
+                            asset_id: Id::from_bytes([i + 200; 16]),
+                            duration_ms: 1000,
+                            size_bytes: 64,
+                            extension: "flac".to_owned(),
+                        },
+                    );
+                });
+            }
+        });
+
+        let reopened = HubCache::open(Some(index_path.clone()));
+        for i in 1_u8..=8 {
+            assert!(
+                reopened
+                    .cached_copy(Id::from_bytes([i; 16]), &cache_dir)
+                    .is_some()
+            );
+        }
+
+        // Remove file 1 from disk and prune: index forgets appearance 1 while keeping 2..=8.
+        let removed_item = Id::from_bytes([101; 16]);
+        std::fs::remove_file(cache_dir.join(format!("{removed_item}-1.flac"))).unwrap();
+        reopened.prune_missing(&cache_dir);
+        let reopened2 = HubCache::open(Some(index_path));
+        assert!(
+            reopened2
+                .cached_copy(Id::from_bytes([1; 16]), &cache_dir)
+                .is_none()
+        );
+        assert!(
+            reopened2
+                .cached_copy(Id::from_bytes([2; 16]), &cache_dir)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn hub_cache_caps_only_uncached_track_summaries() {
+        use super::MAX_MEMORY_TRACKS;
+        use ritornel_contract::{HubCopy, Id, TrackSummary};
+
+        let make_id = |tag: u8, n: usize| {
+            let mut bytes = [0u8; 16];
+            bytes[0] = tag;
+            bytes[8..16].copy_from_slice(&(n as u64).to_be_bytes());
+            Id::from_bytes(bytes)
+        };
+        let make_summary = |id: Id| TrackSummary {
+            appearance_id: id,
+            recording_id: None,
+            release_id: None,
+            title: Some("Song".to_owned()),
+            artist: None,
+            album: None,
+            disc_number: None,
+            track_number: None,
+            duration_ms: Some(1_000),
+            art_id: None,
+            rating: None,
+            loved: false,
+        };
+
+        let cache = HubCache::open(None);
+        {
+            let mut state = cache.lock();
+            for i in 0..MAX_MEMORY_TRACKS {
+                let id = make_id(1, i);
+                state.copies.insert(
+                    id,
+                    vec![HubCopy {
+                        source_item_id: make_id(2, i),
+                        revision: 1,
+                        asset_id: make_id(3, i),
+                        duration_ms: 1_000,
+                        size_bytes: 64,
+                        extension: "flac".to_owned(),
+                    }],
+                );
+                state.tracks.insert(id, make_summary(id));
+            }
+        }
+
+        // With MAX_MEMORY_TRACKS cached summaries already present, recording 1
+        // new uncached summary must keep it (not evict it immediately).
+        let fresh = make_id(9, 0);
+        cache.record_tracks(&[make_summary(fresh)]);
+        assert!(cache.track(fresh).is_some());
+
+        // Adding MAX_MEMORY_TRACKS more uncached summaries brings uncached to
+        // MAX_MEMORY_TRACKS + 1, evicting exactly 1 uncached entry while
+        // preserving every cached summary.
+        let batch: Vec<_> = (1..=MAX_MEMORY_TRACKS)
+            .map(|i| make_summary(make_id(9, i)))
+            .collect();
+        cache.record_tracks(&batch);
+        let state = cache.lock();
+        let uncached = state
+            .tracks
+            .keys()
+            .filter(|id| !state.copies.contains_key(id))
+            .count();
+        assert_eq!(uncached, MAX_MEMORY_TRACKS);
+        assert_eq!(state.tracks.len(), MAX_MEMORY_TRACKS * 2);
+        for i in 0..MAX_MEMORY_TRACKS {
+            assert!(state.tracks.contains_key(&make_id(1, i)));
+        }
     }
 }

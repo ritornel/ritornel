@@ -20,8 +20,7 @@ pub use crate::history_store::SendStamps;
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;
 
-/// The longest a failed delivery waits before it is tried again, on a
-/// hub.
+/// The longest a failed delivery waits before it is tried again.
 pub const MAX_BACKOFF_MS: i64 = 5 * 60 * 1000;
 
 /// What a pass of deliveries did.
@@ -31,14 +30,25 @@ pub struct Delivered {
     pub delivered: Vec<crate::Id>,
     /// Of those, the ones it had already: a resend.
     pub duplicates: usize,
-    /// Deliveries that failed, each with why, to be tried again.
+    /// Deliveries that failed transiently, each with why, to be tried again.
     pub failed: Vec<(crate::Id, String)>,
+    /// Deliveries permanently rejected by the hub and quarantined until
+    /// retried or discarded by an operator.
+    pub quarantined: Vec<(crate::Id, String)>,
     /// When the next delivery that is not due yet is due.
     pub next_due_ms: Option<i64>,
 }
 
+/// Whether `error` is a permanent rejection that retrying will never fix.
+fn is_permanent(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BadListen(_) | Error::RejectedListen(_) | Error::Corrupt(_)
+    )
+}
+
 /// The record a staged listen is sent as.
-fn record(
+pub(crate) fn record(
     staged: &Staged,
     actor: Option<crate::Id>,
     handoff_mono_ms: Option<i64>,
@@ -178,6 +188,11 @@ pub fn deliver_listens_to(
             Err(_) if stop() => {
                 next_due_ms = None;
                 break;
+            }
+            Err(error) if is_permanent(&error) => {
+                let reason = error.to_string();
+                server.delivery_quarantined(delivery.row, reason.clone())?;
+                done.quarantined.push((delivery.listen_id, reason));
             }
             Err(error) => {
                 let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);

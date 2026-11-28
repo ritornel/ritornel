@@ -26,10 +26,12 @@ use crate::session::Session;
 /// outgrows a frame.
 const MAX_TRACKS_ASKED: usize = 1000;
 
-/// How long a listen waits before it is sent again to a hub that did not
-/// take it. The hub not answering is the usual reason, and it is soon
-/// back, so a satellite tries more often than a hub retries its own disk.
-const HUB_BACKOFF_MS: i64 = 30_000;
+/// The longest a listen waits before it is tried again against a hub that
+/// could not be reached or had a transient error. When the hub begins
+/// answering again, [`Core::reschedule_deliveries`] reschedules transient rows
+/// at once, so the longer cap avoids hammering a troubled hub without delaying
+/// recovery.
+const HUB_BACKOFF_MS: i64 = ritornel_engine::playback::MAX_BACKOFF_MS;
 
 /// The largest number a listen from a satellite may hold: about 35,000
 /// years in milliseconds, far beyond any clock or track, and far enough
@@ -201,8 +203,52 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
+const NOT_A_HUB_MESSAGE: &str = "this server is not a library's hub";
+
 fn not_a_hub() -> RpcError {
-    RpcError::new(ErrorCode::Invalid, "this server is not a library's hub")
+    RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE).with_detail("reason", "not_a_hub")
+}
+
+fn stamps_plausible(stamps: SendStamps) -> bool {
+    [stamps.sent_at_ms, stamps.sent_mono_ms]
+        .iter()
+        .all(|stamp| stamp.unsigned_abs() <= MAX_PLAUSIBLE)
+}
+
+/// Whether a `link.listen` error from the hub means this specific listen record
+/// is permanently unacceptable and retrying it will never succeed. Session or
+/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), hub-role errors
+/// (`not_a_hub`), and regenerated send-stamp errors remain transient so
+/// re-linking or restoring the hub delivers queued listens.
+fn is_permanent_listen_rejection(error: &RpcError, stamps: SendStamps) -> bool {
+    match error.kind() {
+        ErrorCode::IdempotencyMismatch => true,
+        ErrorCode::Invalid => {
+            let reason = error
+                .data
+                .details
+                .get("reason")
+                .and_then(|value| value.as_str());
+            if matches!(
+                reason,
+                Some("not_a_hub" | "bad_send_stamps" | "hello_required")
+            ) {
+                return false;
+            }
+            if error.message == NOT_A_HUB_MESSAGE {
+                return false;
+            }
+            // Older hubs on the same contract version return an untagged
+            // `Invalid` for both implausible listen records and implausible
+            // send timestamps. When the outgoing send stamps were out of range,
+            // keep the listen retriable because stamps are regenerated on retry.
+            if reason.is_none() && !stamps_plausible(stamps) {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// This server's roots, by name.
@@ -343,7 +389,7 @@ impl Core {
         }
         let grant = match (&params.role, &params.permissions) {
             (None, None) => {
-                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Personal)
+                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Player)
             }
             (Some(role), None) => crate::session::SessionGrant::for_role(*role),
             (None, Some(perms)) => {
@@ -371,6 +417,18 @@ impl Core {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "a satellite link cannot hold hub-machine administration permissions",
+            ));
+        }
+        // A satellite link needs library:read (to pull tracks and audio) and
+        // status:read (to ping and maintain presence).
+        let required = ritornel_contract::PermissionSet::from_slice(&[
+            ritornel_contract::Permission::LibraryRead,
+            ritornel_contract::Permission::StatusRead,
+        ]);
+        if !grant.permissions.is_superset_of(required) {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "a satellite link requires library:read and status:read",
             ));
         }
         if !session.permissions().is_superset_of(grant.permissions) {
@@ -750,16 +808,22 @@ impl Core {
         // What another machine sends is checked before the record's
         // arithmetic sees it: no time or count beyond what any clock or
         // track reaches, and a record of the version this hub reads.
-        let stamps = [params.sent_at_ms, params.sent_mono_ms];
-        if !plausible(&params.record)
-            || stamps
-                .iter()
-                .any(|stamp| stamp.unsigned_abs() > MAX_PLAUSIBLE)
-        {
+        if !plausible(&params.record) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "that listen holds a number no clock or track reaches",
             ));
+        }
+        let stamps = [params.sent_at_ms, params.sent_mono_ms];
+        if stamps
+            .iter()
+            .any(|stamp| stamp.unsigned_abs() > MAX_PLAUSIBLE)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "that listen's send timestamp is outside the range any clock reaches",
+            )
+            .with_detail("reason", "bad_send_stamps"));
         }
         let record: ListenRecord = serde_json::from_value(params.record).map_err(|error| {
             RpcError::new(ErrorCode::Invalid, format!("that is not a listen: {error}"))
@@ -840,7 +904,13 @@ impl Core {
             };
             let answer = uplink
                 .call(LinkListen::NAME, serde_json::to_value(params)?)
-                .map_err(|error| ritornel_engine::Error::Playback(error.message))?;
+                .map_err(|error| {
+                    if is_permanent_listen_rejection(&error, stamps) {
+                        ritornel_engine::Error::RejectedListen(error.message)
+                    } else {
+                        ritornel_engine::Error::Playback(error.message)
+                    }
+                })?;
             let listened: LinkListened = serde_json::from_value(answer)?;
             Ok(match listened.taken {
                 // The hub's revision is the hub's: nothing here reads it.
@@ -849,15 +919,26 @@ impl Core {
                 ListenTaken::Conflict => Ingested::Conflict,
             })
         };
-        Some(deliver_listens_to(
-            &stores.server,
-            &send,
-            clock,
-            stamps,
-            after_ingest,
-            HUB_BACKOFF_MS,
-            &|| uplink.stopped(),
-        ))
+        Some(
+            deliver_listens_to(
+                &stores.server,
+                &send,
+                clock,
+                stamps,
+                after_ingest,
+                HUB_BACKOFF_MS,
+                &|| uplink.stopped(),
+            )
+            .inspect(|done| {
+                for (listen, reason) in &done.quarantined {
+                    warn!(
+                        listen_id = %listen,
+                        %reason,
+                        "a listen was permanently rejected by the hub and quarantined in the outbox; inspect or discard it with `ritornel-server outbox`"
+                    );
+                }
+            }),
+        )
     }
 
     /// `link.status`.
@@ -994,5 +1075,63 @@ mod tests {
         assert_eq!(untrusted_name("  desk\u{7}\n"), "desk");
         assert_eq!(untrusted_name("\u{1b}"), "Ritornel server");
         assert_eq!(untrusted_name(&"x".repeat(500)).len(), MAX_CLIENT_TEXT);
+    }
+
+    #[test]
+    fn permanent_listen_rejection_only_quarantines_listen_specific_errors() {
+        let good_stamps = SendStamps {
+            sent_at_ms: 1_794_776_400_000,
+            sent_mono_ms: 5_000,
+            sent_boot: Id::from_bytes([1; 16]),
+        };
+        let bad_stamps = SendStamps {
+            sent_at_ms: i64::try_from(MAX_PLAUSIBLE).unwrap() + 1,
+            sent_mono_ms: 5_000,
+            sent_boot: Id::from_bytes([1; 16]),
+        };
+        // Permanent listen rejections:
+        assert!(is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::IdempotencyMismatch, "idempotency mismatch"),
+            good_stamps,
+        ));
+        assert!(is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::Invalid, "unknown listener"),
+            good_stamps,
+        ));
+        assert!(is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::Invalid, "that is not a listen: missing field"),
+            good_stamps,
+        ));
+
+        // Legacy untagged `Invalid` from an older hub when outgoing send stamps
+        // were implausible stays retriable (regenerated on retry).
+        assert!(!is_permanent_listen_rejection(
+            &RpcError::new(
+                ErrorCode::Invalid,
+                "that listen holds a number no clock or track reaches",
+            ),
+            bad_stamps,
+        ));
+
+        // Transient / non-listen errors must stay retriable:
+        for error in [
+            not_a_hub(),
+            RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE),
+            RpcError::new(ErrorCode::Invalid, "bad stamps")
+                .with_detail("reason", "bad_send_stamps"),
+            RpcError::new(ErrorCode::Invalid, "say hello first")
+                .with_detail("reason", "hello_required"),
+            RpcError::new(ErrorCode::Forbidden, "revoked or wrong role"),
+            RpcError::new(ErrorCode::Unsupported, "contract mismatch"),
+            RpcError::new(ErrorCode::NotFound, "method not found"),
+            RpcError::new(ErrorCode::Unavailable, "hub unreachable"),
+            RpcError::new(ErrorCode::Conflict, "database busy"),
+            RpcError::new(ErrorCode::Internal, "transient failure"),
+        ] {
+            assert!(
+                !is_permanent_listen_rejection(&error, good_stamps),
+                "should stay transient: {error:?}"
+            );
+        }
     }
 }

@@ -19,11 +19,25 @@ use super::{
 
 const STEP_WAIT: Duration = Duration::from_secs(3);
 const RELEASE_RETRY: Duration = Duration::from_secs(2);
+/// How long an unaccepted handoff journal may linger when its target is
+/// unreachable before a subsequent overlapping move clears it so future moves
+/// are not wedged. Confirmed (`Done`) journals are never aged out so the
+/// source is always released once it returns.
+const STALE_MOVE_AGE_MS: i64 = 60_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Moves {
     core: OnceLock<Weak<Core>>,
     using: Mutex<HashMap<Id, Id>>,
+    /// First-seen monotonic instant and initial age (ms) for each unaccepted
+    /// handoff attempt, so forward wall-clock jumps during a run never
+    /// prematurely age out a live move.
+    seen: Mutex<HashMap<Id, (Instant, i64)>>,
+    /// Monotonic and wall-clock timestamps captured once when the coordinator
+    /// starts (or first checks staleness), used to anchor the initial age of
+    /// journals persisted before startup while tracking elapsed time
+    /// monotonically thereafter.
+    started: OnceLock<(Instant, i64)>,
     finished: Condvar,
     wake: Notify,
     stopped: AtomicBool,
@@ -84,6 +98,36 @@ impl Moves {
     pub(super) fn player_available(&self) {
         self.wake.notify_one();
     }
+
+    fn note_created(&self, attempt: Id) {
+        lock(&self.seen)
+            .entry(attempt)
+            .or_insert_with(|| (Instant::now(), 0));
+    }
+
+    fn forget_seen(&self, attempt: Id) {
+        lock(&self.seen).remove(&attempt);
+    }
+
+    fn unaccepted_age_ms(&self, pending: &PendingMove, now_ms: i64) -> i64 {
+        let (started_mono, started_wall_ms) =
+            *self.started.get_or_init(|| (Instant::now(), now_ms));
+        let mut seen = lock(&self.seen);
+        let (first_seen, initial_age_ms) = *seen.entry(pending.attempt).or_insert_with(|| {
+            let prior_age = if pending.created_at_ms > 0 {
+                started_wall_ms.saturating_sub(pending.created_at_ms).max(0)
+            } else {
+                0
+            };
+            (started_mono, prior_age)
+        });
+        let elapsed_ms = i64::try_from(first_seen.elapsed().as_millis()).unwrap_or(i64::MAX);
+        initial_age_ms.saturating_add(elapsed_ms)
+    }
+}
+
+fn is_player_busy(error: &RpcError) -> bool {
+    error.data.details.get("reason").and_then(|v| v.as_str()) == Some("player_busy")
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, RpcError> {
@@ -115,6 +159,7 @@ fn unexpected() -> RpcError {
 impl Core {
     pub(crate) fn start_moves(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let _ = self.moves.core.set(Arc::downgrade(self));
+        let _ = self.moves.started.set((Instant::now(), self.now_ms()));
         let core = Arc::clone(self);
         tokio::spawn(async move {
             while !core.moves.stopped.load(Ordering::Acquire) {
@@ -173,6 +218,16 @@ impl Core {
                 ErrorCode::Invalid,
                 "handoff names another player",
             ));
+        }
+        if matches!(
+            &p,
+            LinkHandoffParams::Load {
+                snapshot: Some(snapshot),
+                ..
+            } if snapshot.listener.is_none()
+        ) && let Some(result) = self.with_stores(|s| self.ensure_satellite_listener(s))
+        {
+            result?;
         }
         self.with_stores(|s| {
             self.with_player(s, |player, server, _| {
@@ -252,7 +307,14 @@ impl Core {
             let prior = pending.movement;
             if prior.from == m.from || prior.from == m.to || prior.to == m.from || prior.to == m.to
             {
-                let status = self.move_receipt(prior)?;
+                let Some(status) = self.move_receipt(prior)? else {
+                    tracing::warn!(
+                        movement = %prior.idempotency_key,
+                        "clearing orphaned handoff journal with missing receipt"
+                    );
+                    self.forget_pending(pending)?;
+                    continue;
+                };
                 if prior == m {
                     if status.status == ReceiptStatus::Done {
                         return Ok(status);
@@ -268,14 +330,22 @@ impl Core {
                     || prior.from == m.to
                     || status.status != ReceiptStatus::Done
                 {
+                    if self.try_clear_prior(
+                        pending,
+                        status.status == ReceiptStatus::Done,
+                        remaining(deadline)?,
+                    )? {
+                        continue;
+                    }
                     return Err(busy());
                 }
             }
         }
         // A worker may have finished a pending move between the first
         // receipt check and our claim.
-        let saved = self.move_receipt(m)?;
-        if saved.status == ReceiptStatus::Done {
+        if let Some(saved) = self.move_receipt(m)?
+            && saved.status == ReceiptStatus::Done
+        {
             return Ok(saved);
         }
         let result = self.transfer(m, deadline);
@@ -284,14 +354,91 @@ impl Core {
         result
     }
 
-    fn move_receipt(&self, m: PlaybackMoveParams) -> Result<Receipt, RpcError> {
+    fn forget_pending(&self, pending: PendingMove) -> Result<(), RpcError> {
+        self.move_store(|s| s.forget_move(pending))?;
+        self.moves.forget_seen(pending.attempt);
+        Ok(())
+    }
+
+    fn is_stale_unaccepted(&self, pending: &PendingMove) -> bool {
+        self.moves.unaccepted_age_ms(pending, self.now_ms()) >= STALE_MOVE_AGE_MS
+    }
+
+    /// Tries to settle an overlapping prior move journal (probe/release), or
+    /// retire an unaccepted journal whose target is unreachable and stale.
+    /// Confirmed (`Done`) journals are never aged out on transient errors so
+    /// the source is always released once it returns.
+    fn try_clear_prior(
+        &self,
+        pending: PendingMove,
+        already_done: bool,
+        within: Duration,
+    ) -> Result<bool, RpcError> {
+        let prior = pending.movement;
+        if !already_done {
+            match self.probe_load(pending, within) {
+                Ok(None) => return Ok(true),
+                Ok(Some(_)) => {
+                    // The destination accepted the load; this move is now
+                    // confirmed `Done` and may not be aged out below.
+                }
+                Err(error) if permanent(&error) => {
+                    tracing::warn!(
+                        movement = %prior.idempotency_key,
+                        reason = %error.message,
+                        "clearing refused prior handoff journal"
+                    );
+                    self.forget_pending(pending)?;
+                    return Ok(true);
+                }
+                Err(error)
+                    if error.kind() == ErrorCode::Unavailable
+                        && !is_player_busy(&error)
+                        && self.is_stale_unaccepted(&pending) =>
+                {
+                    tracing::warn!(
+                        movement = %prior.idempotency_key,
+                        age_ms = self.moves.unaccepted_age_ms(&pending, self.now_ms()),
+                        reason = %error.message,
+                        "clearing stale unaccepted handoff journal"
+                    );
+                    self.forget_pending(pending)?;
+                    return Ok(true);
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+        match self.handoff_step(
+            prior.from,
+            LinkHandoffParams::Release { movement: prior },
+            within,
+        ) {
+            Ok(HandoffResult::Released) => {
+                self.forget_pending(pending)?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(error) if permanent(&error) => {
+                tracing::warn!(
+                    movement = %prior.idempotency_key,
+                    reason = %error.message,
+                    "clearing refused prior handoff release"
+                );
+                self.forget_pending(pending)?;
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn move_receipt(&self, m: PlaybackMoveParams) -> Result<Option<Receipt>, RpcError> {
         let command = Command {
             id: m.idempotency_key,
             fingerprint: fingerprint::<PlaybackMove>(&m)?,
         };
-        self.move_store(|s| s.stored_result(command))?
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .ok_or_else(unexpected)
+        Ok(self
+            .move_store(|s| s.stored_result(command))?
+            .and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     fn transfer(&self, m: PlaybackMoveParams, deadline: Instant) -> Result<Receipt, RpcError> {
@@ -304,12 +451,26 @@ impl Core {
         else {
             return Err(unexpected());
         };
-        let attempt = ritornel_engine::new_id(self.now_ms(), &*self.entropy).map_err(refused)?;
+        // Check remaining budget before writing the journal, then compute
+        // `load_wait` after writing so the load step excludes the DB write
+        // and cleans up the journal if the deadline expired in between.
+        let _ = remaining(deadline)?;
+        let now = self.now_ms();
+        let attempt = ritornel_engine::new_id(now, &*self.entropy).map_err(refused)?;
         let pending = PendingMove {
             movement: m,
             attempt,
+            created_at_ms: now,
         };
         self.move_store(|s| s.expect_load(pending))?;
+        self.moves.note_created(pending.attempt);
+        let load_wait = match remaining(deadline) {
+            Ok(wait) => wait,
+            Err(err) => {
+                let _ = self.forget_pending(pending);
+                return Err(err);
+            }
+        };
         let reply = self.handoff_step(
             m.to,
             LinkHandoffParams::Load {
@@ -317,18 +478,41 @@ impl Core {
                 attempt,
                 snapshot: Some(snapshot),
             },
-            remaining(deadline)?,
+            load_wait,
         );
         match reply {
             Ok(HandoffResult::Loaded) => self.move_store(|s| s.accepted_load(m)),
-            Ok(_) => Err(unexpected()),
+            Ok(HandoffResult::NotLoaded) => {
+                self.forget_pending(pending)?;
+                Err(busy())
+            }
+            Ok(_) => {
+                self.forget_pending(pending)?;
+                Err(unexpected())
+            }
             Err(e) => {
-                if permanent(&e)
-                    || e.data.details.get("reason").and_then(|v| v.as_str()) == Some("player_busy")
-                {
-                    self.move_store(|s| s.forget_move(pending))?;
+                if permanent(&e) || is_player_busy(&e) {
+                    self.forget_pending(pending)?;
+                    return Err(e);
                 }
-                Err(e)
+                // Best-effort probe and fence while still holding the claim so
+                // an answered load returns `done` and an unanswered one fences
+                // the target immediately when the target is reachable. If the
+                // probe itself fails transiently, keep the unaccepted journal
+                // for background reconciliation.
+                let probe_wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(500), STEP_WAIT);
+                match self.probe_load(pending, probe_wait) {
+                    Ok(Some(receipt)) => Ok(receipt),
+                    Ok(None) => Err(e),
+                    Err(probe_err) => {
+                        if permanent(&probe_err) {
+                            let _ = self.forget_pending(pending);
+                        }
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -347,7 +531,7 @@ impl Core {
         match self.handoff_step(m.to, check, within)? {
             HandoffResult::Loaded => self.move_store(|s| s.accepted_load(m)).map(Some),
             HandoffResult::NotLoaded => {
-                self.move_store(|s| s.forget_move(journal))?;
+                self.forget_pending(journal)?;
                 Ok(None)
             }
             _ => Err(unexpected()),
@@ -367,12 +551,24 @@ impl Core {
             }
             let m = journal.movement;
             let result = (|| {
-                if self.move_receipt(m)?.status != ReceiptStatus::Done {
+                let Some(receipt) = self.move_receipt(m)? else {
+                    tracing::warn!(
+                        movement = %m.idempotency_key,
+                        "clearing orphaned handoff journal with missing receipt"
+                    );
+                    self.forget_pending(journal)?;
+                    return Ok(());
+                };
+                if receipt.status != ReceiptStatus::Done {
                     let _claim = self
                         .moves
                         .claim([m.from, m.to], m.idempotency_key, Duration::ZERO)
                         .ok_or_else(busy)?;
-                    if self.move_receipt(m)?.status != ReceiptStatus::Done
+                    let Some(receipt) = self.move_receipt(m)? else {
+                        self.forget_pending(journal)?;
+                        return Ok(());
+                    };
+                    if receipt.status != ReceiptStatus::Done
                         && self.probe_load(journal, STEP_WAIT)?.is_none()
                     {
                         return Ok(());
@@ -390,15 +586,18 @@ impl Core {
                 {
                     return Err(unexpected());
                 }
-                self.move_store(|s| s.forget_move(journal))?;
+                self.forget_pending(journal)?;
                 Ok(())
             })();
-            // A missing player or a definitive rejection ends this obligation.
-            // An offline player can return: retain its journal until then.
+            // A missing player or definitive rejection ends this obligation.
+            // Transient failures (offline peer or active move claim) keep the
+            // journal so confirmed moves always release the source once it
+            // returns; unaccepted journals age out only when blocking a new
+            // move (`try_clear_prior`).
             if let Err(e) = result {
                 if permanent(&e) {
                     tracing::warn!(movement = %m.idempotency_key, reason = %e.message, "ending a refused handoff");
-                    pending |= self.move_store(|s| s.forget_move(journal)).is_err();
+                    pending |= self.forget_pending(journal).is_err();
                 } else {
                     pending = true;
                 }

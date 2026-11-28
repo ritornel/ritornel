@@ -48,6 +48,7 @@ mod media;
 #[cfg(feature = "media-session")]
 mod media_session;
 mod memory;
+mod outbox;
 mod platform;
 mod playback;
 mod preparing;

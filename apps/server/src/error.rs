@@ -83,6 +83,8 @@ pub enum Error {
     LoggerSet,
     /// The background service could not be installed, removed or read.
     Service(String),
+    /// A local outbox maintenance command encountered corrupt or unexportable rows.
+    Outbox(String),
 }
 
 impl Error {
@@ -155,6 +157,7 @@ impl fmt::Display for Error {
             Self::Output(error) => write!(f, "cannot write to standard output: {error}"),
             Self::LoggerSet => f.write_str("this process already has a logger"),
             Self::Service(why) => write!(f, "the background service: {why}"),
+            Self::Outbox(why) => write!(f, "outbox: {why}"),
         }
     }
 }

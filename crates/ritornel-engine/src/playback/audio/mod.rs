@@ -1120,6 +1120,26 @@ impl Renderer for AudioRenderer {
         self.ended_here(span, 0);
         true
     }
+
+    fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
+        let Some(opened) = self.decoding.as_ref().and_then(|decoding| {
+            decoding
+                .spans
+                .iter()
+                .find(|(span, ..)| *span == of)
+                .map(|(_, opened, _)| opened)
+                .or_else(|| {
+                    decoding
+                        .next
+                        .as_ref()
+                        .filter(|queued| queued.span == of)
+                        .map(|queued| &queued.opened)
+                })
+        }) else {
+            return Ok(());
+        };
+        opened.unchanged()
+    }
 }
 
 impl Drop for AudioRenderer {
@@ -1325,6 +1345,13 @@ impl Renderer for OnDemand {
 
     fn cancel_next(&mut self) -> bool {
         !ran_on(&self.said) && self.opened.as_mut().is_none_or(Renderer::cancel_next)
+    }
+
+    fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
+        match &self.opened {
+            Some(opened) => opened.check_unchanged(of),
+            None => Ok(()),
+        }
     }
 }
 

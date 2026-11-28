@@ -34,13 +34,17 @@ pub(crate) fn keeps_awake(setting: Awake, activity: &Activity, now_ms: i64) -> b
 }
 
 /// Whether a linked server's call to `method` is activity. Saying hello,
-/// subscribing to events and pinging are how a link keeps itself, and a
-/// satellite does them whenever its connection comes back, so they keep
-/// nothing awake.
+/// subscribing to events, pinging and polling the player list are how a
+/// link keeps itself and its picker up to date, so they keep nothing awake.
 pub(crate) fn is_activity(method: &str) -> bool {
     !matches!(
         method,
-        "server.hello" | "events.subscribe" | "events.unsubscribe" | "link.ping" | "link.event"
+        "server.hello"
+            | "events.subscribe"
+            | "events.unsubscribe"
+            | "link.ping"
+            | "link.event"
+            | "players.list"
     )
 }
 
@@ -169,8 +173,10 @@ mod tests {
         for kept in [
             "server.hello",
             "events.subscribe",
+            "events.unsubscribe",
             "link.ping",
             "link.event",
+            "players.list",
         ] {
             assert!(!is_activity(kept), "{kept}");
         }
