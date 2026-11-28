@@ -509,6 +509,8 @@ pub(crate) fn edit(
             .child(glyph)
             .into_any_element()
     } else {
-        base.opacity(0.35).child(glyph).into_any_element()
+        base.opacity(theme::DISABLED)
+            .child(glyph)
+            .into_any_element()
     }
 }

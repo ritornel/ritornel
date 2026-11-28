@@ -317,7 +317,7 @@ impl Banner {
                     pill.bg(fill).text_color(ink).child(label)
                 };
                 if !self.playable {
-                    pill.opacity(0.45)
+                    pill.opacity(theme::DISABLED)
                 } else if live {
                     // The pills sit on the banner's own picture, so they
                     // lighten as a solid control does rather than take a fill.
@@ -455,7 +455,7 @@ impl Banner {
                                     .size(px(36.))
                                     .rounded_full()
                                     .bg(fill)
-                                    .opacity(0.45)
+                                    .opacity(theme::DISABLED)
                                     .flex()
                                     .items_center()
                                     .justify_center()

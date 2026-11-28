@@ -271,7 +271,7 @@ impl PlayerBar {
             .flex()
             .items_center()
             .justify_center()
-            .when(open, |button| button.bg(gpui::Rgba { a: 0.16, ..acc }))
+            .when(open, |button| button.bg(theme::lit()))
             .when(carrying, |button| button.shadow(ring(0.6)))
             .when(takes, |button| {
                 button.drag_over::<crate::carry::Carried>(move |style, _, _, _| {
@@ -824,7 +824,7 @@ impl Render for PlayerBar {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!enabled, |button| button.opacity(0.35))
+                .when(!enabled, |button| button.opacity(theme::DISABLED))
                 .child(
                     icon(name, 15., theme::dim())
                         .when(enabled, |icon| icon.group_hover(id, theme::hovered_ink)),
@@ -871,7 +871,7 @@ impl Render for PlayerBar {
                             .flex()
                             .items_center()
                             .gap(px(22.))
-                            .when(!on, |controls| controls.opacity(0.35))
+                            .when(!on, |controls| controls.opacity(theme::DISABLED))
                             .child(shuffle_button)
                             .child(previous)
                             .child(play)

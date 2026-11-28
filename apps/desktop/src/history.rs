@@ -754,14 +754,7 @@ impl Render for HistoryPage {
             .items_baseline()
             .gap(px(14.))
             .h(px(42.))
-            .child(crate::tracked::tracked(
-                "History",
-                30.,
-                42.,
-                FontWeight::BOLD,
-                theme::ink(),
-                -0.022,
-            ))
+            .child(crate::controls::page_title("History"))
             .when(years > 0, |heading| {
                 // The tracked name has no text baseline for the row to align
                 // by, so what stands beside it is set on the name's by hand.

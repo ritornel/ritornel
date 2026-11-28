@@ -16,6 +16,7 @@ mod blank;
 mod blur;
 mod button;
 mod carry;
+mod controls;
 mod covers;
 mod drawn;
 mod elastic;
