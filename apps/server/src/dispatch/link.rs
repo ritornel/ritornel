@@ -947,6 +947,8 @@ impl Core {
         let Some(uplink) = left else { return Ok(()) };
         info!(hub = %uplink.hub(), "this server is no longer linked to its hub");
         uplink.end();
+        #[cfg(feature = "media-session")]
+        self.media_left_hub();
         self.forget_hub_library();
         self.hub_changed();
         Ok(())

@@ -644,6 +644,8 @@ impl Core {
         if let Some(lastfm) = self.lastfm() {
             lastfm.cancel_now_playing(peer);
         }
+        #[cfg(feature = "media-session")]
+        self.media_player_unlinked(peer);
         // A move to or from it ends.
         self.moves.player_available();
         self.publish(&Event::Players);

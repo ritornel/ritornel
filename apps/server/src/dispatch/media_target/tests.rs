@@ -1010,3 +1010,71 @@ async fn a_move_takes_the_keys_with_the_music() {
     })
     .await;
 }
+
+/// A session that asked for the player is open throughout, which would keep
+/// a player merely out of reach followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_satellite_unlinked_is_followed_no_more_on_its_hub() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let desk = pair.desk.server_id();
+        let params = json!({ "player": desk });
+        pair.hub_client
+            .call_raw("playback.setMediaTarget", params.clone())
+            .await
+            .unwrap();
+        pair.play(&pair.hub_client, Some(desk)).await;
+        pair.hub_system
+            .until("showed the satellite's song", |shown| {
+                title(shown).is_some()
+            })
+            .await;
+        pair.hub_client
+            .call_raw(
+                "link.unlink",
+                json!({ "idempotencyKey": key(), "serverId": desk }),
+            )
+            .await
+            .unwrap();
+        assert!(pair.hub.core().media_followed().is_none());
+        pair.hub_system.until_closed().await;
+        let refused = pair
+            .hub_client
+            .call_raw("playback.setMediaTarget", params)
+            .await;
+        assert!(
+            matches!(&refused, Err(ritornel_client::Error::Call(error))
+                if error.kind() == ErrorCode::NotFound),
+            "{refused:?}"
+        );
+        pair.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_leaves_its_hub_follows_none_of_its_players() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let hub = pair.hub.server_id();
+        pair.desk_client
+            .call_raw("playback.setMediaTarget", json!({ "player": hub }))
+            .await
+            .unwrap();
+        pair.play(&pair.desk_client, Some(hub)).await;
+        pair.desk_system
+            .until("showed the hub's song", |shown| title(shown).is_some())
+            .await;
+        pair.desk_client
+            .call_raw("link.unlink", json!({ "idempotencyKey": key() }))
+            .await
+            .unwrap();
+        assert!(pair.desk.core().media_followed().is_none());
+        pair.desk_system.until_closed().await;
+        // The hub plays on, and nothing of it is shown here.
+        assert_eq!(Pair::status(&pair.hub_client, None).await, "playing");
+        assert_eq!(pair.desk_system.shown(), None);
+        pair.stop().await;
+    })
+    .await;
+}

@@ -130,6 +130,26 @@ impl Core {
         }
     }
 
+    /// `player` is no longer linked to this hub, so it is followed no more,
+    /// whoever asked for it. Linked again, it is asked for again.
+    pub(super) fn media_player_unlinked(&self, player: Id) {
+        let mut target = lock(&self.media_target.0);
+        if target
+            .as_ref()
+            .is_some_and(|followed| followed.player == player)
+        {
+            let over = self.let_go(&mut target);
+            drop(target);
+            self.close_followed(over);
+        }
+    }
+
+    /// This server is no longer linked to its hub, through which it reaches
+    /// every other player.
+    pub(super) fn media_left_hub(&self) {
+        self.unfollow();
+    }
+
     /// The player followed, and the session it is controlled on.
     pub(super) fn media_followed(&self) -> Option<(Id, Arc<Session>)> {
         lock(&self.media_target.0)
