@@ -11,6 +11,7 @@
 //! `playback.setMediaTarget`, or it plays something there. What another
 //! machine's client does on that player changes nothing here.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -19,8 +20,8 @@ use ritornel_contract::methods::{
     PlaybackSkip, QueueAdd,
 };
 use ritornel_contract::{
-    ErrorCode, Event, Frame, Id, MediaTarget, PlaybackGetParams, PlaybackState, PlaybackStatus,
-    RpcError, TokenRole, Topic, TopicsParams,
+    ErrorCode, Event, Frame, Id, PlaybackGetParams, PlaybackState, PlaybackStatus, RpcError,
+    TokenRole, Topic, TopicsParams,
 };
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -43,19 +44,37 @@ struct Followed {
     /// The server's own session, which it follows and controls the player
     /// on.
     session: Arc<Session>,
-    /// The client session that asked for it, while it is open: until it
-    /// closes a stopped player is followed too, as it may play again.
-    asked_by: Option<u64>,
-    /// What the player last said it was doing: `None` until it is read, and
-    /// while it cannot be reached.
-    status: Option<PlaybackStatus>,
+    /// The open client sessions that asked for it. While there is one, a
+    /// player that has stopped or cannot be reached is followed too, as it
+    /// may play again.
+    asked_by: BTreeSet<u64>,
+    heard: Heard,
+    /// Counts the calls of a client here that have played on it: one that
+    /// came while its state was read may have changed it.
+    plays: u64,
+}
+
+/// What is known of the player followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    /// It has not been read yet, as a call that plays on it is followed
+    /// before its state is.
+    Unread,
+    /// It can be reached, and does this.
+    Reachable(PlaybackStatus),
+    Unreachable,
 }
 
 impl Followed {
-    /// Whether nothing holds it any more: it has stopped, and who asked for
-    /// it has gone.
+    /// Whether nothing holds it any more: it has stopped or cannot be
+    /// reached, and who asked for it has gone. What it plays after that is
+    /// someone else's doing.
     fn is_over(&self) -> bool {
-        self.asked_by.is_none() && self.status == Some(PlaybackStatus::Stopped)
+        self.asked_by.is_empty()
+            && matches!(
+                self.heard,
+                Heard::Reachable(PlaybackStatus::Stopped) | Heard::Unreachable
+            )
     }
 }
 
@@ -75,33 +94,10 @@ pub(super) fn plays_on(method: &str, params: Option<&Value>) -> Option<Option<Id
 }
 
 impl Core {
-    /// `playback.setMediaTarget`.
-    pub(super) fn set_media_target(
-        &self,
-        session: &Session,
-        params: MediaTarget,
-    ) -> Result<MediaTarget, RpcError> {
-        let player = params.player.filter(|player| *player != self.server_id);
-        let Some(player) = player else {
-            self.unfollow();
-            return Ok(MediaTarget { player: None });
-        };
-        if self.uplink().is_none() && !self.is_linked_player(player) {
-            return Err(RpcError::new(
-                ErrorCode::NotFound,
-                "no such player is linked to this hub",
-            ));
-        }
-        let followed = self.follow(player, Some(session.id()))?;
-        Ok(MediaTarget {
-            player: followed.then_some(player),
-        })
-    }
-
     /// A client's call played on `player`: the keys go there, if the client
     /// is on this machine.
     pub(super) fn media_follows_play(&self, session: &Session, player: Option<Id>) {
-        if session.client().is_none() || session.client() != self.local_credential.caller().client {
+        if !self.is_local_client(session) {
             return;
         }
         match player.filter(|player| *player != self.server_id) {
@@ -123,15 +119,11 @@ impl Core {
     }
 
     /// A session closed. The player it asked for is followed on until it
-    /// stops.
+    /// stops or cannot be reached.
     pub(super) fn media_asker_closed(&self, session: &Session) {
         let mut target = lock(&self.media_target.0);
         let Some(followed) = &mut *target else { return };
-        if followed.asked_by != Some(session.id()) {
-            return;
-        }
-        followed.asked_by = None;
-        if followed.is_over() {
+        if followed.asked_by.remove(&session.id()) && followed.is_over() {
             let over = self.let_go(&mut target);
             drop(target);
             self.close_followed(over);
@@ -145,17 +137,23 @@ impl Core {
             .map(|followed| (followed.player, Arc::clone(&followed.session)))
     }
 
-    /// Follows `player`, for `asked_by` if it asked. Says whether it does:
-    /// a server with no media session has no need to.
-    fn follow(&self, player: Id, asked_by: Option<u64>) -> Result<bool, RpcError> {
+    /// Follows `player`, for the session `asker` if one asked. Says whether
+    /// it does: a server with no media session has no need to.
+    pub(super) fn follow(&self, player: Id, asker: Option<&Session>) -> Result<bool, RpcError> {
         let Some(media) = self.media_session.get() else {
             return Ok(false);
         };
         let mut target = lock(&self.media_target.0);
+        // One that closed meanwhile has been forgotten already, or will be
+        // once this lets the target go.
+        let asker = asker
+            .filter(|asker| !asker.is_closed())
+            .map(|asker| asker.id());
         if let Some(followed) = &mut *target
             && followed.player == player
         {
-            followed.asked_by = asked_by.or(followed.asked_by);
+            followed.asked_by.extend(asker);
+            followed.plays += u64::from(asker.is_none());
             return Ok(true);
         }
         let caller = Caller {
@@ -177,8 +175,9 @@ impl Core {
             target.replace(Followed {
                 player,
                 session: Arc::clone(&session),
-                asked_by,
-                status: None,
+                asked_by: asker.into_iter().collect(),
+                heard: Heard::Unread,
+                plays: 0,
             })
         });
         drop(target);
@@ -192,7 +191,7 @@ impl Core {
     }
 
     /// Follows no other player.
-    fn unfollow(&self) {
+    pub(super) fn unfollow(&self) {
         let over = self.let_go(&mut lock(&self.media_target.0));
         self.close_followed(over);
     }
@@ -215,24 +214,42 @@ impl Core {
         }
     }
 
+    /// How many calls have played on the player followed on `session`.
+    fn media_plays(&self, session: &Session) -> u64 {
+        lock(&self.media_target.0)
+            .as_ref()
+            .filter(|followed| followed.session.id() == session.id())
+            .map_or(0, |followed| followed.plays)
+    }
+
     /// Takes what the player followed on `session` says, or that it cannot
-    /// be reached.
-    fn media_heard(&self, session: &Session, state: Option<PlaybackState>) {
+    /// be reached, as it was when `plays` calls had played on it. Says
+    /// whether to read it again: one has since, and it seemed to be over.
+    fn media_heard(&self, session: &Session, state: Option<PlaybackState>, plays: u64) -> bool {
         let mut target = lock(&self.media_target.0);
-        let Some(followed) = &mut *target else { return };
+        let Some(followed) = &mut *target else {
+            return false;
+        };
         if followed.session.id() != session.id() {
-            return;
+            return false;
         }
-        followed.status = state.as_ref().map(|state| state.status);
+        followed.heard = state
+            .as_ref()
+            .map_or(Heard::Unreachable, |state| Heard::Reachable(state.status));
         if followed.is_over() {
+            if followed.plays != plays {
+                followed.heard = Heard::Unread;
+                return true;
+            }
             let over = self.let_go(&mut target);
             drop(target);
             self.close_followed(over);
-            return;
+            return false;
         }
         if let Some(media) = self.media_session.get() {
             media.show_followed(state);
         }
+        false
     }
 
     /// Whether `player` can be reached now.
@@ -316,14 +333,18 @@ impl Following<'_> {
         match note.params.map(serde_json::from_value) {
             Some(Ok(Event::Playback(event))) if event.player == Some(self.player) => {
                 // An older one was sent before the state was read, or by a
-                // player that has started again: it is asked which.
-                if self
-                    .revision
-                    .is_some_and(|held| event.state.revision < held)
+                // player that has started again: it is asked which. A stop
+                // may have been overtaken by a call that plays, so it is
+                // asked too before anything ends.
+                if event.state.status == PlaybackStatus::Stopped
+                    || self
+                        .revision
+                        .is_some_and(|held| event.state.revision < held)
                 {
                     self.read(core);
                 } else {
-                    self.show(core, Some(event.state));
+                    // It plays or is paused, which ends nothing.
+                    self.show(core, Some(event.state), 0);
                 }
             }
             Some(Ok(Event::Players)) => self.look(core),
@@ -335,8 +356,13 @@ impl Following<'_> {
     /// Whether it can is asked first, as that alone does not keep a hub's
     /// machine awake.
     fn look(&mut self, core: &Core) {
+        let plays = core.media_plays(self.session);
         match (core.is_reachable(self.player), self.revision) {
-            (false, _) => self.show(core, None),
+            (false, _) => {
+                if self.show(core, None, plays) {
+                    self.read(core);
+                }
+            }
             (true, None) => self.read(core),
             (true, Some(_)) => {}
         }
@@ -346,16 +372,22 @@ impl Following<'_> {
         let params = PlaybackGetParams {
             player: Some(self.player),
         };
-        let state = core
-            .ask::<PlaybackGet>(self.session, &params)
-            .inspect_err(|error| debug!(%error, "a player followed could not be read"))
-            .ok();
-        self.show(core, state);
+        loop {
+            let plays = core.media_plays(self.session);
+            let state = core
+                .ask::<PlaybackGet>(self.session, &params)
+                .inspect_err(|error| debug!(%error, "a player followed could not be read"))
+                .ok();
+            if !self.show(core, state, plays) {
+                return;
+            }
+        }
     }
 
-    fn show(&mut self, core: &Core, state: Option<PlaybackState>) {
+    /// Says whether it is to be read again ([`Core::media_heard`]).
+    fn show(&mut self, core: &Core, state: Option<PlaybackState>, plays: u64) -> bool {
         self.revision = state.as_ref().map(|state| state.revision);
-        core.media_heard(self.session, state);
+        core.media_heard(self.session, state, plays)
     }
 }
 

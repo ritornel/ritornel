@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::{PlaybackState, PlaybackStatus};
 use ritornel_engine::Id;
-use ritornel_engine::playback::{NowPlaying, PlayerState, Repeat, Status, TrackDisplay};
+use ritornel_engine::playback::{NowPlaying, PlayerState, Status, TrackDisplay};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
@@ -269,23 +269,29 @@ impl Held {
     }
 }
 
-/// What tells one track shown from another. A player just moved to may
-/// name its track only once it has read it.
+/// What the metadata was last sent for. A player just moved to may name its
+/// track, its cover and its length only once it has read them.
 #[derive(PartialEq)]
 struct Showing {
     entry: Id,
+    /// The appearance and its title.
     track: Option<(Id, Option<String>)>,
+    art: Option<Id>,
+    duration_ms: Option<i64>,
 }
 
 impl Showing {
-    fn of(now: &NowPlaying) -> Self {
-        Self {
+    fn of(state: &PlayerState) -> Option<Self> {
+        let now = state.current.as_ref()?;
+        Some(Self {
             entry: now.entry_id,
             track: now
                 .track
                 .as_ref()
                 .map(|track| (track.appearance, track.title.clone())),
-        }
+            art: art_of(state),
+            duration_ms: state.duration_ms,
+        })
     }
 }
 
@@ -369,7 +375,7 @@ impl<C: Controls, O: Fn(&Handle) -> Option<C>> Shows<C, O> {
             return;
         };
         let now = state.current.as_ref();
-        let showing = now.map(Showing::of);
+        let showing = Showing::of(&state);
         if showing != self.shown {
             self.shown = showing;
             let core = self.core.upgrade();
@@ -438,7 +444,7 @@ fn player_state(state: PlaybackState) -> PlayerState {
         queue_revision: signed(state.queue_revision),
         queue_length: usize::try_from(state.queue_length).unwrap_or(usize::MAX),
         shuffle: state.shuffle,
-        repeat: Repeat::Off,
+        repeat: crate::dispatch::repeat_of(state.repeat),
         output: Default::default(),
         output_failing: None,
         volume: state.volume,

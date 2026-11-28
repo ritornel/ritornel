@@ -88,6 +88,8 @@ use lists::Fanout;
 pub(crate) use lists::NoCover;
 #[cfg(feature = "media-session")]
 pub(crate) use media_target::run as follow_player;
+#[cfg(feature = "media-session")]
+pub(crate) use playback::repeat_of;
 pub(crate) use settings::StartUp;
 
 /// Client-supplied log text stays readable on a single line in a terminal.
@@ -462,6 +464,12 @@ impl Core {
         self.link_sessions
             .peer(token)
             .map(|peer| (peer.caller(), Some(peer)))
+    }
+
+    /// Whether `session` is a client's on this machine: it holds the local
+    /// credential, which only this machine's owner can read.
+    fn is_local_client(&self, session: &Session) -> bool {
+        session.client().is_some() && session.client() == self.local_credential.caller().client
     }
 
     /// The local owner, holding `grant` in place of every permission.
@@ -1483,18 +1491,6 @@ impl Core {
                 format!("{} is in the method table and has no handler", row.name),
             )),
         }
-    }
-
-    /// This server was built with no media session, so it has no keys to
-    /// point at a player.
-    #[cfg(not(feature = "media-session"))]
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    fn set_media_target(
-        &self,
-        _: &Session,
-        _: ritornel_contract::MediaTarget,
-    ) -> Result<ritornel_contract::MediaTarget, RpcError> {
-        Ok(ritornel_contract::MediaTarget { player: None })
     }
 
     fn change_subscription(

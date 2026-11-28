@@ -68,7 +68,7 @@ pub(super) fn signed(number: u64) -> i64 {
 }
 
 /// Repeat, as the engine has it.
-fn repeat_of(repeat: Repeat) -> engine::Repeat {
+pub(crate) fn repeat_of(repeat: Repeat) -> engine::Repeat {
     match repeat {
         Repeat::Off => engine::Repeat::Off,
         Repeat::All => engine::Repeat::All,

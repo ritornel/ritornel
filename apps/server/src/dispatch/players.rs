@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use ritornel_contract::LinkPlayerEvent;
 use ritornel_contract::{
-    ClientKind, ErrorCode, Event, HelloParams, Id, PlaybackState, PlaybackStatus, PlayerInfo,
-    PlayerSummary, PlayersList, PresenceHello, RpcError,
+    ClientKind, ErrorCode, Event, HelloParams, Id, MediaTarget, PlaybackState, PlaybackStatus,
+    PlayerInfo, PlayerSummary, PlayersList, PresenceHello, RpcError,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -207,10 +207,48 @@ fn online_satellite(
 }
 
 impl Core {
+    /// `playback.setMediaTarget`: for a client on this machine alone, as
+    /// the keys are this machine's. The same calls are refused whether this
+    /// server has a media session or not.
+    pub(super) fn set_media_target(
+        &self,
+        session: &Session,
+        params: MediaTarget,
+    ) -> Result<MediaTarget, RpcError> {
+        if !self.is_local_client(session) {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "only a client on this machine points its media keys",
+            ));
+        }
+        let player = params.player.filter(|player| *player != self.server_id);
+        // Only a hub knows its players: a satellite is told by its own.
+        if let Some(player) = player
+            && self.uplink().is_none()
+            && !self.is_linked_player(player)
+        {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "no such player is linked to this hub",
+            ));
+        }
+        #[cfg(feature = "media-session")]
+        let player = match player {
+            Some(player) => self.follow(player, Some(session))?.then_some(player),
+            None => {
+                self.unfollow();
+                None
+            }
+        };
+        // Built with no media session, it has no keys to point.
+        #[cfg(not(feature = "media-session"))]
+        let player = player.and(None);
+        Ok(MediaTarget { player })
+    }
+
     /// Whether `player` is one this hub's links have announced, reachable
     /// or not.
-    #[cfg(feature = "media-session")]
-    pub(super) fn is_linked_player(&self, player: Id) -> bool {
+    fn is_linked_player(&self, player: Id) -> bool {
         lock(&self.players.peers)
             .get(&player)
             .is_some_and(|peer| peer.has_player)
@@ -947,6 +985,49 @@ mod tests {
         assert_eq!(output.name, "USB DAC");
         assert_eq!(output.sample_rate_hz, 0);
         assert_eq!(output.problem.as_ref(), Some(&problem));
+    }
+
+    #[test]
+    fn only_a_client_on_this_machine_points_its_media_keys() {
+        use crate::session::Caller;
+        use ritornel_engine::{Client, SubjectKind};
+
+        let (core, _scratch) = crate::testing::core();
+        let peer = Id::from_bytes([8; 16]);
+        let link = peer_session(&core, peer);
+        announce(&core, &link, "Kitchen");
+        let target = |player| MediaTarget { player };
+        // Another's session, though it may control playback, and the
+        // session a hub's calls come on, which is no client's.
+        let other = Client {
+            session: Id::from_bytes([0x5e; 16]),
+            kind: SubjectKind::Person,
+        };
+        for client in [Some(other), None] {
+            let grant = SessionGrant::for_role(TokenRole::Personal);
+            let session = core
+                .open_session_as(Caller { client, grant }, None)
+                .unwrap();
+            for player in [Some(peer), None] {
+                let refused = core.set_media_target(&session, target(player)).unwrap_err();
+                assert_eq!(refused.kind(), ErrorCode::Forbidden);
+            }
+            core.close_session(&session);
+        }
+        let local = core
+            .open_session(SessionGrant::for_role(TokenRole::Guest))
+            .unwrap();
+        // It has no media session, so it follows no player it is given, and
+        // still knows one from none.
+        for player in [Some(peer), Some(core.server_id()), None] {
+            assert_eq!(
+                core.set_media_target(&local, target(player)).unwrap(),
+                target(None)
+            );
+        }
+        let unknown = Some(Id::from_bytes([0x77; 16]));
+        let refused = core.set_media_target(&local, target(unknown)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorCode::NotFound);
     }
 
     #[test]

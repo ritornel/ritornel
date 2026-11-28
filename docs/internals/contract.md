@@ -96,7 +96,7 @@ The hub gives the source three seconds to pause and the destination three second
 
 ### Media target
 
-`playback.setMediaTarget` says which player the OS media controls of the server's own machine show and control: a `player` ID from `players.list`, or none for the server's own. It needs `playback:control`, is always answered by the server called, and is never forwarded: a satellite answers it itself, and a link session is refused it. A hub returns `not_found` for a player that has never been linked to it. The result holds the `player` the controls follow after the call, which is none on a server with no media session. Nothing is written, so the call takes no idempotency key and the choice ends with the server. See [OS integration](playback.md#os-integration) for the calls that set it implicitly and what ends it.
+`playback.setMediaTarget` says which player the OS media controls of the server's own machine show and control: a `player` ID from `players.list`, or none for the server's own. It needs `playback:control`, is always answered by the server called, and is never forwarded: a satellite answers it itself. A session that does not hold that machine's local credential, such as a link session, gets `forbidden`. A hub returns `not_found` for a player that has never been linked to it. Both checks are the same on a server with no media session. The result holds the `player` the controls follow after the call, which is none on a server with no media session. Nothing is written, so the call takes no idempotency key and the choice ends with the server. See [OS integration](playback.md#os-integration) for the calls that set it implicitly and what ends it.
 
 ### Transport-neutral dispatcher
 

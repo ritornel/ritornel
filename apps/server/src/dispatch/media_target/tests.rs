@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use ritornel_client::Client;
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, HelloParams, LinkPlayerEvent, OutputInfo, OutputMode,
-    PlaybackEvent, PlayerSummary, PresenceHello, Repeat, Response, TrackSummary,
+    CONTRACT_VERSION, ClientKind, HelloParams, LinkPlayerEvent, MediaTarget, OutputInfo,
+    OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat, Response, TrackSummary,
 };
 use ritornel_engine::playback::{PlayerState, Status};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -25,6 +25,8 @@ struct Shown {
     cover: Option<std::path::PathBuf>,
     status: Option<Status>,
     position_ms: i64,
+    /// As the metadata last gave it.
+    duration_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -107,6 +109,7 @@ impl Controls for Panel {
         self.change(|shown| {
             shown.title = track.and_then(|track| track.title.clone());
             shown.cover = cover.map(Path::to_owned);
+            shown.duration_ms = state.duration_ms;
         });
     }
 
@@ -228,6 +231,15 @@ impl Hub {
         serde_json::from_value::<MediaTarget>(answer)
             .unwrap()
             .player
+    }
+
+    async fn until_heard(&self, heard: Heard) {
+        until(&format!("heard that it is {heard:?}"), || {
+            let target = lock(&self.core.media_target.0);
+            let known = target.as_ref().map(|followed| followed.heard);
+            (known == Some(heard), known)
+        })
+        .await;
     }
 
     fn target(&self) -> Option<Id> {
@@ -480,14 +492,158 @@ async fn a_player_asked_for_is_followed_through_a_stop_while_who_asked_is_there(
     // Closed while it is stopped, nothing is left to follow.
     let desktop = hub.client();
     hub.set_target(&desktop, Some(KITCHEN)).await;
-    until("read the player", || {
-        let target = lock(&hub.core.media_target.0);
-        let status = target.as_ref().and_then(|followed| followed.status);
-        (status.is_some(), status)
-    })
-    .await;
+    hub.until_heard(Heard::Reachable(PlaybackStatus::Stopped))
+        .await;
     hub.core.close_session(&desktop);
     assert_eq!(hub.target(), None);
+}
+
+/// The sessions open on the hub but the server's own, which follows.
+fn no_session_follows(hub: &Hub, speakers: &[&Speaker]) {
+    let open: Vec<_> = hub.core.sessions().iter().map(|s| s.id()).collect();
+    let linked: Vec<_> = speakers.iter().map(|s| s.session.id()).collect();
+    assert_eq!(open, linked);
+}
+
+/// A speaker that is back and playing, at someone else's asking, is not
+/// shown, and its keys are not taken.
+async fn is_not_followed_again(hub: &Hub) {
+    let opened = lock(&hub.system.0).opened;
+    let back = hub.link(KITCHEN);
+    back.now(PlaybackStatus::Playing, "Paper Wings");
+    no_session_follows(hub, &[&back]);
+    assert_eq!(hub.target(), None);
+    // What is followed after it is the first thing shown since.
+    let studio = hub.link(id(9));
+    studio.now(PlaybackStatus::Playing, "Field Notes");
+    let desktop = hub.client();
+    hub.set_target(&desktop, Some(id(9))).await;
+    hub.system.until_shows("Field Notes", Status::Playing).await;
+    assert_eq!(lock(&hub.system.0).opened, opened + 1);
+    assert_eq!(*lock(&back.asked), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_asked_for_a_player_out_of_reach_leaves_nothing_following_it() {
+    let hub = Hub::new();
+    let speaker = hub.link(KITCHEN);
+    hub.core.close_session(&speaker.session);
+    let desktop = hub.client();
+    assert_eq!(hub.set_target(&desktop, Some(KITCHEN)).await, Some(KITCHEN));
+    hub.until_heard(Heard::Unreachable).await;
+    assert_eq!(hub.target(), Some(KITCHEN));
+    hub.core.close_session(&desktop);
+    assert_eq!(hub.target(), None);
+    no_session_follows(&hub, &[]);
+    is_not_followed_again(&hub).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_player_lost_after_who_asked_for_it_closed_is_not_followed_again() {
+    let hub = Hub::new();
+    let speaker = hub.link(KITCHEN);
+    speaker.now(PlaybackStatus::Playing, "Salt Road");
+    let desktop = hub.client();
+    hub.set_target(&desktop, Some(KITCHEN)).await;
+    hub.system.until_shows("Salt Road", Status::Playing).await;
+    hub.core.close_session(&desktop);
+    assert_eq!(hub.target(), Some(KITCHEN));
+    // It goes without saying that it stopped.
+    hub.core.close_session(&speaker.session);
+    hub.system.until_closed().await;
+    assert_eq!(hub.target(), None);
+    until("closed the session it followed on", || {
+        let open = hub.core.sessions().len();
+        (open == 0, open)
+    })
+    .await;
+    is_not_followed_again(&hub).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_player_two_clients_asked_for_is_followed_until_both_have_gone() {
+    let hub = Hub::new();
+    let speaker = hub.link(KITCHEN);
+    let (first, second) = (hub.client(), hub.client());
+    hub.set_target(&first, Some(KITCHEN)).await;
+    hub.set_target(&second, Some(KITCHEN)).await;
+    hub.until_heard(Heard::Reachable(PlaybackStatus::Stopped))
+        .await;
+    hub.core.close_session(&second);
+    assert_eq!(hub.target(), Some(KITCHEN));
+    speaker.now(PlaybackStatus::Playing, "Salt Road");
+    hub.system.until_shows("Salt Road", Status::Playing).await;
+    speaker.now(PlaybackStatus::Stopped, "Salt Road");
+    hub.system.until_closed().await;
+    hub.core.close_session(&first);
+    assert_eq!(hub.target(), None);
+
+    // One that closed before its call was carried out asks for nothing.
+    let (core, gone) = (Arc::clone(&hub.core), hub.client());
+    core.close_session(&gone);
+    tokio::task::spawn_blocking(move || core.follow(KITCHEN, Some(&gone)))
+        .await
+        .unwrap()
+        .unwrap();
+    until("let it go once it was read", || {
+        let target = hub.target();
+        (target.is_none(), target)
+    })
+    .await;
+}
+
+/// A stop on its way when a call plays there again ends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_overtaken_by_a_call_that_plays_is_not_the_end() {
+    let hub = Hub::new();
+    let speaker = hub.link(KITCHEN);
+    let cli = hub.client();
+    lock(&speaker.state).status = PlaybackStatus::Playing;
+    hub.call(&cli, "playback.resume", command(0xc1, KITCHEN))
+        .await
+        .unwrap();
+    hub.system.until_shows("Salt Road", Status::Playing).await;
+    let (_, following) = hub.core.media_followed().unwrap();
+
+    // The stop is said, and the player is playing again by the time it is
+    // read.
+    lock(&speaker.state).revision = 9;
+    speaker.report(state(8, PlaybackStatus::Stopped, "Salt Road"));
+    speaker.now(PlaybackStatus::Playing, "Paper Wings");
+    hub.system.until_shows("Paper Wings", Status::Playing).await;
+    assert_eq!(hub.target(), Some(KITCHEN));
+
+    // Or it was read before the call was carried out.
+    let stopped = || Some(state(20, PlaybackStatus::Stopped, "Paper Wings"));
+    let plays = hub.core.media_plays(&following);
+    hub.call(&cli, "playback.resume", command(0xc2, KITCHEN))
+        .await
+        .unwrap();
+    assert!(hub.core.media_heard(&following, stopped(), plays));
+    assert_eq!(hub.target(), Some(KITCHEN));
+    // With none since, it is over.
+    let plays = hub.core.media_plays(&following);
+    assert!(!hub.core.media_heard(&following, stopped(), plays));
+    assert_eq!(hub.target(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_length_that_arrives_late_is_shown() {
+    let hub = Hub::new();
+    let speaker = hub.link(KITCHEN);
+    let mut unread = state(2, PlaybackStatus::Playing, "Salt Road");
+    unread.duration_ms = None;
+    *lock(&speaker.state) = unread;
+    let desktop = hub.client();
+    hub.set_target(&desktop, Some(KITCHEN)).await;
+    hub.system.until_shows("Salt Road", Status::Playing).await;
+    assert_eq!(hub.system.shown().unwrap().duration_ms, None);
+    speaker.now(PlaybackStatus::Playing, "Salt Road");
+    hub.system
+        .until("showed the length", |shown| {
+            shown.is_some_and(|shown| shown.duration_ms == Some(200_000))
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
