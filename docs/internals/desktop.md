@@ -13,7 +13,7 @@ See [`docs/internals/contract.md`](contract.md) for the wire protocol and list v
 
 ## Process logs
 
-The desktop app writes user-only JSON lines to `<data-dir>/logs/desktop.YYYY-MM-DD.jsonl`. Startup and shutdown identify the build. Connection records mark WebSocket connections, losses, reconnections and changes in discovery or launch failure. An unexpected RPC rejection records its method and error code. Request parameters, reply bodies and credentials stay out of these records. A panic writes the payload, location, thread and backtrace to the log and standard error.
+The desktop app writes user-only JSON lines to `<data-dir>/logs/desktop.YYYY-MM-DD.jsonl`. Startup and shutdown identify the build. The desktop logs the PID when a server it starts becomes ready, and the outcome when it observes the child exit. Connection records mark WebSocket connections, losses, reconnections and changes in discovery or launch failure. An unexpected RPC rejection records its method and error code. Request parameters, reply bodies and credentials stay out of these records. A panic writes the payload, location, thread and backtrace to the log and standard error.
 
 Opening a day’s file prunes desktop logs older than the latest 14 UTC dates, then the oldest closed files until desktop logs occupy at most 100 MiB. The active file is always kept. If the file cannot be written, the app writes its diagnostics to standard error and continues.
 

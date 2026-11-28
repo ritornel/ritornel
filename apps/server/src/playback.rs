@@ -176,7 +176,7 @@ fn log_audio(report: ritornel_engine::playback::AudioDiagnostic) {
                 total_dropped_events = total.dropped_events,
                 underruns,
                 underrun_frames,
-                last_underrun_ns,
+                last_underrun_ms = last_underrun_ns as f64 / 1_000_000.0,
                 late_callbacks,
                 last_gap_ms = last_callback_gap_ns as f64 / 1_000_000.0,
                 dropped_events,

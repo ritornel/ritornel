@@ -37,9 +37,10 @@ pub(crate) fn init(
     level: Level,
     clock: Arc<dyn Clock>,
 ) -> Result<(), Error> {
-    let logger = JsonLines::new(dir, boot_id, level, clock)?;
+    let logger = JsonLines::new(dir, boot_id, level, Arc::clone(&clock))?;
     tracing::subscriber::set_global_default(logger).map_err(|_| Error::LoggerSet)?;
-    std::panic::set_hook(Box::new(|info| {
+    let dir = dir.to_owned();
+    std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("unnamed");
         let payload = info.payload_as_str().unwrap_or("non-string panic payload");
@@ -50,7 +51,18 @@ pub(crate) fn init(
             "thread {thread} panicked at {}: {payload}\n{backtrace}",
             location.as_deref().unwrap_or("unknown")
         );
-        tracing::error!(thread, payload, location, %backtrace, "thread panicked");
+        // The panicking thread may already hold the subscriber's file lock.
+        let timestamp = utc(clock.now_ms());
+        let path = log_path(&dir, date_of(&timestamp));
+        if let Ok(mut file) = open_log(&path) {
+            let record = serde_json::json!({
+                "ts": timestamp, "level": "error", "boot_id": boot_id.to_string(),
+                "target": module_path!(), "message": "thread panicked",
+                "thread": thread, "payload": payload, "location": location,
+                "backtrace": backtrace.to_string(),
+            });
+            let _ = file.write_all(format!("{record}\n").as_bytes());
+        }
     }));
     Ok(())
 }
@@ -80,7 +92,7 @@ impl JsonLines {
         let now_ms = clock.now_ms();
         let today = utc(now_ms);
         let date = date_of(&today);
-        let path = file.path(date);
+        let path = log_path(dir, date);
         file.open(date, now_ms).map_err(io_error("open", &path))?;
         Ok(Self {
             boot_id: boot_id.to_string(),
@@ -105,19 +117,20 @@ impl Subscriber for JsonLines {
         let mut fields = Fields::default();
         event.record(&mut fields);
 
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let now_ms = self.clock.now_ms();
-        let timestamp = utc(now_ms);
         let metadata = event.metadata();
-        let line = format!(
-            "{{\"ts\":{},\"level\":{},\"boot_id\":{},\"target\":{},\"message\":{}{}}}\n",
-            json(&timestamp),
+        let body = format!(
+            "\"level\":{},\"boot_id\":{},\"target\":{},\"message\":{}{}",
             json(&metadata.level().as_str().to_ascii_lowercase()),
             json(&self.boot_id),
             json(metadata.target()),
             json(&fields.message),
             fields.rest,
         );
+        // Stamp in write order so a delayed event cannot rotate back into yesterday.
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let now_ms = self.clock.now_ms();
+        let timestamp = utc(now_ms);
+        let line = format!("{{\"ts\":\"{timestamp}\",{body}}}\n");
         file.write_or_complain(date_of(&timestamp), now_ms, &line);
     }
 
@@ -210,26 +223,28 @@ struct DailyFile {
     failing: bool,
 }
 
-impl DailyFile {
-    fn path(&self, date: &str) -> PathBuf {
-        self.dir.join(format!("server.{date}.jsonl"))
-    }
+fn log_path(dir: &Path, date: &str) -> PathBuf {
+    dir.join(format!("server.{date}.jsonl"))
+}
 
+/// New and restored logs are private before any line is written.
+fn open_log(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    create_owner_only(&mut options);
+    let file = options.open(path)?;
+    close_to_others(path)?;
+    Ok(file)
+}
+
+impl DailyFile {
     /// The file for `date`, opened if it is not the one already open.
     fn open(&mut self, date: &str, now_ms: i64) -> std::io::Result<&mut File> {
         let open = match self.open.take() {
             Some(open) if open.0 == date => open,
             // Another day's file, if there was one, is closed here.
             _ => {
-                // A log names the library's folders and files, so only the
-                // OS user may read it, and a file that was there already
-                // is closed too: it may have been restored open to others.
-                let path = self.path(date);
-                let mut options = OpenOptions::new();
-                options.append(true).create(true);
-                create_owner_only(&mut options);
-                let file = options.open(&path)?;
-                close_to_others(&path)?;
+                let file = open_log(&log_path(&self.dir, date))?;
                 if let Err(error) = prune(&self.dir, date, now_ms) {
                     let _ = writeln!(std::io::stderr(), "ritornel-server: pruning logs: {error}");
                 }
@@ -253,7 +268,7 @@ impl DailyFile {
             Err(_) if self.failing => {}
             Err(error) => {
                 self.failing = true;
-                let path = self.path(date);
+                let path = log_path(&self.dir, date);
                 // If standard error is gone too, nothing is left to tell.
                 let _ = writeln!(
                     std::io::stderr(),
@@ -607,7 +622,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_panic_is_recorded_in_the_daily_log_and_on_stderr() {
+    fn a_panic_while_holding_the_log_lock_reaches_the_file_and_stderr() {
         const DIR: &str = "RITORNEL_TEST_SERVER_PANIC_DIR";
         const MESSAGE: &str = "invented worker panic";
         if let Some(dir) = std::env::var_os(DIR) {
@@ -618,22 +633,40 @@ pub(crate) mod tests {
                 Arc::new(TestClock(AtomicI64::new(T0))),
             )
             .unwrap();
-            panic!("{MESSAGE}");
+            // Bound the child process if the hook ever waits for this lock again.
+            let (_keep, deadline) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if matches!(
+                    deadline.recv_timeout(std::time::Duration::from_secs(60)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    std::process::exit(124);
+                }
+            });
+            tracing::dispatcher::get_default(|dispatch| {
+                let logger = dispatch.downcast_ref::<JsonLines>().unwrap();
+                let _locked = logger.file.lock().unwrap();
+                panic!("{MESSAGE}");
+            });
+            return;
         }
         let scratch = Scratch::new();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "logs::tests::a_panic_is_recorded_in_the_daily_log_and_on_stderr",
+                "logs::tests::a_panic_while_holding_the_log_lock_reaches_the_file_and_stderr",
                 "--nocapture",
             ])
             .env(DIR, scratch.path())
             .output()
             .unwrap();
+        assert_ne!(output.status.code(), Some(124), "panic hook deadlocked");
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(MESSAGE));
         let records = lines(&scratch.path().join("server.2026-11-15.jsonl"));
         let record = records.last().unwrap();
+        assert_eq!(record["boot_id"], Id::from_bytes([1; 16]).to_string());
+        assert_eq!(record["message"], "thread panicked");
         assert_eq!(record["payload"], MESSAGE);
         assert_eq!(record["level"], "error");
         for field in ["location", "thread", "backtrace"] {

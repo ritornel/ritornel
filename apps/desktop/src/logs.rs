@@ -12,49 +12,33 @@ use serde_json::{Value, json};
 use crate::platform;
 
 const LOG_BYTES: u64 = 100 * 1024 * 1024;
-static LOG: OnceLock<Log> = OnceLock::new();
+static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
 
 struct Log {
     dir: PathBuf,
-    file: Mutex<Option<(Date, File)>>,
+    file: Option<(Date, File)>,
 }
 
 impl Log {
-    fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            file: Mutex::new(None),
-        }
-    }
-
-    fn open(&self, day: Date) -> io::Result<File> {
-        platform::create_log_dir(&self.dir)?;
-        platform::open_log(&self.dir.join(format!("desktop.{day}.jsonl")))
-    }
-
-    fn write(
-        &self,
-        now: impl FnOnce() -> Timestamp,
-        level: &str,
-        message: &str,
-        fields: Value,
-    ) -> io::Result<()> {
-        let mut open = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let stamp = now();
-        let day = stamp.to_zoned(TimeZone::UTC).date();
-        let file = match open.as_mut() {
+    fn write(&mut self, day: Date, record: &str) -> io::Result<()> {
+        let file = match self.file.as_mut() {
             Some((date, file)) if *date == day => file,
             _ => {
-                let file = self.open(day)?;
-                *open = None;
+                let file = open_log(&self.dir, day)?;
+                self.file = None;
                 if let Err(error) = prune(&self.dir, day) {
                     let _ = writeln!(io::stderr(), "ritornel-gpui: pruning logs: {error}");
                 }
-                &mut open.insert((day, file)).1
+                &mut self.file.insert((day, file)).1
             }
         };
-        file.write_all(line(stamp, level, message, fields).as_bytes())
+        file.write_all(record.as_bytes())
     }
+}
+
+fn open_log(dir: &Path, day: Date) -> io::Result<File> {
+    platform::create_log_dir(dir)?;
+    platform::open_log(&dir.join(format!("desktop.{day}.jsonl")))
 }
 
 fn line(stamp: Timestamp, level: &str, message: &str, fields: Value) -> String {
@@ -105,10 +89,16 @@ fn prune(dir: &Path, active: Date) -> io::Result<()> {
 }
 
 pub(crate) fn init(flag: Option<&Path>) {
-    if let Ok(dir) = ritornel_client::local::data_dir(flag, &|name| std::env::var_os(name)) {
-        let _ = LOG.set(Log::new(dir.join("logs")));
+    let dir = ritornel_client::local::data_dir(flag, &|name| std::env::var_os(name))
+        .ok()
+        .map(|data| data.join("logs"));
+    if let Some(dir) = &dir {
+        let _ = LOG.set(Mutex::new(Log {
+            dir: dir.clone(),
+            file: None,
+        }));
     }
-    std::panic::set_hook(Box::new(|info| {
+    std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("unnamed");
         let payload = info.payload_as_str().unwrap_or("non-string panic payload");
@@ -121,8 +111,8 @@ pub(crate) fn init(flag: Option<&Path>) {
         );
         let stamp = Timestamp::now();
         // A panic can interrupt the logger itself. Append independently.
-        if let Some(log) = LOG.get()
-            && let Ok(mut file) = log.open(stamp.to_zoned(TimeZone::UTC).date())
+        if let Some(dir) = &dir
+            && let Ok(mut file) = open_log(dir, stamp.to_zoned(TimeZone::UTC).date())
         {
             let record = line(
                 stamp,
@@ -147,13 +137,20 @@ pub(crate) fn lifecycle(message: &'static str) {
 }
 
 pub(crate) fn event(level: &'static str, message: &'static str, fields: Value) {
-    if LOG.get().is_some_and(|log| {
-        log.write(Timestamp::now, level, message, fields.clone())
+    let mut log = LOG
+        .get()
+        .map(|log| log.lock().unwrap_or_else(PoisonError::into_inner));
+    let stamp = Timestamp::now();
+    let record = line(stamp, level, message, fields);
+    if let Some(log) = log.as_mut()
+        && log
+            .write(stamp.to_zoned(TimeZone::UTC).date(), &record)
             .is_ok()
-    }) {
+    {
         return;
     }
-    let _ = io::stderr().write_all(line(Timestamp::now(), level, message, fields).as_bytes());
+    drop(log);
+    let _ = io::stderr().write_all(record.as_bytes());
 }
 
 /// Report changes of failure reason once while discovery keeps retrying.
@@ -180,7 +177,7 @@ pub(crate) fn connection_failure(error: &Error, previous: &mut Option<&'static s
 
 pub(crate) fn server_exit(result: std::io::Result<std::process::ExitStatus>) {
     match result {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() => event("info", "server exited cleanly", json!({})),
         Ok(status) => event(
             "warn",
             "server exited unsuccessfully",
@@ -228,7 +225,10 @@ mod tests {
     #[test]
     fn writes_json_and_prunes_only_closed_desktop_files_on_open_and_rollover() -> gpui::Result<()> {
         let scratch = tempfile::tempdir()?;
-        let log = Log::new(scratch.path().to_owned());
+        let mut log = Log {
+            dir: scratch.path().to_owned(),
+            file: None,
+        };
         for name in [
             "desktop.2026-01-01.jsonl",
             "desktop.2026-01-02.jsonl",
@@ -237,8 +237,10 @@ mod tests {
         ] {
             fs::write(scratch.path().join(name), "")?;
         }
-        let write =
-            |stamp: Timestamp| log.write(|| stamp, "warn", "first\nsecond", json!({"count": 2}));
+        let mut write = |stamp: Timestamp| {
+            let record = line(stamp, "warn", "first\nsecond", json!({"count": 2}));
+            log.write(stamp.to_zoned(TimeZone::UTC).date(), &record)
+        };
         write("2026-01-15T23:59:59Z".parse()?)?;
         assert!(!scratch.path().join("desktop.2026-01-01.jsonl").exists());
         assert!(scratch.path().join("desktop.2026-01-02.jsonl").exists());

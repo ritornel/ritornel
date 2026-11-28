@@ -178,6 +178,7 @@ pub(crate) struct Link {
     /// Counts the reads of what the server says of itself, so that only
     /// the latest is kept.
     restating: u64,
+    /// Whether an earlier WebSocket session connected during this run.
     connected_before: bool,
     /// What the server holding the directory says it is preparing, while
     /// there is no session.
@@ -507,10 +508,6 @@ impl Link {
         cx.notify();
         // The events, read on the runtime and handed to the foreground in
         // bursts; their end is the session's.
-        let held_pid = self
-            .launcher
-            .as_ref()
-            .and_then(|launcher| launcher.owned_pid());
         let (forward, mut arrived) = futures::channel::mpsc::unbounded();
         rt().spawn(async move {
             while let Some(event) = events.recv().await {
@@ -535,8 +532,7 @@ impl Link {
                 }
             }
             let _ = link.update(cx, |link, cx| {
-                let owned_server_exited = held_pid.is_some() && link.launcher.as_ref().is_some_and(|launcher| launcher.owned_pid() != held_pid);
-                logs::event("warn", "WebSocket disconnected", json!({"owned_server_exited": owned_server_exited}));
+                logs::event("warn", "WebSocket disconnected", json!({}));
                 link.state = State::Away {
                     why: Why::Lost,
                     message: None,
@@ -569,6 +565,8 @@ const START_WITHIN: Duration = Duration::from_secs(10);
 struct Pending {
     quitting: bool,
     child: Option<Child>,
+    /// The held server whose successful start has already been logged.
+    reported_held: Option<u32>,
 }
 
 impl Pending {
@@ -593,6 +591,7 @@ impl Pending {
             // Another server won the directory. Our child is no longer needed.
             self.stop_child();
         } else if let Some(mut child) = self.child.take() {
+            logs::event("info", "server started", json!({"pid": pid}));
             let _ = std::thread::Builder::new()
                 .name("server reaper".into())
                 .spawn(move || logs::server_exit(child.wait()))
@@ -628,9 +627,19 @@ async fn find_or_start(
     pending: &Mutex<Pending>,
 ) -> Result<LocalServer, Error> {
     let pending = || pending.lock().unwrap_or_else(PoisonError::into_inner);
+    // Forget a held process that has exited before a fresh launch can reuse its PID.
+    pending()
+        .reported_held
+        .take_if(|pid| launcher.owned_pid() != Some(*pid));
     let error = match launcher.find_or_start().await {
         Ok(server) => {
-            pending().ready(server.pid());
+            let pid = server.pid();
+            let mut pending = pending();
+            if launcher.owned_pid() == Some(pid) && pending.reported_held.replace(pid) != Some(pid)
+            {
+                logs::event("info", "server started", json!({"pid": pid}));
+            }
+            pending.ready(pid);
             return Ok(server);
         }
         Err(error) => error,
