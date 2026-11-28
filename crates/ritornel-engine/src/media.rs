@@ -38,8 +38,9 @@ use symphonia::core::meta::{MetadataOptions, RawValue, StandardVisualKey, Visual
 /// The scheme of the audio hash this reader computes.
 pub(crate) const HASH_SCHEME: u32 = 1;
 
-/// The largest picture read from a file. A larger one is left out.
-const MAX_PICTURE_BYTES: usize = 64 << 20;
+/// The largest picture read, embedded in a file or a folder's own image. A
+/// larger one is left out, and none is ever held in memory whole.
+pub(crate) const MAX_PICTURE_BYTES: usize = 64 << 20;
 
 /// A tag value that is bytes is kept, as hex, up to this length.
 const MAX_BINARY_TAG_BYTES: usize = 256;
@@ -94,13 +95,14 @@ fn codec_name(id: AudioCodecId) -> String {
 }
 
 /// A file with its trailing tags hidden, so that the demuxer's frame
-/// scanner never reads an ID3v1, APEv2 or Lyrics3 tag as audio.
-struct Bounded {
-    file: File,
+/// scanner never reads an ID3v1, APEv2 or Lyrics3 tag as audio. It reads
+/// through the same open file the tags were read from.
+struct Bounded<R> {
+    file: R,
     len: u64,
 }
 
-impl Read for Bounded {
+impl<R: Read + Seek> Read for Bounded<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let position = self.file.stream_position()?;
         let left = usize::try_from(self.len.saturating_sub(position)).unwrap_or(usize::MAX);
@@ -112,7 +114,7 @@ impl Read for Bounded {
     }
 }
 
-impl Seek for Bounded {
+impl<R: Read + Seek> Seek for Bounded<R> {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let to = match to {
             SeekFrom::End(offset) => {
@@ -125,7 +127,7 @@ impl Seek for Bounded {
     }
 }
 
-impl MediaSource for Bounded {
+impl<R: Read + Seek + Send + Sync> MediaSource for Bounded<R> {
     fn is_seekable(&self) -> bool {
         true
     }
@@ -427,15 +429,21 @@ fn metadata(format: &mut dyn FormatReader) -> (Vec<Tag>, Vec<Picture>) {
     (tags, pictures)
 }
 
-/// The bytes of the picture embedded in the file at `path` whose hash is
-/// `hash`, if the file still has it. It is the scan's reader, so it finds
-/// what a scan recorded, in any container the scan reads.
-pub(crate) fn embedded_picture(path: &Path, hash: &[u8]) -> Option<Vec<u8>> {
+/// The bytes of the picture embedded in the file at `rel` under `root` whose
+/// hash is `hash`, if the file still has it. It is the scan's reader, and
+/// opens the file as the scan does ([`open_under`](crate::walk::open_under)),
+/// so it finds what a scan recorded, in any container the scan reads, and
+/// nothing outside the root.
+pub(crate) fn embedded_picture(root: &Path, rel: &str, hash: &[u8]) -> Option<Vec<u8>> {
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+    if let Some(extension) = Path::new(rel)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
         hint.with_extension(extension);
     }
-    let mut format = probe(Box::new(File::open(path).ok()?), &hint).ok()?;
+    let file = crate::walk::open_under(root, rel).ok()?;
+    let mut format = probe(Box::new(file), &hint).ok()?;
     let mut log = format.metadata();
     loop {
         if let Some(revision) = log.current() {
@@ -458,14 +466,20 @@ pub(crate) fn embedded_picture(path: &Path, hash: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A folder's own image, the file at `rel` under `root`, read whole to hash
-/// it, as [`open_under`](crate::walk::open_under) opens it.
+/// it, as [`read_under`](crate::walk::read_under) reads it. One larger than
+/// [`MAX_PICTURE_BYTES`] is left out, as a picture that large in a file is,
+/// and no more of it than that is read.
 pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> Option<FolderImage> {
+    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES)
+}
+
+/// [`read_folder_image`], with `cap` as the largest image kept.
+fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> Option<FolderImage> {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let mut bytes = Vec::new();
-    crate::walk::open_under(root, rel)
-        .ok()?
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = crate::walk::read_under(root, rel, cap as u64).ok()?;
+    if bytes.len() > cap {
+        return None;
+    }
     Some(FolderImage {
         name: name.to_owned(),
         mtime_ms,
@@ -476,7 +490,10 @@ pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> Option
 /// Reads the audio of the file at `rel` under `root` into `payload`: the
 /// container, the tags, the pictures and the audio with its hash. A file
 /// that cannot be opened, as [`open_under`](crate::walk::open_under) opens
-/// it, is unavailable: it was not reached, so nothing is known of it.
+/// it, is unavailable: it was not reached, so nothing is known of it. The
+/// file is opened once, and the tags and the hash are both read from that
+/// open file, so a file replaced while it is read cannot give one revision
+/// the tags of one file and the audio of another.
 fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadError> {
     let mut hint = Hint::new();
     if let Some(extension) = Path::new(rel)
@@ -485,26 +502,28 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     {
         hint.with_extension(extension);
     }
-    let open = || {
-        crate::walk::open_under(root, rel).map_err(|error| failed(UNAVAILABLE, error.to_string()))
-    };
-    let mut format = probe(Box::new(open()?), &hint).map_err(|error| read_error(&error))?;
+    let mut file = crate::walk::open_under(root, rel)
+        .map_err(|error| failed(UNAVAILABLE, error.to_string()))?;
+    let total = file.metadata().map_err(|error| io_failed(&error))?.len();
+    let end = audio_end(&mut file).map_err(|error| io_failed(&error))?;
+    let mut format = probe(Box::new(file), &hint).map_err(|error| read_error(&error))?;
     payload.container = Some(format.format_info().short_name.to_owned());
     (payload.tags, payload.pictures) = metadata(format.as_mut());
 
     // The MPEG audio and FLAC readers scan for frames to the end of the
-    // file, so a tag stored after the last frame is hidden from them.
-    if matches!(
-        format.format_info().short_name,
-        "mp1" | "mp2" | "mp3" | "flac"
-    ) {
-        let mut file = open()?;
-        let total = file.metadata().map_err(|error| io_failed(&error))?.len();
-        let end = audio_end(&mut file).map_err(|error| io_failed(&error))?;
-        if end < total {
-            format = probe(Box::new(Bounded { file, len: end }), &hint)
-                .map_err(|error| read_error(&error))?;
-        }
+    // file, so a tag stored after the last frame is hidden from them. The
+    // audio is read again from the start of the same open file.
+    if end < total
+        && matches!(
+            format.format_info().short_name,
+            "mp1" | "mp2" | "mp3" | "flac"
+        )
+    {
+        let mut file = format.into_inner();
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| io_failed(&error))?;
+        format = probe(Box::new(Bounded { file, len: end }), &hint)
+            .map_err(|error| read_error(&error))?;
     }
 
     let track = format
@@ -744,6 +763,55 @@ mod tests {
         let payload = read_file(Path::new("/nonexistent-root"), "a.flac", 1, 1, Vec::new());
         assert_eq!(payload.error.unwrap().kind, UNAVAILABLE);
         assert_eq!(payload.audio, None);
+    }
+
+    #[test]
+    fn a_folder_image_larger_than_the_cap_is_left_out_and_not_read_whole() {
+        let scratch = crate::testing::Scratch::new();
+        let root = scratch.path();
+        std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
+        let kept = folder_image(root, "cover.png", 5, 16).expect("at the cap, it is kept");
+        assert_eq!((kept.name.as_str(), kept.mtime_ms), ("cover.png", 5));
+        assert_eq!(kept.picture.size, 16);
+        assert_eq!(
+            kept.picture.hash,
+            blake3::hash(&[7; 16]).to_hex().to_string()
+        );
+        assert_eq!(folder_image(root, "cover.png", 5, 15), None);
+        // The cap a scan reads with is the one embedded pictures have.
+        assert!(read_folder_image(root, "cover.png", 5).is_some());
+    }
+
+    #[test]
+    fn a_file_is_read_through_one_open_file_and_its_trailing_tags_kept_out_of_its_audio() {
+        let fixtures = crate::media_fixtures::fixtures();
+        let scratch = crate::testing::Scratch::new();
+        let root = scratch.path();
+        let flac = std::fs::read(fixtures.join("a.flac")).unwrap();
+        std::fs::write(root.join("plain.flac"), &flac).unwrap();
+        // An ID3v1 tag after the last frame, which a FLAC reader would
+        // otherwise scan as frames.
+        let mut tagged = flac.clone();
+        let mut id3 = b"TAG".to_vec();
+        id3.resize(128, b' ');
+        tagged.extend(id3);
+        std::fs::write(root.join("tagged.flac"), &tagged).unwrap();
+        let plain = read_file(root, "plain.flac", 0, 0, Vec::new());
+        let read = read_file(root, "tagged.flac", 0, 0, Vec::new());
+        assert!(read.error.is_none(), "{:?}", read.error);
+        // The audio is the same audio, read from the open file up to where
+        // its tags begin, and the tags are that file's: its own, and the
+        // one after its last frame.
+        assert_eq!(read.audio, plain.audio);
+        let (trailing, own): (Vec<_>, Vec<_>) = read
+            .tags
+            .into_iter()
+            .partition(|tag| tag.block.as_deref() == Some("id3v1"));
+        assert_eq!(own, plain.tags);
+        assert!(
+            trailing.iter().any(|tag| tag.key == "GENRE"),
+            "{trailing:?}"
+        );
     }
 
     #[test]
