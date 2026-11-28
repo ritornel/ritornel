@@ -130,23 +130,25 @@ pub fn names_elsewhere(tag: u32) -> bool {
     tag & 0x2000_0000 != 0
 }
 
-/// The bytes this user may still write on the disk that holds `path`.
-pub fn free_bytes(path: &Path) -> io::Result<u64> {
+/// The bytes this user may still write, and the total bytes, on the disk that
+/// holds `path`.
+pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
     let wide = crate::wide(path);
-    let mut free = 0u64;
-    // SAFETY: `wide` ends in a NUL, and the totals not asked for are null.
+    let (mut available, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` ends in a NUL, `available` and `total` are valid output
+    // pointers, and the unused total-free pointer is null.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
-            &mut free,
-            std::ptr::null_mut(),
+            &mut available,
+            &mut total,
             std::ptr::null_mut(),
         )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(free)
+    Ok((available, total))
 }
 
 /// Renames the file or folder at `from` to `to`, on the same volume, and
@@ -228,8 +230,10 @@ mod tests {
     #[test]
     fn a_disk_has_room_and_a_missing_folder_has_no_answer() {
         let dir = scratch("free");
-        assert!(free_bytes(&dir).unwrap() > 0);
-        assert!(free_bytes(&dir.join("missing")).is_err());
+        let (available, total) = disk_space(&dir).unwrap();
+        assert!(available > 0);
+        assert!(total >= available);
+        assert!(disk_space(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

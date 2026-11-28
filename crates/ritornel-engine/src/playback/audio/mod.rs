@@ -36,7 +36,8 @@ use self::decode::{Opened, OutputSpec, Source};
 pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
 use crate::playback::renderer::{
-    End, Event, FileFacts, Format, Progress, RenderError, Renderer, ReplayGain, ran_on,
+    End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Progress, RenderError,
+    Renderer, ReplayGain, ran_on,
 };
 
 /// How much audio the ring between the decode thread and the output holds.
@@ -136,7 +137,30 @@ impl CallbackGlitches {
     }
 }
 
-type Report = fn(AudioDiagnostic);
+#[derive(Clone)]
+struct Report(Arc<dyn Fn(AudioDiagnostic) + Send + Sync>);
+
+impl Report {
+    fn new(report: impl Fn(AudioDiagnostic) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+
+    fn emit(&self, diagnostic: AudioDiagnostic) {
+        (self.0)(diagnostic);
+    }
+}
+
+impl Default for Report {
+    fn default() -> Self {
+        Self(Arc::new(|_| {}))
+    }
+}
+
+impl std::fmt::Debug for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Report(..)")
+    }
+}
 
 /// A single backend error retained without formatting it on the stream thread.
 trait StreamErrors: Send + std::fmt::Debug {
@@ -204,6 +228,7 @@ impl Handoff {
 /// takes the next one queued before its decoder can reach its end.
 struct Decoder {
     spec: OutputSpec,
+    ring_capacity_frames: u64,
     stop: Arc<AtomicBool>,
     handoff: Arc<Handoff>,
     gate: Arc<Gate>,
@@ -226,8 +251,8 @@ impl Decoder {
     /// A decoder of `source`, not started, and the feed the callback plays
     /// its ring from.
     fn new(span: u64, source: Source, spec: OutputSpec) -> (Self, Feed) {
-        let capacity =
-            usize::try_from(spec.rate * RING_MS / 1000).unwrap_or(24_000) * spec.channels;
+        let capacity_frames = usize::try_from(spec.rate * RING_MS / 1000).unwrap_or(24_000);
+        let capacity = capacity_frames * spec.channels;
         let (producer, ring) = RingBuffer::<f32>::new(capacity);
         let (marks, markers) = RingBuffer::<Marker>::new(4);
         let stop = Arc::new(AtomicBool::new(false));
@@ -243,6 +268,7 @@ impl Decoder {
         };
         let decoder = Self {
             spec,
+            ring_capacity_frames: u64::try_from(capacity_frames).unwrap_or(0),
             stop,
             handoff,
             gate: Arc::clone(&gate),
@@ -285,10 +311,10 @@ impl Decoder {
         }
     }
 
-    fn report_skipped(&self, report: Report) {
+    fn report_skipped(&self, report: &Report) {
         let skipped = std::mem::take(&mut self.handoff.lock().skipped);
         for (span, bad_packets) in skipped {
-            report(AudioDiagnostic::SkippedPackets { span, bad_packets });
+            report.emit(AudioDiagnostic::SkippedPackets { span, bad_packets });
         }
     }
 
@@ -318,14 +344,16 @@ struct Queued {
     span: u64,
     opened: Arc<Opened>,
     gain: ReplayGain,
+    source_rate_hz: u32,
 }
 
 /// A ring, the decoder filling it, and the tracks in it.
 #[derive(Debug)]
 struct Decoding {
     /// The span in hand, last, and the one that ran into it, if one did:
-    /// each with its track's file, held open for a seek, and its gain.
-    spans: Vec<(u64, Arc<Opened>, ReplayGain)>,
+    /// each with its track's file, held open for a seek, its gain, and its
+    /// decoded source sample rate.
+    spans: Vec<(u64, Arc<Opened>, ReplayGain, u32)>,
     decoder: Decoder,
     next: Option<Queued>,
     /// Whether the ring was cut where a track let go began: its decoder
@@ -539,7 +567,7 @@ impl AudioRenderer {
             ends,
             shared,
             decoding: None,
-            report: |_| {},
+            report: Report::default(),
             last_report: None,
             reported_glitches: CallbackGlitches::default(),
             reported_stream_errors: 0,
@@ -681,7 +709,7 @@ impl AudioRenderer {
         }
         let snapshot = self.shared.glitches();
         if let Some(delta) = snapshot.since(self.reported_glitches) {
-            (self.report)(AudioDiagnostic::Callback {
+            self.report.emit(AudioDiagnostic::Callback {
                 rate_hz: self.spec.rate,
                 installed_span: self.shared.progress().0,
                 delta,
@@ -698,7 +726,7 @@ impl AudioRenderer {
                 .as_mut()
                 .and_then(|errors| errors.sample())
         {
-            (self.report)(AudioDiagnostic::Stream {
+            self.report.emit(AudioDiagnostic::Stream {
                 count: errors - self.reported_stream_errors,
                 total: errors,
                 kind,
@@ -715,7 +743,7 @@ impl AudioRenderer {
     fn collect(&mut self) {
         self.report_glitches(Instant::now(), false);
         if let Some(decoding) = &self.decoding {
-            decoding.decoder.report_skipped(self.report);
+            decoding.decoder.report_skipped(&self.report);
         }
         while let Ok(mut feed) = self.ends.retired.pop() {
             // Marked by a decoder after the output let its ring go.
@@ -758,9 +786,12 @@ impl AudioRenderer {
             return;
         };
         if let Some(queued) = decoding.next.take_if(|queued| queued.span == next) {
-            decoding
-                .spans
-                .push((queued.span, queued.opened, queued.gain));
+            decoding.spans.push((
+                queued.span,
+                queued.opened,
+                queued.gain,
+                queued.source_rate_hz,
+            ));
             if decoding.spans.len() > 2 {
                 decoding.spans.remove(0);
             }
@@ -807,7 +838,7 @@ impl AudioRenderer {
     /// go: one the decoder never took ends here.
     fn retire(&mut self, mut decoding: Decoding) {
         decoding.decoder.stop();
-        decoding.decoder.report_skipped(self.report);
+        decoding.decoder.report_skipped(&self.report);
         if let Some(queued) = decoding.next.take()
             && decoding.decoder.handoff.withdraw()
         {
@@ -836,12 +867,14 @@ impl AudioRenderer {
         source: Source,
         fade_in: bool,
     ) -> Result<(), RenderError> {
+        let source_rate_hz = source.info.sample_rate_hz;
         let (mut decoder, feed) = Decoder::new(span, source, self.spec);
+        self.shared.set_ring_frames(decoder.ring_capacity_frames, 0);
         if self.playing {
             decoder.start();
         }
         self.decoding = Some(Decoding {
-            spans: vec![(span, opened, gain)],
+            spans: vec![(span, opened, gain, source_rate_hz)],
             decoder,
             next: None,
             cut: false,
@@ -977,7 +1010,7 @@ impl Renderer for AudioRenderer {
     fn seek(&mut self, of: u64, position_ms: u64, span: u64) -> Result<(), RenderError> {
         self.collect();
         let track = self.decoding.as_ref().and_then(|decoding| {
-            let (_, opened, gain) = decoding.spans.iter().find(|(span, ..)| *span == of)?;
+            let (_, opened, gain, _) = decoding.spans.iter().find(|(span, ..)| *span == of)?;
             Some((Arc::clone(opened), *gain))
         });
         let Some((opened, gain)) = track else {
@@ -1016,6 +1049,7 @@ impl Renderer for AudioRenderer {
             // On a timeout the output is let go, and says no more.
             let _ = self.wait_for(0);
         }
+        self.shared.set_ring_frames(0, 0);
         self.retire(old);
     }
 
@@ -1079,6 +1113,7 @@ impl Renderer for AudioRenderer {
         let opened = Arc::new(Opened::open(path, Some(facts))?);
         let source = Self::source(&opened, 0, self.gain)?;
         let format = source.info.clone();
+        let source_rate_hz = format.sample_rate_hz;
         let gain = self.gain;
         let Some(decoding) = &mut self.decoding else {
             return Ok(None);
@@ -1089,7 +1124,12 @@ impl Renderer for AudioRenderer {
         if !decoding.decoder.handoff.offer(span, source) {
             return Ok(None);
         }
-        decoding.next = Some(Queued { span, opened, gain });
+        decoding.next = Some(Queued {
+            span,
+            opened,
+            gain,
+            source_rate_hz,
+        });
         self.given.push(span);
         Ok(Some(format))
     }
@@ -1127,7 +1167,7 @@ impl Renderer for AudioRenderer {
                 .spans
                 .iter()
                 .find(|(span, ..)| *span == of)
-                .map(|(_, opened, _)| opened)
+                .map(|(_, opened, ..)| opened)
                 .or_else(|| {
                     decoding
                         .next
@@ -1140,13 +1180,81 @@ impl Renderer for AudioRenderer {
         };
         opened.unchanged()
     }
+
+    fn output_runtime(&self) -> Option<OutputRuntime> {
+        self.running.as_ref()?;
+        let installed = self.shared.progress().0;
+        let resampling = self
+            .decoding
+            .as_ref()
+            .and_then(|decoding| {
+                decoding
+                    .spans
+                    .iter()
+                    .find(|(span, ..)| *span == installed)
+                    .or_else(|| decoding.spans.last())
+                    .map(|(.., source_rate_hz)| *source_rate_hz != self.spec.rate)
+            })
+            .unwrap_or(false);
+        let (ring_capacity_frames, ring_fill_frames) = self.shared.ring_frames();
+        let ring_capacity_frames = if ring_capacity_frames > 0 {
+            ring_capacity_frames
+        } else {
+            self.decoding
+                .as_ref()
+                .map_or(0, |decoding| decoding.decoder.ring_capacity_frames)
+        };
+        Some(OutputRuntime {
+            name: self.name.clone(),
+            sample_rate_hz: self.spec.rate,
+            channels: u32::try_from(self.spec.channels).unwrap_or(2),
+            resampling,
+            ring_capacity_frames,
+            ring_fill_frames,
+        })
+    }
+
+    fn pending_glitches(&self) -> PendingAudioGlitches {
+        let glitches = self.shared.glitches();
+        let bad_packets = self.decoding.as_ref().map_or(0, |decoding| {
+            decoding
+                .decoder
+                .handoff
+                .lock()
+                .skipped
+                .iter()
+                .map(|(_, count)| *count)
+                .sum()
+        });
+        let stream_errors = self
+            .shared
+            .stream_errors
+            .load(Ordering::Acquire)
+            .saturating_sub(self.reported_stream_errors);
+        PendingAudioGlitches {
+            underruns: glitches
+                .underruns
+                .saturating_sub(self.reported_glitches.underruns),
+            underrun_frames: glitches
+                .underrun_frames
+                .saturating_sub(self.reported_glitches.underrun_frames),
+            late_callbacks: glitches
+                .late_callbacks
+                .saturating_sub(self.reported_glitches.late_callbacks),
+            stream_errors,
+            bad_packets,
+            dropped_callback_events: glitches
+                .dropped_events
+                .saturating_sub(self.reported_glitches.dropped_events),
+        }
+    }
 }
 
 impl Drop for AudioRenderer {
     fn drop(&mut self) {
         if let Some(mut decoding) = self.decoding.take() {
             decoding.decoder.stop();
-            decoding.decoder.report_skipped(self.report);
+            decoding.decoder.report_skipped(&self.report);
         }
         self.running = None;
         self.report_glitches(Instant::now(), true);
@@ -1177,7 +1285,7 @@ impl OnDemand {
     pub fn new(output: Output) -> Self {
         Self {
             output,
-            report: |_| {},
+            report: Report::default(),
             volume_curve: VolumeCurve::default(),
             opened: None,
             gain: ReplayGain::Off,
@@ -1188,8 +1296,11 @@ impl OnDemand {
     }
 
     /// Receives local diagnostics on the control thread when the output is polled or closed.
-    pub fn with_diagnostics(mut self, report: fn(AudioDiagnostic)) -> Self {
-        self.report = report;
+    pub fn with_diagnostics(
+        mut self,
+        report: impl Fn(AudioDiagnostic) + Send + Sync + 'static,
+    ) -> Self {
+        self.report = Report::new(report);
         self
     }
 
@@ -1251,7 +1362,7 @@ impl Renderer for OnDemand {
             Some(opened) => opened,
             None => {
                 let mut opened = AudioRenderer::open_with_curve(self.output, self.volume_curve)?;
-                opened.report = self.report;
+                opened.report = self.report.clone();
                 opened.set_volume(self.volume);
                 self.opened.insert(opened)
             }
@@ -1352,6 +1463,16 @@ impl Renderer for OnDemand {
             Some(opened) => opened.check_unchanged(of),
             None => Ok(()),
         }
+    }
+
+    fn output_runtime(&self) -> Option<OutputRuntime> {
+        self.opened.as_ref().and_then(Renderer::output_runtime)
+    }
+
+    fn pending_glitches(&self) -> PendingAudioGlitches {
+        self.opened
+            .as_ref()
+            .map_or_else(PendingAudioGlitches::default, Renderer::pending_glitches)
     }
 }
 

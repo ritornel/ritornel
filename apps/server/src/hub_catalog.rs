@@ -14,8 +14,8 @@ use std::time::SystemTime;
 use ritornel_client::Credential;
 use ritornel_contract::methods::{LinkCopiesCall, LinkTracksCall, Method};
 use ritornel_contract::{
-    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams, RpcError,
-    TrackSummary, route,
+    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams,
+    MasterPullSample, RpcError, TrackSummary, route,
 };
 use ritornel_engine::playback::{Catalog, Copy, FileFacts, TrackDisplay};
 use ritornel_engine::{Error, SessionToken};
@@ -62,6 +62,16 @@ struct CacheState {
     fetch_failures: HashMap<Id, FetchFailure>,
 }
 
+/// Since-boot master-pull and audio-cache statistics kept in memory on a
+/// satellite for `inspect.runtime`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PullMetrics {
+    pub(crate) last_pull: Option<MasterPullSample>,
+    pub(crate) worst_pull: Option<MasterPullSample>,
+    pub(crate) cache_hits: u64,
+    pub(crate) cache_misses: u64,
+}
+
 /// Offline fallback index of cached masters on disk and their track summaries,
 /// persisted beside `cache/audio/` as `cache/audio-index.json`.
 ///
@@ -73,6 +83,7 @@ struct CacheState {
 pub(crate) struct HubCache {
     index_path: Option<PathBuf>,
     state: Mutex<CacheState>,
+    metrics: Mutex<PullMetrics>,
     /// Serializes writes to `index_path` so concurrent off-lock callers always
     /// publish snapshots in generation order and never race on a temp file.
     persist_lock: Mutex<()>,
@@ -104,6 +115,7 @@ impl HubCache {
         Self {
             index_path,
             state: Mutex::new(state),
+            metrics: Mutex::default(),
             persist_lock: Mutex::new(()),
             persist_seq: AtomicU64::new(0),
         }
@@ -111,6 +123,35 @@ impl HubCache {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn record_cache_hit(&self) {
+        let mut metrics = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+        metrics.cache_hits = metrics.cache_hits.saturating_add(1);
+    }
+
+    pub(crate) fn record_cache_miss(&self) {
+        let mut metrics = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+        metrics.cache_misses = metrics.cache_misses.saturating_add(1);
+    }
+
+    pub(crate) fn record_pull(&self, bytes: u64, duration_ms: u64) {
+        let sample = MasterPullSample { bytes, duration_ms };
+        let mut metrics = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+        metrics.last_pull = Some(sample);
+        let worse = metrics.worst_pull.as_ref().is_none_or(|worst| {
+            (sample.duration_ms, sample.bytes) > (worst.duration_ms, worst.bytes)
+        });
+        if worse {
+            metrics.worst_pull = Some(sample);
+        }
+    }
+
+    pub(crate) fn pull_metrics(&self) -> PullMetrics {
+        self.metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns a cached master on disk for `appearance`, if one is known and
@@ -250,6 +291,7 @@ impl HubCache {
     /// server is no longer linked to it.
     pub(crate) fn clear(&self) {
         *self.lock() = CacheState::default();
+        *self.metrics.lock().unwrap_or_else(PoisonError::into_inner) = PullMetrics::default();
         self.persist_latest();
     }
 
@@ -493,6 +535,7 @@ impl HubCatalog {
             }
             Offered::Unreachable(why) => {
                 if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
+                    self.index.record_cache_hit();
                     return Ok(copy);
                 }
                 self.learn(|index| {
@@ -583,8 +626,10 @@ impl HubCatalog {
         // may have it open, and a file whose time changes is one it no
         // longer plays. So the cache lets go of the oldest pulled first.
         if facts_of(&kept).is_some_and(|facts| facts.size_bytes == copy.size_bytes) {
+            self.index.record_cache_hit();
             return Ok(kept);
         }
+        self.index.record_cache_miss();
         let route_to = self.uplink.route().ok_or(Error::HubUnreachable(
             "the link has no route to the hub".to_owned(),
         ))?;
@@ -648,10 +693,12 @@ impl HubCatalog {
                         discard(&part);
                     })
                     .map_err(Error::Io)?;
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.index.record_pull(bytes, duration_ms);
                 info!(
                     source_item = %copy.source_item_id,
                     bytes,
-                    ms = started.elapsed().as_millis(),
+                    ms = duration_ms,
                     "a master was pulled from the hub"
                 );
                 Ok(kept)
@@ -714,6 +761,33 @@ pub(crate) fn empty(cache: &Path) {
             warn!(%error, path = %path.display(), "a kept master could not be let go");
         }
     }
+}
+
+/// Returns `(entries, total_bytes)` of completed cached audio masters in
+/// `cache`, skipping partial `.part` transfers and non-regular entries.
+pub(crate) fn cache_usage(cache: &Path) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return (0, 0);
+    };
+    let mut count = 0_u64;
+    let mut bytes = 0_u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "part") {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_file() {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            count = count.saturating_add(1);
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    (count, bytes)
 }
 
 /// Lets the oldest masters kept in `cache` go until it holds no more than
@@ -832,6 +906,7 @@ impl Catalog for HubCatalog {
             }
             Offered::Unreachable(why) => {
                 if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
+                    self.index.record_cache_hit();
                     return Ok(vec![copy]);
                 }
                 return Err(Error::HubUnreachable(why));
@@ -842,7 +917,10 @@ impl Catalog for HubCatalog {
             let kept = self.kept(copy);
             if let Some(facts) = facts_of(&kept).filter(|facts| facts.size_bytes == copy.size_bytes)
             {
-                self.learn(|index| index.record_cached_copy(appearance, copy.clone()));
+                self.learn(|index| {
+                    index.record_cache_hit();
+                    index.record_cached_copy(appearance, copy.clone());
+                });
                 return Ok(vec![Copy::fetched(
                     copy.source_item_id,
                     copy.revision,
@@ -936,6 +1014,7 @@ impl Catalog for LocalHubCatalog {
         if self.uplink.away()
             && let Some(copy) = self.index.cached_copy(appearance, &self.cache)
         {
+            self.index.record_cache_hit();
             return Ok(vec![copy]);
         }
         Ok(vec![Copy::elsewhere(

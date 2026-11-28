@@ -220,11 +220,13 @@ fn reach(hub: &HubStatus) -> Vec<(&'static str, String)> {
         } else {
             "Last reached via"
         };
-        facts.push((label, route.clone()));
+        facts.push((label, server::safe_text(route)));
     }
     match (hub.answers, &hub.problem) {
         (Some(true), _) => facts.push(("Hub answers", "yes".to_owned())),
-        (Some(false), Some(problem)) => facts.push(("Hub answers", format!("no: {problem}"))),
+        (Some(false), Some(problem)) => {
+            facts.push(("Hub answers", format!("no: {}", server::safe_text(problem))))
+        }
         (Some(false), None) => facts.push(("Hub answers", "no".to_owned())),
         (None, _) => {}
     }
@@ -234,11 +236,15 @@ fn reach(hub: &HubStatus) -> Vec<(&'static str, String)> {
 fn render_status(status: &LinkStatus) -> String {
     let mut text = String::new();
     if let Some(hub) = &status.hub {
+        let routes: Vec<String> = hub.routes.iter().map(|r| server::safe_text(r)).collect();
         let mut facts = vec![
             ("Role", "satellite".to_owned()),
-            ("Hub", format!("{} ({})", hub.name, hub.server_id)),
+            (
+                "Hub",
+                format!("{} ({})", server::safe_text(&hub.name), hub.server_id),
+            ),
             ("Library", hub.library_id.to_string()),
-            ("Routes", hub.routes.join(", ")),
+            ("Routes", routes.join(", ")),
         ];
         facts.extend(reach(hub));
         facts.push(("Awake", render_awake(status)));
@@ -246,10 +252,26 @@ fn render_status(status: &LinkStatus) -> String {
     } else {
         text += &server::facts(&[("Role", status.role.as_str().to_owned())]);
         for satellite in &status.satellites {
-            text += &server::facts(&[(
-                "Satellite",
-                format!("{} ({})", satellite.name, satellite.server_id),
-            )]);
+            let mut line = format!(
+                "{} ({}) — {}",
+                server::safe_text(&satellite.name),
+                satellite.server_id,
+                if satellite.reachable {
+                    "reachable"
+                } else {
+                    "away"
+                }
+            );
+            if let Some(version) = &satellite.version {
+                line.push_str(&format!(", v{}", server::safe_text(version)));
+            }
+            if let Some(last_seen) = satellite.last_seen_at_ms {
+                line.push_str(&format!(", last seen {}", crate::lastfm::utc(last_seen)));
+            }
+            if let Some(problem) = &satellite.audio_problem {
+                line.push_str(&format!(" — audio: {}", server::safe_text(problem)));
+            }
+            text += &server::facts(&[("Satellite", line)]);
         }
     }
     if status.hub.is_none() {
@@ -387,6 +409,10 @@ mod tests {
                 linked_at_ms: 0,
                 permissions: Vec::new(),
                 token_role: None,
+                reachable: true,
+                last_seen_at_ms: None,
+                version: None,
+                audio_problem: None,
             })
             .to_vec();
         let status = LinkStatus {
@@ -425,5 +451,31 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(personal.role, Some(TokenRole::Personal));
+    }
+
+    #[test]
+    fn link_status_escapes_untrusted_satellite_fields() {
+        let status = LinkStatus {
+            role: ritornel_client::contract::ServerRole::Hub,
+            hub: None,
+            satellites: vec![ritornel_client::contract::SatelliteStatus {
+                server_id: ritornel_client::contract::Id::from_bytes([9; 16]),
+                name: "sat\x1b[31m\nfake".to_owned(),
+                linked_at_ms: 0,
+                permissions: Vec::new(),
+                token_role: None,
+                reachable: true,
+                last_seen_at_ms: None,
+                version: Some("1.0\u{202e}".to_owned()),
+                audio_problem: Some("bad\x1b[2J".to_owned()),
+            }],
+            awake: ritornel_client::contract::Awake::default(),
+            kept_awake: false,
+        };
+        let text = render_status(&status);
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(text.contains("sat\\u{1b}[31m\\nfake"), "{text}");
+        assert!(text.contains("bad\\u{1b}[2J"), "{text}");
     }
 }

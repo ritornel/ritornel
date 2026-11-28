@@ -172,10 +172,10 @@ pub(crate) fn is_private(file: &File) -> std::io::Result<bool> {
     ritornel_windows::private::is_private(file)
 }
 
-/// What this user may still write on the disk that holds `path`, after any
-/// quota, in bytes.
-pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
-    ritornel_windows::file::free_bytes(path).ok()
+/// What this user may still write, and the total capacity, on the disk that
+/// holds `path`, in bytes.
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    ritornel_windows::file::disk_space(path).ok()
 }
 
 /// Tries to take the lock as a server holds it, without waiting. Windows

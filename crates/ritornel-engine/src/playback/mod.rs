@@ -34,7 +34,10 @@ pub use player::{
     QueuePage, Request, Settings, Status, Summary,
 };
 pub use queue::Repeat;
-pub use renderer::{End, Event, FileFacts, Format, Progress, RenderError, Renderer};
+pub use renderer::{
+    End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Progress, RenderError,
+    Renderer,
+};
 /// Why a track was queued, which every listen of it records.
 pub use ritornel_domain::history::ContextKind;
-pub use store::{OutboxListen, OutboxSelection, OutboxStatus, QUARANTINED_AT_MS};
+pub use store::{OutboxDepths, OutboxListen, OutboxSelection, OutboxStatus, QUARANTINED_AT_MS};

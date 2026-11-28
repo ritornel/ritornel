@@ -8,14 +8,16 @@
 //! Neither depends on a connected client: closing every window changes
 //! nothing for either.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ritornel_contract::{ActiveOutputRuntime, AudioRuntime, OutputProblem, RuntimeCounter};
 use ritornel_engine::playback::{
-    CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, OnDemand, Output, Player, PlayerSetup, VolumeCurve,
-    deliver_listens,
+    AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, OnDemand,
+    Output, PendingAudioGlitches, Player, PlayerSetup, VolumeCurve, deliver_listens,
 };
 use ritornel_engine::{
     Clock, Entropy, Error as EngineError, Id, LibraryStore, SendStamps, ServerStore,
@@ -77,9 +79,206 @@ impl Wake {
     }
 }
 
+/// Sliding window for surfacing coarse audio problems on status and link
+/// surfaces so transient glitches clear automatically once playback recovers.
+const GLITCH_WINDOW_MS: i64 = 5 * 60 * 1_000;
+
+/// Minimum ring underruns within [`GLITCH_WINDOW_MS`] before surfacing a coarse
+/// problem.
+const UNDERRUN_PROBLEM_THRESHOLD: u64 = 3;
+
+/// Minimum late callbacks within [`GLITCH_WINDOW_MS`] before surfacing a coarse
+/// problem.
+const LATE_CALLBACK_PROBLEM_THRESHOLD: u64 = 10;
+
+/// Maximum timestamped buckets retained per sliding glitch window.
+const MAX_WINDOW_BUCKETS: usize = 256;
+
+/// Since-boot audio pipeline diagnostic counters collected on the player's
+/// control thread and read by `inspect.runtime`, `server.status`, and
+/// satellite presence pings without taking the player lock.
+#[derive(Debug, Default)]
+pub(crate) struct AudioTelemetry {
+    counts: Mutex<AudioCounts>,
+}
+
+#[derive(Debug, Default)]
+struct AudioCounts {
+    underruns: u64,
+    last_underrun_at_ms: Option<i64>,
+    underrun_frames: u64,
+    last_underrun_frames_at_ms: Option<i64>,
+    late_callbacks: u64,
+    last_late_callback_at_ms: Option<i64>,
+    stream_errors: u64,
+    last_stream_error_at_ms: Option<i64>,
+    bad_packets: u64,
+    last_bad_packet_at_ms: Option<i64>,
+    dropped_callback_events: u64,
+    last_dropped_callback_event_at_ms: Option<i64>,
+    recent_stream_errors: VecDeque<(i64, u64)>,
+    recent_underruns: VecDeque<(i64, u64)>,
+    recent_late_callbacks: VecDeque<(i64, u64)>,
+}
+
+fn prune_window(window: &mut VecDeque<(i64, u64)>, now_ms: i64) {
+    while let Some(&(ts, _)) = window.front() {
+        if now_ms.saturating_sub(ts) > GLITCH_WINDOW_MS {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn push_window(window: &mut VecDeque<(i64, u64)>, now_ms: i64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    prune_window(window, now_ms);
+    if let Some((last_ts, last_count)) = window.back_mut()
+        && *last_ts == now_ms
+    {
+        *last_count = last_count.saturating_add(delta);
+        return;
+    }
+    if window.len() >= MAX_WINDOW_BUCKETS
+        && let Some((last_ts, last_count)) = window.back_mut()
+    {
+        *last_ts = now_ms;
+        *last_count = last_count.saturating_add(delta);
+        return;
+    }
+    window.push_back((now_ms, delta));
+}
+
+fn window_total(window: &mut VecDeque<(i64, u64)>, now_ms: i64) -> u64 {
+    prune_window(window, now_ms);
+    window
+        .iter()
+        .fold(0_u64, |total, &(_, count)| total.saturating_add(count))
+}
+
+impl AudioTelemetry {
+    pub(crate) fn record(&self, report: &AudioDiagnostic, now_ms: i64) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        match report {
+            AudioDiagnostic::Callback { delta, .. } => {
+                if delta.underruns > 0 {
+                    counts.underruns = counts.underruns.saturating_add(delta.underruns);
+                    counts.last_underrun_at_ms = Some(now_ms);
+                    push_window(&mut counts.recent_underruns, now_ms, delta.underruns);
+                }
+                if delta.underrun_frames > 0 {
+                    counts.underrun_frames =
+                        counts.underrun_frames.saturating_add(delta.underrun_frames);
+                    counts.last_underrun_frames_at_ms = Some(now_ms);
+                }
+                if delta.late_callbacks > 0 {
+                    counts.late_callbacks =
+                        counts.late_callbacks.saturating_add(delta.late_callbacks);
+                    counts.last_late_callback_at_ms = Some(now_ms);
+                    push_window(
+                        &mut counts.recent_late_callbacks,
+                        now_ms,
+                        delta.late_callbacks,
+                    );
+                }
+                if delta.dropped_events > 0 {
+                    counts.dropped_callback_events = counts
+                        .dropped_callback_events
+                        .saturating_add(delta.dropped_events);
+                    counts.last_dropped_callback_event_at_ms = Some(now_ms);
+                }
+            }
+            AudioDiagnostic::Stream { count, .. } => {
+                if *count > 0 {
+                    counts.stream_errors = counts.stream_errors.saturating_add(*count);
+                    counts.last_stream_error_at_ms = Some(now_ms);
+                    push_window(&mut counts.recent_stream_errors, now_ms, *count);
+                }
+            }
+            AudioDiagnostic::SkippedPackets { bad_packets, .. } => {
+                if *bad_packets > 0 {
+                    counts.bad_packets = counts.bad_packets.saturating_add(*bad_packets);
+                    counts.last_bad_packet_at_ms = Some(now_ms);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        now_ms: i64,
+        output: Option<ActiveOutputRuntime>,
+        problem: Option<OutputProblem>,
+        pending: PendingAudioGlitches,
+    ) -> AudioRuntime {
+        let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let merge = |count: u64, last: Option<i64>, delta: u64| RuntimeCounter {
+            count: count.saturating_add(delta),
+            last_seen_at_ms: if delta > 0 { Some(now_ms) } else { last },
+        };
+        AudioRuntime {
+            underruns: merge(
+                counts.underruns,
+                counts.last_underrun_at_ms,
+                pending.underruns,
+            ),
+            underrun_frames: merge(
+                counts.underrun_frames,
+                counts.last_underrun_frames_at_ms,
+                pending.underrun_frames,
+            ),
+            late_callbacks: merge(
+                counts.late_callbacks,
+                counts.last_late_callback_at_ms,
+                pending.late_callbacks,
+            ),
+            stream_errors: merge(
+                counts.stream_errors,
+                counts.last_stream_error_at_ms,
+                pending.stream_errors,
+            ),
+            bad_packets: merge(
+                counts.bad_packets,
+                counts.last_bad_packet_at_ms,
+                pending.bad_packets,
+            ),
+            dropped_callback_events: merge(
+                counts.dropped_callback_events,
+                counts.last_dropped_callback_event_at_ms,
+                pending.dropped_callback_events,
+            ),
+            output,
+            problem,
+        }
+    }
+
+    /// Coarse, stable summary of recent audio pipeline problems within the
+    /// sliding window. Returns `None` once the window elapses with no new
+    /// problems above threshold.
+    pub(crate) fn coarse_problem(&self, now_ms: i64) -> Option<String> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if window_total(&mut counts.recent_stream_errors, now_ms) > 0 {
+            return Some("audio output reported recent stream errors".to_owned());
+        }
+        if window_total(&mut counts.recent_underruns, now_ms) >= UNDERRUN_PROBLEM_THRESHOLD {
+            return Some("audio output had repeated recent underruns".to_owned());
+        }
+        if window_total(&mut counts.recent_late_callbacks, now_ms)
+            >= LATE_CALLBACK_PROBLEM_THRESHOLD
+        {
+            return Some("audio output had repeated late callbacks".to_owned());
+        }
+        None
+    }
+}
+
 /// Makes the player for this run, as the last run left it, if this run has
 /// an output. Listens a dead run left open are closed as crashes either
 /// way, so that they are delivered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn restore(
     server: &ServerStore,
     library: Option<&LibraryStore>,
@@ -88,6 +287,7 @@ pub(crate) fn restore(
     run_id: Id,
     clock: &Arc<dyn Clock>,
     entropy: &Arc<dyn Entropy>,
+    telemetry: Arc<AudioTelemetry>,
 ) -> Result<Option<Player>, crate::Error> {
     let Some(output) = run.output else {
         let crashed = server
@@ -103,9 +303,13 @@ pub(crate) fn restore(
     };
     // The output is opened when the first track is, so a server restored
     // paused opens no device until it is asked to play.
+    let diag_clock = Arc::clone(clock);
     let renderer = OnDemand::new(output)
         .with_volume_curve(run.volume_curve)
-        .with_diagnostics(log_audio);
+        .with_diagnostics(move |report| {
+            telemetry.record(&report, diag_clock.now_ms());
+            log_audio(report);
+        });
     match SystemTimekeeper.boot() {
         Some(boot) => debug!(%boot, "listens are stamped with the machine's boot"),
         None => warn!(
@@ -150,8 +354,7 @@ pub(crate) fn restore(
     Ok(Some(player))
 }
 
-fn log_audio(report: ritornel_engine::playback::AudioDiagnostic) {
-    use ritornel_engine::playback::{AudioDiagnostic, CallbackGlitches};
+fn log_audio(report: AudioDiagnostic) {
     match report {
         AudioDiagnostic::Callback {
             rate_hz,
@@ -643,5 +846,163 @@ mod tests {
         assert_eq!(server.undelivered_listens().unwrap(), 0);
         let recent = library.recent_plays(listener, 10, None).unwrap();
         assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn audio_telemetry_accumulates_merges_pending_and_clears_windowed_problems() {
+        use super::{AudioTelemetry, GLITCH_WINDOW_MS};
+        use ritornel_engine::playback::{AudioDiagnostic, CallbackGlitches, PendingAudioGlitches};
+
+        let telemetry = AudioTelemetry::default();
+        assert_eq!(telemetry.coarse_problem(1_000), None);
+
+        // Two underruns and nine late callbacks stay below the coarse problem threshold.
+        telemetry.record(
+            &AudioDiagnostic::Callback {
+                rate_hz: 48_000,
+                installed_span: 1,
+                delta: CallbackGlitches {
+                    underruns: 2,
+                    underrun_frames: 512,
+                    last_underrun_ns: 0,
+                    late_callbacks: 9,
+                    last_callback_gap_ns: 0,
+                    dropped_events: 0,
+                },
+                total: CallbackGlitches::default(),
+            },
+            1_000,
+        );
+        assert_eq!(telemetry.coarse_problem(1_000), None);
+
+        // A third underrun within the window trips a stable problem string.
+        telemetry.record(
+            &AudioDiagnostic::Callback {
+                rate_hz: 48_000,
+                installed_span: 1,
+                delta: CallbackGlitches {
+                    underruns: 1,
+                    underrun_frames: 256,
+                    last_underrun_ns: 0,
+                    late_callbacks: 0,
+                    last_callback_gap_ns: 0,
+                    dropped_events: 0,
+                },
+                total: CallbackGlitches::default(),
+            },
+            2_000,
+        );
+        assert_eq!(
+            telemetry.coarse_problem(2_000).as_deref(),
+            Some("audio output had repeated recent underruns")
+        );
+
+        // Additional underruns keep the exact same stable text.
+        telemetry.record(
+            &AudioDiagnostic::Callback {
+                rate_hz: 48_000,
+                installed_span: 1,
+                delta: CallbackGlitches {
+                    underruns: 5,
+                    underrun_frames: 1024,
+                    last_underrun_ns: 0,
+                    late_callbacks: 0,
+                    last_callback_gap_ns: 0,
+                    dropped_events: 0,
+                },
+                total: CallbackGlitches::default(),
+            },
+            2_500,
+        );
+        assert_eq!(
+            telemetry.coarse_problem(2_500).as_deref(),
+            Some("audio output had repeated recent underruns")
+        );
+
+        // Once the window elapses with no new glitches, coarse_problem clears.
+        let after_window = 2_500 + GLITCH_WINDOW_MS + 1;
+        assert_eq!(telemetry.coarse_problem(after_window), None);
+
+        // Ten late callbacks in the window trip the late-callback problem and clear after the window.
+        telemetry.record(
+            &AudioDiagnostic::Callback {
+                rate_hz: 48_000,
+                installed_span: 1,
+                delta: CallbackGlitches {
+                    underruns: 0,
+                    underrun_frames: 0,
+                    last_underrun_ns: 0,
+                    late_callbacks: 10,
+                    last_callback_gap_ns: 0,
+                    dropped_events: 0,
+                },
+                total: CallbackGlitches::default(),
+            },
+            after_window,
+        );
+        assert_eq!(
+            telemetry.coarse_problem(after_window).as_deref(),
+            Some("audio output had repeated late callbacks")
+        );
+
+        // Any stream error in the window takes priority and clears after the window.
+        telemetry.record(
+            &AudioDiagnostic::Stream {
+                count: 1,
+                total: 1,
+                kind: "device".to_owned(),
+                message: "unplugged".to_owned(),
+            },
+            after_window + 1_000,
+        );
+        telemetry.record(
+            &AudioDiagnostic::SkippedPackets {
+                span: 1,
+                bad_packets: 3,
+            },
+            after_window + 2_000,
+        );
+        assert_eq!(
+            telemetry.coarse_problem(after_window + 2_000).as_deref(),
+            Some("audio output reported recent stream errors")
+        );
+        assert_eq!(
+            telemetry.coarse_problem(after_window + 1_000 + GLITCH_WINDOW_MS + 1),
+            None
+        );
+
+        // Snapshot merges unreported pending deltas without mutating stored totals.
+        let pending = PendingAudioGlitches {
+            underruns: 1,
+            underrun_frames: 128,
+            late_callbacks: 2,
+            stream_errors: 0,
+            bad_packets: 4,
+            dropped_callback_events: 1,
+        };
+        let snap = telemetry.snapshot(after_window + 3_000, None, None, pending);
+        assert_eq!(snap.underruns.count, 9);
+        assert_eq!(snap.underruns.last_seen_at_ms, Some(after_window + 3_000));
+        assert_eq!(snap.underrun_frames.count, 1920);
+        assert_eq!(snap.late_callbacks.count, 21);
+        assert_eq!(snap.stream_errors.count, 1);
+        assert_eq!(
+            snap.stream_errors.last_seen_at_ms,
+            Some(after_window + 1_000)
+        );
+        assert_eq!(snap.bad_packets.count, 7);
+        assert_eq!(snap.dropped_callback_events.count, 1);
+
+        // A subsequent snapshot with no pending deltas sees only the recorded totals.
+        let snap_plain = telemetry.snapshot(
+            after_window + 4_000,
+            None,
+            None,
+            PendingAudioGlitches::default(),
+        );
+        assert_eq!(snap_plain.underruns.count, 8);
+        assert_eq!(snap_plain.bad_packets.count, 3);
+        assert_eq!(snap_plain.dropped_callback_events.count, 0);
+        assert_eq!(snap_plain.dropped_callback_events.last_seen_at_ms, None);
     }
 }

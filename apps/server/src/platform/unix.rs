@@ -99,11 +99,13 @@ pub(crate) fn is_private(file: &File) -> std::io::Result<bool> {
     Ok(file.metadata()?.permissions().mode() & 0o077 == 0)
 }
 
-/// The space left on the disk that holds `path`, in bytes: the blocks an
-/// unprivileged process may use, in the size they are counted in.
-pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+/// The space left (for an unprivileged process) and total capacity on the disk
+/// that holds `path`, in bytes.
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let disk = rustix::fs::statvfs(path).ok()?;
-    disk.f_bavail.checked_mul(disk.f_frsize)
+    let available = disk.f_bavail.checked_mul(disk.f_frsize)?;
+    let total = disk.f_blocks.checked_mul(disk.f_frsize)?;
+    Some((available, total))
 }
 
 /// Tries to take the lock as a server holds it, without waiting: the whole

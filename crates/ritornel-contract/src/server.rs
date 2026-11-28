@@ -7,9 +7,12 @@
 //! The descriptor carries the library revision, and the public one the
 //! library and its hub, when the first client needs them there.
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-use crate::{Id, ListSupport, Permission, TokenRole};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Id, ListSupport, LogLevel, Permission, TokenRole};
 
 /// A server's own record of its role. The library's hub pointer decides
 /// which server is the hub ("Server identity and hub role" in
@@ -106,6 +109,10 @@ pub struct PresenceHello {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub player: Option<PlayerSummary>,
+    /// Coarse output or audio glitch note on this satellite, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub audio_problem: Option<String>,
 }
 
 /// The fields shown for a reachable player.
@@ -335,6 +342,18 @@ pub struct ServerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub hub: Option<crate::HubStatus>,
+    /// Routes this hub offers for satellite linking and reachability
+    /// (`host:port`), when running as a hub listening on the private network.
+    /// Left out when not a hub or listening on loopback only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub advertised_routes: Option<Vec<String>>,
+    /// Coarse note when the local player's output is failing or has
+    /// experienced recent audio glitches. Left out when healthy or when this
+    /// server has no player.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub audio_problem: Option<String>,
 }
 
 /// Whether the listening record is advancing: each listen saved and taken
@@ -800,6 +819,83 @@ pub struct ServerInfo {
     pub revision: u64,
 }
 
+/// Default number of log entries returned by `server.logs`.
+pub const DEFAULT_LOG_LIMIT: u32 = 100;
+
+/// Maximum number of log entries returned by `server.logs`.
+pub const MAX_LOG_LIMIT: u32 = 500;
+
+/// The params of `server.logs`: bounded tail of structured server logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLogsParams {
+    /// Target satellite server ID when asking a hub for a linked satellite's
+    /// logs. Omitting it (or naming this server) reads this server's logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub server_id: Option<Id>,
+    /// Maximum entries to return (1..=[`MAX_LOG_LIMIT`], defaults to
+    /// [`DEFAULT_LOG_LIMIT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub limit: Option<u32>,
+    /// Minimum severity level to include (`error`, `warn`, `info`, `debug`,
+    /// `trace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub min_level: Option<LogLevel>,
+    /// Only include entries whose timestamp is at or after this Unix
+    /// millisecond instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub since_ms: Option<i64>,
+}
+
+/// One structured JSONL log entry returned by `server.logs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    /// Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).
+    pub ts: String,
+    /// Entry timestamp as Unix milliseconds.
+    pub ts_ms: i64,
+    /// Severity level.
+    pub level: LogLevel,
+    /// Server run boot ID, when present on the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub boot_id: Option<String>,
+    /// Rust logging target, when present on the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub target: Option<String>,
+    /// Human-readable log message.
+    pub message: String,
+    /// Additional structured fields carried on the log line.
+    #[serde(default)]
+    pub fields: BTreeMap<String, Value>,
+}
+
+/// The result of `server.logs`: bounded tail of structured log entries in
+/// chronological order (oldest first, ending with the most recent match).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLogs {
+    /// Server ID of the server whose logs were read.
+    pub server_id: Id,
+    /// Display name of the server whose logs were read.
+    pub name: String,
+    /// Matching log entries in chronological order (oldest to newest).
+    pub entries: Vec<LogEntry>,
+    /// Whether entries were omitted because reading hit the entry limit, disk
+    /// scan byte cap, response byte budget, skipped an oversized entry, or
+    /// encountered unreadable log files or I/O errors.
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -967,6 +1063,8 @@ mod tests {
             backup: None,
             record: None,
             hub: None,
+            advertised_routes: None,
+            audio_problem: None,
         };
         let mut wire = json!({
             "serverId": "11111111-1111-1111-1111-111111111111",
