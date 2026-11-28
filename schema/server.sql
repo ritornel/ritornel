@@ -8,7 +8,7 @@
 --   0002_hub_link  dd4608c7904bfdcf0e97bd4fef1a83f0f77051bb90189b6a7e9dccd467984cdb
 --   0003_transcode_cache  6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab
 --   0004_session_permissions  932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523
---   0005_multi_player  2a6d7c55279b3dc44b73a6f4322e7c15351521f46ac4dff680f18b1072f51d15
+--   0005_multi_player  5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -186,7 +186,8 @@ CREATE TABLE queue_entry (
   added_by_session_id  INTEGER REFERENCES session(id),
   failed_reason        TEXT,                                                  -- 'unsupported_format', 'no_copy_reachable', 'file_changed', ...
   added_at_ms          INTEGER NOT NULL,
-  UNIQUE (player_pid, public_id)
+  UNIQUE (player_pid, public_id),
+  UNIQUE (player_pid, id)   -- what a session's entry is checked against
 ) STRICT;
 
 CREATE INDEX queue_entry_player ON queue_entry (player_pid, position);
@@ -196,7 +197,7 @@ CREATE TABLE playback_session (
   player_pid        BLOB NOT NULL UNIQUE CHECK (length(player_pid) = 16),   -- the player it is of: this server's own is the server's ID
   queue_revision    INTEGER NOT NULL DEFAULT 0,                -- bumped by every queue edit, in the same transaction
   state_revision    INTEGER NOT NULL DEFAULT 0,                -- stamps the playback state sent to clients
-  current_entry_id  INTEGER REFERENCES queue_entry(id),
+  current_entry_id  INTEGER,                                   -- one of this player's own entries
   position_ms       INTEGER NOT NULL DEFAULT 0,                -- saved with each listen checkpoint
   resume_listen_pid BLOB CHECK (length(resume_listen_pid) = 16),   -- the listen a resume of this track would continue; set when a listen ends by crash or shutdown mid-track, kept after that listen is delivered, cleared when the track finishes or the entry changes
   volume            REAL NOT NULL DEFAULT 1.0 CHECK (volume BETWEEN 0 AND 1),   -- the player's own gain
@@ -204,7 +205,8 @@ CREATE TABLE playback_session (
   shuffle           INTEGER NOT NULL DEFAULT 0 CHECK (shuffle IN (0, 1)),
   repeat            TEXT NOT NULL DEFAULT 'off' CHECK (repeat IN ('off', 'all', 'one')),
   listener_pid      BLOB CHECK (length(listener_pid) = 16),    -- the listener set on the player
-  updated_at_ms     INTEGER NOT NULL
+  updated_at_ms     INTEGER NOT NULL,
+  FOREIGN KEY (player_pid, current_entry_id) REFERENCES queue_entry (player_pid, id)
 ) STRICT;
 
 CREATE TABLE listen_staging (

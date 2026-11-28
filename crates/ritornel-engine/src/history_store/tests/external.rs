@@ -385,6 +385,12 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
          VALUES (randomblob(16), 'service', 'x', 1, randomblob(16))",
         "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
          VALUES (randomblob(16), 'player', 1, 'short', 1, x'01')",
+        // One that stops naming its player, or becomes another kind, and
+        // another kind that comes to name one.
+        "UPDATE history_endpoint SET player_pid = NULL WHERE id = 1",
+        "UPDATE history_endpoint SET kind = 'import' WHERE id = 1",
+        "UPDATE history_endpoint SET player_pid = randomblob(16) WHERE id = 3",
+        "UPDATE history_endpoint SET kind = 'player', server_id = 1 WHERE id = 3",
         // A listen is still immutable.
         "UPDATE observation_listen SET via = 'upnp'",
     ];

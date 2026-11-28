@@ -160,7 +160,7 @@ Both stores open SQLite through `crates/ritornel-engine/src/sqlite.rs`:
 Migrations (`crates/ritornel-engine/src/migrate.rs`) are append-only numbered SQL files applied in order on the writer connection and recorded in `schema_migration` with each file's SHA-256 checksum.
 
 - A migration on `main` is never edited: startup refuses a database if any applied migration's checksum differs, or if the database's schema version is newer than the binary understands. Because shipped migration files are immutable, historical doc-path comments inside them stay frozen as written.
-- `0005_multi_player` (`server.db`) gave every queue entry, session and staged listen to the server's own player, whose ID is the server's. A database with no `server_identity` row has no player, so a queue or session found in one is dropped; staged listens are kept.
+- `0005_multi_player` (`server.db`) gave every queue entry, session and staged listen to the server's own player, whose ID is the server's. A queue or session with no `server_identity` row to give it to stops the migration with nothing changed.
 - Before applying pending migrations to a non-empty database, the server takes a pre-migration snapshot (to `--backup-dir` if configured, otherwise `<data-dir>/backups/`).
 - Every table in `library.db` carries a `rev` column (verified by test in `schema_snapshot.rs`), except `schema_migration` and the rebuildable FTS5 `search_text` table.
 

@@ -194,22 +194,22 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
     assert_eq!(
         (
             here.started.player,
-            here.started.device,
+            (here.started.device_kind, here.started.via),
             here.started.copy_kind
         ),
-        (own, None, CopyKind::Master)
+        (own, (None, None), CopyKind::Master)
     );
     assert_eq!(
         (
             there.started.player,
             there.started.played_on_server,
-            there.started.device,
+            (there.started.device_kind, there.started.via),
             there.started.copy_kind,
         ),
         (
             KITCHEN,
             own,
-            Some((DeviceKind::Speaker, PlayedVia::Upnp)),
+            (Some(DeviceKind::Speaker), Some(PlayedVia::Upnp)),
             CopyKind::StreamMaster,
         )
     );
@@ -511,7 +511,39 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
         .player
         .set_volume(request, Some(0.5), None, &rig.server)
         .unwrap();
-    assert_eq!(device.fake.volume(), Some(0.5));
+    assert_eq!(device.fake.output_volume(), Some((0.5, false)));
+    // Muted, the device keeps its volume.
+    let request = rig.request("playback.set");
+    device
+        .player
+        .set_volume(request, None, Some(true), &rig.server)
+        .unwrap();
+    assert_eq!(device.fake.output_volume(), Some((0.5, true)));
+
+    // Set just as it is turned at the device, what is left out is as the
+    // device has it now.
+    for (volume, muted, expected) in [
+        (None, Some(false), (0.25, false)),
+        (Some(0.75), None, (0.75, true)),
+    ] {
+        device.fake.remote(Event::RemoteVolume {
+            volume: 0.25,
+            muted: true,
+        });
+        let request = rig.request("playback.set");
+        device
+            .player
+            .set_volume(request, volume, muted, &rig.server)
+            .unwrap();
+        let state = device.player.state();
+        assert_eq!((state.volume, state.muted), expected);
+        assert_eq!(
+            device.fake.output_volume(),
+            Some((expected.0 as f32, expected.1))
+        );
+        let saved = rig.server.playback_session(KITCHEN).unwrap();
+        assert_eq!((saved.volume, saved.muted), expected);
+    }
 
     // With nothing on the device, its buttons do nothing here.
     let request = rig.request("playback.stop");
@@ -546,6 +578,46 @@ fn a_device_played_on_after_its_queue_was_taken_keeps_its_queue() {
     device.handoff(&rig, LinkHandoffParams::Release { movement });
     assert_eq!(device.player.state().queue_length, 4);
     assert!(device.player.open_listen().is_some());
+}
+
+/// The first drain of a release finds the source as it was taken, and the
+/// next, the last before its track is let go, finds it played on.
+#[test]
+fn a_device_played_on_as_its_release_arrives_is_left_playing() {
+    use super::super::Event;
+    let mut rig = Rig::new();
+    for (drains, played_on) in [(0, true), (1, true), (9, false)] {
+        let mut device = Device::restore(&rig);
+        device.play(&mut rig, 0);
+        device.pass(&mut rig, 10_000);
+        let listen = device.player.open_listen().unwrap();
+        let movement = PlaybackMoveParams {
+            idempotency_key: id(0xc0 + u8::try_from(drains).unwrap()),
+            from: KITCHEN,
+            to: rig.identity.server_id,
+            entry_id: device.player.state().current.unwrap().entry_id,
+        };
+        device.handoff(&rig, LinkHandoffParams::Take { movement });
+        device.fake.remote_after(drains, Event::RemoteResumed);
+        let release = LinkHandoffParams::Release { movement };
+        assert_eq!(
+            device.handoff(&rig, release.clone()),
+            HandoffResult::Released
+        );
+        let state = device.player.state();
+        if played_on {
+            assert_eq!((state.status, state.queue_length), (Status::Playing, 4));
+            assert_eq!(device.player.open_listen(), Some(listen));
+            // Nor does the release, sent again.
+            device.handoff(&rig, release);
+            device.pass(&mut rig, 5_000);
+            assert_eq!(device.player.state().position_ms, 15_000);
+        } else {
+            assert_eq!((state.status, state.queue_length), (Status::Stopped, 0));
+            assert_eq!(device.player.open_listen(), None);
+        }
+        device.player.shutdown(&rig.server).unwrap();
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@
 --   0008_spotify_streams  e9ce8045bd8ecad934d57ecb7150f891907050e0591b711f9884c1231d1747e1
 --   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
 --   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
---   0011_external_players  950b22c89f0a76abb3203048ba6135694ab227e41b0f5a3d2df3295f0406778d
+--   0011_external_players  811233e045abc945298a59e32c798267b974177b87f601757ab05c7489663bf5
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1586,6 +1586,13 @@ CREATE UNIQUE INDEX history_endpoint_player ON history_endpoint (player_pid) WHE
 
 CREATE TRIGGER history_endpoint_player_named
 BEFORE INSERT ON history_endpoint
+WHEN (NEW.kind = 'player') <> (NEW.player_pid IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');
+END;
+
+CREATE TRIGGER history_endpoint_player_stays_named
+BEFORE UPDATE ON history_endpoint
 WHEN (NEW.kind = 'player') <> (NEW.player_pid IS NOT NULL)
 BEGIN
   SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');

@@ -372,6 +372,13 @@ pub trait Renderer: Debug + Send {
     /// ramp.
     fn set_volume(&mut self, _volume: f32) {}
 
+    /// The player's own volume, and whether it is muted: what the player
+    /// asks for. A device with a mute of its own takes the two apart, so
+    /// that its volume is kept while it is muted; any other plays at 0.
+    fn set_output_volume(&mut self, volume: f32, muted: bool) {
+        self.set_volume(if muted { 0.0 } else { volume });
+    }
+
     /// Opens the track to play straight after the loaded one as span
     /// `span`, with no gap, held to `facts` as `load` is. `Ok(None)` when it
     /// cannot be joined: this renderer cannot join tracks, one is queued
@@ -541,6 +548,9 @@ pub(crate) mod fake {
         taken_over: Option<String>,
         /// Whether the device does not answer.
         unreachable: bool,
+        /// What is done at the device after so many drains more.
+        later: Option<(usize, Event)>,
+        output_volume: Option<(f32, bool)>,
     }
 
     impl std::fmt::Debug for State {
@@ -576,6 +586,16 @@ pub(crate) mod fake {
         fn say(&mut self, event: Event) {
             self.history.push(event.clone());
             self.said.push(event);
+        }
+
+        /// What was done at the device takes effect there, and is said.
+        fn hear(&mut self, event: Event) {
+            match event {
+                Event::RemotePaused => self.playing = false,
+                Event::RemoteResumed => self.playing = true,
+                _ => {}
+            }
+            self.say(event);
         }
 
         fn give(&mut self, span: u64, path: &Path, from_ms: u64, seek_of: Option<u64>) {
@@ -731,13 +751,18 @@ pub(crate) mod fake {
 
         /// The renderer says `event` of its device.
         pub(crate) fn remote(&self, event: Event) {
-            let mut state = self.state();
-            match event {
-                Event::RemotePaused => state.playing = false,
-                Event::RemoteResumed => state.playing = true,
-                _ => {}
-            }
-            state.say(event);
+            self.state().hear(event);
+        }
+
+        /// The renderer says `event` of its device when it is drained after
+        /// `drains` times more.
+        pub(crate) fn remote_after(&self, drains: usize, event: Event) {
+            self.state().later = Some((drains, event));
+        }
+
+        /// The volume and the mute the output was last asked for.
+        pub(crate) fn output_volume(&self) -> Option<(f32, bool)> {
+            self.state().output_volume
         }
 
         /// Something else plays on the device now.
@@ -1015,7 +1040,25 @@ pub(crate) mod fake {
         }
 
         fn drain(&mut self) -> Vec<Event> {
-            std::mem::take(&mut self.state().said)
+            let mut state = self.state();
+            if let Some((left, event)) = state.later.take() {
+                if left == 0 {
+                    state.hear(event);
+                } else {
+                    state.later = Some((left - 1, event));
+                }
+            }
+            std::mem::take(&mut state.said)
+        }
+
+        fn set_output_volume(&mut self, volume: f32, muted: bool) {
+            let direct = {
+                let mut state = self.state();
+                state.output_volume = Some((volume, muted));
+                state.direct
+            };
+            // A device has a mute of its own.
+            self.set_volume(if muted && !direct { 0.0 } else { volume });
         }
 
         fn mode(&self) -> OutputMode {

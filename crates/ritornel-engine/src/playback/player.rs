@@ -532,7 +532,7 @@ impl Player {
         let (volume, muted) = (session.volume, session.muted);
         // A device that renders for itself keeps its own volume, and says it.
         if renderer.mode() == OutputMode::Shared {
-            renderer.set_volume(if muted { 0.0 } else { volume as f32 });
+            renderer.set_output_volume(volume as f32, muted);
         }
         let queue = Queue::new(server.queue(player_id)?, session.shuffle);
         let listener = match (session.listener, library) {
@@ -958,7 +958,8 @@ impl Player {
                 OutputMode::Shared => CopyKind::Master,
                 OutputMode::Direct => CopyKind::StreamMaster,
             },
-            device: self.setup.device,
+            device_kind: self.setup.device.map(|(kind, _)| kind),
+            via: self.setup.device.map(|(_, via)| via),
             source_item: copy.source_item,
             source_revision: copy.revision_no,
             started_at_ms: 0,
@@ -2027,7 +2028,7 @@ impl Player {
         if entry.failed_reason.is_none() {
             return Ok(());
         }
-        server.clear_failed(entry.row)?;
+        server.clear_failed(self.setup.player_id, entry.row)?;
         entry.failed_reason = None;
         events.push(PlayerEvent::Queue(self.queue_revision));
         Ok(())
@@ -2044,7 +2045,7 @@ impl Player {
         let Some(entry) = self.current.and_then(|index| self.queue.get_mut(index)) else {
             return Ok(());
         };
-        server.mark_failed(entry.row, reason.to_owned())?;
+        server.mark_failed(self.setup.player_id, entry.row, reason.to_owned())?;
         entry.failed_reason = Some(reason.to_owned());
         events.push(PlayerEvent::Queue(self.queue_revision));
         Ok(())

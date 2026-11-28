@@ -160,9 +160,10 @@ pub(crate) struct Started {
     pub(crate) appearance: Id,
     pub(crate) asset: Id,
     pub(crate) copy_kind: CopyKind,
-    /// The hardware the sound comes out of, and how that hardware plays it,
-    /// where the player says.
-    pub(crate) device: Option<(DeviceKind, PlayedVia)>,
+    /// The hardware the sound comes out of, where the player says.
+    pub(crate) device_kind: Option<DeviceKind>,
+    /// How that hardware plays it, where the player says.
+    pub(crate) via: Option<PlayedVia>,
     pub(crate) source_item: Id,
     pub(crate) source_revision: i64,
     pub(crate) started_at_ms: i64,
@@ -358,13 +359,6 @@ const STAGED_COLUMNS: &str = "listen_id, listener_pid, actor_session_id, played_
     heard_ranges_approximate, player_pid, copy_kind, device_kind, via";
 
 fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
-    let device = match (
-        row.get::<_, Option<String>>(35)?,
-        row.get::<_, Option<String>>(36)?,
-    ) {
-        (Some(kind), Some(via)) => Some((DeviceKind::of(&kind), PlayedVia::of(&via))),
-        _ => None,
-    };
     let end_reason: Option<String> = row.get(25)?;
     let ended = match end_reason {
         Some(reason) => Some(Ended {
@@ -386,7 +380,12 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             appearance: id(row, 4)?,
             asset: id(row, 5)?,
             copy_kind: parsed(row.get(34)?, CopyKind::parse)?,
-            device,
+            device_kind: row
+                .get::<_, Option<String>>(35)?
+                .map(|word| DeviceKind::of(&word)),
+            via: row
+                .get::<_, Option<String>>(36)?
+                .map(|word| PlayedVia::of(&word)),
             source_item: id(row, 6)?,
             source_revision: row.get(7)?,
             started_at_ms: row.get(8)?,
@@ -602,8 +601,8 @@ fn upsert(
             ended.map(|ended| ended.ended_at_ms),
             ended.and_then(|ended| ended.ended_mono_ms),
             started.player.as_bytes(),
-            started.device.map(|(kind, _)| kind.as_str()),
-            started.device.map(|(_, via)| via.as_str()),
+            started.device_kind.map(DeviceKind::as_str),
+            started.via.map(PlayedVia::as_str),
         ])?;
     if written == 0 {
         return Ok(());
@@ -742,9 +741,10 @@ impl ServerStore {
                     [player.as_bytes()],
                 )?;
             }
-            let mut remove = transaction.prepare("DELETE FROM queue_entry WHERE id = ?1")?;
+            let mut remove =
+                transaction.prepare("DELETE FROM queue_entry WHERE id = ?1 AND player_pid = ?2")?;
             for row in &write.remove {
-                remove.execute([row])?;
+                remove.execute((row, player.as_bytes()))?;
             }
             drop(remove);
             if write.shuffle == Some(false) {
@@ -754,10 +754,11 @@ impl ServerStore {
                 )?;
             }
             let mut moved = transaction.prepare(
-                "UPDATE queue_entry SET position = ?2, shuffle_position = ?3 WHERE id = ?1",
+                "UPDATE queue_entry SET position = ?2, shuffle_position = ?3
+                 WHERE id = ?1 AND player_pid = ?4",
             )?;
             for (row, position, place) in &write.moved {
-                moved.execute((row, position, place))?;
+                moved.execute((row, position, place, player.as_bytes()))?;
             }
             drop(moved);
             insert_entries(transaction, player, &write.insert, now_ms)?;
@@ -850,23 +851,23 @@ impl ServerStore {
     }
 
     /// Records why an entry could not be played.
-    pub(crate) fn mark_failed(&self, entry: i64, reason: String) -> Result<(), Error> {
+    pub(crate) fn mark_failed(&self, player: Id, entry: i64, reason: String) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
             transaction.execute(
-                "UPDATE queue_entry SET failed_reason = ?2 WHERE id = ?1",
-                (entry, &reason),
+                "UPDATE queue_entry SET failed_reason = ?2 WHERE id = ?1 AND player_pid = ?3",
+                (entry, &reason, player.as_bytes()),
             )?;
             Ok(())
         })
     }
 
     /// Clears a previously recorded failure on an entry once it opens cleanly.
-    pub(crate) fn clear_failed(&self, entry: i64) -> Result<(), Error> {
+    pub(crate) fn clear_failed(&self, player: Id, entry: i64) -> Result<(), Error> {
         self.transact(move |transaction, _, _| {
             transaction.execute(
                 "UPDATE queue_entry SET failed_reason = NULL
-                 WHERE id = ?1 AND failed_reason IS NOT NULL",
-                [entry],
+                 WHERE id = ?1 AND player_pid = ?2 AND failed_reason IS NOT NULL",
+                (entry, player.as_bytes()),
             )?;
             Ok(())
         })
@@ -1427,7 +1428,8 @@ mod tests {
                 played_on_server: PLAYER,
                 player: PLAYER,
                 copy_kind: CopyKind::Master,
-                device: None,
+                device_kind: None,
+                via: None,
                 appearance: Id::from_bytes([0xa0; 16]),
                 asset: Id::from_bytes([0xa5; 16]),
                 source_item: Id::from_bytes([0x51; 16]),
@@ -1621,7 +1623,8 @@ mod tests {
             played_on_server: PLAYER,
             player: PLAYER,
             copy_kind: CopyKind::Master,
-            device: None,
+            device_kind: None,
+            via: None,
             appearance: Id::from_bytes([0xa0; 16]),
             asset: Id::from_bytes([0xa5; 16]),
             source_item: Id::from_bytes([0x51; 16]),

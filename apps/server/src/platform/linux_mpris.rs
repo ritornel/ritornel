@@ -632,6 +632,7 @@ mod tests {
             shuffle: false,
             repeat: Repeat::Off,
             output: ("null".to_owned(), 48_000, 2),
+            output_mode: ritornel_contract::OutputMode::Shared,
             volume: 0.5,
             muted: false,
             seeks: 0,

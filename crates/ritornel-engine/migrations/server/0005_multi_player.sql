@@ -7,8 +7,9 @@
 --
 -- What is here already is the server's own player's, whose ID is the
 -- server's. A staged listen names that server. A queue entry and a session
--- take it from server_identity: a server records its identity before it has
--- a player, so a database without one has neither.
+-- take it from server_identity. A server records its identity before it has
+-- a player, so a database with either and no identity is not one a server
+-- left: the migration stops there and changes nothing.
 --
 -- A new required column is a table made again. Each is copied aside, dropped,
 -- made under its own name and filled from the copy, with every ID kept.
@@ -17,6 +18,16 @@
 -- of every migration it applied and refuses to start if one has changed. A
 -- change to the schema is a new numbered file.
 -- =============================================================================
+
+CREATE TEMP TABLE unowned (found INTEGER NOT NULL);
+CREATE TEMP TRIGGER unowned_stops BEFORE INSERT ON unowned WHEN NEW.found > 0
+BEGIN
+  SELECT RAISE(ABORT, 'a queue or a playback session with no server identity to give it to');
+END;
+INSERT INTO unowned
+SELECT (SELECT count(*) FROM queue_entry) + (SELECT count(*) FROM playback_session)
+WHERE NOT EXISTS (SELECT 1 FROM server_identity WHERE id = 1);
+DROP TABLE unowned;
 
 CREATE TABLE queue_entry_before AS SELECT * FROM queue_entry;
 CREATE TABLE playback_session_before AS SELECT * FROM playback_session;
@@ -38,7 +49,8 @@ CREATE TABLE queue_entry (
   added_by_session_id  INTEGER REFERENCES session(id),
   failed_reason        TEXT,                                                  -- 'unsupported_format', 'no_copy_reachable', 'file_changed', ...
   added_at_ms          INTEGER NOT NULL,
-  UNIQUE (player_pid, public_id)
+  UNIQUE (player_pid, public_id),
+  UNIQUE (player_pid, id)   -- what a session's entry is checked against
 ) STRICT;
 
 CREATE INDEX queue_entry_player ON queue_entry (player_pid, position);
@@ -61,7 +73,7 @@ CREATE TABLE playback_session (
   player_pid        BLOB NOT NULL UNIQUE CHECK (length(player_pid) = 16),   -- the player it is of: this server's own is the server's ID
   queue_revision    INTEGER NOT NULL DEFAULT 0,                -- bumped by every queue edit, in the same transaction
   state_revision    INTEGER NOT NULL DEFAULT 0,                -- stamps the playback state sent to clients
-  current_entry_id  INTEGER REFERENCES queue_entry(id),
+  current_entry_id  INTEGER,                                   -- one of this player's own entries
   position_ms       INTEGER NOT NULL DEFAULT 0,                -- saved with each listen checkpoint
   resume_listen_pid BLOB CHECK (length(resume_listen_pid) = 16),   -- the listen a resume of this track would continue; set when a listen ends by crash or shutdown mid-track, kept after that listen is delivered, cleared when the track finishes or the entry changes
   volume            REAL NOT NULL DEFAULT 1.0 CHECK (volume BETWEEN 0 AND 1),   -- the player's own gain
@@ -69,7 +81,8 @@ CREATE TABLE playback_session (
   shuffle           INTEGER NOT NULL DEFAULT 0 CHECK (shuffle IN (0, 1)),
   repeat            TEXT NOT NULL DEFAULT 'off' CHECK (repeat IN ('off', 'all', 'one')),
   listener_pid      BLOB CHECK (length(listener_pid) = 16),    -- the listener set on the player
-  updated_at_ms     INTEGER NOT NULL
+  updated_at_ms     INTEGER NOT NULL,
+  FOREIGN KEY (player_pid, current_entry_id) REFERENCES queue_entry (player_pid, id)
 ) STRICT;
 
 INSERT INTO playback_session (
@@ -160,20 +173,25 @@ CREATE UNIQUE INDEX listen_staging_open ON listen_staging (player_pid)
 -- The snapshot of a queue taken for a move is kept by the player it was taken
 -- from, so that what another player does leaves it. The last move loaded is
 -- named by the player it was loaded into, so that each keeps its receipt.
-CREATE TEMP TABLE own_player AS
-SELECT substr(h, 1, 8) || '-' || substr(h, 9, 4) || '-' || substr(h, 13, 4) || '-'
-       || substr(h, 17, 4) || '-' || substr(h, 21) AS player
-FROM (SELECT lower(hex(server_id)) AS h FROM server_identity WHERE id = 1);
-
-UPDATE server_setting
-SET key = 'handoff.take.' || (SELECT player FROM own_player) || '.'
-          || substr(key, length('handoff.take.') + 1)
-WHERE key GLOB 'handoff.take.*' AND EXISTS (SELECT 1 FROM own_player);
-
-INSERT INTO server_setting (key, value_json)
-SELECT 'handoff.load.' || player, json_quote(lower(hex(command_id)))
-FROM own_player JOIN command_receipt ON command_receipt.id = (
-  SELECT max(id) FROM command_receipt WHERE method = 'link.handoff.load'
+CREATE TEMP TABLE named (player TEXT, command TEXT);
+INSERT INTO named
+SELECT substr(p, 1, 8) || '-' || substr(p, 9, 4) || '-' || substr(p, 13, 4) || '-'
+       || substr(p, 17, 4) || '-' || substr(p, 21),
+       substr(c, 1, 8) || '-' || substr(c, 9, 4) || '-' || substr(c, 13, 4) || '-'
+       || substr(c, 17, 4) || '-' || substr(c, 21)
+FROM (
+  SELECT lower(hex(server_id)) AS p,
+         (SELECT lower(hex(command_id)) FROM command_receipt
+          WHERE method = 'link.handoff.load' ORDER BY id DESC LIMIT 1) AS c
+  FROM server_identity WHERE id = 1
 );
 
-DROP TABLE own_player;
+UPDATE server_setting
+SET key = 'handoff.take.' || (SELECT player FROM named) || '.'
+          || substr(key, length('handoff.take.') + 1)
+WHERE key GLOB 'handoff.take.*' AND EXISTS (SELECT 1 FROM named);
+
+INSERT INTO server_setting (key, value_json)
+SELECT 'handoff.load.' || player, json_quote(command) FROM named WHERE command IS NOT NULL;
+
+DROP TABLE named;

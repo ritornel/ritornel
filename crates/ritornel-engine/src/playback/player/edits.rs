@@ -315,10 +315,11 @@ impl Player {
         if volume.is_some_and(|volume| !(0.0..=1.0).contains(&volume)) {
             return Err(Error::Invalid("the volume is from 0 to 1"));
         }
-        let gain = (volume.is_some() || muted.is_some())
-            .then(|| (volume.unwrap_or(self.volume), muted.unwrap_or(self.muted)));
         let mut events = Vec::new();
         self.sync(server, &mut events);
+        // One left out stays as it is, with what the device just said of it.
+        let gain = (volume.is_some() || muted.is_some())
+            .then(|| (volume.unwrap_or(self.volume), muted.unwrap_or(self.muted)));
         let mut random = Random::new(&*self.setup.entropy);
         let write = match shuffle {
             Some(true) if !self.queue.shuffled() => {
@@ -353,8 +354,7 @@ impl Player {
         };
         if let Some((volume, muted)) = gain {
             (self.volume, self.muted) = (volume, muted);
-            self.renderer
-                .set_volume(if muted { 0.0 } else { volume as f32 });
+            self.renderer.set_output_volume(volume as f32, muted);
         }
         if reordered {
             events.push(PlayerEvent::Queue(self.queue_revision));
@@ -640,22 +640,27 @@ impl Player {
         expected: Option<i64>,
         server: &ServerStore,
     ) -> Result<Done, Error> {
-        self.clear_for(request, expected, server, EndReason::Removed)
-    }
-
-    pub(super) fn clear_for(
-        &mut self,
-        request: Request,
-        expected: Option<i64>,
-        server: &ServerStore,
-        reason: EndReason,
-    ) -> Result<Done, Error> {
         if let Some(done) = Self::replayed(server, &request)? {
             return Ok(done);
         }
         self.fresh_enough(expected)?;
         let mut events = Vec::new();
         self.sync(server, &mut events);
+        self.empty(request, expected, server, EndReason::Removed, events)
+    }
+
+    /// Empties the queue and stops, ending a listen that was open for
+    /// `reason`. The caller has taken in what the output said, in `events`,
+    /// and nothing more is taken in before the track is let go: a decision
+    /// to empty that rests on it still holds.
+    pub(super) fn empty(
+        &mut self,
+        request: Request,
+        expected: Option<i64>,
+        server: &ServerStore,
+        reason: EndReason,
+        mut events: Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         self.leave(server, reason, &mut events);
         let change = Change {
             listener: None,

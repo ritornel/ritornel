@@ -95,10 +95,17 @@ impl Player {
                     }
                     let request =
                         receipt_request(command, "link.handoff.release", &HandoffResult::Released)?;
-                    if matches!(server.taken(self.setup.player_id, take)?, Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot))
-                    {
+                    // Once more, so that the take is judged on the last the
+                    // output said before its track is let go.
+                    self.sync(server, events);
+                    let held = matches!(
+                        server.taken(self.setup.player_id, take)?,
+                        Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot)
+                    );
+                    if held {
                         self.recorder.handoff_end = self.taken_at.take();
-                        let done = self.clear_for(request, None, server, EndReason::Stopped)?;
+                        let done =
+                            self.empty(request, None, server, EndReason::Stopped, Vec::new())?;
                         events.extend(done.events);
                     } else {
                         self.receipt(server, request, Vec::new())?;
@@ -113,6 +120,7 @@ impl Player {
 
     fn still_taken(&self, s: &HandoffSnapshot) -> bool {
         self.status == Status::Paused
+            && !self.went_on
             && u64::try_from(self.queue_revision).ok() == Some(s.queue_revision)
             && self.entry().is_some_and(|e| e.entry_id == s.entry_id)
     }

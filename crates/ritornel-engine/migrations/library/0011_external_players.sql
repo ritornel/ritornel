@@ -36,6 +36,13 @@ BEGIN
   SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');
 END;
 
+CREATE TRIGGER history_endpoint_player_stays_named
+BEFORE UPDATE ON history_endpoint
+WHEN (NEW.kind = 'player') <> (NEW.player_pid IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');
+END;
+
 -- The hardware a listen's sound came out of, and how that hardware played it, where the player says.
 ALTER TABLE observation_listen ADD COLUMN device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('computer', 'phone', 'tablet', 'watch', 'speaker', 'tv', 'car', 'console', 'group', 'other'));
 ALTER TABLE observation_listen ADD COLUMN via TEXT CHECK (via IS NULL OR via IN ('app', 'web', 'cast', 'connect', 'airplay', 'upnp', 'other'));

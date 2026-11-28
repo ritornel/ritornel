@@ -1191,7 +1191,7 @@ mod tests {
             [
                 (
                     format!("handoff.load.{own}"),
-                    format!("\"{}\"", "78".repeat(16))
+                    "\"78787878-7878-7878-7878-787878787878\"".to_owned()
                 ),
                 (
                     format!("handoff.take.{own}.79797979-7979-7979-7979-797979797979"),
@@ -1239,32 +1239,111 @@ mod tests {
         assert_eq!(store.undelivered_listens().unwrap(), 2);
     }
 
-    /// A server records its identity before it has a player, so only a file
-    /// made by hand has a queue and no identity: it is opened all the same.
+    /// A server records its identity before it has a player, so a queue or a
+    /// session with no identity is a file made by hand. Nothing in it is
+    /// given away or dropped; without them, it is taken forward.
     #[test]
-    fn migrating_schema_four_with_no_identity_opens_and_keeps_the_listens_staged() {
+    fn migrating_schema_four_with_no_identity_stops_at_a_queue_or_a_session_and_keeps_both() {
+        let refused = [
+            "DELETE FROM server_identity",
+            "DELETE FROM server_identity; DELETE FROM playback_session",
+            "DELETE FROM server_identity; DELETE FROM playback_session;
+             DELETE FROM queue_entry;
+             INSERT INTO playback_session (id, updated_at_ms) VALUES (1, 0)",
+        ];
+        let at_four = |path: &Path, change: &str| {
+            let mut db = Connection::open(path).unwrap();
+            migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
+            db.execute_batch(include_str!("../saved/server/0004.sql"))
+                .unwrap();
+            db.execute_batch(change).unwrap();
+        };
+        let held = |path: &Path| -> (i64, i64, i64, i64) {
+            Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT max(version) FROM schema_migration),
+                            (SELECT count(*) FROM queue_entry),
+                            (SELECT count(*) FROM playback_session),
+                            (SELECT count(*) FROM listen_staging)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+        for change in refused {
+            let scratch = Scratch::new();
+            let path = scratch.path().join("server.db");
+            at_four(&path, change);
+            let before = held(&path);
+            assert_eq!(before.0, 4);
+            let opened = on_disk(&path);
+            assert!(
+                matches!(opened, Err(Error::MigrationFailed { version: 5, .. })),
+                "{change}: {opened:?}"
+            );
+            assert_eq!(held(&path), before, "{change}");
+        }
+
+        // With neither, there is nothing to give: the listens staged say
+        // whose they are.
         let scratch = Scratch::new();
         let path = scratch.path().join("server.db");
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../saved/server/0004.sql"))
-            .unwrap();
-        db.execute("DELETE FROM server_identity", []).unwrap();
-        drop(db);
+        at_four(
+            &path,
+            "DELETE FROM server_identity; DELETE FROM playback_session; DELETE FROM queue_entry",
+        );
         let store = on_disk(&path).unwrap();
         assert_eq!(store.schema_version(), crate::SERVER_SCHEMA_VERSION);
-        let player = Id::from_bytes([
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x10, 0x11, 0x12, 0x13, 0x14,
-            0x15, 0x16,
-        ]);
-        assert!(store.queue(player).unwrap().is_empty());
+        let own = "01020304-0506-0708-0910-111213141516".parse().unwrap();
         for listen in [0xd1, 0xd2] {
             let staged = store
                 .staged_listen(Id::from_bytes([listen; 16]))
                 .unwrap()
                 .unwrap();
-            assert_eq!(staged.started.player, player);
+            assert_eq!(staged.started.player, own);
         }
+
+        // As is a database with nothing in it.
+        let scratch = Scratch::new();
+        let path = scratch.path().join("server.db");
+        let mut db = Connection::open(&path).unwrap();
+        migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
+        drop(db);
+        assert_eq!(
+            on_disk(&path).unwrap().schema_version(),
+            crate::SERVER_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn a_session_is_on_no_entry_but_its_players_own() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let place = |player: i64, entry: i64| {
+            store.transact(move |transaction, _, _| {
+                Ok(transaction.execute(
+                    "UPDATE playback_session SET current_entry_id = ?2 WHERE id = ?1",
+                    (player, entry),
+                )?)
+            })
+        };
+        store
+            .transact(|transaction, _, _| {
+                Ok(transaction.execute_batch(
+                    "INSERT INTO playback_session (id, player_pid, updated_at_ms)
+                     VALUES (1, randomblob(16), 0), (2, randomblob(16), 0);
+                     INSERT INTO queue_entry
+                       (id, player_pid, public_id, appearance_pid, position, context_kind,
+                        added_at_ms)
+                     SELECT id, player_pid, zeroblob(16), zeroblob(16), 1, 'manual', 0
+                     FROM playback_session;",
+                )?)
+            })
+            .unwrap();
+        assert!(place(1, 1).is_ok());
+        assert!(place(1, 2).is_err());
+        assert!(place(2, 1).is_err());
+        assert!(place(2, 2).is_ok());
     }
 
     #[test]
