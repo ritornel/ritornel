@@ -509,6 +509,7 @@ impl LeanBack {
                     if let Some(appearance) = lean.appearance {
                         lean.read_facts(appearance, cx);
                     }
+                    lean.read_next(cx);
                     lean.read_pictures_again(cx);
                 }
                 LinkEvent::Server(Event::Library(event)) => {

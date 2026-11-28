@@ -290,12 +290,12 @@ impl Model {
             LinkEvent::Connected(_) => {
                 model.scans.clear();
                 model.busy.clear();
-                // What went wrong was the last session's.
+                // What was read, and what went wrong, was the last session's.
+                model.forget_reads();
                 model.problems.clear();
                 model.zones = Zones::Loading;
                 model.chosen = None;
                 model.adding = None;
-                model.problems.remove(&Group::Zones);
                 model.read_all(cx);
                 cx.notify();
             }
@@ -306,6 +306,7 @@ impl Model {
                 model.read_all(cx);
             }
             LinkEvent::Away => {
+                model.forget_reads();
                 model.zones = Zones::Loading;
                 model.chosen = None;
                 model.adding = None;
@@ -554,10 +555,19 @@ impl Model {
 
     /// Changes the status as a change made here left it.
     fn took_status(&mut self, change: impl FnOnce(&mut ServerStatus)) {
-        self.status_read += 1;
         if let Some(status) = &mut self.status {
+            self.status_read += 1;
             change(status);
         }
+    }
+
+    /// Forgets what was read through a session that has ended, so none of
+    /// it stands for the next server if a read of it fails or is late.
+    fn forget_reads(&mut self) {
+        self.sources = None;
+        self.pictures = None;
+        self.lastfm = None;
+        self.status = None;
     }
 
     fn heard_job(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -2258,6 +2268,48 @@ mod tests {
                 fake.unanswered.load(Ordering::SeqCst) == 0
             });
             assert_eq!(watching(cx), Some(true), "the late read is dropped");
+        }
+
+        #[gpui::test]
+        fn what_was_read_in_one_session_does_not_stand_in_the_next(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let fake = FakeServer::new(true);
+            let (net, events) = fake.connect(ServerRole::Hub);
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            let read = |cx: &mut gpui::TestAppContext| {
+                model.read_with(cx, |model, _| {
+                    [
+                        model.sources.is_some(),
+                        model.pictures.is_some(),
+                        model.lastfm.is_some(),
+                        model.status.is_some(),
+                    ]
+                })
+            };
+            wait_until(cx, "read everything", |cx| read(cx) == [true; 4]);
+            link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+            assert_eq!(read(cx), [false; 4], "nothing is known while away");
+
+            wait_until(cx, "had every call answered", |_| {
+                fake.unanswered.load(Ordering::SeqCst) == 0
+            });
+            let (net, events) = fake.connect(ServerRole::Hub);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            wait_until(cx, "read everything again", |cx| read(cx) == [true; 4]);
+            // The next session's status never answers: the last one's is not shown.
+            let never = Gate::hold();
+            fake.lock().hold_status = Some(never.clone());
+            let (net, events) = fake.connect(ServerRole::Hub);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            wait_until(cx, "read all but the status", |cx| {
+                read(cx) == [true, true, true, false]
+            });
+            never.release();
+            wait_until(cx, "had every call answered", |_| {
+                fake.unanswered.load(Ordering::SeqCst) == 0
+            });
         }
 
         #[gpui::test]

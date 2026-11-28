@@ -434,6 +434,11 @@ impl Player {
         let followed = cx.subscribe(link, |player, _, event: &LinkEvent, cx| match event {
             LinkEvent::Connected(net) => {
                 player.state = None;
+                // A move the last session left unanswered is sent again
+                // by `Places`, which begins it again; nothing it held back
+                // stands in this one.
+                player.moving = false;
+                player.held_back = None;
                 player.end_wait();
                 player.stale = false;
                 player.sounds_unanswered = 0;
@@ -454,17 +459,22 @@ impl Player {
                 player.read(cx);
             }
             // The same session, saying something new of itself, such as a
-            // library made since: what plays next is read again.
+            // library made since: what plays next is read again, or, with
+            // the card closed, read afresh as it opens.
             LinkEvent::Restated(net) => {
                 player.net = Some(Arc::clone(net));
                 player.say_of_hub(net, cx);
                 if player.open {
                     player.read_up_next(cx);
+                } else if player.up_next.take().is_some() {
+                    player.up_next_version = player.up_next_version.wrapping_add(1);
                 }
             }
             LinkEvent::Away => {
                 player.net = None;
                 player.generation += 1;
+                player.moving = false;
+                player.held_back = None;
                 player.following = None;
                 player.volume_sent = None;
                 player.rated = Ratings::default();
@@ -1160,8 +1170,11 @@ impl Player {
     fn switch(&mut self, target: Option<Id>, moved: bool, cx: &mut Context<Self>) {
         if target == self.target {
             // A move answered for the place already played on changes no
-            // place, but it is over all the same.
-            self.move_ended(cx);
+            // place, but it is over all the same. Taking over the place
+            // played on again leaves a move to another under way.
+            if moved {
+                self.move_ended(cx);
+            }
             return;
         }
         crate::debug(format_args!("player: from {:?} to {target:?}", self.target));
@@ -1899,6 +1912,51 @@ mod tests {
             player.took(empty_of(4), cx);
         });
         player.read_with(cx, |player, _| assert!(!player.on()));
+    }
+
+    #[gpui::test]
+    fn taking_over_the_place_played_on_again_leaves_a_move_under_way(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let entry = Id::from_bytes([1; 16]);
+        let link = cx.update(crate::link::unlinked);
+        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, cx));
+        player.update(cx, |player, cx| {
+            player.took(state_of(1, "playing", entry), cx);
+            player.move_began();
+            // The place played on is taken over again, nothing moved.
+            player.retarget(None, cx);
+            player.took(empty_of(2), cx);
+        });
+        player.read_with(cx, |player, _| {
+            assert!(
+                player.moving,
+                "the move to another place is still under way"
+            );
+            assert!(
+                player.on(),
+                "the place left's empty report is still held back"
+            );
+        });
+        // The session ends: nothing held back through it stands in the next.
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Away));
+        player.read_with(cx, |player, _| {
+            assert!(!player.moving && player.held_back.is_none());
+        });
+        player.update(cx, |player, cx| {
+            player.move_began();
+            player.took(empty_of(3), cx);
+        });
+        let (net, _) = crate::places::tests::hub(Vec::new(), Default::default());
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        player.read_with(cx, |player, _| {
+            assert!(!player.moving && player.held_back.is_none());
+        });
+        // What the new session reads lands before the test ends.
+        crate::places::tests::until(cx, "read the new session's player", |cx| {
+            player.read_with(cx, |player, _| player.state.is_some())
+        });
     }
 
     #[gpui::test]

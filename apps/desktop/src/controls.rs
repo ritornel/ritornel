@@ -13,19 +13,23 @@ use crate::theme;
 use crate::tracked::{Tracked, tracked};
 
 /// A segmented control: its choices side by side on `fill`, the one chosen
-/// raised on a card of its own. Each choice is named by its label, and a
-/// click on one hands its place in `choices` to `on_choose`.
+/// raised on a card of its own. Each choice is named by its label within
+/// the control's `id`, and a click on one hands its place in `choices` to
+/// `on_choose`.
 pub(crate) fn segmented<V: 'static>(
     id: impl Into<ElementId>,
     choices: &[(&'static str, bool)],
     cx: &mut Context<V>,
     on_choose: impl Fn(&mut V, usize, &mut Context<V>) + Clone + 'static,
 ) -> Stateful<gpui::Div> {
+    let id = id.into();
+    let scope = id.to_string();
     let segments = choices.iter().enumerate().map(|(at, &(label, on))| {
         let choose = on_choose.clone();
+        let selector = format!("{scope}-{label}");
         let base = div()
             .id(label)
-            .debug_selector(move || format!("segment-{label}"))
+            .debug_selector(move || selector.clone())
             .flex()
             .items_center()
             .h(px(28.))
@@ -78,6 +82,7 @@ pub(crate) fn pop_up(
         .bg(theme::fill())
         .hover(theme::hovered_on_fill)
         .active(theme::pressed)
+        .text_size(px(13.))
         .text_color(theme::ink())
         .font_weight(FontWeight(600.))
         .on_click(on_click)
@@ -140,7 +145,7 @@ mod tests {
         cx.simulate_window_resize(cx.window_handle(), size(px(600.), px(400.)));
         assert!(cx.refresh().is_ok());
 
-        let albums = cx.debug_bounds("segment-Albums");
+        let albums = cx.debug_bounds("kinds-Albums");
         assert!(albums.is_some(), "the Albums segment is drawn");
         if let Some(albums) = albums {
             assert_eq!(albums.size.height, px(28.));

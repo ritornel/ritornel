@@ -29,7 +29,6 @@ use crate::speaker::Speaker;
 use crate::theme::{self, Status};
 use crate::wall::PLAYER_BAR;
 
-/// Minutes and seconds, with seconds rounded.
 /// The least each side of the bar keeps: the song playing at its left, and
 /// at its right the speaker, Up next and Lean back.
 const SIDE: f32 = 240.;
@@ -37,6 +36,7 @@ const SIDE: f32 = 240.;
 /// from it, down to its buttons' width.
 const TRANSPORT: f32 = 440.;
 
+/// Minutes and seconds, with seconds rounded.
 pub(crate) fn clock(ms: u64) -> String {
     let seconds = (ms + 500) / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
