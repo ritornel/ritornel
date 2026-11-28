@@ -28,8 +28,10 @@ use ritornel_client::{Error, NotRunning, local};
 use ritornel_contract::Event;
 use ritornel_contract::local::Preparing;
 
+use crate::logs;
 use crate::net::{Net, rt};
 use crate::theme::Status;
+use serde_json::json;
 
 /// Why there is no server to talk to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +178,7 @@ pub(crate) struct Link {
     /// Counts the reads of what the server says of itself, so that only
     /// the latest is kept.
     restating: u64,
+    connected_before: bool,
     /// What the server holding the directory says it is preparing, while
     /// there is no session.
     pub(crate) preparing: Option<Preparing>,
@@ -224,6 +227,7 @@ impl Link {
             looking: false,
             attempt: None,
             restating: 0,
+            connected_before: false,
             preparing: None,
             watching: None,
         };
@@ -256,7 +260,14 @@ impl Link {
     /// Stops the server this app started, if it started one, as quitting does.
     pub(crate) fn stop_owned(&self) {
         if let Some(launcher) = &self.launcher {
-            let _ = launcher.stop_owned(ritornel_client::launch::STOP_WAIT);
+            use ritornel_client::launch::Stopped;
+            match launcher.stop_owned(ritornel_client::launch::STOP_WAIT) {
+                Some(Stopped::Exited(status)) => logs::server_exit(Ok(status)),
+                Some(Stopped::Killed) => {
+                    logs::event("warn", "server shutdown timed out", json!({}))
+                }
+                None => {}
+            }
         }
     }
 
@@ -359,6 +370,7 @@ impl Link {
         // Dropping the attempt before stops the looking it was doing.
         self.attempt = Some(cx.spawn(async move |link, cx| {
             let mut tries = 0usize;
+            let mut last_failure = None;
             loop {
                 let (launched, apart) = (Arc::clone(&launcher), apart.clone());
                 let pending = Arc::clone(&pending);
@@ -378,6 +390,7 @@ impl Link {
                     Ok(Err(error)) => error,
                     Err(join) => Error::Start(join.to_string()),
                 };
+                logs::connection_failure(&failed, &mut last_failure);
                 let data_dir = launcher.data_dir().display().to_string();
                 let away = link.update(cx, |link, cx| {
                     link.looking = false;
@@ -477,6 +490,14 @@ impl Link {
         mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
         cx: &mut Context<Self>,
     ) {
+        net.client.observe_call_errors(logs::rpc_error);
+        let message = if self.connected_before {
+            "WebSocket reconnected"
+        } else {
+            "WebSocket connected"
+        };
+        self.connected_before = true;
+        logs::event("info", message, json!({}));
         self.looking = false;
         self.state = State::Connected(Arc::clone(&net));
         self.watching = None;
@@ -486,6 +507,10 @@ impl Link {
         cx.notify();
         // The events, read on the runtime and handed to the foreground in
         // bursts; their end is the session's.
+        let held_pid = self
+            .launcher
+            .as_ref()
+            .and_then(|launcher| launcher.owned_pid());
         let (forward, mut arrived) = futures::channel::mpsc::unbounded();
         rt().spawn(async move {
             while let Some(event) = events.recv().await {
@@ -510,6 +535,8 @@ impl Link {
                 }
             }
             let _ = link.update(cx, |link, cx| {
+                let owned_server_exited = held_pid.is_some() && link.launcher.as_ref().is_some_and(|launcher| launcher.owned_pid() != held_pid);
+                logs::event("warn", "WebSocket disconnected", json!({"owned_server_exited": owned_server_exited}));
                 link.state = State::Away {
                     why: Why::Lost,
                     message: None,
@@ -568,7 +595,14 @@ impl Pending {
         } else if let Some(mut child) = self.child.take() {
             let _ = std::thread::Builder::new()
                 .name("server reaper".into())
-                .spawn(move || child.wait());
+                .spawn(move || logs::server_exit(child.wait()))
+                .inspect_err(|err| {
+                    logs::event(
+                        "warn",
+                        "server reaper could not start",
+                        json!({"kind":err.kind().to_string()}),
+                    )
+                });
         }
     }
 
@@ -659,6 +693,7 @@ pub(crate) fn unlinked(cx: &mut gpui::App) -> gpui::Entity<Link> {
         looking: false,
         attempt: None,
         restating: 0,
+        connected_before: false,
         preparing: None,
         watching: None,
     })

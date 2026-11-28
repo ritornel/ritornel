@@ -65,6 +65,7 @@ libc = "=0.2.191"
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
 
 [target.'cfg(windows)'.dependencies]
+ritornel-windows = { path = "../../crates/ritornel-windows" }
 # The system's accent and its changes, through WinRT's UISettings, as GPUI
 # reads light and dark (`platform/windows.rs`).
 windows = { version = "=0.62.2", features = ["Foundation", "UI", "UI_ViewManagement"] }
@@ -79,6 +80,7 @@ default = ["runtime-shaders"]
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dev-dependencies]
+tempfile = "3.27.0"
 # GPUI's test platform: windows, focus and input without a display, for
 # the tests of what has the keys (`search.rs`). `bench-support` exposes the
 # rendered scene so tests can inspect animated sprites without a GPU.

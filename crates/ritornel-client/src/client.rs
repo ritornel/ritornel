@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::Stream;
 use ritornel_contract::methods::{
@@ -95,6 +95,7 @@ impl Drop for Pending<'_> {
 /// Dropping it closes the connection.
 #[derive(Debug)]
 pub struct Client {
+    error_observer: OnceLock<fn(&str, &Error)>,
     calls: UnboundedSender<String>,
     // The connection task owns pending senders. Its runtime may stop while callers live elsewhere.
     waiting: Weak<Mutex<Waiting>>,
@@ -196,6 +197,7 @@ impl Client {
             dropped,
         ));
         Self {
+            error_observer: OnceLock::new(),
             calls,
             waiting: Arc::downgrade(&waiting),
             _close_on_drop: lifetime,
@@ -204,10 +206,28 @@ impl Client {
         }
     }
 
+    /// Installs this session's observer for failed calls. The first observer is
+    /// kept for the session. It runs after the reply, outside the pending-call lock.
+    pub fn observe_call_errors(&self, observer: fn(&str, &Error)) {
+        self.error_observer.get_or_init(|| observer);
+    }
+
+    fn observed<T>(&self, method: &str, result: Result<T, Error>) -> Result<T, Error> {
+        result.inspect_err(|error| {
+            if let Some(observer) = self.error_observer.get() {
+                observer(method, error);
+            }
+        })
+    }
+
     /// Calls a method by name with params of any shape, and returns its
     /// result as JSON. The typed methods are built on it. It is also how a
     /// program calls a method this crate has no type for.
     pub async fn call_raw(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.observed(method, self.request(method, params).await)
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
         let (answer, answered) = oneshot::channel();
         let id = {
             let shared = self
@@ -242,11 +262,15 @@ impl Client {
     /// Calls a method of the contract, with the params and the result the
     /// method table gives it.
     pub async fn call<M: Method>(&self, params: &M::Params) -> Result<M::Result, Error> {
-        let params = serde_json::to_value(params)
-            .map_err(|error| Error::Protocol(format!("the params of {}: {error}", M::NAME)))?;
-        let result = self.call_raw(M::NAME, params).await?;
-        serde_json::from_value(result)
-            .map_err(|error| Error::Protocol(format!("the result of {}: {error}", M::NAME)))
+        let result = async {
+            let params = serde_json::to_value(params)
+                .map_err(|error| Error::Protocol(format!("the params of {}: {error}", M::NAME)))?;
+            let result = self.request(M::NAME, params).await?;
+            serde_json::from_value(result)
+                .map_err(|error| Error::Protocol(format!("the result of {}: {error}", M::NAME)))
+        }
+        .await;
+        self.observed(M::NAME, result)
     }
 
     /// `server.hello`: says who this program is, and returns the server's

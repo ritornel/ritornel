@@ -850,6 +850,9 @@ pub(crate) trait Stream {
     /// the decoding.
     fn write(&mut self, frames: &[f32]) -> bool;
 
+    /// Reports a completed track that had undecodable packets.
+    fn skipped_packets(&mut self, _count: u64) {}
+
     /// The track to join after the one that has just ended, with the
     /// segment it plays as, if one has been handed over by now. It never
     /// waits for one: with none, the stream is finished.
@@ -916,6 +919,9 @@ pub(crate) fn run_joined(
                 }
             };
             if !more {
+                if source.bad_packets > 0 {
+                    stream.skipped_packets(source.bad_packets);
+                }
                 break;
             }
             let (rate, channels) = source.spec();
@@ -970,6 +976,50 @@ pub(crate) fn run_joined(
 #[cfg(test)]
 mod channel_discovery_tests {
     use super::*;
+
+    #[test]
+    fn completed_tracks_report_skipped_packets_once() {
+        #[derive(Default)]
+        struct Counts(Vec<u64>);
+        impl Stream for Counts {
+            fn write(&mut self, _: &[f32]) -> bool {
+                true
+            }
+            fn skipped_packets(&mut self, count: u64) {
+                self.0.push(count);
+            }
+        }
+        let clean = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.m4a");
+        let scratch = crate::testing::Scratch::new();
+        let damaged = scratch.path().join("skipped.m4a");
+        let mut bytes = std::fs::read(&clean).unwrap();
+        let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        let size = u32::from_be_bytes(bytes[mdat - 4..mdat].try_into().unwrap()) as usize;
+        // Damage packets in the middle of the AAC payload, preserving both ends and the container.
+        bytes[mdat + size / 3..mdat + 2 * size / 3].fill(1);
+        std::fs::write(&damaged, bytes).unwrap();
+        let mut counts = Counts::default();
+        for path in [&clean, &damaged] {
+            let source = Source::open(path, 0).unwrap();
+            run_joined(
+                source,
+                OutputSpec {
+                    rate: 48_000,
+                    channels: 2,
+                },
+                &AtomicBool::new(false),
+                &mut counts,
+            )
+            .unwrap();
+            if path == &clean {
+                assert!(counts.0.is_empty());
+            }
+        }
+        let mut check = Source::open(&damaged, 0).unwrap();
+        while check.next().unwrap() {}
+        assert!(check.decoded && check.bad_packets > 0);
+        assert_eq!(counts.0, [check.bad_packets]);
+    }
 
     #[test]
     fn discovering_channels_preserves_the_first_packet() {

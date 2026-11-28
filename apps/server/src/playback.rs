@@ -103,7 +103,9 @@ pub(crate) fn restore(
     };
     // The output is opened when the first track is, so a server restored
     // paused opens no device until it is asked to play.
-    let renderer = OnDemand::new(output).with_volume_curve(run.volume_curve);
+    let renderer = OnDemand::new(output)
+        .with_volume_curve(run.volume_curve)
+        .with_diagnostics(log_audio);
     match SystemTimekeeper.boot() {
         Some(boot) => debug!(%boot, "listens are stamped with the machine's boot"),
         None => warn!(
@@ -146,6 +148,53 @@ pub(crate) fn restore(
         "the player is restored"
     );
     Ok(Some(player))
+}
+
+fn log_audio(report: ritornel_engine::playback::AudioDiagnostic) {
+    use ritornel_engine::playback::{AudioDiagnostic, CallbackGlitches};
+    match report {
+        AudioDiagnostic::Callback {
+            rate_hz,
+            installed_span,
+            total,
+            delta:
+                CallbackGlitches {
+                    underruns,
+                    underrun_frames,
+                    last_underrun_ns,
+                    late_callbacks,
+                    last_callback_gap_ns,
+                    dropped_events,
+                },
+        } => {
+            warn!(
+                rate_hz,
+                installed_span,
+                total_underruns = total.underruns,
+                total_underrun_frames = total.underrun_frames,
+                total_late_callbacks = total.late_callbacks,
+                total_dropped_events = total.dropped_events,
+                underruns,
+                underrun_frames,
+                last_underrun_ns,
+                late_callbacks,
+                last_gap_ms = last_callback_gap_ns as f64 / 1_000_000.0,
+                dropped_events,
+                "audio callback glitches"
+            );
+        }
+        AudioDiagnostic::Stream {
+            count,
+            total,
+            kind,
+            message,
+        } => {
+            warn!(count, total, %kind, detail = %message, "audio stream reported an error");
+        }
+        AudioDiagnostic::SkippedPackets { span, bad_packets } => {
+            warn!(span, bad_packets, "decoder skipped corrupt packets");
+        }
+    }
 }
 
 /// Delivers due staged listens from `server.db`'s outbox into `library`
@@ -266,8 +315,13 @@ impl Workers {
         .into_iter()
         .flatten()
         {
-            // It has panicked only if a step did, which the log has.
-            let _ = thread.join();
+            let worker = thread.thread().clone();
+            if thread.join().is_err() {
+                error!(
+                    worker = worker.name().unwrap_or("unnamed"),
+                    "playback worker panicked"
+                );
+            }
         }
         self.core.shutdown_player();
         let (clock, run_id) = (ritornel_engine::SystemClock, self.run_id);

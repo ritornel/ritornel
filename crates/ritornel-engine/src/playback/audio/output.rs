@@ -164,7 +164,7 @@ pub(crate) fn now() -> u64 {
 /// What the callback shows the control side besides its events.
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
-    /// Odd while the callback writes the two after it.
+    /// Odd while the callback publishes progress and glitch counters.
     written: AtomicU64,
     /// The span the callback is playing; 0 for none.
     installed: AtomicU64,
@@ -182,6 +182,12 @@ pub(crate) struct Shared {
     /// output's clock: 0 until it first asks. An output that stops asking
     /// has stalled, and the frames it took end there.
     pub(crate) asked_until: AtomicU64,
+    underruns: AtomicU64,
+    underrun_frames: AtomicU64,
+    last_underrun_ns: AtomicU64,
+    late_callbacks: AtomicU64,
+    last_callback_gap_ns: AtomicU64,
+    dropped_events: AtomicU64,
     /// Errors the output's stream reported.
     pub(crate) stream_errors: AtomicU64,
     /// Whether the stream reported an error it cannot go on from: its
@@ -193,8 +199,25 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn publish(&self, span: u64, frames: u64, last: u64) {
+    fn publish(
+        &self,
+        span: u64,
+        frames: u64,
+        last: u64,
+        (missing, at): (usize, u64),
+        gap: Option<u64>,
+    ) {
         self.written.fetch_add(1, Ordering::SeqCst);
+        if missing != 0 {
+            self.underruns.fetch_add(1, Ordering::SeqCst);
+            self.underrun_frames
+                .fetch_add(missing as u64, Ordering::SeqCst);
+            self.last_underrun_ns.store(at, Ordering::SeqCst);
+        }
+        if let Some(gap) = gap {
+            self.late_callbacks.fetch_add(1, Ordering::SeqCst);
+            self.last_callback_gap_ns.store(gap, Ordering::SeqCst);
+        }
         self.installed.store(span, Ordering::SeqCst);
         self.consumed.store(frames, Ordering::SeqCst);
         let last = if last == NOT_YET { 0 } else { last };
@@ -211,13 +234,30 @@ impl Shared {
     /// The span the callback plays, its frames so far, and when the last
     /// of them is done (0 for none yet), read together.
     pub(crate) fn heard(&self) -> (u64, u64, u64) {
-        loop {
-            let before = self.written.load(Ordering::SeqCst);
-            let read = (
+        self.snapshot(|| {
+            (
                 self.installed.load(Ordering::SeqCst),
                 self.consumed.load(Ordering::SeqCst),
                 self.heard_until.load(Ordering::SeqCst),
-            );
+            )
+        })
+    }
+
+    pub(super) fn glitches(&self) -> super::CallbackGlitches {
+        self.snapshot(|| super::CallbackGlitches {
+            underruns: self.underruns.load(Ordering::SeqCst),
+            underrun_frames: self.underrun_frames.load(Ordering::SeqCst),
+            last_underrun_ns: self.last_underrun_ns.load(Ordering::SeqCst),
+            late_callbacks: self.late_callbacks.load(Ordering::SeqCst),
+            last_callback_gap_ns: self.last_callback_gap_ns.load(Ordering::SeqCst),
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+        })
+    }
+
+    fn snapshot<T>(&self, read: impl Fn() -> T) -> T {
+        loop {
+            let before = self.written.load(Ordering::SeqCst);
+            let read = read();
             if before.is_multiple_of(2) && self.written.load(Ordering::SeqCst) == before {
                 return read;
             }
@@ -238,6 +278,8 @@ pub(crate) struct Callback {
     channels: usize,
     rate: u64,
     feed: Option<Feed>,
+    /// Compare deadlines only across continuous playback.
+    check_gap: bool,
     /// Frames read from the feed's ring so far.
     read: u64,
     /// The span in hand, 0 for none, and its frames handed over.
@@ -298,6 +340,7 @@ impl Callback {
             channels: channels.max(1),
             rate: u64::from(rate.max(1)),
             feed: None,
+            check_gap: false,
             read: 0,
             span: 0,
             consumed: 0,
@@ -324,8 +367,9 @@ impl Callback {
     }
 
     fn say(&mut self, event: Event) {
-        // The queue holds far more than can be in flight.
-        let _ = self.events.push(event);
+        if self.events.push(event).is_err() {
+            self.shared.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Ends the span in hand, at `at`, unless it has ended already.
@@ -375,6 +419,7 @@ impl Callback {
     /// Ends the span in hand, and any joined in its ring, as something is
     /// put in its place now, though never before its last frame was done.
     fn replace(&mut self, now: u64) {
+        self.check_gap = false;
         let at = if self.last == NOT_YET {
             now
         } else {
@@ -409,6 +454,7 @@ impl Callback {
                     self.shared.plays.fetch_add(1, Ordering::SeqCst);
                 }
                 Message::Pause => {
+                    self.check_gap = false;
                     self.target = 0.0;
                 }
                 Message::Volume(volume) => {
@@ -484,7 +530,11 @@ impl Callback {
         let now = (self.clock)();
         self.take_messages(now);
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
-        let asked_until = self.time_of(now, out.len() / self.channels);
+        let requested = out.len() / self.channels;
+        let asked_until = self.time_of(now, requested);
+        // Only the time beyond the previous buffer's deadline counts.
+        let gap = now.saturating_sub(self.shared.asked_until.load(Ordering::Relaxed));
+        let late = self.check_gap && gap > 20_000_000;
         self.shared
             .asked_until
             .store(asked_until, Ordering::Relaxed);
@@ -559,7 +609,22 @@ impl Callback {
             self.seamless = None;
         }
         self.settle(at);
-        self.shared.publish(self.span, self.consumed, self.last);
+        self.check_gap = self.began && !self.ended && self.target > 0.0;
+        let starved = written < requested
+            && self.check_gap
+            && self
+                .feed
+                .as_ref()
+                .is_some_and(|feed| !feed.ring.is_abandoned());
+        let missing = if starved { requested - written } else { 0 };
+        let late = late && (written > 0 || starved);
+        self.shared.publish(
+            self.span,
+            self.consumed,
+            self.last,
+            (missing, at),
+            late.then_some(gap),
+        );
         written
     }
 
@@ -692,6 +757,7 @@ mod tests {
         // Let go with the output two frames short of it.
         assert!(gate.close(4));
         assert_eq!(rig.render(&mut out), 2);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
         assert_eq!(out, [0.1, 0.1, 0.0, 0.0, 0.0]);
         assert_eq!(rig.render(&mut out), 0);
         let said = rig.said();
@@ -811,6 +877,123 @@ mod tests {
         drop(jobs);
         decoder.join().unwrap();
         assert_eq!(wrong, 0, "{wrong} of {RACES} races");
+    }
+
+    #[test]
+    fn underruns_count_missing_frames_after_playback_begins() {
+        let mut rig = Rig::new(2);
+        let (ring, mut producer) = feed(&[], &[]);
+        rig.install(7, ring, false);
+        rig.send(Message::Play);
+        let mut out = [1.0; 8];
+        assert_eq!(rig.render(&mut out), 0);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        producer.push(0.5).unwrap();
+        producer.push(0.5).unwrap();
+        assert_eq!(rig.render(&mut out), 1);
+        assert_eq!(out, [0.5, 0.5, 0., 0., 0., 0., 0., 0.]);
+        assert_eq!(
+            rig.shared.last_underrun_ns.load(Ordering::Relaxed),
+            5_000_001
+        );
+        assert_eq!(rig.render(&mut out), 0);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 2);
+        assert_eq!(rig.shared.underrun_frames.load(Ordering::Relaxed), 7);
+        rig.send(Message::Pause);
+        rig.render(&mut out);
+        drop(producer);
+        rig.send(Message::Play);
+        rig.render(&mut out);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn gaps_exclude_the_buffer_duration_startup_and_resume() {
+        let mut rig = Rig::new(1);
+        let (ring, _producer) = feed(&[0.5; 256], &[]);
+        rig.install(7, ring, false);
+        rig.render(&mut [0.; 32]);
+        rig.wait(500);
+        rig.send(Message::Play);
+        rig.render(&mut [0.; 32]);
+        rig.wait(20);
+        rig.render(&mut [0.; 32]);
+        rig.wait(21);
+        rig.render(&mut [0.; 32]);
+        rig.send(Message::Pause);
+        rig.render(&mut [0.; 32]);
+        rig.wait(500);
+        rig.send(Message::Play);
+        rig.render(&mut [0.; 32]);
+        assert_eq!(rig.shared.late_callbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rig.shared.last_callback_gap_ns.load(Ordering::Relaxed),
+            21_000_000
+        );
+    }
+
+    #[test]
+    fn a_decoder_closing_between_callbacks_is_a_drain() {
+        let mut rig = Rig::new(1);
+        let (ring, producer) = feed(&[0.5], &[]);
+        rig.install(7, ring, false);
+        rig.send(Message::Play);
+        rig.render(&mut [0.; 1]);
+        drop(producer);
+        rig.wait(100);
+        rig.render(&mut [0.; 2]);
+        assert_eq!(
+            rig.shared.glitches(),
+            super::super::CallbackGlitches::default()
+        );
+    }
+
+    #[test]
+    fn counts_every_event_a_full_queue_refuses() {
+        let mut rig = Rig::new(1);
+        let (said, mut received) = rtrb::RingBuffer::new(1);
+        rig.callback.events = said;
+        let (ring, producer) = feed(&[0.5], &[]);
+        drop(producer);
+        rig.install(7, ring, false);
+        rig.send(Message::Play);
+        rig.render(&mut [0.; 2]);
+        assert!(matches!(received.pop(), Ok(Event::Began { .. })));
+        assert_eq!(rig.shared.dropped_events.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn polling_reports_deltas_and_flushes_pending_glitches_at_close() {
+        use super::super::{AudioDiagnostic, AudioRenderer, Output};
+        use std::cell::RefCell;
+        use std::time::Duration;
+        thread_local! { static REPORTS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) }; }
+        let mut output = AudioRenderer::open(Output::Null { speed: 1 }).unwrap();
+        let mut rig = Rig::new(1);
+        output.shared = Arc::clone(&rig.shared);
+        output.report = |report| {
+            if let AudioDiagnostic::Callback {
+                delta: glitches, ..
+            } = report
+            {
+                REPORTS.with_borrow_mut(|reports| {
+                    reports.push((glitches.underruns, glitches.underrun_frames))
+                });
+            }
+        };
+        let (ring, _producer) = feed(&[0.5], &[]);
+        rig.install(7, ring, false);
+        rig.send(Message::Play);
+        let start = Instant::now();
+        rig.render(&mut [0.; 3]);
+        output.report_glitches(start, false);
+        rig.render(&mut [0.; 4]);
+        output.report_glitches(start + Duration::from_secs(1), false);
+        rig.render(&mut [0.; 2]);
+        output.report_glitches(start + Duration::from_secs(5), false);
+        rig.render(&mut [0.; 1]);
+        drop(output);
+        assert_eq!(REPORTS.take(), [(1, 2), (2, 6), (1, 1)]);
     }
 
     fn ended(events: &[Event]) -> Vec<(u64, u64, End)> {
