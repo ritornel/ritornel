@@ -1709,13 +1709,8 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     let (opened, _, hold) = AudioRenderer::held(spec, 2, 24_000).unwrap();
     let device = Arc::clone(&opened.shared);
     let renderer = super::OnDemand {
-        output,
-        volume_curve: super::VolumeCurve::default(),
         opened: Some(opened),
-        gain: ReplayGain::Off,
-        volume: 1.0,
-        said: Vec::new(),
-        closed: None,
+        ..super::OnDemand::new(output)
     };
     let mut rig = Pipeline::new(&[2_000], Box::new(renderer));
     rig.play();
@@ -1762,13 +1757,8 @@ fn on_demand_held(
     let (mut held, tap, hold) = AudioRenderer::held(AS_IS, 1, at_ms * 16).unwrap();
     held.stall_after = stall_after;
     let renderer = super::OnDemand {
-        output: Output::Null { speed: 4 },
-        volume_curve: super::VolumeCurve::default(),
         opened: Some(held),
-        gain: ReplayGain::Off,
-        volume: 1.0,
-        said: Vec::new(),
-        closed: None,
+        ..super::OnDemand::new(Output::Null { speed: 4 })
     };
     (renderer, tap, hold)
 }
@@ -1931,13 +1921,8 @@ fn an_output_closed_while_paused_is_let_go_and_play_carries_the_listen_on_throug
     let (opened, _tap, hold) = AudioRenderer::held(AS_IS, 4, 8_000).unwrap();
     let device = Arc::clone(&opened.shared);
     let renderer = super::OnDemand {
-        output: Output::Null { speed: 4 },
-        volume_curve: super::VolumeCurve::default(),
         opened: Some(opened),
-        gain: ReplayGain::Off,
-        volume: 1.0,
-        said: Vec::new(),
-        closed: None,
+        ..super::OnDemand::new(Output::Null { speed: 4 })
     };
     let mut rig = Pipeline::closing_after(&[2_000], Box::new(renderer), 0);
     rig.play();
@@ -2025,13 +2010,8 @@ fn a_stale_output_with_nothing_loaded_is_let_go_and_a_load_opens_a_fresh_one() {
     held.stale_after = Duration::from_millis(100);
     let device = Arc::clone(&held.shared);
     let mut renderer = super::OnDemand {
-        output: Output::Null { speed: 4 },
-        volume_curve: super::VolumeCurve::default(),
         opened: Some(held),
-        gain: ReplayGain::Off,
-        volume: 1.0,
-        said: Vec::new(),
-        closed: None,
+        ..super::OnDemand::new(Output::Null { speed: 4 })
     };
     eventually("the output going stale", || renderer.stale());
     let track = fixture("g1.flac");

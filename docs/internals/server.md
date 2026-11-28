@@ -221,6 +221,8 @@ The name setting is described under "Server name" above.
 
 Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines under `<data-dir>/logs/`, stamped with `boot_id` and correlation IDs where applicable, without logging secrets. `ritornelctl status` reports server/contract/SQLite/schema versions, role, library revision, job counts, outbox depth and oldest age, free disk space, log path, backup configuration, watch state, and record health.
 
+At startup and on the first log entry of each new UTC day, the server prunes `server.YYYY-MM-DD.jsonl` files. It keeps the current day and the previous 13 days, then removes the oldest closed files until server logs occupy at most 100 MiB. The active file is kept even if it exceeds the limit. After logging starts, a panic records its payload, thread, source location and backtrace in the server log and on standard error.
+
 ## Build identity
 
 The server, `ritornelctl`, and the desktop app each run `crates/ritornel-build` from their Cargo build script. A clean checkout tagged `v0.1.0` reports `0.1.0` when that is the package version. Three commits later it reports, for example, `0.1.0+dev.3.a1b2c3d4`. SemVer build metadata does not affect version precedence. Tracked edits append `.dirty`, including on the tag itself (`0.1.0+dev.0.a1b2c3d4.dirty`). Untracked files do not count.

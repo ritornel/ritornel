@@ -28,6 +28,7 @@ mod input;
 mod layout;
 mod lean;
 mod link;
+mod logs;
 mod marks;
 mod measure;
 mod menu;
@@ -140,6 +141,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    logs::init(args.data_dir.as_deref());
     // What the Dock's icon does when the app is running, set once the app
     // has started (GPUI takes the handler before then).
     type Reopen = Box<dyn FnMut(&mut App)>;
@@ -192,6 +194,7 @@ fn main() {
         let stopping = link.clone();
         cx.on_app_quit(move |cx| {
             stopping.read(cx).stop_owned();
+            logs::lifecycle("desktop stopped");
             async {}
         })
         .detach();

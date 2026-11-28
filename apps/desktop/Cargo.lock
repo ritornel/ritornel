@@ -4822,11 +4822,20 @@ dependencies = [
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",
+ "ritornel-windows",
  "serde_json",
+ "tempfile",
  "tokio",
  "unicode-normalization",
  "unicode-segmentation",
  "windows 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ritornel-windows"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.61.2",
 ]
 
