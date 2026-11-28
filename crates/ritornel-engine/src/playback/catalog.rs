@@ -9,6 +9,7 @@
 
 use ritornel_domain::selection::{self, Candidate};
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -199,6 +200,20 @@ impl Copy {
                 crate::walk::confined(root, rel_path).then(|| crate::walk::under(root, rel_path))
             }
             Location::File(path) => Some(path.clone()),
+            Location::Elsewhere => None,
+        }
+    }
+
+    /// Opens it, given this server's roots by name: a file in a root as the
+    /// scan opens it, so that no folder below the root is followed if it has
+    /// become a link, however that changes meanwhile. `None` for a root this
+    /// server does not have, and for a copy that is elsewhere.
+    pub fn open(&self, roots: &HashMap<String, PathBuf>) -> Option<std::io::Result<File>> {
+        match &self.location {
+            Location::Root { root, rel_path } => {
+                Some(crate::walk::open_under(roots.get(root)?, rel_path))
+            }
+            Location::File(path) => Some(File::open(path)),
             Location::Elsewhere => None,
         }
     }
@@ -645,6 +660,8 @@ mod tests {
         let path = crate::walk::under(&root, "Artist/Album/01.flac");
         assert_eq!(copy.path(&roots), Some(path.clone()));
         assert_eq!(copy.path(&HashMap::new()), None);
+        assert!(copy.open(&roots).unwrap().is_ok());
+        assert!(copy.open(&HashMap::new()).is_none());
 
         // Its folder becomes a link to one outside the root: the same path
         // now reaches a file the scan never read, and is not played.
@@ -652,5 +669,6 @@ mod tests {
         crate::platform::link_folder(&outside, &root.join("Artist"));
         assert!(path.is_file());
         assert_eq!(copy.path(&roots), None);
+        assert!(copy.open(&roots).unwrap().is_err());
     }
 }

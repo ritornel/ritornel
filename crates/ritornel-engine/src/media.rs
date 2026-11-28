@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::sync::Arc;
 
 use ritornel_domain::payload::{
     Audio, FolderImage, PAYLOAD_VERSION, Payload, Picture, ReadError, Tag,
@@ -39,7 +40,7 @@ use symphonia::core::meta::{MetadataOptions, RawValue, StandardVisualKey, Visual
 pub(crate) const HASH_SCHEME: u32 = 1;
 
 /// The largest picture read, embedded in a file or a folder's own image. A
-/// larger one is left out, and none is ever held in memory whole.
+/// larger one is left out, and never held in memory whole.
 pub(crate) const MAX_PICTURE_BYTES: usize = 64 << 20;
 
 /// A tag value that is bytes is kept, as hex, up to this length.
@@ -96,38 +97,57 @@ fn codec_name(id: AudioCodecId) -> String {
 
 /// A file with its trailing tags hidden, so that the demuxer's frame
 /// scanner never reads an ID3v1, APEv2 or Lyrics3 tag as audio. It reads
-/// through the same open file the tags were read from.
-struct Bounded<R> {
-    file: R,
+/// through the same open file the tags were read from, keeping a place of
+/// its own in it.
+struct Bounded {
+    file: Arc<File>,
+    at: u64,
     len: u64,
 }
 
-impl<R: Read + Seek> Read for Bounded<R> {
+impl Bounded {
+    /// The first `len` bytes of `file`, from its start.
+    fn of(file: &Arc<File>, len: u64) -> Self {
+        Self {
+            file: Arc::clone(file),
+            at: 0,
+            len,
+        }
+    }
+}
+
+impl Read for Bounded {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let position = self.file.stream_position()?;
-        let left = usize::try_from(self.len.saturating_sub(position)).unwrap_or(usize::MAX);
+        let left = usize::try_from(self.len.saturating_sub(self.at)).unwrap_or(usize::MAX);
         let take = buffer.len().min(left);
         match buffer.get_mut(..take) {
-            Some(buffer) if take > 0 => self.file.read(buffer),
+            Some(buffer) if take > 0 => {
+                let read = crate::platform::read_at(&self.file, buffer, self.at)?;
+                self.at += read as u64;
+                Ok(read)
+            }
             _ => Ok(0),
         }
     }
 }
 
-impl<R: Read + Seek> Seek for Bounded<R> {
+impl Seek for Bounded {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        let to = match to {
-            SeekFrom::End(offset) => {
-                let end = i64::try_from(self.len).unwrap_or(i64::MAX);
-                SeekFrom::Start(u64::try_from(end.saturating_add(offset).max(0)).unwrap_or(0))
-            }
-            other => other,
+        let from = |base: u64, offset: i64| {
+            base.checked_add_signed(offset).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "a seek before the start")
+            })
         };
-        self.file.seek(to)
+        self.at = match to {
+            SeekFrom::Start(at) => at,
+            SeekFrom::End(offset) => from(self.len, offset)?,
+            SeekFrom::Current(offset) => from(self.at, offset)?,
+        };
+        Ok(self.at)
     }
 }
 
-impl<R: Read + Seek + Send + Sync> MediaSource for Bounded<R> {
+impl MediaSource for Bounded {
     fn is_seekable(&self) -> bool {
         true
     }
@@ -502,28 +522,30 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     {
         hint.with_extension(extension);
     }
-    let mut file = crate::walk::open_under(root, rel)
+    let file = crate::walk::open_under(root, rel)
         .map_err(|error| failed(UNAVAILABLE, error.to_string()))?;
     let total = file.metadata().map_err(|error| io_failed(&error))?.len();
-    let end = audio_end(&mut file).map_err(|error| io_failed(&error))?;
-    let mut format = probe(Box::new(file), &hint).map_err(|error| read_error(&error))?;
+    let file = Arc::new(file);
+    let mut format =
+        probe(Box::new(Bounded::of(&file, total)), &hint).map_err(|error| read_error(&error))?;
     payload.container = Some(format.format_info().short_name.to_owned());
     (payload.tags, payload.pictures) = metadata(format.as_mut());
 
     // The MPEG audio and FLAC readers scan for frames to the end of the
-    // file, so a tag stored after the last frame is hidden from them. The
-    // audio is read again from the start of the same open file.
-    if end < total
-        && matches!(
-            format.format_info().short_name,
-            "mp1" | "mp2" | "mp3" | "flac"
-        )
-    {
-        let mut file = format.into_inner();
-        file.seek(SeekFrom::Start(0))
+    // file, so a tag stored after the last frame is hidden from them.
+    if matches!(
+        format.format_info().short_name,
+        "mp1" | "mp2" | "mp3" | "flac"
+    ) {
+        // Each reader keeps its own place, so this one may move the file's.
+        let end = file
+            .try_clone()
+            .and_then(|mut file| audio_end(&mut file))
             .map_err(|error| io_failed(&error))?;
-        format = probe(Box::new(Bounded { file, len: end }), &hint)
-            .map_err(|error| read_error(&error))?;
+        if end < total {
+            format = probe(Box::new(Bounded::of(&file, end)), &hint)
+                .map_err(|error| read_error(&error))?;
+        }
     }
 
     let track = format

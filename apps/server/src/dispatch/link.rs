@@ -14,7 +14,7 @@ use ritornel_contract::{
     LinkPingParams, LinkPinged, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, ListenTaken,
     MAX_CLIENT_TEXT, RpcError, SatelliteStatus, ServerRole, hex, link_request_proof,
 };
-use ritornel_engine::playback::{Catalog, Delivered, FileFacts, deliver_listens_to};
+use ritornel_engine::playback::{Catalog, Copy, Delivered, deliver_listens_to};
 use ritornel_engine::{Clock, HubLink, Ingested, LISTEN_RECORD_VERSION, ListenRecord, SendStamps};
 use tracing::{info, warn};
 
@@ -687,15 +687,16 @@ impl Core {
         Ok(LinkCopies { copies })
     }
 
-    /// Where a master of `appearance` is, with what the scan recorded of
-    /// it, for `GET /v1/audio`: only one `link.copies` offers, and only at
-    /// the revision it offered.
+    /// A master of `appearance`, with this server's roots to open it under,
+    /// for `GET /v1/audio`: only one `link.copies` offers, and only at the
+    /// revision it offered. Opening it waits on the disk, so it is left to
+    /// the caller, once the databases are let go.
     pub(crate) fn master(
         &self,
         appearance: Id,
         source_item: Id,
         revision: i64,
-    ) -> Option<(PathBuf, FileFacts)> {
+    ) -> Option<(Copy, HashMap<String, PathBuf>)> {
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
         let library = stores
@@ -704,11 +705,11 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner);
         let library = library.as_ref()?;
         let roots = roots(stores).ok()?;
-        Catalog::copies(library, appearance, self.server_id)
+        let copy = Catalog::copies(library, appearance, self.server_id)
             .ok()?
             .into_iter()
-            .find(|copy| copy.source_item() == source_item && copy.revision_no() == revision)
-            .and_then(|copy| Some((copy.path(&roots)?, copy.facts())))
+            .find(|copy| copy.source_item() == source_item && copy.revision_no() == revision)?;
+        Some((copy, roots))
     }
 
     /// `link.listen`, on a hub: one listen from a satellite's outbox, taken
