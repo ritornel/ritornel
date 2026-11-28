@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use ritornel_contract::{PermissionSet, TokenRole};
 
+use crate::history_store::{OWN_PLAYER, add_player_endpoint};
 use crate::jobs::{receipt, record_receipt};
 use crate::server_store::{
     ServerIdentity, permissions_from_json, permissions_to_json, read_identity,
@@ -105,10 +106,7 @@ impl ServerStore {
             match (identity.role, read_hub_link(transaction)?) {
                 // Whoever the player played for is not this library's.
                 (crate::Role::Unassigned, None) => {
-                    transaction.execute(
-                        "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
-                        [],
-                    )?;
+                    transaction.execute("UPDATE playback_session SET listener_pid = NULL", [])?;
                 }
                 (crate::Role::Satellite, Some(held)) if held.is_of(&link) => {}
                 _ => {
@@ -171,10 +169,7 @@ impl ServerStore {
                 "UPDATE server_identity SET role = 'unassigned', library_id = NULL WHERE id = 1",
                 [],
             )?;
-            transaction.execute(
-                "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
-                [],
-            )?;
+            transaction.execute("UPDATE playback_session SET listener_pid = NULL", [])?;
             record_receipt(transaction, &command, UNLINK_METHOD, CARRIED_OUT, now_ms)?;
             read_identity(transaction)?
                 .ok_or(Error::Corrupt("a server with no identity"))
@@ -515,16 +510,12 @@ impl LibraryStore {
                     |row| row.get(0),
                 )?;
                 let has_player = connection.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM history_endpoint WHERE kind = 'player' AND server_id = ?1)",
-                    [row],
+                    "SELECT EXISTS (SELECT 1 FROM history_endpoint WHERE kind = 'player' AND player_pid = ?1)",
+                    [server.as_bytes()],
                     |row| row.get::<_, bool>(0),
                 )?;
                 if !has_player {
-                    connection.execute(
-                        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev)
-                         VALUES (?1, 'player', ?2, 'player', ?3)",
-                        (write.new_id()?.as_bytes(), row, rev),
-                    )?;
+                    add_player_endpoint(write, row, server, OWN_PLAYER)?;
                 }
                 Ok(String::new())
             },
@@ -784,14 +775,17 @@ mod tests {
             Err(Error::NotFound(_))
         ));
         store.link_to_hub(&link(), command(2)).unwrap();
-        store.set_listener(Id::from_bytes([0x66; 16])).unwrap();
+        let player = store.identity().unwrap().unwrap().server_id;
+        store
+            .set_listener(player, Id::from_bytes([0x66; 16]))
+            .unwrap();
         let identity = store.unlink_from_hub(command(3)).unwrap().unwrap();
         assert_eq!(
             (identity.role, identity.library_id),
             (Role::Unassigned, None)
         );
         assert!(store.hub_link().unwrap().is_none());
-        assert_eq!(store.playback_listener().unwrap(), None);
+        assert_eq!(store.playback_listener(player).unwrap(), None);
 
         let other = HubLink {
             hub: Id::from_bytes([9; 16]),

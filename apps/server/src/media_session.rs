@@ -446,6 +446,7 @@ fn player_state(state: PlaybackState) -> PlayerState {
         shuffle: state.shuffle,
         repeat: crate::dispatch::repeat_of(state.repeat),
         output: Default::default(),
+        output_mode: state.output.mode,
         output_failing: None,
         volume: state.volume,
         muted: state.muted,

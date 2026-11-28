@@ -14,6 +14,7 @@
 --   0008_spotify_streams  e9ce8045bd8ecad934d57ecb7150f891907050e0591b711f9884c1231d1747e1
 --   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
 --   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
+--   0011_external_players  950b22c89f0a76abb3203048ba6135694ab227e41b0f5a3d2df3295f0406778d
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -424,11 +425,9 @@ CREATE TABLE history_endpoint (
   kind              TEXT NOT NULL CHECK (kind IN ('player', 'device_log', 'service', 'import', 'manual')),   -- 'player', 'manual' and 'service' in M1
   server_id         INTEGER REFERENCES server(id),   -- a player's server
   name              TEXT NOT NULL,
-  rev               INTEGER NOT NULL,
+  rev               INTEGER NOT NULL, player_pid BLOB CHECK (player_pid IS NULL OR length(player_pid) = 16),
   CHECK (kind <> 'player' OR server_id IS NOT NULL)
 ) STRICT;
-
-CREATE UNIQUE INDEX history_endpoint_player ON history_endpoint (server_id) WHERE kind = 'player';
 
 CREATE UNIQUE INDEX history_endpoint_manual ON history_endpoint (kind) WHERE kind = 'manual';
 
@@ -508,7 +507,7 @@ CREATE TABLE observation_listen (
   context_ref               BLOB CHECK (length(context_ref) = 16),           -- public ID of the release, playlist, definition or agent session
   shuffle                   INTEGER NOT NULL CHECK (shuffle IN (0, 1)),
   rev                       INTEGER NOT NULL
-) STRICT;
+, device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('computer', 'phone', 'tablet', 'watch', 'speaker', 'tv', 'car', 'console', 'group', 'other')), via TEXT CHECK (via IS NULL OR via IN ('app', 'web', 'cast', 'connect', 'airplay', 'upnp', 'other'))) STRICT;
 
 CREATE INDEX observation_listen_continues ON observation_listen (continues_source_key)
   WHERE continues_source_key IS NOT NULL;
@@ -1581,4 +1580,13 @@ WHEN EXISTS (SELECT 1 FROM answer
              WHERE id = NEW.id OR public_id = NEW.public_id OR undoes_answer_id = NEW.undoes_answer_id)
 BEGIN
   SELECT RAISE(ABORT, 'answer is immutable');
+END;
+
+CREATE UNIQUE INDEX history_endpoint_player ON history_endpoint (player_pid) WHERE kind = 'player';
+
+CREATE TRIGGER history_endpoint_player_named
+BEFORE INSERT ON history_endpoint
+WHEN (NEW.kind = 'player') <> (NEW.player_pid IS NOT NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');
 END;

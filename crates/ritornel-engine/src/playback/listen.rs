@@ -353,6 +353,8 @@ impl Recorder {
                 at,
                 ref end,
             } => self.ended(span, frames, end, time(at)),
+            // Not of a span. The player says when it paused.
+            Event::RemotePaused | Event::RemoteResumed | Event::RemoteVolume { .. } => {}
         }
     }
 
@@ -528,6 +530,9 @@ mod tests {
             listener: id,
             actor_session: None,
             played_on_server: id,
+            player: id,
+            copy_kind: ritornel_domain::history::CopyKind::Master,
+            device: None,
             appearance: id,
             asset: id,
             source_item: id,

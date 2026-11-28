@@ -4,6 +4,8 @@
 //! written straight into the library. See docs/internals/playback.md and
 //! docs/internals/history.md.
 
+mod external;
+
 use crate::playback::Catalog;
 use std::sync::Arc;
 
@@ -290,6 +292,8 @@ fn setup(
 ) -> PlayerSetup {
     PlayerSetup {
         server_id: identity.server_id,
+        player_id: identity.server_id,
+        device: None,
         run,
         clock: clock.clone(),
         timekeeper: keeper.clone(),
@@ -518,7 +522,10 @@ impl Rig {
     }
 
     fn session_position(&self) -> i64 {
-        self.server.playback_session().unwrap().position_ms
+        self.server
+            .playback_session(self.identity.server_id)
+            .unwrap()
+            .position_ms
     }
 
     /// The queue in queue order: each entry, its track and why it failed.
@@ -805,7 +812,13 @@ fn a_place_saved_after_the_last_checkpoint_resumes_from_the_checkpoint() {
     rig.player
         .set_volume(request, Some(0.5), None, &rig.server)
         .unwrap();
-    assert_eq!(rig.server.playback_session().unwrap().position_ms, 159_000);
+    assert_eq!(
+        rig.server
+            .playback_session(rig.identity.server_id)
+            .unwrap()
+            .position_ms,
+        159_000
+    );
     rig.restart(0xb1);
     // The listen ends at its checkpoint, and the player waits there, so
     // the four seconds are heard again and counted.
@@ -1416,7 +1429,10 @@ fn a_close_that_cannot_be_saved_is_kept_whole_and_the_next_save_closes_it_as_it_
     let second = rig.staged()[1].started.listen_id;
     assert!(rig.restart(0xb1).is_empty());
     assert_eq!(
-        rig.server.playback_session().unwrap().resume_listen,
+        rig.server
+            .playback_session(rig.identity.server_id)
+            .unwrap()
+            .resume_listen,
         Some(second)
     );
 }
@@ -1530,7 +1546,12 @@ fn whether_the_heard_ranges_are_approximate_is_a_fact_kept_through_staging_and_d
             ended: Some(ended),
         };
         rig.server
-            .save_listens(vec![saved], (None, 0, None), 2_000_000)
+            .save_listens(
+                rig.identity.server_id,
+                vec![saved],
+                (None, 0, None),
+                2_000_000,
+            )
             .unwrap();
         assert_eq!(rig.deliver().delivered.len(), 1);
         let (flag, count): (bool, i64) = rig
@@ -2254,7 +2275,7 @@ fn a_shutdown_with_the_output_closed_ends_the_listen_where_it_was_moved_to() {
         ),
         ("shutdown", 100_000, 60_000, 1)
     );
-    let session = rig.server.playback_session().unwrap();
+    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
     assert_eq!(
         (session.position_ms, session.resume_listen),
         (100_000, Some(listen.started.listen_id))
@@ -2689,8 +2710,17 @@ fn a_stale_queue_edit_is_refused_with_a_conflict_and_changes_nothing() {
     // Nothing changed, in memory or in the file.
     assert_eq!(rig.queue(), queue);
     assert_eq!(rig.player.state().queue_revision, now);
-    assert_eq!(rig.server.playback_session().unwrap().queue_revision, now);
-    assert_eq!(rig.server.queue().unwrap().len(), queue.len());
+    assert_eq!(
+        rig.server
+            .playback_session(rig.identity.server_id)
+            .unwrap()
+            .queue_revision,
+        now
+    );
+    assert_eq!(
+        rig.server.queue(rig.identity.server_id).unwrap().len(),
+        queue.len()
+    );
     // An edit on the revision there is goes through.
     let request = rig.request("queue.remove");
     rig.player
@@ -2726,8 +2756,8 @@ fn taking_out_the_playing_entry_ends_its_listen_as_removed_and_plays_the_next() 
         "removed"
     );
     // The place saved is the new entry's.
-    let session = rig.server.playback_session().unwrap();
-    let rows = rig.server.queue().unwrap();
+    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
+    let rows = rig.server.queue(rig.identity.server_id).unwrap();
     assert_eq!(
         session.current,
         rows.iter()
@@ -2792,7 +2822,7 @@ fn clearing_the_queue_stops_the_player_and_adding_to_none_waits_on_the_first() {
     let state = rig.player.state();
     assert_eq!((state.status, state.queue_length), (Status::Stopped, 0));
     assert!(state.current.is_none());
-    assert_eq!(rig.server.queue().unwrap().len(), 0);
+    assert_eq!(rig.server.queue(rig.identity.server_id).unwrap().len(), 0);
     rig.add(2, super::Place::Next, None).unwrap();
     let state = rig.player.state();
     assert_eq!(state.status, Status::Stopped);
@@ -2962,8 +2992,8 @@ fn adding_to_an_empty_queue_selects_the_first_entry_in_the_same_write_as_its_rec
         .add(request(), None, what, &rig.server, Some(&rig.library))
         .unwrap();
     assert_eq!(rig.appearance(), rig.tracks[2]);
-    let session = rig.server.playback_session().unwrap();
-    let rows = rig.server.queue().unwrap();
+    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
+    let rows = rig.server.queue(rig.identity.server_id).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(session.current, Some(rows[0].row));
 }
@@ -3286,7 +3316,7 @@ impl Rig {
             .iter()
             .map(|event| match event {
                 super::Event::Ended { frames, .. } => *frames,
-                super::Event::Began { .. } => 0,
+                _ => 0,
             })
             .sum();
         let kept: i64 = staged.iter().map(|listen| listen.heard.ms_played).sum();
@@ -3723,7 +3753,7 @@ fn an_output_that_stops_answering_after_running_on_into_the_next_song_waits_in_t
         })
         .unwrap();
     assert_eq!(lost.started.appearance, rig.tracks[1]);
-    let session = rig.server.playback_session().unwrap();
+    let session = rig.server.playback_session(rig.identity.server_id).unwrap();
     assert_eq!(
         (session.resume_listen, session.position_ms),
         (Some(lost.started.listen_id), 100)
@@ -4427,7 +4457,7 @@ fn a_stale_failed_reason_is_cleared_once_the_entry_plays() {
     assert_eq!(rig.player.status(), Status::Playing);
     assert_eq!(rig.queue()[0].2, None);
     // Persisted in server.db as well.
-    let stored = rig.server.queue().unwrap();
+    let stored = rig.server.queue(rig.identity.server_id).unwrap();
     assert_eq!(stored[0].failed_reason, None);
 }
 
@@ -4668,6 +4698,8 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
     let appearance = rig.tracks[0];
     let setup = super::PlayerSetup {
         server_id: id(1),
+        player_id: id(1),
+        device: None,
         run: id(2),
         clock: Arc::clone(&rig.clock) as Arc<dyn Clock>,
         timekeeper: Arc::clone(&rig.keeper) as Arc<dyn crate::Timekeeper>,

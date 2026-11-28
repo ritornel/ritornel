@@ -117,9 +117,12 @@ impl Player {
             added_by,
             failed_reason: None,
         };
-        Ok(self
-            .queue
-            .fresh(ids.into_iter().zip(tracks).collect(), &template))
+        let first_row = server.reserve_entry_rows(ids.len())?;
+        Ok(Queue::fresh(
+            first_row,
+            ids.into_iter().zip(tracks).collect(),
+            &template,
+        ))
     }
 
     /// Writes `change` with the request's receipt and applies it to the
@@ -139,9 +142,14 @@ impl Player {
             }
             None => Box::new(|_| String::new()),
         };
+        // An external player has no session before its first change, so that
+        // is what keeps the listener it plays for.
+        if self.setup.player_id != self.setup.server_id {
+            change.listener = change.listener.or(self.listener);
+        }
         let row = change.place.0;
         let follows = change.bump || change.repeat.is_some();
-        let wrote = server.write_queue(change, move |revision| {
+        let wrote = server.write_queue(self.setup.player_id, change, move |revision| {
             answer(Summary {
                 queue_revision: revision,
                 entry,
@@ -339,7 +347,7 @@ impl Player {
             Ok(Ok(answer)) => answer,
             Ok(Err(done)) => return Ok(done),
             Err(error) => {
-                self.repeat = server.playback_session()?.repeat;
+                self.repeat = server.playback_session(self.setup.player_id)?.repeat;
                 return Err(error);
             }
         };

@@ -186,6 +186,20 @@ text_enum! {
     }
 }
 
+text_enum! {
+    /// What kind of copy a listen was of.
+    CopyKind {
+        /// The master file, decoded by the server that played it.
+        Master => "master",
+        /// A copy made from the master.
+        Derived => "derived",
+        /// The master file, streamed to the device that rendered it.
+        StreamMaster => "stream_master",
+        /// A transcode, streamed to the device that rendered it.
+        StreamTranscode => "stream_transcode",
+    }
+}
+
 impl EndReason {
     /// Whether the listener moved on to something else: a play that does
     /// not count and ended this way is a skip.

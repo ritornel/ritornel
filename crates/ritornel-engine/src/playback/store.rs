@@ -1,16 +1,19 @@
-//! The player's rows in `server.db`: the queue, the one session, each
+//! The players' rows in `server.db`: each player's queue and session, each
 //! listen while it is open and until the hub has it, and the outbox row
-//! that carries it there. See "Queue and session" and "Recording a listen"
+//! that carries it there. A player that has never been used has none: its
+//! session is written with the first change to it. See "Queue and session" and "Recording a listen"
 //! in docs/internals/playback.md, and "Jobs and outbox" in
 //! docs/internals/server.md.
 
-use ritornel_domain::history::{ContextKind, EndReason, StartReason};
+use ritornel_contract::{DeviceKind, PlayedVia};
+use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::jobs::receipt;
 use crate::link_store::{LISTEN_LIBRARY, mark_listen};
 use crate::playback::queue::{QueueWrite, Repeat};
 use crate::{Command, Error, Id, ServerStore};
+use std::sync::PoisonError;
 
 /// The kind of outbox row that delivers a listen to the hub.
 pub(crate) const DELIVER_LISTEN: &str = "history.ingest";
@@ -101,8 +104,8 @@ pub(crate) struct Entry {
     pub(crate) failed_reason: Option<String>,
 }
 
-/// The one row of the player.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One player's session.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Session {
     pub(crate) queue_revision: i64,
     pub(crate) state_revision: i64,
@@ -118,6 +121,28 @@ pub(crate) struct Session {
     pub(crate) shuffle: bool,
     /// Repeat.
     pub(crate) repeat: Repeat,
+    /// The player's own volume, 0 to 1.
+    pub(crate) volume: f64,
+    /// Whether it is muted.
+    pub(crate) muted: bool,
+}
+
+impl Default for Session {
+    /// The session of a player that has none stored.
+    fn default() -> Self {
+        Self {
+            queue_revision: 0,
+            state_revision: 0,
+            current: None,
+            position_ms: 0,
+            resume_listen: None,
+            listener: None,
+            shuffle: false,
+            repeat: Repeat::Off,
+            volume: 1.0,
+            muted: false,
+        }
+    }
 }
 
 /// Everything a staged listen holds that does not change while it is
@@ -131,8 +156,13 @@ pub(crate) struct Started {
     pub(crate) listener: Id,
     pub(crate) actor_session: Option<i64>,
     pub(crate) played_on_server: Id,
+    pub(crate) player: Id,
     pub(crate) appearance: Id,
     pub(crate) asset: Id,
+    pub(crate) copy_kind: CopyKind,
+    /// The hardware the sound comes out of, and how that hardware plays it,
+    /// where the player says.
+    pub(crate) device: Option<(DeviceKind, PlayedVia)>,
     pub(crate) source_item: Id,
     pub(crate) source_revision: i64,
     pub(crate) started_at_ms: i64,
@@ -283,13 +313,13 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-fn session(connection: &Connection) -> Result<Option<Session>, Error> {
+fn session(connection: &Connection, player: Id) -> Result<Session, Error> {
     Ok(connection
         .query_row(
             "SELECT queue_revision, state_revision, current_entry_id, position_ms,
-                    resume_listen_pid, listener_pid, shuffle, repeat
-             FROM playback_session WHERE id = 1",
-            [],
+                    resume_listen_pid, listener_pid, shuffle, repeat, volume, muted
+             FROM playback_session WHERE player_pid = ?1",
+            [player.as_bytes()],
             |row| {
                 Ok(Session {
                     queue_revision: row.get(0)?,
@@ -300,10 +330,23 @@ fn session(connection: &Connection) -> Result<Option<Session>, Error> {
                     listener: optional_id(row, 5)?,
                     shuffle: row.get(6)?,
                     repeat: parsed(row.get(7)?, Repeat::parse)?,
+                    volume: row.get(8)?,
+                    muted: row.get(9)?,
                 })
             },
         )
-        .optional()?)
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// Makes the player's session, if it has none stored yet.
+fn ensure_session(transaction: &Transaction<'_>, player: Id, now_ms: i64) -> Result<(), Error> {
+    transaction.execute(
+        "INSERT INTO playback_session (player_pid, updated_at_ms) VALUES (?1, ?2)
+         ON CONFLICT (player_pid) DO NOTHING",
+        (player.as_bytes(), now_ms),
+    )?;
+    Ok(())
 }
 
 const STAGED_COLUMNS: &str = "listen_id, listener_pid, actor_session_id, played_on_server_pid,
@@ -312,9 +355,16 @@ const STAGED_COLUMNS: &str = "listen_id, listener_pid, actor_session_id, played_
     track_duration_ms, ms_played, heard_ranges_json, max_position_ms, seek_count, pause_count,
     context_kind, context_ref, shuffle, end_position_ms, end_reason, ended_at_utc_ms,
     checkpoint_at_ms, queue_entry_pid, ended_mono_ms, checkpoint_position_ms, checkpoint_mono_ms,
-    heard_ranges_approximate";
+    heard_ranges_approximate, player_pid, copy_kind, device_kind, via";
 
 fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
+    let device = match (
+        row.get::<_, Option<String>>(35)?,
+        row.get::<_, Option<String>>(36)?,
+    ) {
+        (Some(kind), Some(via)) => Some((DeviceKind::of(&kind), PlayedVia::of(&via))),
+        _ => None,
+    };
     let end_reason: Option<String> = row.get(25)?;
     let ended = match end_reason {
         Some(reason) => Some(Ended {
@@ -332,8 +382,11 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             listener: id(row, 1)?,
             actor_session: row.get(2)?,
             played_on_server: id(row, 3)?,
+            player: id(row, 33)?,
             appearance: id(row, 4)?,
             asset: id(row, 5)?,
+            copy_kind: parsed(row.get(34)?, CopyKind::parse)?,
+            device,
             source_item: id(row, 6)?,
             source_revision: row.get(7)?,
             started_at_ms: row.get(8)?,
@@ -368,21 +421,22 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
 /// a resume would continue.
 fn save_place(
     transaction: &Transaction<'_>,
-    current: Option<i64>,
-    position_ms: i64,
-    resume_listen: Option<Id>,
+    player: Id,
+    (current, position_ms, resume_listen): (Option<i64>, i64, Option<Id>),
     now_ms: i64,
 ) -> Result<(), Error> {
+    ensure_session(transaction, player, now_ms)?;
     transaction.execute(
         "UPDATE playback_session
          SET current_entry_id = ?1, position_ms = ?2, resume_listen_pid = ?3,
              state_revision = state_revision + 1, updated_at_ms = ?4
-         WHERE id = 1",
+         WHERE player_pid = ?5",
         (
             current,
             position_ms,
             resume_listen.as_ref().map(Id::as_bytes),
             now_ms,
+            player.as_bytes(),
         ),
     )?;
     Ok(())
@@ -392,21 +446,22 @@ fn save_place(
 /// this way than a row at a time.
 const INSERT_ROWS: usize = 100;
 
-/// Inserts entries, with their rows and positions.
+/// Inserts entries into the player's queue, with their rows and positions.
 fn insert_entries(
     transaction: &Transaction<'_>,
+    player: Id,
     entries: &[Entry],
     now_ms: i64,
 ) -> Result<(), Error> {
     for batch in entries.chunks(INSERT_ROWS) {
-        let rows = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?)"; batch.len()].join(", ");
+        let rows = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; batch.len()].join(", ");
         let mut insert = transaction.prepare_cached(&format!(
             "INSERT INTO queue_entry
                (id, public_id, appearance_pid, position, shuffle_position, context_kind,
-                context_ref, added_by_session_id, added_at_ms)
+                context_ref, added_by_session_id, added_at_ms, player_pid)
              VALUES {rows}"
         ))?;
-        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(batch.len() * 9);
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(batch.len() * 10);
         for entry in batch {
             values.extend([
                 entry.row.into(),
@@ -418,6 +473,7 @@ fn insert_entries(
                 entry.context_ref.map(|id| id.as_bytes().to_vec()).into(),
                 entry.added_by.into(),
                 now_ms.into(),
+                player.as_bytes().to_vec().into(),
             ]);
         }
         insert.execute(rusqlite::params_from_iter(values))?;
@@ -492,10 +548,10 @@ fn upsert(
                 queue_entry_pid, ms_played, heard_ranges_json, heard_ranges_approximate,
                 max_position_ms, seek_count, pause_count, checkpoint_at_ms,
                 checkpoint_position_ms, checkpoint_mono_ms, end_position_ms, end_reason,
-                ended_at_utc_ms, ended_mono_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'master', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                     ?31, ?32, ?33)
+                ended_at_utc_ms, ended_mono_ms, player_pid, device_kind, via)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
+                     ?33, ?34, ?35, ?36, ?37)
              ON CONFLICT (listen_id) DO UPDATE SET
                ms_played = excluded.ms_played, heard_ranges_json = excluded.heard_ranges_json,
                heard_ranges_approximate =
@@ -515,6 +571,7 @@ fn upsert(
             started.played_on_server.as_bytes(),
             started.appearance.as_bytes(),
             started.asset.as_bytes(),
+            started.copy_kind.as_str(),
             started.source_item.as_bytes(),
             started.source_revision,
             started.started_at_ms,
@@ -544,6 +601,9 @@ fn upsert(
             ended.map(|ended| ended.end_reason.as_str()),
             ended.map(|ended| ended.ended_at_ms),
             ended.and_then(|ended| ended.ended_mono_ms),
+            started.player.as_bytes(),
+            started.device.map(|(kind, _)| kind.as_str()),
+            started.device.map(|(_, via)| via.as_str()),
         ])?;
     if written == 0 {
         return Ok(());
@@ -558,30 +618,43 @@ fn upsert(
 }
 
 impl ServerStore {
-    /// The player's session, made if this database has none yet.
-    pub(crate) fn playback_session(&self) -> Result<Session, Error> {
-        if let Some(found) = self.read(session)? {
-            return Ok(found);
-        }
-        self.transact(|transaction, now_ms, _| {
-            transaction.execute(
-                "INSERT INTO playback_session (id, updated_at_ms) VALUES (1, ?1)
-                 ON CONFLICT (id) DO NOTHING",
-                [now_ms],
-            )?;
-            session(transaction)?.ok_or(Error::Corrupt("a playback session"))
+    /// The player's session, or where one starts if it has none stored.
+    pub(crate) fn playback_session(&self, player: Id) -> Result<Session, Error> {
+        self.read(|connection| session(connection, player))
+    }
+
+    /// Every entry of the player's queue, in queue order.
+    pub(crate) fn queue(&self, player: Id) -> Result<Vec<Entry>, Error> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM queue_entry WHERE player_pid = ?1
+                 ORDER BY position, id"
+            ))?;
+            let rows = statement.query_map([player.as_bytes()], entry)?;
+            Ok(rows.collect::<Result<_, _>>()?)
         })
     }
 
-    /// Every entry of the queue, in queue order.
-    pub(crate) fn queue(&self) -> Result<Vec<Entry>, Error> {
-        self.read(|connection| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM queue_entry ORDER BY position, id"
-            ))?;
-            let rows = statement.query_map([], entry)?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })
+    /// Takes `count` rows for queue entries about to be written, and returns
+    /// the first. Every player's entries are in one table and each keeps its
+    /// own queue in memory, so the rows are given out here, and each once in
+    /// a run.
+    pub(crate) fn reserve_entry_rows(&self, count: usize) -> Result<i64, Error> {
+        let mut next = self
+            .next_entry_row
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stored: i64 =
+            self.read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT coalesce(max(id), 0) FROM queue_entry",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })?;
+        let first = (*next).max(stored.saturating_add(1));
+        *next = first.saturating_add(i64::try_from(count).unwrap_or(i64::MAX));
+        Ok(first)
     }
 
     /// The stored result of a server-local command that was carried out
@@ -594,6 +667,7 @@ impl ServerStore {
     /// but the session's revision, with the session's place.
     pub(crate) fn record_command(
         &self,
+        player: Id,
         command: Command,
         method: &'static str,
         result: String,
@@ -603,10 +677,17 @@ impl ServerStore {
             if receipt(transaction, &command)?.is_some() {
                 return Ok(());
             }
-            if let Some((current, position_ms, resume)) = place {
-                save_place(transaction, current, position_ms, resume, now_ms)?;
+            if let Some(place) = place {
+                save_place(transaction, player, place, now_ms)?;
             }
-            super::move_store::record_player_receipt(transaction, &command, method, &result, now_ms)
+            super::move_store::record_player_receipt(
+                transaction,
+                player,
+                &command,
+                method,
+                &result,
+                now_ms,
+            )
         })
     }
 
@@ -623,7 +704,7 @@ impl ServerStore {
         })
     }
 
-    /// Writes a change to the queue and the player's settings, with the
+    /// Writes a change to a player's queue and its settings, with the
     /// place the player is at after it and the command's receipt, in one
     /// transaction. An edit decided on a queue revision that is not the
     /// queue's now changes nothing and fails with [`Error::StaleQueue`].
@@ -631,6 +712,7 @@ impl ServerStore {
     /// command answers.
     pub(crate) fn write_queue(
         &self,
+        player: Id,
         change: Change,
         answer: impl FnOnce(i64) -> String + Send + 'static,
     ) -> Result<Wrote, Error> {
@@ -640,25 +722,25 @@ impl ServerStore {
             {
                 return Ok(Wrote::Replayed(stored));
             }
-            let current: i64 = transaction.query_row(
-                "SELECT queue_revision FROM playback_session WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )?;
+            let current = session(transaction, player)?.queue_revision;
             if change.expected.is_some_and(|expected| expected != current) {
                 return Err(Error::StaleQueue { current });
             }
+            ensure_session(transaction, player, now_ms)?;
             let write = &change.queue;
             if write.clear || !write.remove.is_empty() {
                 // The session's entry may be among those that go; its
                 // place is saved again below.
                 transaction.execute(
-                    "UPDATE playback_session SET current_entry_id = NULL WHERE id = 1",
-                    [],
+                    "UPDATE playback_session SET current_entry_id = NULL WHERE player_pid = ?1",
+                    [player.as_bytes()],
                 )?;
             }
             if write.clear {
-                transaction.execute("DELETE FROM queue_entry", [])?;
+                transaction.execute(
+                    "DELETE FROM queue_entry WHERE player_pid = ?1",
+                    [player.as_bytes()],
+                )?;
             }
             let mut remove = transaction.prepare("DELETE FROM queue_entry WHERE id = ?1")?;
             for row in &write.remove {
@@ -666,7 +748,10 @@ impl ServerStore {
             }
             drop(remove);
             if write.shuffle == Some(false) {
-                transaction.execute("UPDATE queue_entry SET shuffle_position = NULL", [])?;
+                transaction.execute(
+                    "UPDATE queue_entry SET shuffle_position = NULL WHERE player_pid = ?1",
+                    [player.as_bytes()],
+                )?;
             }
             let mut moved = transaction.prepare(
                 "UPDATE queue_entry SET position = ?2, shuffle_position = ?3 WHERE id = ?1",
@@ -675,42 +760,42 @@ impl ServerStore {
                 moved.execute((row, position, place))?;
             }
             drop(moved);
-            insert_entries(transaction, &write.insert, now_ms)?;
+            insert_entries(transaction, player, &write.insert, now_ms)?;
             if let Some(shuffle) = write.shuffle {
                 transaction.execute(
-                    "UPDATE playback_session SET shuffle = ?1 WHERE id = 1",
-                    [shuffle],
+                    "UPDATE playback_session SET shuffle = ?1 WHERE player_pid = ?2",
+                    (shuffle, player.as_bytes()),
                 )?;
             }
             if let Some(repeat) = change.repeat {
                 transaction.execute(
-                    "UPDATE playback_session SET repeat = ?1 WHERE id = 1",
-                    [repeat.as_str()],
+                    "UPDATE playback_session SET repeat = ?1 WHERE player_pid = ?2",
+                    (repeat.as_str(), player.as_bytes()),
                 )?;
             }
             if let Some(listener) = change.listener {
                 transaction.execute(
-                    "UPDATE playback_session SET listener_pid=?1 WHERE id=1",
-                    [listener.as_bytes()],
+                    "UPDATE playback_session SET listener_pid = ?1 WHERE player_pid = ?2",
+                    (listener.as_bytes(), player.as_bytes()),
                 )?;
             }
             if let Some((volume, muted)) = change.volume {
                 transaction.execute(
-                    "UPDATE playback_session SET volume = ?1, muted = ?2 WHERE id = 1",
-                    (volume, muted),
+                    "UPDATE playback_session SET volume = ?1, muted = ?2 WHERE player_pid = ?3",
+                    (volume, muted, player.as_bytes()),
                 )?;
             }
             let revision = if change.bump { current + 1 } else { current };
             transaction.execute(
-                "UPDATE playback_session SET queue_revision = ?1 WHERE id = 1",
-                [revision],
+                "UPDATE playback_session SET queue_revision = ?1 WHERE player_pid = ?2",
+                (revision, player.as_bytes()),
             )?;
-            let (entry, position_ms, resume) = change.place;
-            save_place(transaction, entry, position_ms, resume, now_ms)?;
+            save_place(transaction, player, change.place, now_ms)?;
             let answer = answer(revision);
             if let Some((command, method)) = &change.command {
                 super::move_store::record_player_receipt(
                     transaction,
+                    player,
                     command,
                     method,
                     &answer,
@@ -729,38 +814,24 @@ impl ServerStore {
     /// resume would continue.
     pub(crate) fn save_place(
         &self,
-        current: Option<i64>,
-        position_ms: i64,
-        resume_listen: Option<Id>,
+        player: Id,
+        place: (Option<i64>, i64, Option<Id>),
     ) -> Result<(), Error> {
-        self.transact(move |transaction, now_ms, _| {
-            save_place(transaction, current, position_ms, resume_listen, now_ms)
-        })
-    }
-
-    /// The player's volume, 0 to 1, and whether it is muted.
-    pub(crate) fn volume(&self) -> Result<(f64, bool), Error> {
-        self.playback_session()?;
-        self.read(|connection| {
-            Ok(connection.query_row(
-                "SELECT volume, muted FROM playback_session WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?)
-        })
+        self.transact(move |transaction, now_ms, _| save_place(transaction, player, place, now_ms))
     }
 
     /// The listener recorded on the player, if any.
-    pub fn playback_listener(&self) -> Result<Option<Id>, Error> {
-        Ok(self.playback_session()?.listener)
+    pub fn playback_listener(&self, player: Id) -> Result<Option<Id>, Error> {
+        Ok(self.playback_session(player)?.listener)
     }
 
     /// Sets the listener on the player.
-    pub fn set_listener(&self, listener: Id) -> Result<(), Error> {
-        self.transact(move |transaction, _, _| {
+    pub fn set_listener(&self, player: Id, listener: Id) -> Result<(), Error> {
+        self.transact(move |transaction, now_ms, _| {
+            ensure_session(transaction, player, now_ms)?;
             transaction.execute(
-                "UPDATE playback_session SET listener_pid = ?1 WHERE id = 1",
-                [listener.as_bytes()],
+                "UPDATE playback_session SET listener_pid = ?1 WHERE player_pid = ?2",
+                (listener.as_bytes(), player.as_bytes()),
             )?;
             Ok(())
         })
@@ -768,13 +839,13 @@ impl ServerStore {
 
     /// The player plays for no listener now, and starts `current` again from
     /// its beginning.
-    pub(crate) fn leave_listener(&self, current: Option<i64>) -> Result<(), Error> {
+    pub(crate) fn leave_listener(&self, player: Id, current: Option<i64>) -> Result<(), Error> {
         self.transact(move |transaction, now_ms, _| {
             transaction.execute(
-                "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
-                [],
+                "UPDATE playback_session SET listener_pid = NULL WHERE player_pid = ?1",
+                [player.as_bytes()],
             )?;
-            save_place(transaction, current, 0, None, now_ms)
+            save_place(transaction, player, (current, 0, None), now_ms)
         })
     }
 
@@ -807,6 +878,7 @@ impl ServerStore {
     /// clock as the open listen was read.
     pub(crate) fn save_listens(
         &self,
+        player: Id,
         listens: Vec<Saved>,
         place: (Option<i64>, i64, Option<Id>),
         mono_ms: i64,
@@ -815,37 +887,41 @@ impl ServerStore {
             for listen in &listens {
                 upsert(transaction, listen, mono_ms, now_ms)?;
             }
-            let (current, position_ms, resume) = place;
-            save_place(transaction, current, position_ms, resume, now_ms)
+            save_place(transaction, player, place, now_ms)
         })
     }
 
-    /// Closes every listen a run that is gone left open, as a crash, where
-    /// and when its own last checkpoint was and with what it had heard,
-    /// and queues each for delivery. The one cut off in the entry the
-    /// player is on becomes the listen a resume continues, from no later
-    /// than where that listen ended. Returns the listens closed. This
-    /// server holds the data directory's lock, so the run that left them is
-    /// gone.
+    /// Closes every listen a run that is gone left open, whichever player's
+    /// it is, as a crash, where and when its own last checkpoint was and
+    /// with what it had heard, and queues each for delivery. One cut off in
+    /// the entry its player is on becomes the listen a resume there
+    /// continues, from no later than where that listen ended. Returns the
+    /// listens closed.
+    ///
+    /// For a server's start, before any player is restored: it holds the
+    /// data directory's lock, so the run that left them is gone, and no
+    /// listen is open in this one.
     pub fn close_crashed_listens(&self) -> Result<Vec<Id>, Error> {
-        self.transact(|transaction, now_ms, _| {
-            let current: Option<[u8; 16]> = transaction
-                .query_row(
-                    "SELECT q.public_id FROM playback_session s
-                     JOIN queue_entry q ON q.id = s.current_entry_id WHERE s.id = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let current = current.map(Id::from_bytes);
+        self.close_crashed(None)
+    }
+
+    /// As [`close_crashed_listens`](Self::close_crashed_listens), for one
+    /// player about to be restored, while others may be playing.
+    pub(crate) fn close_crashed_listens_of(&self, player: Id) -> Result<Vec<Id>, Error> {
+        self.close_crashed(Some(player))
+    }
+
+    fn close_crashed(&self, player: Option<Id>) -> Result<Vec<Id>, Error> {
+        self.transact(move |transaction, now_ms, _| {
             let mut statement = transaction.prepare(&format!(
                 "SELECT {STAGED_COLUMNS} FROM listen_staging
-                 WHERE ended_at_utc_ms IS NULL ORDER BY id"
+                 WHERE ended_at_utc_ms IS NULL AND (?1 IS NULL OR player_pid = ?1) ORDER BY id"
             ))?;
-            let open: Vec<Staged> = statement.query_map([], staged)?.collect::<Result<_, _>>()?;
+            let open: Vec<Staged> = statement
+                .query_map([player.as_ref().map(Id::as_bytes)], staged)?
+                .collect::<Result<_, _>>()?;
             drop(statement);
             let mut closed = Vec::with_capacity(open.len());
-            let mut resume = None;
             for listen in &open {
                 let ended = Ended {
                     end_position_ms: listen.checkpoint_position_ms,
@@ -861,22 +937,25 @@ impl ServerStore {
                     now_ms,
                 )?;
                 closed.push(listen.started.listen_id);
-                if listen.started.entry.is_some() && listen.started.entry == current {
-                    resume = Some((listen.started.listen_id, listen.checkpoint_position_ms));
-                }
-            }
-            // The place can have been saved past the listen's checkpoint,
-            // with a command's receipt: a resume from there would leave what
-            // was heard in between out of the history. It goes back to
-            // where the listen ended, and never forward, so a stop or a seek
-            // back whose own listen was not saved stands.
-            if let Some((resume, checkpoint_ms)) = resume {
+                // The place can have been saved past the listen's checkpoint,
+                // with a command's receipt: a resume from there would leave what
+                // was heard in between out of the history. It goes back to
+                // where the listen ended, and never forward, so a stop or a seek
+                // back whose own listen was not saved stands.
                 transaction.execute(
                     "UPDATE playback_session
                      SET resume_listen_pid = ?1, position_ms = min(position_ms, ?2),
                          updated_at_ms = ?3
-                     WHERE id = 1",
-                    (resume.as_bytes(), checkpoint_ms, now_ms),
+                     WHERE player_pid = ?4
+                       AND current_entry_id = (SELECT id FROM queue_entry
+                                               WHERE player_pid = ?4 AND public_id = ?5)",
+                    (
+                        listen.started.listen_id.as_bytes(),
+                        listen.checkpoint_position_ms,
+                        now_ms,
+                        listen.started.player.as_bytes(),
+                        listen.started.entry.as_ref().map(Id::as_bytes),
+                    ),
                 )?;
             }
             Ok(closed)
@@ -1265,6 +1344,9 @@ mod tests {
 
     const T0: i64 = 1_763_000_000_000;
 
+    /// A server's own player.
+    const PLAYER: Id = Id::from_bytes([0x5e; 16]);
+
     /// Puts `count` entries in place of the queue, as `playback.play` does,
     /// queued by the session in row `added_by`, and returns them with the
     /// command's answer.
@@ -1292,7 +1374,11 @@ mod tests {
             .collect();
         let write = queue
             .replace(
-                queue.fresh(tracks, &template),
+                Queue::fresh(
+                    store.reserve_entry_rows(usize::from(count)).unwrap(),
+                    tracks,
+                    &template,
+                ),
                 Some(0),
                 false,
                 &mut Random::new(&OsEntropy),
@@ -1316,7 +1402,7 @@ mod tests {
             place: (first, 0, None),
         };
         match store
-            .write_queue(change, |revision| revision.to_string())
+            .write_queue(PLAYER, change, |revision| revision.to_string())
             .unwrap()
         {
             Wrote::Done { answer, queue, .. } => (queue.insert, answer),
@@ -1331,7 +1417,6 @@ mod tests {
             Arc::new(crate::testing::CountingEntropy::default()),
         )
         .unwrap();
-        store.playback_session().unwrap();
         let (queue, _) = replace(&store, 0xc5, 1, ContextKind::Artist, None);
         let opened = |listen: u8| Saved {
             started: Started {
@@ -1339,7 +1424,10 @@ mod tests {
                 entry: Some(queue[0].entry_id),
                 listener: Id::from_bytes([0x11; 16]),
                 actor_session: None,
-                played_on_server: Id::from_bytes([0x5e; 16]),
+                played_on_server: PLAYER,
+                player: PLAYER,
+                copy_kind: CopyKind::Master,
+                device: None,
                 appearance: Id::from_bytes([0xa0; 16]),
                 asset: Id::from_bytes([0xa5; 16]),
                 source_item: Id::from_bytes([0x51; 16]),
@@ -1366,12 +1454,12 @@ mod tests {
         };
         let place = (Some(queue[0].row), 0, None);
         store
-            .save_listens(vec![opened(0xd1)], place, 1_000)
+            .save_listens(PLAYER, vec![opened(0xd1)], place, 1_000)
             .unwrap();
         // A second is refused while the first is open.
         assert!(
             store
-                .save_listens(vec![opened(0xd2)], place, 1_000)
+                .save_listens(PLAYER, vec![opened(0xd2)], place, 1_000)
                 .is_err()
         );
         // Once the first is closed, as the next run closes it, it can open.
@@ -1380,7 +1468,7 @@ mod tests {
             [Id::from_bytes([0xd1; 16])]
         );
         store
-            .save_listens(vec![opened(0xd2)], place, 2_000)
+            .save_listens(PLAYER, vec![opened(0xd2)], place, 2_000)
             .unwrap();
         assert_eq!(store.undelivered_listens().unwrap(), 1);
     }
@@ -1397,22 +1485,23 @@ mod tests {
             Arc::new(crate::testing::CountingEntropy::default()),
         )
         .unwrap();
-        store.playback_session().unwrap();
         let (queue, _) = replace(&store, 0xc6, 2, ContextKind::Album, None);
-        store.save_place(Some(queue[1].row), 10_000, None).unwrap();
+        store
+            .save_place(PLAYER, (Some(queue[1].row), 10_000, None))
+            .unwrap();
         let (skipped, open) = (Id::from_bytes([0xd3; 16]), Id::from_bytes([0xd4; 16]));
         let entry = queue[1].entry_id;
         store
             .transact(move |transaction, _, _| {
                 let stage = "INSERT INTO listen_staging (
-                       listen_id, queue_entry_pid, listener_pid, played_on_server_pid,
+                       listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
                        appearance_pid, asset_pid, copy_kind, source_item_pid,
                        source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
                        boot_id, start_reason, start_position_ms, track_duration_ms, ms_played,
                        heard_ranges_json, max_position_ms, context_kind, shuffle,
                        checkpoint_position_ms, checkpoint_at_ms, checkpoint_mono_ms,
                        end_position_ms, end_reason, ended_at_utc_ms, ended_mono_ms)
-                     VALUES (?1, ?2, zeroblob(16), zeroblob(16), x'a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0',
+                     VALUES (?1, ?2, zeroblob(16), zeroblob(16), x'5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e', x'a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0',
                        zeroblob(16), 'master', zeroblob(16), 1, ?3, 'America/New_York', ?4,
                        x'babababababababababababababababa', 'user_pick', 0, ?5, ?6, ?7, ?6,
                        'album', 0, ?8, ?9, NULL, ?10, ?11, ?12, NULL)";
@@ -1507,7 +1596,10 @@ mod tests {
             })
         );
         assert_eq!(closed.heard, left.heard);
-        assert_eq!(store.playback_session().unwrap().resume_listen, Some(open));
+        assert_eq!(
+            store.playback_session(PLAYER).unwrap().resume_listen,
+            Some(open)
+        );
         assert_eq!(store.undelivered_listens().unwrap(), 2);
         // The closed one is as it was.
         assert_eq!(read(skipped), before);
@@ -1520,14 +1612,16 @@ mod tests {
             Arc::new(crate::testing::CountingEntropy::default()),
         )
         .unwrap();
-        store.playback_session().unwrap();
         let (queue, _) = replace(&store, 0xc4, 2, ContextKind::Album, None);
         let started = Started {
             listen_id: Id::from_bytes([0xd1; 16]),
             entry: Some(queue[0].entry_id),
             listener: Id::from_bytes([0x11; 16]),
             actor_session: None,
-            played_on_server: Id::from_bytes([0x5e; 16]),
+            played_on_server: PLAYER,
+            player: PLAYER,
+            copy_kind: CopyKind::Master,
+            device: None,
             appearance: Id::from_bytes([0xa0; 16]),
             asset: Id::from_bytes([0xa5; 16]),
             source_item: Id::from_bytes([0x51; 16]),
@@ -1560,16 +1654,20 @@ mod tests {
                 ended: None,
             };
             let place = (Some(queue[0].row), ms, None);
-            store.save_listens(vec![saved], place, 1_000 + ms).unwrap();
+            store
+                .save_listens(PLAYER, vec![saved], place, 1_000 + ms)
+                .unwrap();
         }
         // The session moved on to the second entry, and saved a place there,
         // before the run died with the first entry's listen open.
-        store.save_place(Some(queue[1].row), 42_000, None).unwrap();
+        store
+            .save_place(PLAYER, (Some(queue[1].row), 42_000, None))
+            .unwrap();
         assert_eq!(store.close_crashed_listens().unwrap(), [started.listen_id]);
         let closed = store.staged_listen(started.listen_id).unwrap().unwrap();
         assert_eq!(closed.heard.ms_played, 5_000);
         assert_eq!(closed.ended.unwrap().end_position_ms, 5_000);
-        let session = store.playback_session().unwrap();
+        let session = store.playback_session(PLAYER).unwrap();
         assert_eq!((session.resume_listen, session.position_ms), (None, 42_000));
     }
 

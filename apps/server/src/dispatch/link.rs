@@ -1432,7 +1432,10 @@ impl Core {
                 ),
             ));
         }
-        if record.played_on_server != peer || record.listen_id != params.idempotency_key {
+        if record.played_on_server != peer
+            || record.played_by() != peer
+            || record.listen_id != params.idempotency_key
+        {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "a satellite reports the listens of its own player, each under its own ID",

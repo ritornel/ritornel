@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ritornel_contract::LinkPlayerEvent;
 use ritornel_contract::{
     ClientKind, ErrorCode, Event, HelloParams, Id, MediaTarget, PlaybackState, PlaybackStatus,
-    PlayerInfo, PlayerSummary, PlayersList, PresenceHello, RpcError,
+    PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -119,6 +119,7 @@ impl Players {
 fn row(
     id: Id,
     name: String,
+    kind: PlayerKind,
     local: bool,
     reachable: bool,
     since_ms: i64,
@@ -126,6 +127,7 @@ fn row(
 ) -> PlayerInfo {
     PlayerInfo {
         player_id: id,
+        kind,
         server_id: id,
         name,
         is_local: local,
@@ -134,6 +136,8 @@ fn row(
         status: state.map(|s| s.status),
         output: state.and_then(|s| s.output.clone()),
         title: state.and_then(|s| s.title.clone()),
+        fixed_volume: false,
+        external_source: None,
     }
 }
 
@@ -473,14 +477,15 @@ impl Core {
 
     pub(super) fn players_list(&self) -> Result<PlayersList, RpcError> {
         let mut players = Vec::new();
-        if let Some(up) = self.uplink() {
+        let uplink = self.uplink();
+        if let Some(up) = &uplink {
             if !up.away() {
                 match up.call("players.list", serde_json::json!({})) {
                     Ok(answer) => {
                         let mut list: PlayersList = serde_json::from_value(answer)
                             .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
                         for p in &mut list.players {
-                            p.is_local = p.server_id == self.server_id;
+                            p.is_local = p.player_id == self.server_id;
                         }
                         return Ok(list);
                     }
@@ -497,6 +502,7 @@ impl Core {
                         row(
                             id,
                             p.name.clone(),
+                            PlayerKind::Satellite,
                             false,
                             p.online.is_some(),
                             p.since_ms,
@@ -506,11 +512,16 @@ impl Core {
             );
         }
         if let Some((_, state)) = &*self.players.local.borrow() {
+            let kind = match uplink {
+                Some(_) => PlayerKind::Satellite,
+                None => PlayerKind::Local,
+            };
             players.insert(
                 0,
                 row(
                     self.server_id,
                     self.name(),
+                    kind,
                     true,
                     true,
                     self.players.started_ms,
@@ -979,6 +990,8 @@ mod tests {
         let problem = OutputProblem {
             since: 1_700_000_000_000,
             detail: "device unplugged".to_owned(),
+            reason: None,
+            source: None,
         };
         core.player_state_changed(&make_state(0, Some(problem.clone())));
         let listed = core.players_list().unwrap().players;

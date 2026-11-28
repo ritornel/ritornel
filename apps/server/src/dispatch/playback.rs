@@ -14,13 +14,13 @@ use ritornel_contract::methods::{
     PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove,
 };
 use ritornel_contract::{
-    ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputMode,
-    OutputProblem, PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent,
-    PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
-    QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
-    QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, ReceiptStatus, Repeat, RpcError,
-    SkipDirection, SourceTracks, SourcesTracksParams, TrackSummary,
+    ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputProblem,
+    PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent, PlaybackJumpParams,
+    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
+    PlaybackStatus, ProgressEvent, QueueAddParams, QueueClearParams, QueueEntry, QueueEvent,
+    QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams,
+    Receipt, ReceiptStatus, Repeat, RpcError, SkipDirection, SourceTracks, SourcesTracksParams,
+    TrackSummary,
 };
 use ritornel_engine::playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
@@ -229,12 +229,14 @@ impl Core {
             repeat: repeat_to(state.repeat),
             output: OutputInfo {
                 name: state.output.0.clone(),
-                mode: OutputMode::Shared,
+                mode: state.output_mode,
                 sample_rate_hz: state.output.1,
                 channels: state.output.2,
                 problem: state.output_failing.as_ref().map(|failing| OutputProblem {
                     since: failing.since_ms,
                     detail: failing.detail.clone(),
+                    reason: failing.reason,
+                    source: failing.source.clone(),
                 }),
             },
             queue_revision: unsigned(state.queue_revision),
@@ -533,7 +535,10 @@ impl Core {
         if self.take_known_listener(stores, &mut player)? {
             return Ok(());
         }
-        stores.server.set_listener(listener).map_err(refused)?;
+        stores
+            .server
+            .set_listener(self.server_id, listener)
+            .map_err(refused)?;
         if let Some(player) = player.as_mut() {
             player.set_listener(listener);
         }
@@ -547,7 +552,11 @@ impl Core {
         stores: &Stores,
         player: &mut Option<Player>,
     ) -> Result<bool, RpcError> {
-        let Some(known) = stores.server.playback_listener().map_err(refused)? else {
+        let Some(known) = stores
+            .server
+            .playback_listener(self.server_id)
+            .map_err(refused)?
+        else {
             return Ok(false);
         };
         self.hub_cache.record_listener(known);

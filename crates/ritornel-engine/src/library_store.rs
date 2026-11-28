@@ -18,6 +18,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::history_store::{OWN_PLAYER, add_player_endpoint};
 use crate::migrate::{self, Migrated};
 use crate::sqlite::{self, Location, Reader, Writer};
 use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
@@ -780,11 +781,12 @@ fn first_rows(write: &Write<'_>, hub_row: i64) -> Result<(), Error> {
             (kind, precedence, rev),
         )?;
     }
-    connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev)
-         VALUES (?1, 'player', ?2, 'player', ?3)",
-        (write.new_id()?.as_bytes(), hub_row, rev),
+    let hub: [u8; 16] = connection.query_row(
+        "SELECT public_id FROM server WHERE id = ?1",
+        [hub_row],
+        |row| row.get(0),
     )?;
+    add_player_endpoint(write, hub_row, Id::from_bytes(hub), OWN_PLAYER)?;
     connection.execute(
         "INSERT INTO history_endpoint (public_id, kind, name, rev)
          VALUES (?1, 'manual', 'corrections', ?2)",

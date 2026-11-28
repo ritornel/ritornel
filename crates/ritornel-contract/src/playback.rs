@@ -107,6 +107,9 @@ pub enum OutputMode {
     /// One stream at the device's rate, shared with other programs; a track
     /// at another rate is resampled.
     Shared,
+    /// The device fetches each track's file and renders it itself, so what
+    /// reaches it is the file's own format.
+    Direct,
 }
 
 /// The output the player renders through.
@@ -131,6 +134,19 @@ pub struct OutputInfo {
     pub problem: Option<OutputProblem>,
 }
 
+/// Why an output cannot be played through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OutputProblemReason {
+    /// The output went away, or stopped taking sound.
+    Lost,
+    /// Something other than Ritornel plays on the device now.
+    TakenOver,
+    /// The device does not answer.
+    Unreachable,
+}
+
 /// What is wrong with the output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -140,6 +156,15 @@ pub struct OutputProblem {
     pub since: i64,
     /// What it said the last time. Display text only.
     pub detail: String,
+    /// Why, where it is one of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<OutputProblemReason>,
+    /// What took the device over, as the device names it. Display text
+    /// only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub source: Option<String>,
 }
 
 /// Repeat. See "Queue and session" in docs/internals/playback.md.
@@ -697,6 +722,47 @@ mod tests {
 
     use super::*;
     use crate::ReceiptStatus;
+
+    #[test]
+    fn an_output_says_how_it_runs_and_why_it_does_not() {
+        for (mode, word) in [
+            (OutputMode::Shared, "shared"),
+            (OutputMode::Direct, "direct"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), json!(word));
+        }
+        let mut problem = OutputProblem {
+            since: 1,
+            detail: "no device is there".to_owned(),
+            reason: None,
+            source: None,
+        };
+        let plain = json!({ "since": 1, "detail": "no device is there" });
+        assert_eq!(serde_json::to_value(&problem).unwrap(), plain);
+        assert_eq!(
+            serde_json::from_value::<OutputProblem>(plain).unwrap(),
+            problem
+        );
+        problem.source = Some("Evening Radio".to_owned());
+        for (reason, word) in [
+            (OutputProblemReason::Lost, "lost"),
+            (OutputProblemReason::TakenOver, "taken_over"),
+            (OutputProblemReason::Unreachable, "unreachable"),
+        ] {
+            problem.reason = Some(reason);
+            let wire = json!({
+                "since": 1,
+                "detail": "no device is there",
+                "reason": word,
+                "source": "Evening Radio",
+            });
+            assert_eq!(serde_json::to_value(&problem).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<OutputProblem>(wire).unwrap(),
+                problem
+            );
+        }
+    }
 
     #[test]
     fn a_source_is_tagged_and_a_context_names_what_it_refers_to_as_ref() {

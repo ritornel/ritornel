@@ -1112,6 +1112,8 @@ mod tests {
         let mut problem = OutputProblem {
             since,
             detail: "no device is there".to_owned(),
+            reason: None,
+            source: None,
         };
         assert_eq!(
             output_trouble("default", &problem, true, &clock),

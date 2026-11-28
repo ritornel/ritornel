@@ -132,6 +132,19 @@ pub struct PlayerSummary {
     pub output: Option<crate::OutputInfo>,
 }
 
+/// What drives a player. It does not depend on which server is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerKind {
+    /// The hub's own player, or that of a server linked to no hub.
+    Local,
+    /// A linked satellite's player.
+    Satellite,
+    /// A network device that a hub drives.
+    External,
+}
+
 /// One place the library can play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -141,6 +154,8 @@ pub struct PlayerInfo {
     pub player_id: Id,
     /// Name of the place as shown to the listener.
     pub name: String,
+    /// What drives it.
+    pub kind: PlayerKind,
     /// The server driving this output.
     pub server_id: Id,
     /// Whether this is the player on the server the client called.
@@ -161,6 +176,16 @@ pub struct PlayerInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub output: Option<crate::OutputInfo>,
+    /// Whether its volume cannot be set. Left out when it can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional))]
+    #[cfg_attr(test, ts(as = "Option<bool>"))]
+    pub fixed_volume: bool,
+    /// What the device plays that Ritornel did not send it, as the device
+    /// names it. Display text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub external_source: Option<String>,
 }
 
 /// The result of `players.list`.
@@ -908,6 +933,50 @@ mod tests {
 
     use super::*;
     use crate::capability;
+
+    #[test]
+    fn a_player_says_what_drives_it_and_leaves_out_what_is_not_so() {
+        let mut player = PlayerInfo {
+            player_id: Id::from_bytes([0xe5; 16]),
+            name: "Kitchen".to_owned(),
+            kind: PlayerKind::External,
+            server_id: Id::from_bytes([0x11; 16]),
+            is_local: false,
+            reachable: true,
+            since_ms: 1,
+            status: None,
+            title: None,
+            output: None,
+            fixed_volume: false,
+            external_source: None,
+        };
+        let mut wire = json!({
+            "playerId": "e5e5e5e5-e5e5-e5e5-e5e5-e5e5e5e5e5e5",
+            "name": "Kitchen",
+            "kind": "external",
+            "serverId": "11111111-1111-1111-1111-111111111111",
+            "isLocal": false,
+            "reachable": true,
+            "sinceMs": 1,
+        });
+        assert_eq!(serde_json::to_value(&player).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<PlayerInfo>(wire.clone()).unwrap(),
+            player
+        );
+        player.fixed_volume = true;
+        player.external_source = Some("Evening Radio".to_owned());
+        wire["fixedVolume"] = json!(true);
+        wire["externalSource"] = json!("Evening Radio");
+        assert_eq!(serde_json::to_value(&player).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<PlayerInfo>(wire).unwrap(), player);
+        for (kind, word) in [
+            (PlayerKind::Local, "local"),
+            (PlayerKind::Satellite, "satellite"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(word));
+        }
+    }
 
     fn public() -> PublicDescriptor {
         PublicDescriptor {

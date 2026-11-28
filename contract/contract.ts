@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 9;
+export const CONTRACT_VERSION = 10;
 
 /** The HTTP routes. Each is a `GET` but `ticket` and `link`, which are `POST`s. */
 export const ROUTES = {
@@ -5572,7 +5572,7 @@ export type OutputInfo = {
 /**
  * How an output runs. See "Audio pipeline" in docs/internals/playback.md.
  */
-export type OutputMode = "shared";
+export type OutputMode = "shared" | "direct";
 
 /**
  * What is wrong with the output.
@@ -5586,7 +5586,21 @@ export type OutputProblem = {
    * What it said the last time. Display text only.
    */
   detail: string,
+  /**
+   * Why, where it is one of these.
+   */
+  reason?: OutputProblemReason,
+  /**
+   * What took the device over, as the device names it. Display text
+   * only.
+   */
+  source?: string,
 };
+
+/**
+ * Why an output cannot be played through.
+ */
+export type OutputProblemReason = "lost" | "taken_over" | "unreachable";
 
 /**
  * What made a tags-and-duration distance, each from 0 to 1.
@@ -6331,7 +6345,7 @@ export type PlayedTrack = {
 /**
  * How the device that made the sound played it.
  */
-export type PlayedVia = "app" | "web" | "cast" | "connect" | "airplay" | "other";
+export type PlayedVia = "app" | "web" | "cast" | "connect" | "airplay" | "upnp" | "other";
 
 /**
  * One place the library can play.
@@ -6345,6 +6359,10 @@ export type PlayerInfo = {
    * Name of the place as shown to the listener.
    */
   name: string,
+  /**
+   * What drives it.
+   */
+  kind: PlayerKind,
   /**
    * The server driving this output.
    */
@@ -6373,7 +6391,21 @@ export type PlayerInfo = {
    * Open output, when known.
    */
   output?: OutputInfo,
+  /**
+   * Whether its volume cannot be set. Left out when it can.
+   */
+  fixedVolume?: boolean,
+  /**
+   * What the device plays that Ritornel did not send it, as the device
+   * names it. Display text only.
+   */
+  externalSource?: string,
 };
+
+/**
+ * What drives a player. It does not depend on which server is asked.
+ */
+export type PlayerKind = "local" | "satellite" | "external";
 
 /**
  * The fields shown for a reachable player.

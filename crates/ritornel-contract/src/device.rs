@@ -2,9 +2,9 @@
 //! the sound came out of, and how that device played it. Each describes the
 //! device that made the sound, never one that controlled it. A source says
 //! what it knows of each and nothing of the rest: no word is unknown or not
-//! said, and `other` is named but outside these. Today Spotify's streams
-//! carry them; Ritornel's own players will carry the same words. See
-//! "Spotify streams" in docs/internals/history.md.
+//! said, and `other` is named but outside these. Spotify's streams carry
+//! them, and so do listens on external players. See "Spotify streams" and
+//! "External players" in docs/internals/history.md.
 
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +121,8 @@ words! {
         Connect => "connect",
         /// AirPlay.
         Airplay => "airplay",
+        /// UPnP AV: a network player told what to fetch and play.
+        Upnp => "upnp",
         /// Another way.
         Other => "other",
     }
@@ -147,6 +149,11 @@ mod tests {
             let word = serde_json::to_value(via).unwrap();
             assert_eq!(serde_json::from_value::<PlayedVia>(word).unwrap(), *via);
         }
+        assert!(PlayedVia::ALL.contains(&PlayedVia::Upnp));
+        assert_eq!(
+            serde_json::to_value(PlayedVia::Upnp).unwrap(),
+            json!("upnp")
+        );
         // A word a newer side added is read as `other`, not refused.
         assert_eq!(
             serde_json::from_value::<Platform>(json!("fuchsia")).unwrap(),

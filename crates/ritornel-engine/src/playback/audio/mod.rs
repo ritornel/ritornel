@@ -37,7 +37,7 @@ pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
 use crate::playback::renderer::{
     End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Progress, RenderError,
-    Renderer, ReplayGain, ran_on,
+    Renderer, ReplayGain, TrackMeta, ran_on,
 };
 
 /// How much audio the ring between the decode thread and the output holds.
@@ -775,7 +775,7 @@ impl AudioRenderer {
                         end,
                     }
                 }
-                began @ Event::Began { .. } => began,
+                other => other,
             };
             self.said.push(event);
         }
@@ -972,6 +972,7 @@ impl Renderer for AudioRenderer {
         &mut self,
         path: &Path,
         facts: FileFacts,
+        _meta: &TrackMeta,
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
@@ -1100,6 +1101,7 @@ impl Renderer for AudioRenderer {
         &mut self,
         path: &Path,
         facts: FileFacts,
+        _meta: &TrackMeta,
         span: u64,
     ) -> Result<Option<Format>, RenderError> {
         self.collect();
@@ -1354,6 +1356,7 @@ impl Renderer for OnDemand {
         &mut self,
         path: &Path,
         facts: FileFacts,
+        meta: &TrackMeta,
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
@@ -1368,7 +1371,7 @@ impl Renderer for OnDemand {
             }
         };
         opened.set_replay_gain(self.gain);
-        opened.load(path, facts, start_ms, span)
+        opened.load(path, facts, meta, start_ms, span)
     }
 
     fn play(&mut self) {
@@ -1443,12 +1446,13 @@ impl Renderer for OnDemand {
         &mut self,
         path: &Path,
         facts: FileFacts,
+        meta: &TrackMeta,
         span: u64,
     ) -> Result<Option<Format>, RenderError> {
         match &mut self.opened {
             Some(opened) => {
                 opened.set_replay_gain(self.gain);
-                opened.queue_next(path, facts, span)
+                opened.queue_next(path, facts, meta, span)
             }
             None => Ok(None),
         }

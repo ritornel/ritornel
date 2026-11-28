@@ -41,7 +41,7 @@ impl Player {
             LinkHandoffParams::Take { movement } => {
                 let command = step(movement, 1, "link.handoff.take")?;
                 if server.stored_result(command)?.is_some() {
-                    match server.taken(command)? {
+                    match server.taken(self.setup.player_id, command)? {
                         Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot) => {
                             HandoffResult::Taken { snapshot }
                         }
@@ -76,6 +76,7 @@ impl Player {
                         HandoffResult::Loaded
                     } else {
                         server.record_command(
+                            self.setup.player_id,
                             probe,
                             "link.handoff.probe",
                             serde_json::to_string(&HandoffResult::NotLoaded)?,
@@ -94,7 +95,7 @@ impl Player {
                     }
                     let request =
                         receipt_request(command, "link.handoff.release", &HandoffResult::Released)?;
-                    if matches!(server.taken(take)?, Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot))
+                    if matches!(server.taken(self.setup.player_id, take)?, Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot))
                     {
                         self.recorder.handoff_end = self.taken_at.take();
                         let done = self.clear_for(request, None, server, EndReason::Stopped)?;
@@ -103,7 +104,7 @@ impl Player {
                         self.receipt(server, request, Vec::new())?;
                     }
                 }
-                server.forget_take(take)?;
+                server.forget_take(self.setup.player_id, take)?;
                 HandoffResult::Released
             }
         };
@@ -226,11 +227,13 @@ impl Player {
             WireRepeat::One => Repeat::One,
         };
         let mut current = None;
+        let first_row = server.reserve_entry_rows(s.entries.len())?;
         let entries = s
             .entries
             .into_iter()
             .zip(1_i64..)
-            .map(|(e, row)| {
+            .map(|(e, nth)| {
+                let row = first_row + nth - 1;
                 if e.entry_id == s.entry_id {
                     current = Some(row);
                 }
@@ -238,7 +241,7 @@ impl Player {
                     row,
                     entry_id: e.entry_id,
                     appearance: e.appearance_id,
-                    position: row * GAP,
+                    position: nth * GAP,
                     shuffle_position: e.shuffle_position,
                     context_ref: e.context.reference,
                     context_kind: match e.context.kind {

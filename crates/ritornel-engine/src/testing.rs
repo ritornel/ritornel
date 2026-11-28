@@ -120,3 +120,32 @@ pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {
         .execute_batch(include_str!("../saved/library/0009.sql"))
         .unwrap();
 }
+
+/// Makes `connection`, an empty database, the saved library at schema 10,
+/// with a listen heard at each of two servers' players.
+pub(crate) fn library_at_schema_ten(connection: &mut rusqlite::Connection) {
+    library_at_schema_nine(connection);
+    crate::migrate::run(
+        connection,
+        &crate::migrate::LIBRARY[..10],
+        &FixedClock::at(1_794_780_000_000),
+    )
+    .unwrap();
+    connection
+        .execute_batch(include_str!("../saved/library/0010.sql"))
+        .unwrap();
+}
+
+/// Holds a table's `device_kind` and `via` to the contract's words, all of
+/// them and no other.
+pub(crate) fn takes_the_contracts_words(sql: &str) {
+    let list = |words: Vec<&str>| format!("IN ('{}')", words.join("', '"));
+    let kinds = ritornel_contract::DeviceKind::ALL;
+    let vias = ritornel_contract::PlayedVia::ALL;
+    for expected in [
+        list(kinds.iter().map(|kind| kind.as_str()).collect()),
+        list(vias.iter().map(|via| via.as_str()).collect()),
+    ] {
+        assert!(sql.contains(&expected), "{expected} in {sql}");
+    }
+}

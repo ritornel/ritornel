@@ -2717,6 +2717,8 @@ mod tests {
             .with_stores(|stores| {
                 let setup = PlayerSetup {
                     server_id: core.server_id(),
+                    player_id: core.server_id(),
+                    device: None,
                     run: Id::from_bytes([0xb0; 16]),
                     clock: Arc::new(SystemClock),
                     timekeeper: Arc::new(ritornel_engine::SystemTimekeeper),
