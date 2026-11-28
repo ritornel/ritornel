@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 use ritornel_domain::layout;
 
 use crate::Error;
-use crate::media::is_folder_image;
+use crate::media::{MAX_PICTURE_BYTES, is_folder_image};
 use crate::platform::{Folder, Kind, entry_missing, met_a_link, refused};
 
 /// The extensions of the files a scan takes to be audio. A file Symphonia
@@ -213,6 +213,11 @@ fn list(
         if is_audio(text) {
             walked.files.push(seen);
         } else if is_folder_image(text) {
+            // One too large to read is no folder image, so that a rescan
+            // finds the images that were recorded.
+            if seen.size > MAX_PICTURE_BYTES as u64 {
+                continue;
+            }
             walked.images.entry(rel.to_owned()).or_default().push(seen);
         } else if layout::kind(text).is_some() && seen.size <= layout::SIDECAR_MAX_BYTES {
             walked.sidecars.push(seen);
@@ -351,15 +356,16 @@ fn plain(rel: &str) -> std::io::Result<(&str, Vec<&str>)> {
 /// look for it now, for what opens it by its path, as the player does: a
 /// plain path, none of whose folders below the root is a link. A link
 /// put in place of a folder since the walk, which the scan would not
-/// follow, is refused. A folder that is not there or may not be read is
-/// not refused here: the open that follows says what it says of it.
+/// follow, is refused, and so is a folder that cannot be opened to see
+/// what it is. Only one that is not there is not refused: the open that
+/// follows says it is missing.
 pub(crate) fn confined(root: &Path, rel: &str) -> bool {
     let Ok((_, dirs)) = plain(rel) else {
         return false;
     };
     match Folder::open_root(root).and_then(|root| root.open_folder(&dirs)) {
         Ok(_) => true,
-        Err(error) => !met_a_link(&error),
+        Err(error) => entry_missing(&error),
     }
 }
 
@@ -878,7 +884,7 @@ mod tests {
 
     #[test]
     fn a_path_is_confined_only_while_no_folder_below_the_root_is_a_link() {
-        use crate::platform::link_file;
+        use crate::platform::{link_file, set_listable};
         let scratch = Scratch::new();
         let root = scratch.path().join("root");
         let outside = scratch.path().join("outside");
@@ -897,6 +903,12 @@ mod tests {
         assert!(!confined(&root, "../outside/Album/01.flac"));
         assert!(!confined(&root, "Artist//Album/01.flac"));
         assert!(!confined(&root, ""));
+        // A folder that cannot be opened to see what it is is not taken for
+        // confined.
+        set_listable(&root.join("Artist"), false);
+        let denied = confined(&root, "Artist/Album/01.flac");
+        set_listable(&root.join("Artist"), true);
+        assert!(!denied);
 
         // A folder replaced by a link to one outside the root, after the
         // walk, is refused, as the scan refuses it.

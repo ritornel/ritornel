@@ -30,7 +30,7 @@
 //! derived from them last, when a write since the last derivation said they
 //! were due (docs/internals/corrections.md, "Disc layouts").
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -58,6 +58,10 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
+    /// The most that is held of what was read of files that may have moved,
+    /// in bytes, about. One read past it is held by its path and audio hash
+    /// alone, and read again when its step is recorded.
+    pub staged_bytes: usize,
     /// A fail point for crash tests: the scan stops with
     /// [`Error::FailPoint`] straight after the library commit of this
     /// step, before the step's checkpoint is saved.
@@ -69,6 +73,7 @@ impl Default for ScanSettings {
         Self {
             batch_files: 500,
             threads: std::thread::available_parallelism().map_or(4, usize::from),
+            staged_bytes: 64 << 20,
             fail_after_step: None,
         }
     }
@@ -114,6 +119,133 @@ enum Phase {
     Done,
 }
 
+/// A file at a new path with the audio of an item it may have moved from.
+#[derive(Debug)]
+struct Arrival {
+    seen: Seen,
+    /// The hash of its audio.
+    audio: String,
+    /// What was read of it, unless too much was held already
+    /// ([`ScanSettings::staged_bytes`]).
+    payload: Option<Payload>,
+}
+
+/// Files that are settled together, since what becomes of one depends on
+/// the others: those with the same audio, and those that take the place of
+/// one another's items. A group is recorded in one transaction, so that a
+/// scan cut off and taken up again finds each group whole or not at all,
+/// and settles it the same.
+#[derive(Debug, Default)]
+struct Group {
+    /// Files at new paths, each with the item that moved to it.
+    arrived: Vec<(Arrival, Option<i64>)>,
+    /// Files at known paths that hold other audio: the item at the path,
+    /// what was read, and the item that moved there.
+    replaced: Vec<(i64, Payload, Option<i64>)>,
+    /// Whether a file of it is no longer what was read of it. None of it is
+    /// recorded, and the next scan reads it.
+    stale: bool,
+}
+
+impl Group {
+    fn files(&self) -> usize {
+        self.arrived.len() + self.replaced.len()
+    }
+
+    /// The items that moved.
+    fn moved(&self) -> HashSet<i64> {
+        let arrived = self.arrived.iter().filter_map(|(_, item)| *item);
+        let replaced = self.replaced.iter().filter_map(|(_, _, item)| *item);
+        arrived.chain(replaced).collect()
+    }
+
+    /// Whether a file of it at a known path is no move, and is left to be
+    /// judged as replaced audio.
+    fn judged(&self) -> bool {
+        let moved = self.moved();
+        self.replaced
+            .iter()
+            .any(|(here, _, item)| item.is_none() && !moved.contains(here))
+    }
+
+    /// What to record of it, with the files left to be judged, counted.
+    fn record(self, counted: &mut ScanSummary) -> (Vec<RecordOp>, Vec<(i64, Payload)>) {
+        let moved = self.moved();
+        let (mut ops, mut left) = (Vec::with_capacity(self.files()), Vec::new());
+        counted.moved += moved.len() as u64;
+        let mut place = |item: Option<i64>, payload: Payload| match item {
+            Some(item) => RecordOp::Move { item, payload },
+            None => {
+                counted.new += 1;
+                RecordOp::New(payload)
+            }
+        };
+        for (arrival, item) in self.arrived {
+            ops.extend(arrival.payload.map(|payload| place(item, payload)));
+        }
+        for (here, payload, item) in self.replaced {
+            match item {
+                None if !moved.contains(&here) => left.push((here, payload)),
+                _ => ops.push(place(item, payload)),
+            }
+            if item.is_some() && !moved.contains(&here) {
+                ops.push(RecordOp::Displace(here));
+            }
+        }
+        counted.retired += (ops.iter())
+            .filter(|op| matches!(op, RecordOp::Displace(_)))
+            .count() as u64;
+        (ops, left)
+    }
+}
+
+/// The sets of a disjoint-set forest over audio hashes.
+#[derive(Default)]
+struct Linked {
+    index: HashMap<String, usize>,
+    parent: Vec<usize>,
+}
+
+impl Linked {
+    /// The set `hash` is in, named by one of its members.
+    fn set(&mut self, hash: &str) -> usize {
+        let next = self.parent.len();
+        let mut at = *self.index.entry(hash.to_owned()).or_insert(next);
+        if at == next {
+            self.parent.push(next);
+        }
+        while let Some(&above) = self.parent.get(at).filter(|above| **above != at) {
+            let over = self.parent.get(above).copied().unwrap_or(above);
+            if let Some(parent) = self.parent.get_mut(at) {
+                *parent = over;
+            }
+            at = over;
+        }
+        at
+    }
+
+    /// Puts the two hashes in one set.
+    fn link(&mut self, one: &str, other: &str) {
+        let (one, other) = (self.set(one), self.set(other));
+        if let Some(parent) = self.parent.get_mut(one) {
+            *parent = other;
+        }
+    }
+}
+
+/// About how much memory a payload holds.
+fn weight(payload: &Payload) -> usize {
+    let tags: usize = (payload.tags.iter())
+        .map(|tag| 128 + tag.key.len() + tag.values.iter().map(String::len).sum::<usize>())
+        .sum();
+    512 + payload.path.len() + tags + 256 * (payload.pictures.len() + payload.folder_images.len())
+}
+
+/// The audio hash of what was read.
+fn audio_of(payload: &Payload) -> Option<&str> {
+    payload.audio.as_ref().map(|audio| audio.hash.as_str())
+}
+
 /// One scan job in progress.
 #[derive(Debug)]
 pub struct ScanRun {
@@ -129,8 +261,8 @@ pub struct ScanRun {
     known: HashMap<String, Known>,
     /// Items a file may have moved from, by audio hash: those whose path
     /// the walk did not find, and those whose path now holds other audio.
-    /// A file at a new path is matched as it is read, and one at a known
-    /// path once every file is read ([`ScanRun::settle_moves`]).
+    /// Files with that audio, at known paths or new ones, are matched with
+    /// them once every file is read ([`ScanRun::settle`]).
     gone_by_audio: HashMap<String, Vec<i64>>,
     gone: Vec<i64>,
     /// The files to read, and how far the reading has got.
@@ -143,10 +275,16 @@ pub struct ScanRun {
     replaced: Vec<(i64, Payload)>,
     /// Files at new paths with the audio of an item a file may have moved
     /// from, held until every file is read: each is then a move, or new.
-    arrived: Vec<Payload>,
-    /// How many files at new paths were recorded as new items, by audio
-    /// hash: a copy among them makes a move to another copy unclear.
-    new_by_audio: HashMap<String, usize>,
+    arrived: Vec<Arrival>,
+    /// How much is held of those files.
+    staged: usize,
+    /// Whether every file is read and the moves are settled.
+    settled: bool,
+    /// The groups to record, and how many the next step records.
+    moves: VecDeque<Group>,
+    moving: usize,
+    /// The groups with a file left to be judged, recorded as it is.
+    judged: Vec<Group>,
     /// The sidecars the library has for this source, by path.
     known_sidecars: HashMap<String, KnownSidecar>,
     /// The sidecar files to read: new, or changed since they were read.
@@ -208,6 +346,48 @@ fn read_batch(
     }
     payloads.sort_by_key(|(index, _)| *index);
     Some(payloads.into_iter().map(|(_, payload)| payload).collect())
+}
+
+/// Reads again what is not held of the files in `groups`. A group one of
+/// whose files can no longer be read, or holds other audio, is stale, and
+/// the file is named in `failed`. It returns `false` if it was asked to
+/// stop.
+fn fill(
+    root: &Path,
+    groups: &mut [&mut Group],
+    images: &HashMap<String, Vec<FolderImage>>,
+    settings: ScanSettings,
+    stop: &AtomicBool,
+    failed: &mut Vec<(String, &'static str, String)>,
+) -> bool {
+    let files: Vec<Seen> = (groups.iter())
+        .flat_map(|group| &group.arrived)
+        .filter(|(arrival, _)| arrival.payload.is_none())
+        .map(|(arrival, _)| arrival.seen.clone())
+        .collect();
+    if files.is_empty() {
+        return true;
+    }
+    let Some(read) = read_batch(root, &files, images, settings.threads, stop, &mut |_| {}) else {
+        return false;
+    };
+    let mut read = read.into_iter();
+    for group in groups {
+        for (arrival, _) in &mut group.arrived {
+            if arrival.payload.is_some() {
+                continue;
+            }
+            let payload =
+                (read.next()).filter(|payload| audio_of(payload) == Some(arrival.audio.as_str()));
+            if payload.is_none() {
+                group.stale = true;
+                let detail = r#"{"reason":"the file changed while it was scanned"}"#;
+                failed.push((arrival.seen.path.clone(), "skipped", detail.to_owned()));
+            }
+            arrival.payload = payload;
+        }
+    }
+    true
 }
 
 impl ScanRun {
@@ -302,7 +482,11 @@ impl ScanRun {
             images: HashMap::new(),
             replaced: Vec::new(),
             arrived: Vec::new(),
-            new_by_audio: HashMap::new(),
+            staged: 0,
+            settled: false,
+            moves: VecDeque::new(),
+            moving: 0,
+            judged: Vec::new(),
             known_sidecars: HashMap::new(),
             sidecar_queue: Vec::new(),
             sidecar_ops: Vec::new(),
@@ -381,6 +565,45 @@ impl ScanRun {
                     return Ok(false);
                 };
                 self.batch = batch;
+            }
+            Phase::Moves => {
+                if !std::mem::replace(&mut self.settled, true) {
+                    self.settle();
+                }
+                let (limit, mut files) = (self.settings.batch_files.max(1), 0);
+                self.moving = (self.moves.iter())
+                    .take_while(|group| {
+                        let first = files == 0;
+                        files += group.files();
+                        first || files <= limit
+                    })
+                    .count();
+                let mut groups: Vec<&mut Group> = self.moves.iter_mut().take(self.moving).collect();
+                let read = fill(
+                    &self.root,
+                    &mut groups,
+                    &self.images,
+                    self.settings,
+                    stop,
+                    &mut self.failed,
+                );
+                if !read {
+                    return Ok(false);
+                }
+            }
+            Phase::Replaced => {
+                let mut groups: Vec<&mut Group> = self.judged.iter_mut().collect();
+                let read = fill(
+                    &self.root,
+                    &mut groups,
+                    &self.images,
+                    self.settings,
+                    stop,
+                    &mut self.failed,
+                );
+                if !read {
+                    return Ok(false);
+                }
             }
             Phase::Sidecars => self.read_sidecars(stop),
             _ => {}
@@ -461,8 +684,15 @@ impl ScanRun {
             Phase::Walk => self.sort_walk(library)?,
             Phase::Read => self.record(library)?,
             Phase::Moves => {
-                self.phase = Phase::Missing;
-                let ops = self.settle_moves();
+                let mut ops = Vec::new();
+                for group in self.moves.drain(..self.moving) {
+                    if !group.stale {
+                        ops.extend(group.record(&mut self.summary).0);
+                    }
+                }
+                if self.moves.is_empty() {
+                    self.phase = Phase::Missing;
+                }
                 if !ops.is_empty() {
                     self.verify_root()?;
                     let request = self.next_step();
@@ -630,8 +860,7 @@ impl ScanRun {
         }
         self.gone.sort_unstable();
         // Known paths are read first, so that by the time a new path is
-        // recorded, every item whose path now holds other audio is known.
-        // Files at known paths are matched once all are read.
+        // placed, every item whose path now holds other audio is known.
         let known = &self.known;
         self.queue
             .sort_by_key(|file| !known.contains_key(&file.path));
@@ -753,107 +982,128 @@ impl ScanRun {
         self.committed()
     }
 
-    /// Records a file at a path the library has no live item at. One with
+    /// Places a file at a path the library has no live item at. One with
     /// the audio of an item whose path is gone, or now holds other audio,
     /// may be that item's file, moved: it waits until every file is read
-    /// ([`settle_moves`](Self::settle_moves)), since only then is it known
-    /// whether it is the one file with that audio. Any other is a new item.
+    /// ([`settle`](Self::settle)), since only then is it known whether it is
+    /// the one file with that audio. Any other is a new item.
     fn place(&mut self, payload: Payload, counted: &mut ScanSummary, ops: &mut Vec<RecordOp>) {
-        let audio = payload.audio.as_ref().map(|audio| audio.hash.clone());
-        if audio
-            .as_ref()
-            .is_some_and(|hash| self.gone_by_audio.contains_key(hash))
-        {
-            self.arrived.push(payload);
+        let audio = audio_of(&payload)
+            .filter(|audio| self.gone_by_audio.contains_key(*audio))
+            .map(str::to_owned);
+        let Some(audio) = audio else {
+            counted.new += 1;
+            ops.push(RecordOp::New(payload));
             return;
+        };
+        let weight = weight(&payload);
+        let seen = Seen {
+            path: payload.path.clone(),
+            size: payload.size,
+            mtime_ms: payload.mtime_ms,
+        };
+        let held = self.staged + weight <= self.settings.staged_bytes;
+        if held {
+            self.staged += weight;
         }
-        if let Some(hash) = audio {
-            *self.new_by_audio.entry(hash).or_default() += 1;
-        }
-        counted.new += 1;
-        ops.push(RecordOp::New(payload));
+        self.arrived.push(Arrival {
+            seen,
+            audio,
+            payload: held.then_some(payload),
+        });
     }
 
     /// Settles, once every file has been read, the files that may hold a
     /// gone item's audio: those at new paths with it, and those at known
     /// paths that now hold other audio. An item whose path is gone, or holds
-    /// other audio, moved to a file only where that file is the one file
-    /// this scan read with its audio, and no other gone item has it too.
-    /// Where two files have it, a copy as much as a move, neither takes
-    /// the item's corrections and listening history: both are new, and the
-    /// item is left as it was found, missing if its path is gone. Files
-    /// that swapped paths, or moved round a ring, each take another's
-    /// place, and an item another's file moved onto, whose own file this
-    /// scan found nowhere, is retired with everything it has, as when a
-    /// different song takes a path. A file at a path whose item moved away
-    /// is a new item. The rest at known paths are judged as replaced audio.
-    fn settle_moves(&mut self) -> Vec<RecordOp> {
+    /// other audio, moved to a file only where that file is the one such
+    /// file with its audio, and no other gone item has it too. Where two
+    /// files have it, a copy as much as a move, neither takes the item's
+    /// corrections and listening history: one at a new path is new, one at a
+    /// known path is judged as replaced audio, and the item is left as it
+    /// was found, missing if its path is gone. Files that swapped paths, or
+    /// moved round a ring, each take another's place, and an item another's
+    /// file moved onto, whose own file this scan found nowhere, is retired
+    /// with everything it has, as when a different song takes a path. A file
+    /// at a path whose item moved away is a new item.
+    ///
+    /// What becomes of a file depends on the others with its audio, and, at
+    /// a known path, on those with the audio of the item there. Files so
+    /// linked are one [`Group`].
+    fn settle(&mut self) {
         let replaced = std::mem::take(&mut self.replaced);
         let arrived = std::mem::take(&mut self.arrived);
-        let audio = |payload: &Payload| payload.audio.as_ref().map(|audio| audio.hash.clone());
-        let mut holders = std::mem::take(&mut self.new_by_audio);
-        for payload in replaced.iter().map(|(_, payload)| payload).chain(&arrived) {
-            if let Some(hash) = audio(payload) {
-                *holders.entry(hash).or_default() += 1;
+        let (mut linked, mut holders) = (Linked::default(), HashMap::<String, usize>::new());
+        // Audio that cannot be read is never held as replaced.
+        let audio = |payload: &Payload| audio_of(payload).unwrap_or_default().to_owned();
+        for (_, payload) in &replaced {
+            let hash = audio(payload);
+            if let Some(had) = self
+                .known
+                .get(&payload.path)
+                .and_then(|known| known.audio.as_ref())
+            {
+                linked.link(&hash, had);
             }
+            *holders.entry(hash).or_default() += 1;
         }
-        let moved_to = |payload: &Payload| -> Option<i64> {
-            let hash = audio(payload).filter(|hash| holders.get(hash) == Some(&1))?;
-            match self.gone_by_audio.get(&hash)?.as_slice() {
-                [item] => Some(*item),
+        for arrival in &arrived {
+            *holders.entry(arrival.audio.clone()).or_default() += 1;
+        }
+        let moved_to = |hash: &str| -> Option<i64> {
+            match self.gone_by_audio.get(hash)?.as_slice() {
+                [item] if holders.get(hash) == Some(&1) => Some(*item),
                 _ => None,
             }
         };
-        let found: Vec<Option<i64>> = replaced
-            .iter()
-            .map(|(_, payload)| moved_to(payload))
-            .collect();
-        let found_arrived: Vec<Option<i64>> = arrived.iter().map(moved_to).collect();
-        let moved: HashSet<i64> = found
-            .iter()
-            .chain(&found_arrived)
-            .flatten()
-            .copied()
-            .collect();
-        let mut ops: Vec<RecordOp> = replaced
-            .iter()
-            .zip(&found)
-            .filter(|((here, _), item)| item.is_some() && !moved.contains(here))
-            .map(|((here, _), _)| RecordOp::Displace(*here))
-            .collect();
-        self.summary.retired += ops.len() as u64;
-        self.summary.moved += moved.len() as u64;
-        self.gone.retain(|gone| !moved.contains(gone));
-        for (payload, item) in arrived.into_iter().zip(found_arrived) {
-            match item {
-                Some(item) => ops.push(RecordOp::Move { item, payload }),
-                None => {
-                    self.summary.new += 1;
-                    ops.push(RecordOp::New(payload));
-                }
+        let (mut groups, mut at) = (Vec::<Group>::new(), HashMap::<usize, usize>::new());
+        let mut group = |groups: &mut Vec<Group>, hash: &str| -> usize {
+            *at.entry(linked.set(hash)).or_insert_with(|| {
+                groups.push(Group::default());
+                groups.len() - 1
+            })
+        };
+        for arrival in arrived {
+            let (item, index) = (moved_to(&arrival.audio), group(&mut groups, &arrival.audio));
+            if let Some(group) = groups.get_mut(index) {
+                group.arrived.push((arrival, item));
             }
         }
-        for ((here, payload), item) in replaced.into_iter().zip(found) {
-            match item {
-                Some(item) => ops.push(RecordOp::Move { item, payload }),
-                None if moved.contains(&here) => {
-                    self.summary.new += 1;
-                    ops.push(RecordOp::New(payload));
-                }
-                None => self.replaced.push((here, payload)),
+        for (here, payload) in replaced {
+            let hash = audio(&payload);
+            let (item, index) = (moved_to(&hash), group(&mut groups, &hash));
+            if let Some(group) = groups.get_mut(index) {
+                group.replaced.push((here, payload, item));
             }
         }
-        ops
+        for group in groups {
+            let moved = group.moved();
+            self.gone.retain(|gone| !moved.contains(gone));
+            if group.judged() {
+                self.judged.push(group);
+            } else {
+                self.moves.push_back(group);
+            }
+        }
     }
 
     /// Settles the files whose audio changed at a path the library knew.
     /// The new audio is resolved as if it were a new file: if it lands on
     /// the recording the item has, the item is kept, and if not, the item
-    /// is retired and a new one takes the path.
+    /// is retired and a new one takes the path. The rest of each one's group
+    /// is recorded with it: were a copy beside it recorded first, a scan
+    /// cut off between the two would find it the only file with its audio.
     fn judge_replaced(&mut self, library: &LibraryStore) -> Result<(), Error> {
         self.phase = Phase::Sidecars;
         self.label = Some("reading rip logs and CUE sheets".to_owned());
-        let replaced = std::mem::take(&mut self.replaced);
+        let (mut ops, mut replaced) = (Vec::new(), Vec::new());
+        for group in std::mem::take(&mut self.judged) {
+            if !group.stale {
+                let (with, left) = group.record(&mut self.summary);
+                ops.extend(with);
+                replaced.extend(left);
+            }
+        }
         if replaced.is_empty() {
             return Ok(());
         }
@@ -874,7 +1124,6 @@ impl ScanRun {
             });
         }
         let kept = judge_replacements(&model, &replacements, &Policy::current());
-        let mut ops = Vec::with_capacity(replaced.len());
         for ((item, payload), kept) in replaced.into_iter().zip(kept) {
             if kept {
                 self.summary.changed += 1;
