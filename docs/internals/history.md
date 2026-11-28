@@ -41,7 +41,7 @@ Local calendar fields (`local_date` as `YYYYMMDD`, `month_day` as `MMDD`, `local
 
 - **Listens (`zone_of`):** Prefer a recognized non-UTC IANA zone captured on the listen (`ZoneBasis::Captured`). If the captured zone is missing, unknown, or UTC, look up the listener's most specific covering `listener_zone_period` (`assumed_zone`, `ZoneBasis::Assumed`). If no period matches, fall back to a captured UTC zone (`ZoneBasis::Captured`), or leave local date unset (`ZoneBasis::None`).
 - **Imports (`import_time`):** Use `assumed_zone` from `listener_zone_period` (`ZoneBasis::Assumed`), or leave local date unset (`ZoneBasis::None`) if no period covers the timestamp.
-- Clients manage periods via `history.zones` and `history.setZones` (which rederives plays in the same write). Periods may overlap, and of those that hold at an instant, the one that began last is used. `set_zone_periods` refuses a zone the database does not know, a period that ends before or as it begins, and two periods that begin and end at the same times, since neither would be the more particular; a refused set writes nothing.
+- Clients manage periods via `history.zones` and `history.setZones` (which rederives plays in the same write). Periods may overlap, and of those that hold at an instant, the one that began last is used. `set_zone_periods` refuses a zone the database does not know, a period that ends before or as it begins, and two periods that begin and end at the same times, since neither would be the more particular; a refused set writes nothing. The last is checked after the command's receipt is looked for, so a command taken before it was refused still answers from its receipt.
 
 ## Incremental updates and rebuilds
 
