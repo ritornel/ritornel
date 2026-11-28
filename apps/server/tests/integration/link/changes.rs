@@ -151,16 +151,37 @@ async fn forwards(desk_client: &Client) {
     }
 }
 
-/// What the satellite `desk` signs to renew the token `held` at `hub`, as
-/// the attempt `attempt`.
-fn proof(scratch: &Scratch, hub: Id, desk: Id, held: &str, attempt: Id) -> String {
+/// The key the satellite holds.
+fn desk_signer(scratch: &Scratch) -> ritornel_engine::Signer {
     let seed: [u8; 32] = server_db(scratch, "desk")
         .query_row("SELECT signing_key FROM server_identity", [], |row| {
             row.get(0)
         })
         .unwrap();
+    ritornel_engine::Signer::from_seed(seed)
+}
+
+/// What the satellite `desk` sends to join with `invite`.
+fn request_of_desk(scratch: &Scratch, invite: &InviteLink, desk: Id) -> LinkRequest {
+    let signer = desk_signer(scratch);
+    LinkRequest {
+        name: "desk".to_owned(),
+        public_key: hex::encode(&signer.public_key()),
+        proof: hex::encode(&signer.sign(&link_request_proof(
+            invite.hub,
+            desk,
+            CONTRACT_VERSION,
+            &invite.secret,
+        ))),
+        ..request(invite, desk, 0)
+    }
+}
+
+/// What the satellite `desk` signs to renew the token `held` at `hub`, as
+/// the attempt `attempt`.
+fn proof(scratch: &Scratch, hub: Id, desk: Id, held: &str, attempt: Id) -> String {
     let hash = ritornel_engine::SessionToken::new(held).hash();
-    let signer = ritornel_engine::Signer::from_seed(seed);
+    let signer = desk_signer(scratch);
     hex::encode(&signer.sign(&link_renew_proof(hub, desk, &hash, attempt)))
 }
 
@@ -577,26 +598,8 @@ async fn a_join_whose_answer_is_lost_leaves_the_link_there_was() {
         let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
         let held = token(&scratch);
         // The satellite's join, whose answer goes nowhere.
-        let seed: [u8; 32] = server_db(&scratch, "desk")
-            .query_row("SELECT signing_key FROM server_identity", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
         let parsed = InviteLink::parse(&invite(&hub, &hub_client).await).unwrap();
-        let signer = ritornel_engine::Signer::from_seed(seed);
-        let asked = LinkRequest {
-            secret: hex::encode(&parsed.secret),
-            server_id: desk.server_id(),
-            name: "desk".to_owned(),
-            public_key: hex::encode(&signer.public_key()),
-            proof: hex::encode(&signer.sign(&link_request_proof(
-                parsed.hub,
-                desk.server_id(),
-                CONTRACT_VERSION,
-                &parsed.secret,
-            ))),
-            contract_version: CONTRACT_VERSION,
-        };
+        let asked = request_of_desk(&scratch, &parsed, desk.server_id());
         assert_eq!(post(&hub, &asked).await.0, 200);
         assert_eq!(active(&scratch), 2);
         assert!(takes(&hub, &held).await);
@@ -758,6 +761,7 @@ async fn an_exposed_token_the_database_could_not_revoke_is_revoked_later() {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
         drop(desk_client);
+        let desk_id = desk.server_id();
         desk.stop().await.unwrap();
         let held = token(&scratch);
         revoking(&scratch, false);
@@ -770,14 +774,27 @@ async fn an_exposed_token_the_database_could_not_revoke_is_revoked_later() {
         assert!(!takes(&hub, &held).await);
         assert_eq!(status(&hub_client).await.satellites.len(), 0);
         assert_eq!(active(&scratch), 1);
+        // A satellite is not greeted while it waits, though the token it joined
+        // again with is the only one.
+        let parsed = InviteLink::parse(&invite(&hub, &hub_client).await).unwrap();
+        let again = request_of_desk(&scratch, &parsed, desk_id);
+        let (status_code, granted) = post(&hub, &again).await;
+        assert_eq!(status_code, 200, "{granted}");
+        let granted: serde_json::Value = serde_json::from_str(&granted).unwrap();
+        let new = granted["token"].as_str().unwrap();
+        let socket = linked_socket(&hub, &Credential::new(new)).await;
+        let refused = socket.hello(&hello()).await.unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Internal), "{refused}");
         // The stop tries again, so the next run does not take it.
         revoking(&scratch, true);
         drop(hub_client);
         let port = hub.endpoint().port();
+        drop(socket);
         hub.stop().await.unwrap();
-        assert_eq!(active(&scratch), 0);
+        assert_eq!(active(&scratch), 1);
         let hub = restart_hub(&scratch, port).await;
         assert!(!takes(&hub, &held).await);
+        greeted(&hub, new).await;
     })
     .await;
 }
@@ -1058,12 +1075,18 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
             (route::LINK, None),
             (route::WS, Some("ticket")),
             (art.as_str(), Some("token")),
+            // On a route that takes neither, and where nothing is asked for.
+            (route::HEALTH, Some("token")),
+            (route::DESCRIPTOR, Some("ticket")),
+            (route::AUDIO, Some("other=1&token")),
+            (route::LINK, Some("ticket")),
         ] {
             present(&hub_client, desk.server_id()).await;
             let held = token(&scratch);
             let credential = Credential::new(&held);
             let mut socket = greeted(&hub, &held).await;
-            let status_code = if path == route::LINK {
+            let joins = path == route::LINK && in_query.is_none();
+            let status_code = if joins {
                 // A join is refused as ever, with the invite it names.
                 let link = invite(&hub, &hub_client).await;
                 let parsed = InviteLink::parse(&link).unwrap();
@@ -1094,7 +1117,7 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
                     .unwrap()
                     .status
             };
-            let expected = if path == route::LINK { 409 } else { 401 };
+            let expected = if joins { 409 } else { 401 };
             assert_eq!(status_code, expected, "{path}");
             // As the refusal comes, the token opens nothing over TLS either,
             // and what it had open is closed.
@@ -1284,6 +1307,94 @@ async fn a_link_token_seen_in_plain_http_is_in_no_log() {
         }
         assert!(!logged().contains(&held));
         assert_eq!(active(&scratch), 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_again_after_unlinking_here_ends_the_old_link_at_the_hub() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, _desk, desk_client) = linked(&scratch).await;
+        let held = token(&scratch);
+        unlink(&desk_client, None).await.unwrap();
+        // The hub was not told.
+        assert!(takes(&hub, &held).await);
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        assert!(!takes(&hub, &held).await);
+        assert_eq!(active(&scratch), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_does_not_replace_a_link_made_while_its_hub_answered() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let hub = start(&scratch, "hub").await;
+        let hub_client = client(&scratch, "hub", &hub).await;
+        hub_client.create_library(key()).await.unwrap();
+        let desk = start(&scratch, "desk").await;
+        let desk_client = client(&scratch, "desk", &desk).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        // A join through a relay that goes silent with the hub's grant held
+        // back: what holds is the answer to the request before it.
+        let relay = Relay::to(&scratch, "hub", &hub).await;
+        let slow = hub_client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![relay.address.to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .link;
+        *relay.holds_after.lock().unwrap() = Some(br#""proof":""#);
+        let joining = {
+            let caller = client(&scratch, "desk", &desk).await;
+            tokio::spawn(async move { join(&caller, &slow).await })
+        };
+        while active(&scratch) < 2 {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Meanwhile the link there is rotates.
+        rotate(&desk_client, key()).await.unwrap();
+        let now = token(&scratch);
+        relay.hold(false);
+        let refused = joining.await.unwrap().unwrap_err();
+        assert_eq!(
+            reason(&refused).as_deref(),
+            Some("link_changed"),
+            "{refused}"
+        );
+        assert_eq!(token(&scratch), now);
+        assert!(takes(&hub, &now).await);
+        forwards(&desk_client).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_unlink_sent_many_times_at_once_is_answered_each_time() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (_hub, _hub_client, desk, _desk_client) = linked_player(&scratch).await;
+        let command = key();
+        let mut callers = Vec::new();
+        for _ in 0..8 {
+            callers.push(client(&scratch, "desk", &desk).await);
+        }
+        let sent = callers
+            .into_iter()
+            .map(|caller| tokio::spawn(async move { unlink_as(&caller, command, None).await }));
+        for answer in sent.collect::<Vec<_>>() {
+            let answer = answer.await.unwrap().unwrap();
+            assert_eq!(answer.role, ServerRole::Unassigned);
+        }
     })
     .await;
 }

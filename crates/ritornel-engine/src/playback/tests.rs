@@ -847,6 +847,36 @@ fn a_stop_whose_listen_was_not_saved_stands_after_a_crash() {
 }
 
 #[test]
+fn a_listen_not_saved_as_the_player_left_its_library_goes_to_no_other() {
+    let (theirs, other) = (id(0x71), id(0x72));
+    let due = |rig: &Rig, library| {
+        let now = rig.clock.now_ms();
+        let (due, next) = rig.server.due_deliveries(library, now, 100).unwrap();
+        (due.len(), next)
+    };
+    for saved_once in [false, true] {
+        let mut rig = Rig::new();
+        if !saved_once {
+            rig.break_writes("BEFORE INSERT ON listen_staging");
+        }
+        rig.play(0);
+        rig.pass(20_000);
+        if saved_once {
+            // Saved as it began, and not as it closes.
+            rig.break_writes("BEFORE UPDATE ON listen_staging");
+        }
+        rig.player.leave_library(&rig.server, Some(theirs)).unwrap();
+        assert!(rig.player.save_failing().is_some());
+        rig.heal();
+        // The save that works, once the player has left, marks it.
+        rig.pass(1_000);
+        assert_eq!(rig.player.save_failing(), None);
+        assert_eq!(due(&rig, other), (0, None));
+        assert_eq!(due(&rig, theirs), (1, None));
+    }
+}
+
+#[test]
 fn a_clean_shutdown_closes_the_listen_as_shutdown_and_a_resume_continues_it() {
     let mut rig = Rig::new();
     rig.play(0);

@@ -290,10 +290,10 @@ fn reason(error: &RpcError) -> Option<&str> {
 
 /// Revokes the link sessions `unfinished` in `server`, and leaves in it those
 /// it could not.
-fn revoke_all(unfinished: &mut Vec<Id>, server: &ritornel_engine::ServerStore) {
-    unfinished.retain(|session| {
-        server.revoke_link_session(*session).inspect_err(|error| {
-            error!(%error, %session, "a link session that ended could not be revoked in server.db: it is tried again");
+fn revoke_all(unfinished: &mut Vec<Peer>, server: &ritornel_engine::ServerStore) {
+    unfinished.retain(|peer| {
+        server.revoke_link_session(peer.session).inspect_err(|error| {
+            error!(%error, satellite = %peer.server, "a link session that ended could not be revoked in server.db: it is tried again");
         }).is_err()
     });
 }
@@ -655,7 +655,8 @@ impl Core {
                 "that is not a link from `ritornelctl link invite`",
             )
         })?;
-        match stores.server.hub_link().map_err(internal)? {
+        let before = stores.server.hub_link().map_err(internal)?;
+        match &before {
             None if lock(&self.this).role == ServerRole::Unassigned => {}
             Some(held) if held.hub == invite.hub && held.hub_public_key == invite.key => {}
             Some(held) if held.hub == invite.hub => {
@@ -729,9 +730,24 @@ impl Core {
             token: SessionToken::new(granted.token),
             linked_at_ms: self.clock.now_ms(),
         };
-        let again = {
+        {
             let _changing = lock(&self.own_link);
-            let again = self.uplink().is_some();
+            // Carried out by another call meanwhile.
+            if carried_out(stores, command)? {
+                return self.link_status(stores);
+            }
+            // The link this join set out from. One made, replaced or ended
+            // while the hub answered is newer than what it granted.
+            let token = |link: &Option<HubLink>| link.as_ref().map(|link| link.token.hash());
+            if token(&stores.server.hub_link().map_err(internal)?) != token(&before) {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "this server's link changed while it was joining: join again if it is still \
+                     to be",
+                )
+                .with_detail("reason", "link_changed"));
+            }
+            let again = before.is_some();
             // Checked again as it is written: the library the hub holds is
             // known only now, and this server may have been unlinked, or
             // linked elsewhere, meanwhile.
@@ -764,14 +780,8 @@ impl Core {
                 }
                 linked
             } else {
-                // Nothing here is of this hub's library yet.
-                self.forget_hub_library();
-                self.change_library(stores, || {
-                    let linked = link_up()?;
-                    if linked {
-                        self.follow_hub(link.clone(), name, runtime);
-                    }
-                    Ok(linked)
+                self.take_library(stores, link_up, || {
+                    self.follow_hub(link.clone(), name, runtime);
                 })?
             };
             if !linked {
@@ -779,15 +789,13 @@ impl Core {
             }
             let mut this = lock(&self.this);
             self.changed(&mut this);
-            again
-        };
-        // The hub ends what it issued before once the new token is used. The
-        // presence this server keeps there does so too, should this fail.
-        if again
-            && let Some(uplink) = self.uplink()
+        }
+        // The hub ends what it issued before, if anything, once the new token
+        // is used: this server's presence there does so too, should this fail.
+        if let Some(uplink) = self.uplink()
             && let Err(error) = uplink.confirm_token()
         {
-            warn!(error = %error.message, "the hub has not yet ended the link there was before");
+            warn!(error = %error.message, "the hub has not yet seen the new link used");
         }
         // Listens that were refused, or waited, go to the hub now.
         if let Err(error) = stores
@@ -840,51 +848,50 @@ impl Core {
             id: params.idempotency_key,
             fingerprint: fingerprint::<LinkUnlink>(params)?,
         };
-        if carried_out(stores, command)? {
-            return self.link_status(stores);
+        // The receipt and the role are read with the link held still, so that
+        // the command sent twice at once is carried out once and answered
+        // twice.
+        let changing = lock(&self.own_link);
+        if !carried_out(stores, command)? {
+            let role = lock(&self.this).role;
+            if role == ServerRole::Satellite {
+                self.leave_hub(stores, params.server_id, command)?;
+            } else if let Some(satellite) = params.server_id {
+                self.unlink_satellite(stores, satellite, command)?;
+            } else if role == ServerRole::Hub {
+                return Err(
+                    RpcError::new(ErrorCode::Invalid, "name the satellite to unlink")
+                        .with_detail("field", "serverId"),
+                );
+            } else {
+                return Err(not_linked());
+            }
         }
-        if lock(&self.this).role == ServerRole::Satellite {
-            self.leave_hub(stores, params.server_id, command)?;
-        } else if let Some(satellite) = params.server_id {
-            self.unlink_satellite(stores, satellite, command)?;
-        } else if lock(&self.this).role == ServerRole::Hub {
-            return Err(
-                RpcError::new(ErrorCode::Invalid, "name the satellite to unlink")
-                    .with_detail("field", "serverId"),
-            );
-        } else {
-            return Err(not_linked());
-        }
+        drop(changing);
         self.link_status(stores)
     }
 
-    /// On a satellite, ends its link to its hub, which is `named` if one is.
+    /// On a satellite, ends its link to its hub, which is `named` if one is,
+    /// with `own_link` held.
     fn leave_hub(
         &self,
         stores: &Stores,
         named: Option<Id>,
         command: Command,
     ) -> Result<(), RpcError> {
-        let _changing = lock(&self.own_link);
-        if let Some(named) = named
-            && stores
-                .server
-                .hub_link()
-                .map_err(internal)?
-                .is_some_and(|held| held.hub != named)
-        {
+        let Some(held) = stores.server.hub_link().map_err(internal)? else {
+            return Err(not_linked());
+        };
+        if named.is_some_and(|named| named != held.hub) {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
                 "this server is not linked to that one",
             ));
         }
-        if stores.server.hub_link().map_err(internal)?.is_none() {
-            return Err(not_linked());
-        }
         // The player lets go of the hub's library before the link is removed,
         // so that each listen it was recording is marked as that library's
         // with the rest.
-        let left = self.change_library(stores, || {
+        let left = self.leave_library(stores, held.library_id, || {
             let Some(identity) = stores
                 .server
                 .unlink_from_hub(command)
@@ -964,7 +971,7 @@ impl Core {
             // Here first: whatever becomes of the write, the token opens
             // nothing more on this run.
             self.end_link_sessions(&[peer.session]);
-            unfinished.push(peer.session);
+            unfinished.push(peer);
             if let Some(stores) = stores.as_ref() {
                 revoke_all(&mut unfinished, &stores.server);
             }
@@ -984,7 +991,10 @@ impl Core {
 
     /// Holds the link sessions still while they are changed, once what could
     /// not be revoked before has been tried again.
-    fn linking(&self, server: &ritornel_engine::ServerStore) -> std::sync::MutexGuard<'_, Vec<Id>> {
+    fn linking(
+        &self,
+        server: &ritornel_engine::ServerStore,
+    ) -> std::sync::MutexGuard<'_, Vec<Peer>> {
         let mut unfinished = lock(&self.linking);
         revoke_all(&mut unfinished, server);
         unfinished
@@ -1192,16 +1202,23 @@ impl Core {
 
     /// On a hub, the satellite of this link session has used it, so it keeps
     /// its token: those issued to it before end. It changes nothing for any
-    /// other session, and reads only memory while a satellite holds one.
+    /// other session, and reads only memory while a satellite holds one and nothing is left to
+    /// revoke.
     pub(super) fn link_confirm(&self, stores: &Stores, session: &Session) -> Result<(), RpcError> {
         let (Some(peer), Some(used)) = (session.peer(), session.public_id()) else {
             return Ok(());
         };
-        if self.link_sessions.of(peer) < 2 {
+        let unfinished = self.linking(&stores.server);
+        let pending = unfinished.iter().any(|ended| ended.server == peer);
+        if self.link_sessions.of(peer) < 2 && !pending {
             return Ok(());
         }
-        let _linking = self.linking(&stores.server);
         self.still_linked(peer, used)?;
+        if pending {
+            return Err(internal(
+                "a token of this satellite's that came in the open is not yet revoked",
+            ));
+        }
         let revoked = stores.server.confirm_link_session(used).map_err(internal)?;
         self.end_link_sessions(&revoked);
         if !revoked.is_empty() {

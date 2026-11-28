@@ -225,7 +225,7 @@ pub(crate) struct Core {
     /// `link_sessions` agree: a join's key checks, invite redemption and
     /// publication, a renewal, and a revocation. It holds the sessions ended
     /// here whose revocation `server.db` has not taken yet.
-    linking: Mutex<Vec<Id>>,
+    linking: Mutex<Vec<crate::link::Peer>>,
     /// Held while this server's own link to a hub changes, so that
     /// `server.db` and `uplink` agree. Never held while waiting on the hub:
     /// a satellite is unlinked whether or not its hub answers.

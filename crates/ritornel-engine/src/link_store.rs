@@ -103,7 +103,13 @@ impl ServerStore {
             let identity =
                 read_identity(transaction)?.ok_or(Error::Corrupt("a server with no identity"))?;
             match (identity.role, read_hub_link(transaction)?) {
-                (crate::Role::Unassigned, None) => {}
+                // Whoever the player played for is not this library's.
+                (crate::Role::Unassigned, None) => {
+                    transaction.execute(
+                        "UPDATE playback_session SET listener_pid = NULL WHERE id = 1",
+                        [],
+                    )?;
+                }
                 (crate::Role::Satellite, Some(held)) if held.is_of(&link) => {}
                 _ => {
                     return Err(Error::Invalid(
@@ -539,6 +545,20 @@ fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Err
          SELECT ?1 || hex(listen_id), json_quote(?2) FROM listen_staging WHERE true
          ON CONFLICT (key) DO NOTHING",
         (LISTEN_LIBRARY, library.to_string()),
+    )?;
+    Ok(())
+}
+
+/// Marks the listen `listen`, if it is not marked yet, as one for `library`.
+pub(crate) fn mark_listen(
+    transaction: &Transaction<'_>,
+    listen: Id,
+    library: Id,
+) -> Result<(), Error> {
+    transaction.execute(
+        "INSERT INTO server_setting (key, value_json) VALUES (?1 || hex(?2), json_quote(?3))
+         ON CONFLICT (key) DO NOTHING",
+        (LISTEN_LIBRARY, listen.as_bytes(), library.to_string()),
     )?;
     Ok(())
 }

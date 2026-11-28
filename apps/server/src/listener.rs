@@ -467,10 +467,14 @@ async fn require_credential(
     let exposed: Vec<Peer> = if secure {
         Vec::new()
     } else {
-        let in_query = [socket_ticket(&request), media_token(&request)]
+        let in_query = request
+            .uri()
+            .query()
             .into_iter()
-            .flatten()
-            .filter_map(|token| core.authenticate(&SessionToken::new(token)));
+            .flat_map(|query| query.split('&'))
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(name, _)| [TICKET_PARAM, MEDIA_TOKEN_PARAM].contains(name))
+            .filter_map(|(_, token)| core.authenticate(&SessionToken::new(token)));
         authenticated
             .into_iter()
             .chain(in_query)
@@ -487,7 +491,7 @@ async fn require_credential(
         })
         .await;
         // A join is refused where it is read, with the invite it names.
-        if request.uri().path() != route::LINK {
+        if !(request.method() == Method::POST && request.uri().path() == route::LINK) {
             return unauthorized();
         }
     }

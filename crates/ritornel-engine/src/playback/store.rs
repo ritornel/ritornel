@@ -8,7 +8,7 @@ use ritornel_domain::history::{ContextKind, EndReason, StartReason};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::jobs::receipt;
-use crate::link_store::LISTEN_LIBRARY;
+use crate::link_store::{LISTEN_LIBRARY, mark_listen};
 use crate::playback::queue::{QueueWrite, Repeat};
 use crate::{Command, Error, Id, ServerStore};
 
@@ -135,6 +135,9 @@ pub(crate) struct Started {
     pub(crate) context_kind: ContextKind,
     pub(crate) context_ref: Option<Id>,
     pub(crate) shuffle: bool,
+    /// The library it is marked as heard from, once the player has left it
+    /// (`link_store::LISTEN_LIBRARY`), and not yet when it was staged.
+    pub(crate) library: Option<Id>,
 }
 
 /// What a listen has heard so far: what each checkpoint saves.
@@ -333,6 +336,7 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             context_kind: parsed(row.get(21)?, ContextKind::parse)?,
             context_ref: optional_id(row, 22)?,
             shuffle: row.get(23)?,
+            library: None,
         },
         heard: Heard {
             ms_played: row.get(16)?,
@@ -530,9 +534,15 @@ fn upsert(
             ended.map(|ended| ended.ended_at_ms),
             ended.and_then(|ended| ended.ended_mono_ms),
         ])?;
+    if written == 0 {
+        return Ok(());
+    }
+    if let Some(library) = started.library {
+        mark_listen(transaction, started.listen_id, library)?;
+    }
     match ended {
-        Some(_) if written > 0 => deliver(transaction, started.listen_id, now_ms),
-        _ => Ok(()),
+        Some(_) => deliver(transaction, started.listen_id, now_ms),
+        None => Ok(()),
     }
 }
 
@@ -1312,6 +1322,7 @@ mod tests {
                 context_kind: ContextKind::Artist,
                 context_ref: None,
                 shuffle: false,
+                library: None,
             },
             heard: Heard {
                 ranges_json: "[]".to_owned(),
@@ -1499,6 +1510,7 @@ mod tests {
             context_kind: ContextKind::Album,
             context_ref: None,
             shuffle: false,
+            library: None,
         };
         // Saved as it opened, and again five seconds in: the second save
         // says what the first did, and more.

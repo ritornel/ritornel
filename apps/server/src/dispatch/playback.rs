@@ -504,11 +504,7 @@ impl Core {
         if has_library {
             return Ok(());
         }
-        if let Some(listener) = stores.server.playback_listener().map_err(refused)? {
-            self.hub_cache.record_listener(listener);
-            if let Some(player) = lock(&self.player).as_mut() {
-                player.set_listener(listener);
-            }
+        if self.take_known_listener(stores, &mut lock(&self.player))? {
             return Ok(());
         }
         let Some(uplink) = self.uplink() else {
@@ -527,11 +523,7 @@ impl Core {
         if !self.follows(&uplink) {
             return Ok(());
         }
-        if let Some(existing) = stores.server.playback_listener().map_err(refused)? {
-            self.hub_cache.record_listener(existing);
-            if let Some(player) = player.as_mut() {
-                player.set_listener(existing);
-            }
+        if self.take_known_listener(stores, &mut player)? {
             return Ok(());
         }
         stores.server.set_listener(listener).map_err(refused)?;
@@ -539,6 +531,23 @@ impl Core {
             player.set_listener(listener);
         }
         Ok(())
+    }
+
+    /// Gives the player, held, the listener `server.db` keeps for it, if it
+    /// keeps one. Whether it did.
+    fn take_known_listener(
+        &self,
+        stores: &Stores,
+        player: &mut Option<Player>,
+    ) -> Result<bool, RpcError> {
+        let Some(known) = stores.server.playback_listener().map_err(refused)? else {
+            return Ok(false);
+        };
+        self.hub_cache.record_listener(known);
+        if let Some(player) = player {
+            player.set_listener(known);
+        }
+        Ok(true)
     }
 
     /// On a satellite, validates track appearances against the hub before
@@ -563,25 +572,58 @@ impl Core {
         Ok(true)
     }
 
-    /// Changes which library this server's player plays from, with `change`:
-    /// the player stops, for no listener, and is held until it is done, so
-    /// that nothing plays from either meanwhile. Its queue stays.
-    pub(super) fn change_library<T>(
+    /// Leaves the hub's library `library`, with `unlink`: the player stops, for
+    /// no listener, and is held until it is done, so that nothing plays
+    /// meanwhile. Its queue stays.
+    pub(super) fn leave_library<T>(
         &self,
         stores: &Stores,
-        change: impl FnOnce() -> Result<T, RpcError>,
+        library: Id,
+        unlink: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let mut held = lock(&self.player);
-        let events = match held.as_mut() {
-            Some(player) => player.leave_library(&stores.server).map_err(refused)?,
-            None => Vec::new(),
-        };
-        let changed = change();
-        if let Some(player) = held.as_ref() {
+        let mut player = lock(&self.player);
+        self.stop_player(stores, &mut player, Some(library))?;
+        unlink()
+    }
+
+    /// Takes up a hub's library, if `link` links this server to it, and then
+    /// follows the hub with `follow`: the player is held meanwhile, and what
+    /// was here of another library is let go. Whether it did. Nothing is
+    /// touched for a link that is refused.
+    pub(super) fn take_library(
+        &self,
+        stores: &Stores,
+        link: impl FnOnce() -> Result<bool, RpcError>,
+        follow: impl FnOnce(),
+    ) -> Result<bool, RpcError> {
+        let mut player = lock(&self.player);
+        if !link()? {
+            return Ok(false);
+        }
+        // The link is made, whatever becomes of this.
+        if let Err(error) = self.stop_player(stores, &mut player, None) {
+            error!(error = %error.message, "the player could not be stopped as its library changed");
+        }
+        self.forget_hub_library();
+        follow();
+        Ok(true)
+    }
+
+    /// Stops the player, held, for no listener, as it leaves `library`.
+    fn stop_player(
+        &self,
+        stores: &Stores,
+        player: &mut Option<Player>,
+        library: Option<Id>,
+    ) -> Result<(), RpcError> {
+        if let Some(player) = player {
+            let events = player
+                .leave_library(&stores.server, library)
+                .map_err(refused)?;
             self.note_sounding(player);
             self.publish_player(events, Some(player.state()));
         }
-        changed
+        Ok(())
     }
 
     /// Lets go of what is kept here of a hub's library: the masters pulled,
