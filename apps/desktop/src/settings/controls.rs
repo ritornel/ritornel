@@ -148,21 +148,26 @@ pub(crate) fn label_value(label: impl Into<SharedString>, value: impl Into<Share
 }
 
 /// A label and its value at the right, in the value's status's colour, and
-/// after the working arc while it is being done.
+/// after the working arc while it is being done. A value longer than the
+/// room beside the label wraps under itself, rather than running out of
+/// the box.
 pub(crate) fn label_status(
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
     status: Status,
 ) -> Div {
-    row().child(div().flex_1().child(label.into())).child(
+    row().child(div().flex_none().child(label.into())).child(
         div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
+            .justify_end()
             .gap(px(6.))
             .text_color(status.text())
             .text_right()
             .when(status == Status::Working, |value| value.child(working()))
-            .child(value.into()),
+            .child(div().min_w_0().child(value.into())),
     )
 }
 

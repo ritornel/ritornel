@@ -116,6 +116,13 @@ pub(crate) struct Model {
     pub zones: Zones,
     zones_read: u64,
     pub status: Option<ServerStatus>,
+    /// Count the reads of the picture folders, the account and the status,
+    /// and the changes made to them here since: a read that answers after
+    /// a newer read or change has landed is dropped, so it cannot undo a
+    /// switch just turned.
+    pictures_read: u64,
+    lastfm_read: u64,
+    status_read: u64,
     /// The data directory, as this app looks in it.
     pub data_dir: Option<PathBuf>,
     pub signing_in: SigningIn,
@@ -283,6 +290,8 @@ impl Model {
             LinkEvent::Connected(_) => {
                 model.scans.clear();
                 model.busy.clear();
+                // What went wrong was the last session's.
+                model.problems.clear();
                 model.zones = Zones::Loading;
                 model.chosen = None;
                 model.adding = None;
@@ -316,6 +325,9 @@ impl Model {
             zones: Zones::Loading,
             zones_read: 0,
             status: None,
+            pictures_read: 0,
+            lastfm_read: 0,
+            status_read: 0,
             data_dir,
             signing_in: SigningIn::Idle,
             busy: HashMap::new(),
@@ -427,10 +439,13 @@ impl Model {
     }
 
     pub(crate) fn read_pictures(&mut self, cx: &mut Context<Self>) {
+        self.pictures_read += 1;
+        let asked = self.pictures_read;
         self.reading(
             cx,
             |net| ask::<ArtistsPictureFolders>(&net, NoParams {}),
-            |model, found, _| match found {
+            move |model, found, _| match found {
+                _ if asked != model.pictures_read => {}
                 Ok(pictures) => model.pictures = Some(pictures),
                 Err(error) if no_library(&error) => {
                     model.pictures = Some(PictureFolders {
@@ -452,10 +467,13 @@ impl Model {
         }
         self.problems.remove(&Group::Account);
         cx.notify();
+        self.lastfm_read += 1;
+        let asked = self.lastfm_read;
         self.reading(
             cx,
             |net| ask::<LastfmStatusCall>(&net, NoParams {}),
-            |model, found, _| match found {
+            move |model, found, _| match found {
+                _ if asked != model.lastfm_read => {}
                 Ok(status) => model.lastfm = Some(status),
                 Err(error) => {
                     model.problems.insert(Group::Account, trouble(&error));
@@ -506,16 +524,40 @@ impl Model {
     }
 
     pub(crate) fn read_status(&mut self, cx: &mut Context<Self>) {
+        self.status_read += 1;
+        let asked = self.status_read;
         self.reading(
             cx,
             |net| ask::<StatusCall>(&net, NoParams {}),
             // The About section says what it has.
-            |model, found, _| {
-                if let Ok(status) = found {
+            move |model, found, _| {
+                if let Ok(status) = found
+                    && asked == model.status_read
+                {
                     model.status = Some(status);
                 }
             },
         );
+    }
+
+    /// The account as a change made here left it: no read before it lands after.
+    fn took_lastfm(&mut self, status: LastfmStatus) {
+        self.lastfm_read += 1;
+        self.lastfm = Some(status);
+    }
+
+    /// The picture folders as a change made here left them.
+    fn took_pictures(&mut self, pictures: PictureFolders) {
+        self.pictures_read += 1;
+        self.pictures = Some(pictures);
+    }
+
+    /// Changes the status as a change made here left it.
+    fn took_status(&mut self, change: impl FnOnce(&mut ServerStatus)) {
+        self.status_read += 1;
+        if let Some(status) = &mut self.status {
+            change(status);
+        }
     }
 
     fn heard_job(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -755,11 +797,7 @@ impl Model {
                 };
                 Ok(ask::<LibrarySetWatching>(&net, params).await?)
             },
-            |model, set, _| {
-                if let Some(status) = &mut model.status {
-                    status.watch = Some(set.watch);
-                }
-            },
+            |model, set, _| model.took_status(|status| status.watch = Some(set.watch)),
         )
         .detach();
     }
@@ -778,9 +816,7 @@ impl Model {
                 Ok(ask::<RecordDismiss>(&net, params).await?)
             },
             |model, dismissed, _| {
-                if let Some(status) = &mut model.status {
-                    status.record = Some(dismissed.record);
-                }
+                model.took_status(|status| status.record = Some(dismissed.record));
             },
         )
         .detach();
@@ -863,7 +899,7 @@ impl Model {
                 }
                 Ok(ask::<ArtistsPictureFolders>(&net, NoParams {}).await?)
             },
-            |model, pictures, _| model.pictures = Some(pictures),
+            |model, pictures, _| model.took_pictures(pictures),
         )
         .detach();
     }
@@ -959,7 +995,7 @@ impl Model {
                 ask::<LastfmSignOut>(&net, params).await?;
                 Ok(ask::<LastfmStatusCall>(&net, NoParams {}).await?)
             },
-            |model, status, _| model.lastfm = Some(status),
+            |model, status, _| model.took_lastfm(status),
         )
         .detach();
     }
@@ -977,7 +1013,7 @@ impl Model {
                 ask::<LastfmSetScrobbling>(&net, params).await?;
                 Ok(ask::<LastfmStatusCall>(&net, NoParams {}).await?)
             },
-            |model, status, _| model.lastfm = Some(status),
+            |model, status, _| model.took_lastfm(status),
         )
         .detach();
     }
@@ -996,7 +1032,7 @@ impl Model {
                 ask::<LastfmSync>(&net, params).await?;
                 Ok(ask::<LastfmStatusCall>(&net, NoParams {}).await?)
             },
-            |model, status, _| model.lastfm = Some(status),
+            |model, status, _| model.took_lastfm(status),
         )
         .detach();
     }
@@ -1330,7 +1366,7 @@ mod tests {
             JobState, JobTarget, LastfmStatus, LibraryCreated, LibraryStatus, Notification,
             Receipt, ReceiptStatus, Request, Response, RpcError, ScanStarted, ServerInfo,
             ServerRole, ServerStatus, ServersEvent, Source, SourceAdded, SourceKind, Versions,
-            ZonePeriod, ZonePeriods, ZonesSet,
+            WatchStatus, WatchingParams, WatchingSet, ZonePeriod, ZonePeriods, ZonesSet,
         };
         use serde_json::{Value, json};
         use tokio::sync::{mpsc, watch};
@@ -1380,6 +1416,10 @@ mod tests {
             sent_zones: Vec<Vec<ZonePeriod>>,
             hold_zones: Option<Gate>,
             hold_set_zones: Option<Gate>,
+            /// Holds `server.status`'s answer, as it was when asked.
+            hold_status: Option<Gate>,
+            /// Whether the folders are watched, once set.
+            watching: Option<bool>,
         }
 
         #[derive(Clone)]
@@ -1445,6 +1485,23 @@ mod tests {
                 }
             }
 
+            fn watch(on: bool) -> WatchStatus {
+                WatchStatus {
+                    on,
+                    enabled: true,
+                    off: None,
+                    folders: Vec::new(),
+                }
+            }
+
+            /// What `server.status` answers now.
+            fn status_now(state: &ServerState) -> Result<Value, RpcError> {
+                let mut status = Self::status(state.has_library);
+                status.watch = state.watching.map(Self::watch);
+                serde_json::to_value(status)
+                    .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))
+            }
+
             fn connect(&self, role: ServerRole) -> (Arc<Net>, mpsc::UnboundedReceiver<Event>) {
                 let (send, mut calls) = mpsc::channel::<String>(64);
                 let (answers, receive) = mpsc::channel::<String>(64);
@@ -1486,11 +1543,22 @@ mod tests {
             }
 
             async fn handle(&self, request: &Request) -> (Result<Value, RpcError>, Option<Event>) {
-                let (zones_gate, set_zones_gate) = {
+                let (zones_gate, set_zones_gate, status_gate) = {
                     let mut state = self.lock();
                     *state.calls.entry(request.method.clone()).or_default() += 1;
-                    (state.hold_zones.clone(), state.hold_set_zones.clone())
+                    (
+                        state.hold_zones.clone(),
+                        state.hold_set_zones.clone(),
+                        state.hold_status.clone(),
+                    )
                 };
+                if request.method == "server.status"
+                    && let Some(gate) = status_gate
+                {
+                    let said = Self::status_now(&self.lock());
+                    gate.wait().await;
+                    return (said, None);
+                }
                 if request.method == "history.zones"
                     && let Some(gate) = zones_gate
                 {
@@ -1521,7 +1589,27 @@ mod tests {
                     value.map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))
                 };
                 let outcome = match request.method.as_str() {
-                    "server.status" => ok(serde_json::to_value(Self::status(state.has_library))),
+                    "server.status" => Self::status_now(&state),
+                    "library.setWatching" => {
+                        let params = request
+                            .params
+                            .clone()
+                            .and_then(|raw| serde_json::from_value::<WatchingParams>(raw).ok());
+                        match params {
+                            Some(params) => {
+                                state.watching = Some(params.on);
+                                ok(serde_json::to_value(WatchingSet {
+                                    receipt: Receipt {
+                                        command_id: params.idempotency_key,
+                                        status: ReceiptStatus::Done,
+                                        revision: None,
+                                    },
+                                    watch: Self::watch(params.on),
+                                }))
+                            }
+                            None => Err(RpcError::new(ErrorCode::Invalid, "missing params")),
+                        }
+                    }
                     "sources.list" => {
                         if !state.has_library {
                             Err(no_lib())
@@ -2136,6 +2224,60 @@ mod tests {
                 model.read_with(cx, |m, _| m.zones.clone()),
                 Zones::Failed("Studio Mac does not answer".to_owned())
             );
+        }
+        #[gpui::test]
+        fn a_status_read_that_answers_late_cannot_undo_a_newer_switch(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            cx.executor().allow_parking();
+            let fake = FakeServer::new(true);
+            fake.lock().watching = Some(false);
+            let (net, events) = fake.connect(ServerRole::Hub);
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            let watching = |cx: &mut gpui::TestAppContext| {
+                model.read_with(cx, |model, _| {
+                    Some(model.status.as_ref()?.watch.as_ref()?.on)
+                })
+            };
+            wait_until(cx, "read the status", |cx| watching(cx) == Some(false));
+
+            // A read asked before the switch is turned answers after it.
+            let gate = Gate::hold();
+            fake.lock().hold_status = Some(gate.clone());
+            model.update(cx, |model, cx| model.read_status(cx));
+            wait_until(cx, "asked for the status", |_| gate.reached() == 1);
+            model.update(cx, |model, cx| model.set_watching(true, cx));
+            wait_until(cx, "turned watching on", |cx| {
+                watching(cx) == Some(true)
+                    && model.read_with(cx, |model, _| !model.is_busy(Busy::Watching))
+            });
+            gate.release();
+            wait_until(cx, "had every call answered", |_| {
+                fake.unanswered.load(Ordering::SeqCst) == 0
+            });
+            assert_eq!(watching(cx), Some(true), "the late read is dropped");
+        }
+
+        #[gpui::test]
+        fn what_went_wrong_in_one_session_is_not_said_in_the_next(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let fake = FakeServer::new(true);
+            let (net, events) = fake.connect(ServerRole::Hub);
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            model.update(cx, |model, _| {
+                model
+                    .problems
+                    .insert(Group::Pictures, "The folder could not be read.".to_owned());
+            });
+            let (net, events) = fake.connect(ServerRole::Hub);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            model.read_with(cx, |model, _| {
+                assert!(!model.problems.contains_key(&Group::Pictures));
+            });
         }
     }
 }

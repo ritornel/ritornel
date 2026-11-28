@@ -295,38 +295,29 @@ impl ArtHttp {
     }
 
     /// Reads one cover. Dropped part way, the connection is closed, and the
-    /// server drops the cover from its queue if it has not begun it.
+    /// server drops the cover from its queue if it has not begun it. A kept
+    /// connection the server has closed meanwhile fails before it is
+    /// answered: the cover is asked for once more, on a new one.
     pub(crate) async fn get(&self, art: Id, size: u32) -> Result<Vec<u8>, NoArt> {
         fn failed<E>(_: E) -> NoArt {
             NoArt::Failed
         }
         let _permit = self.in_flight.acquire().await.map_err(failed)?;
         ART_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let idle = self.idle.lock().ok().and_then(|mut idle| idle.pop());
-        let mut sender = match idle {
-            Some(sender) if !sender.is_closed() => sender,
-            _ => {
-                let stream = TcpStream::connect(self.endpoint).await.map_err(failed)?;
-                stream.set_nodelay(true).map_err(failed)?;
-                let (sender, connection) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                        .await
-                        .map_err(failed)?;
-                tokio::spawn(connection);
-                sender
-            }
+        let kept = self
+            .idle
+            .lock()
+            .ok()
+            .and_then(|mut idle| idle.pop())
+            .filter(|sender| !sender.is_closed());
+        let asked = match kept {
+            Some(sender) => match self.ask(sender, art, size).await {
+                Ok(asked) => asked,
+                Err(_) => self.ask(self.open().await?, art, size).await?,
+            },
+            None => self.ask(self.open().await?, art, size).await?,
         };
-        sender.ready().await.map_err(failed)?;
-        let path = format!(
-            "{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={}",
-            route::ART,
-            self.token
-        );
-        let request = hyper::Request::get(path)
-            .header(HOST, self.endpoint.to_string())
-            .body(Empty::<Bytes>::new())
-            .map_err(failed)?;
-        let response = sender.send_request(request).await.map_err(failed)?;
+        let (sender, response) = asked;
         let status = response.status();
         let body = Limited::new(response.into_body(), MAX_ART_BYTES)
             .collect()
@@ -344,6 +335,49 @@ impl ArtHttp {
         } else {
             Err(NoArt::Failed)
         }
+    }
+
+    /// A new connection to the server.
+    async fn open(&self) -> Result<SendRequest<Empty<Bytes>>, NoArt> {
+        let stream = TcpStream::connect(self.endpoint)
+            .await
+            .map_err(|_| NoArt::Failed)?;
+        stream.set_nodelay(true).map_err(|_| NoArt::Failed)?;
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| NoArt::Failed)?;
+        tokio::spawn(connection);
+        Ok(sender)
+    }
+
+    /// Asks for a cover on `sender`, and hands it back with the answer's head.
+    async fn ask(
+        &self,
+        mut sender: SendRequest<Empty<Bytes>>,
+        art: Id,
+        size: u32,
+    ) -> Result<
+        (
+            SendRequest<Empty<Bytes>>,
+            hyper::Response<hyper::body::Incoming>,
+        ),
+        NoArt,
+    > {
+        sender.ready().await.map_err(|_| NoArt::Failed)?;
+        let path = format!(
+            "{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={}",
+            route::ART,
+            self.token
+        );
+        let request = hyper::Request::get(path)
+            .header(HOST, self.endpoint.to_string())
+            .body(Empty::<Bytes>::new())
+            .map_err(|_| NoArt::Failed)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| NoArt::Failed)?;
+        Ok((sender, response))
     }
 }
 
@@ -503,6 +537,57 @@ mod tests {
                 in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
             };
             assert_eq!(gone.get(id(2), 256).await, Err(NoArt::Failed));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_kept_connection_the_server_has_closed_is_asked_again_on_a_new_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = listener.local_addr()?;
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&connections);
+            // The first connection answers one request and hangs up on the
+            // next, as a server that has let a kept connection go; the
+            // others answer every one.
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let first = accepted.fetch_add(1, Ordering::SeqCst) == 0;
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 512];
+                        let mut answered = 0;
+                        while let Ok(n) = socket.read(&mut chunk).await {
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+                            while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                buf.drain(..end + 4);
+                                if first && answered == 1 {
+                                    return;
+                                }
+                                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                                if socket.write_all(reply).await.is_err() {
+                                    return;
+                                }
+                                answered += 1;
+                            }
+                        }
+                    });
+                }
+            });
+            let art = ArtHttp::at(endpoint);
+            let id = Id::from_bytes([2; 16]);
+            assert_eq!(art.get(id, 256).await, Ok(b"ok".to_vec()));
+            assert_eq!(art.get(id, 256).await, Ok(b"ok".to_vec()));
+            assert_eq!(connections.load(Ordering::SeqCst), 2);
+            server.abort();
             Ok(())
         })
     }

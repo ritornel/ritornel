@@ -30,6 +30,13 @@ use crate::theme::{self, Status};
 use crate::wall::PLAYER_BAR;
 
 /// Minutes and seconds, with seconds rounded.
+/// The least each side of the bar keeps: the song playing at its left, and
+/// at its right the speaker, Up next and Lean back.
+const SIDE: f32 = 240.;
+/// How wide the transport is when there is room: narrower windows take
+/// from it, down to its buttons' width.
+const TRANSPORT: f32 = 440.;
+
 pub(crate) fn clock(ms: u64) -> String {
     let seconds = (ms + 500) / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -519,8 +526,9 @@ impl Render for PlayerBar {
                 let summary = track.clone();
                 div()
                     .id("now-playing")
+                    .debug_selector(|| "bar-now".into())
                     .flex_1()
-                    .min_w(px(240.))
+                    .min_w(px(SIDE))
                     .flex()
                     .items_center()
                     .gap(px(13.))
@@ -601,8 +609,9 @@ impl Render for PlayerBar {
                     .into_any_element()
             }
             None => div()
+                .debug_selector(|| "bar-now".into())
                 .flex_1()
-                .min_w(px(240.))
+                .min_w(px(SIDE))
                 .pl(px(6.))
                 .flex()
                 .flex_col()
@@ -846,10 +855,13 @@ impl Render for PlayerBar {
             .border_t_1()
             .border_color(theme::line())
             .child(now_playing)
+            // The transport gives way first as the window narrows, down to
+            // what its buttons need, so the sides keep their room and it
+            // stays in the middle.
             .child(
                 div()
-                    .w(px(440.))
-                    .flex_none()
+                    .debug_selector(|| "bar-transport".into())
+                    .w(px(TRANSPORT))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -896,8 +908,9 @@ impl Render for PlayerBar {
             )
             .child(
                 div()
+                    .debug_selector(|| "bar-side".into())
                     .flex_1()
-                    .min_w(px(240.))
+                    .min_w(px(SIDE))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -1008,6 +1021,67 @@ pub(crate) fn toast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Host(Entity<PlayerBar>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col().child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn the_bar_fits_the_narrowest_window_with_equal_sides(cx: &mut gpui::TestAppContext) {
+        use gpui::{VisualContext as _, size};
+
+        let link = cx.update(crate::link::unlinked);
+        let (_host, cx) = cx.add_window_view(|_, cx| {
+            let player = cx.new(|cx| Player::new(&link, cx));
+            let places = cx.new(|cx| Places::new(&link, player.clone(), cx));
+            Host(cx.new(|cx| PlayerBar::new(link.clone(), player, places, cx)))
+        });
+        // The narrowest window, one where the transport just has its width,
+        // and a wide one.
+        for width in [860., 1004., 1440.] {
+            cx.simulate_window_resize(cx.window_handle(), size(px(width), px(200.)));
+            assert!(cx.refresh().is_ok());
+            let mut bounds = |name: &'static str| {
+                let bounds = cx.debug_bounds(name);
+                assert!(bounds.is_some(), "{name} is drawn at {width}");
+                bounds.unwrap_or_default()
+            };
+            let (now, transport, side) = (
+                bounds("bar-now"),
+                bounds("bar-transport"),
+                bounds("bar-side"),
+            );
+            let at = |pixels: Pixels| f32::from(pixels);
+            assert!(
+                at(now.left()) >= 14. - 0.5,
+                "the song starts in the window at {width}"
+            );
+            assert!(
+                at(side.right()) <= width - 22. + 0.5,
+                "the side ends in the window at {width}"
+            );
+            assert!(at(now.size.width) >= SIDE - 0.5 && at(side.size.width) >= SIDE - 0.5);
+            let room = width - 14. - 22. - 2. * 24. - 2. * SIDE;
+            let expected = TRANSPORT.min(room);
+            // Narrowed, the sides keep their least alike, the transport between them.
+            if room <= TRANSPORT {
+                assert!(
+                    (at(now.size.width) - SIDE).abs() < 0.5
+                        && (at(side.size.width) - SIDE).abs() < 0.5,
+                    "the sides keep {SIDE} at {width}: {now:?} {side:?}"
+                );
+            }
+            assert!(
+                (at(transport.size.width) - expected).abs() < 0.5,
+                "the transport is {:?} wide at {width}, not {expected}",
+                transport.size.width
+            );
+        }
+    }
 
     #[test]
     fn a_seek_drag_expires_when_its_entry_changes() {
