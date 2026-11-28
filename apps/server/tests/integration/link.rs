@@ -1271,6 +1271,47 @@ fn at_hub(scratch: &Scratch, satellite: ritornel_client::contract::Id) -> Vec<Ve
         .unwrap()
 }
 
+/// Who each revision of the hub's library that `method` made was made for,
+/// oldest first.
+fn revisions(scratch: &Scratch, method: &str) -> Vec<Who> {
+    let db = rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+    let mut statement = db
+        .prepare(
+            "SELECT client_kind, client_session_pid FROM library_revision
+             WHERE method = ?1 ORDER BY rev",
+        )
+        .unwrap();
+    statement
+        .query_map([method], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The kind and the session a write was made for, if it was for one.
+type Who = (Option<String>, Option<Vec<u8>>);
+
+/// The public ID of the session of a server's `server.db` that `condition`
+/// finds.
+fn session_of(scratch: &Scratch, name: &str, condition: &str) -> Vec<u8> {
+    rusqlite::Connection::open(scratch.data_dir(name).join("server.db"))
+        .unwrap()
+        .query_row(
+            &format!("SELECT public_id FROM session WHERE revoked_at_ms IS NULL AND {condition}"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The satellite, as the hub attributes what it sends.
+fn by_satellite(scratch: &Scratch) -> Who {
+    (
+        Some("server".to_owned()),
+        Some(session_of(scratch, "hub", "peer_server_pid IS NOT NULL")),
+    )
+}
+
 /// The listens a satellite has staged and not yet seen the hub take: its
 /// outbox, read from its `server.db`.
 fn waiting(scratch: &Scratch) -> usize {
@@ -1321,6 +1362,25 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
         assert_eq!(taken.len(), ids.len());
         // The satellite keeps nothing once the hub has them.
         assert_eq!(staged(&scratch), 0);
+        // The hub wrote each for the satellite, by its link session; who
+        // queued the track is still the satellite's own client.
+        assert_eq!(
+            revisions(&scratch, "history.ingest"),
+            vec![by_satellite(&scratch); ids.len()]
+        );
+        let queued: Vec<u8> =
+            rusqlite::Connection::open(scratch.data_dir("hub").join("library.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT DISTINCT actor_session_pid FROM observation_listen",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+        assert_eq!(
+            queued,
+            session_of(&scratch, "desk", "subject_kind = 'person'")
+        );
 
         // Played again, they are new listens, and each is taken once.
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
@@ -1694,6 +1754,11 @@ async fn a_satellite_renamed_after_its_computer_is_listed_by_its_new_name() {
                 )
                 .unwrap();
         assert_eq!(registry, "Studio PC");
+        // It joined before it had a session, and named itself through one.
+        assert_eq!(
+            revisions(&scratch, "link.register"),
+            [(None, None), by_satellite(&scratch)]
+        );
         drop(hub);
     })
     .await;

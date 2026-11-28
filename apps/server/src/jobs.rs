@@ -14,7 +14,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ritornel_contract::Id;
-use ritornel_engine::{JobCancel, JobState, JobStop, Progress, ScanRun, ScanSettings};
+use ritornel_engine::{
+    Client, JobCancel, JobState, JobStop, Progress, ScanRun, ScanSettings, SubjectKind,
+};
+use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::dispatch::Core;
@@ -409,6 +412,37 @@ fn scan_with(
     }
 }
 
+/// Who asked for a job, as its params keep it, so that what the worker
+/// writes for it is attributed to them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AskedBy {
+    #[serde(default)]
+    session: Option<Id>,
+    #[serde(default)]
+    session_kind: Option<SubjectKind>,
+}
+
+impl AskedBy {
+    /// The client that asked: `None` for a job the server started itself,
+    /// and for one queued before the kind was kept, whose session was the
+    /// local owner's whoever asked.
+    pub(crate) fn client(self) -> Option<Client> {
+        self.session
+            .zip(self.session_kind)
+            .map(|(session, kind)| Client { session, kind })
+    }
+}
+
+impl From<Option<Client>> for AskedBy {
+    fn from(client: Option<Client>) -> Self {
+        Self {
+            session: client.map(|client| client.session),
+            session_kind: client.map(|client| client.kind),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -526,5 +560,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.state, JobState::Cancelled);
+    }
+
+    #[test]
+    fn who_asked_for_a_job_is_read_back_as_they_were_and_half_of_them_is_no_one() {
+        use super::AskedBy;
+        use ritornel_engine::{Client, SubjectKind};
+        let session = Id::from_bytes([7; 16]);
+        for kind in [SubjectKind::Person, SubjectKind::Agent, SubjectKind::Server] {
+            let client = Some(Client { session, kind });
+            let written = serde_json::to_value(AskedBy::from(client)).unwrap();
+            assert_eq!(
+                written,
+                json!({ "session": session, "sessionKind": kind.as_str() })
+            );
+            let read: AskedBy = serde_json::from_value(written).unwrap();
+            assert_eq!(read.client(), client);
+        }
+        for half in [
+            json!({}),
+            json!({ "session": session }),
+            json!({ "sessionKind": "person" }),
+        ] {
+            let read: AskedBy = serde_json::from_value(half).unwrap();
+            assert_eq!(read.client(), None);
+        }
     }
 }

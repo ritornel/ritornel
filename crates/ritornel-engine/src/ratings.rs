@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Error, Id, LibraryStore, SubjectKind, WriteRequest, Written};
+use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
 /// What stands for one recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,10 +103,7 @@ impl LibraryStore {
         if value.is_some_and(|value| value > ritornel_contract::MAX_RATING) {
             return Err(Error::Invalid("a rating is 0 to 100"));
         }
-        let actor = request
-            .client
-            .map_or(SubjectKind::Person, |client| client.kind);
-        let session = request.client.map(|client| client.session);
+        let (actor, session) = request.actor();
         self.write(request, move |write| {
             let connection = write.connection();
             let found: Option<(i64, [u8; 16])> = connection
@@ -124,10 +121,6 @@ impl LibraryStore {
             let listener: Option<i64> =
                 connection.query_row("SELECT min(id) FROM listener", [], |row| row.get(0))?;
             let listener = listener.ok_or(Error::Invalid("the library has no listener"))?;
-            let actor = match actor {
-                SubjectKind::Agent => "agent",
-                SubjectKind::Person | SubjectKind::Server => "person",
-            };
             connection.execute(
                 "INSERT INTO listener_rating
                    (listener_id, recording_id, kind, value, cleared, actor_kind, actor_session_pid,
@@ -139,7 +132,7 @@ impl LibraryStore {
                     value,
                     value.is_none(),
                     actor,
-                    session.as_ref().map(Id::as_bytes),
+                    session,
                     write.now_ms(),
                     write.rev(),
                 ],
@@ -155,7 +148,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{CountingEntropy, FixedClock};
-    use crate::{Command, Fingerprint, ServerStore};
+    use crate::{Command, Fingerprint, ServerStore, SubjectKind};
 
     fn library() -> (LibraryStore, Vec<(i64, Id)>) {
         let clock = Arc::new(FixedClock::at(1_794_776_400_000));
@@ -271,6 +264,77 @@ mod tests {
             |rev, _| rev.to_string(),
         );
         assert!(matches!(unknown, Err(Error::NotFound(_))));
+    }
+
+    /// A library brought from schema 9, with ratings in it, to this one.
+    #[test]
+    fn a_library_from_before_servers_were_attributed_keeps_its_ratings_and_takes_a_servers() {
+        let scratch = crate::testing::Scratch::new();
+        let path = scratch.path().join("library.db");
+        let clock = Arc::new(FixedClock::at(1_794_780_000_000));
+        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        crate::testing::library_at_schema_nine(&mut connection);
+        drop(connection);
+        let library = LibraryStore::open(
+            &path,
+            Id::from_bytes([0x01; 16]),
+            clock,
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        assert_eq!(library.schema_version(), crate::LIBRARY_SCHEMA_VERSION);
+        let said = library.said_of(vec![1, 2]).unwrap();
+        assert_eq!((said[&1].rating, said[&1].loved), (Some(80), true));
+        assert_eq!(said[&2].rating, None);
+
+        for (kind, value) in [
+            (SubjectKind::Person, 20),
+            (SubjectKind::Agent, 40),
+            (SubjectKind::Server, 60),
+        ] {
+            let session = Id::from_bytes([0x7c; 16]);
+            let request = |method| WriteRequest {
+                method,
+                command: None,
+                client: Some(crate::Client { session, kind }),
+            };
+            library
+                .set_rating(
+                    request("ratings.set"),
+                    Id::from_bytes([0x42; 16]),
+                    Some(value),
+                    |_, _| String::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                library.said_of(vec![2]).unwrap()[&2].rating,
+                Some(i64::from(value))
+            );
+            library
+                .set_metadata_edit(
+                    request("edit.set"),
+                    ritornel_domain::library::Kind::Recording,
+                    Id::from_bytes([0x42; 16]),
+                    "title",
+                    &format!("Salt Lantern {value}"),
+                )
+                .unwrap();
+            for table in ["listener_rating", "metadata_edit"] {
+                let newest: (String, [u8; 16]) = library
+                    .read(move |connection| {
+                        Ok(connection.query_row(
+                            &format!(
+                                "SELECT actor_kind, actor_session_pid FROM {table}
+                                 ORDER BY id DESC LIMIT 1"
+                            ),
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(newest, (kind.as_str().to_owned(), [0x7c; 16]), "{table}");
+            }
+        }
     }
 
     fn merge_recording(library: &LibraryStore, from: i64, into: i64) {

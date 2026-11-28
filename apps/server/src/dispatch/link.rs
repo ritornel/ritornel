@@ -297,7 +297,7 @@ impl Core {
     /// Each record is looked at on its own, so a later hello puts right one
     /// that could not be written before, and the name already kept is only
     /// read. Two hellos at once are taken one after the other.
-    pub(super) fn satellite_named(&self, stores: &Stores, peer: Id, name: &str) {
+    pub(super) fn satellite_named(&self, stores: &Stores, session: &Session, peer: Id, name: &str) {
         let name = untrusted_name(name);
         // What the hub keeps already is only read, and waits on nothing.
         let labelled = stores.server.link_sessions().is_ok_and(|sessions| {
@@ -333,7 +333,7 @@ impl Core {
             if matches!(&known, Ok(Some(known)) if *known == name) {
                 return false;
             }
-            match known.and_then(|_| library.register_server(peer, &name)) {
+            match known.and_then(|_| library.register_server(peer, &name, session.client())) {
                 Ok(()) => true,
                 Err(error) => {
                     warn!(%error, satellite = %peer, "a satellite's new name could not be kept in the library");
@@ -539,9 +539,9 @@ impl Core {
         };
         // The library first: a satellite registered with no session can
         // join again, and a session with no registry row would deliver
-        // listens the library refuses.
+        // listens the library refuses. It has no session to be named by yet.
         library
-            .register_server(asked.server_id, &name)
+            .register_server(asked.server_id, &name, None)
             .map_err(failed)?;
         let meta = library.meta().map_err(failed)?;
         let (session, token) = match stores.server.issue_link_session(
@@ -856,6 +856,7 @@ impl Core {
                     sent_mono_ms: params.sent_mono_ms,
                     sent_boot: params.sent_boot,
                 },
+                session.client(),
             )
             .map_err(|error| match error {
                 // The satellite's to put right, not the hub's.

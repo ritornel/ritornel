@@ -25,7 +25,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::history_store::{INGEST_METHOD, rebind, rederive};
 use crate::history_streams::IN_FORCE;
 use crate::library_store::Write;
-use crate::{Error, Id, LibraryStore, WriteRequest};
+use crate::{Client, Error, Id, LibraryStore, WriteRequest};
 
 /// The services an account can be at.
 pub const SERVICES: &[&str] = &["lastfm"];
@@ -1083,8 +1083,13 @@ pub struct TrackDetail {
 impl LibraryStore {
     /// The account `name` at `service`, made if the library has none: its
     /// history endpoint and source instance, for the library's first
-    /// listener.
-    pub fn ensure_service_account(&self, service: &str, name: &str) -> Result<Id, Error> {
+    /// listener. `client` is who signed in to it.
+    pub fn ensure_service_account(
+        &self,
+        service: &str,
+        name: &str,
+        client: Option<Client>,
+    ) -> Result<Id, Error> {
         if !SERVICES.contains(&service) {
             return Err(Error::Invalid("no such service"));
         }
@@ -1107,7 +1112,7 @@ impl LibraryStore {
             WriteRequest {
                 method: "history.addAccount",
                 command: None,
-                client: None,
+                client,
             },
             move |write| {
                 let connection = write.connection();
@@ -1234,6 +1239,7 @@ impl LibraryStore {
         batch: &Batch,
         full: bool,
         rule: ritornel_domain::history::PlayRule,
+        client: Option<Client>,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Stored, Error> {
         if let Some(cancel) = &cancel {
@@ -1284,7 +1290,7 @@ impl LibraryStore {
             WriteRequest {
                 method: INGEST_METHOD,
                 command: None,
-                client: None,
+                client,
             },
             cancel,
             move |write| {
@@ -1323,24 +1329,27 @@ impl LibraryStore {
     /// for each loved here that the list no longer has. Nothing is written
     /// when they agree.
     pub fn replace_loves(&self, account: Id, loves: &[Love]) -> Result<LovesStored, Error> {
-        self.replace_loves_with(account, loves, None)
+        self.replace_loves_with(account, loves, None, None)
     }
 
-    /// As [`replace_loves`](Self::replace_loves), checking `cancel` inside
-    /// `BEGIN IMMEDIATE` before any mutation.
+    /// As [`replace_loves`](Self::replace_loves), for `client`, checking
+    /// `cancel` inside `BEGIN IMMEDIATE` before any mutation. A love is the
+    /// account's whoever asked for it to be read.
     pub fn replace_loves_guarded(
         &self,
         account: Id,
         loves: &[Love],
+        client: Option<Client>,
         cancel: crate::JobCancel,
     ) -> Result<LovesStored, Error> {
-        self.replace_loves_with(account, loves, Some(cancel))
+        self.replace_loves_with(account, loves, client, Some(cancel))
     }
 
     fn replace_loves_with(
         &self,
         account: Id,
         loves: &[Love],
+        client: Option<Client>,
         cancel: Option<crate::JobCancel>,
     ) -> Result<LovesStored, Error> {
         if let Some(cancel) = &cancel {
@@ -1375,7 +1384,7 @@ impl LibraryStore {
             WriteRequest {
                 method: LOVES_METHOD,
                 command: None,
-                client: None,
+                client,
             },
             cancel,
             move |write| {

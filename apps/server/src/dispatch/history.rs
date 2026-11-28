@@ -18,8 +18,9 @@ use ritornel_engine::{
     ZonePeriodRow,
 };
 
-use super::playback::refused;
+use super::playback::{refused, signed};
 use super::{Core, Stores, fingerprint};
+use crate::session::Session;
 
 /// The most plays one call returns.
 const MAX_PLAYS: u32 = 500;
@@ -312,13 +313,15 @@ impl Core {
     }
 
     pub(super) fn history_zones(&self, stores: &Stores) -> Result<ZonePeriods, RpcError> {
-        let periods = Self::library(stores, |library| {
+        let zones = Self::library(stores, |library| {
             library
                 .zone_periods_of(Self::listener(library)?)
                 .map_err(refused)
         })?;
         Ok(ZonePeriods {
-            periods: periods
+            revision: unsigned(zones.revision),
+            periods: zones
+                .periods
                 .into_iter()
                 .map(|period| ZonePeriod {
                     from: period.from_ms.and_then(|at| day_of(at, &period.zone)),
@@ -332,6 +335,7 @@ impl Core {
     pub(super) fn history_set_zones(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &SetZonesParams,
     ) -> Result<ZonesSet, RpcError> {
         let invalid = |message: &str| {
@@ -366,12 +370,15 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<HistorySetZones>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
+        let expected = params.expected_revision.map(signed);
         let answer = Self::library(stores, |library| {
             let listener = Self::listener(library)?;
             library
-                .set_zone_periods(request, listener, periods, |changed| changed.to_string())
+                .set_zone_periods(request, listener, expected, periods, |changed| {
+                    changed.to_string()
+                })
                 .map_err(refused)
         })?;
         Ok(ZonesSet {
@@ -415,6 +422,7 @@ impl Core {
     pub(super) fn history_rebuild(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &HistoryRebuildParams,
     ) -> Result<HistoryRebuilt, RpcError> {
         let key = params.idempotency_key;
@@ -425,7 +433,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<HistoryRebuild>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let answer = Self::library(stores, |library| {
             library

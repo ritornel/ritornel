@@ -379,6 +379,9 @@ pub struct ZonePeriod {
 pub struct ZonePeriods {
     /// The periods.
     pub periods: Vec<ZonePeriod>,
+    /// Raised by every `history.setZones` that writes, one that clears them
+    /// too, and 0 until the first: what that call's `expectedRevision` names.
+    pub revision: u64,
 }
 
 /// The params of `history.setZones`.
@@ -390,6 +393,13 @@ pub struct SetZonesParams {
     pub idempotency_key: Id,
     /// Every period, in place of what there was.
     pub periods: Vec<ZonePeriod>,
+    /// The revision of the periods these were decided on, as `history.zones`
+    /// gave it. If they have changed since, nothing is written and the call
+    /// is refused as a `conflict`, with `currentRevision` in its details.
+    /// Left out, the periods are replaced whatever they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub expected_revision: Option<u64>,
 }
 
 /// The result of `history.setZones`.

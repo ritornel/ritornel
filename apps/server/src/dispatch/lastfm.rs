@@ -10,6 +10,7 @@ use ritornel_contract::{
 
 use super::{Core, Stores};
 use crate::lastfm::Lastfm;
+use crate::session::Session;
 
 impl Core {
     /// Sets up Last.fm for this run. Called once, at start.
@@ -90,6 +91,7 @@ impl Core {
     pub(super) fn lastfm_sign_in_finish(
         &self,
         _: &Stores,
+        _: &Session,
         _: &SignInFinishParams,
     ) -> Result<SignInFinished, RpcError> {
         Err(not_built())
@@ -102,6 +104,7 @@ impl Core {
     pub(super) fn lastfm_sync(
         &self,
         _: &Stores,
+        _: &Session,
         _: &LastfmSyncParams,
         _: bool,
     ) -> Result<LastfmSyncStarted, RpcError> {
@@ -139,7 +142,8 @@ mod enabled {
     use crate::dispatch::fingerprint;
     use crate::dispatch::playback::refused;
     use crate::lastfm::{
-        Auto, IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, SERVICE, SYNC_JOB, Trigger, due, keep_session, ms,
+        Auto, IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, SERVICE, SYNC_JOB, SyncJobParams, Trigger, due,
+        keep_session, ms,
     };
 
     /// The most doubtful tracks one report lists.
@@ -170,6 +174,7 @@ mod enabled {
             Some(listener) => !library
                 .zone_periods_of(listener)
                 .map_err(refused)?
+                .periods
                 .is_empty(),
             None => false,
         })
@@ -322,7 +327,7 @@ mod enabled {
                             idempotency_key,
                             full: false,
                         };
-                        self.start_sync(stores, &session, &params)
+                        self.start_sync(stores, &session, None, &params)
                     });
                 match started {
                     Ok((job, true)) => Auto::Started(job.public_id),
@@ -387,33 +392,41 @@ mod enabled {
             &self,
             stores: &Stores,
             session: &ServiceSession,
+            client: Option<ritornel_engine::Client>,
             params: &LastfmSyncParams,
         ) -> Result<(ritornel_engine::Job, bool), RpcError> {
             let command = Command {
                 id: params.idempotency_key,
                 fingerprint: fingerprint::<LastfmSync>(params)?,
             };
+            let asked = SyncJobParams {
+                params: *params,
+                asked_by: client.into(),
+            };
             let new = NewJob {
                 kind: SYNC_JOB,
                 dedupe_key: sync_key(session),
                 target_kind: "account",
                 target: session.account,
-                params_json: serde_json::to_string(params).unwrap_or_default(),
-                session: self.local_credential.session(),
+                params_json: serde_json::to_string(&asked).unwrap_or_default(),
+                session: client.map(|client| client.session),
             };
             // A full sync asked for while an incremental one is queued or
-            // running is not dropped: that job reads the whole history.
-            let full = params.full;
+            // running is not dropped: that job reads the whole history, for
+            // whoever asked for that.
             let (started, created) = stores
                 .server()
                 .start_job_upgrading(command, LastfmSync::NAME, new, move |active| {
-                    let active = serde_json::from_str::<LastfmSyncParams>(active).ok()?;
-                    if !full || active.full {
+                    let active = serde_json::from_str::<SyncJobParams>(active).ok()?;
+                    if !asked.params.full || active.params.full {
                         return None;
                     }
-                    serde_json::to_string(&LastfmSyncParams {
-                        full: true,
-                        ..active
+                    serde_json::to_string(&SyncJobParams {
+                        params: LastfmSyncParams {
+                            full: true,
+                            ..active.params
+                        },
+                        ..asked
                     })
                     .ok()
                 })
@@ -439,13 +452,15 @@ mod enabled {
         pub(in crate::dispatch) fn lastfm_sign_in_finish(
             &self,
             stores: &Stores,
+            session: &Session,
             params: &SignInFinishParams,
         ) -> Result<SignInFinished, RpcError> {
             let lastfm = self.lastfm_or_refuse()?;
             let account = lastfm.finish_sign_in(params.sign_in, |account| {
                 let _change = lastfm.hold();
                 Self::library(stores, |library| {
-                    keep_session(stores.server(), library, account).map_err(refused)
+                    keep_session(stores.server(), library, account, session.client())
+                        .map_err(refused)
                 })
                 .map(|_| lastfm.forget_now_playing())
             })?;
@@ -503,6 +518,7 @@ mod enabled {
         pub(in crate::dispatch) fn lastfm_sync(
             &self,
             stores: &Stores,
+            caller: &Session,
             params: &LastfmSyncParams,
             show_paths: bool,
         ) -> Result<LastfmSyncStarted, RpcError> {
@@ -519,7 +535,7 @@ mod enabled {
                 )
                 .with_detail("reason", "no_zones"));
             }
-            let (started, _) = self.start_sync(stores, &session, params)?;
+            let (started, _) = self.start_sync(stores, &session, caller.client(), params)?;
             Ok(LastfmSyncStarted {
                 receipt: receipt(params.idempotency_key, ReceiptStatus::Accepted),
                 job: job_for(&started, show_paths),
@@ -635,7 +651,7 @@ mod tests {
     use std::sync::Arc;
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
-    use ritornel_engine::{JobState, OsEntropy, ServerStore, ServiceKey};
+    use ritornel_engine::{Client, JobState, OsEntropy, ServerStore, ServiceKey, SubjectKind};
     use ritornel_lastfm::fake::{API_KEY, API_SECRET};
     use serde_json::{Value, json};
 
@@ -643,7 +659,7 @@ mod tests {
     use crate::Bounds;
     use crate::data_dir::DataDir;
     use crate::lastfm::{Auto, Lastfm, LastfmRun, SERVICE, SYNC_JOB, import_tick};
-    use crate::session::{Session, SessionGrant};
+    use crate::session::{Caller, Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
 
     /// 2026-11-16 12:00 UTC.
@@ -718,7 +734,9 @@ mod tests {
     /// would.
     fn sign_in(core: &Core) {
         core.with_library(|server, library| {
-            let account = library.ensure_service_account(SERVICE, "someone").unwrap();
+            let account = library
+                .ensure_service_account(SERVICE, "someone", None)
+                .unwrap();
             server
                 .save_service_session(SERVICE, account, "someone", &ServiceKey::new("k"), false)
                 .unwrap();
@@ -1017,6 +1035,156 @@ mod tests {
         assert_eq!(syncs(&core).len(), 2);
     }
 
+    /// A session of `kind`'s own, holding every permission.
+    fn caller(core: &Core, byte: u8, kind: SubjectKind) -> (Arc<Session>, Who) {
+        let session = ritornel_contract::Id::from_bytes([byte; 16]);
+        let opened = core
+            .open_session_as(
+                Caller {
+                    client: Some(Client { session, kind }),
+                    grant: SessionGrant::OWNER,
+                },
+                None,
+            )
+            .unwrap();
+        let hello = json!({
+            "name": "test", "kind": "cli", "version": "1", "contractVersion": CONTRACT_VERSION
+        });
+        call(core, &opened, "server.hello", hello).unwrap();
+        (
+            opened,
+            Some((session.to_string(), kind.as_str().to_owned())),
+        )
+    }
+
+    /// The session and the kind a write was made for, if any.
+    type Who = Option<(String, String)>;
+
+    /// Who each revision of `method` was made for, newest first.
+    fn revised(core: &Core, session: &Session, method: &str) -> Vec<Who> {
+        let page = call(core, session, "library.revisions", json!({})).unwrap();
+        page["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|revision| revision["method"] == method)
+            .map(|revision| {
+                Some((
+                    revision.get("clientSessionId")?.as_str()?.to_owned(),
+                    revision.get("clientKind")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sign_in_and_a_sync_by_hand_are_their_callers_and_an_automatic_one_is_no_ones() {
+        use ritornel_lastfm::fake::{FakeLastfm, FakeScrobble};
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let scrobble = |ago: u64, title: &str| {
+            FakeScrobble::new(now_s - ago, "Calla Brandt", "Glasshouse", title)
+        };
+        let fake = FakeLastfm::start("someone", vec![scrobble(86_400, "Low Tide")]);
+        fake.set_loved(vec![("Calla Brandt", "Low Tide", now_s - 80_000)]);
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch) = server_at(&clock, fake.base_url());
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xc0)).unwrap();
+        set_zone(&core, &cli);
+        let (agent, by_agent) = caller(&core, 0x7b, SubjectKind::Agent);
+        let (token, by_token) = caller(&core, 0x7a, SubjectKind::Person);
+        let run = || {
+            let job = core
+                .with_stores(|stores| {
+                    stores
+                        .server()
+                        .claim_job(ritornel_contract::Id::from_bytes([0xb0; 16]))
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            crate::lastfm::run_sync(&core, job, &Arc::default());
+        };
+        let sync = |session: &Session, byte: u8, full: bool| {
+            let mut params = key(byte);
+            params["full"] = json!(full);
+            call(&core, session, "lastfm.sync", params).unwrap();
+        };
+
+        // The account is added by whoever finished signing in to it.
+        let started = call(&core, &agent, "lastfm.signInStart", json!({})).unwrap();
+        let mut finish = key(0x31);
+        finish["signIn"] = started["signIn"].clone();
+        let done = call(&core, &agent, "lastfm.signInFinish", finish).unwrap();
+        assert_eq!(done["account"], "someone");
+        assert_eq!(revised(&core, &cli, "history.addAccount"), [by_agent]);
+
+        // An import the hub starts by itself is no one's.
+        assert!(matches!(tick(&core, true), Auto::Started(_)));
+        run();
+        assert_eq!(revised(&core, &cli, "history.ingest"), [None]);
+        assert_eq!(revised(&core, &cli, "history.loves"), [None]);
+
+        // One asked for is its caller's, and what it read is still the
+        // account's to have said.
+        fake.add([scrobble(3_600, "High Water")]);
+        fake.set_loved(vec![
+            ("Calla Brandt", "Low Tide", now_s - 80_000),
+            ("Calla Brandt", "High Water", now_s - 3_000),
+        ]);
+        sync(&token, 0x51, false);
+        run();
+        assert_eq!(
+            revised(&core, &cli, "history.ingest"),
+            [by_token.clone(), None]
+        );
+        assert_eq!(
+            revised(&core, &cli, "history.loves"),
+            [by_token.clone(), None]
+        );
+        let loves = call(
+            &core,
+            &cli,
+            "inspect.table",
+            json!({ "db": "library", "table": "listener_rating" }),
+        )
+        .unwrap();
+        let columns = loves["columns"].as_array().unwrap();
+        let of = |name: &str| columns.iter().position(|column| column["name"] == name);
+        let (kind, endpoint) = (of("actor_kind").unwrap(), of("endpoint_id").unwrap());
+        for love in loves["rows"].as_array().unwrap() {
+            assert!(love[kind].is_null() && !love[endpoint].is_null(), "{love}");
+        }
+
+        // A full sync asked for by another while one waits is theirs.
+        fake.add([scrobble(1_800, "Slack Water")]);
+        sync(&agent, 0x52, false);
+        core.with_stores(|stores| {
+            let queued = stores
+                .server()
+                .active_job(SYNC_JOB, "someone")
+                .unwrap()
+                .unwrap();
+            assert!(queued.params_json.contains("\"sessionKind\":\"agent\""));
+        });
+        sync(&token, 0x53, true);
+        run();
+        assert_eq!(revised(&core, &cli, "history.ingest")[0], by_token);
+    }
+
+    #[test]
+    fn a_sync_job_an_older_server_queued_is_no_ones() {
+        let old = json!({
+            "idempotencyKey": ritornel_contract::Id::from_bytes([1; 16]), "full": true
+        });
+        let read: crate::lastfm::SyncJobParams = serde_json::from_value(old).unwrap();
+        assert!(read.params.full);
+        assert_eq!(read.asked_by.client(), None);
+    }
+
     #[test]
     fn answers_that_could_not_be_recorded_are_recorded_whatever_the_session_has_become() {
         use ritornel_engine::Settled;
@@ -1128,7 +1296,7 @@ mod tests {
         let (core, scratch, cli) = hub(&clock);
         let sign_in_as = |name: &str, key_str: &str| {
             core.with_library(|server, library| {
-                let account = library.ensure_service_account(SERVICE, name).unwrap();
+                let account = library.ensure_service_account(SERVICE, name, None).unwrap();
                 server
                     .save_service_session(SERVICE, account, name, &ServiceKey::new(key_str), false)
                     .unwrap();

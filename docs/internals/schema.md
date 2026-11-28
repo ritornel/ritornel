@@ -57,6 +57,25 @@ SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers enforce append-only history 
 
 SQLite does not fire a `BEFORE DELETE` trigger for a row an `INSERT OR REPLACE` or `UPDATE OR REPLACE` removes to make room, so a replace would rewrite a row these triggers keep. `sidecar_revision`, `lookup_response` and the answer tables carry a `_no_replace` trigger that refuses it. For the others, which only a migration could give one, no statement in the engine or the server replaces into them, and the test `no_statement_replaces_a_row_of_a_table_that_keeps_its_rows` (`history_store/tests.rs`) fails on any `REPLACE INTO` or `UPDATE OR REPLACE` of a table with a `_no_delete` trigger and no `_no_replace` one.
 
+## Attribution
+
+`library_revision` records the client each write was made for: the session's public ID (`client_session_pid`, an ID in the handling server's `server.db`) and its `subject_kind` (`client_kind`), both `NULL` for the server's own work. Tables that record who said a row repeat the two on the row, as `WriteRequest::actor` gives them:
+
+| Table | `actor_kind` |
+| --- | --- |
+| `metadata_edit`, `identity_exclusion` | `person`, `agent`, `server` |
+| `listener_rating` | `person`, `agent`, `server` (or `NULL` for external service loves) |
+| `identity_decision` | `resolver`, `person`, `agent`, `server` |
+| `answer` | `person`, `agent`, `server`, `rule` |
+
+- **`server` is a linked server.** It is the kind of a satellite's link session, so what a satellite's clients say at the hub is attributed to the satellite ("Local credentials, sessions, and tokens" in `docs/internals/linking.md`). Migration `0010_actor_attribution` added it, and left rows written before it as they were.
+- **Session alone.** `observation_correction.actor_session_pid` and `import_run.session_pid` hold only the session. Its kind is the `client_kind` of the `library_revision` their `rev` names. `observation_listen.actor_session_pid` is the session, at the server that played it, that queued the track.
+- **No client.** A write with no client that records an actor is a person's, with no session.
+
+## Zone revision
+
+`listener.zones_rev` is the library revision that last set the listener's zones, 0 until one does. Clearing the zones is a set too and leaves no `listener_zone_period` row, so the revision is kept on the listener. `0010_actor_attribution` filled it with the newest `rev` of each listener's periods. `history.setZones` compares it with `expectedRevision` ("Local dates and zone periods" in `docs/internals/history.md`).
+
 ## Ratings and loves
 
 Listener ratings and service-reported loves live in `listener_rating`, enforced as append-only by `listener_rating_no_update` and `listener_rating_no_delete`:
@@ -70,7 +89,7 @@ Listener ratings and service-reported loves live in `listener_rating`, enforced 
 
 - **Every library table carries `rev INTEGER NOT NULL`.** Each write transaction in `LibraryStore` increments `library_meta.rev`, inserts a `library_revision` row, and stamps every inserted or updated row with that revision. `schema_snapshot::every_library_table_carries_the_revision_it_last_changed_at` enforces this in CI with exactly two exemptions: `schema_migration` (maintained by the migration runner outside library revisions) and `search_text` (an FTS5 virtual table and its SQLite shadow tables).
 - **Strict typing and public IDs.** Every regular table is declared `STRICT`. External public IDs are 16-byte `BLOB`s (`CHECK (length(...) = 16)`), generated as UUIDv7 except `play_event.public_id`, which is deterministically derived from its earliest observation so rebuilds preserve stable play IDs. Internal joins use `INTEGER PRIMARY KEY` rowids that never leave the server.
-- **Immutable checksummed migrations.** Migrations under `crates/ritornel-engine/migrations/{library,server}/` are embedded into the binary and recorded in `schema_migration` with their SHA-256 checksum. Editing a shipped migration causes startup and `schema_snapshot` tests to fail. Schema changes always add a new numbered migration and regenerate `schema/library.sql` and `schema/server.sql` with `mise run schema`.
+- **Immutable checksummed migrations.** Migrations under `crates/ritornel-engine/migrations/{library,server}/` are embedded into the binary and recorded in `schema_migration` with their SHA-256 checksum. Editing a shipped migration causes startup and `schema_snapshot` tests to fail. A changed `CHECK` is a table made again: `0010_actor_attribution` copies each table aside, drops it and makes it under its own name, since renaming onto a name that another table's trigger reads is refused while that table is gone. Schema changes always add a new numbered migration and regenerate `schema/library.sql` and `schema/server.sql` with `mise run schema`.
 
 ## Decisions
 

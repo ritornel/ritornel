@@ -546,6 +546,7 @@ fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_
             sent_mono_ms: 1,
             sent_boot: BOOT,
         },
+        None,
     );
     assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
     wrong.source_revision = 1;
@@ -557,6 +558,7 @@ fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_
             sent_mono_ms: 1,
             sent_boot: BOOT,
         },
+        None,
     );
     assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
@@ -675,7 +677,7 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         sent_boot: BOOT,
     };
     assert!(matches!(
-        rig.library.ingest_listen(&record, stamps).unwrap(),
+        rig.library.ingest_listen(&record, stamps, None).unwrap(),
         Ingested::Stored(_)
     ));
     let shown = |rig: &crate::scan_tests::Rig| {
@@ -1051,7 +1053,7 @@ fn a_counted_listen_is_recorded_before_it_is_sent_once_and_its_echo_joins_its_pl
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     // A 60% play counts; a 40% skip does not; a play from before scrobbling
@@ -1183,7 +1185,7 @@ fn a_delivery_a_run_left_sending_is_unknown_and_never_sent_again() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -1281,7 +1283,7 @@ fn a_queued_play_that_is_no_longer_eligible_is_withdrawn_and_never_sent() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     let excluded = at.listen(1, 0, start, 200_000);
@@ -1333,7 +1335,7 @@ fn a_queued_play_from_before_scrobbling_was_turned_on_again_is_withdrawn() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -1359,7 +1361,7 @@ fn an_echo_imported_while_its_scrobble_was_sending_joins_its_play_once_the_answe
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -1401,7 +1403,7 @@ fn a_play_another_scrobbler_already_sent_to_the_account_is_not_sent_again() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     let first = at.listen(1, 0, start, 200_000);
@@ -1454,7 +1456,7 @@ fn one_scrobble_another_player_sent_keeps_back_one_play_of_ours_and_no_more() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     // Two plays of one track in one second, as from two players at once,
     // and the other player scrobbled one of them itself.
@@ -1514,7 +1516,7 @@ fn scrobbles_another_player_sent_a_second_apart_each_keep_back_one_play_however_
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     // Plays of one track at 0, 2 and 4 seconds, and the other player's
     // scrobbles at 1 and 3: two scrobbles keep back two plays, never three,
@@ -1552,7 +1554,7 @@ fn a_play_withdrawn_under_names_edited_since_it_was_queued_claims_its_scrobble_u
     seed_metadata_claims(&at);
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -1658,7 +1660,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let (release, release_title): ([u8; 16], String) = at
         .library
@@ -1938,7 +1940,7 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     let sent = at.listen(1, 0, start, 200_000);
@@ -2027,7 +2029,7 @@ fn scrobbles_refused_with_their_request_count_until_the_account_takes_one_again(
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -2128,7 +2130,7 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let endpoint = at
         .library
@@ -2299,7 +2301,7 @@ fn a_recording_correction_by_date_range_or_to_unbound_survives_rebuild() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let endpoint = at
         .library
@@ -2382,7 +2384,7 @@ fn invalid_recording_correction_inputs_are_refused() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let endpoint = at
         .library
@@ -2535,7 +2537,7 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let endpoint = at
         .library
@@ -2636,7 +2638,7 @@ fn pending_delivery_is_withdrawn_when_its_listen_is_corrected_or_unbound() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 - 5 * MINUTE;
     let listen1 = at.listen(0x41, 0, start, 180_000);
@@ -2761,7 +2763,7 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     // Two listens starting in the same second, for track 0 (listen A, earlier
     // observation_id, and listen B, later observation_id).
@@ -2984,7 +2986,7 @@ fn continued_listens(at: &Library, start: i64, moved: bool) -> (ListenRecord, Li
     if moved {
         resumed.played_on_server = Id::from_bytes([0xab; 16]);
         at.library
-            .register_server(resumed.played_on_server, "Room")
+            .register_server(resumed.played_on_server, "Room", None)
             .unwrap();
     }
     resumed.start_reason = "resume".to_owned();
@@ -3000,7 +3002,7 @@ fn a_predecessor_arriving_late_does_not_schedule_its_play_again() {
         let at = library();
         let account = at
             .library
-            .ensure_service_account("lastfm", "someone")
+            .ensure_service_account("lastfm", "someone", None)
             .unwrap();
         let start = T0 + 10 * MINUTE;
         let (previous, resumed) = continued_listens(&at, start, moved);
@@ -3039,7 +3041,7 @@ fn a_play_waiting_to_be_sent_when_its_predecessor_arrives_is_sent_once_from_it()
         let at = library();
         let account = at
             .library
-            .ensure_service_account("lastfm", "someone")
+            .ensure_service_account("lastfm", "someone", None)
             .unwrap();
         let start = T0 + 10 * MINUTE;
         let (previous, resumed) = continued_listens(&at, start, moved);
@@ -3075,7 +3077,7 @@ fn an_echo_of_one_play_does_not_withdraw_another_play_of_the_same_track() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     // Two plays of one track a second apart, as two players could make.
@@ -3117,7 +3119,7 @@ fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() 
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     // Two plays of one track a second apart, and one of another track, all
@@ -3183,7 +3185,7 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     // Three plays waiting to be sent when the backup was taken.
@@ -3307,7 +3309,7 @@ fn a_play_joined_by_a_late_middle_listen_is_not_sent_again_from_its_first() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = T0 + 10 * MINUTE;
     // One hearing in three parts, each after a crash, the first and the
@@ -3357,7 +3359,7 @@ fn a_full_read_never_sets_aside_an_echo_that_joined_a_listens_play() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -3427,7 +3429,7 @@ fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_ex
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
@@ -3645,7 +3647,7 @@ fn metadata_edit_refreshes_never_attempted_delivery_but_withdraws_attempted_deli
     seed_metadata_claims(&at);
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     let first = at.listen(0x61, 0, start, 200_000);
@@ -3770,7 +3772,7 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
 
@@ -3921,7 +3923,7 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
     seed_metadata_claims(&at);
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
 
@@ -4016,7 +4018,7 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start_s = (T0 + 10 * MINUTE) / 1000;
     let start = start_s * 1000;
@@ -4175,11 +4177,11 @@ fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
     let at = library();
     let first = at
         .library
-        .ensure_service_account("lastfm", "first")
+        .ensure_service_account("lastfm", "first", None)
         .unwrap();
     let second = at
         .library
-        .ensure_service_account("lastfm", "second")
+        .ensure_service_account("lastfm", "second", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     let listen1 = at.listen(0xa1, 0, start, 200_000);
@@ -4301,7 +4303,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
             .unwrap();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start_s = (T0 + 10 * MINUTE) / 1000;
     let start = start_s * 1000;
@@ -4468,7 +4470,7 @@ fn attempted_pending_delivery_is_still_sent_when_only_duration_changes() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start = (T0 + 10 * MINUTE) / 1000 * 1000;
     let listen = at.listen(0xc1, 0, start, 200_000);
@@ -4521,7 +4523,7 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
     seed_metadata_claims(&at);
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start_s = (T0 + 10 * MINUTE) / 1000;
     let start = start_s * 1000;
@@ -4612,7 +4614,7 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start_s = (T0 + 10 * MINUTE) / 1000;
     let start = start_s * 1000;
@@ -4756,7 +4758,7 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
     let at = library();
     let account = at
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let start_s = (T0 + 10 * MINUTE) / 1000;
     let start = start_s * 1000;
@@ -4888,6 +4890,7 @@ fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_n
                 client: None,
             },
             at.listener,
+            None,
             periods,
             |changed| changed.to_string(),
         )
@@ -4935,7 +4938,7 @@ fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_n
     }
     // Nothing of a refused set was written.
     assert_eq!(rows(), before);
-    let mut read = at.library.zone_periods_of(at.listener).unwrap();
+    let mut read = at.library.zone_periods_of(at.listener).unwrap().periods;
     let mut expected = kept;
     read.sort_by(|a, b| a.zone.cmp(&b.zone));
     expected.sort_by(|a, b| a.zone.cmp(&b.zone));
@@ -5029,7 +5032,9 @@ fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
     let set = |request| {
         let periods = vec![alike("Europe/London"), alike("Europe/Paris")];
         at.library
-            .set_zone_periods(request, at.listener, periods, |changed| changed.to_string())
+            .set_zone_periods(request, at.listener, None, periods, |changed| {
+                changed.to_string()
+            })
     };
     assert_eq!(set(request()).unwrap(), "3");
     // The same periods in a command of its own are refused, and leave no
@@ -5042,13 +5047,150 @@ fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
         ..request()
     };
     assert!(matches!(set(fresh()), Err(Error::Invalid(_))));
-    assert_eq!(at.library.zone_periods_of(at.listener).unwrap(), []);
+    assert_eq!(
+        at.library.zone_periods_of(at.listener).unwrap(),
+        crate::ListenerZones::default()
+    );
     at.library
         .set_zone_periods(
             fresh(),
             at.listener,
+            None,
             vec![alike("Europe/Paris")],
             |changed| changed.to_string(),
         )
         .unwrap();
+}
+
+#[test]
+fn a_set_decided_on_zones_that_have_changed_since_is_refused_and_a_replay_is_not() {
+    let at = library();
+    let zone = |zone: &str| {
+        vec![ZonePeriodRow {
+            zone: zone.to_owned(),
+            from_ms: None,
+            to_ms: None,
+        }]
+    };
+    let set = |key: u8, expected: Option<i64>, periods: Vec<ZonePeriodRow>| {
+        at.library.set_zone_periods(
+            WriteRequest {
+                method: "history.setZones",
+                command: Some(crate::Command {
+                    id: Id::from_bytes([key; 16]),
+                    fingerprint: crate::Fingerprint::of("history.setZones", &[key]),
+                }),
+                client: None,
+            },
+            at.listener,
+            expected,
+            periods,
+            |changed| changed.to_string(),
+        )
+    };
+    let now = || at.library.zone_periods_of(at.listener).unwrap();
+    let library_revision = || at.library.meta().unwrap().revision;
+
+    // With no zones set, the revision is 0.
+    assert_eq!(now().revision, 0);
+    set(1, Some(0), zone("Europe/London")).unwrap();
+    let first = now();
+    assert_eq!(first.periods, zone("Europe/London"));
+    assert_eq!(first.revision, library_revision());
+
+    // Another client moves them on.
+    set(2, Some(first.revision), zone("Europe/Paris")).unwrap();
+    let second = now();
+    assert!(second.revision > first.revision);
+
+    // A set decided on what the first read is refused, says where they are
+    // now, and takes no revision and no receipt.
+    let before = library_revision();
+    for stale in [0, first.revision, second.revision + 1] {
+        let refused = set(3, Some(stale), zone("Asia/Tokyo"));
+        assert!(
+            matches!(refused, Err(Error::StaleZones { current }) if current == second.revision),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(now(), second);
+    assert_eq!(library_revision(), before);
+
+    // A command carried out before is answered from its receipt, though the
+    // revision it named is long past.
+    set(1, Some(0), zone("Europe/London")).unwrap();
+    assert_eq!(now(), second);
+    assert_eq!(library_revision(), before);
+
+    // The refused command, decided again, is taken; and one that names no
+    // revision replaces whatever is there.
+    set(3, Some(second.revision), zone("Asia/Tokyo")).unwrap();
+    assert_eq!(now().periods, zone("Asia/Tokyo"));
+    // The same zones set again are a change of their own.
+    let again = now().revision;
+    set(4, Some(again), zone("Asia/Tokyo")).unwrap();
+    assert!(now().revision > again);
+}
+
+#[test]
+fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_read_after() {
+    let at = library();
+    let set = |key: u8, expected: Option<i64>, zones: &[&str]| {
+        at.library.set_zone_periods(
+            WriteRequest {
+                method: "history.setZones",
+                command: Some(crate::Command {
+                    id: Id::from_bytes([key; 16]),
+                    fingerprint: crate::Fingerprint::of("history.setZones", &[key]),
+                }),
+                client: None,
+            },
+            at.listener,
+            expected,
+            zones
+                .iter()
+                .map(|zone| ZonePeriodRow {
+                    zone: (*zone).to_owned(),
+                    from_ms: None,
+                    to_ms: None,
+                })
+                .collect(),
+            |changed| changed.to_string(),
+        )
+    };
+    let now = || at.library.zone_periods_of(at.listener).unwrap();
+
+    // One client reads none.
+    assert_eq!(now(), crate::ListenerZones::default());
+    // Another adds one, and clears them.
+    set(1, Some(0), &["Europe/London"]).unwrap();
+    let added = now().revision;
+    set(2, Some(added), &[]).unwrap();
+    let cleared = now();
+    assert!(cleared.periods.is_empty());
+    assert!(cleared.revision > added);
+    assert_eq!(cleared.revision, at.library.meta().unwrap().revision);
+
+    // The first, whose none is not this none, is told where they are.
+    let refused = set(3, Some(0), &["Asia/Tokyo"]);
+    assert!(
+        matches!(refused, Err(Error::StaleZones { current }) if current == cleared.revision),
+        "{refused:?}"
+    );
+    // A set that was taken before is still answered from its receipt.
+    set(1, Some(0), &["Europe/London"]).unwrap();
+    assert_eq!(now(), cleared);
+    // Decided on the zones as they are, it is taken.
+    set(4, Some(cleared.revision), &["Asia/Tokyo"]).unwrap();
+    assert!(now().revision > cleared.revision);
+
+    // The listener's row is stamped with the write that changed it.
+    let stamped: bool = at
+        .library
+        .read(|connection| {
+            Ok(connection
+                .query_row("SELECT rev = zones_rev FROM listener", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert!(stamped);
 }

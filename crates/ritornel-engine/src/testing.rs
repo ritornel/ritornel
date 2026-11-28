@@ -105,3 +105,18 @@ pub(crate) fn cd_wav(sectors: u32, seed: u32) -> Vec<u8> {
     }
     bytes
 }
+
+/// Makes `connection`, an empty database, the saved library at schema 9,
+/// with rows in every table that records who said them.
+pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {
+    use crate::migrate::{LIBRARY, run};
+    let clock = FixedClock::at(1_794_780_000_000);
+    run(connection, &LIBRARY[..2], &clock).unwrap();
+    connection
+        .execute_batch(include_str!("../saved/library/0002.sql"))
+        .unwrap();
+    run(connection, &LIBRARY[..9], &clock).unwrap();
+    connection
+        .execute_batch(include_str!("../saved/library/0009.sql"))
+        .unwrap();
+}

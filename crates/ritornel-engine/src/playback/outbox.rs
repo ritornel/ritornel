@@ -112,7 +112,7 @@ pub fn deliver_listens(
 ) -> Result<Delivered, Error> {
     deliver_listens_to(
         server,
-        &|record, stamps| library.ingest_listen(record, stamps),
+        &|record, stamps| library.ingest_listen(record, stamps, None),
         clock,
         stamps,
         after_ingest,

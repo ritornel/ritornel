@@ -483,7 +483,9 @@ mod tests {
         )
         .unwrap();
         let listener = library.default_listener().unwrap().unwrap();
-        let account = library.ensure_service_account("lastfm", "someone").unwrap();
+        let account = library
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
 
         // Seed one track in `library.db` so the staged listen resolves cleanly.
         let app_id = Id::from_bytes([0x11; 16]);

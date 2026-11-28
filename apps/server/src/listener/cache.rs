@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub(super) async fn cached(
     State(core): State<Arc<Core>>,
-    Extension(grant): Extension<SessionGrant>,
+    Extension(Caller { grant, .. }): Extension<Caller>,
     Extension(peer): Extension<Option<Peer>>,
     Extension(layer): Extension<ArtifactLayer>,
     Path(key): Path<String>,

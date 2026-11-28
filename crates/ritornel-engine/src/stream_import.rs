@@ -618,9 +618,8 @@ impl LibraryStore {
         run: Id,
         records: Vec<SpotifyStream>,
         reader: String,
-        session: Option<Id>,
     ) -> Result<(StoredRun, Option<ImportReport>), Error> {
-        self.apply_streams_with(request, run, records, reader, session, None)
+        self.apply_streams_with(request, run, records, reader, None)
     }
 
     /// As [`apply_streams`](Self::apply_streams), checking `cancel` inside
@@ -631,10 +630,9 @@ impl LibraryStore {
         run: Id,
         records: Vec<SpotifyStream>,
         reader: String,
-        session: Option<Id>,
         cancel: crate::JobCancel,
     ) -> Result<(StoredRun, Option<ImportReport>), Error> {
-        self.apply_streams_with(request, run, records, reader, session, Some(cancel))
+        self.apply_streams_with(request, run, records, reader, Some(cancel))
     }
 
     fn apply_streams_with(
@@ -643,7 +641,6 @@ impl LibraryStore {
         run: Id,
         records: Vec<SpotifyStream>,
         reader: String,
-        session: Option<Id>,
         cancel: Option<crate::JobCancel>,
     ) -> Result<(StoredRun, Option<ImportReport>), Error> {
         if let Some(cancel) = &cancel {
@@ -655,6 +652,7 @@ impl LibraryStore {
         // The report goes beside the write's result, which a command sent
         // again is answered with, and not in it.
         let (sent, report_of) = std::sync::mpsc::channel();
+        let session = request.client.map(|client| client.session);
         let written = self.write_guarded(request, cancel, move |write| {
             if let Some(stored) = stored_run(write.connection(), run)? {
                 return Ok(serde_json::to_string(&stored)?);

@@ -13,6 +13,7 @@
 --   0007_delivery_sender  273949eacea8c041c35ba8fc54bc4e9c3f74a65a1c73bbf43106c987140c45cb
 --   0008_spotify_streams  e9ce8045bd8ecad934d57ecb7150f891907050e0591b711f9884c1231d1747e1
 --   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
+--   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -293,24 +294,6 @@ CREATE TABLE metadata_claim (
   FOREIGN KEY (source_item_id, revision_id) REFERENCES source_item_revision (source_item_id, id)
 ) STRICT;
 
-CREATE TABLE metadata_edit (
-  id                 INTEGER PRIMARY KEY,
-  entity_kind        TEXT NOT NULL CHECK (entity_kind IN ('recording', 'track_appearance', 'release', 'release_group', 'artist')),   -- a release group's kind and first year are edited on the group
-  entity_id          INTEGER NOT NULL,                              -- the row of that kind; read through its canonical_id after a merge, where the kind has one
-  field              TEXT NOT NULL,                                 -- the same names as metadata_claim.field
-  value              TEXT NOT NULL,
-  ordinal            INTEGER NOT NULL DEFAULT 0,
-  actor_kind         TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent')),
-  actor_session_pid  BLOB CHECK (length(actor_session_pid) = 16),
-  edited_at_ms       INTEGER NOT NULL,
-  withdrawn_at_ms    INTEGER,                                       -- NULL while the edit is in force
-  rev                INTEGER NOT NULL
-) STRICT;
-
-CREATE UNIQUE INDEX metadata_edit_in_force
-  ON metadata_edit (entity_kind, entity_id, field, ordinal)
-  WHERE withdrawn_at_ms IS NULL;
-
 CREATE TABLE assignment (
   id                INTEGER PRIMARY KEY,
   source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
@@ -350,17 +333,6 @@ BEFORE DELETE ON assignment
 BEGIN
   SELECT RAISE(ABORT, 'assignment is insert-only: rows are never deleted');
 END;
-
-CREATE TABLE identity_exclusion (
-  id                INTEGER PRIMARY KEY,
-  source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
-  recording_id      INTEGER NOT NULL REFERENCES recording(id),
-  actor_kind        TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent')),
-  actor_session_pid BLOB CHECK (length(actor_session_pid) = 16),
-  reason            TEXT,
-  created_at_ms     INTEGER NOT NULL,
-  rev               INTEGER NOT NULL
-) STRICT;
 
 CREATE TABLE audio_asset (
   id                 INTEGER PRIMARY KEY,
@@ -444,7 +416,7 @@ CREATE TABLE listener (
   public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
   name              TEXT NOT NULL,
   rev               INTEGER NOT NULL
-) STRICT;
+, zones_rev INTEGER NOT NULL DEFAULT 0) STRICT;
 
 CREATE TABLE history_endpoint (
   id                INTEGER PRIMARY KEY,
@@ -636,38 +608,6 @@ CREATE TABLE listener_zone_period (
   rev               INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE listener_rating (
-  id                 INTEGER PRIMARY KEY,
-  listener_id        INTEGER NOT NULL REFERENCES listener(id),             -- whose taste this is
-  recording_id       INTEGER REFERENCES recording(id),                     -- said in Ritornel: the recording it was said of
-  source_item_id     INTEGER REFERENCES source_item(id),                   -- reported from outside: the source item it is about, whether or not that item is assigned to a recording
-  kind               TEXT NOT NULL CHECK (kind IN ('rating', 'love')),     -- a love is never turned into stars, nor stars into a love
-  value              INTEGER CHECK (value BETWEEN 0 AND 100),              -- a rating: ten to the half star, so 100 is five stars. NULL on a love and on a row that clears
-  cleared            INTEGER NOT NULL DEFAULT 0 CHECK (cleared IN (0, 1)), -- 1: this row takes the rating or the love away again
-  endpoint_id        INTEGER REFERENCES history_endpoint(id),              -- what said it, when it came from outside: a Last.fm account, later a device. NULL when it was said in Ritornel
-  actor_kind         TEXT CHECK (actor_kind IN ('person', 'agent')),       -- who said it, when it was said in Ritornel
-  actor_session_pid  BLOB CHECK (length(actor_session_pid) = 16),          -- the client session it was said through
-  rated_at_ms        INTEGER NOT NULL,                                     -- when it was said, by whoever said it: for a love from Last.fm, the time Last.fm gives
-  rev                INTEGER NOT NULL,
-  CHECK ((kind = 'rating' AND cleared = 0) = (value IS NOT NULL)),
-  CHECK ((recording_id IS NULL) <> (source_item_id IS NULL)),              -- it is about a recording or about a source item: one or the other
-  CHECK ((endpoint_id IS NULL) = (actor_kind IS NOT NULL)),                -- said here by someone, or reported by something: one or the other
-  CHECK ((endpoint_id IS NULL) = (source_item_id IS NULL)),                -- and the two go together: a report names a source item, and what is said here names a recording
-  CHECK (actor_session_pid IS NULL OR actor_kind IS NOT NULL)
-) STRICT;
-
-CREATE TRIGGER listener_rating_no_update
-BEFORE UPDATE ON listener_rating
-BEGIN
-  SELECT RAISE(ABORT, 'listener_rating is append-only: a changed rating is a new row');
-END;
-
-CREATE TRIGGER listener_rating_no_delete
-BEFORE DELETE ON listener_rating
-BEGIN
-  SELECT RAISE(ABORT, 'listener_rating is append-only: clearing a rating is a new row');
-END;
-
 CREATE TABLE history_ingest_conflict (
   id                       INTEGER PRIMARY KEY,
   endpoint_id              INTEGER NOT NULL REFERENCES history_endpoint(id),
@@ -788,8 +728,6 @@ WHERE counts = 1 AND excluded = 0 AND event_at_utc_ms IS NOT NULL;
 
 CREATE INDEX metadata_claim_item ON metadata_claim (source_item_id, field);
 
-CREATE INDEX listener_rating_reported ON listener_rating (endpoint_id, kind, source_item_id);
-
 CREATE TABLE "observation_correction" (
   observation_id      INTEGER PRIMARY KEY REFERENCES history_observation(id),
   verb                TEXT NOT NULL CHECK (verb IN ('exclude', 'set_listener', 'split', 'join', 'set_clock_offset', 'set_recording', 'revoke')),
@@ -882,44 +820,6 @@ CREATE TABLE artist_key (
 ) STRICT;
 
 CREATE INDEX artist_key_artist ON artist_key (artist_id);
-
-CREATE TABLE "identity_decision" (
-  id                   INTEGER PRIMARY KEY,
-  action               TEXT NOT NULL CHECK (action IN ('bind', 'unbind', 'merge', 'unmerge')),
-  source_item_id       INTEGER REFERENCES source_item(id),   -- bind and unbind: the item decided
-  entity_kind          TEXT CHECK (entity_kind IN ('recording', 'artist', 'release', 'track_appearance')),   -- merge and unmerge: what was redirected
-  entity_id            INTEGER,                              -- the row whose redirect was set or cleared
-  target_entity_id     INTEGER,                              -- merge: where it now points
-  method               TEXT NOT NULL CHECK (method IN ('user', 'same_audio', 'identifier', 'tags_duration', 'new', 'scrobble_text')),   -- scrobble_text: a text-only item bound or unbound by its artist and title
-  resolver_version     INTEGER NOT NULL,
-  normalizer_version   INTEGER NOT NULL,
-  score                REAL CHECK (score BETWEEN 0 AND 1),   -- a distance; 0 for exact methods, NULL for a user or unbind decision
-  runner_up_gap        REAL,                                 -- NULL with no runner-up
-  penalty_vector_json  TEXT,
-  evidence_json        TEXT NOT NULL,                        -- claims used (by namespace or field and value, never by row ID), candidates with distances, contradictions
-  needs_review         INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
-  actor_kind           TEXT NOT NULL CHECK (actor_kind IN ('resolver', 'person', 'agent')),
-  actor_session_pid    BLOB CHECK (length(actor_session_pid) = 16),
-  rationale            TEXT,
-  decided_at_ms        INTEGER NOT NULL,
-  rev                  INTEGER NOT NULL,
-  CHECK ((action IN ('bind', 'unbind')) = (source_item_id IS NOT NULL)),
-  CHECK ((action IN ('bind', 'unbind')) = (entity_kind IS NULL AND entity_id IS NULL)),
-  CHECK ((action = 'merge') = (target_entity_id IS NOT NULL)),
-  CHECK (action <> 'unbind' OR score IS NULL)
-) STRICT;
-
-CREATE TRIGGER identity_decision_no_update
-BEFORE UPDATE ON identity_decision
-BEGIN
-  SELECT RAISE(ABORT, 'identity_decision is immutable');
-END;
-
-CREATE TRIGGER identity_decision_no_delete
-BEFORE DELETE ON identity_decision
-BEGIN
-  SELECT RAISE(ABORT, 'identity_decision is immutable');
-END;
 
 CREATE TABLE "alias_observation" (
   id                  INTEGER PRIMARY KEY,
@@ -1291,62 +1191,6 @@ CREATE TABLE proposal_evidence (
   UNIQUE (proposal_id, role, disc_id, lookup_response_id)
 ) STRICT;
 
-CREATE TABLE answer (
-  id                      INTEGER PRIMARY KEY,
-  public_id               BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  verb                    TEXT NOT NULL CHECK (length(verb) > 0),               -- 'confirm', 'decline', 'stop_asking', 'apart' or 'undo'
-  kind                    TEXT CHECK (length(kind) > 0),                        -- what a yes or a no was about: 'album' or 'edition'; NULL otherwise
-  proposal_public_id      BLOB CHECK (proposal_public_id IS NULL OR length(proposal_public_id) = 16),
-  proposal_fingerprint    TEXT,                                                 -- the proposal as it was shown
-  candidate               TEXT,                                                 -- what a yes or a no named: a release group, or for an edition a release
-  undoes_answer_id        INTEGER REFERENCES answer(id),
-  actor_kind              TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'rule')),
-  actor_session_pid       BLOB CHECK (actor_session_pid IS NULL OR length(actor_session_pid) = 16),
-  answered_at_ms          INTEGER NOT NULL,
-  layout_version          INTEGER NOT NULL,
-  reader_version          INTEGER NOT NULL,
-  proposer_version        INTEGER NOT NULL,
-  evidence_json           TEXT NOT NULL,                                        -- what it rested on, by value
-  before_json             TEXT NOT NULL,                                        -- each file's assignment before it
-  rev                     INTEGER NOT NULL,
-  CHECK (verb <> 'confirm' OR (kind IS NOT NULL AND proposal_public_id IS NOT NULL
-                                AND proposal_fingerprint IS NOT NULL AND candidate IS NOT NULL
-                                AND undoes_answer_id IS NULL)),
-  CHECK ((verb = 'undo') = (undoes_answer_id IS NOT NULL)),
-  CHECK (verb <> 'undo' OR (kind IS NULL AND proposal_public_id IS NULL
-                             AND proposal_fingerprint IS NULL AND candidate IS NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX answer_undone ON answer (undoes_answer_id) WHERE undoes_answer_id IS NOT NULL;
-
-CREATE TRIGGER answer_no_update
-BEFORE UPDATE ON answer
-BEGIN
-  SELECT RAISE(ABORT, 'answer is immutable');
-END;
-
-CREATE TRIGGER answer_no_delete
-BEFORE DELETE ON answer
-BEGIN
-  SELECT RAISE(ABORT, 'answer is immutable');
-END;
-
-CREATE TRIGGER answer_undoes_an_answer
-BEFORE INSERT ON answer
-WHEN NEW.undoes_answer_id IS NOT NULL
- AND NOT EXISTS (SELECT 1 FROM answer WHERE id = NEW.undoes_answer_id AND verb <> 'undo')
-BEGIN
-  SELECT RAISE(ABORT, 'an undo names an answer that is not an undo');
-END;
-
-CREATE TRIGGER answer_no_replace
-BEFORE INSERT ON answer
-WHEN EXISTS (SELECT 1 FROM answer
-             WHERE id = NEW.id OR public_id = NEW.public_id OR undoes_answer_id = NEW.undoes_answer_id)
-BEGIN
-  SELECT RAISE(ABORT, 'answer is immutable');
-END;
-
 CREATE TABLE answer_value (
   id                        INTEGER PRIMARY KEY,
   answer_id                 INTEGER NOT NULL REFERENCES answer(id),
@@ -1580,4 +1424,161 @@ WHEN EXISTS (SELECT 1 FROM answer_rule_item
              WHERE id = NEW.id OR (rule_id = NEW.rule_id AND source_item_id = NEW.source_item_id))
 BEGIN
   SELECT RAISE(ABORT, 'answer_rule_item is immutable');
+END;
+
+CREATE TABLE metadata_edit (
+  id                 INTEGER PRIMARY KEY,
+  entity_kind        TEXT NOT NULL CHECK (entity_kind IN ('recording', 'track_appearance', 'release', 'release_group', 'artist')),   -- a release group's kind and first year are edited on the group
+  entity_id          INTEGER NOT NULL,                              -- the row of that kind; read through its canonical_id after a merge, where the kind has one
+  field              TEXT NOT NULL,                                 -- the same names as metadata_claim.field
+  value              TEXT NOT NULL,
+  ordinal            INTEGER NOT NULL DEFAULT 0,
+  actor_kind         TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'server')),
+  actor_session_pid  BLOB CHECK (length(actor_session_pid) = 16),
+  edited_at_ms       INTEGER NOT NULL,
+  withdrawn_at_ms    INTEGER,                                       -- NULL while the edit is in force
+  rev                INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX metadata_edit_in_force
+  ON metadata_edit (entity_kind, entity_id, field, ordinal)
+  WHERE withdrawn_at_ms IS NULL;
+
+CREATE TABLE identity_decision (
+  id                   INTEGER PRIMARY KEY,
+  action               TEXT NOT NULL CHECK (action IN ('bind', 'unbind', 'merge', 'unmerge')),
+  source_item_id       INTEGER REFERENCES source_item(id),   -- bind and unbind: the item decided
+  entity_kind          TEXT CHECK (entity_kind IN ('recording', 'artist', 'release', 'track_appearance')),   -- merge and unmerge: what was redirected
+  entity_id            INTEGER,                              -- the row whose redirect was set or cleared
+  target_entity_id     INTEGER,                              -- merge: where it now points
+  method               TEXT NOT NULL CHECK (method IN ('user', 'same_audio', 'identifier', 'tags_duration', 'new', 'scrobble_text')),   -- scrobble_text: a text-only item bound or unbound by its artist and title
+  resolver_version     INTEGER NOT NULL,
+  normalizer_version   INTEGER NOT NULL,
+  score                REAL CHECK (score BETWEEN 0 AND 1),   -- a distance; 0 for exact methods, NULL for a user or unbind decision
+  runner_up_gap        REAL,                                 -- NULL with no runner-up
+  penalty_vector_json  TEXT,
+  evidence_json        TEXT NOT NULL,                        -- claims used (by namespace or field and value, never by row ID), candidates with distances, contradictions
+  needs_review         INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+  actor_kind           TEXT NOT NULL CHECK (actor_kind IN ('resolver', 'person', 'agent', 'server')),
+  actor_session_pid    BLOB CHECK (length(actor_session_pid) = 16),
+  rationale            TEXT,
+  decided_at_ms        INTEGER NOT NULL,
+  rev                  INTEGER NOT NULL,
+  CHECK ((action IN ('bind', 'unbind')) = (source_item_id IS NOT NULL)),
+  CHECK ((action IN ('bind', 'unbind')) = (entity_kind IS NULL AND entity_id IS NULL)),
+  CHECK ((action = 'merge') = (target_entity_id IS NOT NULL)),
+  CHECK (action <> 'unbind' OR score IS NULL)
+) STRICT;
+
+CREATE TRIGGER identity_decision_no_update
+BEFORE UPDATE ON identity_decision
+BEGIN
+  SELECT RAISE(ABORT, 'identity_decision is immutable');
+END;
+
+CREATE TRIGGER identity_decision_no_delete
+BEFORE DELETE ON identity_decision
+BEGIN
+  SELECT RAISE(ABORT, 'identity_decision is immutable');
+END;
+
+CREATE TABLE identity_exclusion (
+  id                INTEGER PRIMARY KEY,
+  source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
+  recording_id      INTEGER NOT NULL REFERENCES recording(id),
+  actor_kind        TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'server')),
+  actor_session_pid BLOB CHECK (length(actor_session_pid) = 16),
+  reason            TEXT,
+  created_at_ms     INTEGER NOT NULL,
+  rev               INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE listener_rating (
+  id                 INTEGER PRIMARY KEY,
+  listener_id        INTEGER NOT NULL REFERENCES listener(id),             -- whose taste this is
+  recording_id       INTEGER REFERENCES recording(id),                     -- said in Ritornel: the recording it was said of
+  source_item_id     INTEGER REFERENCES source_item(id),                   -- reported from outside: the source item it is about, whether or not that item is assigned to a recording
+  kind               TEXT NOT NULL CHECK (kind IN ('rating', 'love')),     -- a love is never turned into stars, nor stars into a love
+  value              INTEGER CHECK (value BETWEEN 0 AND 100),              -- a rating: ten to the half star, so 100 is five stars. NULL on a love and on a row that clears
+  cleared            INTEGER NOT NULL DEFAULT 0 CHECK (cleared IN (0, 1)), -- 1: this row takes the rating or the love away again
+  endpoint_id        INTEGER REFERENCES history_endpoint(id),              -- what said it, when it came from outside: a Last.fm account, later a device. NULL when it was said in Ritornel
+  actor_kind         TEXT CHECK (actor_kind IN ('person', 'agent', 'server')), -- who said it, when it was said in Ritornel
+  actor_session_pid  BLOB CHECK (length(actor_session_pid) = 16),          -- the client session it was said through
+  rated_at_ms        INTEGER NOT NULL,                                     -- when it was said, by whoever said it: for a love from Last.fm, the time Last.fm gives
+  rev                INTEGER NOT NULL,
+  CHECK ((kind = 'rating' AND cleared = 0) = (value IS NOT NULL)),
+  CHECK ((recording_id IS NULL) <> (source_item_id IS NULL)),              -- it is about a recording or about a source item: one or the other
+  CHECK ((endpoint_id IS NULL) = (actor_kind IS NOT NULL)),                -- said here by someone, or reported by something: one or the other
+  CHECK ((endpoint_id IS NULL) = (source_item_id IS NULL)),                -- and the two go together: a report names a source item, and what is said here names a recording
+  CHECK (actor_session_pid IS NULL OR actor_kind IS NOT NULL)
+) STRICT;
+
+CREATE TRIGGER listener_rating_no_update
+BEFORE UPDATE ON listener_rating
+BEGIN
+  SELECT RAISE(ABORT, 'listener_rating is append-only: a changed rating is a new row');
+END;
+
+CREATE TRIGGER listener_rating_no_delete
+BEFORE DELETE ON listener_rating
+BEGIN
+  SELECT RAISE(ABORT, 'listener_rating is append-only: clearing a rating is a new row');
+END;
+
+CREATE INDEX listener_rating_reported ON listener_rating (endpoint_id, kind, source_item_id);
+
+CREATE TABLE answer (
+  id                      INTEGER PRIMARY KEY,
+  public_id               BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  verb                    TEXT NOT NULL CHECK (length(verb) > 0),               -- 'confirm', 'decline', 'stop_asking', 'apart' or 'undo'
+  kind                    TEXT CHECK (length(kind) > 0),                        -- what a yes or a no was about: 'album' or 'edition'; NULL otherwise
+  proposal_public_id      BLOB CHECK (proposal_public_id IS NULL OR length(proposal_public_id) = 16),
+  proposal_fingerprint    TEXT,                                                 -- the proposal as it was shown
+  candidate               TEXT,                                                 -- what a yes or a no named: a release group, or for an edition a release
+  undoes_answer_id        INTEGER REFERENCES answer(id),
+  actor_kind              TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'server', 'rule')),
+  actor_session_pid       BLOB CHECK (actor_session_pid IS NULL OR length(actor_session_pid) = 16),
+  answered_at_ms          INTEGER NOT NULL,
+  layout_version          INTEGER NOT NULL,
+  reader_version          INTEGER NOT NULL,
+  proposer_version        INTEGER NOT NULL,
+  evidence_json           TEXT NOT NULL,                                        -- what it rested on, by value
+  before_json             TEXT NOT NULL,                                        -- each file's assignment before it
+  rev                     INTEGER NOT NULL,
+  CHECK (verb <> 'confirm' OR (kind IS NOT NULL AND proposal_public_id IS NOT NULL
+                                AND proposal_fingerprint IS NOT NULL AND candidate IS NOT NULL
+                                AND undoes_answer_id IS NULL)),
+  CHECK ((verb = 'undo') = (undoes_answer_id IS NOT NULL)),
+  CHECK (verb <> 'undo' OR (kind IS NULL AND proposal_public_id IS NULL
+                             AND proposal_fingerprint IS NULL AND candidate IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX answer_undone ON answer (undoes_answer_id) WHERE undoes_answer_id IS NOT NULL;
+
+CREATE TRIGGER answer_no_update
+BEFORE UPDATE ON answer
+BEGIN
+  SELECT RAISE(ABORT, 'answer is immutable');
+END;
+
+CREATE TRIGGER answer_no_delete
+BEFORE DELETE ON answer
+BEGIN
+  SELECT RAISE(ABORT, 'answer is immutable');
+END;
+
+CREATE TRIGGER answer_undoes_an_answer
+BEFORE INSERT ON answer
+WHEN NEW.undoes_answer_id IS NOT NULL
+ AND NOT EXISTS (SELECT 1 FROM answer WHERE id = NEW.undoes_answer_id AND verb <> 'undo')
+BEGIN
+  SELECT RAISE(ABORT, 'an undo names an answer that is not an undo');
+END;
+
+CREATE TRIGGER answer_no_replace
+BEFORE INSERT ON answer
+WHEN EXISTS (SELECT 1 FROM answer
+             WHERE id = NEW.id OR public_id = NEW.public_id OR undoes_answer_id = NEW.undoes_answer_id)
+BEGIN
+  SELECT RAISE(ABORT, 'answer is immutable');
 END;

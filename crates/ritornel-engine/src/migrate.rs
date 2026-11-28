@@ -109,6 +109,11 @@ pub(crate) const LIBRARY: &[Migration] = &[
         name: "0009_corrections",
         sql: include_str!("../migrations/library/0009_corrections.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_actor_attribution",
+        sql: include_str!("../migrations/library/0010_actor_attribution.sql"),
+    },
 ];
 
 /// What a run did.
@@ -553,5 +558,247 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The tables that record who said each of their rows.
+    const ATTRIBUTED: [&str; 5] = [
+        "metadata_edit",
+        "identity_decision",
+        "identity_exclusion",
+        "listener_rating",
+        "answer",
+    ];
+
+    /// A library at schema 9, with rows of several kinds in every table that
+    /// records who said them.
+    fn at_schema_nine(connection: &mut Connection) {
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        crate::testing::library_at_schema_nine(connection);
+        for table in ATTRIBUTED {
+            let kinds: i64 = connection
+                .query_row(
+                    &format!("SELECT count(DISTINCT actor_kind) FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(kinds >= 2, "{table} has rows of several kinds");
+        }
+    }
+
+    /// Every row of every table but the migration ledger, as SQL literals.
+    fn rows(connection: &Connection) -> std::collections::BTreeMap<String, Vec<String>> {
+        tables(connection)
+            .into_iter()
+            .filter(|table| table != "schema_migration")
+            .map(|table| {
+                let columns: Vec<String> = connection
+                    .prepare("SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?1)")
+                    .unwrap()
+                    .query_map([&table], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                let rows = connection
+                    .prepare(&format!(
+                        "SELECT concat_ws(',', {}) FROM \"{table}\" ORDER BY 1",
+                        columns.join(", ")
+                    ))
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// Every table, index, trigger and view, by its name, with its SQL.
+    fn schema(connection: &Connection) -> std::collections::BTreeMap<String, Option<String>> {
+        connection
+            .prepare("SELECT name, sql FROM sqlite_schema")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn attributing_servers_keeps_every_row_and_adds_only_who_may_be_named_and_the_zones_revision() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        let (mut rows_before, mut expected) = (rows(&connection), schema(&connection));
+
+        let migrated = run(&mut connection, &LIBRARY[..10], &FixedClock::at(2_000)).unwrap();
+        assert_eq!((migrated.applied, migrated.version), (1, 10));
+        // Each listener's zones are at the newest revision that set one, and
+        // at 0 where none did.
+        for (listener, zones_rev) in rows_before
+            .get_mut("listener")
+            .unwrap()
+            .iter_mut()
+            .zip([4, 0])
+        {
+            listener.push_str(&format!(",{zones_rev}"));
+        }
+        assert_eq!(rows(&connection), rows_before);
+        let sql = expected.get_mut("listener").unwrap().as_mut().unwrap();
+        *sql = sql.replace(") STRICT", ", zones_rev INTEGER NOT NULL DEFAULT 0) STRICT");
+
+        // The same tables, indexes and triggers, but for one more kind in
+        // each of the five.
+        for table in ATTRIBUTED {
+            let sql = expected.get_mut(table).unwrap().as_mut().unwrap();
+            *sql = sql
+                .replace(
+                    &format!("CREATE TABLE \"{table}\""),
+                    &format!("CREATE TABLE {table}"),
+                )
+                .replace("'person', 'agent'", "'person', 'agent', 'server'");
+        }
+        // But for how it is spaced.
+        let squeeze = |schema: std::collections::BTreeMap<String, Option<String>>| {
+            schema
+                .into_iter()
+                .map(|(name, sql)| {
+                    let words = sql.map(|sql| sql.split_whitespace().collect::<String>());
+                    (name, words)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(squeeze(schema(&connection)), squeeze(expected));
+
+        let sound: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sound, "ok");
+        let dangling: i64 = connection
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(dangling, 0);
+        let enforced: bool = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(enforced);
+    }
+
+    /// A row of `table` said by `kind` through a session.
+    fn said(table: &str, kind: &str) -> String {
+        let session = "X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c'";
+        match table {
+            "metadata_edit" => format!(
+                "INSERT INTO metadata_edit
+                   (entity_kind, entity_id, field, value, actor_kind, actor_session_pid, edited_at_ms, rev)
+                 VALUES ('artist', 2, 'name', 'Glass Harbour', '{kind}', {session}, 1, 8)"
+            ),
+            "identity_decision" => format!(
+                "INSERT INTO identity_decision
+                   (action, source_item_id, method, resolver_version, normalizer_version,
+                    evidence_json, actor_kind, actor_session_pid, decided_at_ms, rev)
+                 VALUES ('unbind', 3, 'user', 2, 1, '{{}}', '{kind}', {session}, 1, 8)"
+            ),
+            "identity_exclusion" => format!(
+                "INSERT INTO identity_exclusion
+                   (source_item_id, recording_id, actor_kind, actor_session_pid, created_at_ms, rev)
+                 VALUES (2, 1, '{kind}', {session}, 1, 8)"
+            ),
+            "listener_rating" => format!(
+                "INSERT INTO listener_rating
+                   (listener_id, recording_id, kind, value, actor_kind, actor_session_pid,
+                    rated_at_ms, rev)
+                 VALUES (1, 1, 'rating', 40, '{kind}', {session}, 1, 8)"
+            ),
+            "answer" => format!(
+                "INSERT INTO answer
+                   (public_id, verb, actor_kind, actor_session_pid, answered_at_ms, layout_version,
+                    reader_version, proposer_version, evidence_json, before_json, rev)
+                 VALUES (randomblob(16), 'apart', '{kind}', {session}, 1, 1, 1, 1, '{{}}', '{{}}', 8)"
+            ),
+            other => panic!("{other} records no one"),
+        }
+    }
+
+    #[test]
+    fn a_server_may_be_named_once_the_library_is_at_schema_ten_and_nothing_else_new_may() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        for table in ATTRIBUTED {
+            let refused = connection.execute(&said(table, "server"), []);
+            assert!(refused.is_err(), "{table} at schema 9");
+        }
+        run(&mut connection, &LIBRARY[..10], &FixedClock::at(2_000)).unwrap();
+        for table in ATTRIBUTED {
+            for (kind, taken) in [
+                ("server", true),
+                ("resolver", table == "identity_decision"),
+                ("rule", table == "answer"),
+                ("somebody", false),
+            ] {
+                let transaction = connection.transaction().unwrap();
+                let said = transaction.execute(&said(table, kind), []);
+                assert_eq!(said.is_ok(), taken, "{table} of {kind}: {said:?}");
+                if taken {
+                    let kept: (String, [u8; 16]) = transaction
+                        .query_row(
+                            &format!(
+                                "SELECT actor_kind, actor_session_pid FROM {table}
+                                 ORDER BY id DESC LIMIT 1"
+                            ),
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(kept, (kind.to_owned(), [0x7c; 16]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_immutable_before_servers_were_attributed_still_is() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        at_schema_nine(&mut connection);
+        run(&mut connection, &LIBRARY[..10], &FixedClock::at(2_000)).unwrap();
+        let before = rows(&connection);
+        for refused in [
+            "UPDATE identity_decision SET actor_kind = 'server' WHERE id = 4",
+            "DELETE FROM identity_decision WHERE id = 8",
+            "UPDATE listener_rating SET actor_kind = 'server' WHERE id = 3",
+            "DELETE FROM listener_rating WHERE id = 3",
+            "UPDATE answer SET actor_kind = 'server' WHERE id = 1",
+            "DELETE FROM answer WHERE id = 7",
+            "INSERT OR REPLACE INTO answer SELECT * FROM answer WHERE id = 7",
+            // A second undo of one answer, and an undo of an undo.
+            "INSERT INTO answer SELECT 20, randomblob(16), verb, kind, proposal_public_id,
+               proposal_fingerprint, candidate, undoes_answer_id, actor_kind, actor_session_pid,
+               answered_at_ms, layout_version, reader_version, proposer_version, evidence_json,
+               before_json, rev FROM answer WHERE id = 5",
+            "INSERT INTO answer SELECT 21, randomblob(16), verb, kind, proposal_public_id,
+               proposal_fingerprint, candidate, 5, actor_kind, actor_session_pid,
+               answered_at_ms, layout_version, reader_version, proposer_version, evidence_json,
+               before_json, rev FROM answer WHERE id = 5",
+            // The triggers of other tables that read answer.
+            "UPDATE answer_value SET withdrawn_by_answer_id = NULL WHERE id = 2",
+            "UPDATE answer_value SET withdrawn_by_answer_id = 5 WHERE id = 1",
+            "INSERT INTO answer_value (answer_id, source_item_id, field, ordinal, value, origin, rev)
+             VALUES (2, 2, 'album', 0, 'x', 'catalogue', 8)",
+            "INSERT INTO answer_rule (answer_id, kind, rev) VALUES (1, 'stop_asking', 8)",
+            // One edit of a field in force, and foreign keys both ways.
+            "INSERT INTO metadata_edit (entity_kind, entity_id, field, value, actor_kind,
+               edited_at_ms, rev) VALUES ('recording', 1, 'title', 'x', 'server', 1, 8)",
+            "INSERT INTO answer_dependency (answer_id, depends_on_answer_id, rev) VALUES (1, 99, 8)",
+            "INSERT INTO identity_exclusion (source_item_id, recording_id, actor_kind,
+               created_at_ms, rev) VALUES (99, 1, 'server', 1, 8)",
+        ] {
+            let said = connection.execute(refused, []);
+            assert!(said.is_err(), "{refused}");
+        }
+        assert_eq!(rows(&connection), before);
     }
 }

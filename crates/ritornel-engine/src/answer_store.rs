@@ -27,7 +27,7 @@ use crate::evidence_store::{revision, unsigned};
 use crate::library_store::Write;
 use crate::proposal_store::StoredValue;
 use crate::resolve_store::{resolve_in, rows};
-use crate::{Error, Id, LibraryStore, SubjectKind, WriteRequest, Written};
+use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
 /// Where one file was before an answer: its assignment's rows.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1017,18 +1017,6 @@ pub(crate) fn redirects_into(
     Ok(found)
 }
 
-/// Who gave an answer, as the ledger records it.
-fn actor(request: &WriteRequest) -> (&'static str, Option<[u8; 16]>) {
-    let kind = match request.client.map(|client| client.kind) {
-        Some(SubjectKind::Agent) => "agent",
-        _ => "person",
-    };
-    (
-        kind,
-        request.client.map(|client| *client.session.as_bytes()),
-    )
-}
-
 /// The proposal an answer answered, as it was shown: its kind, its public
 /// ID and fingerprint, and the candidate's own ID (an album's release
 /// group, or an edition's release), if it named one.
@@ -1064,7 +1052,7 @@ fn insert_answer(
 ) -> Result<(i64, Id), Error> {
     let connection = write.connection();
     let id = write.new_id()?;
-    let (kind, session) = actor(request);
+    let (kind, session) = request.actor();
     connection
         .prepare_cached(
             "INSERT INTO answer
@@ -1082,7 +1070,7 @@ fn insert_answer(
             proposal.and_then(|one| one.candidate),
             undoes,
             kind,
-            session.map(|session| session.to_vec()),
+            session,
             write.now_ms(),
             LAYOUT_VERSION,
             READER_VERSION,

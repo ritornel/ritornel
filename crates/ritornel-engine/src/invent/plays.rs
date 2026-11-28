@@ -346,11 +346,11 @@ pub fn invent_plays(
     }
     plays.sort_unstable_by_key(|play| play.0);
 
-    let account = library.ensure_service_account("lastfm", ACCOUNT)?;
+    let account = library.ensure_service_account("lastfm", ACCOUNT, None)?;
     let listener = library
         .default_listener()?
         .ok_or_else(|| InventError("the library has no listener".to_owned()))?;
-    if library.zone_periods_of(listener)?.is_empty() {
+    if library.zone_periods_of(listener)?.periods.is_empty() {
         library.set_zone_periods(
             WriteRequest {
                 method: "invent.zones",
@@ -358,6 +358,7 @@ pub fn invent_plays(
                 client: None,
             },
             listener,
+            None,
             vec![ZonePeriodRow {
                 zone: plan.zone.clone(),
                 from_ms: None,

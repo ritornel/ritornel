@@ -107,7 +107,7 @@ A yes to an edition names its release (`Confirmation.release`) and puts `mb_rele
 
 ## Answers
 
-An answer is one library write, and the ledger is append-only.
+An answer is one library write, and the ledger is append-only. Each row names who gave it (`answer.actor_kind`: `person`, `agent`, `server` for a satellite, or `rule`) and through which session (`actor_session_pid`), from the caller's own session ("Attribution" in `docs/internals/schema.md`). An undo is a row of its own, so it names whoever undid it.
 
 ### Saying yes
 

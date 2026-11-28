@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::migrate::{self, Migrated};
@@ -73,7 +74,8 @@ pub struct Command {
 }
 
 /// What kind of thing holds a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SubjectKind {
     /// A person's client.
     Person,
@@ -84,7 +86,9 @@ pub enum SubjectKind {
 }
 
 impl SubjectKind {
-    fn as_str(self) -> &'static str {
+    /// The kind as `session.subject_kind`, `library_revision.client_kind` and
+    /// every `actor_kind` column hold it.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Person => "person",
             Self::Agent => "agent",
@@ -114,6 +118,18 @@ pub struct WriteRequest {
     pub command: Option<Command>,
     /// The client, or `None` for the server's own work.
     pub client: Option<Client>,
+}
+
+impl WriteRequest {
+    /// Who a row this write makes is attributed to, as its `actor_kind` and
+    /// `actor_session_pid` hold it: the client's kind and session, or a
+    /// person with no session when there is no client.
+    pub(crate) fn actor(&self) -> (&'static str, Option<[u8; 16]>) {
+        match self.client {
+            Some(client) => (client.kind.as_str(), Some(*client.session.as_bytes())),
+            None => (SubjectKind::Person.as_str(), None),
+        }
+    }
 }
 
 /// What became of a write.

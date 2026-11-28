@@ -68,7 +68,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::dispatch::{Core, MAX_MESSAGE_BYTES};
 use crate::link::Peer;
-use crate::session::SessionGrant;
+use crate::session::{Caller, SessionGrant};
 use crate::ticket::Tickets;
 use crate::transport::{self, Wire};
 use crate::{Bounds, Error, Listen};
@@ -482,12 +482,12 @@ async fn require_credential(
             }
             _ => true,
         })
-        .map(|(grant, peer)| (grant, peer, Presented::Header));
+        .map(|(caller, peer)| (caller, peer, Presented::Header));
     let admitted = by_header
         .or_else(|| {
             socket_ticket(&request)
                 .and_then(|ticket| tickets.redeem(ticket))
-                .map(|grant| (grant, None, Presented::Ticket))
+                .map(|caller| (caller, None, Presented::Ticket))
         })
         .or_else(|| {
             // A media token reads artwork and nothing else: it cannot open
@@ -496,18 +496,21 @@ async fn require_credential(
                 .filter(|token| core.media_accepts(token))
                 .map(|_| {
                     (
-                        SessionGrant::custom(
-                            None,
-                            PermissionSet::from_slice(&[Permission::LibraryRead]),
-                        ),
+                        Caller {
+                            client: None,
+                            grant: SessionGrant::custom(
+                                None,
+                                PermissionSet::from_slice(&[Permission::LibraryRead]),
+                            ),
+                        },
                         None,
                         Presented::MediaToken,
                     )
                 })
         });
     match admitted {
-        Some((grant, peer, presented)) => {
-            request.extensions_mut().insert(grant);
+        Some((caller, peer, presented)) => {
+            request.extensions_mut().insert(caller);
             request.extensions_mut().insert(peer);
             request.extensions_mut().insert(presented);
             next.run(request).await
@@ -592,7 +595,7 @@ async fn descriptor(State(core): State<Arc<Core>>, request: Request) -> Response
     }
 }
 
-async fn health(Extension(grant): Extension<SessionGrant>) -> Response {
+async fn health(Extension(Caller { grant, .. }): Extension<Caller>) -> Response {
     if !grant.permissions.contains(Permission::StatusRead) {
         return (StatusCode::FORBIDDEN, "health requires status:read\n").into_response();
     }
@@ -605,7 +608,7 @@ async fn health(Extension(grant): Extension<SessionGrant>) -> Response {
 /// permissions the credential holds.
 async fn ticket(
     Extension(tickets): Extension<Arc<Tickets>>,
-    Extension(grant): Extension<SessionGrant>,
+    Extension(caller): Extension<Caller>,
     Extension(peer): Extension<Option<Peer>>,
     headers: HeaderMap,
 ) -> Response {
@@ -625,7 +628,7 @@ async fn ticket(
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "a page may not ask for a ticket\n").into_response();
     }
-    match tickets.issue(grant) {
+    match tickets.issue(caller) {
         Ok(issued) => {
             let mut response = json(&issued);
             response.headers_mut().insert(
@@ -651,7 +654,7 @@ const AUDIO_CHUNK: usize = 256 * 1024;
 /// changed, or a later scan has read it again.
 async fn audio(
     State(core): State<Arc<Core>>,
-    Extension(grant): Extension<SessionGrant>,
+    Extension(Caller { grant, .. }): Extension<Caller>,
     Extension(peer): Extension<Option<Peer>>,
     Path((appearance, item, revision)): Path<(String, String, String)>,
 ) -> Response {
@@ -822,7 +825,7 @@ async fn join(
 /// art ID that is not one, is 404.
 async fn art(
     State(core): State<Arc<Core>>,
-    Extension(grant): Extension<SessionGrant>,
+    Extension(Caller { grant, .. }): Extension<Caller>,
     Path((art, size)): Path<(String, String)>,
 ) -> Response {
     if !grant.permissions.contains(Permission::LibraryRead) {
@@ -935,7 +938,7 @@ fn origin_may_open_a_socket(headers: &HeaderMap, presented: Presented) -> bool {
 
 async fn socket(
     State(core): State<Arc<Core>>,
-    Extension(grant): Extension<SessionGrant>,
+    Extension(caller): Extension<Caller>,
     Extension(peer): Extension<Option<Peer>>,
     Extension(presented): Extension<Presented>,
     headers: HeaderMap,
@@ -959,7 +962,7 @@ async fn socket(
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             // The session runs as a task the server owns, not as this one.
-            if let Err(mut socket) = core.run(grant, peer, socket) {
+            if let Err(mut socket) = core.run(caller, peer, socket) {
                 // The server began to stop, or the last place was taken,
                 // while the socket was being opened.
                 let _ = socket.send(Message::Close(None)).await;

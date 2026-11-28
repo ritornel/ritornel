@@ -15,13 +15,13 @@ use ritornel_contract::{
     SourcesAddParams, SourcesList,
 };
 use ritornel_engine::{
-    Client, Command, LibraryStore, NewJob, ServerStore, SubjectKind, WriteRequest, is_policy,
-    scan_summary,
+    Command, LibraryStore, NewJob, ServerStore, WriteRequest, is_policy, scan_summary,
 };
 
 use super::{Core, Stores, failed, fingerprint, lock, revision};
 use crate::Error;
 use crate::backup::Backups;
+use crate::session::Session;
 
 /// How many jobs `jobs.list` returns, and how many failed items `jobs.get`.
 const LISTED: u32 = 100;
@@ -242,15 +242,6 @@ impl Core {
         }
     }
 
-    /// The session every command comes from: the only credential there is
-    /// yet is the local one.
-    pub(super) fn client(&self) -> Option<Client> {
-        self.local_credential.session().map(|session| Client {
-            session,
-            kind: SubjectKind::Person,
-        })
-    }
-
     /// Runs `work` on the library, or says this server holds none.
     pub(super) fn library<T>(
         stores: &Stores,
@@ -309,6 +300,7 @@ impl Core {
     pub(super) fn sources_add(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &SourcesAddParams,
     ) -> Result<SourceAdded, RpcError> {
         let _adding = lock(&stores.adding_source);
@@ -379,7 +371,7 @@ impl Core {
         let request = WriteRequest {
             method: SourcesAdd::NAME,
             command: Some(command),
-            client: self.client(),
+            client: session.client(),
         };
         let (command_id, name, path) = (params.idempotency_key, name, params.path.clone());
         let _both = self.backups().map(Backups::writing_both);
@@ -450,6 +442,7 @@ impl Core {
     pub(super) fn artists_import_pictures(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ImportPicturesParams,
     ) -> Result<PicturesImported, RpcError> {
         let command = Command {
@@ -475,7 +468,7 @@ impl Core {
         let request = WriteRequest {
             method: ArtistsImportPictures::NAME,
             command: Some(command),
-            client: self.client(),
+            client: session.client(),
         };
         let command_id = params.idempotency_key;
         // As `sources.add` does, so that no backup holds one half of it.
@@ -515,6 +508,7 @@ impl Core {
     pub(super) fn scan_start(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ScanStartParams,
         show_paths: bool,
     ) -> Result<ScanStarted, RpcError> {
@@ -539,7 +533,7 @@ impl Core {
             target_kind: "source",
             target: source.public_id,
             params_json: serde_json::to_string(params).unwrap_or_default(),
-            session: self.local_credential.session(),
+            session: session.public_id(),
         };
         let (started, created) = stores
             .server

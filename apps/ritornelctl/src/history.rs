@@ -496,6 +496,7 @@ fn set_zones(
         let set = client
             .call::<HistorySetZones>(&SetZonesParams {
                 idempotency_key: ritornel_client::idempotency_key()?,
+                expected_revision: Some(now.revision),
                 periods: change(now.periods),
             })
             .await?;
