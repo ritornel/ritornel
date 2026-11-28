@@ -30,14 +30,14 @@
 //! derived from them last, when a write since the last derivation said they
 //! were due (docs/internals/corrections.md, "Disc layouts").
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use ritornel_contract::ScanSummary;
 use ritornel_domain::layout;
-use ritornel_domain::payload::{FolderImage, Payload};
+use ritornel_domain::payload::{FolderImage, Payload, Tag};
 use ritornel_domain::{Facts, Policy, Replacement, extract, judge_replacements};
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,7 @@ use crate::evidence_store::{KnownSidecar, LAYOUTS_METHOD, SIDECARS_METHOD, Sidec
 use crate::jobs::{Job, Progress, step_command};
 use crate::media::{UNAVAILABLE, read_file, read_folder_image};
 use crate::scan_store::{Known, RecordOp, Source};
-use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
+use crate::walk::{Seen, Walked, folder_id, folder_of, mtime_ms, open_under, read_under, walk};
 use crate::{Command, Error, Fingerprint, LibraryStore, Resolved, ServerStore, WriteRequest};
 
 /// The most sidecar bytes one step reads and records.
@@ -87,6 +87,32 @@ struct Checkpoint {
     /// Whether the job has recorded something the resolver has not seen.
     #[serde(default)]
     dirty: bool,
+    /// What was judged of replaced audio and is not recorded yet, by item.
+    /// The files are judged together, so a scan taken up again keeps what
+    /// was judged rather than judge the rest without those recorded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    verdicts: BTreeMap<i64, Verdict>,
+}
+
+/// Whether the item at a path keeps the audio that replaced its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Verdict {
+    /// The file it was judged by: its audio, size and time.
+    audio: Option<String>,
+    size: u64,
+    mtime_ms: i64,
+    kept: bool,
+}
+
+impl Verdict {
+    fn of(payload: &Payload, kept: bool) -> Self {
+        Self {
+            audio: audio_of(payload).map(str::to_owned),
+            size: payload.size,
+            mtime_ms: payload.mtime_ms,
+            kept,
+        }
+    }
 }
 
 /// What a step of the scan's own stores as its result in the library, in
@@ -159,13 +185,13 @@ impl Group {
         arrived.chain(replaced).collect()
     }
 
-    /// Whether a file of it at a known path is no move, and is left to be
-    /// judged as replaced audio.
-    fn judged(&self) -> bool {
+    /// Its files at known paths that are no moves, and are left to be judged
+    /// as replaced audio: the item at each path, and what was read.
+    fn left(&self) -> impl Iterator<Item = (i64, &Payload)> {
         let moved = self.moved();
-        self.replaced
-            .iter()
-            .any(|(here, _, item)| item.is_none() && !moved.contains(here))
+        (self.replaced.iter())
+            .filter(move |(here, _, item)| item.is_none() && !moved.contains(here))
+            .map(|(here, payload, _)| (*here, payload))
     }
 
     /// What to record of it, with the files left to be judged, counted.
@@ -235,8 +261,14 @@ impl Linked {
 
 /// About how much memory a payload holds.
 fn weight(payload: &Payload) -> usize {
+    let text = |text: &str| size_of::<String>() + text.len();
     let tags: usize = (payload.tags.iter())
-        .map(|tag| 128 + tag.key.len() + tag.values.iter().map(String::len).sum::<usize>())
+        .map(|tag| {
+            let values: usize = tag.values.iter().map(|value| text(value)).sum();
+            let sub = tag.sub.as_deref().map_or(0, str::len);
+            let block = tag.block.as_deref().map_or(0, str::len);
+            size_of::<Tag>() + tag.key.len() + sub + block + values
+        })
         .sum();
     512 + payload.path.len() + tags + 256 * (payload.pictures.len() + payload.folder_images.len())
 }
@@ -280,11 +312,14 @@ pub struct ScanRun {
     staged: usize,
     /// Whether every file is read and the moves are settled.
     settled: bool,
-    /// The groups to record, and how many the next step records.
+    /// The groups to record, and those with a file left to be judged, which
+    /// are recorded as it is.
     moves: VecDeque<Group>,
-    moving: usize,
-    /// The groups with a file left to be judged, recorded as it is.
-    judged: Vec<Group>,
+    judged: VecDeque<Group>,
+    /// How many groups the next step records.
+    recording: usize,
+    /// What was judged of those files.
+    verdicts: BTreeMap<i64, Verdict>,
     /// The sidecars the library has for this source, by path.
     known_sidecars: HashMap<String, KnownSidecar>,
     /// The sidecar files to read: new, or changed since they were read.
@@ -348,37 +383,48 @@ fn read_batch(
     Some(payloads.into_iter().map(|(_, payload)| payload).collect())
 }
 
-/// Reads again what is not held of the files in `groups`. A group one of
-/// whose files can no longer be read, or holds other audio, is stale, and
-/// the file is named in `failed`. It returns `false` if it was asked to
+/// Reads again what is not held of the files in the first of `groups`, as
+/// many as one step records: whole groups, of no more files than a batch,
+/// or one larger. A group one of whose files can no longer be read, or is
+/// no longer what the walk saw and was read, is stale, and the file is named
+/// in `failed`. It returns how many groups, or `None` if it was asked to
 /// stop.
 fn fill(
     root: &Path,
-    groups: &mut [&mut Group],
+    groups: &mut VecDeque<Group>,
     images: &HashMap<String, Vec<FolderImage>>,
     settings: ScanSettings,
     stop: &AtomicBool,
     failed: &mut Vec<(String, &'static str, String)>,
-) -> bool {
-    let files: Vec<Seen> = (groups.iter())
+) -> Option<usize> {
+    let (limit, mut count) = (settings.batch_files.max(1), 0);
+    let batch = (groups.iter())
+        .take_while(|group| {
+            let first = count == 0;
+            count += group.files();
+            first || count <= limit
+        })
+        .count();
+    let files: Vec<Seen> = (groups.iter().take(batch))
         .flat_map(|group| &group.arrived)
         .filter(|(arrival, _)| arrival.payload.is_none())
         .map(|(arrival, _)| arrival.seen.clone())
         .collect();
     if files.is_empty() {
-        return true;
+        return Some(batch);
     }
-    let Some(read) = read_batch(root, &files, images, settings.threads, stop, &mut |_| {}) else {
-        return false;
-    };
+    let read = read_batch(root, &files, images, settings.threads, stop, &mut |_| {})?;
     let mut read = read.into_iter();
-    for group in groups {
+    for group in groups.iter_mut().take(batch) {
         for (arrival, _) in &mut group.arrived {
             if arrival.payload.is_some() {
                 continue;
             }
-            let payload =
-                (read.next()).filter(|payload| audio_of(payload) == Some(arrival.audio.as_str()));
+            // Its size and time are looked at once it is read, so that what
+            // was read is what is recorded under them.
+            let payload = (read.next())
+                .filter(|payload| audio_of(payload) == Some(arrival.audio.as_str()))
+                .filter(|_| still(root, &arrival.seen));
             if payload.is_none() {
                 group.stale = true;
                 let detail = r#"{"reason":"the file changed while it was scanned"}"#;
@@ -387,7 +433,14 @@ fn fill(
             arrival.payload = payload;
         }
     }
-    true
+    Some(batch)
+}
+
+/// Whether the file has the size and time the walk saw.
+fn still(root: &Path, seen: &Seen) -> bool {
+    open_under(root, &seen.path)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|now| now.len() == seen.size && mtime_ms(&now) == seen.mtime_ms)
 }
 
 impl ScanRun {
@@ -423,12 +476,14 @@ impl ScanRun {
         // is in what it stored. A step an older build wrote stored only how
         // many rows it wrote, and its counts are not known.
         let (mut step, mut summary, mut dirty) = (job.step, checkpoint.summary, checkpoint.dirty);
+        let mut verdicts = checkpoint.verdicts;
         while let Some(result) = library.command_result(step_command(job.public_id, step + 1))? {
             step += 1;
             dirty = true;
             if let Ok(stored) = serde_json::from_str::<StepResult>(&result) {
                 summary = stored.checkpoint.summary;
                 dirty = stored.checkpoint.dirty;
+                verdicts = stored.checkpoint.verdicts;
             } else if let Ok(resolved) = serde_json::from_str::<Resolved>(&result) {
                 summary.assignments += resolved.assignments;
                 summary.recordings += resolved.recordings;
@@ -485,8 +540,9 @@ impl ScanRun {
             staged: 0,
             settled: false,
             moves: VecDeque::new(),
-            moving: 0,
-            judged: Vec::new(),
+            judged: VecDeque::new(),
+            recording: 0,
+            verdicts,
             known_sidecars: HashMap::new(),
             sidecar_queue: Vec::new(),
             sidecar_ops: Vec::new(),
@@ -566,44 +622,19 @@ impl ScanRun {
                 };
                 self.batch = batch;
             }
-            Phase::Moves => {
+            Phase::Moves | Phase::Replaced => {
                 if !std::mem::replace(&mut self.settled, true) {
                     self.settle();
                 }
-                let (limit, mut files) = (self.settings.batch_files.max(1), 0);
-                self.moving = (self.moves.iter())
-                    .take_while(|group| {
-                        let first = files == 0;
-                        files += group.files();
-                        first || files <= limit
-                    })
-                    .count();
-                let mut groups: Vec<&mut Group> = self.moves.iter_mut().take(self.moving).collect();
-                let read = fill(
-                    &self.root,
-                    &mut groups,
-                    &self.images,
-                    self.settings,
-                    stop,
-                    &mut self.failed,
-                );
-                if !read {
+                let groups = match self.phase {
+                    Phase::Moves => &mut self.moves,
+                    _ => &mut self.judged,
+                };
+                let (root, images, failed) = (&self.root, &self.images, &mut self.failed);
+                let Some(batch) = fill(root, groups, images, self.settings, stop, failed) else {
                     return Ok(false);
-                }
-            }
-            Phase::Replaced => {
-                let mut groups: Vec<&mut Group> = self.judged.iter_mut().collect();
-                let read = fill(
-                    &self.root,
-                    &mut groups,
-                    &self.images,
-                    self.settings,
-                    stop,
-                    &mut self.failed,
-                );
-                if !read {
-                    return Ok(false);
-                }
+                };
+                self.recording = batch;
             }
             Phase::Sidecars => self.read_sidecars(stop),
             _ => {}
@@ -659,7 +690,7 @@ impl ScanRun {
     /// What a step of the scan's own stores as its result: the checkpoint
     /// once it has committed, with `summary` as its counters.
     fn step_result(&self, summary: ScanSummary) -> Result<String, Error> {
-        stored(summary, true, false)
+        stored(summary, true, &self.verdicts, false)
     }
 
     /// What follows every library commit of the job that the resolver
@@ -685,7 +716,7 @@ impl ScanRun {
             Phase::Read => self.record(library)?,
             Phase::Moves => {
                 let mut ops = Vec::new();
-                for group in self.moves.drain(..self.moving) {
+                for group in self.moves.drain(..self.recording) {
                     if !group.stale {
                         ops.extend(group.record(&mut self.summary).0);
                     }
@@ -723,7 +754,7 @@ impl ScanRun {
                     self.committed()?;
                 }
             }
-            Phase::Replaced => self.judge_replaced(library)?,
+            Phase::Replaced => self.record_replaced(library)?,
             Phase::Sidecars => {
                 if self.sidecar_queue.is_empty() {
                     self.phase = Phase::Resolve;
@@ -732,7 +763,7 @@ impl ScanRun {
                 if !ops.is_empty() {
                     self.verify_root()?;
                     let request = self.next_step_as(SIDECARS_METHOD);
-                    let receipt = stored(self.summary, self.dirty, false)?;
+                    let receipt = stored(self.summary, self.dirty, &self.verdicts, false)?;
                     library.record_sidecars(
                         request,
                         self.source.row,
@@ -787,7 +818,7 @@ impl ScanRun {
                 if library.layouts_are_stale()? {
                     self.label = Some("reading disc layouts".to_owned());
                     let request = self.next_step_as(LAYOUTS_METHOD);
-                    let receipt = stored(self.summary, self.dirty, true)?;
+                    let receipt = stored(self.summary, self.dirty, &self.verdicts, true)?;
                     library.derive_layouts(request, receipt, self.cancel.clone())?;
                     self.fail_point()?;
                 }
@@ -1076,11 +1107,11 @@ impl ScanRun {
                 group.replaced.push((here, payload, item));
             }
         }
+        let moved: HashSet<i64> = groups.iter().flat_map(Group::moved).collect();
+        self.gone.retain(|gone| !moved.contains(gone));
         for group in groups {
-            let moved = group.moved();
-            self.gone.retain(|gone| !moved.contains(gone));
-            if group.judged() {
-                self.judged.push(group);
+            if group.left().next().is_some() {
+                self.judged.push_back(group);
             } else {
                 self.moves.push_back(group);
             }
@@ -1093,24 +1124,70 @@ impl ScanRun {
     /// is retired and a new one takes the path. The rest of each one's group
     /// is recorded with it: were a copy beside it recorded first, a scan
     /// cut off between the two would find it the only file with its audio.
-    fn judge_replaced(&mut self, library: &LibraryStore) -> Result<(), Error> {
-        self.phase = Phase::Sidecars;
-        self.label = Some("reading rip logs and CUE sheets".to_owned());
-        let (mut ops, mut replaced) = (Vec::new(), Vec::new());
-        for group in std::mem::take(&mut self.judged) {
-            if !group.stale {
-                let (with, left) = group.record(&mut self.summary);
-                ops.extend(with);
-                replaced.extend(left);
+    ///
+    /// The files are judged together, before the first batch of groups is
+    /// recorded, and the verdicts are kept with each step until theirs is.
+    fn record_replaced(&mut self, library: &LibraryStore) -> Result<(), Error> {
+        self.judge(library)?;
+        let mut ops = Vec::new();
+        for group in self.judged.drain(..self.recording) {
+            let verdicts: HashMap<i64, bool> = (group.replaced.iter())
+                .filter_map(|(here, ..)| Some((*here, self.verdicts.remove(here)?.kept)))
+                .collect();
+            if group.stale {
+                continue;
+            }
+            let (with, left) = group.record(&mut self.summary);
+            ops.extend(with);
+            for (item, payload) in left {
+                match verdicts.get(&item) {
+                    Some(true) => {
+                        self.summary.changed += 1;
+                        ops.push(RecordOp::Update { item, payload });
+                    }
+                    Some(false) => {
+                        self.summary.retired += 1;
+                        ops.push(RecordOp::Retire { item, payload });
+                    }
+                    None => return Err(Error::Corrupt("a replaced file that was not judged")),
+                }
             }
         }
-        if replaced.is_empty() {
+        if self.judged.is_empty() {
+            self.verdicts.clear();
+            self.phase = Phase::Sidecars;
+            self.label = Some("reading rip logs and CUE sheets".to_owned());
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.verify_root()?;
+        let request = self.next_step();
+        let receipt = self.step_result(self.summary)?;
+        library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
+        self.committed()
+    }
+
+    /// Judges the replaced files that have no verdict, or one on another
+    /// file.
+    fn judge(&mut self, library: &LibraryStore) -> Result<(), Error> {
+        let unjudged: Vec<(i64, &Payload)> = (self.judged.iter())
+            .flat_map(Group::left)
+            .filter(|(item, payload)| {
+                let judged = self.verdicts.get(item);
+                judged.is_none_or(|judged| *judged != Verdict::of(payload, judged.kept))
+            })
+            .collect();
+        if unjudged.is_empty() {
             return Ok(());
         }
         let (model, _) = library.load()?;
-        let mut replacements = Vec::with_capacity(replaced.len());
-        for (item, payload) in &replaced {
-            let Some(index) = model.items.iter().position(|known| known.id == *item) else {
+        let index: HashMap<i64, usize> = (model.items.iter().enumerate())
+            .map(|(index, item)| (item.id, index))
+            .collect();
+        let mut replacements = Vec::with_capacity(unjudged.len());
+        for (item, payload) in &unjudged {
+            let Some(index) = index.get(item).copied() else {
                 return Err(Error::Corrupt("a scan of an item that is gone"));
             };
             let audio = match &payload.audio {
@@ -1124,20 +1201,11 @@ impl ScanRun {
             });
         }
         let kept = judge_replacements(&model, &replacements, &Policy::current());
-        for ((item, payload), kept) in replaced.into_iter().zip(kept) {
-            if kept {
-                self.summary.changed += 1;
-                ops.push(RecordOp::Update { item, payload });
-            } else {
-                self.summary.retired += 1;
-                ops.push(RecordOp::Retire { item, payload });
-            }
-        }
-        self.verify_root()?;
-        let request = self.next_step();
-        let receipt = self.step_result(self.summary)?;
-        library.record_with(request, self.source.row, ops, receipt, self.cancel.clone())?;
-        self.committed()
+        let verdicts: Vec<(i64, Verdict)> = (unjudged.into_iter().zip(kept))
+            .map(|((item, payload), kept)| (item, Verdict::of(payload, kept)))
+            .collect();
+        self.verdicts.extend(verdicts);
+        Ok(())
     }
 
     /// Compares the sidecars the walk found near the audio with those the
@@ -1262,6 +1330,7 @@ impl ScanRun {
         let checkpoint = Checkpoint {
             summary: self.summary,
             dirty: self.dirty,
+            verdicts: self.verdicts.clone(),
         };
         let signed = |number: u64| i64::try_from(number).unwrap_or(i64::MAX);
         let read =
@@ -1295,10 +1364,20 @@ impl ScanRun {
 
 /// What a step stores as its result ([`StepResult`]): the checkpoint, with
 /// `summary` as its counters and `dirty` as it is once the step has
-/// committed, and whether the step is the scan's last.
-fn stored(summary: ScanSummary, dirty: bool, last: bool) -> Result<String, Error> {
+/// committed, the verdicts left to record, and whether the step is the
+/// scan's last.
+fn stored(
+    summary: ScanSummary,
+    dirty: bool,
+    verdicts: &BTreeMap<i64, Verdict>,
+    last: bool,
+) -> Result<String, Error> {
     Ok(serde_json::to_string(&StepResult {
-        checkpoint: Checkpoint { summary, dirty },
+        checkpoint: Checkpoint {
+            summary,
+            dirty,
+            verdicts: verdicts.clone(),
+        },
         last,
     })?)
 }
@@ -1328,5 +1407,29 @@ pub fn run_scan(
         if let Some(summary) = finished {
             return Ok(summary);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_payload_holds_counts_every_string_of_its_tags() {
+        let payload = |tag: Tag| Payload {
+            tags: vec![tag],
+            ..read_file(Path::new("/nonexistent-root"), "a.flac", 1, 1, Vec::new())
+        };
+        let tag = |sub: usize, values: usize| Tag {
+            key: "TXXX".to_owned(),
+            block: None,
+            sub: (sub > 0).then(|| "x".repeat(sub)),
+            values: vec![String::new(); values],
+            binary_len: None,
+        };
+        let plain = weight(&payload(tag(0, 0)));
+        assert_eq!(weight(&payload(tag(1 << 20, 0))), plain + (1 << 20));
+        let values = 1000 * size_of::<String>();
+        assert_eq!(weight(&payload(tag(0, 1000))), plain + values);
     }
 }
