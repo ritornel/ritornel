@@ -760,6 +760,96 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
 }
 
 #[test]
+fn a_file_copied_twice_with_its_own_gone_moves_to_neither_copy() {
+    // However the paths sort, and whichever step reads each copy.
+    for (first, second) in [
+        ("A Copy/02.flac", "Z Copy/02.flac"),
+        ("Tin Weather/one.flac", "Tin Weather/two.flac"),
+    ] {
+        let mut rig = Rig::new();
+        rig.put("Tin Weather/02.flac", "b.flac");
+        rig.scan();
+        let item = rig.one("SELECT id FROM source_item");
+        let root = rig.root();
+        for copy in [first, second] {
+            std::fs::create_dir_all(root.join(copy).parent().unwrap()).unwrap();
+            std::fs::copy(root.join("Tin Weather/02.flac"), root.join(copy)).unwrap();
+        }
+        std::fs::remove_file(root.join("Tin Weather/02.flac")).unwrap();
+
+        let source = rig.main.clone();
+        let settings = ScanSettings {
+            batch_files: 1,
+            ..ScanSettings::default()
+        };
+        let summary = rig.try_scan(&source, settings).unwrap();
+        assert_eq!(
+            (summary.moved, summary.new, summary.missing),
+            (0, 2, 1),
+            "{first} and {second}"
+        );
+        // The item stays where it was, missing, with what it had: neither
+        // copy takes it.
+        assert_eq!(
+            rig.rows(
+                "SELECT id, provider_key, missing_since_ms IS NOT NULL FROM source_item
+                 WHERE retired_at_ms IS NULL ORDER BY id"
+            ),
+            [
+                format!("{item}|Tin Weather/02.flac|1"),
+                format!("{}|{first}|0", item.parse::<i64>().unwrap() + 1),
+                format!("{}|{second}|0", item.parse::<i64>().unwrap() + 2),
+            ]
+        );
+        assert_eq!(
+            rig.one(&format!(
+                "SELECT count(*) FROM source_item_revision WHERE source_item_id = {item}"
+            )),
+            "1"
+        );
+        // And then nothing: the next scan is quiet.
+        let revision = rig.revision();
+        rig.scan();
+        assert_eq!(rig.revision(), revision);
+    }
+}
+
+#[test]
+fn a_copy_read_before_the_path_it_left_makes_the_move_unclear() {
+    let mut rig = Rig::new();
+    rig.put("Tin Weather/02.flac", "b.flac");
+    rig.scan();
+    let item = rig.one("SELECT id FROM source_item");
+    let root = rig.root();
+    // One copy sorts before the old path and one after it, and other audio
+    // takes the old path: the walk reads the first copy before it knows
+    // the item's file is gone from there.
+    for copy in ["A Copy/02.flac", "Z Copy/02.flac"] {
+        std::fs::create_dir_all(root.join(copy).parent().unwrap()).unwrap();
+        std::fs::copy(root.join("Tin Weather/02.flac"), root.join(copy)).unwrap();
+    }
+    std::fs::remove_file(root.join("Tin Weather/02.flac")).unwrap();
+    rig.put("Tin Weather/02.flac", "a.retagged.flac");
+
+    let summary = rig.scan();
+    assert_eq!((summary.moved, summary.new), (0, 2));
+    // The item is judged at its own path as replaced audio, as with no copy
+    // anywhere, and neither copy took it.
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT count(*) FROM source_item WHERE provider_key LIKE '% Copy/02.flac' AND id = {item}"
+        )),
+        "0"
+    );
+    assert_eq!(
+        rig.rows(
+            "SELECT provider_key FROM source_item WHERE retired_at_ms IS NULL ORDER BY provider_key"
+        ),
+        ["A Copy/02.flac", "Tin Weather/02.flac", "Z Copy/02.flac"]
+    );
+}
+
+#[test]
 fn a_file_renamed_into_a_moved_files_old_path_keeps_its_item() {
     let mut rig = Rig::new();
     rig.put("Tin Weather/02.flac", "b.flac");
