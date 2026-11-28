@@ -45,7 +45,7 @@ use crate::evidence_store::{KnownSidecar, LAYOUTS_METHOD, SIDECARS_METHOD, Sidec
 use crate::jobs::{Job, Progress, step_command};
 use crate::media::{UNAVAILABLE, read_file, read_folder_image};
 use crate::scan_store::{Known, RecordOp, Source};
-use crate::walk::{Seen, Walked, folder_id, folder_of, mtime_ms, open_under, read_under, walk};
+use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Command, Error, Fingerprint, LibraryStore, Resolved, ServerStore, WriteRequest};
 
 /// The most sidecar bytes one step reads and records.
@@ -386,7 +386,7 @@ fn read_batch(
 /// Reads again what is not held of the files in the first of `groups`, as
 /// many as one step records: whole groups, of no more files than a batch,
 /// or one larger. A group one of whose files can no longer be read, or is
-/// no longer what the walk saw and was read, is stale, and the file is named
+/// no longer what was first read, is stale, and the file is named
 /// in `failed`. It returns how many groups, or `None` if it was asked to
 /// stop.
 fn fill(
@@ -420,11 +420,11 @@ fn fill(
             if arrival.payload.is_some() {
                 continue;
             }
-            // Its size and time are looked at once it is read, so that what
-            // was read is what is recorded under them.
-            let payload = (read.next())
-                .filter(|payload| audio_of(payload) == Some(arrival.audio.as_str()))
-                .filter(|_| still(root, &arrival.seen));
+            let payload = read.next().filter(|payload| {
+                audio_of(payload) == Some(arrival.audio.as_str())
+                    && payload.size == arrival.seen.size
+                    && payload.mtime_ms == arrival.seen.mtime_ms
+            });
             if payload.is_none() {
                 group.stale = true;
                 let detail = r#"{"reason":"the file changed while it was scanned"}"#;
@@ -434,13 +434,6 @@ fn fill(
         }
     }
     Some(batch)
-}
-
-/// Whether the file has the size and time the walk saw.
-fn still(root: &Path, seen: &Seen) -> bool {
-    open_under(root, &seen.path)
-        .and_then(|file| file.metadata())
-        .is_ok_and(|now| now.len() == seen.size && mtime_ms(&now) == seen.mtime_ms)
 }
 
 impl ScanRun {

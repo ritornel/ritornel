@@ -508,8 +508,8 @@ fn folder_image(root: &Path, rel: &str, mtime_ms: i64, cap: usize) -> Option<Fol
 }
 
 /// Reads the audio of the file at `rel` under `root` into `payload`: the
-/// container, the tags, the pictures and the audio with its hash. A file
-/// that cannot be opened, as [`open_under`](crate::walk::open_under) opens
+/// container, the tags, the pictures and the audio with its hash, under the
+/// size and time the open file has. A file that cannot be opened, as [`open_under`](crate::walk::open_under) opens
 /// it, is unavailable: it was not reached, so nothing is known of it. The
 /// file is opened once, and the tags and the hash are both read from that
 /// open file, so a file replaced while it is read cannot give one revision
@@ -524,7 +524,9 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
     }
     let file = crate::walk::open_under(root, rel)
         .map_err(|error| failed(UNAVAILABLE, error.to_string()))?;
-    let total = file.metadata().map_err(|error| io_failed(&error))?.len();
+    let now = file.metadata().map_err(|error| io_failed(&error))?;
+    let total = now.len();
+    (payload.size, payload.mtime_ms) = (total, crate::walk::mtime_ms(&now));
     let file = Arc::new(file);
     let mut format =
         probe(Box::new(Bounded::of(&file, total)), &hint).map_err(|error| read_error(&error))?;
@@ -663,7 +665,8 @@ fn read_audio(root: &Path, rel: &str, payload: &mut Payload) -> Result<(), ReadE
 
 /// Reads one file under a root and returns its payload. A file that cannot
 /// be read as audio still has a payload, with the error in it; one read in
-/// part has both the error and the hash of what was read.
+/// part has both the error and the hash of what was read. `size` and
+/// `mtime_ms` are the walk's, and stand only if the file cannot be opened.
 pub(crate) fn read_file(
     root: &Path,
     rel_path: &str,
@@ -825,6 +828,12 @@ mod tests {
         // its tags begin, and the tags are that file's: its own, and the
         // one after its last frame.
         assert_eq!(read.audio, plain.audio);
+        // So are the size and time, whatever the walk saw before.
+        let now = std::fs::metadata(root.join("tagged.flac")).unwrap();
+        assert_eq!(
+            (read.size, read.mtime_ms),
+            (now.len(), crate::walk::mtime_ms(&now))
+        );
         let (trailing, own): (Vec<_>, Vec<_>) = read
             .tags
             .into_iter()
