@@ -301,10 +301,15 @@ impl HubCache {
 /// uncached entries while never evicting metadata belonging to an on-disk
 /// cached master.
 fn trim_uncached_tracks(state: &mut CacheState) {
-    if state.tracks.len() <= MAX_MEMORY_TRACKS {
+    let uncached = state
+        .tracks
+        .keys()
+        .filter(|id| !state.copies.contains_key(id))
+        .count();
+    if uncached <= MAX_MEMORY_TRACKS {
         return;
     }
-    let excess = state.tracks.len() - MAX_MEMORY_TRACKS;
+    let excess = uncached - MAX_MEMORY_TRACKS;
     let evict: Vec<Id> = state
         .tracks
         .keys()
@@ -1004,5 +1009,77 @@ mod tests {
                 .cached_copy(Id::from_bytes([2; 16]), &cache_dir)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn hub_cache_caps_only_uncached_track_summaries() {
+        use super::MAX_MEMORY_TRACKS;
+        use ritornel_contract::{HubCopy, Id, TrackSummary};
+
+        let make_id = |tag: u8, n: usize| {
+            let mut bytes = [0u8; 16];
+            bytes[0] = tag;
+            bytes[8..16].copy_from_slice(&(n as u64).to_be_bytes());
+            Id::from_bytes(bytes)
+        };
+        let make_summary = |id: Id| TrackSummary {
+            appearance_id: id,
+            recording_id: None,
+            release_id: None,
+            title: Some("Song".to_owned()),
+            artist: None,
+            album: None,
+            disc_number: None,
+            track_number: None,
+            duration_ms: Some(1_000),
+            art_id: None,
+            rating: None,
+            loved: false,
+        };
+
+        let cache = HubCache::open(None);
+        {
+            let mut state = cache.lock();
+            for i in 0..MAX_MEMORY_TRACKS {
+                let id = make_id(1, i);
+                state.copies.insert(
+                    id,
+                    vec![HubCopy {
+                        source_item_id: make_id(2, i),
+                        revision: 1,
+                        asset_id: make_id(3, i),
+                        duration_ms: 1_000,
+                        size_bytes: 64,
+                        extension: "flac".to_owned(),
+                    }],
+                );
+                state.tracks.insert(id, make_summary(id));
+            }
+        }
+
+        // With MAX_MEMORY_TRACKS cached summaries already present, recording 1
+        // new uncached summary must keep it (not evict it immediately).
+        let fresh = make_id(9, 0);
+        cache.record_tracks(&[make_summary(fresh)]);
+        assert!(cache.track(fresh).is_some());
+
+        // Adding MAX_MEMORY_TRACKS more uncached summaries brings uncached to
+        // MAX_MEMORY_TRACKS + 1, evicting exactly 1 uncached entry while
+        // preserving every cached summary.
+        let batch: Vec<_> = (1..=MAX_MEMORY_TRACKS)
+            .map(|i| make_summary(make_id(9, i)))
+            .collect();
+        cache.record_tracks(&batch);
+        let state = cache.lock();
+        let uncached = state
+            .tracks
+            .keys()
+            .filter(|id| !state.copies.contains_key(id))
+            .count();
+        assert_eq!(uncached, MAX_MEMORY_TRACKS);
+        assert_eq!(state.tracks.len(), MAX_MEMORY_TRACKS * 2);
+        for i in 0..MAX_MEMORY_TRACKS {
+            assert!(state.tracks.contains_key(&make_id(1, i)));
+        }
     }
 }

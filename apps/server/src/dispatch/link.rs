@@ -28,8 +28,8 @@ const MAX_TRACKS_ASKED: usize = 1000;
 
 /// The longest a listen waits before it is tried again against a hub that
 /// could not be reached or had a transient error. When the hub begins
-/// answering again, [`Core::hub_changed`] reschedules transient rows at once,
-/// so the longer cap avoids hammering a troubled hub without delaying
+/// answering again, [`Core::reschedule_deliveries`] reschedules transient rows
+/// at once, so the longer cap avoids hammering a troubled hub without delaying
 /// recovery.
 const HUB_BACKOFF_MS: i64 = ritornel_engine::playback::MAX_BACKOFF_MS;
 
