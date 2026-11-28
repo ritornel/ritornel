@@ -1987,17 +1987,19 @@ impl LibraryStore {
                 return Err(Error::Invalid("a period that ends before it begins"));
             }
         }
-        let mut spans: Vec<_> = periods
-            .iter()
-            .map(|period| (period.from_ms, period.to_ms))
-            .collect();
-        spans.sort_unstable();
-        if spans.windows(2).any(|pair| pair.first() == pair.last()) {
-            return Err(Error::Invalid(
-                "two periods that begin and end on the same days",
-            ));
-        }
         let written = self.write(request, move |write| {
+            // Refused here, after the receipt is looked for: a command an
+            // older build took, sent again, is answered as it was then.
+            let mut spans: Vec<_> = periods
+                .iter()
+                .map(|period| (period.from_ms, period.to_ms))
+                .collect();
+            spans.sort_unstable();
+            if spans.windows(2).any(|pair| pair.first() == pair.last()) {
+                return Err(Error::Invalid(
+                    "two periods that begin and end on the same days",
+                ));
+            }
             let connection = write.connection();
             let listener: i64 = connection
                 .query_row(
