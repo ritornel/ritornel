@@ -92,6 +92,57 @@ impl Output {
 /// What keeps an output running. Dropping it stops the output.
 trait Running: Send + std::fmt::Debug {}
 
+/// A local diagnostic collected on the renderer's control thread.
+#[derive(Debug)]
+pub enum AudioDiagnostic {
+    /// Counts since the previous report. Times use the output's clock.
+    Callback {
+        rate_hz: u32,
+        installed_span: u64,
+        delta: CallbackGlitches,
+        total: CallbackGlitches,
+    },
+    /// Stream errors since the last report and the latest sampled backend error.
+    Stream {
+        count: u64,
+        total: u64,
+        kind: String,
+        message: String,
+    },
+    /// Packets the decoder skipped in a span that otherwise completed.
+    SkippedPackets { span: u64, bad_packets: u64 },
+}
+
+/// Ring starvation, scheduling gaps and queue overflow on one output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallbackGlitches {
+    pub underruns: u64,
+    pub underrun_frames: u64,
+    pub last_underrun_ns: u64,
+    pub late_callbacks: u64,
+    pub last_callback_gap_ns: u64,
+    pub dropped_events: u64,
+}
+
+impl CallbackGlitches {
+    fn since(self, before: Self) -> Option<Self> {
+        (self != before).then(|| Self {
+            underruns: self.underruns - before.underruns,
+            underrun_frames: self.underrun_frames - before.underrun_frames,
+            late_callbacks: self.late_callbacks - before.late_callbacks,
+            dropped_events: self.dropped_events - before.dropped_events,
+            ..self
+        })
+    }
+}
+
+type Report = fn(AudioDiagnostic);
+
+/// A single backend error retained without formatting it on the stream thread.
+trait StreamErrors: Send + std::fmt::Debug {
+    fn sample(&mut self) -> Option<(String, String)>;
+}
+
 /// Where a decode thread finds the track to join after the one it is
 /// decoding. It looks once, as that one ends, and never waits: with none
 /// there, it closes the handoff and finishes.
@@ -101,6 +152,7 @@ struct Handoff(Mutex<Slot>);
 #[derive(Default)]
 struct Slot {
     next: Option<(u64, Source)>,
+    skipped: Vec<(u64, u64)>,
     /// Set as the decode thread finishes: nothing more joins its ring.
     closed: bool,
 }
@@ -173,7 +225,7 @@ impl std::fmt::Debug for Decoder {
 impl Decoder {
     /// A decoder of `source`, not started, and the feed the callback plays
     /// its ring from.
-    fn new(source: Source, spec: OutputSpec) -> (Self, Feed) {
+    fn new(span: u64, source: Source, spec: OutputSpec) -> (Self, Feed) {
         let capacity =
             usize::try_from(spec.rate * RING_MS / 1000).unwrap_or(24_000) * spec.channels;
         let (producer, ring) = RingBuffer::<f32>::new(capacity);
@@ -182,6 +234,7 @@ impl Decoder {
         let handoff = Arc::new(Handoff::default());
         let gate = Arc::new(Gate::default());
         let stream = RingStream {
+            span,
             producer,
             marks,
             handoff: Arc::clone(&handoff),
@@ -232,6 +285,13 @@ impl Decoder {
         }
     }
 
+    fn report_skipped(&self, report: Report) {
+        let skipped = std::mem::take(&mut self.handoff.lock().skipped);
+        for (span, bad_packets) in skipped {
+            report(AudioDiagnostic::SkippedPackets { span, bad_packets });
+        }
+    }
+
     /// Stops the thread and waits for it.
     fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -279,6 +339,7 @@ struct Ends {
     control: Producer<Message>,
     retired: Consumer<Feed>,
     events: Consumer<Event>,
+    stream_errors: Option<Box<dyn StreamErrors>>,
 }
 
 /// The queues between the control side and a callback.
@@ -298,6 +359,7 @@ fn queues(spec: OutputSpec, shared: &Arc<Shared>) -> (Ends, Callback) {
         control,
         retired,
         events,
+        stream_errors: None,
     };
     (ends, callback)
 }
@@ -310,6 +372,10 @@ pub struct AudioRenderer {
     ends: Ends,
     shared: Arc<Shared>,
     decoding: Option<Decoding>,
+    report: Report,
+    last_report: Option<Instant>,
+    reported_glitches: CallbackGlitches,
+    reported_stream_errors: u64,
     gain: ReplayGain,
     volume_curve: VolumeCurve,
     /// Whether the output was last told to play.
@@ -473,6 +539,10 @@ impl AudioRenderer {
             ends,
             shared,
             decoding: None,
+            report: |_| {},
+            last_report: None,
+            reported_glitches: CallbackGlitches::default(),
+            reported_stream_errors: 0,
             gain: ReplayGain::Off,
             volume_curve,
             playing: false,
@@ -601,10 +671,52 @@ impl AudioRenderer {
         }
     }
 
+    fn report_glitches(&mut self, now: Instant, closing: bool) {
+        if !closing
+            && self
+                .last_report
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(5))
+        {
+            return;
+        }
+        let snapshot = self.shared.glitches();
+        if let Some(delta) = snapshot.since(self.reported_glitches) {
+            (self.report)(AudioDiagnostic::Callback {
+                rate_hz: self.spec.rate,
+                installed_span: self.shared.progress().0,
+                delta,
+                total: snapshot,
+            });
+            self.reported_glitches = snapshot;
+            self.last_report = Some(now);
+        }
+        let errors = self.shared.stream_errors.load(Ordering::Acquire);
+        if errors != self.reported_stream_errors
+            && let Some((kind, message)) = self
+                .ends
+                .stream_errors
+                .as_mut()
+                .and_then(|errors| errors.sample())
+        {
+            (self.report)(AudioDiagnostic::Stream {
+                count: errors - self.reported_stream_errors,
+                total: errors,
+                kind,
+                message,
+            });
+            self.reported_stream_errors = errors;
+            self.last_report = Some(now);
+        }
+    }
+
     /// Reads what the output said, in order: a span that ran into the one
     /// queued makes that the track in hand, and one whose audio ran out
     /// because its decoder failed says so.
     fn collect(&mut self) {
+        self.report_glitches(Instant::now(), false);
+        if let Some(decoding) = &self.decoding {
+            decoding.decoder.report_skipped(self.report);
+        }
         while let Ok(mut feed) = self.ends.retired.pop() {
             // Marked by a decoder after the output let its ring go.
             while let Ok(marker) = feed.markers.pop() {
@@ -695,6 +807,7 @@ impl AudioRenderer {
     /// go: one the decoder never took ends here.
     fn retire(&mut self, mut decoding: Decoding) {
         decoding.decoder.stop();
+        decoding.decoder.report_skipped(self.report);
         if let Some(queued) = decoding.next.take()
             && decoding.decoder.handoff.withdraw()
         {
@@ -723,7 +836,7 @@ impl AudioRenderer {
         source: Source,
         fade_in: bool,
     ) -> Result<(), RenderError> {
-        let (mut decoder, feed) = Decoder::new(source, self.spec);
+        let (mut decoder, feed) = Decoder::new(span, source, self.spec);
         if self.playing {
             decoder.start();
         }
@@ -748,6 +861,7 @@ impl AudioRenderer {
 /// What the decode thread writes into: the ring, its markers, and where a
 /// next track is handed over.
 struct RingStream {
+    span: u64,
     producer: Producer<f32>,
     marks: Producer<Marker>,
     handoff: Arc<Handoff>,
@@ -767,7 +881,12 @@ impl decode::Stream for RingStream {
         self.handoff.take_or_close()
     }
 
+    fn skipped_packets(&mut self, count: u64) {
+        self.handoff.lock().skipped.push((self.span, count));
+    }
+
     fn mark(&mut self, at: u64, span: u64) {
+        self.span = span;
         // One track is queued at a time, so there is always room.
         let _ = self.marks.push(Marker { at, span });
     }
@@ -1007,7 +1126,10 @@ impl Drop for AudioRenderer {
     fn drop(&mut self) {
         if let Some(mut decoding) = self.decoding.take() {
             decoding.decoder.stop();
+            decoding.decoder.report_skipped(self.report);
         }
+        self.running = None;
+        self.report_glitches(Instant::now(), true);
     }
 }
 
@@ -1017,6 +1139,7 @@ impl Drop for AudioRenderer {
 /// plays, is let go, and the next load opens the system's output again.
 #[derive(Debug)]
 pub struct OnDemand {
+    report: Report,
     output: Output,
     volume_curve: VolumeCurve,
     opened: Option<AudioRenderer>,
@@ -1034,6 +1157,7 @@ impl OnDemand {
     pub fn new(output: Output) -> Self {
         Self {
             output,
+            report: |_| {},
             volume_curve: VolumeCurve::default(),
             opened: None,
             gain: ReplayGain::Off,
@@ -1041,6 +1165,12 @@ impl OnDemand {
             said: Vec::new(),
             closed: None,
         }
+    }
+
+    /// Receives local diagnostics on the control thread when the output is polled or closed.
+    pub fn with_diagnostics(mut self, report: fn(AudioDiagnostic)) -> Self {
+        self.report = report;
+        self
     }
 
     /// Sets the [`VolumeCurve`] used each time the output opens.
@@ -1101,6 +1231,7 @@ impl Renderer for OnDemand {
             Some(opened) => opened,
             None => {
                 let mut opened = AudioRenderer::open_with_curve(self.output, self.volume_curve)?;
+                opened.report = self.report;
                 opened.set_volume(self.volume);
                 self.opened.insert(opened)
             }

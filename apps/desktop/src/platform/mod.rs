@@ -48,6 +48,30 @@ pub(crate) use system::{
     start_server, started_here, stop_server, swiped_back,
 };
 
+#[cfg(unix)]
+pub(crate) fn create_log_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub(crate) use windows::{create_log_dir, open_log};
+
 /// One line of the system's context menu. Its actions are numbered in
 /// order, those in a submenu where the submenu stands, and the number of
 /// the one chosen is what the menu answers.

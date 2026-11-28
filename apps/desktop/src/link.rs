@@ -28,8 +28,10 @@ use ritornel_client::{Error, NotRunning, local};
 use ritornel_contract::Event;
 use ritornel_contract::local::Preparing;
 
+use crate::logs;
 use crate::net::{Net, rt};
 use crate::theme::Status;
+use serde_json::json;
 
 /// Why there is no server to talk to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +178,8 @@ pub(crate) struct Link {
     /// Counts the reads of what the server says of itself, so that only
     /// the latest is kept.
     restating: u64,
+    /// Whether an earlier WebSocket session connected during this run.
+    connected_before: bool,
     /// What the server holding the directory says it is preparing, while
     /// there is no session.
     pub(crate) preparing: Option<Preparing>,
@@ -224,6 +228,7 @@ impl Link {
             looking: false,
             attempt: None,
             restating: 0,
+            connected_before: false,
             preparing: None,
             watching: None,
         };
@@ -256,7 +261,14 @@ impl Link {
     /// Stops the server this app started, if it started one, as quitting does.
     pub(crate) fn stop_owned(&self) {
         if let Some(launcher) = &self.launcher {
-            let _ = launcher.stop_owned(ritornel_client::launch::STOP_WAIT);
+            use ritornel_client::launch::Stopped;
+            match launcher.stop_owned(ritornel_client::launch::STOP_WAIT) {
+                Some(Stopped::Exited(status)) => logs::server_exit(Ok(status)),
+                Some(Stopped::Killed) => {
+                    logs::event("warn", "server shutdown timed out", json!({}))
+                }
+                None => {}
+            }
         }
     }
 
@@ -359,6 +371,7 @@ impl Link {
         // Dropping the attempt before stops the looking it was doing.
         self.attempt = Some(cx.spawn(async move |link, cx| {
             let mut tries = 0usize;
+            let mut last_failure = None;
             loop {
                 let (launched, apart) = (Arc::clone(&launcher), apart.clone());
                 let pending = Arc::clone(&pending);
@@ -378,6 +391,7 @@ impl Link {
                     Ok(Err(error)) => error,
                     Err(join) => Error::Start(join.to_string()),
                 };
+                logs::connection_failure(&failed, &mut last_failure);
                 let data_dir = launcher.data_dir().display().to_string();
                 let away = link.update(cx, |link, cx| {
                     link.looking = false;
@@ -477,6 +491,14 @@ impl Link {
         mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
         cx: &mut Context<Self>,
     ) {
+        net.client.observe_call_errors(logs::rpc_error);
+        let message = if self.connected_before {
+            "WebSocket reconnected"
+        } else {
+            "WebSocket connected"
+        };
+        self.connected_before = true;
+        logs::event("info", message, json!({}));
         self.looking = false;
         self.state = State::Connected(Arc::clone(&net));
         self.watching = None;
@@ -510,6 +532,7 @@ impl Link {
                 }
             }
             let _ = link.update(cx, |link, cx| {
+                logs::event("warn", "WebSocket disconnected", json!({}));
                 link.state = State::Away {
                     why: Why::Lost,
                     message: None,
@@ -542,6 +565,8 @@ const START_WITHIN: Duration = Duration::from_secs(10);
 struct Pending {
     quitting: bool,
     child: Option<Child>,
+    /// The held server whose successful start has already been logged.
+    reported_held: Option<u32>,
 }
 
 impl Pending {
@@ -566,9 +591,17 @@ impl Pending {
             // Another server won the directory. Our child is no longer needed.
             self.stop_child();
         } else if let Some(mut child) = self.child.take() {
+            logs::event("info", "server started", json!({"pid": pid}));
             let _ = std::thread::Builder::new()
                 .name("server reaper".into())
-                .spawn(move || child.wait());
+                .spawn(move || logs::server_exit(child.wait()))
+                .inspect_err(|err| {
+                    logs::event(
+                        "warn",
+                        "server reaper could not start",
+                        json!({"kind":err.kind().to_string()}),
+                    )
+                });
         }
     }
 
@@ -594,9 +627,19 @@ async fn find_or_start(
     pending: &Mutex<Pending>,
 ) -> Result<LocalServer, Error> {
     let pending = || pending.lock().unwrap_or_else(PoisonError::into_inner);
+    // Forget a held process that has exited before a fresh launch can reuse its PID.
+    pending()
+        .reported_held
+        .take_if(|pid| launcher.owned_pid() != Some(*pid));
     let error = match launcher.find_or_start().await {
         Ok(server) => {
-            pending().ready(server.pid());
+            let pid = server.pid();
+            let mut pending = pending();
+            if launcher.owned_pid() == Some(pid) && pending.reported_held.replace(pid) != Some(pid)
+            {
+                logs::event("info", "server started", json!({"pid": pid}));
+            }
+            pending.ready(pid);
             return Ok(server);
         }
         Err(error) => error,
@@ -659,6 +702,7 @@ pub(crate) fn unlinked(cx: &mut gpui::App) -> gpui::Entity<Link> {
         looking: false,
         attempt: None,
         restating: 0,
+        connected_before: false,
         preparing: None,
         watching: None,
     })

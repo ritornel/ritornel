@@ -298,3 +298,28 @@ pub(crate) fn screenshot(window: &gpui::Window, path: &std::path::Path) {
         .args(["-NoProfile", "-Command", &script])
         .status();
 }
+
+/// Give each newly created directory an inheritable, user-only ACL before
+/// creating its children. Existing data directories keep their permissions.
+pub(crate) fn create_log_dir(path: &std::path::Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_log_dir(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => ritornel_windows::private::restrict(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    ritornel_windows::private::restrict(path)?;
+    Ok(file)
+}

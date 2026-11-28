@@ -75,6 +75,37 @@ fn float_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, Re
         })
 }
 
+#[derive(Debug)]
+struct ErrorSample {
+    received: rtrb::Consumer<cpal::Error>,
+    latest: Option<cpal::Error>,
+}
+
+impl super::StreamErrors for ErrorSample {
+    fn sample(&mut self) -> Option<(String, String)> {
+        // An error coalesced while the slot was full may publish its count
+        // just after a poll. Keep the sample available for that count.
+        if let Ok(error) = self.received.pop() {
+            self.latest = Some(error);
+        }
+        let error = self.latest.as_ref()?;
+        Some((error.kind().to_string(), error.to_string()))
+    }
+}
+
+fn record_error(error: cpal::Error, errors: &Shared, samples: &mut rtrb::Producer<cpal::Error>) {
+    if matches!(
+        error.kind(),
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::StreamInvalidated
+            | cpal::ErrorKind::HostUnavailable
+    ) {
+        errors.lost.store(true, Ordering::SeqCst);
+    }
+    let _ = samples.push(error);
+    errors.stream_errors.fetch_add(1, Ordering::Release);
+}
+
 type Queues = (Ends, Callback);
 
 /// The device running, what it takes, and the control side's queues.
@@ -91,6 +122,7 @@ pub(super) fn start(
     let (started_tx, started) = mpsc::channel::<Result<(), RenderError>>();
     let (stop, stopped) = mpsc::channel::<()>();
     let errors = Arc::clone(shared);
+    let (mut samples, received) = rtrb::RingBuffer::new(1);
     let thread = std::thread::Builder::new()
         .name("ritornel-output".to_owned())
         .spawn(move || {
@@ -134,17 +166,7 @@ pub(super) fn start(
                 // Windows, cpal also says so here when its thread could not
                 // be given audio scheduling or a time-critical priority,
                 // and plays on at normal priority.
-                move |error: cpal::Error| {
-                    errors.stream_errors.fetch_add(1, Ordering::Relaxed);
-                    if matches!(
-                        error.kind(),
-                        cpal::ErrorKind::DeviceNotAvailable
-                            | cpal::ErrorKind::StreamInvalidated
-                            | cpal::ErrorKind::HostUnavailable
-                    ) {
-                        errors.lost.store(true, Ordering::SeqCst);
-                    }
-                },
+                move |error| record_error(error, &errors, &mut samples),
                 None,
             );
             let stream = match stream.and_then(|stream| stream.play().map(|()| stream)) {
@@ -168,7 +190,11 @@ pub(super) fn start(
     let (spec, name) = found
         .recv()
         .map_err(|_| output_error("the output thread stopped"))??;
-    let (ends, callback) = queues(spec, shared);
+    let (mut ends, callback) = queues(spec, shared);
+    ends.stream_errors = Some(Box::new(ErrorSample {
+        received,
+        latest: None,
+    }));
     let output = output(name);
     callback_tx
         .send(callback)
@@ -184,6 +210,46 @@ mod tests {
     use cpal::traits::{DeviceTrait, HostTrait};
 
     use super::float_config;
+
+    #[test]
+    fn repeated_stream_errors_keep_a_sample_and_the_full_count() {
+        use super::super::StreamErrors;
+        use super::{ErrorSample, Ordering, Shared, record_error};
+        use cpal::{Error, ErrorKind};
+        let shared = Shared::default();
+        let (mut sent, received) = rtrb::RingBuffer::new(1);
+        let mut sample = ErrorSample {
+            received,
+            latest: None,
+        };
+        for _ in 0..3 {
+            record_error(
+                Error::with_message(ErrorKind::RealtimeDenied, "priority unavailable"),
+                &shared,
+                &mut sent,
+            );
+        }
+        assert_eq!(shared.stream_errors.load(Ordering::Relaxed), 3);
+        assert!(!shared.lost.load(Ordering::Relaxed));
+        assert_eq!(
+            sample.sample(),
+            Some((
+                ErrorKind::RealtimeDenied.to_string(),
+                "priority unavailable".into()
+            ))
+        );
+        record_error(
+            Error::new(ErrorKind::DeviceNotAvailable),
+            &shared,
+            &mut sent,
+        );
+        assert!(shared.lost.load(Ordering::Relaxed));
+        assert_eq!(shared.stream_errors.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            sample.sample().unwrap().0,
+            ErrorKind::DeviceNotAvailable.to_string()
+        );
+    }
 
     /// Opens the system's default output and builds a stream on it, never
     /// starting it, so nothing is played. It touches a real device, so no
