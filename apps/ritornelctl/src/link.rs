@@ -2,15 +2,19 @@
 //! another server, and what each knows of the other. See
 //! "Hub and satellites" in docs/internals/linking.md.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 
-use ritornel_client::contract::methods::{LinkInvite as Invite, LinkJoin, LinkStatusCall};
+use ritornel_client::contract::methods::{
+    LinkInvite as Invite, LinkJoin, LinkRotate, LinkStatusCall, LinkUnlink,
+};
 use ritornel_client::contract::{
-    HubStatus, LinkInvite, LinkInviteParams, LinkJoinParams, LinkStatus, NoParams, TokenRole,
+    HubStatus, Id, LinkInvite, LinkInviteParams, LinkJoinParams, LinkRotateParams, LinkStatus,
+    LinkUnlinkParams, NoParams, ServerRole, TokenRole,
 };
 use ritornel_client::local;
 
-use crate::cli::{Error, InviteRole, LinkCommand};
+use crate::cli::{Error, InviteRole, JoinArgs, LinkCommand};
 use crate::server;
 
 fn invite_params(args: &crate::cli::InviteArgs) -> LinkInviteParams {
@@ -45,7 +49,7 @@ pub(crate) fn link(
             )
         }
         LinkCommand::Join(args) => {
-            let link = args.link.clone();
+            let link = link_of(args, &mut std::io::stdin().lock())?;
             // The hub may be a moment away on the network.
             let status = server::ask_for(&args.server, env, Some(JOIN_WAIT), async |client| {
                 client
@@ -62,6 +66,54 @@ pub(crate) fn link(
                 serde_json::to_string_pretty,
                 render_status,
             )
+        }
+        LinkCommand::Unlink(args) => {
+            let target = args.target.as_deref();
+            let status = server::ask(&args.server, env, async |client| {
+                let server_id = match target {
+                    None => None,
+                    Some(target) => match target.parse() {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            let linked = client.call::<LinkStatusCall>(&NoParams {}).await?;
+                            match satellite(&linked, target) {
+                                Ok(satellite) => Some(satellite),
+                                Err(why) => return Ok(Err(why)),
+                            }
+                        }
+                    },
+                };
+                let status = client
+                    .call::<LinkUnlink>(&LinkUnlinkParams {
+                        idempotency_key: ritornel_client::idempotency_key()?,
+                        server_id,
+                    })
+                    .await?;
+                Ok(Ok(status))
+            })?
+            .map_err(Error::Nothing)?;
+            server::print(
+                &args.server,
+                out,
+                &status,
+                serde_json::to_string_pretty,
+                render_unlinked,
+            )
+        }
+        LinkCommand::Rotate(args) => {
+            let status = server::ask_for(args, env, Some(JOIN_WAIT), async |client| {
+                client
+                    .call::<LinkRotate>(&LinkRotateParams {
+                        idempotency_key: ritornel_client::idempotency_key()?,
+                    })
+                    .await
+            })?;
+            server::print(args, out, &status, serde_json::to_string_pretty, |status| {
+                format!(
+                    "The link's token was replaced.\n\n{}",
+                    render_status(status)
+                )
+            })
         }
         LinkCommand::Status(args) => {
             let status = server::ask(args, env, async |client| {
@@ -81,11 +133,69 @@ pub(crate) fn link(
 /// How long a join may take: the hub is tried at each of its routes.
 const JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The most a link file is read: far more than a link of eight routes.
+const MAX_LINK_BYTES: u64 = 64 * 1024;
+
+/// The link to join with: given, or read from the file named, or from
+/// `stdin` when that is `-`.
+fn link_of(args: &JoinArgs, stdin: &mut dyn BufRead) -> Result<String, Error> {
+    let link = match (&args.link, &args.link_file) {
+        (Some(link), _) => link.clone(),
+        (None, Some(path)) if path == Path::new("-") => first_line(stdin)?,
+        (None, Some(path)) => {
+            let file = std::fs::File::open(path).map_err(Error::LinkFile)?;
+            first_line(&mut BufReader::new(file))?
+        }
+        (None, None) => String::new(),
+    };
+    match link.trim() {
+        "" => Err(Error::Usage("there is no link to join with")),
+        link => Ok(link.to_owned()),
+    }
+}
+
+/// The first line that says something, so that one pasted at a terminal is
+/// taken once it is entered. Empty if there is none.
+fn first_line(from: &mut dyn BufRead) -> Result<String, Error> {
+    for line in from.take(MAX_LINK_BYTES).lines() {
+        let line = line.map_err(Error::LinkFile)?;
+        if !line.trim().is_empty() {
+            return Ok(line);
+        }
+    }
+    Ok(String::new())
+}
+
+/// The satellite that alone has the name `target`.
+fn satellite(status: &LinkStatus, target: &str) -> Result<Id, &'static str> {
+    let mut named = status
+        .satellites
+        .iter()
+        .filter(|satellite| satellite.name == target);
+    match (named.next(), named.next()) {
+        (Some(satellite), None) => Ok(satellite.server_id),
+        (None, _) => Err("no satellite has that name; see `ritornelctl link status`"),
+        (Some(_), Some(_)) => Err("more than one satellite has that name: give its ID"),
+    }
+}
+
 fn render_invite(invite: &LinkInvite) -> String {
     format!(
-        "{}\n\nOn the other server, within ten minutes and once:\n  ritornelctl link join '<the link above>'\n",
+        "{}\n\nOn the other server, within ten minutes and once, run this, then paste the link and press Enter:\n  ritornelctl link join --link-file -\n",
         invite.link
     )
+}
+
+/// On a hub, one of its satellites was unlinked; on any other server, which
+/// was a satellite, the server itself.
+fn render_unlinked(status: &LinkStatus) -> String {
+    let what = if status.role == ServerRole::Hub {
+        "The satellite is unlinked. Its listens stay.\n"
+    } else {
+        "This server is no longer linked to its hub. The hub takes its token until it is unlinked \
+         there too, with `ritornelctl link unlink <this server>` on the hub.\n"
+    };
+    format!("{what}\n{}", render_status(status))
 }
 
 /// The wake setting, as a person reads it, and whether it holds now.
@@ -210,6 +320,100 @@ mod tests {
             text.contains("Hub answers       no: no answer in 4 seconds\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_link_is_read_from_a_file_or_the_standard_input_and_trimmed() {
+        let from = |link_file: &Path, stdin: &str| {
+            link_of(
+                &JoinArgs {
+                    link_file: Some(link_file.to_owned()),
+                    ..JoinArgs::default()
+                },
+                &mut stdin.as_bytes(),
+            )
+        };
+        let stdin = Path::new("-");
+        assert_eq!(
+            from(stdin, "\r\n  ritornel://a \r\nmore").unwrap(),
+            "ritornel://a"
+        );
+        // Not entered yet, as from a pipe with no newline.
+        assert_eq!(from(stdin, "ritornel://a").unwrap(), "ritornel://a");
+        assert!(matches!(from(stdin, " \n\n"), Err(Error::Usage(_))));
+
+        let scratch = tempfile::Builder::new()
+            .prefix("ritornelctl-link-")
+            .tempdir()
+            .unwrap();
+        let file = scratch.path().join("invite");
+        std::fs::write(&file, "\nritornel://b\n\n").unwrap();
+        assert_eq!(from(&file, "ritornel://a").unwrap(), "ritornel://b");
+        let missing = from(&scratch.path().join("none"), "").unwrap_err();
+        assert!(matches!(missing, Error::LinkFile(_)), "{missing}");
+
+        // Given on the command line, nothing is read.
+        let given = JoinArgs {
+            link: Some(" ritornel://c ".to_owned()),
+            ..JoinArgs::default()
+        };
+        assert_eq!(
+            link_of(&given, &mut "ritornel://a".as_bytes()).unwrap(),
+            "ritornel://c"
+        );
+    }
+
+    #[test]
+    fn an_invites_hint_keeps_its_secret_out_of_the_command_line() {
+        let text = render_invite(&LinkInvite {
+            link: "ritornel://link/x#secret".to_owned(),
+            expires_at_ms: 0,
+        });
+        assert!(text.starts_with("ritornel://link/x#secret\n"), "{text}");
+        assert!(
+            text.contains("  ritornelctl link join --link-file -\n"),
+            "{text}"
+        );
+        assert!(!text.contains("<the link"), "{text}");
+    }
+
+    #[test]
+    fn a_satellite_is_named_by_a_name_it_alone_has() {
+        use ritornel_client::contract::{Awake, SatelliteStatus};
+        let satellites = [(1, "Desk"), (2, "Attic"), (3, "Attic")]
+            .map(|(id, name)| SatelliteStatus {
+                server_id: Id::from_bytes([id; 16]),
+                name: name.to_owned(),
+                linked_at_ms: 0,
+                permissions: Vec::new(),
+                token_role: None,
+            })
+            .to_vec();
+        let status = LinkStatus {
+            role: ServerRole::Hub,
+            hub: None,
+            satellites,
+            awake: Awake::default(),
+            kept_awake: false,
+        };
+        assert_eq!(satellite(&status, "Desk"), Ok(Id::from_bytes([1; 16])));
+        assert!(
+            satellite(&status, "Attic")
+                .unwrap_err()
+                .contains("more than one")
+        );
+        assert!(
+            satellite(&status, "Cellar")
+                .unwrap_err()
+                .contains("no satellite")
+        );
+        assert!(render_unlinked(&status).contains("The satellite is unlinked"));
+        let left = LinkStatus {
+            role: ServerRole::Unassigned,
+            satellites: Vec::new(),
+            ..status
+        };
+        assert!(render_unlinked(&left).contains("no longer linked to its hub"));
     }
 
     #[test]

@@ -145,6 +145,19 @@ impl Covers {
         Ok(Self { covers, tmp })
     }
 
+    /// Removes every cover and colour kept: they are of a library this
+    /// server no longer has.
+    pub fn clear(&self) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(&self.covers)? {
+            match std::fs::remove_file(entry?.path()) {
+                // One being written, and moved into place or let go since.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                removed => removed?,
+            }
+        }
+        Ok(())
+    }
+
     /// Where the cover `art` at `size` is kept, whether or not it is there.
     pub fn path(&self, art: Id, size: u32) -> PathBuf {
         self.covers.join(format!("{art}-{size}.jpg"))

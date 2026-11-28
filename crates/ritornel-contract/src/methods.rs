@@ -564,13 +564,32 @@ methods! {
     LinkInvite: "link.invite", Session, needs: [AccessManage],
     LinkInviteParams => LinkInvite;
 
-    /// `link.join`: makes this server, which holds no library and is
-    /// linked to none, the satellite of the hub that made the link. It
-    /// checks that the hub holds the key the link names before it sends
-    /// anything. Sent again once it has joined that hub, it answers as
-    /// `link.status` does.
+    /// `link.join`: makes this server, which holds no library, the satellite
+    /// of the hub that made the link. It checks that the hub holds the key
+    /// the link names before it sends anything. A satellite joins its own
+    /// hub again, as after the hub was restored or unlinked it, and its
+    /// link is replaced in one step: the link it holds works until the new
+    /// one is kept and used. Another hub is refused until this server is
+    /// unlinked.
     LinkJoin: "link.join", Command, needs: [AccessManage],
     LinkJoinParams => LinkStatus;
+
+    /// `link.unlink`: on a hub, ends a satellite's link: its sessions are
+    /// revoked and its connections closed, and its listens and its place in
+    /// the library's registry stay. On a satellite, ends its own link to
+    /// its hub, whether or not the hub answers: it holds no library again,
+    /// and may join one. The hub is not told, and takes the satellite's
+    /// token until it is unlinked there too.
+    LinkUnlink: "link.unlink", Command, needs: [AccessManage],
+    LinkUnlinkParams => LinkStatus;
+
+    /// `link.rotate`: on a satellite, replaces its link's token with a new
+    /// one from its hub, over the link's pinned TLS. The old token ends
+    /// once the hub has seen the new one used. Answers `unavailable`, with
+    /// the reason `rotation_unconfirmed`, when the new token is kept and
+    /// the hub has not yet seen it: it will at the next connection.
+    LinkRotate: "link.rotate", Command, needs: [AccessManage],
+    LinkRotateParams => LinkStatus;
 
     /// `link.status`: this server's hub, if it is a satellite, or its
     /// satellites, if it is a hub.
@@ -608,6 +627,21 @@ methods! {
     /// hub's machine awake; the ping alone does not.
     LinkPing: "link.ping", Session, needs: [StatusRead],
     LinkPingParams => LinkPinged, link_only: true;
+
+    /// `link.renew`: on a hub, issues a satellite another link session in
+    /// place of the one it calls on, which holds until the new one is
+    /// used. The satellite proves it holds its key, so a token alone does
+    /// not renew itself, and each attempt is answered once.
+    LinkRenew: "link.renew", Session, needs: [],
+    LinkRenewParams => LinkRenewed, link_only: true;
+
+    /// `link.confirm`: on a hub, a satellite's word, on its new link
+    /// session, that it keeps the new token: the sessions issued to it
+    /// before are revoked and their connections closed. `server.hello` on
+    /// the new session does the same, so a satellite that stopped in
+    /// between confirms as it reconnects.
+    LinkConfirm: "link.confirm", Session, needs: [],
+    NoParams => NoParams, link_only: true;
 
     /// `server.settings`: the settings of the server called, each with
     /// what gave it. A satellite answers with its own. Paths are omitted
@@ -821,6 +855,8 @@ mod tests {
                 "record.dismiss",
                 "link.invite",
                 "link.join",
+                "link.unlink",
+                "link.rotate",
                 "link.status",
                 "link.tracks",
                 "link.copies",
@@ -828,6 +864,8 @@ mod tests {
                 "link.event",
                 "link.handoff",
                 "link.ping",
+                "link.renew",
+                "link.confirm",
                 "server.settings",
                 "server.setSettings",
                 "corrections.discs",

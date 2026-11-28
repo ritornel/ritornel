@@ -134,9 +134,14 @@ pub(crate) fn ritornelctl_command(args: &[&str]) -> Command {
 
 /// Runs a command that should end by itself. It is killed, and the test
 /// fails, if it has not ended within [`WAIT`].
-pub(crate) fn run(mut command: Command) -> Ended {
+pub(crate) fn run(command: Command) -> Ended {
+    run_on(command, Stdio::null())
+}
+
+/// As [`run`], with this standard input.
+pub(crate) fn run_on(mut command: Command, stdin: Stdio) -> Ended {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

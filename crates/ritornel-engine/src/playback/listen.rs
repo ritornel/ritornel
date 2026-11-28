@@ -266,6 +266,19 @@ impl Recorder {
         }
     }
 
+    /// The player leaves the library `library`: every listen not saved yet,
+    /// and any a span handed down may still open, is marked as that
+    /// library's as it is saved.
+    pub(crate) fn leaves(&mut self, library: Id) {
+        let spans = self.spans.values_mut().map(|span| &mut span.listen);
+        let listens = self.closed.iter_mut().chain(&mut self.open);
+        for started in spans.chain(listens.map(|listen| &mut listen.started)) {
+            started.library.get_or_insert(library);
+        }
+        // Saved again, if it is open, so that the mark is.
+        self.changed |= self.open.is_some();
+    }
+
     /// The listen open, if one is.
     pub(crate) fn open(&self) -> Option<&Listen> {
         self.open.as_ref()
@@ -530,6 +543,7 @@ mod tests {
             context_kind: ritornel_domain::history::ContextKind::Manual,
             context_ref: None,
             shuffle: false,
+            library: None,
         }
     }
 

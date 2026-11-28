@@ -459,6 +459,42 @@ async fn require_credential(
         .extensions()
         .get::<Secure>()
         .is_some_and(|secure| secure.0);
+    let authenticated = bearer(request.headers()).and_then(|token| core.authenticate(&token));
+    // A link session's token is taken over TLS alone. One that came in the
+    // open, on any route and wherever a credential may ride, may have been
+    // read on its way: it is revoked before anything is answered, and the
+    // request goes on without it.
+    let exposed: Vec<Peer> = if secure {
+        Vec::new()
+    } else {
+        let in_query = request
+            .uri()
+            .query()
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(name, _)| [TICKET_PARAM, MEDIA_TOKEN_PARAM].contains(name))
+            .filter_map(|(_, token)| core.authenticate(&SessionToken::new(token)));
+        authenticated
+            .into_iter()
+            .chain(in_query)
+            .filter_map(|(_, peer)| peer)
+            .collect()
+    };
+    if !exposed.is_empty() {
+        let core = Arc::clone(&core);
+        // It writes `server.db`.
+        let _ = tokio::task::spawn_blocking(move || {
+            for peer in exposed {
+                core.revoke_exposed(peer);
+            }
+        })
+        .await;
+        // A join is refused where it is read, with the invite it names.
+        if !(request.method() == Method::POST && request.uri().path() == route::LINK) {
+            return unauthorized();
+        }
+    }
     // The descriptor is public.
     if request.method() == Method::GET && request.uri().path() == route::DESCRIPTOR {
         return next.run(request).await;
@@ -470,19 +506,7 @@ async fn require_credential(
     }
     // Each check is a comparison in memory. It reads no file and no
     // database, so a request costs an async worker nothing it could wait on.
-    let by_header = bearer(request.headers())
-        .and_then(|token| core.authenticate(&token))
-        // A link session's token is taken over TLS alone, which is all a
-        // satellite speaks. Over plain HTTP it is refused like any unknown
-        // token, and the satellite that sent it runs an older release.
-        .filter(|(_, peer)| match peer {
-            Some(peer) if !secure => {
-                info!(satellite = %peer.server, "a satellite's link session came without TLS: it runs an older release");
-                false
-            }
-            _ => true,
-        })
-        .map(|(caller, peer)| (caller, peer, Presented::Header));
+    let by_header = authenticated.map(|(caller, peer)| (caller, peer, Presented::Header));
     let admitted = by_header
         .or_else(|| {
             socket_ticket(&request)
@@ -508,20 +532,60 @@ async fn require_credential(
                     )
                 })
         });
-    match admitted {
-        Some((caller, peer, presented)) => {
-            request.extensions_mut().insert(caller);
-            request.extensions_mut().insert(peer);
-            request.extensions_mut().insert(presented);
-            next.run(request).await
-        }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            "a credential is needed\n",
-        )
-            .into_response(),
+    let Some((caller, peer, presented)) = admitted else {
+        return unauthorized();
+    };
+    request.extensions_mut().insert(caller);
+    request.extensions_mut().insert(peer);
+    request.extensions_mut().insert(presented);
+    let Some(peer) = peer else {
+        return next.run(request).await;
+    };
+    // A request of a link session ends with it, however much of its answer
+    // is still to send.
+    let Some(mut ended) = core.link_session_ended(peer.session) else {
+        return unauthorized();
+    };
+    tokio::select! {
+        response = next.run(request) => until(response, ended),
+        _ = ended.changed() => unauthorized(),
     }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        "a credential is needed\n",
+    )
+        .into_response()
+}
+
+/// `response`, whose body is cut off, as a failure, once `ended` closes. A
+/// body already whole in memory, and an upgrade, are left as they are.
+fn until(response: Response, ended: watch::Receiver<()>) -> Response {
+    use axum::body::{Body, HttpBody};
+    use futures_util::StreamExt;
+    if response.body().size_hint().exact().is_some() {
+        return response;
+    }
+    response.map(|body| {
+        Body::from_stream(futures_util::stream::unfold(
+            Some((body.into_data_stream(), ended)),
+            |sending| async {
+                let (mut chunks, mut ended) = sending?;
+                tokio::select! {
+                    // First, so that nothing more is sent once it has closed.
+                    // Nothing is sent on it.
+                    biased;
+                    _ = ended.changed() => {
+                        Some((Err(axum::Error::new("the link session has ended")), None))
+                    }
+                    chunk = chunks.next() => Some((chunk?, Some((chunks, ended)))),
+                }
+            },
+        ))
+    })
 }
 
 /// The token of an `Authorization: Bearer` header. It is wrapped at once,
@@ -883,19 +947,22 @@ async fn art(
             Ok(answer) if answer.status == 200 => {
                 let body = answer.body.clone();
                 // Written beside it and moved into place, so a reader never
-                // finds half a cover.
+                // finds half a cover, and only while the link it came through
+                // holds: unlinking lets go of every cover kept.
                 let kept = tokio::task::spawn_blocking(move || {
-                    if let Some(folder) = cached.parent() {
-                        std::fs::create_dir_all(folder)?;
-                    }
-                    let part = cached.with_extension("part");
-                    std::fs::write(&part, body)?;
-                    std::fs::rename(&part, &cached).inspect_err(|_| {
-                        let _ = std::fs::remove_file(&part);
+                    uplink.while_linked(|| {
+                        if let Some(folder) = cached.parent() {
+                            std::fs::create_dir_all(folder)?;
+                        }
+                        let part = cached.with_extension("part");
+                        std::fs::write(&part, body)?;
+                        std::fs::rename(&part, &cached).inspect_err(|_| {
+                            let _ = std::fs::remove_file(&part);
+                        })
                     })
                 })
                 .await;
-                if !matches!(kept, Ok(Ok(()))) {
+                if !matches!(kept, Ok(Some(Ok(())))) {
                     debug!("a cover from the hub could not be kept");
                 }
                 jpeg(answer.body)

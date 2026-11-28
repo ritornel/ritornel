@@ -16,6 +16,7 @@ mod support;
 
 mod backup;
 mod lastfm;
+mod link;
 mod play;
 mod scan;
 mod spotify;

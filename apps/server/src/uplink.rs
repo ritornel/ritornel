@@ -31,7 +31,7 @@ use ritornel_client::contract::{
     PresenceHello, RpcError, ServerRole, Topic,
 };
 use ritornel_client::{Client, Credential};
-use ritornel_engine::{Clock, HubLink};
+use ritornel_engine::{Clock, HubLink, SessionToken};
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tracing::{info, warn};
@@ -87,7 +87,17 @@ enum Subscribe {
 /// A satellite's link to its hub.
 #[derive(Debug)]
 pub(crate) struct Uplink {
+    /// The link as it was when this began. Its token is the one it had then:
+    /// `token` is the one it has.
     link: HubLink,
+    /// The link session's token, replaced when it is rotated. What follows it
+    /// connects again.
+    token: tokio::sync::watch::Sender<SessionToken>,
+    /// Whether this server is no longer linked, or is linked anew.
+    over: AtomicBool,
+    /// Held while something of the hub's is kept here, so that nothing is
+    /// once [`end`](Self::end) has returned.
+    keeping: Mutex<()>,
     name: tokio::sync::watch::Sender<String>,
     runtime: Handle,
     clock: Arc<dyn Clock>,
@@ -129,6 +139,9 @@ impl Uplink {
         call_wait: std::time::Duration,
     ) -> Self {
         Self {
+            token: tokio::sync::watch::Sender::new(link.token.clone()),
+            over: AtomicBool::new(false),
+            keeping: Mutex::default(),
             link,
             name: tokio::sync::watch::Sender::new(name),
             runtime,
@@ -156,6 +169,38 @@ impl Uplink {
         });
     }
 
+    /// This link is over: no call is made on it from here on, every wait on
+    /// the hub ends, its connections close, and nothing more of the hub's is
+    /// kept here through it.
+    pub(crate) fn end(&self) {
+        // First, so that a connection being made as this clears them is not
+        // kept.
+        {
+            let _keeping = lock(&self.keeping);
+            self.over.store(true, Ordering::SeqCst);
+        }
+        self.stop_by.send_modify(|by| {
+            let now = tokio::time::Instant::now();
+            *by = Some(by.map_or(now, |by| by.min(now)));
+        });
+        lock(&self.sessions).clear();
+        lock(&self.cut.sessions).clear();
+        *lock(&self.own) = None;
+    }
+
+    /// Whether this link is over, rather than the server stopping.
+    pub(crate) fn ended(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
+    }
+
+    /// Keeps something of the hub's here, with `keep`, unless this link is
+    /// over: what was read through it is then of a library this server may
+    /// no longer be linked to, and is let go. `keep` waits on no hub.
+    pub(crate) fn while_linked<T>(&self, keep: impl FnOnce() -> T) -> Option<T> {
+        let _keeping = lock(&self.keeping);
+        (!self.ended()).then(keep)
+    }
+
     /// Whether the time a stop gave the hub has run out.
     pub(crate) fn stopped(&self) -> bool {
         self.stop_by
@@ -178,9 +223,18 @@ impl Uplink {
         }
     }
 
-    /// What a call is answered with once the stop's time has run out.
-    fn stopping() -> RpcError {
-        RpcError::new(ErrorCode::Unavailable, "the server is stopping")
+    /// What a call is answered with once the stop's time has run out, or
+    /// the link is over.
+    fn stopping(&self) -> RpcError {
+        RpcError::new(ErrorCode::Unavailable, self.why_stopped())
+    }
+
+    fn why_stopped(&self) -> &'static str {
+        if self.ended() {
+            "this server's link to its hub has ended"
+        } else {
+            "the server is stopping"
+        }
     }
 
     /// Runs `work` on the server's runtime and waits for it: for at most
@@ -230,9 +284,57 @@ impl Uplink {
         self.link.library_id
     }
 
+    /// The link session's token, as it now is.
+    pub(crate) fn token(&self) -> SessionToken {
+        self.token.borrow().clone()
+    }
+
     /// The link session's token, for the media routes.
     pub(crate) fn credential(&self) -> Credential {
-        Credential::new(self.link.token.expose())
+        Credential::new(self.token.borrow().expose())
+    }
+
+    /// The link's token is `token` from now on: the server's own connection
+    /// is let go, and presence connects again with it. A client session's
+    /// connection stays until [`reconnect`](Self::reconnect).
+    pub(crate) fn set_token(&self, token: SessionToken) {
+        *lock(&self.own) = None;
+        self.token.send_replace(token);
+        // One made with the old token in between.
+        *lock(&self.own) = None;
+    }
+
+    /// Lets go of the client sessions' connections, and marks `open`, the
+    /// sessions there are, to be subscribed on new ones.
+    pub(crate) fn reconnect(&self, open: &[Arc<Session>]) {
+        lock(&self.sessions).clear();
+        for session in open {
+            self.cut.mark(session);
+        }
+    }
+
+    /// Tells the hub, on a connection made with the token as it now is, that
+    /// this server keeps that token: the hub ends those before it. The
+    /// connection becomes the server's own.
+    pub(crate) fn confirm_token(&self) -> Result<(), RpcError> {
+        use ritornel_contract::methods::{LinkConfirm, Method};
+        let client = Arc::new(
+            self.wait_on(None, self.connect(None))
+                .ok_or_else(|| self.stopping())?
+                .map_err(|_| self.unreachable())?,
+        );
+        let (confirmed, _) = self.ask(&client, LinkConfirm::NAME, serde_json::json!({}));
+        self.answer(confirmed)?;
+        let mut own = lock(&self.own);
+        if !self.ended() {
+            *own = Some(client);
+        }
+        Ok(())
+    }
+
+    /// The hub this link is to.
+    pub(crate) fn hub(&self) -> Id {
+        self.link.hub
     }
 
     /// The route where the hub last answered a handshake signed with its
@@ -346,7 +448,14 @@ impl Uplink {
         } else {
             Client::connect_over(stream, address, &credential).await
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| match error {
+            ritornel_client::Error::Refused { status: 401 } => {
+                "the hub no longer takes this server's link: join it again with a new invite from \
+                 `ritornelctl link invite` on the hub"
+                    .to_owned()
+            }
+            error => error.to_string(),
+        })
     }
 
     /// A TLS connection to the hub at `address`, once it has proved it
@@ -476,7 +585,7 @@ impl Uplink {
             }
             // Cut short by the stop: the hub was not given the time to
             // answer, so nothing is known of it.
-            Err(_) if self.stopped() => Err(Self::stopping()),
+            Err(_) if self.stopped() => Err(self.stopping()),
             Err(other) => {
                 self.lost(&other.to_string());
                 Err(self.unreachable())
@@ -501,7 +610,7 @@ impl Uplink {
         let mut result = None;
         for _ in 0..2 {
             if self.stopped() {
-                return Err(Self::stopping());
+                return Err(self.stopping());
             }
             let client = self.session_client(session, Subscribe::OnConnect)?;
             let (sent, again) = self.ask(&client, method, params.clone());
@@ -547,7 +656,7 @@ impl Uplink {
             Some(answer) => (answer, true),
             None => (
                 Err(ritornel_client::Error::Transport(if self.stopped() {
-                    "the server is stopping".to_owned()
+                    self.why_stopped().to_owned()
                 } else {
                     format!("no answer in {} seconds", wait.as_secs())
                 })),
@@ -584,7 +693,7 @@ impl Uplink {
             None => {
                 let mut client = self
                     .wait_on(None, self.connect(None))
-                    .ok_or_else(Self::stopping)?
+                    .ok_or_else(|| self.stopping())?
                     .map_err(|_| self.unreachable())?;
                 let events = client.take_events();
                 let client = Arc::new(client);
@@ -592,6 +701,9 @@ impl Uplink {
                     // Checked under the lock `forget` takes, so a session
                     // that closed while this connected keeps no connection.
                     let mut sessions = lock(&self.sessions);
+                    if self.ended() {
+                        return Err(self.stopping());
+                    }
                     if session.is_closed() {
                         return Err(RpcError::new(
                             ErrorCode::Unavailable,
@@ -653,7 +765,7 @@ impl Uplink {
         let mut result = None;
         for _ in 0..2 {
             if self.stopped() {
-                return Err(Self::stopping());
+                return Err(self.stopping());
             }
             let held = lock(&self.own).clone();
             let client = match held {
@@ -661,10 +773,14 @@ impl Uplink {
                 None => {
                     let client = Arc::new(
                         self.wait_on(None, self.connect(None))
-                            .ok_or_else(Self::stopping)?
+                            .ok_or_else(|| self.stopping())?
                             .map_err(|_| self.unreachable())?,
                     );
-                    *lock(&self.own) = Some(Arc::clone(&client));
+                    let mut own = lock(&self.own);
+                    if self.ended() {
+                        return Err(self.stopping());
+                    }
+                    *own = Some(Arc::clone(&client));
                     client
                 }
             };
@@ -880,7 +996,9 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
         };
         tokio::select! {
             () = monitor => (),
-            () = presence(&core, &uplink) => return,
+            // Its link is over, or the server is stopping. It may be linked
+            // anew already.
+            () = presence(&core, &uplink) => if !uplink.ended() { return },
         }
     }
 }
@@ -1030,8 +1148,10 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
     let run = async {
         let mut backoff = PresenceBackoff::new();
         let mut name = uplink.name.subscribe();
+        let mut token = uplink.token.subscribe();
         loop {
             name.borrow_and_update();
+            token.borrow_and_update();
             let mut updates = core.player_updates();
             let player = updates.borrow().as_ref().map(|(_, state)| state.clone());
             let has_player = player.is_some();
@@ -1042,6 +1162,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                 sends_now_playing: false,
             };
             let mut accepted = false;
+            let mut rotated = false;
             if let Ok(mut client) = uplink.connect(Some(hello)).await
                 && let Some(requests) = client.take_requests()
             {
@@ -1094,6 +1215,9 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                     }
                 };
                 tokio::select! {
+                    // The old token's connections end, so this one is made
+                    // again with the new before they do.
+                    _ = token.changed() => rotated = true,
                     () = report => (),
                     result = send_player_events_tracked(core, &client, uplink.call_wait, &events_ok) => {
                         match result {
@@ -1108,7 +1232,13 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                     && events_ok.load(Ordering::Acquire)
                     && !refused.load(Ordering::Acquire);
             }
-            tokio::time::sleep(backoff.delay(accepted)).await;
+            if !rotated {
+                tokio::select! {
+                    () = tokio::time::sleep(backoff.delay(accepted)) => (),
+                    // There is a new one to try, which may be why.
+                    _ = token.changed() => (),
+                }
+            }
         }
     };
     tokio::select! {
@@ -1129,6 +1259,31 @@ mod wait_tests {
             super::wait_for("corrections.lookup", usual),
             crate::bounds::HUB_LOOKUP_WAIT
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_kept_through_a_link_that_is_over() {
+        use ritornel_engine::{HubLink, Id, SessionToken, SystemClock};
+        let uplink = super::Uplink::new(
+            HubLink {
+                hub: Id::from_bytes([1; 16]),
+                hub_public_key: [2; 32],
+                hub_name: "attic".to_owned(),
+                library_id: Id::from_bytes([3; 16]),
+                hub_epoch: 1,
+                routes: Vec::new(),
+                token: SessionToken::new("held"),
+                linked_at_ms: 0,
+            },
+            "desk".to_owned(),
+            tokio::runtime::Handle::current(),
+            std::sync::Arc::new(SystemClock),
+            Duration::from_secs(8),
+        );
+        assert_eq!(uplink.while_linked(|| 1), Some(1));
+        uplink.end();
+        assert!(uplink.ended() && uplink.stopped());
+        assert_eq!(uplink.while_linked(|| 1), None);
     }
 
     #[test]
