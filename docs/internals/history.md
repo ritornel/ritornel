@@ -41,7 +41,7 @@ Local calendar fields (`local_date` as `YYYYMMDD`, `month_day` as `MMDD`, `local
 
 - **Listens (`zone_of`):** Prefer a recognized non-UTC IANA zone captured on the listen (`ZoneBasis::Captured`). If the captured zone is missing, unknown, or UTC, look up the listener's most specific covering `listener_zone_period` (`assumed_zone`, `ZoneBasis::Assumed`). If no period matches, fall back to a captured UTC zone (`ZoneBasis::Captured`), or leave local date unset (`ZoneBasis::None`).
 - **Imports (`import_time`):** Use `assumed_zone` from `listener_zone_period` (`ZoneBasis::Assumed`), or leave local date unset (`ZoneBasis::None`) if no period covers the timestamp.
-- Clients manage periods via `history.zones` and `history.setZones` (which rederives plays in the same write).
+- Clients manage periods via `history.zones` and `history.setZones` (which rederives plays in the same write). Periods may overlap, and of those that hold at an instant, the one that began last is used. `set_zone_periods` refuses a zone the database does not know, a period that ends before or as it begins, and two periods that begin and end at the same times, since neither would be the more particular; a refused set writes nothing.
 
 ## Incremental updates and rebuilds
 
@@ -188,6 +188,7 @@ Derivation reads the streams in force (`history_streams.rs`) beside the scrobble
 
 - **Immutable observations plus pure versioned derivation.** Keeping raw listens, imports, and corrections immutable while versioning `PlayRule` and `GROUPER_VERSION` means rule changes or bug fixes are safe full rebuilds.
 - **Monotonic boot-age dating and bundled IANA TZDB.** Dating listens by monotonic age within a boot neutralizes skewed local wall clocks, and bundling the time-zone database makes local dates reproducible across machines.
+- **A startup rebuild that fails stops the start.** The rebuilds a server runs when it starts (`history_rule`, `corrections_rule` in `apps/server/src/server.rs`) are each one transaction, so one that fails leaves the library as it was. The server does not start on it rather than serve plays derived under another build's rule beside ones derived under this build's, and the failure is logged with what could not be derived.
 - **No rollup tables.** Indexed scans over `play_event` are fast enough for large histories and eliminate cache-invalidation drift between raw plays and displayed counts. The heard links are not a rollup: one row a play, written and dropped with it, so they cannot drift from the plays; they exist so that no list folds every play's names as it is read.
 - **Scrobbling is bound to a data directory, not to a server's identity.** A copy of a data directory shares the server ID, the library ID and the session key with the original, so only its path can tell them apart, as for a backup folder's owner. Turning scrobbling off where the path changed costs a moved directory one command and keeps a copy or a restore from sending as the original.
 - **Commit `sending` before HTTP scrobble send.** Persisting `history_delivery` before calling Last.fm guarantees exact echo matching on subsequent imports and prevents duplicate resends after network timeouts.
