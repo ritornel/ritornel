@@ -171,7 +171,14 @@ impl HubCache {
     /// Removes any cached copy entry for `appearance` (for example, when the
     /// hub confirms no copies exist).
     pub(crate) fn forget_copies(&self, appearance: Id) {
-        let changed = self.lock().copies.remove(&appearance).is_some();
+        let changed = {
+            let mut state = self.lock();
+            let removed = state.copies.remove(&appearance).is_some();
+            if removed {
+                trim_uncached_tracks(&mut state);
+            }
+            removed
+        };
         if changed {
             self.persist_latest();
         }
@@ -194,6 +201,9 @@ impl HubCache {
                 }
                 !copies.is_empty()
             });
+            if changed {
+                trim_uncached_tracks(&mut state);
+            }
             changed
         };
         if changed {
@@ -211,24 +221,13 @@ impl HubCache {
                 let id = summary.appearance_id;
                 let differs = state.tracks.get(&id) != Some(summary);
                 if differs {
-                    if !state.tracks.contains_key(&id) && state.tracks.len() >= MAX_MEMORY_TRACKS {
-                        // Evict only an uncached summary; never drop metadata for
-                        // a master currently cached on disk.
-                        if let Some(evict) = state
-                            .tracks
-                            .keys()
-                            .find(|key| !state.copies.contains_key(key))
-                            .copied()
-                        {
-                            state.tracks.remove(&evict);
-                        }
-                    }
                     state.tracks.insert(id, summary.clone());
                     if state.copies.contains_key(&id) {
                         persist = true;
                     }
                 }
             }
+            trim_uncached_tracks(&mut state);
             persist
         };
         if persist {
@@ -295,6 +294,26 @@ impl HubCache {
             warn!(%error, path = %path.display(), "the cached audio index could not be replaced");
             let _ = std::fs::remove_file(&temp);
         }
+    }
+}
+
+/// Keeps the in-memory track summary map bounded to [`MAX_MEMORY_TRACKS`]
+/// uncached entries while never evicting metadata belonging to an on-disk
+/// cached master.
+fn trim_uncached_tracks(state: &mut CacheState) {
+    if state.tracks.len() <= MAX_MEMORY_TRACKS {
+        return;
+    }
+    let excess = state.tracks.len() - MAX_MEMORY_TRACKS;
+    let evict: Vec<Id> = state
+        .tracks
+        .keys()
+        .filter(|id| !state.copies.contains_key(id))
+        .take(excess)
+        .copied()
+        .collect();
+    for id in evict {
+        state.tracks.remove(&id);
     }
 }
 

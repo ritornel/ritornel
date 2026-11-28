@@ -259,7 +259,7 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    match try_run(args, env, out) {
+    match try_run(args, env, out, err) {
         Ok(()) => 0,
         Err(error) => {
             // Nothing useful can be done if the terminal is gone.
@@ -273,6 +273,7 @@ fn try_run(
     args: impl IntoIterator<Item = OsString>,
     env: Env<'_>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), Error> {
     match parse(args) {
         Ok(Cli {
@@ -283,7 +284,7 @@ fn try_run(
         }) => crate::service::run(&args, env, out),
         Ok(Cli {
             command: Command::Outbox(args),
-        }) => crate::outbox::run(&args, env, out),
+        }) => crate::outbox::run(&args, env, out, err),
         Ok(Cli {
             command: Command::Invent(args),
         }) => crate::invent::run(&args, env, out),

@@ -4387,20 +4387,37 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             .join("01.flac")
             .canonicalize()
             .unwrap();
+        let other_file = scratch
+            .0
+            .0
+            .join("music")
+            .join("Tin Weather")
+            .join("02.flac")
+            .canonicalize()
+            .unwrap();
         let tracked = hub_client
             .call_raw("sources.tracks", json!({"path": audio_file}))
             .await
             .unwrap();
         let appearance: ritornel_contract::Id =
             serde_json::from_value(tracked["tracks"][0]["appearanceId"].clone()).unwrap();
+        let recording_id: ritornel_contract::Id =
+            serde_json::from_value(tracked["tracks"][0]["recordingId"].clone()).unwrap();
+        let other_tracked = hub_client
+            .call_raw("sources.tracks", json!({"path": other_file}))
+            .await
+            .unwrap();
+        let other_appearance: ritornel_contract::Id =
+            serde_json::from_value(other_tracked["tracks"][0]["appearanceId"].clone()).unwrap();
 
-        // Play once so revision 1 is pulled into the satellite's cache.
+        // Queue both tracks and play entry 0 so revision 1 is pulled into the
+        // satellite's cache with no rating yet.
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player: None,
                 idempotency_key: key(),
                 source: PlaySource::Tracks {
-                    ids: vec![appearance],
+                    ids: vec![appearance, other_appearance],
                 },
                 start: Some(0),
                 context: None,
@@ -4408,24 +4425,51 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             })
             .await
             .unwrap();
-        loop {
+        let first_play = loop {
             let state = desk_client
                 .call::<PlaybackGet>(&PlaybackGetParams::default())
                 .await
                 .unwrap();
             if state.status == PlaybackStatus::Playing {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(first_play.track.as_ref().and_then(|t| t.rating), None);
+        let window = desk_client
+            .call_raw("queue.window", json!({}))
+            .await
+            .unwrap();
+        let entry0 = window["entries"][0]["entryId"].clone();
+        let entry1 = window["entries"][1]["entryId"].clone();
+
+        // Jump to entry 1 (keeping the queue live without calling play or stop).
+        desk_client
+            .call_raw(
+                "playback.jump",
+                json!({"idempotencyKey": key(), "entryId": entry1}),
+            )
+            .await
+            .unwrap();
+        loop {
+            let state = desk_client
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap();
+            if state.status == PlaybackStatus::Playing
+                && state.entry_id.map(|id| json!(id)) == Some(entry1.clone())
+            {
                 break;
             }
             tokio::task::yield_now().await;
         }
         desk_client
-            .call_raw("playback.stop", json!({"idempotencyKey": key()}))
+            .call_raw("playback.pause", json!({"idempotencyKey": key()}))
             .await
             .unwrap();
 
-        // Replace the hub's audio file for `appearance` with `a.id3v1.flac`
-        // (same tags/appearance, different bytes & size) and rescan so the hub
-        // bumps the copy's revision on the same source item.
+        // While the hub is online, both replace entry 0's audio file with
+        // `a.id3v1.flac` (bumping its copy revision) AND update its rating.
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
         let replacement = fixtures.join("a.id3v1.flac");
         let replacement_size = std::fs::metadata(&replacement).unwrap().len();
@@ -4451,32 +4495,44 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
                 break;
             }
         }
-
-        // Playing again while the hub is online must revalidate against the hub
-        // and fetch revision 2 rather than silently serving stale revision 1.
-        desk_client
-            .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player: None,
-                idempotency_key: key(),
-                source: PlaySource::Tracks {
-                    ids: vec![appearance],
-                },
-                start: Some(0),
-                context: None,
-                shuffle: Some(false),
-            })
+        hub_client
+            .call_raw(
+                "ratings.set",
+                json!({
+                    "idempotencyKey": key(),
+                    "recordingId": recording_id,
+                    "rating": 80,
+                }),
+            )
             .await
             .unwrap();
-        loop {
+
+        // Jumping back to entry 0 while the hub is online must revalidate via
+        // `HubCatalog::fetch`, picking up BOTH revision 2 and the new rating.
+        desk_client
+            .call_raw(
+                "playback.jump",
+                json!({"idempotencyKey": key(), "entryId": entry0}),
+            )
+            .await
+            .unwrap();
+        let jumped = loop {
             let state = desk_client
                 .call::<PlaybackGet>(&PlaybackGetParams::default())
                 .await
                 .unwrap();
-            if state.status == PlaybackStatus::Playing {
-                break;
+            if state.status == PlaybackStatus::Playing
+                && state.entry_id.map(|id| json!(id)) == Some(entry0.clone())
+            {
+                break state;
             }
             tokio::task::yield_now().await;
-        }
+        };
+        assert_eq!(
+            jumped.track.as_ref().and_then(|t| t.rating),
+            Some(80),
+            "jumping back to a cached track while online must refresh its rating from the hub"
+        );
         let index_path = scratch
             .data_dir("desk")
             .join("cache")

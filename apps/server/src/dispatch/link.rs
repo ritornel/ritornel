@@ -209,12 +209,18 @@ fn not_a_hub() -> RpcError {
     RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE).with_detail("reason", "not_a_hub")
 }
 
+fn stamps_plausible(stamps: SendStamps) -> bool {
+    [stamps.sent_at_ms, stamps.sent_mono_ms]
+        .iter()
+        .all(|stamp| stamp.unsigned_abs() <= MAX_PLAUSIBLE)
+}
+
 /// Whether a `link.listen` error from the hub means this specific listen record
 /// is permanently unacceptable and retrying it will never succeed. Session or
 /// permission errors (`Forbidden`, `Unsupported`, `NotFound`), hub-role errors
 /// (`not_a_hub`), and regenerated send-stamp errors remain transient so
 /// re-linking or restoring the hub delivers queued listens.
-fn is_permanent_listen_rejection(error: &RpcError) -> bool {
+fn is_permanent_listen_rejection(error: &RpcError, stamps: SendStamps) -> bool {
     match error.kind() {
         ErrorCode::IdempotencyMismatch => true,
         ErrorCode::Invalid => {
@@ -229,7 +235,17 @@ fn is_permanent_listen_rejection(error: &RpcError) -> bool {
             ) {
                 return false;
             }
-            error.message != NOT_A_HUB_MESSAGE
+            if error.message == NOT_A_HUB_MESSAGE {
+                return false;
+            }
+            // Older hubs on the same contract version return an untagged
+            // `Invalid` for both implausible listen records and implausible
+            // send timestamps. When the outgoing send stamps were out of range,
+            // keep the listen retriable because stamps are regenerated on retry.
+            if reason.is_none() && !stamps_plausible(stamps) {
+                return false;
+            }
+            true
         }
         _ => false,
     }
@@ -889,7 +905,7 @@ impl Core {
             let answer = uplink
                 .call(LinkListen::NAME, serde_json::to_value(params)?)
                 .map_err(|error| {
-                    if is_permanent_listen_rejection(&error) {
+                    if is_permanent_listen_rejection(&error, stamps) {
                         ritornel_engine::Error::RejectedListen(error.message)
                     } else {
                         ritornel_engine::Error::Playback(error.message)
@@ -1063,19 +1079,39 @@ mod tests {
 
     #[test]
     fn permanent_listen_rejection_only_quarantines_listen_specific_errors() {
+        let good_stamps = SendStamps {
+            sent_at_ms: 1_794_776_400_000,
+            sent_mono_ms: 5_000,
+            sent_boot: Id::from_bytes([1; 16]),
+        };
+        let bad_stamps = SendStamps {
+            sent_at_ms: i64::try_from(MAX_PLAUSIBLE).unwrap() + 1,
+            sent_mono_ms: 5_000,
+            sent_boot: Id::from_bytes([1; 16]),
+        };
         // Permanent listen rejections:
-        assert!(is_permanent_listen_rejection(&RpcError::new(
-            ErrorCode::IdempotencyMismatch,
-            "idempotency mismatch",
-        )));
-        assert!(is_permanent_listen_rejection(&RpcError::new(
-            ErrorCode::Invalid,
-            "unknown listener",
-        )));
-        assert!(is_permanent_listen_rejection(&RpcError::new(
-            ErrorCode::Invalid,
-            "that is not a listen: missing field",
-        )));
+        assert!(is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::IdempotencyMismatch, "idempotency mismatch"),
+            good_stamps,
+        ));
+        assert!(is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::Invalid, "unknown listener"),
+            good_stamps,
+        ));
+        assert!(is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::Invalid, "that is not a listen: missing field"),
+            good_stamps,
+        ));
+
+        // Legacy untagged `Invalid` from an older hub when outgoing send stamps
+        // were implausible stays retriable (regenerated on retry).
+        assert!(!is_permanent_listen_rejection(
+            &RpcError::new(
+                ErrorCode::Invalid,
+                "that listen holds a number no clock or track reaches",
+            ),
+            bad_stamps,
+        ));
 
         // Transient / non-listen errors must stay retriable:
         for error in [
@@ -1093,7 +1129,7 @@ mod tests {
             RpcError::new(ErrorCode::Internal, "transient failure"),
         ] {
             assert!(
-                !is_permanent_listen_rejection(&error),
+                !is_permanent_listen_rejection(&error, good_stamps),
                 "should stay transient: {error:?}"
             );
         }

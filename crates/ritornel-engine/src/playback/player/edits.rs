@@ -378,6 +378,7 @@ impl Player {
             .queue
             .index_of(entry)
             .ok_or(Error::NotFound("no such entry in the queue"))?;
+        self.fetched.clear();
         self.leave(server, EndReason::Jump, &mut events);
         self.current = Some(index);
         self.position_ms = 0;

@@ -33,10 +33,11 @@ pub(super) struct Moves {
     /// handoff attempt, so forward wall-clock jumps during a run never
     /// prematurely age out a live move.
     seen: Mutex<HashMap<Id, (Instant, i64)>>,
-    /// Wall-clock timestamp captured once when the coordinator starts (or
-    /// first checks staleness), used only to compute the initial age of
-    /// journals persisted before startup.
-    started_at_ms: OnceLock<i64>,
+    /// Monotonic and wall-clock timestamps captured once when the coordinator
+    /// starts (or first checks staleness), used to anchor the initial age of
+    /// journals persisted before startup while tracking elapsed time
+    /// monotonically thereafter.
+    started: OnceLock<(Instant, i64)>,
     finished: Condvar,
     wake: Notify,
     stopped: AtomicBool,
@@ -109,19 +110,24 @@ impl Moves {
     }
 
     fn unaccepted_age_ms(&self, pending: &PendingMove, now_ms: i64) -> i64 {
-        let started = *self.started_at_ms.get_or_init(|| now_ms);
+        let (started_mono, started_wall_ms) =
+            *self.started.get_or_init(|| (Instant::now(), now_ms));
         let mut seen = lock(&self.seen);
         let (first_seen, initial_age_ms) = *seen.entry(pending.attempt).or_insert_with(|| {
             let prior_age = if pending.created_at_ms > 0 {
-                started.saturating_sub(pending.created_at_ms).max(0)
+                started_wall_ms.saturating_sub(pending.created_at_ms).max(0)
             } else {
                 0
             };
-            (Instant::now(), prior_age)
+            (started_mono, prior_age)
         });
         let elapsed_ms = i64::try_from(first_seen.elapsed().as_millis()).unwrap_or(i64::MAX);
         initial_age_ms.saturating_add(elapsed_ms)
     }
+}
+
+fn is_player_busy(error: &RpcError) -> bool {
+    error.data.details.get("reason").and_then(|v| v.as_str()) == Some("player_busy")
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, RpcError> {
@@ -153,7 +159,7 @@ fn unexpected() -> RpcError {
 impl Core {
     pub(crate) fn start_moves(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let _ = self.moves.core.set(Arc::downgrade(self));
-        let _ = self.moves.started_at_ms.set(self.now_ms());
+        let _ = self.moves.started.set((Instant::now(), self.now_ms()));
         let core = Arc::clone(self);
         tokio::spawn(async move {
             while !core.moves.stopped.load(Ordering::Acquire) {
@@ -387,6 +393,7 @@ impl Core {
                 }
                 Err(error)
                     if error.kind() == ErrorCode::Unavailable
+                        && !is_player_busy(&error)
                         && self.is_stale_unaccepted(&pending) =>
                 {
                     tracing::warn!(
@@ -484,9 +491,7 @@ impl Core {
                 Err(unexpected())
             }
             Err(e) => {
-                if permanent(&e)
-                    || e.data.details.get("reason").and_then(|v| v.as_str()) == Some("player_busy")
-                {
+                if permanent(&e) || is_player_busy(&e) {
                     self.forget_pending(pending)?;
                     return Err(e);
                 }

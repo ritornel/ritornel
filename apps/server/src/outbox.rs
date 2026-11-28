@@ -172,8 +172,14 @@ fn listed_row(item: &OutboxListen) -> ListedRow<'_> {
     }
 }
 
-/// Runs `ritornel-server outbox ...` and writes results to `out`.
-pub(crate) fn run(args: &OutboxArgs, env: Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+/// Runs `ritornel-server outbox ...`, writing results to `out` and per-row
+/// diagnostics to `err`.
+pub(crate) fn run(
+    args: &OutboxArgs,
+    env: Env<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Error> {
     match &args.command {
         OutboxCommand::List(list) => {
             let (_held, store) = open_existing(list.data_dir.as_deref(), env)?;
@@ -212,13 +218,20 @@ pub(crate) fn run(args: &OutboxArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
         OutboxCommand::Export(export) => {
             let (_held, store) = open_existing(export.data_dir.as_deref(), env)?;
             let items = store.outbox_listens(export.quarantined)?;
+            let mut skipped = 0usize;
             for item in &items {
-                let record = item.record.as_ref().map_err(|why| {
-                    Error::Output(std::io::Error::other(format!(
-                        "cannot export listen {}: {why}",
-                        item.listen_id
-                    )))
-                })?;
+                let record = match item.record.as_ref() {
+                    Ok(record) => record,
+                    Err(why) => {
+                        skipped += 1;
+                        let _ = writeln!(
+                            err,
+                            "ritornel-server: skipping corrupt outbox listen {}: {why}",
+                            item.listen_id
+                        );
+                        continue;
+                    }
+                };
                 let row = ExportRow {
                     listen_id: item.listen_id,
                     status: item.status.as_str(),
@@ -227,9 +240,16 @@ pub(crate) fn run(args: &OutboxArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
                     last_error: item.last_error.as_deref(),
                     record,
                 };
-                let line = serde_json::to_string(&row)
-                    .map_err(|error| Error::Output(std::io::Error::other(error)))?;
+                let line = serde_json::to_string(&row).map_err(|error| {
+                    Error::Outbox(format!("cannot encode listen {}: {error}", item.listen_id))
+                })?;
                 writeln!(out, "{line}").map_err(Error::Output)?;
+            }
+            if skipped > 0 {
+                let noun = if skipped == 1 { "listen" } else { "listens" };
+                return Err(Error::Outbox(format!(
+                    "skipped {skipped} corrupt {noun} during export"
+                )));
             }
             Ok(())
         }
@@ -526,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn outbox_cli_surfaces_corrupt_record_in_list_and_fails_export() {
+    fn outbox_cli_surfaces_corrupt_record_in_list_and_exports_valid_rows_around_it() {
         let scratch = Scratch::new();
         let data = scratch.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -537,6 +557,7 @@ mod tests {
         drop(store);
 
         let orphan = Id::from_bytes([0x33; 16]);
+        let valid = Id::from_bytes([0x44; 16]);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
             "INSERT INTO outbox (kind, dedupe_key, next_attempt_at_ms, created_at_ms)
@@ -545,17 +566,30 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        stage_closed(&db_path, valid, t0);
 
         let dir = data.to_str().unwrap();
         let (code, out, err) = cli(&["outbox", "list", "--data-dir", dir, "--json"]);
         assert_eq!((code, err.as_str()), (0, ""));
         let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert!(rows[0]["recordError"].as_str().is_some());
+        assert_eq!(rows[1]["listenId"], valid.to_string());
 
         let (code, out, err) = cli(&["outbox", "export", "--data-dir", dir]);
         assert_ne!(code, 0);
-        assert!(out.is_empty());
-        assert!(err.contains("cannot export listen"), "err={err}");
+        // Valid rows after the corrupt row are still exported to stdout.
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(exported["listenId"], valid.to_string());
+        assert_eq!(exported["record"]["msPlayed"], 120_000);
+        // Corrupt row is reported clearly on stderr without misleading stdout-I/O phrasing.
+        assert!(err.contains(&orphan.to_string()), "err={err}");
+        assert!(
+            err.contains("outbox: skipped 1 corrupt listen"),
+            "err={err}"
+        );
+        assert!(!err.contains("standard output"), "err={err}");
     }
 }

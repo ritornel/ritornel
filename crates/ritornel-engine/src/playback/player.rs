@@ -983,11 +983,26 @@ impl Player {
                     self.reopened_stale = false;
                     self.output_failing = None;
                     self.clear_failed(server, events)?;
+                    // Consume the one-shot fetched copy so subsequent opens
+                    // (jumps, skips, repeats, resumes after output close)
+                    // always revalidate against the hub while online. When an
+                    // immediately following distinct entry shares this exact
+                    // appearance (e.g. the same track queued twice in a row),
+                    // let the immediate `prepare_next` reuse the copy just
+                    // validated and then forget it.
+                    let repeating_same = self
+                        .following()
+                        .and_then(|index| self.queue.get(index))
+                        .is_some_and(|next| next.entry_id == entry.entry_id);
+                    if repeating_same {
+                        self.forget_fetched_appearance(entry.appearance);
+                    }
                     // Before it plays, so that its decoder has the next
                     // before it can reach its end, however short it is.
                     if prepare_first {
                         self.prepare_next(server, Some(library))?;
                     }
+                    self.forget_fetched_appearance(entry.appearance);
                     self.renderer.play();
                     self.status = Status::Playing;
                     self.failures_in_a_row = 0;
@@ -1561,6 +1576,7 @@ impl Player {
             };
             match (direction, before) {
                 (Direction::Next, _) => {
+                    self.fetched.clear();
                     self.leave(server, EndReason::Next, &mut events);
                     match self.queue.after(index) {
                         Some(next) => {
@@ -1576,10 +1592,12 @@ impl Player {
                     }
                 }
                 (Direction::Previous, Some(before)) if self.position() <= RESTART_AFTER_MS => {
+                    self.fetched.clear();
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
                 (Direction::Previous, _) => {
+                    self.fetched.clear();
                     let cut = EndReason::Previous;
                     self.seek_to(0, cut, server, Some(library), &mut events)?;
                 }
@@ -2082,6 +2100,7 @@ impl Player {
             let span = self.next_span();
             match self.renderer.queue_next(&path, copy.facts, span) {
                 Ok(Some(format)) => {
+                    self.forget_fetched(copy);
                     let duration_ms = duration_of(copy, &format);
                     let listen = Started {
                         track_duration_ms: duration_ms,
@@ -2306,6 +2325,11 @@ impl Player {
     /// forgotten.
     fn forget_fetched(&mut self, copy: &Copy) {
         self.fetched.retain(|(_, kept)| kept != copy);
+    }
+
+    /// Consumes any one-shot fetched copy kept for `appearance` once opened.
+    fn forget_fetched_appearance(&mut self, appearance: Id) {
+        self.fetched.retain(|(kept, _)| *kept != appearance);
     }
 
     /// A fetch of the master `entry` plays, as an attempt of its own.

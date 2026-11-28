@@ -427,6 +427,7 @@ impl Core {
     /// is opening can be let go meanwhile.
     pub(crate) fn master_fetched(&self, fetch: Fetch, outcome: Result<engine::Copy, String>) {
         let failure_kind = self.hub_cache.take_fetch_failure(fetch.appearance);
+        let mut trimmed_cache = false;
         let handed = self.with_stores(|stores| {
             self.with_player(stores, |player, server, library| match outcome {
                 Ok(copy) => {
@@ -436,9 +437,8 @@ impl Core {
                         .copied()
                         .unwrap_or(DEFAULT_CACHE_BYTES);
                     let kept = copy.path(&std::collections::HashMap::new());
-                    let cache = self.audio_cache();
-                    crate::hub_catalog::trim(&cache, limit, kept.as_deref());
-                    self.hub_cache.prune_missing(&cache);
+                    crate::hub_catalog::trim(&self.audio_cache(), limit, kept.as_deref());
+                    trimmed_cache = true;
                     Ok(((), player.fetched(fetch, Ok(copy), server, library)?))
                 }
                 Err(why) if failure_kind == Some(FetchFailure::Unreachable) => {
@@ -447,6 +447,9 @@ impl Core {
                 Err(why) => Ok(((), player.fetched(fetch, Err(why), server, library)?)),
             })
         });
+        if trimmed_cache {
+            self.hub_cache.prune_missing(&self.audio_cache());
+        }
         if let Some(Err(error)) = handed {
             error!(%error, "a pulled master could not be handed to the player");
             // What it came to is said all the same.
