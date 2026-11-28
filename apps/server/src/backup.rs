@@ -1546,8 +1546,12 @@ mod tests {
             Arc::new(OsEntropy),
         )
         .unwrap();
-        let first = library.ensure_service_account("lastfm", "first").unwrap();
-        let second = library.ensure_service_account("lastfm", "second").unwrap();
+        let first = library
+            .ensure_service_account("lastfm", "first", None)
+            .unwrap();
+        let second = library
+            .ensure_service_account("lastfm", "second", None)
+            .unwrap();
         drop(library);
         let place = elsewhere(&scratch);
         let taken = backup(&dir, &place, About::default()).unwrap();

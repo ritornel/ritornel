@@ -36,7 +36,9 @@ fn rig() -> Rig {
         entropy,
     )
     .unwrap();
-    let account = library.ensure_service_account("lastfm", "someone").unwrap();
+    let account = library
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
     let listener = library
         .read(|connection| {
             Ok(
@@ -51,6 +53,7 @@ fn rig() -> Rig {
         .set_zone_periods(
             request("history.setZones"),
             listener,
+            None,
             vec![ZonePeriodRow {
                 zone: "Europe/London".to_owned(),
                 from_ms: None,

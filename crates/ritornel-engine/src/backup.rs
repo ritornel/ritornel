@@ -601,8 +601,12 @@ mod tests {
         // With two service accounts and zero pending deliveries (e.g. only
         // unplanned, staged, or satellite outbox plays may exist), the copy
         // holds each account independently.
-        let first = library.ensure_service_account("lastfm", "someone").unwrap();
-        let second = library.ensure_service_account("lastfm", "another").unwrap();
+        let first = library
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let second = library
+            .ensure_service_account("lastfm", "another", None)
+            .unwrap();
         let copy = scratch.0.join("copy.db");
         copy_database(&path, &copy).unwrap();
         assert!(hold_sending(&copy, 1_762_000_000_000).unwrap());

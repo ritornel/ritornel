@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 8;
+export const CONTRACT_VERSION = 9;
 
 /** The HTTP routes. Each is a `GET` but `ticket` and `link`, which are `POST`s. */
 export const ROUTES = {
@@ -3423,9 +3423,13 @@ export type InspectedIdentityDecision = {
    */
   needsReview: boolean,
   /**
-   * Who made the decision (`resolver`, `person`, `agent`).
+   * Who made the decision (`resolver`, `person`, `agent`, `server`).
    */
   actorKind: string,
+  /**
+   * Public ID of the session it was made through, when made through one.
+   */
+  actorSessionId?: string,
   /**
    * Optional human/resolver rationale.
    */
@@ -3453,9 +3457,14 @@ export type InspectedIdentityExclusion = {
    */
   recordingId: string,
   /**
-   * Who recorded the exclusion (`person`, `agent`).
+   * Who recorded the exclusion (`person`, `agent`, `server`).
    */
   actorKind: string,
+  /**
+   * Public ID of the session it was recorded through, when recorded
+   * through one.
+   */
+  actorSessionId?: string,
   /**
    * Optional reason text.
    */
@@ -3654,6 +3663,10 @@ export type InspectedPlayCorrection = {
    * Target recording public ID for `set_recording`, when set.
    */
   recordingId?: string,
+  /**
+   * Public ID of the session it was made through, when made through one.
+   */
+  actorSessionId?: string,
   /**
    * When the correction observation was recorded.
    */
@@ -4668,7 +4681,7 @@ export type LinkInviteParams = {
    */
   routes: Array<string>,
   /**
-   * The named role to grant the joining satellite. Defaults to `personal`
+   * The named role to grant the joining satellite. Defaults to `player`
    * when neither `role` nor `permissions` is set.
    */
   role?: TokenRole,
@@ -7663,6 +7676,13 @@ export type SetZonesParams = {
    * Every period, in place of what there was.
    */
   periods: Array<ZonePeriod>,
+  /**
+   * The revision of the periods these were decided on, as `history.zones`
+   * gave it. If they have changed since, nothing is written and the call
+   * is refused as a `conflict`, with `currentRevision` in its details.
+   * Left out, the periods are replaced whatever they are.
+   */
+  expectedRevision?: number,
 };
 
 /**
@@ -8879,6 +8899,11 @@ export type ZonePeriods = {
    * The periods.
    */
   periods: Array<ZonePeriod>,
+  /**
+   * Raised by every `history.setZones` that writes, one that clears them
+   * too, and 0 until the first: what that call's `expectedRevision` names.
+   */
+  revision: number,
 };
 
 /**

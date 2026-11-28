@@ -274,6 +274,7 @@ mod enabled {
         Batch, Error as SourceError, HistorySource, Love, LovesStored, Progress as Read, Sink,
         Stored,
     };
+    use serde::{Deserialize, Serialize};
     use tracing::{debug, error, info, warn};
 
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -716,6 +717,16 @@ mod enabled {
         }
     }
 
+    /// The params of a sync's job.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+    pub(crate) struct SyncJobParams {
+        #[serde(flatten)]
+        pub(crate) params: ritornel_contract::LastfmSyncParams,
+        /// Who asked. No one, for a sync the hub started by itself.
+        #[serde(flatten)]
+        pub(crate) asked_by: crate::jobs::AskedBy,
+    }
+
     /// Where a sync writes: the library, through the one ingest call, with
     /// the job's counters saved as it goes.
     struct JobSink<'a> {
@@ -726,6 +737,8 @@ mod enabled {
         /// Whether the sync reads everything again, which sets aside what
         /// an earlier one stored twice.
         full: bool,
+        /// Who asked for the sync, which its writes are attributed to.
+        client: Option<ritornel_engine::Client>,
         cancel: JobCancel,
         /// Set when a guarded library write stopped before beginning its
         /// transaction so `run_sync` distinguishes cancellation or shutdown
@@ -784,6 +797,7 @@ mod enabled {
 
         fn commit(&mut self, batch: Batch) -> Result<Stored, SourceError> {
             let (account, full, cancel) = (self.account, self.full, self.cancel.clone());
+            let client = self.client;
             let outcome = self.library(|library| {
                 library.ingest_guarded(
                     Observations::Imports {
@@ -791,6 +805,7 @@ mod enabled {
                         batch: &batch,
                         full,
                     },
+                    client,
                     cancel,
                 )
             })?;
@@ -817,9 +832,10 @@ mod enabled {
         }
 
         fn loves(&mut self, loves: Vec<Love>) -> Result<LovesStored, SourceError> {
-            let (account, cancel) = (self.account, self.cancel.clone());
-            let stored =
-                self.library(|library| library.replace_loves_guarded(account, &loves, cancel))?;
+            let (account, client, cancel) = (self.account, self.client, self.cancel.clone());
+            let stored = self.library(|library| {
+                library.replace_loves_guarded(account, &loves, client, cancel)
+            })?;
             self.summary.loved = Some(stored.loved);
             Ok(stored)
         }
@@ -894,8 +910,8 @@ mod enabled {
             Ok(client) => client,
             Err(error) => return finish(JobState::Failed, Some(error.message), None),
         };
-        let full = serde_json::from_str::<ritornel_contract::LastfmSyncParams>(&job.params_json)
-            .is_ok_and(|params| params.full);
+        let asked = serde_json::from_str::<SyncJobParams>(&job.params_json).ok();
+        let full = asked.is_some_and(|asked| asked.params.full);
         let session = core.with_stores(|stores| stores.server().service_session(SERVICE));
         let session = match session {
             Some(Ok(Some(session))) => session,
@@ -930,6 +946,7 @@ mod enabled {
             account: session.account,
             job: &job,
             full,
+            client: asked.and_then(|asked| asked.asked_by.client()),
             cancel: cancel.clone(),
             stopped: None,
             batches: 0,
@@ -1373,8 +1390,9 @@ mod enabled {
         server: &ServerStore,
         library: &LibraryStore,
         account: &ritornel_lastfm::Account,
+        client: Option<ritornel_engine::Client>,
     ) -> Result<Id, ritornel_engine::Error> {
-        let id = library.ensure_service_account(SERVICE, &account.name)?;
+        let id = library.ensure_service_account(SERVICE, &account.name, client)?;
         server.save_service_session(
             SERVICE,
             id,
@@ -1438,6 +1456,7 @@ mod enabled {
                 account: id(2),
                 job: &job,
                 full: false,
+                client: None,
                 cancel,
                 stopped: None,
                 batches: 0,

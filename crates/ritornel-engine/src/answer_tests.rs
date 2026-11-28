@@ -1284,7 +1284,7 @@ fn two_releases_of_a_group_chosen_for_both_are_not_kept_apart() {
 fn scrobble_the_bonus_disc(rig: &Rig) {
     let account = rig
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
         records: vec![ritornel_source::ImportRecord {
@@ -1329,7 +1329,6 @@ fn a_spotify_stream_of_the_bonus_disc_follows_a_yes_and_its_undo() {
             Id::from_bytes([0x77; 16]),
             vec![stream],
             "ritornelctl 0.1.0".to_owned(),
-            None,
         )
         .unwrap();
     // The stream's play: the song and the album it counts for, by public
@@ -1993,7 +1992,7 @@ fn a_play_never_counts_for_one_song_heard_as_another_after_a_yes_parts_their_fil
     // A scrobble of the main disc's song.
     let account = rig
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     let batch = ritornel_source::Batch {
         records: vec![ritornel_source::ImportRecord {

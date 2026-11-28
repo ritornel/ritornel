@@ -15,7 +15,7 @@ use std::time::Instant;
 use ritornel_contract::{
     EVENT_METHOD, Event, Frame, Id, Notification, Permission, PermissionSet, TokenRole, Topic,
 };
-use ritornel_engine::View;
+use ritornel_engine::{Client, View};
 use tokio::sync::{Notify, watch};
 use tracing::error;
 
@@ -54,11 +54,23 @@ impl SessionGrant {
     }
 }
 
+/// Who a verified credential or socket ticket belongs to, and what it
+/// grants them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Caller {
+    /// The session the credential is, by its public ID, and what kind of
+    /// thing holds it. Every write made through it is attributed to this.
+    /// `None` when this server issued no session for it, as for what a hub
+    /// asks of a satellite's player: never the local owner's in its place.
+    pub(crate) client: Option<Client>,
+    pub(crate) grant: SessionGrant,
+}
+
 /// One client's session on one transport.
 #[derive(Debug)]
 pub(crate) struct Session {
     id: u64,
-    grant: SessionGrant,
+    caller: Caller,
     /// On a hub, the satellite this session is the link of.
     peer: Option<Id>,
     state: Mutex<State>,
@@ -191,15 +203,16 @@ fn merge(unsent: &mut Event, newer: Event) {
 impl Session {
     #[cfg(test)]
     pub(crate) fn new(id: u64, grant: SessionGrant) -> Self {
-        Self::linked(id, grant, None)
+        let client = None;
+        Self::linked(id, Caller { client, grant }, None)
     }
 
     /// A session that is the link of the satellite `peer`, if there is one.
-    pub(crate) fn linked(id: u64, grant: SessionGrant, peer: Option<Id>) -> Self {
+    pub(crate) fn linked(id: u64, caller: Caller, peer: Option<Id>) -> Self {
         Self {
             last_heard: watch::Sender::new(None),
             id,
-            grant,
+            caller,
             peer,
             state: Mutex::default(),
             wake: Notify::new(),
@@ -215,24 +228,35 @@ impl Session {
         self.id
     }
 
+    /// What a write made through this session is attributed to.
+    pub(crate) fn client(&self) -> Option<Client> {
+        self.caller.client
+    }
+
+    /// The public ID of the `server.db` session behind this one, if there is
+    /// one.
+    pub(crate) fn public_id(&self) -> Option<Id> {
+        self.caller.client.map(|client| client.session)
+    }
+
     pub(crate) fn grant(&self) -> SessionGrant {
-        self.grant
+        self.caller.grant
     }
 
     pub(crate) fn permissions(&self) -> PermissionSet {
-        self.grant.permissions
+        self.caller.grant.permissions
     }
 
     pub(crate) fn has(&self, permission: Permission) -> bool {
-        self.grant.permissions.contains(permission)
+        self.caller.grant.permissions.contains(permission)
     }
 
     pub(crate) fn has_all(&self, required: &[Permission]) -> bool {
-        self.grant.permissions.contains_all(required)
+        self.caller.grant.permissions.contains_all(required)
     }
 
     pub(crate) fn has_any(&self, candidates: &[Permission]) -> bool {
-        self.grant.permissions.contains_any(candidates)
+        self.caller.grant.permissions.contains_any(candidates)
     }
 
     /// The satellite this session is the link of: `None` for a client's.

@@ -22,6 +22,7 @@ use ritornel_source::Catalogue;
 
 use super::playback::refused;
 use super::{Core, Stores, fingerprint, revision};
+use crate::session::Session;
 
 /// The library's settings, from whether a call let it be asked about.
 fn settings(lookups: Option<bool>) -> LibrarySettings {
@@ -189,6 +190,7 @@ impl Core {
     pub(super) fn corrections_confirm(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ConfirmParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
@@ -204,7 +206,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<CorrectionsConfirm>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let confirmations = params.answers.clone();
         let written = Self::library(stores, |library| {
@@ -230,6 +232,7 @@ impl Core {
     pub(super) fn corrections_undo(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &UndoParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
@@ -245,7 +248,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<CorrectionsUndo>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let answers = params.answers.clone();
         let written = Self::library(stores, |library| {
@@ -272,6 +275,7 @@ impl Core {
     pub(super) fn corrections_decline(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &DeclineParams,
     ) -> Result<Answered, RpcError> {
         let key = params.idempotency_key;
@@ -281,7 +285,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<CorrectionsDecline>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let params = params.clone();
         let written = Self::library(stores, |library| {
@@ -307,6 +311,7 @@ impl Core {
     pub(super) fn corrections_keep_apart(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &KeepApartParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
@@ -322,7 +327,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<CorrectionsKeepApart>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let releases = params.releases.clone();
         let written = Self::library(stores, |library| {
@@ -376,6 +381,7 @@ impl Core {
     pub(super) fn library_set_settings(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &SetLibrarySettingsParams,
     ) -> Result<LibrarySettingsSet, RpcError> {
         let Some(enabled) = params.lookups else {
@@ -391,7 +397,7 @@ impl Core {
                 id: key,
                 fingerprint: fingerprint::<LibrarySetSettings>(params)?,
             }),
-            client: self.client(),
+            client: session.client(),
         };
         let written = Self::library(stores, |library| {
             library
@@ -430,7 +436,11 @@ impl Core {
     /// request, so a lookup turned off on the way stops there. The replies
     /// and the receipt are kept in one write: a call sent again with its
     /// key is answered from the receipt and asks nothing.
-    pub(super) fn corrections_lookup(&self, params: &LookupParams) -> Result<LookupDone, RpcError> {
+    pub(super) fn corrections_lookup(
+        &self,
+        session: &Session,
+        params: &LookupParams,
+    ) -> Result<LookupDone, RpcError> {
         let key = params.idempotency_key;
         let command = Command {
             id: key,
@@ -524,7 +534,7 @@ impl Core {
         let request = WriteRequest {
             method: CorrectionsLookup::NAME,
             command: Some(command),
-            client: self.client(),
+            client: session.client(),
         };
         let keys = discs.clone();
         let written = self.lookup_library(|library| {

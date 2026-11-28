@@ -99,7 +99,7 @@ pub(crate) fn keep_registry_name(
 ) -> Result<(), ritornel_engine::Error> {
     let known = library.server_name(identity.server_id)?;
     if known.is_some_and(|known| known != identity.name) {
-        library.register_server(identity.server_id, &identity.name)?;
+        library.register_server(identity.server_id, &identity.name, None)?;
     }
     Ok(())
 }

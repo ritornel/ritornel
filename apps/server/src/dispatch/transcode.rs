@@ -2,6 +2,7 @@
 
 use super::settings::set_by;
 use super::{Core, Stores};
+use crate::session::Session;
 use ritornel_contract::methods::{Method, TranscodePrune, TranscodeStart};
 use ritornel_contract::transcode::{
     ArtifactLayer, EncoderCapability, JobStarted, TranscodeArtifact, TranscodeParams,
@@ -95,12 +96,18 @@ impl Core {
     pub(super) fn start_transcode(
         &self,
         stores: &Stores,
+        session: &Session,
         p: TranscodeParams,
         show_paths: bool,
     ) -> Result<JobStarted, RpcError> {
-        self.enqueue_transcode::<TranscodeStart>(stores, &p, p.idempotency_key, show_paths, || {
-            self.batch_request(&p)
-        })
+        self.enqueue_transcode::<TranscodeStart>(
+            stores,
+            session,
+            &p,
+            p.idempotency_key,
+            show_paths,
+            || self.batch_request(&p),
+        )
     }
 
     fn batch_request(&self, p: &TranscodeParams) -> Result<String, RpcError> {
@@ -139,6 +146,7 @@ impl Core {
     pub(super) fn enqueue_transcode<M: Method>(
         &self,
         stores: &Stores,
+        session: &Session,
         p: &M::Params,
         key: Id,
         show_paths: bool,
@@ -177,7 +185,7 @@ impl Core {
                     params_json: json,
                     target_kind: "server",
                     target: self.server_id,
-                    session: self.local_credential.session(),
+                    session: session.public_id(),
                 },
             )
             .map_err(|e| super::failed(crate::Error::Store(e)))?;

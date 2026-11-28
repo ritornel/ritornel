@@ -904,10 +904,14 @@ async fn answer_player_calls(
     mut requests: tokio::sync::mpsc::Receiver<ritornel_contract::Request>,
 ) {
     // A hub gets playback access on this satellite's player.
-    // Its session has no library views or subscriptions from other clients.
+    // Its session has no library views or subscriptions from other clients,
+    // and is none this server issued.
     let session = Arc::new(Session::linked(
         0,
-        crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Guest),
+        crate::session::Caller {
+            client: None,
+            grant: crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Guest),
+        },
         None,
     ));
     session.greet();

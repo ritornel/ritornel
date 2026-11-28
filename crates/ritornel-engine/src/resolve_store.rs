@@ -24,7 +24,7 @@ use serde::Serialize;
 use crate::library_store::Write;
 use crate::scan_store::{PENDING_SETTING, VERSIONS_SETTING};
 use crate::walk::folder_of;
-use crate::{Error, Id, LibraryStore, SubjectKind, WriteRequest, Written};
+use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
 type Text = Option<String>;
 
@@ -1797,14 +1797,7 @@ impl LibraryStore {
         }
         let field = field.to_owned();
         let value = value.to_owned();
-        let actor = match request
-            .client
-            .map_or(SubjectKind::Person, |client| client.kind)
-        {
-            SubjectKind::Agent => "agent",
-            SubjectKind::Person | SubjectKind::Server => "person",
-        };
-        let session = request.client.map(|client| client.session);
+        let (actor, session) = request.actor();
         self.write(request, move |write| {
             let connection = write.connection();
             let (kind_str, table) = match kind {
@@ -1841,14 +1834,7 @@ impl LibraryStore {
                     actor_session_pid, edited_at_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8)",
                 rusqlite::params![
-                    kind_str,
-                    entity_id,
-                    &field,
-                    &value,
-                    actor,
-                    session.as_ref().map(Id::as_bytes),
-                    now_ms,
-                    rev,
+                    kind_str, entity_id, &field, &value, actor, session, now_ms, rev,
                 ],
             )?;
             let (library, mut shown) = load_in(connection)?;

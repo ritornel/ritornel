@@ -13,6 +13,7 @@ use super::{Core, Stores, fingerprint};
 use crate::dispatch::calls::job_for;
 use crate::dispatch::playback::refused;
 use crate::imports::{APPLY_JOB, DRY_RUN_JOB, Refused, RunJobParams, Staging, UNDO_JOB, stale};
+use crate::session::Session;
 
 fn no_run() -> RpcError {
     RpcError::new(
@@ -124,6 +125,7 @@ impl Core {
     fn start_run_job<M: Method<Params = ImportsRunParams>>(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ImportsRunParams,
         kind: &'static str,
         show_paths: bool,
@@ -132,7 +134,6 @@ impl Core {
             id: params.idempotency_key,
             fingerprint: fingerprint::<M>(params)?,
         };
-        let session = self.local_credential.session();
         let new = NewJob {
             kind,
             dedupe_key: params.run_id.to_string(),
@@ -140,10 +141,10 @@ impl Core {
             target: params.run_id,
             params_json: serde_json::to_string(&RunJobParams {
                 run_id: params.run_id,
-                session,
+                asked_by: session.client().into(),
             })
             .unwrap_or_default(),
-            session,
+            session: session.public_id(),
         };
         let (started, created) = stores
             .server()
@@ -184,6 +185,7 @@ impl Core {
     pub(super) fn imports_dry_run(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
@@ -203,12 +205,13 @@ impl Core {
             .with_detail("reason", "applied"));
         }
         self.whole_run(params)?;
-        self.start_run_job::<ImportsDryRun>(stores, params, DRY_RUN_JOB, show_paths)
+        self.start_run_job::<ImportsDryRun>(stores, session, params, DRY_RUN_JOB, show_paths)
     }
 
     pub(super) fn imports_apply(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
@@ -226,12 +229,13 @@ impl Core {
         {
             return Err(RpcError::new(ErrorCode::Invalid, why).with_detail("reason", "dry_run"));
         }
-        self.start_run_job::<ImportsApply>(stores, params, APPLY_JOB, show_paths)
+        self.start_run_job::<ImportsApply>(stores, session, params, APPLY_JOB, show_paths)
     }
 
     pub(super) fn imports_undo(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
@@ -248,7 +252,7 @@ impl Core {
                 "no run of that ID was applied to this library",
             ));
         }
-        self.start_run_job::<ImportsUndo>(stores, params, UNDO_JOB, show_paths)
+        self.start_run_job::<ImportsUndo>(stores, session, params, UNDO_JOB, show_paths)
     }
 
     pub(super) fn imports_get(
@@ -437,7 +441,6 @@ mod tests {
                 run,
                 streams,
                 "ritornelctl 0.1.0".to_owned(),
-                None,
             )
         })
         .unwrap()
@@ -477,7 +480,6 @@ mod tests {
                 run,
                 streams,
                 "ritornelctl 0.1.0".to_owned(),
-                None,
             )
         })
         .unwrap()
@@ -718,7 +720,6 @@ mod tests {
                 run,
                 streams,
                 "ritornelctl 0.1.0".to_owned(),
-                None,
             )
         })
         .unwrap()
@@ -798,5 +799,66 @@ mod tests {
                 .report
                 .is_none()
         );
+    }
+
+    /// A job queued by a server of contract 8 kept the local owner's session
+    /// whoever asked, and no kind.
+    #[test]
+    fn a_job_queued_before_the_kind_of_caller_was_kept_is_attributed_to_no_one() {
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch, session) = staged(&clock, 1);
+        dry_run(&core, ritornel_engine::GROUPER_VERSION);
+        let run = Id::from_bytes([9; 16]);
+        let owner = session.public_id().unwrap();
+        let work = |kind: &'static str, byte: u8, params: Value| {
+            core.with_stores(|stores| {
+                let server = stores.server();
+                server
+                    .start_job(
+                        ritornel_engine::Command {
+                            id: Id::from_bytes([byte; 16]),
+                            fingerprint: ritornel_engine::Fingerprint::of(kind, &[byte]),
+                        },
+                        kind,
+                        ritornel_engine::NewJob {
+                            kind,
+                            dedupe_key: run.to_string(),
+                            target_kind: "import_run",
+                            target: run,
+                            params_json: params.to_string(),
+                            session: Some(owner),
+                        },
+                    )
+                    .unwrap();
+                server
+                    .claim_job(Id::from_bytes([0xb0; 16]))
+                    .unwrap()
+                    .unwrap()
+            })
+            .unwrap()
+        };
+        let revised = |method: &str| {
+            let page = call(&core, &session, "library.revisions", json!({})).unwrap();
+            let found = page["revisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|revision| revision["method"] == method)
+                .unwrap()
+                .clone();
+            (
+                found.get("clientSessionId").cloned(),
+                found.get("clientKind").cloned(),
+            )
+        };
+        let legacy = || json!({ "runId": run, "session": owner });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let job = work(crate::imports::APPLY_JOB, 0x41, legacy());
+        crate::imports::run_apply(&core, job, &stop);
+        assert_eq!(revised("imports.apply"), (None, None));
+        let job = work(crate::imports::UNDO_JOB, 0x42, legacy());
+        crate::imports::run_undo(&core, job, &stop);
+        assert_eq!(revised("imports.undo"), (None, None));
     }
 }

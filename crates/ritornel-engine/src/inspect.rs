@@ -1375,7 +1375,8 @@ impl LibraryStore {
                 {
                     let mut stmt = connection.prepare(
                         "SELECT id, action, method, resolver_version, score, runner_up_gap,
-                                needs_review, actor_kind, rationale, decided_at_ms, evidence_json
+                                needs_review, actor_kind, rationale, decided_at_ms, evidence_json,
+                                actor_session_pid
                          FROM identity_decision
                          WHERE entity_kind = ?1
                            AND (entity_id IN (?2, ?3) OR target_entity_id IN (?2, ?3))
@@ -1556,7 +1557,7 @@ impl LibraryStore {
                 let corrections = {
                     let mut stmt = connection.prepare(
                         "SELECT DISTINCT oc.observation_id, oc.verb, oc.note, ct.target_observation_id,
-                                rec.public_id, ho.received_at_utc_ms
+                                rec.public_id, ho.received_at_utc_ms, oc.actor_session_pid
                          FROM observation_correction oc
                          JOIN history_observation ho ON ho.id = oc.observation_id
                          LEFT JOIN correction_target ct
@@ -1594,12 +1595,14 @@ impl LibraryStore {
                     )?;
                     let rows = stmt.query_map([play_row_id, MAX_PROVENANCE_CHILDREN], |row| {
                         let rec_pid: Option<Vec<u8>> = row.get(4)?;
+                        let session_pid: Option<Vec<u8>> = row.get(6)?;
                         Ok(InspectedPlayCorrection {
                             observation_id: row.get(0)?,
                             verb: row.get(1)?,
                             note: row.get(2)?,
                             target_observation_id: row.get(3)?,
                             recording_id: rec_pid.as_deref().and_then(id_from_blob),
+                            actor_session_id: session_pid.as_deref().and_then(id_from_blob),
                             created_at_ms: row.get(5)?,
                         })
                     })?;
@@ -1643,6 +1646,7 @@ fn map_identity_decision_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<InspectedIdentityDecision> {
     let evidence_json: String = row.get(10)?;
+    let session_pid: Option<Vec<u8>> = row.get(11)?;
     Ok(InspectedIdentityDecision {
         id: row.get(0)?,
         action: row.get(1)?,
@@ -1652,6 +1656,7 @@ fn map_identity_decision_row(
         runner_up_gap: row.get(5)?,
         needs_review: row.get::<_, i64>(6)? != 0,
         actor_kind: row.get(7)?,
+        actor_session_id: session_pid.as_deref().and_then(id_from_blob),
         rationale: row.get(8)?,
         decided_at_ms: row.get(9)?,
         evidence: parse_json_or_string(&evidence_json),
@@ -1877,7 +1882,8 @@ fn load_inspected_source_item(
     let decisions = {
         let mut stmt = connection.prepare(
             "SELECT id, action, method, resolver_version, score, runner_up_gap,
-                    needs_review, actor_kind, rationale, decided_at_ms, evidence_json
+                    needs_review, actor_kind, rationale, decided_at_ms, evidence_json,
+                    actor_session_pid
              FROM identity_decision
              WHERE source_item_id = ?1
              ORDER BY id DESC
@@ -1889,7 +1895,8 @@ fn load_inspected_source_item(
 
     let exclusions = {
         let mut stmt = connection.prepare(
-            "SELECT ie.id, rec.public_id, ie.actor_kind, ie.reason, ie.created_at_ms
+            "SELECT ie.id, rec.public_id, ie.actor_kind, ie.reason, ie.created_at_ms,
+                    ie.actor_session_pid
              FROM identity_exclusion ie
              JOIN recording rec ON rec.id = ie.recording_id
              WHERE ie.source_item_id = ?1
@@ -1897,10 +1904,12 @@ fn load_inspected_source_item(
              LIMIT ?2",
         )?;
         let rows = stmt.query_map([si_id, MAX_PROVENANCE_CHILDREN], |row| {
+            let session_pid: Option<Vec<u8>> = row.get(5)?;
             Ok(InspectedIdentityExclusion {
                 id: row.get(0)?,
                 recording_id: id_from_column(row, 1)?,
                 actor_kind: row.get(2)?,
+                actor_session_id: session_pid.as_deref().and_then(id_from_blob),
                 reason: row.get(3)?,
                 created_at_ms: row.get(4)?,
             })
@@ -1987,6 +1996,75 @@ mod tests {
             );
             assert_eq!(table.browsable, allowed);
         }
+    }
+
+    #[test]
+    fn an_entitys_decisions_and_exclusions_name_who_made_them_and_through_which_session() {
+        let scratch = crate::testing::Scratch::new();
+        let path = scratch.path().join("library.db");
+        let clock = Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
+        let mut connection = rusqlite::Connection::open(&path).unwrap();
+        crate::testing::library_at_schema_nine(&mut connection);
+        crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &*clock).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO identity_exclusion
+                   (id, source_item_id, recording_id, actor_kind, actor_session_pid, created_at_ms, rev)
+                 VALUES (6, 1, 2, 'server', X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c', 1, 7);
+                 INSERT INTO identity_decision
+                   (id, action, source_item_id, method, resolver_version, normalizer_version,
+                    evidence_json, actor_kind, actor_session_pid, decided_at_ms, rev)
+                 VALUES (9, 'unbind', 1, 'user', 2, 1, '{}', 'server',
+                         X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c', 1, 7);",
+            )
+            .unwrap();
+        drop(connection);
+        let server = Id::from_bytes([0x01; 16]);
+        let library = LibraryStore::open(&path, server, clock, Arc::new(OsEntropy)).unwrap();
+        let inspected = library
+            .inspect_entity(
+                InspectEntityKind::Recording,
+                Id::from_bytes([0x41; 16]),
+                server,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let linked = Some(Id::from_bytes([0x7c; 16]));
+        let item = inspected
+            .source_items
+            .iter()
+            .find(|item| item.source_item_id == Id::from_bytes([0x91; 16]))
+            .unwrap();
+        let exclusions: Vec<_> = item
+            .exclusions
+            .iter()
+            .map(|one| (one.id, one.actor_kind.as_str(), one.actor_session_id))
+            .collect();
+        assert_eq!(exclusions, [(6, "server", linked), (5, "agent", None)]);
+        let decisions: Vec<_> = item
+            .decisions
+            .iter()
+            .map(|one| (one.id, one.actor_kind.as_str(), one.actor_session_id))
+            .collect();
+        assert_eq!(decisions, [(9, "server", linked), (1, "resolver", None)]);
+
+        // The rows themselves, as `inspect.table` shows them.
+        let page = library
+            .inspect_table(
+                &InspectTableParams {
+                    db: InspectDb::Library,
+                    table: "identity_exclusion".to_owned(),
+                    offset: 0,
+                    limit: None,
+                    order: None,
+                    column: Some("actor_kind".to_owned()),
+                    equals: Some("server".to_owned()),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
     }
 
     #[test]

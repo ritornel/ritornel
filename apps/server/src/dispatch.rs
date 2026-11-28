@@ -38,8 +38,8 @@ use ritornel_contract::{
     ServerRole, ServersEvent, Versions, capability, descriptor_proof, hex,
 };
 use ritornel_engine::{
-    Client, Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION,
-    ServerIdentity, ServerStore, SessionToken, SubjectKind, WriteRequest, Written,
+    Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION, ServerIdentity,
+    ServerStore, SessionToken, WriteRequest, Written,
 };
 use serde_json::{Map, Value};
 use tokio::task::JoinSet;
@@ -48,7 +48,7 @@ use tracing::{debug, error, info, warn};
 use crate::credential::Verifier;
 use crate::data_dir::DataDir;
 use crate::media::{CoverPool, MediaTokens};
-use crate::session::{Session, SessionGrant};
+use crate::session::{Caller, Session, SessionGrant};
 use crate::transport::{self, Wire};
 use crate::views::{MAX_VIEWS, MAX_WINDOW_ROWS, VIEW_IDLE};
 use crate::{Bounds, Error};
@@ -412,10 +412,10 @@ impl Core {
         lock(&self.this).role == ServerRole::Hub
     }
 
-    /// What grant `token` holds, if it holds one, and the satellite it is
-    /// the link of, if it is a link session. The local credential holds
-    /// [`SessionGrant::OWNER`]; a link session holds the permissions recorded
-    /// for it in `server.db`.
+    /// Whose `token` is and what it grants, if this server issued it, and
+    /// the satellite it is the link of, if it is a link session. The local
+    /// credential holds [`SessionGrant::OWNER`]; a link session holds the
+    /// permissions recorded for it in `server.db`.
     ///
     /// Every credential check goes through here. It compares against what
     /// the server holds in memory and touches neither a file nor the
@@ -423,13 +423,21 @@ impl Core {
     pub(crate) fn authenticate(
         &self,
         token: &SessionToken,
-    ) -> Option<(SessionGrant, Option<crate::link::Peer>)> {
+    ) -> Option<(Caller, Option<crate::link::Peer>)> {
         if self.local_credential.accepts(token) {
-            return Some((SessionGrant::OWNER, None));
+            return Some((self.local_credential.caller(), None));
         }
         self.link_sessions
             .peer(token)
-            .map(|peer| (peer.grant, Some(peer)))
+            .map(|peer| (peer.caller(), Some(peer)))
+    }
+
+    /// The local owner, holding `grant` in place of every permission.
+    pub(crate) fn as_owner(&self, grant: SessionGrant) -> Caller {
+        Caller {
+            grant,
+            ..self.local_credential.caller()
+        }
     }
 
     /// What this server signs with: its identity key, for the TLS its
@@ -647,28 +655,48 @@ impl Core {
         !sessions.closed && sessions.open.len() < self.bounds.max_sessions
     }
 
-    /// Opens a session with this grant. `None` once the server is stopping,
+    /// Opens a session for this caller. `None` once the server is stopping,
     /// and while it has as many sessions as it takes.
     fn open(
         &self,
         sessions: &mut Sessions,
-        grant: SessionGrant,
+        caller: Caller,
         peer: Option<Id>,
     ) -> Option<Arc<Session>> {
         if sessions.closed || sessions.open.len() >= self.bounds.max_sessions {
             return None;
         }
         sessions.next_id += 1;
-        let session = Arc::new(Session::linked(sessions.next_id, grant, peer));
+        let session = Arc::new(Session::linked(sessions.next_id, caller, peer));
         sessions.open.insert(session.id(), Arc::clone(&session));
         self.fanout.add(&session);
         Some(session)
     }
 
-    /// Opens a session with no transport, for a test to call through.
+    /// Opens a session of the local owner's with no transport, for a test to
+    /// call through.
     #[cfg(test)]
     pub(crate) fn open_session(&self, grant: SessionGrant) -> Option<Arc<Session>> {
-        self.open(&mut lock(&self.sessions), grant, None)
+        self.open_session_as(self.as_owner(grant), None)
+    }
+
+    /// Opens a session of this caller's, as the link of `peer` if there is
+    /// one, with no transport, for a test to call through.
+    #[cfg(test)]
+    pub(crate) fn open_session_as(&self, caller: Caller, peer: Option<Id>) -> Option<Arc<Session>> {
+        self.open(&mut lock(&self.sessions), caller, peer)
+    }
+
+    /// Opens the link session of the satellite `server`, with no transport,
+    /// for a test to call through.
+    #[cfg(test)]
+    pub(crate) fn open_link(&self, server: Id, grant: SessionGrant) -> Option<Arc<Session>> {
+        let peer = crate::link::Peer {
+            server,
+            session: Id::from_bytes([0x1c; 16]),
+            grant,
+        };
+        self.open_session_as(peer.caller(), Some(server))
     }
 
     /// The sessions that are open, oldest first.
@@ -679,14 +707,14 @@ impl Core {
         open
     }
 
-    /// Opens a session with this grant and runs it over `wire`, as a task
+    /// Opens a session for this caller and runs it over `wire`, as a task
     /// this server owns. It hands the wire back if no session may open:
     /// the server is stopping, or has as many as it takes.
     ///
     /// It must be called on the server's runtime.
     pub(crate) fn run<W: Wire + 'static>(
         self: &Arc<Self>,
-        grant: SessionGrant,
+        caller: Caller,
         peer: Option<crate::link::Peer>,
         mut wire: W,
     ) -> Result<(), W> {
@@ -699,7 +727,7 @@ impl Core {
         {
             return Err(wire);
         }
-        let Some(session) = self.open(&mut sessions, grant, peer.map(|p| p.server)) else {
+        let Some(session) = self.open(&mut sessions, caller, peer.map(|p| p.server)) else {
             return Err(wire);
         };
         // Tasks that have ended are forgotten as new ones come.
@@ -1007,7 +1035,9 @@ impl Core {
         }
         match method {
             CorrectionsLookup::NAME => {
-                return run::<CorrectionsLookup>(params, |params| self.corrections_lookup(&params));
+                return run::<CorrectionsLookup>(params, |params| {
+                    self.corrections_lookup(session, &params)
+                });
             }
             methods::LinkHandoff::NAME => {
                 return Err(RpcError::new(
@@ -1052,7 +1082,7 @@ impl Core {
             }),
             // Each of these may give the hub a folder to watch.
             LibraryCreate::NAME => run::<LibraryCreate>(params, |params| {
-                let created = self.create_library(stores, &params);
+                let created = self.create_library(stores, session, &params);
                 self.wake_watch();
                 created
             }),
@@ -1060,16 +1090,17 @@ impl Core {
                 run::<SourcesList>(params, |_| self.sources_list(stores, show_paths))
             }
             SourcesAdd::NAME => run::<SourcesAdd>(params, |params| {
-                let added = self.sources_add(stores, &params);
+                let added = self.sources_add(stores, session, &params);
                 self.wake_watch();
                 added
             }),
             methods::TranscodeStart::NAME => run::<methods::TranscodeStart>(params, |p| {
-                self.start_transcode(stores, p, show_paths)
+                self.start_transcode(stores, session, p, show_paths)
             }),
             methods::TranscodePrune::NAME => run::<methods::TranscodePrune>(params, |p| {
                 self.enqueue_transcode::<methods::TranscodePrune>(
                     stores,
+                    session,
                     &p,
                     p.idempotency_key,
                     show_paths,
@@ -1077,7 +1108,7 @@ impl Core {
                 )
             }),
             ScanStart::NAME => run::<ScanStart>(params, |params| {
-                self.scan_start(stores, &params, show_paths)
+                self.scan_start(stores, session, &params, show_paths)
             }),
             LibrarySetWatching::NAME => run::<LibrarySetWatching>(params, |params| {
                 self.library_set_watching(stores, &params)
@@ -1089,7 +1120,7 @@ impl Core {
                 run::<ArtistsPictureFolders>(params, |_| self.artists_picture_folders(stores))
             }
             ArtistsImportPictures::NAME => run::<ArtistsImportPictures>(params, |params| {
-                let imported = self.artists_import_pictures(stores, &params);
+                let imported = self.artists_import_pictures(stores, session, &params);
                 self.wake_watch();
                 imported
             }),
@@ -1112,7 +1143,7 @@ impl Core {
                 run::<LibrarySettingsCall>(params, |_| self.library_settings(stores))
             }
             LibrarySetSettings::NAME => run::<LibrarySetSettings>(params, |params| {
-                self.library_set_settings(stores, &params)
+                self.library_set_settings(stores, session, &params)
             }),
             CorrectionsSummaryCall::NAME => {
                 run::<CorrectionsSummaryCall>(params, |_| self.corrections_summary(stores))
@@ -1127,16 +1158,16 @@ impl Core {
                 self.corrections_preview(stores, &params)
             }),
             CorrectionsConfirm::NAME => run::<CorrectionsConfirm>(params, |params| {
-                self.corrections_confirm(stores, &params)
+                self.corrections_confirm(stores, session, &params)
             }),
-            CorrectionsUndo::NAME => {
-                run::<CorrectionsUndo>(params, |params| self.corrections_undo(stores, &params))
-            }
+            CorrectionsUndo::NAME => run::<CorrectionsUndo>(params, |params| {
+                self.corrections_undo(stores, session, &params)
+            }),
             CorrectionsDecline::NAME => run::<CorrectionsDecline>(params, |params| {
-                self.corrections_decline(stores, &params)
+                self.corrections_decline(stores, session, &params)
             }),
             CorrectionsKeepApart::NAME => run::<CorrectionsKeepApart>(params, |params| {
-                self.corrections_keep_apart(stores, &params)
+                self.corrections_keep_apart(stores, session, &params)
             }),
             CorrectionsAnswers::NAME => {
                 run::<CorrectionsAnswers>(params, |params| self.corrections_answers(stores, params))
@@ -1204,7 +1235,7 @@ impl Core {
                 run::<QueueClear>(params, |params| self.queue_clear(stores, &params))
             }
             RatingsSet::NAME => {
-                run::<RatingsSet>(params, |params| self.ratings_set(stores, &params))
+                run::<RatingsSet>(params, |params| self.ratings_set(stores, session, &params))
             }
             SourcesTracks::NAME => {
                 run::<SourcesTracks>(params, |params| self.sources_tracks(stores, &params))
@@ -1233,9 +1264,9 @@ impl Core {
             HistoryStreamCall::NAME => {
                 run::<HistoryStreamCall>(params, |_| self.history_stream(stores))
             }
-            HistoryRebuild::NAME => {
-                run::<HistoryRebuild>(params, |params| self.history_rebuild(stores, &params))
-            }
+            HistoryRebuild::NAME => run::<HistoryRebuild>(params, |params| {
+                self.history_rebuild(stores, session, &params)
+            }),
             HistoryExport::NAME => {
                 run::<HistoryExport>(params, |params| self.history_export(stores, &params))
             }
@@ -1269,9 +1300,9 @@ impl Core {
                 self.server_set_settings(stores, &params, show_paths)
             }),
             HistoryZones::NAME => run::<HistoryZones>(params, |_| self.history_zones(stores)),
-            HistorySetZones::NAME => {
-                run::<HistorySetZones>(params, |params| self.history_set_zones(stores, &params))
-            }
+            HistorySetZones::NAME => run::<HistorySetZones>(params, |params| {
+                self.history_set_zones(stores, session, &params)
+            }),
             TracksGet::NAME => run::<TracksGet>(params, |params| self.tracks_get(stores, &params)),
             LastfmStatusCall::NAME => {
                 run::<LastfmStatusCall>(params, |_| self.lastfm_status(stores))
@@ -1280,13 +1311,13 @@ impl Core {
                 run::<LastfmSignInStart>(params, |_| self.lastfm_sign_in_start())
             }
             LastfmSignInFinish::NAME => run::<LastfmSignInFinish>(params, |params| {
-                self.lastfm_sign_in_finish(stores, &params)
+                self.lastfm_sign_in_finish(stores, session, &params)
             }),
             LastfmSignOut::NAME => {
                 run::<LastfmSignOut>(params, |params| self.lastfm_sign_out(stores, &params))
             }
             LastfmSync::NAME => run::<LastfmSync>(params, |params| {
-                self.lastfm_sync(stores, &params, show_paths)
+                self.lastfm_sync(stores, session, &params, show_paths)
             }),
             LastfmSetScrobbling::NAME => run::<LastfmSetScrobbling>(params, |params| {
                 self.lastfm_set_scrobbling(stores, &params)
@@ -1295,13 +1326,13 @@ impl Core {
                 run::<ImportsStage>(params, |params| self.imports_stage(stores, &params))
             }
             ImportsDryRun::NAME => run::<ImportsDryRun>(params, |params| {
-                self.imports_dry_run(stores, &params, show_paths)
+                self.imports_dry_run(stores, session, &params, show_paths)
             }),
             ImportsApply::NAME => run::<ImportsApply>(params, |params| {
-                self.imports_apply(stores, &params, show_paths)
+                self.imports_apply(stores, session, &params, show_paths)
             }),
             ImportsUndo::NAME => run::<ImportsUndo>(params, |params| {
-                self.imports_undo(stores, &params, show_paths)
+                self.imports_undo(stores, session, &params, show_paths)
             }),
             ImportsGet::NAME => {
                 run::<ImportsGet>(params, |params| self.imports_get(stores, &params))
@@ -1425,7 +1456,7 @@ impl Core {
             && let Some(peer) = session.peer()
             && hello.kind == ritornel_contract::ClientKind::Server
         {
-            self.satellite_named(stores, peer, &hello.name);
+            self.satellite_named(stores, session, peer, &hello.name);
         }
         info!(
             session = session.id(),
@@ -1530,6 +1561,7 @@ impl Core {
     fn create_library(
         &self,
         stores: &Stores,
+        session: &Session,
         params: &LibraryCreateParams,
     ) -> Result<LibraryCreated, RpcError> {
         let request = WriteRequest {
@@ -1538,12 +1570,7 @@ impl Core {
                 id: params.idempotency_key,
                 fingerprint: fingerprint::<LibraryCreate>(params)?,
             }),
-            // The only credential there is yet is the local one, so that is
-            // the session every command comes from.
-            client: self.local_credential.session().map(|session| Client {
-                session,
-                kind: SubjectKind::Person,
-            }),
+            client: session.client(),
         };
         let mut library = stores
             .library
@@ -2949,16 +2976,25 @@ mod tests {
         let (core, scratch) = core();
         let token = std::fs::read_to_string(scratch.path().join("data/credential")).unwrap();
         let token = SessionToken::new(token.trim());
-        assert_eq!(core.authenticate(&token), Some((SessionGrant::OWNER, None)));
+        assert_eq!(
+            core.authenticate(&token),
+            Some((core.as_owner(SessionGrant::OWNER), None))
+        );
         assert_eq!(core.authenticate(&SessionToken::new("anything")), None);
         assert_eq!(core.authenticate(&SessionToken::new("")), None);
 
         // With the database busy, and then gone, the answer is the same.
         let busy = core.stall();
-        assert_eq!(core.authenticate(&token), Some((SessionGrant::OWNER, None)));
+        assert_eq!(
+            core.authenticate(&token),
+            Some((core.as_owner(SessionGrant::OWNER), None))
+        );
         drop(busy);
         core.close_store().unwrap();
-        assert_eq!(core.authenticate(&token), Some((SessionGrant::OWNER, None)));
+        assert_eq!(
+            core.authenticate(&token),
+            Some((core.as_owner(SessionGrant::OWNER), None))
+        );
         assert_eq!(core.authenticate(&SessionToken::new("anything")), None);
     }
 

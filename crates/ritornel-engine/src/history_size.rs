@@ -181,6 +181,7 @@ fn zone(library: &LibraryStore, listener: Id) {
                 client: None,
             },
             listener,
+            None,
             vec![ZonePeriodRow {
                 zone: "America/New_York".to_owned(),
                 from_ms: None,
@@ -225,7 +226,9 @@ fn slowest(times: usize, mut work: impl FnMut()) -> std::time::Duration {
 fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
     let invented = library(30);
     let store = &invented.store;
-    let account = store.ensure_service_account("lastfm", "someone").unwrap();
+    let account = store
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
     let listener = store.default_listener().unwrap().unwrap();
     zone(store, listener);
     import(store, account, 3_000);
@@ -278,7 +281,9 @@ fn imported_size() {
         invented.invented.artists,
         began.elapsed()
     );
-    let account = store.ensure_service_account("lastfm", "someone").unwrap();
+    let account = store
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
     let listener = store.default_listener().unwrap().unwrap();
     zone(store, listener);
     let took = import(store, account, PLAYS);

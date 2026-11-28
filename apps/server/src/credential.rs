@@ -15,10 +15,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
 use ritornel_contract::Id;
-use ritornel_engine::{ServerStore, SessionToken};
+use ritornel_engine::{Client, ServerStore, SessionToken, SubjectKind};
 use subtle::ConstantTimeEq;
 
 use crate::error::io_error;
+use crate::session::{Caller, SessionGrant};
 use crate::{Error, platform};
 
 /// What [`ensure`] found and did.
@@ -71,9 +72,16 @@ impl Verifier {
         token.hash().ct_eq(&self.hash).into()
     }
 
-    /// The public ID of the local credential's session.
-    pub(crate) fn session(&self) -> Option<Id> {
-        self.session
+    /// The local owner as the caller of what the credential is presented
+    /// for.
+    pub(crate) fn caller(&self) -> Caller {
+        Caller {
+            client: self.session.map(|session| Client {
+                session,
+                kind: SubjectKind::Person,
+            }),
+            grant: SessionGrant::OWNER,
+        }
     }
 }
 

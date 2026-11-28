@@ -435,8 +435,12 @@ pub struct InspectedIdentityDecision {
     pub runner_up_gap: Option<f64>,
     /// Whether the decision was flagged for review.
     pub needs_review: bool,
-    /// Who made the decision (`resolver`, `person`, `agent`).
+    /// Who made the decision (`resolver`, `person`, `agent`, `server`).
     pub actor_kind: String,
+    /// Public ID of the session it was made through, when made through one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor_session_id: Option<Id>,
     /// Optional human/resolver rationale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -456,8 +460,13 @@ pub struct InspectedIdentityExclusion {
     pub id: i64,
     /// Excluded recording's public ID.
     pub recording_id: Id,
-    /// Who recorded the exclusion (`person`, `agent`).
+    /// Who recorded the exclusion (`person`, `agent`, `server`).
     pub actor_kind: String,
+    /// Public ID of the session it was recorded through, when recorded
+    /// through one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor_session_id: Option<Id>,
     /// Optional reason text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -694,6 +703,10 @@ pub struct InspectedPlayCorrection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub recording_id: Option<Id>,
+    /// Public ID of the session it was made through, when made through one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor_session_id: Option<Id>,
     /// When the correction observation was recorded.
     pub created_at_ms: i64,
 }

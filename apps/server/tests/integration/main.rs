@@ -12,6 +12,7 @@
 
 mod support;
 
+mod attribution;
 mod contract;
 mod launch;
 mod link;

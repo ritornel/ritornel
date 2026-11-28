@@ -1591,7 +1591,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
     // Source-item love on COPY (from an external endpoint).
     let account = rig
         .library
-        .ensure_service_account("lastfm", "someone")
+        .ensure_service_account("lastfm", "someone", None)
         .unwrap();
     rig.library
         .write(
