@@ -42,10 +42,9 @@ pub(crate) fn start(cx: &mut gpui::App) {
     use futures::StreamExt;
 
     let (sender, mut readings) = futures::channel::mpsc::unbounded();
-    let executor = cx.background_executor().clone();
     cx.background_executor()
         .spawn(async move {
-            let _ = listen_reduced_motion(sender, executor).await;
+            let _ = listen_reduced_motion(sender).await;
         })
         .detach();
     cx.spawn(async move |cx| {
@@ -60,38 +59,22 @@ pub(crate) fn start(cx: &mut gpui::App) {
 
 async fn listen_reduced_motion(
     sender: futures::channel::mpsc::UnboundedSender<bool>,
-    executor: gpui::BackgroundExecutor,
 ) -> ashpd::Result<()> {
     use ashpd::desktop::settings::{ReducedMotion, Settings};
     use futures::StreamExt;
-    use gpui::FutureExt;
 
-    let wait = Duration::from_secs(2);
-    let Ok(settings) = Settings::new().with_timeout(wait, &executor).await else {
-        return Ok(());
-    };
-    let settings = settings?;
+    let settings = Settings::new().await?;
     // Read once listening, so no change is missed between the two.
-    let changes = settings
-        .receive_reduced_motion_changed()
-        .with_timeout(wait, &executor)
-        .await;
-    if let Ok(Ok(value)) = settings
-        .reduced_motion()
-        .with_timeout(wait, &executor)
-        .await
-    {
+    let mut changes = std::pin::pin!(settings.receive_reduced_motion_changed().await?);
+    if let Ok(value) = settings.reduced_motion().await {
         let _ = sender.unbounded_send(value == ReducedMotion::ReducedMotion);
     }
-    if let Ok(Ok(changes)) = changes {
-        let mut changes = std::pin::pin!(changes);
-        while let Some(value) = changes.next().await {
-            if sender
-                .unbounded_send(value == ReducedMotion::ReducedMotion)
-                .is_err()
-            {
-                break;
-            }
+    while let Some(value) = changes.next().await {
+        if sender
+            .unbounded_send(value == ReducedMotion::ReducedMotion)
+            .is_err()
+        {
+            break;
         }
     }
     Ok(())

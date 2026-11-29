@@ -1431,7 +1431,7 @@ impl Core {
         let Some((root, relative)) = containing_root(path, &sources.sources) else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
-                "Cannot find this path in the music folders. Choose a file or folder inside one.",
+                "This path is outside the music folders. Choose a file or folder inside one.",
             ));
         };
         let rel = relative
@@ -1451,9 +1451,32 @@ impl Core {
     }
 }
 
-/// Resolve both sides before choosing the deepest root. Source paths can
-/// retain a symlink or the ordinary Windows spelling of a verbatim path.
+/// Choose the deepest local root containing `path`.
+///
+/// Try raw prefix matching first (skipping remainders with `..`) so linked
+/// files inside a root, offline roots, and virtual drives keep their stored
+/// paths without touching the filesystem. Fall back to canonicalizing both
+/// sides only when no raw root matches, handling symlinked roots and Windows
+/// verbatim paths.
 fn containing_root<'a>(path: &Path, sources: &'a [Source]) -> Option<(&'a str, PathBuf)> {
+    let raw = sources
+        .iter()
+        .filter_map(|source| {
+            let root = Path::new(source.path.as_ref()?);
+            let relative = path.strip_prefix(root).ok()?;
+            if relative
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            Some((root.components().count(), source.name.as_str(), relative))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .map(|(_, name, relative)| (name, relative.to_owned()));
+    if raw.is_some() {
+        return raw;
+    }
     let path = path.canonicalize().ok()?;
     sources
         .iter()
@@ -1486,24 +1509,67 @@ mod tests {
         std::fs::create_dir(&album).unwrap();
         let track = album.join("track.flac");
         std::fs::write(&track, []).unwrap();
-        let sources = [
+        let nested = [
             source("missing", &temp.path().join("gone")),
-            source("album", &album.join("..").join("album")),
+            source("album", &album),
             source("all", temp.path()),
         ];
         assert_eq!(
-            containing_root(&track.canonicalize().unwrap(), &sources),
+            containing_root(&track, &nested),
             Some(("album", PathBuf::from("track.flac")))
         );
         assert_eq!(
-            containing_root(&album.join(".."), &sources),
+            containing_root(&album.join(".."), &nested),
             Some(("all", PathBuf::new()))
+        );
+        // Non-canonical stored root still matches a canonicalized track via fallback.
+        let unnormalized = [
+            source("missing", &temp.path().join("gone")),
+            source("album", &album.join("..").join("album")),
+        ];
+        assert_eq!(
+            containing_root(&track.canonicalize().unwrap(), &unnormalized),
+            Some(("album", PathBuf::from("track.flac")))
+        );
+    }
+
+    #[test]
+    fn offline_paths_match_their_raw_root_without_touching_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let offline = temp.path().join("unmounted");
+        let sources = [source("offline", &offline)];
+        assert_eq!(
+            containing_root(&offline.join("album").join("01.flac"), &sources),
+            Some(("offline", PathBuf::from("album").join("01.flac")))
+        );
+        assert_eq!(
+            containing_root(&offline.join("..").join("elsewhere"), &sources),
+            None
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_linked_root_matches_its_target_but_not_a_link_leading_outside() {
+    fn a_linked_file_inside_a_root_keeps_its_own_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("music");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let target = outside.join("01.flac");
+        std::fs::write(&target, []).unwrap();
+        let link = root.join("01.flac");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sources = [source("music", &root)];
+        assert_eq!(
+            containing_root(&link, &sources),
+            Some(("music", PathBuf::from("01.flac")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_matches_its_target_and_rejects_escape_on_fallback() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("music");
         std::fs::create_dir(&root).unwrap();
@@ -1515,7 +1581,7 @@ mod tests {
             Some(("music", PathBuf::new()))
         );
         std::os::unix::fs::symlink(temp.path(), root.join("outside")).unwrap();
-        assert_eq!(containing_root(&link.join("outside"), &sources), None);
+        assert_eq!(containing_root(&root.join("outside"), &sources), None);
     }
 
     #[test]

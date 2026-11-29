@@ -2,13 +2,14 @@
 //! plain functions and values. The rest of the app never names a system:
 //! there is no `cfg` of an operating system outside this module.
 //!
-//! Each system has a file of its own (`mac.rs`, `windows.rs`), and each
-//! offers the same names. What a system has no code of its own for, it takes
-//! from `fallback`, the plain behaviour: menus the app draws itself
-//! (`drawn.rs`), Ctrl's keys, a server held by the launcher's pipe, no
-//! stretch at a page's ends, no picture of the window. Linux (`linux.rs`)
-//! takes all of it but the server, which outlives the app there, as it
-//! does on Windows.
+//! Each system has a file of its own (`mac.rs`, `windows.rs`, `linux.rs`),
+//! and each offers the same names. What a system has no code of its own
+//! for, it takes from `fallback`, the plain behaviour: menus the app draws
+//! itself (`drawn.rs`), Ctrl's keys, a server held by the launcher's pipe,
+//! no stretch at a page's ends, no picture of the window. Linux (`linux.rs`)
+//! takes the fallback except for the server, which outlives the app there as
+//! on Windows, and the desktop portal's accent and reduced-motion
+//! preferences.
 //!
 //! What is decided here is the system's feel as well as its plumbing: a Mac
 //! page stretches at its ends because a Mac's do, not because the app's do

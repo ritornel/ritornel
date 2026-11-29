@@ -42,12 +42,18 @@
 //! - the import names the same track as the delivery was sent under, or as
 //!   the service took it: the artist and the title each equal once made a
 //!   key. `same_track` in `ritornel-domain` removes emoji presentation
-//!   selectors and compares the `words_key` of each name.
+//!   selectors (`U+FE0E`, `U+FE0F`) and compares `words_key`: Unicode NFKC
+//!   and lower case, with "&" read as "and", punctuation that parts words
+//!   (such as a hyphen or slash) made a space, other punctuation and symbols
+//!   removed, and each run of white space made one space (a name with no
+//!   letter or digit keeps its punctuation).
 //!
 //! Within each import endpoint, `pair_echoes` pairs as many eligible
-//! imports and delivered listens as possible, one to one. Active imports
-//! take precedence over excluded duplicates. A paired import corroborates
-//! the listen's play. An excess echo remains a separate play.
+//! imports and delivered listens as possible, one to one, preferring active
+//! imports over excluded duplicates and processing imports and candidate
+//! listens in ascending observation order to break ties deterministically.
+//! A paired import corroborates the listen's play. An excess echo remains a
+//! separate play.
 //!
 //! Every file is read in one read transaction on a connection of its own,
 //! so the export is of one moment and holds up neither the writer nor the

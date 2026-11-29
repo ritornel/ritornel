@@ -38,7 +38,7 @@ What differs between systems sits in a `platform` module in each crate that need
 
 ### Everywhere
 
-- **Folder lookup uses canonical paths.** `ritornelctl scan` resolves stored roots before comparing them with the requested folder. For playback, `sources.tracks` resolves both the requested path and the local roots, then takes the deepest containing root. This keeps symlinked roots and Windows verbatim paths usable with their original source names.
+- **Folder lookup uses canonical paths.** `ritornelctl scan` resolves stored roots before comparing them with the requested folder. For playback, `sources.tracks` first matches raw prefixes (ignoring remainders with `..`) so linked files inside a root and offline roots keep their stored paths, and falls back to canonicalizing both sides to handle symlinked roots and Windows verbatim paths.
 - **Reduced motion follows the desktop preference.** The app samples the macOS and Windows settings at most once every two seconds. On Linux it reads the portal asynchronously and watches for changes, so drawing a frame never waits for the session bus. Without a preference, animations stay enabled.
 - **Closing the window never stops the music.** Only Quit stops a server the app started, and a server it found running is never stopped. That holds even on Windows and Linux, where closing the last window usually quits an app.
 - **One set of menus.** The menus are defined once. macOS shows them in its menu bar. On Linux and Windows they open from a button in the title bar, and the app draws its context menus itself.
