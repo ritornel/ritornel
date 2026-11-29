@@ -813,7 +813,7 @@ impl Core {
                 player: None,
                 entry_id,
                 position_ms: state.position_ms,
-                playing: state.status == PlaybackStatus::Playing,
+                playing: player.progress_playing(),
             });
             snapshot.push(LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
                 player: None,
