@@ -466,9 +466,10 @@ pub(crate) struct Devices {
     outbox: Outbox,
     threads: Mutex<Vec<JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
-    /// The volumes of players that were forgotten while they were attached:
-    /// each is new again only once it has been away.
-    forgotten: Mutex<Vec<VolumeIdentity>>,
+    /// The volumes of players that were forgotten while they were attached,
+    /// each paired with a monotonic sequence number so a look whose volume
+    /// snapshot began earlier cannot prune a newer suppression.
+    forgotten: Mutex<(u64, Vec<(u64, VolumeIdentity)>)>,
     /// The devices that are forgotten, for a look that began before.
     gone: Mutex<BTreeSet<Id>>,
     /// The disks that are being ejected: nothing on one is found or claimed.
@@ -533,12 +534,19 @@ impl Devices {
     /// new again only once it has been away.
     pub(crate) fn forgetting(&self, target: &SyncTarget) {
         lock(&self.gone).insert(target.id);
-        lock(&self.forgotten).extend(volumes_of(target).cloned());
+        let mut forgotten = lock(&self.forgotten);
+        forgotten.0 += 1;
+        let seq = forgotten.0;
+        forgotten
+            .1
+            .extend(volumes_of(target).cloned().map(|id| (seq, id)));
     }
 
     /// Takes back what [`Self::forgetting`] said.
     pub(crate) fn not_forgotten(&self, target: &SyncTarget) {
-        lock(&self.forgotten).retain(|one| !volumes_of(target).any(|own| own == one));
+        lock(&self.forgotten)
+            .1
+            .retain(|(_, one)| !volumes_of(target).any(|own| own == one));
         lock(&self.gone).remove(&target.id);
     }
 

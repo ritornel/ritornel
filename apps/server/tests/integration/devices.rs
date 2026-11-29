@@ -205,13 +205,13 @@ impl VolumeHost for Shared {
     }
 
     fn eject(&self, volume: &Volume) -> io::Result<()> {
-        if self.0.in_use.load(Ordering::SeqCst) {
-            return Err(io::Error::from(io::ErrorKind::ResourceBusy));
-        }
         self.0.ejecting.store(true, Ordering::SeqCst);
         while self.0.slow.load(Ordering::SeqCst) {
             // sleep: the test says when it is over.
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.0.in_use.load(Ordering::SeqCst) {
+            return Err(io::Error::from(io::ErrorKind::ResourceBusy));
         }
         let mut volumes = self.0.volumes.lock().unwrap();
         let one_disk = self.0.one_disk.load(Ordering::SeqCst);
@@ -3038,6 +3038,139 @@ async fn an_eject_cut_short_is_told_by_what_is_there_when_it_is_asked_again() {
         rig.client.call::<DevicesEject>(&eject).await.unwrap();
         assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
         assert!(rig.get(device).await.device.connection.attached);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cut_short_eject_is_refused_even_while_its_disk_is_busy() {
+    bounded(async {
+        let (hook, reached, go) = held_at(|point| point == RunPoint::BeforeAction(0));
+        let mut rig = Rig::new().await;
+        let folder = async |rig: &Rig, card: &str, serial: &str| {
+            let card = rig.scratch.0.join(card);
+            std::fs::create_dir_all(card.join("Sync")).unwrap();
+            rig.machine.plug(&card, serial);
+            let device = rig.add(&card.join("Sync"), serial).await;
+            rig.ready(device).await;
+            device
+        };
+        let one = folder(&rig, "one", "ONE").await;
+        let two = folder(&rig, "two", "TWO").await;
+        rig.want_everything(one).await;
+        rig.machine.one_disk.store(true, Ordering::SeqCst);
+        let stale_one = command(one);
+        let stale_two = command(two);
+        rig.stop().await;
+        for stale in [&stale_one, &stale_two] {
+            let params = serde_json::to_vec(stale).unwrap();
+            let command = ritornel_engine::Command {
+                id: stale.idempotency_key,
+                fingerprint: ritornel_engine::Fingerprint::of("devices.eject", &params),
+            };
+            rig.store()
+                .begin_eject(command, "devices.eject", Id::from_bytes([9; 16]), 1)
+                .unwrap();
+        }
+        rig.begin(Some(hook)).await;
+        rig.ready(one).await;
+        rig.ready(two).await;
+        let started = rig.sync(one, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+        let again = (ErrorCode::Conflict, Some("attached_again".to_owned()));
+        for stale in [&stale_one, &stale_two] {
+            let refused = rig.client.call::<DevicesEject>(stale).await.unwrap_err();
+            assert_eq!(refusal(refused), again);
+        }
+        go.store(true, Ordering::SeqCst);
+        rig.ended(started.job.job_id).await;
+        // Even after unplugging, the persisted refusals stay refused rather
+        // than flipping to done.
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        for stale in [&stale_one, &stale_two] {
+            let refused = rig.client.call::<DevicesEject>(stale).await.unwrap_err();
+            assert_eq!(refusal(refused), again);
+        }
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_eject_retry_does_not_report_done_when_the_device_leaves() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.machine.slow.store(true, Ordering::SeqCst);
+        rig.machine.in_use.store(true, Ordering::SeqCst);
+        let ask = command(device);
+        let first = rig.client.call::<DevicesEject>(&ask);
+        let second = async {
+            set_soon(&rig.machine.ejecting).await;
+            let other = owner(rig.server()).await;
+            // While the first eject holds the device, a retry with the same
+            // key sees busy rather than racing receipt settlement.
+            let while_in_flight = other.call::<DevicesEject>(&ask).await.unwrap_err();
+            assert_eq!(refusal(while_in_flight).1.as_deref(), Some("busy"));
+            rig.machine.slow.store(false, Ordering::SeqCst);
+            other
+        };
+        let (failed, other) = tokio::join!(first, second);
+        assert_eq!(refusal(failed.unwrap_err()).1.as_deref(), Some("busy"));
+        // After the failed eject deletes its receipt and the device is
+        // unplugged, retrying the same key reports not_attached (never done).
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        let away = other.call::<DevicesEject>(&ask).await.unwrap_err();
+        assert_eq!(refusal(away).1.as_deref(), Some("not_attached"));
+        // Reattaching and retrying with the same key still works because no
+        // terminal receipt was recorded.
+        rig.machine.in_use.store(false, Ordering::SeqCst);
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.ready(device).await;
+        other.call::<DevicesEject>(&ask).await.unwrap();
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_look_with_an_old_empty_list_does_not_clear_a_fresh_forget() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        // Unplug and hold a discovery pass that saw an empty volume list.
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        rig.machine.listed_waits.store(true, Ordering::SeqCst);
+        rig.machine.say();
+        set_soon(&rig.machine.listed).await;
+        // Re-attach the known player and forget it while the old empty look is
+        // still paused before pruning forgotten volumes.
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.client
+            .call::<DevicesForget>(&command(device))
+            .await
+            .unwrap();
+        rig.machine.paused.store(true, Ordering::SeqCst);
+        let looks = rig.machine.looks.load(Ordering::SeqCst);
+        rig.machine.listed_waits.store(false, Ordering::SeqCst);
+        while rig.machine.looks.load(Ordering::SeqCst) == looks {
+            tick().await;
+        }
+        rig.machine.paused.store(false, Ordering::SeqCst);
+        rig.machine.looked().await;
+        assert!(rig.list().await.is_empty());
+        // Only once the player actually goes away and comes back is it new.
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        rig.machine.plug(&root, "1234-ABCD");
+        while rig.list().await.is_empty() {
+            tick().await;
+        }
     })
     .await;
 }

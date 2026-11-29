@@ -1577,8 +1577,13 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
-        let before = at.server.eject(&command).map_err(stored)?;
-        if let Some(over) = before.as_ref().and_then(over) {
+        if let Some(over) = at
+            .server
+            .eject(&command)
+            .map_err(stored)?
+            .as_ref()
+            .and_then(over)
+        {
             return over;
         }
         let target = self.target(at, params.device_id)?;
@@ -1591,37 +1596,94 @@ impl Core {
             .with_detail("reason", "not_removable"));
         }
         let boot = self.synced().boot().ok_or_else(not_attached)?;
-        // Begun before, and cut short before it was known to be over: where
-        // the device is away, it was ejected.
-        if before.is_some() {
-            let (here, looked) = {
+        if !self.synced().claim(&device, SyncDeviceActivity::Ejecting) {
+            // If a cut-short eject from an older boot or arrival is retried
+            // while the device is busy with something else on this attachment,
+            // refuse it now so a later unplug cannot turn `Begun` into `Done`.
+            let (here, arrival, ejecting) = {
                 let state = device.state();
-                (state.here.is_some(), state.looked)
+                (
+                    state.here.is_some(),
+                    state.arrivals,
+                    state.activity() == SyncDeviceActivity::Ejecting,
+                )
             };
-            if !here && !looked {
-                return Err(not_attached());
+            if here
+                && !ejecting
+                && let Some(Eject::Begun {
+                    boot: in_boot,
+                    arrival: at_arrival,
+                }) = at.server.eject(&command).map_err(stored)?
+                && (in_boot != boot || at_arrival < arrival)
+            {
+                let held = at
+                    .server
+                    .end_eject(command, Some(Eject::Refused))
+                    .map_err(stored)?;
+                if let Some(over) = held.as_ref().and_then(over) {
+                    return over;
+                }
             }
-            if !here {
+            return Err(busy());
+        }
+        // Release the claim on every early return until `hold_disk` takes it.
+        struct Claimed<'a>(&'a Core, Option<&'a Device>);
+        impl Drop for Claimed<'_> {
+            fn drop(&mut self) {
+                if let Some(device) = self.1.take() {
+                    self.0.device_idle(device);
+                }
+            }
+        }
+        let mut claimed = Claimed(self, Some(&device));
+        // Re-read the receipt while the device is claimed so no concurrent
+        // eject on it can be in flight between `begin_eject` and `end_eject`.
+        let before = at.server.eject(&command).map_err(stored)?;
+        if let Some(over) = before.as_ref().and_then(over) {
+            return over;
+        }
+        let (here, looked, arrival) = {
+            let state = device.state();
+            (state.here.clone(), state.looked, state.arrivals)
+        };
+        let Some(here) = here else {
+            // Begun before, and cut short before it was known to be over:
+            // where the device has been looked for and is away, it was
+            // ejected — unless the receipt was already removed by a failed
+            // attempt.
+            if before.is_some() && looked {
                 let held = at
                     .server
                     .end_eject(command, Some(Eject::Done))
                     .map_err(stored)?;
-                return held.as_ref().and_then(over).unwrap_or(Ok(done));
+                return held
+                    .as_ref()
+                    .and_then(over)
+                    .unwrap_or_else(|| Err(not_attached()));
             }
-        }
-        if !self.synced().claim(&device, SyncDeviceActivity::Ejecting) {
-            return Err(busy());
-        }
-        let (here, arrival) = {
-            let state = device.state();
-            (state.here.clone(), state.arrivals)
-        };
-        let Some(here) = here else {
-            self.device_idle(&device);
             return Err(not_attached());
         };
+        // A cut-short eject retried against a newer boot or arrival is refused
+        // before asking for the disk, so a busy sibling cannot leave `Begun`
+        // open to become `Done` if the device is later unplugged.
+        if let Some(Eject::Begun {
+            boot: in_boot,
+            arrival: at_arrival,
+        }) = before
+            && (in_boot, at_arrival) != (boot, arrival)
+        {
+            let held = at
+                .server
+                .end_eject(command, Some(Eject::Refused))
+                .map_err(stored)?;
+            return held
+                .as_ref()
+                .and_then(over)
+                .unwrap_or_else(|| Err(attached_again()));
+        }
         // It goes with every other device on its disk, so that nothing is
         // done with any of them. Its claim goes with the disk from here on.
+        claimed.1 = None;
         let disk = match self.hold_disk(&device, &here) {
             Ok(disk) => disk,
             Err(DiskHeld::Busy) => return Err(busy()),
@@ -1634,9 +1696,15 @@ impl Core {
                 .with_detail("reason", "disk_unknown"));
             }
         };
-        // It came again before its disk was held.
-        if device.state().arrivals != arrival {
-            return Err(busy());
+        // It left or came again before its disk was held.
+        {
+            let state = device.state();
+            if state.here.is_none() {
+                return Err(not_attached());
+            }
+            if state.arrivals != arrival {
+                return Err(busy());
+            }
         }
         // Another that was sent with this one may be over, or have been begun
         // at another arrival: this one ejects what it was asked of alone.
