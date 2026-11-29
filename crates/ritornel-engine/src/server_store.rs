@@ -568,6 +568,15 @@ impl ServerStore {
     /// transaction. This is what puts things right when the token has been
     /// lost: only its hash is kept, so it cannot be read back.
     pub fn reissue_local_credential(&self) -> Result<SessionToken, Error> {
+        self.reissue_local_credential_with(|_| Ok(()))
+    }
+
+    /// Publishes the replacement before committing its hash and revoking the
+    /// old session. A file write failure rolls the transaction back.
+    pub fn reissue_local_credential_with(
+        &self,
+        publish: impl FnOnce(&SessionToken) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<SessionToken, Error> {
         let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         self.writer.call(move |connection| {
             let transaction =
@@ -580,6 +589,7 @@ impl ServerStore {
                 (now_ms, LOCAL_CREDENTIAL_SESSION),
             )?;
             let token = issue_local_credential(&transaction, now_ms, &*entropy)?;
+            publish(&token).map_err(Error::CredentialFile)?;
             transaction.commit()?;
             Ok(token)
         })

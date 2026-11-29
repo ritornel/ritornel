@@ -101,7 +101,7 @@ tempfile = "3.27.0"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 # The same on Windows, and what Windows has in place of the rest of Unix: a
-# lock on one byte, owner-only access lists, a folder's identity, and the
+# lock on one byte, a folder's identity, and the
 # hidden window that hears `taskkill` and the end of the session.
 [target.'cfg(windows)'.dependencies]
 ritornel-windows.workspace = true

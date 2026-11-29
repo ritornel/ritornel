@@ -8,8 +8,6 @@
 //!
 //! - `lock`: a lock on one byte of a file, past its end, so that what the
 //!   file holds can still be read while the lock is held.
-//! - `private`: a file or folder only its owner can open, and the check
-//!   that one is.
 //! - `file`: which file a path or a handle is (its volume and file index),
 //!   the path a handle really has, whether a handle is open on a link, the
 //!   room left on a disk, and a rename that asks to be written through to
@@ -43,7 +41,6 @@ pub mod lock;
 #[cfg(feature = "media")]
 pub mod media;
 pub mod name;
-pub mod private;
 pub mod window;
 
 /// A path as Win32 takes it: UTF-16, ending in a NUL.

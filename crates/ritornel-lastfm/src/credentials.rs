@@ -65,13 +65,7 @@ impl ApiCredentials {
         if !metadata.is_file() {
             return Err(format!("{} must be a regular file", path.display()));
         }
-        if !crate::platform::private(&metadata) {
-            return Err(format!(
-                "{} can be read by other users; make it readable by its owner alone \
-                 (chmod 600) and start the server again",
-                path.display()
-            ));
-        }
+        crate::platform::check_private(&path, &metadata)?;
         let mut text = String::new();
         file.read_to_string(&mut text).map_err(unreadable)?;
         let (mut key, mut secret) = (None, None);

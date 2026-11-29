@@ -106,6 +106,8 @@ pub enum Error {
         /// Where the root should be.
         path: std::path::PathBuf,
     },
+    /// Publishing the local credential file failed during reissue.
+    CredentialFile(std::io::Error),
     /// Reading a root failed.
     Io(std::io::Error),
     /// Something stored as JSON could not be written or read back.
@@ -237,6 +239,7 @@ impl fmt::Display for Error {
                 "the root at {} is missing, holds no audio or cannot be told from another disk at its path: it is taken to be offline, and nothing was changed",
                 path.display()
             ),
+            Self::CredentialFile(error) => write!(f, "writing the local credential: {error}"),
             Self::Io(error) => write!(f, "reading a root: {error}"),
             Self::Json(error) => write!(f, "stored JSON: {error}"),
             Self::Corrupt(what) => {
@@ -272,7 +275,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) | Self::MigrationFailed { source: error, .. } => Some(error),
-            Self::WriterSpawn(error) | Self::Io(error) => Some(error),
+            Self::WriterSpawn(error) | Self::CredentialFile(error) | Self::Io(error) => Some(error),
             Self::Entropy(error) => Some(error),
             Self::Json(error) => Some(error),
             _ => None,

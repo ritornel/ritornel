@@ -30,7 +30,10 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use ritornel_contract::local;
+use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
 
 use crate::error::io_error;
 use crate::lock::DirLock;
@@ -55,22 +58,22 @@ pub(crate) struct DataDir {
 }
 
 impl DataDir {
-    /// Makes sure the directory and what this layer keeps in it exist.
-    ///
-    /// What it creates, only the OS user can read: the directory holds the
-    /// local credential, and `server.db` holds the server's signing key. A
-    /// directory that already exists keeps the permissions it has, so
-    /// `server.db` is closed too, whether this call creates it or finds it,
-    /// and `library.db` if it is there: a database restored from a backup
-    /// may arrive open to everyone.
-    pub(crate) fn prepare(root: PathBuf) -> Result<Self, Error> {
+    /// The service manager needs the log directory before it can launch the
+    /// server. Only the server holding the lock prepares the databases.
+    pub(crate) fn prepare_logs(root: PathBuf) -> Result<Self, Error> {
         let dir = Self { root };
-        for path in [dir.root.clone(), dir.logs()] {
-            create_private_dir(&path)?;
-        }
-        close_database(&dir.server_db())?;
-        close_if_there(&dir.library_db())?;
+        create_private_dir(&dir.logs())?;
         Ok(dir)
+    }
+
+    fn prepare_databases(&self) -> Result<(), Error> {
+        close_database(&self.server_db())?;
+        close_if_there(&self.library_db())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare(root: PathBuf) -> Result<Self, Error> {
+        Ok(HeldDir::take(root)?.dir)
     }
 
     /// Makes sure there is a file for a new library that only the OS user
@@ -206,26 +209,15 @@ impl HeldDir {
     /// Makes sure the directory exists and takes its lock. It fails with
     /// [`Error::InUse`] if another server has it.
     pub fn take(root: PathBuf) -> Result<Self, Error> {
-        let dir = DataDir::prepare(root)?;
-        let lock = DirLock::acquire(dir.root(), &dir.lock_file()).map_err(|error| match error {
-            // The server that has it says where it listens in `server.json`,
-            // once it listens.
-            Error::InUse {
-                dir: root,
-                pid: Some(pid),
-                ..
-            } => Error::InUse {
-                endpoint: server_json::endpoint_of(&dir.server_json(), pid),
-                dir: root,
-                pid: Some(pid),
-            },
-            other => other,
-        })?;
-        // Whatever `server.json` and `preparing.json` say now, a server
-        // that is gone wrote them.
+        create_private_dir(&root)?;
+        let held = Self::take_existing(root)?;
+        let dir = held.dir();
+        crate::platform::check_secret_files(dir.root())?;
+        create_private_dir(&dir.logs())?;
+        dir.prepare_databases()?;
         server_json::remove(&dir.server_json())?;
         server_json::remove(&dir.preparing_json())?;
-        Ok(Self { dir, _lock: lock })
+        Ok(held)
     }
 
     /// Takes the lock of an existing data directory without creating missing
@@ -260,10 +252,27 @@ impl HeldDir {
     }
 }
 
+/// Opens a stopped server for local maintenance without creating or migrating it.
+pub(crate) fn open_existing(
+    data_dir: Option<&Path>,
+    env: Env<'_>,
+) -> Result<(HeldDir, ServerStore), Error> {
+    let resolved = resolve(data_dir, env)?;
+    let held = HeldDir::take_existing(resolved)?;
+    let db = held.dir().server_db();
+    if !db.is_file() {
+        return Err(io_error("open", &db)(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no server.db in data directory",
+        )));
+    }
+    let store = ServerStore::open_existing(&db, Arc::new(SystemClock), Arc::new(OsEntropy))?;
+    Ok((held, store))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{open_to_others, path_is_private as private};
     use crate::testing::{Scratch, env};
 
     #[test]
@@ -306,43 +315,6 @@ mod tests {
             resolved,
             std::env::current_dir().unwrap().join("some/where")
         );
-    }
-
-    #[test]
-    fn a_new_data_directory_is_closed_to_other_users() {
-        let scratch = Scratch::new();
-        let root = scratch.path().join("deep/inside/data");
-        let dir = DataDir::prepare(root.clone()).unwrap();
-        assert!(private(&root));
-        assert!(private(&dir.logs()));
-        assert!(private(&dir.server_db()));
-    }
-
-    #[test]
-    fn a_database_that_was_open_to_other_users_is_closed() {
-        let scratch = Scratch::new();
-        // As after a restore that did not keep modes: the directory, the
-        // database and a log left beside it can all be read by anyone.
-        let root = scratch.path().join("data");
-        std::fs::create_dir(&root).unwrap();
-        let names = [
-            "server.db",
-            "server.db-wal",
-            "server.db-shm",
-            "library.db",
-            "library.db-wal",
-            "library.db-shm",
-        ];
-        for name in names {
-            std::fs::write(root.join(name), "").unwrap();
-            open_to_others(&root.join(name));
-            assert!(!private(&root.join(name)));
-        }
-
-        DataDir::prepare(root.clone()).unwrap();
-        for name in names {
-            assert!(private(&root.join(name)), "{name}");
-        }
     }
 
     #[test]
@@ -417,5 +389,36 @@ mod tests {
         let held = HeldDir::take(root).unwrap();
         assert!(!held.dir().server_json().exists());
         assert!(!held.dir().preparing_json().exists());
+    }
+
+    #[test]
+    fn a_held_lock_stops_startup_before_creating_logs_or_databases() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let _lock = DirLock::acquire(&root, &root.join(local::SERVER_LOCK)).unwrap();
+        std::fs::write(root.join("server.json"), "active").unwrap();
+
+        let refused = HeldDir::take(root.clone());
+        assert!(matches!(refused, Err(Error::InUse { .. })), "{refused:?}");
+        assert!(!root.join("logs").exists());
+        assert!(!root.join("server.db").exists());
+        assert!(!root.join("library.db").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("server.json")).unwrap(),
+            "active"
+        );
+    }
+
+    #[test]
+    fn prepare_logs_creates_only_the_log_directory_without_touching_databases() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("deep/service-data");
+        let dir = DataDir::prepare_logs(root.clone()).unwrap();
+        assert!(dir.logs().is_dir());
+        assert!(!dir.server_db().exists());
+        assert!(!dir.library_db().exists());
+        crate::platform::assert_private_mode(&root);
+        crate::platform::assert_private_mode(&dir.logs());
     }
 }

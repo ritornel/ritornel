@@ -1,12 +1,11 @@
-//! Windows: files closed to others by an access list that names the user
-//! alone, a lock on one byte past the end of `server.lock`, in place of
+//! Windows: files inherit access from their parent directory, a lock on one byte past the end of `server.lock`, in place of
 //! signals, the console's events and a hidden window, to which the system's
 //! media transport controls are tied (`windows_media.rs`), and a background
 //! service that is a task at sign-in (`windows_service.rs`). What the
 //! standard library cannot ask is in
 //! `ritornel-windows`.
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
@@ -61,41 +60,13 @@ fn host_name() -> Option<String> {
         .or_else(|| std::env::var("COMPUTERNAME").ok())
 }
 
-/// Creates the folder at `path`, and those above it that are missing, with
-/// an access list of the OS user alone, which what is later made inside it
-/// inherits. A folder that is there already is left as it is.
+/// New directories inherit access from their parent.
 pub(crate) fn create_private_dir(path: &Path) -> Result<(), Error> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    // The highest folder this call makes is closed, and those it makes
-    // inside it inherit that.
-    let mut highest = path;
-    while let Some(parent) = highest
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        if parent.exists() {
-            break;
-        }
-        highest = parent;
-    }
-    DirBuilder::new()
-        .recursive(true)
-        .create(path)
-        .map_err(io_error("create", path))?;
-    ritornel_windows::private::restrict(highest).map_err(io_error("close", highest))
+    std::fs::create_dir_all(path).map_err(io_error("create", path))
 }
 
-/// Creates the one folder at `path`, with an access list of the OS user
-/// alone, and fails if it is there already: two writers never share it.
-/// Its parent must be there.
 pub(crate) fn create_new_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(path)?;
-    // A folder open to others is not left behind.
-    ritornel_windows::private::restrict(path).inspect_err(|_| {
-        let _ = std::fs::remove_dir(path);
-    })
+    std::fs::create_dir(path)
 }
 
 /// Nothing: a folder cannot be flushed on every file system a rename works
@@ -150,26 +121,24 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     ritornel_windows::file::rename_through(from, to)
 }
 
-/// Closes the file at `path` to everyone but the OS user.
-pub(crate) fn close_to_others(path: &Path) -> std::io::Result<()> {
-    ritornel_windows::private::restrict(path)
+/// Files inherit access from their directory, including the default under
+/// the user's LocalAppData. A custom directory keeps the access its owner chose.
+pub(crate) fn close_to_others(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
-/// Makes a file that `options` creates one only the OS user can open: here
-/// the data directory's own access list does that, and the file inherits
-/// it.
 pub(crate) fn create_owner_only(_options: &mut OpenOptions) {}
 
-/// Creates a new file at `path` that only the OS user can open, from before
-/// anything is written to it. It fails if something is there.
 pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
-    ritornel_windows::private::create_restricted(path)
+    File::create_new(path)
 }
 
-/// Whether the file's access list has no entry for anyone but the OS user,
-/// the system and the administrators, who can take any file.
-pub(crate) fn is_private(file: &File) -> std::io::Result<bool> {
-    ritornel_windows::private::is_private(file)
+pub(crate) fn check_secret_files(_root: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
+pub(crate) fn check_secret(_path: &Path, _file: &File) -> Result<(), Error> {
+    Ok(())
 }
 
 /// What this user may still write, and the total capacity, on the disk that
@@ -256,23 +225,4 @@ pub(crate) fn watch_signals(runtime: &Runtime, stop: &Sender<Stop>) -> std::io::
     #[cfg(feature = "media-session")]
     super::windows_media::tie_to(window.handle());
     Ok(Signals(window))
-}
-
-/// Whether only the owner can open a file or directory: an access list that
-/// names the owner alone.
-#[cfg(test)]
-pub(crate) fn path_is_private(path: &Path) -> bool {
-    ritornel_windows::private::path_is_private(path).unwrap()
-}
-
-/// Opens a file to other users, as a copy that did not keep its access list
-/// might be.
-#[cfg(test)]
-pub(crate) fn open_to_others(path: &Path) {
-    let done = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/grant", "*S-1-1-0:(R)"])
-        .output()
-        .unwrap();
-    assert!(done.status.success(), "{done:?}");
 }

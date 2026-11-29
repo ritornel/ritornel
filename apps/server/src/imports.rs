@@ -776,7 +776,7 @@ fn undo_job(
 mod tests {
 
     use super::*;
-    use crate::platform::path_is_private;
+    use crate::platform::assert_private_mode;
     use crate::testing::Scratch;
 
     const NOW: i64 = 1_794_776_400_000;
@@ -827,8 +827,8 @@ mod tests {
         assert_eq!(titles, ["Low Tide", "Night Ferry", "Paper Lanterns"]);
         // Only the OS user can read what was kept.
         let dir = scratch.path().join("imports").join(run().to_string());
-        assert!(path_is_private(&dir));
-        assert!(path_is_private(&dir.join("piece-0.json")));
+        assert_private_mode(&dir);
+        assert_private_mode(&dir.join("piece-0.json"));
     }
 
     #[test]

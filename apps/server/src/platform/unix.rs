@@ -93,10 +93,50 @@ pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Whether the file has no permission bit for the group or others.
-pub(crate) fn is_private(file: &File) -> std::io::Result<bool> {
+/// Check both files even when Last.fm is disabled or configured in the
+/// environment. Only an absent secret may be skipped.
+pub(crate) fn check_secret_files(root: &Path) -> Result<(), Error> {
+    for name in [ritornel_contract::local::CREDENTIAL, "lastfm.env"] {
+        let path = root.join(name);
+        match std::fs::metadata(&path) {
+            Ok(meta) => check_secret_mode(&path, &meta)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("inspect", &path)(error)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_secret(path: &Path, file: &File) -> Result<(), Error> {
+    check_secret_mode(path, &file.metadata().map_err(io_error("inspect", path))?)
+}
+
+fn check_secret_mode(path: &Path, meta: &std::fs::Metadata) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
-    Ok(file.metadata()?.permissions().mode() & 0o077 == 0)
+    if meta.permissions().mode() & 0o077 != 0 {
+        let argument = shell_path(path);
+        return Err(io_error("use", path)(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("group or other users have access. Run:\nchmod 600 {argument}"),
+        )));
+    }
+    Ok(())
+}
+
+/// Quote the path for the shell, including paths with a quote in them.
+/// For non-text or control bytes use printf so the command fits on one line.
+fn shell_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(text) = path.to_str().filter(|s| !s.chars().any(char::is_control)) {
+        return format!("'{}'", text.replace('\'', "'\\''"));
+    }
+    let octal: String = path
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("\\{b:03o}"))
+        .collect();
+    format!("\"$(printf '{octal}')\"")
 }
 
 /// The space left (for an unprivileged process) and total capacity on the disk
@@ -188,6 +228,33 @@ mod tests {
     use crate::testing::Scratch;
 
     #[test]
+    fn a_database_that_was_open_to_other_users_is_closed() {
+        let scratch = Scratch::new();
+        // As after a restore that did not keep modes: the directory, the
+        // database and a log left beside it can all be read by anyone.
+        let root = scratch.path().join("data");
+        std::fs::create_dir(&root).unwrap();
+        let names = [
+            "server.db",
+            "server.db-wal",
+            "server.db-shm",
+            "library.db",
+            "library.db-wal",
+            "library.db-shm",
+        ];
+        for name in names {
+            std::fs::write(root.join(name), "").unwrap();
+            open_to_others(&root.join(name));
+            assert!(!path_is_private(&root.join(name)));
+        }
+
+        DataDir::prepare(root.clone()).unwrap();
+        for name in names {
+            assert!(path_is_private(&root.join(name)), "{name}");
+        }
+    }
+
+    #[test]
     fn a_new_data_directory_has_the_modes_of_its_owner_alone() {
         let scratch = Scratch::new();
         let root = scratch.path().join("deep/inside/data");
@@ -195,5 +262,74 @@ mod tests {
         assert_eq!(mode(&root), 0o700);
         assert_eq!(mode(&dir.logs()), 0o700);
         assert_eq!(mode(&dir.server_db()), 0o600);
+    }
+
+    #[test]
+    fn check_secret_files_refuses_loose_modes_and_quotes_the_fix() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let root = scratch.path().join("Pat's data");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Missing files are fine.
+        check_secret_files(&root).unwrap();
+
+        let cred = root.join(ritornel_contract::local::CREDENTIAL);
+        std::fs::write(&cred, "token\n").unwrap();
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check_secret_files(&root).unwrap();
+
+        // Group-readable credential is refused with a single-quoted chmod command.
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let err = check_secret_files(&root).unwrap_err().to_string();
+        assert!(err.contains("group or other users have access"), "{err}");
+        let expected_fix = format!(
+            "chmod 600 '{}'",
+            cred.display().to_string().replace('\'', "'\\''")
+        );
+        assert_eq!(err.lines().last().unwrap(), expected_fix);
+
+        // Fixing credential lets check_secret_files proceed to lastfm.env.
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lastfm = root.join("lastfm.env");
+        std::fs::write(&lastfm, "SCROBL_API_SECRET=invented\n").unwrap();
+        std::fs::set_permissions(&lastfm, std::fs::Permissions::from_mode(0o604)).unwrap();
+        let err = check_secret_files(&root).unwrap_err().to_string();
+        assert_eq!(
+            err.lines().last().unwrap(),
+            format!(
+                "chmod 600 '{}'",
+                lastfm.display().to_string().replace('\'', "'\\''")
+            )
+        );
+
+        // Control characters fall back to single-line printf quoting.
+        let weird = Path::new(OsStr::from_bytes(b"/tmp/a\nb/credential"));
+        assert_eq!(
+            shell_path(weird),
+            "\"$(printf '\\057\\164\\155\\160\\057\\141\\012\\142\\057\\143\\162\\145\\144\\145\\156\\164\\151\\141\\154')\""
+        );
+    }
+
+    #[test]
+    fn a_held_lock_leaves_existing_loose_database_modes_untouched() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("server.db");
+        std::fs::write(&db, "").unwrap();
+        open_to_others(&db);
+        let _lock =
+            crate::lock::DirLock::acquire(&root, &root.join(ritornel_contract::local::SERVER_LOCK))
+                .unwrap();
+
+        assert!(matches!(
+            crate::HeldDir::take(root),
+            Err(Error::InUse { .. })
+        ));
+        assert!(!path_is_private(&db));
     }
 }

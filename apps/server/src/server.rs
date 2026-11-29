@@ -205,7 +205,7 @@ impl Server {
         let (credential, verifier) = credential::ensure(&store, &dir.credential(), issued)?;
         match credential {
             Credential::Replaced => warn!(
-                "the credential file was missing, open to other users or not the local credential: the old session is \
+                "the credential file was missing or not the local credential: the old session is \
                  revoked and a new token is in the file"
             ),
             kept_or_issued => info!(credential = kept_or_issued.as_str(), "local credential"),

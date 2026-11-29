@@ -1,13 +1,33 @@
 //! Unix: a file's owner alone may read it when its mode says so.
 
-#[cfg(test)]
 use std::path::Path;
 
-/// Whether only the file's owner may read or write it: no permission bit
-/// for the group or others.
-pub(crate) fn private(meta: &std::fs::Metadata) -> bool {
+/// Refuses a credentials file whose Unix mode grants group or other access,
+/// printing a one-line `chmod 600` command to fix it.
+pub(crate) fn check_private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o077 == 0
+    if meta.permissions().mode() & 0o077 != 0 {
+        let argument = shell_path(path);
+        return Err(format!(
+            "{} can be read by other users. Run:\nchmod 600 {argument}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn shell_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(text) = path.to_str().filter(|s| !s.chars().any(char::is_control)) {
+        return format!("'{}'", text.replace('\'', "'\\''"));
+    }
+    let octal: String = path
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("\\{b:03o}"))
+        .collect();
+    format!("\"$(printf '{octal}')\"")
 }
 
 /// Makes the file at `path` one only its owner may read: mode `0600`.
