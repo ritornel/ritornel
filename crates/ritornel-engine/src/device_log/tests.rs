@@ -575,6 +575,72 @@ fn a_preview_takes_one_play_for_each_there_is_and_one_for_each_scrobble() {
 }
 
 #[test]
+fn a_possible_repeat_that_a_zone_dates_later_takes_no_play_of_another_log() {
+    let at = rig();
+    let other = Id::from_bytes([0xd2; 16]);
+    at.player(2, other, "another");
+    at.write_file(2, 1, KITES, T0 - DAY);
+    // By UTC it is later than the read, and so is the same in a log that
+    // started over.
+    let ahead = 9 * HOUR;
+    let one = line(T0 - HOUR + ahead, 240_000, KITES);
+    at.read_by(other, &one, None);
+    let again = at.read_by(other, &format!("# restarted\n{one}"), None);
+    assert_eq!((again.lines, again.possible_repeats), (1, 1));
+    let opening = line(946_685_416_000, 1, "Music/theirs.mp3");
+    at.read(&opening);
+    // The players' clocks turn out to be Tokyo's.
+    let listener = at.library.default_listener().unwrap().unwrap();
+    at.library
+        .set_zone_periods(
+            request(),
+            listener,
+            None,
+            vec![crate::ZonePeriodRow {
+                zone: "Asia/Tokyo".to_owned(),
+                from_ms: None,
+                to_ms: None,
+            }],
+            |_| String::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        at.plays(),
+        [
+            format!("{} 1 device_wall listened", T0 - HOUR),
+            format!("{} 0 device_wall unknown", T0 - HOUR)
+        ]
+    );
+    let log = format!("{opening}{one}{one}");
+    let clock = Some(ClockPair {
+        device_ms: T0 + ahead,
+        host_ms: T0,
+    });
+    let read = DeviceLogRead {
+        target: at.target,
+        log: "playback.log",
+        bytes: log.as_bytes(),
+        host: at.server,
+        clock,
+        host_zone: Some("Etc/UTC"),
+    };
+    let sending = SendingTo {
+        account: at.account,
+        from_ms: 0,
+    };
+    let preview = at
+        .library
+        .preview_device_log(&read, &RockboxDriver::default(), Some(sending))
+        .unwrap();
+    assert_eq!(preview.to_scrobble, 1);
+    // And so it comes out: the first joins the one play there is.
+    at.read_by(at.target, &log, clock);
+    assert_eq!(at.plays().len(), 3);
+    assert_eq!(at.plan(), 1);
+    at.stands();
+}
+
+#[test]
 fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
     // A clock set back: the file was replaced at the moment it was written.
     let at = rig();

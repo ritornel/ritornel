@@ -670,7 +670,7 @@ impl WouldSend {
             return Ok(false);
         }
         // Lines alike in two logs are joined one to one: this log's next to
-        // a play that none of its own is of.
+        // a play that none of its own is of. A possible repeat joins none.
         let spare: i64 = connection
             .prepare_cached(
                 "SELECT count(DISTINCT pe.id) - count(DISTINCT CASE WHEN o.endpoint_id = ?6
@@ -679,6 +679,7 @@ impl WouldSend {
                  JOIN play_event_observation peo ON peo.play_event_id = pe.id
                  JOIN history_observation o ON o.id = peo.observation_id
                  JOIN observation_device_log d ON d.observation_id = o.id
+                                              AND d.possible_repeat = 0
                  WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
                    AND d.position_ms IS ?4 AND d.track_length_ms IS ?5",
             )?
