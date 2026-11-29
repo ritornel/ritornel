@@ -944,6 +944,17 @@ fn a_forgotten_devices_staging_folder_that_holds_anything_keeps_its_sidecar() {
 }
 
 #[test]
+fn remove_marker_without_a_marker_does_not_delete_a_staging_sidecar() {
+    let dir = scratch();
+    let own = dir.path().join(".ritornel");
+    let mut session = adopted(dir.path());
+    fs::remove_file(own.join("root.json")).unwrap();
+    fs::write(own.join("._tmp"), APPLE_DOUBLE).unwrap();
+    session.remove_marker(&ALLOWED, Marker::Root).unwrap();
+    assert_eq!(fs::read(own.join("._tmp")).unwrap(), APPLE_DOUBLE);
+}
+
+#[test]
 fn a_folder_beside_what_only_has_its_sidecars_name_is_not_tidied_away() {
     let dir = scratch();
     let music = dir.path().join("Music");

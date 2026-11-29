@@ -880,17 +880,18 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         if self.files.object(&path)?.is_some() {
             self.clear_partial(authority)?;
             let own = self.files.folder(&folders)?;
+            if remove_empty(&own, STAGING).is_ok() {
+                // macOS has taken it already.
+                clear_double(&own, &sidecar_of(STAGING));
+            }
             // Where another system forgets what macOS wrote, this would keep
             // the folder. It goes before the marker that allows it.
             clear_double(&own, &sidecar_of(name));
             own.remove(name)?;
         }
         let root = self.files.folder(&[])?;
-        if let Ok(own) = root.folder(OWN)
-            && remove_empty(&own, STAGING).is_ok()
-        {
-            // macOS has taken it already.
-            clear_double(&own, &sidecar_of(STAGING));
+        if let Ok(own) = root.folder(OWN) {
+            let _ = remove_empty(&own, STAGING);
         }
         let _ = remove_empty(&root, OWN);
         root.sync()?;
