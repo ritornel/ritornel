@@ -29,7 +29,7 @@ Ritornel is a music player for a collection you own: a server, `ritornel-server`
 
 - **Leave real libraries alone.** Tests and experiments pass `--data-dir` with a temporary directory. The default data directory holds a person's library and listening history.
 - **Test data is invented.** Nothing from a real library or listening history is committed.
-- **Licences.** A dependency carries a licence that `deny.toml` lists, and `mise run licenses` checks it.
+- **Licences and advisories.** A dependency carries a licence that `deny.toml` lists and passes the RustSec advisory policies in `deny.advisories.toml` and `apps/desktop/deny.advisories.toml`; `mise run licenses` checks both. Only ignore an advisory when there is no safe upgrade and record the concrete reason beside it.
 
 ## Writing tests that don't depend on timing
 

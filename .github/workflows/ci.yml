@@ -30,7 +30,7 @@ env:
 # main.
 jobs:
   checks:
-    name: Formatting, dependencies, test sleeps, docs and licences
+    name: Formatting, dependencies, test sleeps, docs, licences and advisories
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     outputs:

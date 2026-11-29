@@ -1,0 +1,13 @@
+# RustSec advisory policy for the main workspace. Checked by `mise run licenses`.
+# Every ignored entry below is an unmaintained transitive crate with no safe
+# upgrade; remove it once its upstream dependency moves off it.
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    "RUSTSEC-2024-0436", # lofty uses paste for its macros.
+]
