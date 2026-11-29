@@ -300,6 +300,121 @@ fn a_server_killed_just_after_a_join_keeps_both_listens_and_the_boundary_between
     server.stop();
 }
 
+/// A network speaker on loopback, whose volume is fixed, that someone plays
+/// to over AirPlay. Returns its port; it answers until the test ends.
+fn speaker() -> u16 {
+    const DESCRIPTION: &str = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+<manufacturer>LinkPlay</manufacturer><friendlyName>Living Room</friendlyName><UDN>uuid:TEST-CLI</UDN><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/render</controlURL></service>
+</serviceList></device></root>"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || answer(stream.unwrap(), DESCRIPTION));
+        }
+    });
+    port
+}
+
+/// Answers one request to the [`speaker`]: its description, or an action.
+fn answer(mut stream: std::net::TcpStream, description: &str) {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let mut request = BufReader::new(stream.try_clone().unwrap());
+    let (mut length, mut action) = (0, None);
+    loop {
+        let mut line = String::new();
+        if request.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let line = line.trim();
+        let Some((name, value)) = line.split_once(':') else {
+            if line.is_empty() {
+                break;
+            }
+            continue;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.trim().parse().unwrap(),
+            "soapaction" => action = Some(value.trim().trim_matches('"').to_owned()),
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    if request.read_exact(&mut body).is_err() {
+        return;
+    }
+    let body = match action.as_deref().and_then(|action| action.split_once('#')) {
+        None => description.to_owned(),
+        Some((service, name)) => {
+            let fields = match name {
+                "GetInfoEx" => {
+                    "<CurrentTransportState>PLAYING</CurrentTransportState>\
+                     <PlayMedium>AIRPLAY</PlayMedium><CurrentVolume>100</CurrentVolume>\
+                     <CurrentMute>0</CurrentMute>"
+                }
+                "GetControlDeviceInfo" => r#"<Status>{"volume_control":"1"}</Status>"#,
+                _ => "",
+            };
+            format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{name}Response xmlns:u="{service}">{fields}</u:{name}Response></s:Body></s:Envelope>"#
+            )
+        }
+    };
+    // The server may have gone.
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+#[test]
+fn a_network_speaker_is_listed_and_on_names_it() {
+    let scratch = scratch();
+    let hub = scratch.data_dir();
+    std::fs::create_dir_all(&hub).unwrap();
+    let url = format!("http://127.0.0.1:{}/description.xml", speaker());
+    let config = format!("[[external_players]]\nurl = \"{url}\"\n");
+    std::fs::write(hub.join("config.toml"), config).unwrap();
+    let _server = start(&hub, &[("RITORNEL_NAME", "Workbench")]);
+    ok(&hub, &["library", "create"]);
+    until(&hub, &["players"], |list| {
+        let players = list["players"].as_array().unwrap();
+        players.iter().any(|player| player["kind"] == "external")
+    });
+    assert_eq!(
+        ok(&hub, &["players"]),
+        "Workbench    this server  Stopped\n\
+         Living Room  external     In use by AirPlay, fixed volume\n"
+    );
+
+    let shown = ok(&hub, &["now", "--on", "Living Room"]);
+    assert!(
+        shown.contains("Output            Living Room, direct\n"),
+        "{shown}"
+    );
+    let on = |args: &[&str]| {
+        let mut on = vec!["--on", "Living Room"];
+        on.extend(args);
+        ritornelctl(&hub, &on)
+    };
+    let (code, _, stderr) = on(&["volume", "40"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("this player has fixed volume output"),
+        "{stderr}"
+    );
+    let (code, stdout, stderr) = on(&["volume", "mute", "--json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let state: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(state["muted"], true);
+    // This server's own player heard none of it.
+    assert_eq!(json(&hub, &["now"])["muted"], false);
+}
+
 #[test]
 fn on_routes_playback_and_queue_commands_to_one_named_player() {
     use ritornel_client::contract::local::{SERVER_JSON, ServerJson};

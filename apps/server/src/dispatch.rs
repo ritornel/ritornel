@@ -1423,9 +1423,12 @@ impl Core {
             PlaybackJump::NAME => run::<PlaybackJump>(params, |params| {
                 self.playback_jump(stores, &*on()?, &params)
             }),
-            PlaybackSet::NAME => {
-                run::<PlaybackSet>(params, |params| self.playback_set(stores, &*on()?, &params))
-            }
+            PlaybackSet::NAME => run::<PlaybackSet>(params, |params| {
+                match self.fixed_volume_answer(stores, external, &params)? {
+                    Some(answer) => Ok(answer),
+                    None => self.playback_set(stores, &*on()?, &params),
+                }
+            }),
             QueueWindow::NAME => {
                 run::<QueueWindow>(params, |params| self.queue_window(stores, &*on()?, &params))
             }
