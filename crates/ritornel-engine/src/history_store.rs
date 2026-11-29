@@ -11,9 +11,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ritornel_contract::{DeviceKind, PlayedVia};
 use ritornel_domain::history::{
-    self as derive, Binding, ContextKind, Correction, EndReason, Import, Inputs, Listen, Play,
-    PlayRule, Received, RecordingOverride, StartReason, Verb, Window, ZonePeriod,
+    self as derive, Binding, ContextKind, CopyKind, Correction, EndReason, Import, Inputs, Listen,
+    Play, PlayRule, Received, RecordingOverride, StartReason, Verb, Window, ZonePeriod,
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,9 @@ pub const LISTEN_RECORD_VERSION: u32 = 1;
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
 pub const INGEST_METHOD: &str = "history.ingest";
+
+/// What a write that names an external player is called.
+const ENDPOINT_METHOD: &str = "history.endpoint";
 
 /// One finished listen, as the playing server sends it to the hub: every
 /// field `listen_staging` holds, with public IDs. It is stored verbatim as
@@ -49,12 +53,22 @@ pub struct ListenRecord {
     pub actor_session: Option<Id>,
     /// The server whose player made the sound.
     pub played_on_server: Id,
+    /// The player that made it, where it is not that server's own, whose ID
+    /// is the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<Id>,
     /// The track appearance that was queued: a hint for display.
     pub appearance: Id,
     /// The asset that played.
     pub asset: Id,
     /// The kind of copy that played.
     pub copy_kind: String,
+    /// The hardware the sound came out of, where the player says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<DeviceKind>,
+    /// How that hardware played it, where the player says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<PlayedVia>,
     /// The source item of the master behind the copy.
     pub source_item: Id,
     /// Which of its revisions was heard.
@@ -110,6 +124,13 @@ pub struct ListenRecord {
     pub context_ref: Option<Id>,
     /// Whether it was played in a shuffled order.
     pub shuffle: bool,
+}
+
+impl ListenRecord {
+    /// The player that made the sound.
+    pub fn played_by(&self) -> Id {
+        self.player.unwrap_or(self.played_on_server)
+    }
 }
 
 /// What the sender stamps each send with, retries included. See "Clocks and
@@ -1479,6 +1500,60 @@ pub(crate) fn rebind(write: &Write<'_>) -> Result<(), Error> {
     rederive(write, &stale, PlayRule::CURRENT)
 }
 
+/// What the endpoint of a server's own player is called.
+pub(crate) const OWN_PLAYER: &str = "player";
+
+/// Adds the endpoint of `player`, which the server in row `server` drives.
+pub(crate) fn add_player_endpoint(
+    write: &Write<'_>,
+    server: i64,
+    player: Id,
+    name: &str,
+) -> Result<i64, Error> {
+    let connection = write.connection();
+    connection.execute(
+        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
+         VALUES (?1, 'player', ?2, ?3, ?4, ?5)",
+        (
+            write.new_id()?.as_bytes(),
+            server,
+            name,
+            write.rev(),
+            player.as_bytes(),
+        ),
+    )?;
+    Ok(connection.last_insert_rowid())
+}
+
+/// The endpoint of `player`, if it has one, with the public ID of the server
+/// that drives it and its name.
+fn player_endpoint(
+    connection: &Connection,
+    player: Id,
+) -> Result<Option<(i64, Id, String)>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT e.id, s.public_id, e.name FROM history_endpoint e
+             JOIN server s ON s.id = e.server_id
+             WHERE e.kind = 'player' AND e.player_pid = ?1",
+        )?
+        .query_row([player.as_bytes()], |row| {
+            Ok((row.get(0)?, Id::from_bytes(row.get(1)?), row.get(2)?))
+        })
+        .optional()?)
+}
+
+/// The row of a server in the library's registry.
+fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT id FROM server WHERE public_id = ?1",
+            [server.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Stores one listen, in the transaction of `write`, and derives its play.
 /// `received_at_ms` is when the hub took it in, before it waited for the
 /// writer.
@@ -1491,17 +1566,28 @@ fn ingest(
     rule: PlayRule,
 ) -> Result<Ingested, Error> {
     let connection = write.connection();
-    let endpoint: i64 = connection
-        .query_row(
-            "SELECT e.id FROM history_endpoint e JOIN server s ON s.id = e.server_id
-             WHERE e.kind = 'player' AND s.public_id = ?1",
-            [record.played_on_server.as_bytes()],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(Error::BadListen(
-            "the server that played it has no player endpoint here",
-        ))?;
+    let server = server_row(connection, record.played_on_server)?.ok_or(Error::BadListen(
+        "the server that played it is not in this library",
+    ))?;
+    let player = record.played_by();
+    let endpoint = match player_endpoint(connection, player)? {
+        Some((endpoint, driven_by, _)) if driven_by == record.played_on_server => endpoint,
+        Some(_) => {
+            return Err(Error::BadListen(
+                "the player that played it is another server's",
+            ));
+        }
+        // A library restored from a backup older than the endpoint takes the
+        // listen all the same, and the player is named when it next plays.
+        None if player != record.played_on_server => {
+            add_player_endpoint(write, server, player, OWN_PLAYER)?
+        }
+        None => {
+            return Err(Error::BadListen(
+                "the server that played it has no player endpoint here",
+            ));
+        }
+    };
     let existing: Option<(i64, String)> = connection
         .query_row(
             "SELECT id, payload_json FROM history_observation WHERE endpoint_id = ?1 AND source_key = ?2",
@@ -1554,13 +1640,6 @@ fn ingest(
         &record.listener,
     )?
     .ok_or(Error::BadListen("its listener is not in this library"))?;
-    let server = one(
-        "SELECT id FROM server WHERE public_id = ?1",
-        &record.played_on_server,
-    )?
-    .ok_or(Error::BadListen(
-        "the server that played it is not in this library",
-    ))?;
     let appearance = one(
         "SELECT id FROM track_appearance WHERE public_id = ?1",
         &record.appearance,
@@ -1572,9 +1651,10 @@ fn ingest(
     if StartReason::parse(&record.start_reason).is_none()
         || EndReason::parse(&record.end_reason).is_none()
         || ContextKind::parse(&record.context_kind).is_none()
+        || CopyKind::parse(&record.copy_kind).is_none()
     {
         return Err(Error::BadListen(
-            "a reason or a context it names is not one there is",
+            "a reason, a context or a kind of copy it names is not one there is",
         ));
     }
     // What the sender knew of its own wall clock: its zone, the offset,
@@ -1619,9 +1699,9 @@ fn ingest(
             started_mono_ms, boot_id, start_reason, continues_source_key, start_position_ms,
             end_position_ms, max_position_ms, track_duration_ms, ms_played, heard_ranges_json,
             seek_count, pause_count, end_reason, context_kind, context_ref, shuffle, rev,
-            ended_mono_ms, heard_ranges_approximate)
+            ended_mono_ms, heard_ranges_approximate, device_kind, via)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         rusqlite::params![
             observation,
             server,
@@ -1651,6 +1731,8 @@ fn ingest(
             write.rev(),
             record.ended_mono_ms,
             record.heard_ranges_approximate,
+            record.device_kind.map(DeviceKind::as_str),
+            record.via.map(PlayedVia::as_str),
         ],
     )?;
     rederive(write, &BTreeSet::from([observation]), rule)?;
@@ -1807,8 +1889,55 @@ impl LibraryStore {
         }
     }
 
+    /// Makes `player`, an external player that this library's server
+    /// `server` drives, a place listens come from, called `name`, or gives
+    /// the one it is that name. One already so called is left as it is, and
+    /// no revision is taken. For when a player first plays: one that is only
+    /// found on the network has no endpoint.
+    pub fn ensure_external_player(&self, server: Id, player: Id, name: &str) -> Result<(), Error> {
+        if player == server {
+            return Err(Error::Invalid("a server's own player is not external"));
+        }
+        let called = |connection: &Connection| player_endpoint(connection, player);
+        if let Some((_, driven_by, now)) = self.read(called)?
+            && driven_by == server
+            && now == name
+        {
+            return Ok(());
+        }
+        let name = name.to_owned();
+        self.write(
+            WriteRequest {
+                method: ENDPOINT_METHOD,
+                command: None,
+                client: None,
+            },
+            move |write| {
+                let connection = write.connection();
+                match player_endpoint(connection, player)? {
+                    Some((endpoint, driven_by, _)) if driven_by == server => {
+                        connection.execute(
+                            "UPDATE history_endpoint SET name = ?2, rev = ?3 WHERE id = ?1",
+                            (endpoint, &name, write.rev()),
+                        )?;
+                    }
+                    Some(_) => {
+                        return Err(Error::Invalid("that player is another server's"));
+                    }
+                    None => {
+                        let row = server_row(connection, server)?
+                            .ok_or(Error::NotFound("no such server in this library"))?;
+                        add_player_endpoint(write, row, player, &name)?;
+                    }
+                }
+                Ok(String::new())
+            },
+        )?;
+        Ok(())
+    }
+
     /// Takes in one listen through [`ingest`](Self::ingest): stores it as
-    /// an observation keyed on the playing server's endpoint and the
+    /// an observation keyed on the player's endpoint and the
     /// listen's ID, and derives its play, in one transaction. A listen sent
     /// again as it was writes nothing. `client` is who sent it: a satellite's
     /// session, or `None` for this server's own player. Who queued the track
@@ -1854,15 +1983,14 @@ impl LibraryStore {
         let payload = serde_json::to_string(record)?;
         // Sent again as it was: answered from a read, so that no library
         // revision is taken for nothing.
-        let (server, key, check) = (record.played_on_server, record.listen_id, payload.clone());
+        let (player, key, check) = (record.played_by(), record.listen_id, payload.clone());
         let stored: Option<String> = self.read(|connection| {
             Ok(connection
                 .query_row(
                     "SELECT o.payload_json FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
-                     JOIN server s ON s.id = e.server_id
-                     WHERE e.kind = 'player' AND s.public_id = ?1 AND o.source_key = ?2",
-                    (server.as_bytes(), key.as_bytes()),
+                     WHERE e.kind = 'player' AND e.player_pid = ?1 AND o.source_key = ?2",
+                    (player.as_bytes(), key.as_bytes()),
                     |row| row.get(0),
                 )
                 .optional()?)

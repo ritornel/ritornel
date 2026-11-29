@@ -140,6 +140,25 @@ pub struct Copy {
     pub(crate) location: Location,
     /// What the scan that read this revision recorded of the file.
     pub(crate) facts: FileFacts,
+    /// How its audio is stored, as far as this server knows.
+    pub(crate) audio: AudioFormat,
+}
+
+/// How a copy's audio is stored, as far as the library says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AudioFormat {
+    pub(crate) sample_rate_hz: Option<u32>,
+    pub(crate) bit_depth: Option<u32>,
+    pub(crate) channels: Option<u32>,
+}
+
+/// How many channels a scan's name for them says.
+fn channels_of(layout: &str) -> Option<u32> {
+    match layout {
+        "mono" => Some(1),
+        "stereo" => Some(2),
+        other => other.strip_suffix("ch")?.parse().ok(),
+    }
 }
 
 /// Where a copy is.
@@ -241,6 +260,7 @@ impl Copy {
             duration_ms,
             location: Location::File(path),
             facts,
+            audio: AudioFormat::default(),
         }
     }
 
@@ -258,6 +278,7 @@ impl Copy {
                 size_bytes: 0,
                 mtime_ms: 0,
             },
+            audio: AudioFormat::default(),
         }
     }
 }
@@ -439,7 +460,7 @@ impl LibraryStore {
                 "SELECT si.id, si.public_id, sr.revision_no, aa.id, aa.public_id, aa.lossless,
                         aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
-                        si.size_bytes, si.mtime_ms
+                        si.size_bytes, si.mtime_ms, aa.channel_layout
                  FROM assignment a
                  JOIN source_item si ON si.id = a.source_item_id
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -484,6 +505,16 @@ impl LibraryStore {
                                 .and_then(|size| u64::try_from(size).ok())
                                 .unwrap_or(u64::MAX),
                             mtime_ms: row.get::<_, Option<i64>>(14)?.unwrap_or(i64::MIN),
+                        },
+                        audio: AudioFormat {
+                            // 0 where the container does not say.
+                            sample_rate_hz: u32::try_from(row.get::<_, i64>(6)?)
+                                .ok()
+                                .filter(|rate| *rate > 0),
+                            bit_depth: row
+                                .get::<_, Option<i64>>(7)?
+                                .and_then(|bits| u32::try_from(bits).ok()),
+                            channels: channels_of(&row.get::<_, String>(15)?),
                         },
                     },
                 ))
@@ -651,6 +682,7 @@ mod tests {
                 root: "music".to_owned(),
                 rel_path: "Artist/Album/01.flac".to_owned(),
             },
+            audio: AudioFormat::default(),
             facts: FileFacts {
                 size_bytes: 15,
                 mtime_ms: 0,

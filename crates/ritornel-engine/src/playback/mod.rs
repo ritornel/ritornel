@@ -3,7 +3,8 @@
 //! docs/internals/playback.md.
 //!
 //! - [`Player`] owns the queue, the session and the open listen. It sits on
-//!   a [`Renderer`], and never sees the decoder or the output.
+//!   a [`Renderer`], and never sees the decoder or the output. A server has
+//!   one for its own output, and one for each network device it drives.
 //! - [`AudioRenderer`] is the renderer that makes sound: Symphonia, rubato
 //!   and cpal, with a ring between the decode thread and the output's
 //!   callback. Its null output makes none.
@@ -35,8 +36,8 @@ pub use player::{
 };
 pub use queue::Repeat;
 pub use renderer::{
-    End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Progress, RenderError,
-    Renderer,
+    End, Event, FileFacts, Format, OutputFault, OutputRuntime, PendingAudioGlitches, Progress,
+    RenderError, Renderer, TrackMeta,
 };
 /// Why a track was queued, which every listen of it records.
 pub use ritornel_domain::history::ContextKind;

@@ -226,8 +226,8 @@ fn server_digest(db: &rusqlite::Connection, history: HistoryStart) -> Result<Str
             "listen_staging" => "SELECT * FROM listen_staging WHERE ended_at_utc_ms IS NULL
                 UNION ALL SELECT * FROM listen_staging WHERE id = (SELECT max(id) FROM listen_staging)
                 ORDER BY id".to_owned(),
-            // Queue edits advance playback_session.queue_revision; marking
-            // an unplayable entry can also change its reason independently.
+            // Queue edits advance their player's playback_session.queue_revision;
+            // marking an unplayable entry can also change its reason independently.
             "queue_entry" => "SELECT id, failed_reason FROM queue_entry WHERE failed_reason IS NOT NULL
                 ORDER BY id".to_owned(),
             // New deliveries have zero attempts. A retry updates an existing
@@ -455,6 +455,64 @@ mod tests {
                 .unchanged(&path, &scratch.0.join("library.db"))
                 .unwrap()
         );
+    }
+
+    /// A queue's entries are not hashed one by one: the revision of the
+    /// player's session stands for them, whichever player's they are.
+    #[test]
+    fn migration_state_tracks_every_players_queue_and_open_listen() {
+        let scratch = Scratch::new("migration-state-players");
+        let server = scratch.0.join("server.db");
+        let library = scratch.0.join("library.db");
+        drop(open(&server));
+        let db = rusqlite::Connection::open(&server).unwrap();
+        for player in [1_u8, 2] {
+            db.execute(
+                "INSERT INTO playback_session (player_pid, updated_at_ms) VALUES (?1, 0)",
+                [[player; 16]],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO queue_entry
+                   (player_pid, public_id, appearance_pid, position, context_kind, added_at_ms)
+                 VALUES (?1, zeroblob(16), zeroblob(16), 1, 'manual', 0)",
+                [[player; 16]],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO listen_staging
+                   (listen_id, listener_pid, played_on_server_pid, player_pid, appearance_pid,
+                    asset_pid, copy_kind, source_item_pid, source_revision_no, started_at_utc_ms,
+                    started_mono_ms, boot_id, start_reason, start_position_ms, track_duration_ms,
+                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms)
+                 VALUES (?1, zeroblob(16), zeroblob(16), ?1, zeroblob(16), zeroblob(16), 'master',
+                         zeroblob(16), 1, 0, 0, zeroblob(16), 'user_pick', 0, 1, 'manual', 0, 0, 0)",
+                [[player; 16]],
+            )
+            .unwrap();
+        }
+        for player in [1_u8, 2] {
+            for (table, change) in [
+                ("playback_session", "queue_revision = queue_revision + 1"),
+                ("queue_entry", "failed_reason = 'missing'"),
+                ("listen_staging", "ms_played = ms_played + 5000"),
+                (
+                    "listen_staging",
+                    "end_position_ms = 0, end_reason = 'crash', ended_at_utc_ms = 0",
+                ),
+            ] {
+                let before = MigrationState::read(&server, &library).unwrap();
+                db.execute(
+                    &format!("UPDATE {table} SET {change} WHERE player_pid = ?1"),
+                    [[player; 16]],
+                )
+                .unwrap();
+                assert!(
+                    !before.unchanged(&server, &library).unwrap(),
+                    "{table} of player {player}"
+                );
+            }
+        }
     }
 
     #[test]

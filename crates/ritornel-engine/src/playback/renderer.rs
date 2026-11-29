@@ -11,9 +11,15 @@
 //! and when and how it ended, with its count of frames. Every span the
 //! renderer takes gets exactly one `Ended`, after its `Began` if it had one.
 //! That is the whole of what the listen recorder learns.
+//!
+//! A renderer that drives a device of its own also says what was done at the
+//! device itself, as by its remote control: the player follows it, and never
+//! takes it for a fault.
 
 use std::fmt::Debug;
 use std::path::Path;
+
+use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
 /// What a loaded track is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,52 @@ impl FileFacts {
     }
 }
 
+/// What a track is, for a renderer whose device fetches the file itself and
+/// shows what it plays. A renderer that decodes the file ignores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackMeta {
+    /// The title.
+    pub title: Option<String>,
+    /// The artist credit, as one string.
+    pub artist: Option<String>,
+    /// The album's title.
+    pub album: Option<String>,
+    /// The length.
+    pub duration_ms: Option<u64>,
+    /// The cover of its release.
+    pub art_id: Option<Id>,
+    /// The file's media type, where its name says.
+    pub mime: Option<String>,
+    /// The file's length in bytes, tags included.
+    pub size_bytes: u64,
+    /// Its sample rate.
+    pub sample_rate_hz: Option<u32>,
+    /// Its bit depth, where it has one.
+    pub bit_depth: Option<u32>,
+    /// Its channels.
+    pub channels: Option<u32>,
+}
+
+/// The media type of an audio file, by its extension.
+pub(crate) fn mime_of(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "flac" => "audio/flac",
+        "mp3" => "audio/mpeg",
+        "m4a" | "m4b" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" | "wave" => "audio/wav",
+        "aif" | "aiff" | "aifc" => "audio/aiff",
+        "wma" => "audio/x-ms-wma",
+        "dsf" => "audio/x-dsf",
+        "dff" => "audio/x-dff",
+        "ape" => "audio/x-ape",
+        "wv" => "audio/x-wavpack",
+        _ => return None,
+    })
+}
+
 /// How a span ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
@@ -70,7 +122,11 @@ pub enum End {
 
 /// What the output did, in the order it did it. Times are nanoseconds on
 /// the renderer's own clock, [`Renderer::now`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The `Remote` events are of what was done at the device, never of what the
+/// player asked for: a renderer does not answer the player's own commands
+/// with them.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The span's first frame was handed to the output.
     Began {
@@ -90,6 +146,18 @@ pub enum Event {
         at: u64,
         /// How.
         end: End,
+    },
+    /// The device was paused at the device.
+    RemotePaused,
+    /// The device was played on at the device, from where it was paused.
+    RemoteResumed,
+    /// The device's volume, as it was set at the device, or as it was when
+    /// the renderer first read it.
+    RemoteVolume {
+        /// The volume, 0 to 1.
+        volume: f32,
+        /// Whether it is muted.
+        muted: bool,
     },
 }
 
@@ -151,6 +219,10 @@ pub struct Progress {
     pub span: u64,
     /// Frames of it handed over so far.
     pub frames: u64,
+    /// Whether the output is waiting to begin or settle (for example, an
+    /// external player loading a stream or completing a seek) so the playhead
+    /// is not yet advancing.
+    pub waiting: bool,
     /// Why the output can play no more, where it cannot: a device
     /// unplugged or taken by the system, or one that stopped taking sound
     /// while playing. Nothing more is heard through it, and the next load
@@ -172,6 +244,15 @@ pub enum ReplayGain {
     Album,
 }
 
+/// Why an output cannot be played through, where that is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputFault {
+    /// Why.
+    pub reason: OutputProblemReason,
+    /// What took the device over, as the device names it.
+    pub source: Option<String>,
+}
+
 /// Why a track could not be opened or moved in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderError {
@@ -181,6 +262,8 @@ pub struct RenderError {
     pub reason: &'static str,
     /// What happened, for the log.
     pub message: String,
+    /// What is wrong with the output, where it failed and that is known.
+    pub fault: Option<OutputFault>,
 }
 
 impl RenderError {
@@ -188,6 +271,20 @@ impl RenderError {
         Self {
             reason,
             message: message.into(),
+            fault: None,
+        }
+    }
+
+    /// The output failed, for `reason`: `source` is what took it over, where
+    /// the device names it.
+    pub fn output(
+        reason: OutputProblemReason,
+        source: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            fault: Some(OutputFault { reason, source }),
+            ..Self::new("output", message)
         }
     }
 
@@ -211,15 +308,21 @@ pub trait Renderer: Debug + Send {
     fn name(&self) -> String;
     /// Its channels.
     fn channels(&self) -> u32;
+    /// How it plays.
+    fn mode(&self) -> OutputMode {
+        OutputMode::Shared
+    }
     /// Opens a track as span `span`, to play from `start_ms`, paused, and
     /// returns what it is. The file opened must still be the one the
     /// library read, by `facts`, or it is refused as `file_changed`, and
     /// every span of the track reads that file, whatever takes its path
-    /// later. A track already loaded must have been unloaded.
+    /// later. A track already loaded must have been unloaded. `meta` is what
+    /// a device that fetches the file shows.
     fn load(
         &mut self,
         path: &Path,
         facts: FileFacts,
+        meta: &TrackMeta,
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError>;
@@ -239,6 +342,12 @@ pub trait Renderer: Debug + Send {
     fn drain(&mut self) -> Vec<Event>;
     /// How far the span in hand has played.
     fn progress(&self) -> Progress;
+    /// Why the output can play no more, where `progress` says it cannot.
+    fn lost(&self) -> Option<RenderError> {
+        self.progress()
+            .lost
+            .map(|why| RenderError::output(OutputProblemReason::Lost, None, why))
+    }
     /// Now, on the clock events are stamped with.
     fn now(&self) -> u64;
 
@@ -267,6 +376,13 @@ pub trait Renderer: Debug + Send {
     /// ramp.
     fn set_volume(&mut self, _volume: f32) {}
 
+    /// The player's own volume, and whether it is muted: what the player
+    /// asks for. A device with a mute of its own takes the two apart, so
+    /// that its volume is kept while it is muted; any other plays at 0.
+    fn set_output_volume(&mut self, volume: f32, muted: bool) {
+        self.set_volume(if muted { 0.0 } else { volume });
+    }
+
     /// Opens the track to play straight after the loaded one as span
     /// `span`, with no gap, held to `facts` as `load` is. `Ok(None)` when it
     /// cannot be joined: this renderer cannot join tracks, one is queued
@@ -276,6 +392,7 @@ pub trait Renderer: Debug + Send {
         &mut self,
         _path: &Path,
         _facts: FileFacts,
+        _meta: &TrackMeta,
         _span: u64,
     ) -> Result<Option<Format>, RenderError> {
         Ok(None)
@@ -322,7 +439,8 @@ pub(crate) mod fake {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        End, Event, FileFacts, Format, Progress, RenderError, Renderer, ReplayGain, ran_on,
+        End, Event, FileFacts, Format, OutputMode, OutputProblemReason, Progress, RenderError,
+        Renderer, ReplayGain, TrackMeta, ran_on,
     };
     use crate::timekeeping::Timekeeper;
 
@@ -426,6 +544,19 @@ pub(crate) mod fake {
         said: Vec<Event>,
         history: Vec<Event>,
         given: Vec<Given>,
+        /// What each track loaded or queued was said to be.
+        metas: Vec<TrackMeta>,
+        /// Whether it stands for a device that fetches the file itself.
+        direct: bool,
+        /// What the output is lost to, where it was taken over.
+        taken_over: Option<String>,
+        /// Whether the device does not answer.
+        unreachable: bool,
+        /// What is done at the device after so many drains more.
+        later: Option<(usize, Event)>,
+        output_volume: Option<(f32, bool)>,
+        /// Whether the device is waiting to start or settle.
+        waiting: bool,
     }
 
     impl std::fmt::Debug for State {
@@ -461,6 +592,16 @@ pub(crate) mod fake {
         fn say(&mut self, event: Event) {
             self.history.push(event.clone());
             self.said.push(event);
+        }
+
+        /// What was done at the device takes effect there, and is said.
+        fn hear(&mut self, event: Event) {
+            match event {
+                Event::RemotePaused => self.playing = false,
+                Event::RemoteResumed => self.playing = true,
+                _ => {}
+            }
+            self.say(event);
         }
 
         fn give(&mut self, span: u64, path: &Path, from_ms: u64, seek_of: Option<u64>) {
@@ -607,6 +748,48 @@ pub(crate) mod fake {
         pub(crate) fn stay_stale(&self) {
             self.go_stale();
             self.state().stays_stale = true;
+        }
+
+        /// It stands for a network device, which fetches the file itself.
+        pub(crate) fn direct(&self) {
+            self.state().direct = true;
+        }
+
+        /// The renderer says `event` of its device.
+        pub(crate) fn remote(&self, event: Event) {
+            self.state().hear(event);
+        }
+
+        /// The renderer says `event` of its device when it is drained after
+        /// `drains` times more.
+        pub(crate) fn remote_after(&self, drains: usize, event: Event) {
+            self.state().later = Some((drains, event));
+        }
+
+        /// The volume and the mute the output was last asked for.
+        pub(crate) fn output_volume(&self) -> Option<(f32, bool)> {
+            self.state().output_volume
+        }
+
+        /// Something else plays on the device now.
+        pub(crate) fn take_over(&self, source: &str) {
+            self.state().taken_over = Some(source.to_owned());
+            self.lose_output();
+        }
+
+        /// The device does not answer: no track can be loaded on it.
+        pub(crate) fn unreachable(&self, unreachable: bool) {
+            self.state().unreachable = unreachable;
+        }
+
+        /// Whether the device is waiting to start or settle.
+        pub(crate) fn set_waiting(&self, waiting: bool) {
+            self.state().waiting = waiting;
+        }
+
+        /// What each track loaded or queued was said to be, in order.
+        pub(crate) fn metas(&self) -> Vec<TrackMeta> {
+            self.state().metas.clone()
         }
 
         /// How often the output was closed.
@@ -773,6 +956,7 @@ pub(crate) mod fake {
             &mut self,
             path: &Path,
             facts: FileFacts,
+            meta: &TrackMeta,
             start_ms: u64,
             span: u64,
         ) -> Result<Format, RenderError> {
@@ -784,14 +968,23 @@ pub(crate) mod fake {
             if state.refused {
                 return Err(RenderError::new("output", "no output device is there"));
             }
+            if state.unreachable {
+                return Err(RenderError::output(
+                    OutputProblemReason::Unreachable,
+                    None,
+                    "the device does not answer",
+                ));
+            }
             let now = stamp(state.now_ms());
             state.let_go(now);
+            state.taken_over = None;
             state.rewritten = false;
             (state.lost, state.gone) = (false, false);
             state.stale_at = state.stays_stale.then(|| state.now_ms());
             state.open = true;
             state.playing = false;
             state.give(span, path, start_ms, None);
+            state.metas.push(meta.clone());
             state.install(span, path, start_ms, false);
             state.loads.push((path.to_owned(), start_ms));
             let gain = state.gain;
@@ -858,7 +1051,43 @@ pub(crate) mod fake {
         }
 
         fn drain(&mut self) -> Vec<Event> {
-            std::mem::take(&mut self.state().said)
+            let mut state = self.state();
+            if let Some((left, event)) = state.later.take() {
+                if left == 0 {
+                    state.hear(event);
+                } else {
+                    state.later = Some((left - 1, event));
+                }
+            }
+            std::mem::take(&mut state.said)
+        }
+
+        fn set_output_volume(&mut self, volume: f32, muted: bool) {
+            let direct = {
+                let mut state = self.state();
+                state.output_volume = Some((volume, muted));
+                state.direct
+            };
+            // A device has a mute of its own.
+            self.set_volume(if muted && !direct { 0.0 } else { volume });
+        }
+
+        fn mode(&self) -> OutputMode {
+            if self.state().direct {
+                OutputMode::Direct
+            } else {
+                OutputMode::Shared
+            }
+        }
+
+        fn lost(&self) -> Option<RenderError> {
+            let why = self.progress().lost?;
+            let source = self.state().taken_over.clone();
+            let reason = match source {
+                Some(_) => OutputProblemReason::TakenOver,
+                None => OutputProblemReason::Lost,
+            };
+            Some(RenderError::output(reason, source, why))
         }
 
         fn close(&mut self) -> bool {
@@ -885,7 +1114,10 @@ pub(crate) mod fake {
             Progress {
                 span,
                 frames,
-                lost: if state.lost {
+                waiting: span != 0 && state.waiting,
+                lost: if state.lost && state.taken_over.is_some() {
+                    Some("something else plays on the device")
+                } else if state.lost {
                     Some("the output went away")
                 } else {
                     stalled.then_some("the output stopped taking sound")
@@ -909,6 +1141,7 @@ pub(crate) mod fake {
             &mut self,
             path: &Path,
             facts: FileFacts,
+            meta: &TrackMeta,
             span: u64,
         ) -> Result<Option<Format>, RenderError> {
             self.plays_on();
@@ -922,6 +1155,7 @@ pub(crate) mod fake {
             }
             let length = Self::length_of(&state, path, facts)?;
             state.give(span, path, 0, None);
+            state.metas.push(meta.clone());
             state.next = Some((span, path.to_owned()));
             let gain = state.gain;
             state.gains.push((path.to_owned(), gain));

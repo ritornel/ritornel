@@ -120,3 +120,18 @@ pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {
         .execute_batch(include_str!("../saved/library/0009.sql"))
         .unwrap();
 }
+
+/// Makes `connection`, an empty database, the saved library at schema 10,
+/// with a listen heard at each of two servers' players.
+pub(crate) fn library_at_schema_ten(connection: &mut rusqlite::Connection) {
+    library_at_schema_nine(connection);
+    crate::migrate::run(
+        connection,
+        &crate::migrate::LIBRARY[..10],
+        &FixedClock::at(1_794_780_000_000),
+    )
+    .unwrap();
+    connection
+        .execute_batch(include_str!("../saved/library/0010.sql"))
+        .unwrap();
+}

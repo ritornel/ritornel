@@ -213,8 +213,15 @@ fn manifest(
             |row| Ok(json!({ "id": key(row.get(0)?), "name": row.get::<_, String>(1)? })),
         )?,
         "endpoints": list(
-            "SELECT public_id, kind, name FROM history_endpoint ORDER BY id",
-            |row| Ok(json!({ "id": key(row.get(0)?), "kind": row.get::<_, String>(1)?, "name": row.get::<_, String>(2)? })),
+            "SELECT e.public_id, e.kind, e.name, e.player_pid, s.public_id
+             FROM history_endpoint e LEFT JOIN server s ON s.id = e.server_id ORDER BY e.id",
+            |row| Ok(json!({
+                "id": key(row.get(0)?),
+                "kind": row.get::<_, String>(1)?,
+                "name": row.get::<_, String>(2)?,
+                "player": key(row.get(3)?),
+                "server": key(row.get(4)?),
+            })),
         )?,
         "listeners": list(
             "SELECT public_id, name FROM listener ORDER BY id",
@@ -355,7 +362,7 @@ fn listen(connection: &Connection, observation: i64) -> Result<Value, Error> {
                 ol.heard_ranges_approximate, ol.seek_count, ol.pause_count,
                 ol.context_kind, ol.context_ref, ol.shuffle,
                 coalesce(rel.display_title, art.display_name),
-                ta.display_title, queued_release.display_title
+                ta.display_title, queued_release.display_title, ol.device_kind, ol.via
          FROM observation_listen ol
          JOIN server s ON s.id = ol.played_on_server_id
          LEFT JOIN release rel ON ol.context_kind = 'album' AND rel.public_id = ol.context_ref
@@ -369,6 +376,8 @@ fn listen(connection: &Connection, observation: i64) -> Result<Value, Error> {
             "playedOn": key(row.get(0)?),
             "session": key(row.get(1)?),
             "copy": row.get::<_, String>(2)?,
+            "deviceKind": row.get::<_, Option<String>>(23)?,
+            "playedVia": row.get::<_, Option<String>>(24)?,
             "startedAt": utc(row.get(3)?),
             "endedAt": utc(row.get(4)?),
             "startReason": row.get::<_, String>(5)?,

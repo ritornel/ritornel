@@ -320,7 +320,7 @@ mod tests {
         let db = rusqlite::Connection::open(db_path).unwrap();
         db.execute(
             "INSERT INTO listen_staging (
-                listen_id, listener_pid, played_on_server_pid, appearance_pid, asset_pid,
+                listen_id, listener_pid, played_on_server_pid, player_pid, appearance_pid, asset_pid,
                 copy_kind, source_item_pid, source_revision_no, started_at_utc_ms, zone_name,
                 started_mono_ms, boot_id, start_reason, start_position_ms, track_duration_ms,
                 ms_played, heard_ranges_json, heard_ranges_approximate, max_position_ms,
@@ -328,7 +328,7 @@ mod tests {
                 checkpoint_at_ms, checkpoint_position_ms, checkpoint_mono_ms,
                 end_position_ms, end_reason, ended_at_utc_ms, ended_mono_ms
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'UTC', 1000, ?8, 'user_pick', 0, 180000,
+                ?1, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'UTC', 1000, ?8, 'user_pick', 0, 180000,
                 120000, '[[0,120000]]', 0, 120000, 0, 0, 'manual', 0,
                 ?9, 120000, 121000, 120000, 'finished', ?9, 121000
              )",

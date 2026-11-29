@@ -340,6 +340,8 @@ impl Core {
             let problem = failing.map(|f| OutputProblem {
                 since: f.since_ms,
                 detail: f.detail,
+                reason: f.reason,
+                source: f.source,
             });
             Some(
                 self.audio_telemetry()

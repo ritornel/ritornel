@@ -6,6 +6,8 @@
 //! The fixtures are listens made up for the purpose, sent as the player
 //! would send them, against the invented album of the player's tests.
 
+mod external;
+
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
@@ -145,6 +147,9 @@ impl Library {
             appearance,
             asset,
             copy_kind: "master".to_owned(),
+            player: None,
+            device_kind: None,
+            via: None,
             source_item,
             source_revision: 1,
             started_at_ms: start,
@@ -646,6 +651,9 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         appearance,
         asset,
         copy_kind: "master".to_owned(),
+        player: None,
+        device_kind: None,
+        via: None,
         source_item,
         source_revision: 1,
         started_at_ms: T0,
@@ -861,7 +869,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
                 let ended = old.end_reason.map(|_| (to, last));
                 transaction.execute(
                     "INSERT INTO listen_staging (
-                       listen_id, queue_entry_pid, listener_pid, played_on_server_pid,
+                       listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
                        appearance_pid, asset_pid, copy_kind, source_item_pid,
                        source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
                        boot_id, start_reason, continues_listen_id, start_position_ms,
@@ -869,7 +877,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
                        context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
                        ended_mono_ms)
-                     VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                     VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                        ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'album', 0, ?16, ?17, NULL,
                        ?18, ?19, ?20, NULL)",
                     rusqlite::params![
@@ -4322,7 +4330,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
         .transact(move |tx, _, _| {
             tx.execute(
                 "INSERT INTO listen_staging (
-                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid,
+                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
                    appearance_pid, asset_pid, copy_kind, source_item_pid,
                    source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
                    boot_id, start_reason, continues_listen_id, start_position_ms,
@@ -4330,7 +4338,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
                    ended_mono_ms)
-                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                 VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                    1000, ?8, 'user_pick', NULL, 0, ?9, 180000, '[[0,180000]]', 180000,
                    'album', 0, 180000, ?10, NULL, NULL, NULL, NULL, NULL)",
                 rusqlite::params![
@@ -4348,7 +4356,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
             )?;
             tx.execute(
                 "INSERT INTO listen_staging (
-                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid,
+                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
                    appearance_pid, asset_pid, copy_kind, source_item_pid,
                    source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
                    boot_id, start_reason, continues_listen_id, start_position_ms,
@@ -4356,7 +4364,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
                    ended_mono_ms)
-                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                 VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                    20000, ?8, 'user_pick', NULL, 0, ?9, 200000, '[[0,200000]]', 200000,
                    'album', 0, 200000, ?10, NULL, 200000, 'finished', ?10, NULL)",
                 rusqlite::params![

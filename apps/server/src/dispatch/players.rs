@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ritornel_contract::LinkPlayerEvent;
 use ritornel_contract::{
     ClientKind, ErrorCode, Event, HelloParams, Id, MediaTarget, PlaybackState, PlaybackStatus,
-    PlayerInfo, PlayerSummary, PlayersList, PresenceHello, RpcError,
+    PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -126,6 +126,7 @@ fn row(
 ) -> PlayerInfo {
     PlayerInfo {
         player_id: id,
+        kind: PlayerKind::Server,
         server_id: id,
         name,
         is_local: local,
@@ -134,6 +135,8 @@ fn row(
         status: state.map(|s| s.status),
         output: state.and_then(|s| s.output.clone()),
         title: state.and_then(|s| s.title.clone()),
+        fixed_volume: false,
+        external_source: None,
     }
 }
 
@@ -480,7 +483,7 @@ impl Core {
                         let mut list: PlayersList = serde_json::from_value(answer)
                             .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
                         for p in &mut list.players {
-                            p.is_local = p.server_id == self.server_id;
+                            p.is_local = p.player_id == self.server_id;
                         }
                         return Ok(list);
                     }
@@ -979,6 +982,8 @@ mod tests {
         let problem = OutputProblem {
             since: 1_700_000_000_000,
             detail: "device unplugged".to_owned(),
+            reason: None,
+            source: None,
         };
         core.player_state_changed(&make_state(0, Some(problem.clone())));
         let listed = core.players_list().unwrap().players;

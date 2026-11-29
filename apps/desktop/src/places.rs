@@ -910,7 +910,8 @@ pub(crate) mod tests {
 
     use gpui::{AppContext, Keystroke, Modifiers, TestAppContext};
     use ritornel_contract::{
-        ErrorCode, Event, Frame, OutputProblem, PlaybackEvent, Response, RpcError, ServerRole,
+        ErrorCode, Event, Frame, OutputProblem, PlaybackEvent, PlayerKind, Response, RpcError,
+        ServerRole,
     };
     use serde_json::{Value, json};
 
@@ -927,6 +928,7 @@ pub(crate) mod tests {
         PlayerInfo {
             player_id: id,
             name: name.to_owned(),
+            kind: PlayerKind::Server,
             server_id: id,
             is_local: local,
             reachable,
@@ -934,6 +936,8 @@ pub(crate) mod tests {
             status: reachable.then_some(PlaybackStatus::Stopped),
             title: None,
             output: None,
+            fixed_volume: false,
+            external_source: None,
         }
     }
 
@@ -1147,6 +1151,8 @@ pub(crate) mod tests {
         broken.output.problem = Some(OutputProblem {
             since: 1_794_776_400_000,
             detail: "no device is there".to_owned(),
+            reason: None,
+            source: None,
         });
         let trouble = trouble_of(&list[2], &broken);
         assert_eq!(
@@ -1930,6 +1936,8 @@ pub(crate) mod tests {
                 state.output.problem = Some(OutputProblem {
                     since: 1_794_776_400_000,
                     detail: "no device is there".to_owned(),
+                    reason: None,
+                    source: None,
                 });
             }
         });

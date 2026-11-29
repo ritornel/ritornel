@@ -91,8 +91,6 @@ pub(crate) struct Queue {
     entries: Vec<Entry>,
     /// While shuffled, the play order, as indexes into `entries`.
     order: Option<Vec<usize>>,
-    /// The row the next entry added takes.
-    next_row: i64,
 }
 
 impl Queue {
@@ -101,7 +99,6 @@ impl Queue {
         let mut queue = Self {
             entries,
             order: None,
-            next_row: 1,
         };
         queue.settle(shuffled);
         queue
@@ -111,13 +108,6 @@ impl Queue {
     fn settle(&mut self, shuffled: bool) {
         self.entries
             .sort_by_key(|entry| (entry.position, entry.row));
-        let highest = self
-            .entries
-            .iter()
-            .map(|entry| entry.row)
-            .max()
-            .unwrap_or(0);
-        self.next_row = self.next_row.max(highest.saturating_add(1));
         self.order = shuffled.then(|| {
             let mut order: Vec<usize> = (0..self.entries.len()).collect();
             // An entry with no place yet, which only an older file can
@@ -214,12 +204,12 @@ impl Queue {
             .collect()
     }
 
-    /// Entries for these tracks, with rows and IDs of their own and no
-    /// positions yet.
-    pub(crate) fn fresh(&self, tracks: Vec<(Id, Id)>, template: &Entry) -> Vec<Entry> {
+    /// Entries for these tracks, with IDs of their own, the rows from
+    /// `first_row` on and no positions yet.
+    pub(crate) fn fresh(first_row: i64, tracks: Vec<(Id, Id)>, template: &Entry) -> Vec<Entry> {
         tracks
             .into_iter()
-            .zip(self.next_row..)
+            .zip(first_row..)
             .map(|((entry_id, appearance), row)| Entry {
                 row,
                 entry_id,
@@ -657,7 +647,8 @@ mod tests {
                 (Id::from_bytes([byte; 16]), Id::from_bytes([0xa1; 16]))
             })
             .collect();
-        queue.fresh(tracks, &entry(0, 0))
+        let first = rows(queue).into_iter().max().unwrap_or(0) + 1;
+        Queue::fresh(first, tracks, &entry(0, 0))
     }
 
     #[test]

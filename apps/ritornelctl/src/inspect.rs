@@ -383,6 +383,8 @@ mod tests {
                 problem: Some(OutputProblem {
                     since: 1_763_744_462_000,
                     detail: "unplugged\x1b[2J\r\n".to_owned(),
+                    reason: None,
+                    source: None,
                 }),
             }),
             link: None,

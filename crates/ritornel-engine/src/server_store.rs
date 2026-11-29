@@ -168,6 +168,8 @@ pub struct ServerStore {
     /// beginning its transaction sees the cancel at once without a second
     /// database read.
     pub(crate) cancels: Arc<Mutex<HashSet<i64>>>,
+    /// The first queue entry row no player has been given.
+    pub(crate) next_entry_row: Mutex<i64>,
 }
 
 impl ServerStore {
@@ -213,6 +215,7 @@ impl ServerStore {
             entropy,
             migrated,
             cancels: Arc::default(),
+            next_entry_row: Mutex::new(1),
         })
     }
 
@@ -240,6 +243,7 @@ impl ServerStore {
             entropy,
             migrated,
             cancels: Arc::default(),
+            next_entry_row: Mutex::new(1),
         })
     }
 
@@ -1090,6 +1094,280 @@ mod tests {
             permissions_from_json(&rows[2].2).unwrap(),
             PermissionSet::for_role(TokenRole::Guest)
         );
+    }
+
+    #[test]
+    fn migrating_schema_four_gives_everything_played_to_the_servers_own_player() {
+        use crate::playback::Repeat;
+        let scratch = Scratch::new();
+        let path = scratch.path().join("server.db");
+        let mut db = Connection::open(&path).unwrap();
+        migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
+        db.execute_batch(include_str!("../saved/server/0004.sql"))
+            .unwrap();
+        // Each row as it was, with its column names, but for what is new.
+        let rows =
+            |db: &Connection, table: &str| -> Vec<std::collections::BTreeMap<String, String>> {
+                let columns: Vec<String> = db
+                    .prepare("SELECT name FROM pragma_table_info(?1)")
+                    .unwrap()
+                    .query_map([table], |row| row.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                let quoted: Vec<String> = columns
+                    .iter()
+                    .map(|name| format!("quote({name})"))
+                    .collect();
+                db.prepare(&format!(
+                    "SELECT {} FROM {table} ORDER BY id",
+                    quoted.join(", ")
+                ))
+                .unwrap()
+                .query_map([], |row| {
+                    columns
+                        .iter()
+                        .enumerate()
+                        .map(|(at, name)| Ok((name.clone(), row.get(at)?)))
+                        .collect()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+            };
+        let tables = [
+            "queue_entry",
+            "playback_session",
+            "listen_staging",
+            "outbox",
+        ];
+        let before = tables.map(|table| rows(&db, table));
+        drop(db);
+
+        let store = on_disk(&path).unwrap();
+        assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 4);
+        let db = Connection::open(&path).unwrap();
+        for (table, before) in tables.iter().zip(before) {
+            assert!(!before.is_empty(), "{table}");
+            let mut after = rows(&db, table);
+            for row in &mut after {
+                if *table != "outbox" {
+                    assert_eq!(
+                        row.remove("player_pid").as_deref(),
+                        Some("X'01020304050607080910111213141516'"),
+                        "{table}"
+                    );
+                }
+                if *table == "listen_staging" {
+                    assert_eq!(row.remove("device_kind").as_deref(), Some("NULL"));
+                    assert_eq!(row.remove("via").as_deref(), Some("NULL"));
+                }
+            }
+            assert_eq!(after, before, "{table}");
+        }
+        let left: i64 = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE name GLOB '*_before')
+                      + (SELECT count(*) FROM pragma_foreign_key_check)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        // The move under way is the server's own player's, as is the last
+        // one loaded.
+        let settings: Vec<(String, String)> = db
+            .prepare(
+                "SELECT key, value_json FROM server_setting WHERE key GLOB 'handoff.*' ORDER BY key",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let own = "01020304-0506-0708-0910-111213141516";
+        assert_eq!(
+            settings,
+            [
+                (
+                    format!("handoff.load.{own}"),
+                    "\"78787878-7878-7878-7878-787878787878\"".to_owned()
+                ),
+                (
+                    format!("handoff.take.{own}.79797979-7979-7979-7979-797979797979"),
+                    "{\"taken\":true}".to_owned()
+                ),
+            ]
+        );
+
+        // And the player finds all of it.
+        let player = store.identity().unwrap().unwrap().server_id;
+        assert_eq!(player.to_string(), own);
+        let entries = store.queue(player).unwrap();
+        assert_eq!(
+            entries.iter().map(|entry| entry.row).collect::<Vec<_>>(),
+            [4, 9]
+        );
+        assert_eq!(entries[1].failed_reason.as_deref(), Some("missing"));
+        let session = store.playback_session(player).unwrap();
+        assert_eq!(
+            (session.current, session.position_ms, session.queue_revision),
+            (Some(4), 65_000, 12)
+        );
+        assert_eq!(
+            (
+                session.volume,
+                session.muted,
+                session.shuffle,
+                session.repeat
+            ),
+            (0.25, true, true, Repeat::All)
+        );
+        assert_eq!(store.reserve_entry_rows(3).unwrap(), 10);
+        assert_eq!(store.reserve_entry_rows(1).unwrap(), 13);
+        // The listen a crash left open is closed as its own, and resumed.
+        let open = Id::from_bytes([0xd2; 16]);
+        assert_eq!(store.close_crashed_listens().unwrap(), [open]);
+        let closed = store.staged_listen(open).unwrap().unwrap();
+        assert_eq!(closed.started.player, player);
+        assert_eq!(closed.ended.unwrap().end_position_ms, 60_000);
+        let session = store.playback_session(player).unwrap();
+        assert_eq!(
+            (session.resume_listen, session.position_ms),
+            (Some(open), 60_000)
+        );
+        assert_eq!(store.undelivered_listens().unwrap(), 2);
+    }
+
+    /// A server records its identity before it has a player, so a queue or a
+    /// session with no identity is a file made by hand. Nothing in it is
+    /// given away or dropped; without them, it is taken forward.
+    #[test]
+    fn migrating_schema_four_with_no_identity_stops_at_a_queue_or_a_session_and_keeps_both() {
+        let refused = [
+            "DELETE FROM server_identity",
+            "DELETE FROM server_identity; DELETE FROM playback_session",
+            "DELETE FROM server_identity; DELETE FROM playback_session;
+             DELETE FROM queue_entry;
+             INSERT INTO playback_session (id, updated_at_ms) VALUES (1, 0)",
+        ];
+        let at_four = |path: &Path, change: &str| {
+            let mut db = Connection::open(path).unwrap();
+            migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
+            db.execute_batch(include_str!("../saved/server/0004.sql"))
+                .unwrap();
+            db.execute_batch(change).unwrap();
+        };
+        let held = |path: &Path| -> (i64, i64, i64, i64) {
+            Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT max(version) FROM schema_migration),
+                            (SELECT count(*) FROM queue_entry),
+                            (SELECT count(*) FROM playback_session),
+                            (SELECT count(*) FROM listen_staging)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+        for change in refused {
+            let scratch = Scratch::new();
+            let path = scratch.path().join("server.db");
+            at_four(&path, change);
+            let before = held(&path);
+            assert_eq!(before.0, 4);
+            let opened = on_disk(&path);
+            assert!(
+                matches!(opened, Err(Error::MigrationFailed { version: 5, .. })),
+                "{change}: {opened:?}"
+            );
+            assert_eq!(held(&path), before, "{change}");
+        }
+
+        // With neither, there is nothing to give: the listens staged say
+        // whose they are.
+        let scratch = Scratch::new();
+        let path = scratch.path().join("server.db");
+        at_four(
+            &path,
+            "DELETE FROM server_identity; DELETE FROM playback_session; DELETE FROM queue_entry",
+        );
+        let store = on_disk(&path).unwrap();
+        assert_eq!(store.schema_version(), crate::SERVER_SCHEMA_VERSION);
+        let own = "01020304-0506-0708-0910-111213141516".parse().unwrap();
+        for listen in [0xd1, 0xd2] {
+            let staged = store
+                .staged_listen(Id::from_bytes([listen; 16]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(staged.started.player, own);
+        }
+
+        // As is a database with nothing in it.
+        let scratch = Scratch::new();
+        let path = scratch.path().join("server.db");
+        let mut db = Connection::open(&path).unwrap();
+        migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
+        drop(db);
+        assert_eq!(
+            on_disk(&path).unwrap().schema_version(),
+            crate::SERVER_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn a_session_is_on_no_entry_but_its_players_own() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let place = |player: i64, entry: i64| {
+            store.transact(move |transaction, _, _| {
+                Ok(transaction.execute(
+                    "UPDATE playback_session SET current_entry_id = ?2 WHERE id = ?1",
+                    (player, entry),
+                )?)
+            })
+        };
+        store
+            .transact(|transaction, _, _| {
+                Ok(transaction.execute_batch(
+                    "INSERT INTO playback_session (id, player_pid, updated_at_ms)
+                     VALUES (1, randomblob(16), 0), (2, randomblob(16), 0);
+                     INSERT INTO queue_entry
+                       (id, player_pid, public_id, appearance_pid, position, context_kind,
+                        added_at_ms)
+                     SELECT id, player_pid, zeroblob(16), zeroblob(16), 1, 'manual', 0
+                     FROM playback_session;",
+                )?)
+            })
+            .unwrap();
+        assert!(place(1, 1).is_ok());
+        assert!(place(1, 2).is_err());
+        assert!(place(2, 1).is_err());
+        assert!(place(2, 2).is_ok());
+    }
+
+    #[test]
+    fn the_words_a_staged_listen_takes_are_the_contracts() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let sql: String = store
+            .reader
+            .call(|db| {
+                Ok(db.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name = 'listen_staging'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let list = |words: Vec<&str>| format!("IN ('{}')", words.join("', '"));
+        let kinds = ritornel_contract::DeviceKind::ALL;
+        let vias = ritornel_contract::PlayedVia::ALL;
+        for expected in [
+            list(kinds.iter().map(|kind| kind.as_str()).collect()),
+            list(vias.iter().map(|via| via.as_str()).collect()),
+        ] {
+            assert!(sql.contains(&expected), "{expected} in {sql}");
+        }
     }
 
     #[test]
