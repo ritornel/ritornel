@@ -3171,13 +3171,17 @@ async fn a_failed_eject_retry_does_not_report_done_when_the_device_leaves() {
         let second = async {
             set_soon(&rig.machine.ejecting).await;
             let other = owner(rig.server()).await;
+            // While the first eject holds the attached device, a retry with
+            // the same key sees busy rather than refusing the live receipt.
+            let while_attached = other.call::<DevicesEject>(&ask).await.unwrap_err();
+            assert_eq!(refusal(while_attached).1.as_deref(), Some("busy"));
             // Observe the device away while the first eject still holds it:
-            // a retry with the same key must see busy rather than settling
-            // the in-flight `Begun` receipt to `Done`.
+            // a retry with the same key must still see busy rather than
+            // settling the in-flight `Begun` receipt to `Done`.
             rig.machine.unplug();
             rig.machine.looked().await;
-            let while_in_flight = other.call::<DevicesEject>(&ask).await.unwrap_err();
-            assert_eq!(refusal(while_in_flight).1.as_deref(), Some("busy"));
+            let while_away = other.call::<DevicesEject>(&ask).await.unwrap_err();
+            assert_eq!(refusal(while_away).1.as_deref(), Some("busy"));
             rig.machine.slow.store(false, Ordering::SeqCst);
             other
         };
@@ -3192,6 +3196,43 @@ async fn a_failed_eject_retry_does_not_report_done_when_the_device_leaves() {
         rig.machine.in_use.store(false, Ordering::SeqCst);
         rig.machine.plug(&root, "1234-ABCD");
         rig.ready(device).await;
+        other.call::<DevicesEject>(&ask).await.unwrap();
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_eject_in_flight_is_not_refused_if_the_device_returns_on_another_disk() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.machine.slow.store(true, Ordering::SeqCst);
+        rig.machine.in_use.store(true, Ordering::SeqCst);
+        let ask = command(device);
+        let first = rig.client.call::<DevicesEject>(&ask);
+        let second = async {
+            set_soon(&rig.machine.ejecting).await;
+            let other = owner(rig.server()).await;
+            // Detach and reattach under a different OS disk name while the
+            // original eject is still paused in flight.
+            rig.machine.unplug();
+            rig.machine.looked().await;
+            rig.machine.one_disk.store(true, Ordering::SeqCst);
+            rig.machine.plug(&root, "1234-ABCD");
+            rig.machine.looked().await;
+            let while_in_flight = other.call::<DevicesEject>(&ask).await.unwrap_err();
+            assert_eq!(refusal(while_in_flight).1.as_deref(), Some("busy"));
+            rig.machine.slow.store(false, Ordering::SeqCst);
+            other
+        };
+        let (failed, other) = tokio::join!(first, second);
+        assert_eq!(refusal(failed.unwrap_err()).1.as_deref(), Some("busy"));
+        // Once the failed eject releases its claim, the reattached device is
+        // discovered promptly and the same key can still eject it.
+        rig.ready(device).await;
+        rig.machine.in_use.store(false, Ordering::SeqCst);
         other.call::<DevicesEject>(&ask).await.unwrap();
         assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
     })

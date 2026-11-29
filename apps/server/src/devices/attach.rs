@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    Id, SyncDeviceChange, SyncDeviceKind, SyncDeviceProblemReason, SyncDeviceSetup,
+    Id, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceProblemReason,
+    SyncDeviceSetup,
 };
 use ritornel_device::{DeviceDriver, ObjectPath, Token, Volume, VolumeIdentity};
 use ritornel_engine::sync::{
@@ -29,7 +30,7 @@ pub(super) fn look(core: &Arc<Core>) {
     }
     let devices = core.synced();
     let ejected = super::lock(&devices.ejecting).over;
-    let forgotten = super::lock(&devices.forgotten).seen;
+    let forgotten = super::lock(&devices.forgotten).count;
     let volumes = devices.volumes();
     super::lock(&devices.forgotten)
         .volumes
@@ -284,6 +285,9 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                     return;
                 }
                 let mut state = device.state();
+                if state.activity() == SyncDeviceActivity::Ejecting {
+                    return;
+                }
                 let same = state.here.as_ref().is_some_and(|there| {
                     there.volume.root == here.volume.root
                         && there.volume.identity == here.volume.identity

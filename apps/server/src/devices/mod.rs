@@ -455,13 +455,12 @@ struct Ejecting {
     over: u64,
 }
 
-/// The volumes of players that were forgotten while they were attached:
-/// each is new again only once it has been away.
+/// What was forgotten while attached.
 #[derive(Debug, Default)]
 struct Forgotten {
     /// How many forgets have been recorded: a look whose volumes were listed
     /// before one of them does not clear what was added after.
-    seen: u64,
+    count: u64,
     volumes: Vec<(u64, VolumeIdentity)>,
 }
 
@@ -544,8 +543,8 @@ impl Devices {
     pub(crate) fn forgetting(&self, target: &SyncTarget) -> u64 {
         lock(&self.gone).insert(target.id);
         let mut forgotten = lock(&self.forgotten);
-        forgotten.seen += 1;
-        let mark = forgotten.seen;
+        forgotten.count += 1;
+        let mark = forgotten.count;
         forgotten
             .volumes
             .extend(volumes_of(target).cloned().map(|volume| (mark, volume)));
@@ -645,30 +644,6 @@ pub(crate) enum DiskHeld {
     Busy,
     /// What else is on it is not known.
     Unknown(std::io::Error),
-}
-
-/// A claimed device, let go of when dropped unless handed to [`Disk`].
-pub(crate) struct Claimed<'a> {
-    core: &'a Core,
-    device: Arc<Device>,
-    held: bool,
-}
-
-impl Claimed<'_> {
-    fn into_device(mut self) -> Arc<Device> {
-        self.held = false;
-        Arc::clone(&self.device)
-    }
-}
-
-impl Drop for Claimed<'_> {
-    fn drop(&mut self) {
-        if self.held {
-            self.core.device_idle(&self.device);
-            // What is here still is found and read again.
-            self.core.look_at_devices();
-        }
-    }
 }
 
 /// A disk that is being ejected, with every device on it claimed. Nothing on
@@ -871,34 +846,28 @@ impl Core {
         self.synced().lines.look();
     }
 
-    /// Claims a device until dropped or handed to [`Self::hold_disk`].
+    /// Claims a device until dropped or widened by [`Self::hold_disk`].
     pub(crate) fn claim_device(
         &self,
         device: &Arc<Device>,
         activity: SyncDeviceActivity,
-    ) -> Option<Claimed<'_>> {
-        self.synced().claim(device, activity).then(|| Claimed {
+    ) -> Option<Disk<'_>> {
+        self.synced().claim(device, activity).then(|| Disk {
             core: self,
-            device: Arc::clone(device),
-            held: true,
+            name: None,
+            devices: vec![Arc::clone(device)],
         })
     }
 
     /// Claims the disk that the device at `here` is on, to eject it, with
     /// every other device on it. Takes the caller's claim on the device, and
     /// lets go of it with the disk, or here where that cannot be had.
-    pub(crate) fn hold_disk(
-        &self,
-        claimed: Claimed<'_>,
+    pub(crate) fn hold_disk<'a>(
+        &'a self,
+        mut disk: Disk<'a>,
         here: &Here,
-    ) -> Result<Disk<'_>, DiskHeld> {
-        let device = claimed.into_device();
+    ) -> Result<Disk<'a>, DiskHeld> {
         let devices = self.synced();
-        let mut disk = Disk {
-            core: self,
-            name: None,
-            devices: vec![Arc::clone(&device)],
-        };
         let host = devices.run().and_then(|run| run.host.as_ref());
         let host = host.ok_or_else(|| {
             DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported))
@@ -915,7 +884,9 @@ impl Core {
         let volumes = host.volumes();
         for other in devices.all() {
             let there = other.state().here.as_ref().map(|here| here.volume.clone());
-            let Some(there) = there.filter(|there| there.removable && other.id != device.id) else {
+            let Some(there) = there.filter(|there| {
+                there.removable && !disk.devices.iter().any(|held| held.id == other.id)
+            }) else {
                 continue;
             };
             // One that is not listed may be there still: its disk is asked
