@@ -20,7 +20,7 @@ mod recover;
 mod store;
 mod subset;
 
-pub use estimate::{FILE_MS, FileSize, MasterFacts, NominalRatio, Speed, nominal_bytes};
+pub use estimate::{FileSize, MasterFacts, NominalRatio, Speed, nominal_bytes};
 pub use folder::{
     BoundRoot, FolderDriver, FolderRefused, KnownFolder, Overlaps, check_folder, find_folder,
     folders_overlap, root_here,

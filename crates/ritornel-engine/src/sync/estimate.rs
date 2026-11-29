@@ -104,19 +104,23 @@ pub struct Speed {
 
 /// What each file takes besides its bytes: naming it, checking it and
 /// writing down what became of it.
-pub const FILE_MS: u64 = 100;
+const FILE_MS: u64 = 100;
 
 impl Speed {
+    /// How long the device takes to write the bytes and finish each file.
+    pub fn copy_ms(&self, bytes: u64, files: u64) -> u64 {
+        let transfer = u128::from(bytes) * 1000 / u128::from(self.write_bps.max(1));
+        u64::try_from(transfer)
+            .unwrap_or(u64::MAX)
+            .saturating_add(files.saturating_mul(FILE_MS))
+    }
+
     /// How long `bytes` in `files` files take to write, with `encode_ms` of
     /// audio to encode first. Encoding goes on while files are written, so
     /// it is the longer of the two.
     pub(super) fn estimate_ms(&self, bytes: u64, files: u64, encode_ms: u64) -> u64 {
-        let copy = u128::from(bytes) * 1000 / u128::from(self.write_bps.max(1));
-        let copy = u64::try_from(copy)
-            .unwrap_or(u64::MAX)
-            .saturating_add(files.saturating_mul(FILE_MS));
         let encode = encode_ms as f64 / self.encode_rate.max(f64::MIN_POSITIVE);
-        copy.max(encode as u64)
+        self.copy_ms(bytes, files).max(encode as u64)
     }
 }
 
