@@ -2,7 +2,8 @@
 # crate it is built from must allow that: the permissive licences, and
 # MPL-2.0, which asks only that changes to its own files stay open. GPL,
 # LGPL and AGPL are not here, and a crate under one fails `mise run licenses`.
-# AGENTS.md, "Rules".
+# RustSec advisory checks run alongside licences via `deny.advisories.toml`
+# and `apps/desktop/deny.advisories.toml`. AGENTS.md, "Rules".
 [graph]
 all-features = true
 

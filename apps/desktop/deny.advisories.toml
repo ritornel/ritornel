@@ -1,0 +1,18 @@
+# RustSec advisory policy for the desktop workspace. Checked by `mise run licenses`.
+# Every ignored entry below is an unmaintained transitive crate with no safe
+# upgrade; remove it once its upstream dependency moves off it.
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    "RUSTSEC-2026-0192", # gpui-pre and fontdb still parse fonts with ttf-parser.
+    "RUSTSEC-2026-0206", # gpui-pre renders SVGs with usvg, which uses rustybuzz.
+    "RUSTSEC-2026-0370", # ashpd, oo7 and AccessKit still use zbus 5, which depends on zvariant.
+    "RUSTSEC-2026-0371", # zbus 5 and atspi-common depend on zbus_names.
+    "RUSTSEC-2026-0372", # zvariant uses zvariant_derive for its derive macros.
+    "RUSTSEC-2026-0543", # gpui-pre still depends on chrono.
+]
