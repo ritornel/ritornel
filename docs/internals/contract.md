@@ -103,7 +103,9 @@ The hub gives the source three seconds to pause and the destination three second
 
 ### Transport-neutral dispatcher
 
-`Core::dispatch` takes a decoded `Frame` and a `Session` and returns an `Option<Frame>` without knowing anything about sockets. Both the WebSocket transport (`listener.rs`) and the in-memory test transport (`apps/server/src/memory.rs`) run through `Core::receive`, enforcing `MAX_MESSAGE_BYTES` (1 MiB) and full JSON text encoding/decoding (`Frame::encode` / `Frame::decode`). Production clients always connect over HTTP/WebSocket; the in-memory channel is used only by tests.
+`Core::receive` enforces `MAX_MESSAGE_BYTES` (1 MiB) and full JSON text decoding (`Frame::decode`) on every transport—both the WebSocket transport (`listener.rs`) and the in-memory test transport (`apps/server/src/memory.rs`)—handling malformed replies, notifications, and replies to hub calls immediately and returning requests to `Core::dispatch_request`, which answers each `Request` without knowing anything about sockets. Production clients always connect over HTTP/WebSocket; the in-memory channel is used only by tests.
+
+Ordinary requests on a session run one at a time in arrival order among themselves on blocking threads, while outbound replies, pushed events, and outbound pings keep flowing. Once a session has greeted, slow calls (`dispatch::is_slow_call`: `devices.eject`, `devices.forget`, `corrections.lookup`, `server.backup`, `history.export`, `inspect.runtime`, `server.logs`) start only after any earlier ordered call has finished, but later calls may overtake them and two slow calls have no defined ordering between them; clients must await a slow call's reply before sending a call that depends on its effect. Slow calls are bounded per session (`MAX_SESSION_SLOW_CALLS`) and across the server (`MAX_SERVER_SLOW_CALLS`), including calls detached when a session closes; exceeding either limit returns retryable `unavailable` with reason `too_many_calls`.
 
 ## Session and frames
 

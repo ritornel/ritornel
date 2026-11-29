@@ -39,7 +39,7 @@ On `SIGINT`, `SIGTERM`, a polite Windows stop (`taskkill /PID` via the hidden wi
 
 `corrections.lookup` serializes lookups while taking the stores lock only to read the local library or commit the replies. Shutdown interrupts MusicBrainz requests and their pacing wait. A lookup returning after the stores close receives `unavailable`.
 
-Runtime bounds (`apps/server/src/bounds.rs`) keep resource usage bounded: `MAX_CONNECTIONS = 128` concurrent HTTP connections, `MAX_SESSIONS = 64` open WebSocket/in-memory sessions, `HEADER_WAIT = 10s`, `STOP_GRACE = 5s`, `TICKET_LIFE = 10s` for single-use socket tickets, and `HUB_CALL_WAIT = 8s`, the longest a satellite waits for its hub to answer a call, but for `corrections.lookup`, which asks MusicBrainz about each of an album's discs in turn and waits up to `HUB_LOOKUP_WAIT = 600s`.
+Runtime bounds (`apps/server/src/bounds.rs`) keep resource usage bounded: `MAX_CONNECTIONS = 128` concurrent HTTP connections, `MAX_SESSIONS = 64` open WebSocket/in-memory sessions, `MAX_SESSION_SLOW_CALLS = 6` concurrent slow calls per session and `MAX_SERVER_SLOW_CALLS = 32` across the server (including calls detached when a session closes; see ["Transport-neutral dispatcher" in `docs/internals/contract.md`](contract.md#transport-neutral-dispatcher)), `HEADER_WAIT = 10s`, `STOP_GRACE = 5s`, `TICKET_LIFE = 10s` for single-use socket tickets, and `HUB_CALL_WAIT = 8s`, the longest a satellite waits for its hub to answer a call, except `devices.eject` / `devices.forget` (`HUB_DEVICE_WAIT = 90s`) and `corrections.lookup`, which asks MusicBrainz about each of an album's discs in turn and waits up to `HUB_LOOKUP_WAIT = 600s`.
 
 ### Server name
 

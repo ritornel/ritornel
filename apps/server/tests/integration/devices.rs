@@ -19,8 +19,8 @@ use ritornel_client::contract::{
     ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
     SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceBasis,
-    SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery, SyncDeviceDetail,
-    SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceNotSent, SyncDeviceOnConnect,
+    SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery,
+    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceNotSent, SyncDeviceOnConnect,
     SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams,
     SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup,
     SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow,
@@ -2994,6 +2994,144 @@ async fn a_device_that_is_found_as_its_disk_is_ejected_waits_until_that_is_over(
         }
         rig.machine.plug(&rig.scratch.0.join("PLAYER"), "1234-ABCD");
         rig.ready(sibling).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn other_devices_and_events_are_read_on_the_same_session_while_one_ejects() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        rig.client.subscribe(&[Topic::Devices]).await.unwrap();
+        let (player_id, _) = plugged(&rig).await;
+        rig.ready(player_id).await;
+        let (folder_id, _) = rig.folder("car").await;
+        rig.ready(folder_id).await;
+        // Drain setup events so the one we observe below comes from ejecting.
+        let mut events = rig.client.take_events();
+        while events.try_recv().is_ok() {}
+
+        rig.machine.slow.store(true, Ordering::SeqCst);
+        let eject = command(player_id);
+        let ejected = rig.client.call::<DevicesEject>(&eject);
+        let meanwhile = async {
+            set_soon(&rig.machine.ejecting).await;
+            // On the exact same session, another device, the ejecting device
+            // itself, the list, and the pushed state event all arrive while
+            // eject is still waiting on the OS.
+            let other = rig.get(folder_id).await;
+            assert_eq!(other.device.device_id, folder_id);
+            assert!(other.device.connection.attached);
+
+            let self_read = rig.get(player_id).await;
+            assert_eq!(self_read.device.activity, SyncDeviceActivity::Ejecting);
+
+            let listed = rig.client.call::<DevicesList>(&NoParams {}).await.unwrap();
+            assert_eq!(listed.devices.len(), 2);
+
+            loop {
+                let Some(event) = events.recv().await else {
+                    panic!("event stream closed before eject state event");
+                };
+                if let Event::Devices(event) = event
+                    && event.device_id == player_id
+                    && event.changed.contains(&SyncDeviceChange::State)
+                {
+                    break;
+                }
+            }
+            rig.machine.slow.store(false, Ordering::SeqCst);
+        };
+        let (done, ()) = tokio::join!(ejected, meanwhile);
+        done.unwrap();
+
+        assert!(!rig.get(player_id).await.device.connection.attached);
+        assert!(rig.get(folder_id).await.device.connection.attached);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn other_devices_are_read_through_a_satellite_while_one_ejects() {
+    use ritornel_client::contract::methods::{LinkInvite, LinkJoin};
+    use ritornel_client::contract::{LinkInviteParams, LinkJoinParams};
+
+    bounded(async {
+        let rig = Rig::new().await;
+        let (player_id, _) = plugged(&rig).await;
+        rig.ready(player_id).await;
+        let (folder_id, _) = rig.folder("car").await;
+        rig.ready(folder_id).await;
+
+        let desk = Server::start(
+            HeldDir::take(rig.scratch.0.join("desk-data")).unwrap(),
+            Listen::on_port(0),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .await
+        .unwrap();
+        let mut desk_client = owner(&desk).await;
+        let invite = rig
+            .client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![rig.server().endpoint().to_string()],
+                role: Some(TokenRole::Personal),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .link;
+        desk_client
+            .call::<LinkJoin>(&LinkJoinParams {
+                idempotency_key: key(),
+                link: invite,
+            })
+            .await
+            .unwrap();
+        desk_client.subscribe(&[Topic::Devices]).await.unwrap();
+        let mut events = desk_client.take_events();
+        while events.try_recv().is_ok() {}
+
+        rig.machine.slow.store(true, Ordering::SeqCst);
+        let eject = command(player_id);
+        let ejected = desk_client.call::<DevicesEject>(&eject);
+        let meanwhile = async {
+            set_soon(&rig.machine.ejecting).await;
+            let other = desk_client
+                .call::<DevicesGet>(&SyncDeviceParams {
+                    device_id: folder_id,
+                })
+                .await
+                .unwrap();
+            assert_eq!(other.device.device_id, folder_id);
+            assert!(other.device.connection.attached);
+
+            let self_read = desk_client
+                .call::<DevicesGet>(&SyncDeviceParams {
+                    device_id: player_id,
+                })
+                .await
+                .unwrap();
+            assert_eq!(self_read.device.activity, SyncDeviceActivity::Ejecting);
+
+            loop {
+                let Some(event) = events.recv().await else {
+                    panic!("satellite event stream closed before eject state event");
+                };
+                if let Event::Devices(event) = event
+                    && event.device_id == player_id
+                    && event.changed.contains(&SyncDeviceChange::State)
+                {
+                    break;
+                }
+            }
+            rig.machine.slow.store(false, Ordering::SeqCst);
+        };
+        let (done, ()) = tokio::join!(ejected, meanwhile);
+        done.unwrap();
+
+        desk.stop().await.unwrap();
     })
     .await;
 }

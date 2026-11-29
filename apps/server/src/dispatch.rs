@@ -15,27 +15,27 @@ use ritornel_contract::methods::{
     self, AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, CorrectionsAnswer,
     CorrectionsAnswers, CorrectionsConfirm, CorrectionsDecline, CorrectionsDiscs, CorrectionsGet,
     CorrectionsKeepApart, CorrectionsList, CorrectionsLookup, CorrectionsPreview,
-    CorrectionsSummaryCall, CorrectionsUndo, EventsSubscribe, EventsUnsubscribe, HistoryAlbum,
-    HistoryAlbums, HistoryArtist, HistoryArtists, HistoryExport, HistoryOnThisDay, HistoryRebuild,
-    HistoryRecent, HistorySetZones, HistoryStreamCall, HistoryTrack, HistoryZones, IdentityDryRun,
-    IdentityReview, ImportsApply, ImportsDryRun, ImportsGet, ImportsList, ImportsStage,
-    ImportsUndo, InspectConflicts, InspectDbCall, InspectEntity, InspectPlay, InspectRuntime,
-    InspectTable, JobsCancel, JobsGet, JobsList, LastfmReportCall, LastfmSetScrobbling,
-    LastfmSignInFinish, LastfmSignInStart, LastfmSignOut, LastfmStatusCall, LastfmSync,
-    LibraryCreate, LibraryRevisions, LibrarySearch, LibrarySetSettings, LibrarySetWatching,
-    LibrarySettingsCall, LibraryStats, LinkConfirm, LinkCopiesCall, LinkInvite, LinkJoin,
-    LinkListen, LinkPing, LinkRenew, LinkRotate, LinkStatusCall, LinkTracksCall, LinkUnlink,
-    ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, Method,
-    PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
-    PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove,
-    QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup, ServerHello, ServerLogsCall,
-    ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, SourcesList,
-    SourcesTracks, TracksGet,
+    CorrectionsSummaryCall, CorrectionsUndo, DevicesEject, DevicesForget, EventsSubscribe,
+    EventsUnsubscribe, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryExport,
+    HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetZones, HistoryStreamCall,
+    HistoryTrack, HistoryZones, IdentityDryRun, IdentityReview, ImportsApply, ImportsDryRun,
+    ImportsGet, ImportsList, ImportsStage, ImportsUndo, InspectConflicts, InspectDbCall,
+    InspectEntity, InspectPlay, InspectRuntime, InspectTable, JobsCancel, JobsGet, JobsList,
+    LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart, LastfmSignOut,
+    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryRevisions, LibrarySearch,
+    LibrarySetSettings, LibrarySetWatching, LibrarySettingsCall, LibraryStats, LinkConfirm,
+    LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing, LinkRenew, LinkRotate,
+    LinkStatusCall, LinkTracksCall, LinkUnlink, ListClose, ListLocate, ListOpen, ListSectionsCall,
+    ListWindowCall, MediaTokenCall, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay,
+    PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear,
+    QueueMove, QueueRemove, QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup,
+    ServerHello, ServerLogsCall, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
+    SourcesAdd, SourcesList, SourcesTracks, TracksGet,
 };
 use ritornel_contract::{
     ART_SIZES, CONTRACT_VERSION, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams, Id,
     LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT,
-    Permission, PublicDescriptor, Receipt, ReceiptStatus, Response, RpcError, ServerInfo,
+    Permission, PublicDescriptor, Receipt, ReceiptStatus, Request, Response, RpcError, ServerInfo,
     ServerRole, ServersEvent, Versions, capability, descriptor_proof, hex,
 };
 use ritornel_engine::{
@@ -122,12 +122,31 @@ impl std::fmt::Display for LogText<'_> {
 pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
 /// What became of a frame a transport handed over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Received {
-    /// It was read, and whatever answers it is queued.
-    Taken,
-    /// It was over the limit and was not read. The transport closes.
+    /// A request to answer on a blocking thread with [`Core::dispatch_request`].
+    Request(Request),
+    /// Handled already: a reply to a hub call, a notification, or a
+    /// malformed frame whose error response was queued.
+    Handled,
+    /// Over the limit and not read. The transport closes.
     Refused,
+}
+
+/// Whether a call may run beside a session's ordered calls once the session
+/// has greeted: calls that wait on a device, the disk or the network and would
+/// otherwise stall other screens or playback on the same socket.
+pub(crate) fn is_slow_call(method: &str) -> bool {
+    matches!(
+        method,
+        DevicesEject::NAME
+            | DevicesForget::NAME
+            | CorrectionsLookup::NAME
+            | ServerBackup::NAME
+            | HistoryExport::NAME
+            | InspectRuntime::NAME
+            | ServerLogsCall::NAME
+    )
 }
 
 /// The databases a running server has open.
@@ -215,6 +234,9 @@ pub(crate) struct Core {
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     bounds: Bounds,
+    /// Server-wide bound on concurrent slow calls across all sessions,
+    /// including calls detached after a session closes.
+    slow_calls: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<Sessions>,
     /// What wakes the worker that runs jobs.
     jobs: crate::jobs::Wake,
@@ -413,6 +435,9 @@ impl Core {
             clock,
             entropy,
             bounds,
+            slow_calls: Arc::new(tokio::sync::Semaphore::new(
+                crate::bounds::MAX_SERVER_SLOW_CALLS,
+            )),
             server_id: identity.server_id,
             started_at_ms,
             started_at: std::time::Instant::now(),
@@ -1058,13 +1083,22 @@ impl Core {
         self.stores.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes one frame as text from a session's transport, and queues what
-    /// answers it on the session.
+    /// Server-wide semaphore bounding concurrent slow calls across all
+    /// sessions, including calls detached when a session closes.
+    pub(crate) fn slow_calls(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.slow_calls
+    }
+
+    /// Takes one frame as text from a session's transport.
     ///
     /// A frame over [`MAX_MESSAGE_BYTES`] is not read at all, and the
     /// transport must close. The limit is checked here, before anything is
     /// decoded, so that it holds on every transport. The socket also sets
     /// it on its own codec, so an oversized message is never buffered.
+    ///
+    /// Malformed frames, notifications and replies to hub calls are handled
+    /// immediately; requests are returned to be answered on a blocking thread
+    /// with [`Self::dispatch_request`].
     pub(crate) fn receive(&self, session: &Session, text: &str) -> Received {
         if text.len() > MAX_MESSAGE_BYTES {
             debug!(
@@ -1074,34 +1108,43 @@ impl Core {
             );
             return Received::Refused;
         }
-        let answer = match Frame::decode(text) {
-            Ok(frame) => self.dispatch(session, frame),
-            Err(malformed) => Some(Frame::Response(malformed.into_response())),
-        };
-        if let Some(answer) = answer {
-            session.reply(answer);
+        match Frame::decode(text) {
+            Ok(Frame::Request(request)) => Received::Request(request),
+            Ok(Frame::Response(response)) => {
+                session.answered(response);
+                Received::Handled
+            }
+            Ok(Frame::Notification(_)) => Received::Handled,
+            Err(malformed) => {
+                session.reply(Frame::Response(malformed.into_response()));
+                Received::Handled
+            }
         }
-        Received::Taken
+    }
+
+    /// Answers one decoded request on a blocking thread and returns its
+    /// response frame.
+    pub(crate) fn dispatch_request(&self, session: &Session, request: Request) -> Frame {
+        let outcome = self.call(session, &request.method, request.params);
+        if let Err(failed) = &outcome
+            && failed.kind() == ErrorCode::Internal
+        {
+            error!(session = session.id(), error = %failed.message, "a call failed");
+        }
+        Frame::Response(Response {
+            id: Some(request.id),
+            outcome,
+        })
     }
 
     /// Answers one decoded frame from a session.
     ///
     /// It may read the disk and the database and so may wait. A transport
     /// runs it where waiting is allowed, never on an async worker.
+    #[cfg(test)]
     pub(crate) fn dispatch(&self, session: &Session, frame: Frame) -> Option<Frame> {
         match frame {
-            Frame::Request(request) => {
-                let outcome = self.call(session, &request.method, request.params);
-                if let Err(failed) = &outcome
-                    && failed.kind() == ErrorCode::Internal
-                {
-                    error!(session = session.id(), error = %failed.message, "a call failed");
-                }
-                Some(Frame::Response(Response {
-                    id: Some(request.id),
-                    outcome,
-                }))
-            }
+            Frame::Request(request) => Some(self.dispatch_request(session, request)),
             Frame::Response(response) => {
                 session.answered(response);
                 None
@@ -3453,10 +3496,10 @@ mod tests {
         session.reply(marker());
         assert_eq!(now(session.next()), Some(marker()));
 
-        assert_eq!(
-            core.receive(&session, &frame(MAX_MESSAGE_BYTES)),
-            Received::Taken
-        );
+        let Received::Request(request) = core.receive(&session, &frame(MAX_MESSAGE_BYTES)) else {
+            panic!("a frame at the limit was accepted as a request");
+        };
+        session.reply(core.dispatch_request(&session, request));
         let Some(Frame::Response(response)) = now(session.next()) else {
             panic!("an answer was queued");
         };
