@@ -2786,12 +2786,12 @@ fn every_word_listed_in_the_contracts_guide_is_one_this_client_has() {
     // until it has text.
     let guide = include_str!("../../../../docs/internals/contract.md");
     let table = guide
-        .split("| Word | Where | Said of |")
-        .nth(1)
-        .and_then(|rest| rest.split("\n\n").next())
-        .unwrap_or_default();
+        .lines()
+        .skip_while(|line| *line != "| Word | Where | Said of |")
+        .skip(1)
+        .take_while(|line| !line.is_empty());
     let mut found = 0;
-    for line in table.lines().filter(|line| line.starts_with("| `")) {
+    for line in table.filter(|line| line.starts_with("| `")) {
         let mut cells = line.trim_matches('|').split('|');
         let words: Vec<&str> = cells
             .next()
