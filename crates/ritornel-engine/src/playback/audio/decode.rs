@@ -110,14 +110,14 @@ pub struct GainTags {
 impl GainTag {
     /// This pair, or `other` if this has no gain: a gain and its peak are
     /// measured together, so they are not taken from two tags.
-    fn or(self, other: Self) -> Self {
+    pub(crate) fn or(self, other: Self) -> Self {
         if self.gain_db.is_some() { self } else { other }
     }
 }
 
 impl GainTags {
     /// These tags, and `other`'s where these have none.
-    fn or(self, other: Self) -> Self {
+    pub(crate) fn or(self, other: Self) -> Self {
         Self {
             track: self.track.or(other.track),
             album: self.album.or(other.album),
@@ -154,7 +154,7 @@ impl GainTags {
 }
 
 /// A ReplayGain value as taggers write it: "-6.02 dB", "+3.1", "0.988".
-fn gain_number(text: &str) -> Option<f32> {
+pub(crate) fn gain_number(text: &str) -> Option<f32> {
     let text = text.trim();
     let text = text
         .strip_suffix("dB")

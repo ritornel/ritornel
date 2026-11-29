@@ -1,6 +1,7 @@
-//! The two raw PCM command lines share sample packing and process lifetime.
+//! The raw PCM command lines share sample packing and process lifetime.
 
 use super::PcmSpec;
+use super::quantise::Quantiser;
 use super::{Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, publish, staged};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 pub struct LameEncoder;
 #[derive(Debug)]
 pub struct OpusEncoder;
+#[derive(Debug)]
+pub struct FlacEncoder;
 
 impl Encoder for LameEncoder {
     fn probe(&self) -> io::Result<Option<EncoderId>> {
@@ -43,8 +46,12 @@ impl Encoder for LameEncoder {
         let args = lame_args(pcm.spec(profile.dsp)?, mode)?;
         encode(
             Command::new("lame").args(args),
-            pcm,
-            profile,
+            from_stdin,
+            Feed {
+                pcm,
+                profile,
+                samples: Quantiser::wide(),
+            },
             output,
             cancel,
         )
@@ -116,12 +123,87 @@ impl Encoder for OpusEncoder {
         let args = opus_args(pcm.spec(profile.dsp)?, profile, serial)?;
         encode(
             Command::new("opusenc").args(args),
-            pcm,
-            profile,
+            from_stdin,
+            Feed {
+                pcm,
+                profile,
+                samples: Quantiser::wide(),
+            },
             output,
             cancel,
         )
     }
+}
+
+impl Encoder for FlacEncoder {
+    fn probe(&self) -> io::Result<Option<EncoderId>> {
+        probe("flac")
+    }
+    fn supports(&self, profile: Profile) -> bool {
+        matches!(profile.target, Target::Flac {}) && profile.validate().is_ok()
+    }
+    fn encode(
+        &self,
+        pcm: Pcm,
+        profile: Profile,
+        _key: blake3::Hash,
+        output: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        if !self.supports(profile) {
+            return Err(io::Error::other("expected FLAC profile"));
+        }
+        let width = pcm.width(profile.dsp);
+        let samples = if pcm.loses(profile.dsp, width) {
+            Quantiser::dithered(width, pcm.seed)
+        } else {
+            Quantiser::exact(width)
+        };
+        let args = flac_args(pcm.spec(profile.dsp)?, width)?;
+        encode(
+            Command::new("flac").args(args),
+            |command, stage| {
+                command.arg("--output-name").arg(stage).arg("-");
+            },
+            Feed {
+                pcm,
+                profile,
+                samples,
+            },
+            output,
+            cancel,
+        )
+    }
+}
+
+fn flac_args(spec: PcmSpec, width: u16) -> io::Result<Vec<String>> {
+    if !matches!(spec.channels, 1..=8) {
+        return Err(io::Error::other("FLAC requires one to eight channels"));
+    }
+    Ok(vec![
+        "--totally-silent".into(),
+        // The stage is there already.
+        "--force".into(),
+        "--force-raw-format".into(),
+        "--endian=little".into(),
+        "--sign=signed".into(),
+        format!("--channels={}", spec.channels),
+        format!("--bps={width}"),
+        format!("--sample-rate={}", spec.rate),
+        "-8".into(),
+    ])
+}
+
+/// What an encoder is fed.
+pub(super) struct Feed {
+    pub(super) pcm: Pcm,
+    pub(super) profile: Profile,
+    pub(super) samples: Quantiser,
+}
+
+/// Reads standard input and writes the file named last.
+pub(super) fn from_stdin(command: &mut Command, stage: &Path) {
+    command.arg("-").arg(stage);
 }
 
 fn opus_args(spec: PcmSpec, profile: Profile, serial: u32) -> io::Result<Vec<String>> {
@@ -167,6 +249,8 @@ fn opus_args(spec: PcmSpec, profile: Profile, serial: u32) -> io::Result<Vec<Str
 fn version(family: &'static str, banner: &str) -> io::Result<EncoderId> {
     let mut words = banner.split_whitespace();
     let value = match family {
+        // flac 1.5.0
+        "flac" if words.next() == Some("flac") => words.next(),
         "lame" if words.next() == Some("LAME") => words.skip_while(|w| *w != "version").nth(1),
         "opusenc" if words.next() == Some("opusenc") => {
             // opusenc from opus-tools 0.2 (using libopus 1.5.2)
@@ -248,17 +332,21 @@ fn wait(child: &mut Child, check: impl Fn() -> io::Result<()>) -> io::Result<Exi
 
 pub(super) fn encode(
     cmd: &mut Command,
-    pcm: Pcm,
-    profile: Profile,
+    files: impl FnOnce(&mut Command, &Path),
+    feed: Feed,
     output: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     check_cancel(cancel)?;
+    let Feed {
+        pcm,
+        profile,
+        mut samples,
+    } = feed;
     let stage = staged(output)?;
     let mut stderr = tempfile::tempfile()?;
+    files(cmd, &std::path::absolute(stage.path())?);
     let mut child = cmd
-        .arg("-")
-        .arg(std::path::absolute(stage.path())?)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?)
@@ -278,17 +366,8 @@ pub(super) fn encode(
             })
         });
         let mut bytes = Vec::new();
-        let sent = pcm.stream(profile.dsp, cancel, &mut |samples| {
-            bytes.clear();
-            for sample in samples {
-                // The raw integer input saturates at full scale, including
-                // overshoot from resampling a source with no headroom.
-                let value = (sample * 8_388_608.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                let [a, b, c, _] = value.to_le_bytes();
-                bytes.extend_from_slice(&[a, b, c]);
-            }
+        let sent = pcm.stream(profile.dsp, cancel, &mut |block| {
+            samples.pack(block, &mut bytes);
             input.write_all(&bytes)
         });
         drop(input);
@@ -316,7 +395,7 @@ pub(super) fn encode(
     }
     sent?;
     status?;
-    if stage.as_file().metadata()?.len() == 0 {
+    if std::fs::metadata(stage.path())?.len() == 0 {
         return Err(io::Error::other("encoder produced no audio"));
     }
     publish(stage, output, cancel)
@@ -405,6 +484,31 @@ mod tests {
         assert_eq!(mp3_rate(96_000).unwrap(), 48_000);
         assert_eq!(mp3_rate(44_100).unwrap(), 44_100);
         assert!(mp3_rate(7999).is_err());
+        assert_eq!(
+            flac_args(spec, 16).unwrap(),
+            [
+                "--totally-silent",
+                "--force",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--channels=2",
+                "--bps=16",
+                "--sample-rate=44100",
+                "-8"
+            ]
+        );
+        assert!(
+            flac_args(
+                PcmSpec {
+                    channels: 9,
+                    ..spec
+                },
+                16
+            )
+            .is_err()
+        );
+        assert!(!FlacEncoder.supports(mp3()));
         assert!(!LameEncoder.supports(opus()));
         assert!(!OpusEncoder.supports(mp3()));
         assert!(
@@ -432,6 +536,8 @@ mod tests {
                 .version,
             "0.2/1.5.2"
         );
+        assert_eq!(version("flac", "flac 1.5.0").unwrap().version, "1.5.0");
+        assert!(version("flac", "flac: not").is_err());
         assert!(version("lame", "unknown").is_err());
         assert!(version("opusenc", "opusenc opus-tools 0.2").is_err());
     }
@@ -444,7 +550,21 @@ mod tests {
             c.arg("--invalid-test-harness-option");
             c
         }] {
-            assert!(encode(&mut command, pcm(), mp3(), &output, &AtomicBool::new(false)).is_err());
+            let feed = Feed {
+                pcm: pcm(),
+                profile: mp3(),
+                samples: Quantiser::wide(),
+            };
+            assert!(
+                encode(
+                    &mut command,
+                    from_stdin,
+                    feed,
+                    &output,
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+            );
             assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         }
     }

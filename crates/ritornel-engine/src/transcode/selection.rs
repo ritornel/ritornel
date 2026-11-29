@@ -1,48 +1,77 @@
 //! Decide before opening a decoder. A pass-through uses the selected master
 //! file directly, so its gapless metadata and compressed audio stay intact.
 
-use super::{Profile, Target};
+use super::{Codec, Profile, Target};
+use ritornel_contract::transcode::TranscodeBlocked;
 use ritornel_domain::selection::{Candidate, preference};
+
+/// A copy and how its audio is stored, as the scan read it.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceCopy<'a> {
+    pub candidate: &'a Candidate,
+    pub codec: &'a str,
+    /// The container as the reader names it, where it is known.
+    pub container: Option<&'a str>,
+}
+
+impl SourceCopy<'_> {
+    /// How the tag writer knows the file: its codec, in the container the
+    /// writer takes it in. `None` for any other, which is only ever decoded.
+    fn taggable(&self) -> Option<Codec> {
+        match (self.codec, self.container?) {
+            ("mp3", "mp3") => Some(Codec::Mp3),
+            ("opus", "ogg") => Some(Codec::Opus),
+            ("flac", "flac") => Some(Codec::Flac),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SourceChoice<'a> {
-    PassThrough(&'a Candidate),
+    PassThrough(&'a Candidate, Codec),
     Encode(&'a Candidate),
-    Blocked,
+    Blocked(TranscodeBlocked),
 }
 
-/// Candidates carry their scanned codec alongside the playback quality rank.
-/// An accepted lossy copy is usable even when a better lossy copy has the
-/// wrong codec. FLAC pass-through requires an actual FLAC master.
+/// A lossless master is encoded, or sent as it is where the profile is FLAC
+/// and the master is within its ceilings. With none, a lossy master is sent
+/// as it is where `accepts` takes its codec: lossy audio is never encoded
+/// again, so otherwise the track is blocked.
 pub fn choose_source<'a>(
-    copies: &'a [(Candidate, &str)],
+    copies: &[SourceCopy<'a>],
     profile: Profile,
-    accepts: impl Fn(&str) -> bool,
-    allow_lossy_encode: bool,
+    accepts: impl Fn(Codec) -> bool,
 ) -> std::io::Result<SourceChoice<'a>> {
     profile.validate()?;
-    let available = copies.iter().filter(|(c, _)| !c.missing);
-    let best = |a: &&(Candidate, &str), b: &&(Candidate, &str)| preference(&a.0, &b.0);
-    let Some((first, _)) = available.clone().min_by(best) else {
-        return Ok(SourceChoice::Blocked);
-    };
-    if first.lossless {
-        if matches!(profile.target, Target::Flac {}) {
-            return Ok(available
-                .filter(|(c, codec)| c.lossless && *codec == "flac")
+    let best = |a: &&SourceCopy<'a>, b: &&SourceCopy<'a>| preference(a.candidate, b.candidate);
+    let available = || copies.iter().filter(|c| !c.candidate.missing);
+    if available().next().is_none() {
+        return Ok(SourceChoice::Blocked(TranscodeBlocked::NoSource));
+    }
+    let lossless = || available().filter(|c| c.candidate.lossless);
+    if let Some(first) = lossless().min_by(best) {
+        // A FLAC copy is preferred for FLAC: another is encoded to it only
+        // where there is none.
+        if matches!(profile.target, Target::Flac {})
+            && let Some(flac) = lossless()
+                .filter(|c| c.taggable() == Some(Codec::Flac))
                 .min_by(best)
-                .map_or(SourceChoice::Blocked, |(c, _)| SourceChoice::PassThrough(c)));
+        {
+            let c = flac.candidate;
+            return Ok(if profile.dsp.lowers(c.sample_rate_hz, c.bit_depth) {
+                SourceChoice::Encode(c)
+            } else {
+                SourceChoice::PassThrough(c, Codec::Flac)
+            });
         }
-        return Ok(SourceChoice::Encode(first));
+        return Ok(SourceChoice::Encode(first.candidate));
     }
-    if let Some((accepted, _)) = available.filter(|(_, codec)| accepts(codec)).min_by(best) {
-        return Ok(SourceChoice::PassThrough(accepted));
-    }
-    Ok(
-        if allow_lossy_encode && !matches!(profile.target, Target::Flac {}) {
-            SourceChoice::Encode(first)
-        } else {
-            SourceChoice::Blocked
-        },
-    )
+    let accepted = available()
+        .filter_map(|c| Some((c, c.taggable().filter(|codec| accepts(*codec))?)))
+        .min_by(|(a, _), (b, _)| best(a, b));
+    Ok(match accepted {
+        Some((c, codec)) => SourceChoice::PassThrough(c.candidate, codec),
+        None => SourceChoice::Blocked(TranscodeBlocked::NoFormat),
+    })
 }

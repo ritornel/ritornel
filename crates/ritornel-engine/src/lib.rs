@@ -77,6 +77,7 @@ mod proposal_store;
 mod proposal_tests;
 mod ratings;
 mod record_health;
+mod replay_gain;
 mod resolve_store;
 mod scan;
 mod scan_store;
@@ -90,6 +91,8 @@ mod service_session;
 mod sqlite;
 mod stats;
 mod stream_import;
+#[cfg(test)]
+mod sync_schema_tests;
 #[cfg(test)]
 mod testing;
 mod timekeeping;

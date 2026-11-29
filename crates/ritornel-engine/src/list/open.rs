@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{FILTER_VERSION, Id, ListKind, Predicate, Query, Section, Shelf, SortKey};
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{ListError, View, discography, fold};
+use super::{ListError, View, discography, fold, narrow};
 use crate::Error;
 
 /// A query, checked against what its kind of list takes.
@@ -23,6 +23,8 @@ pub(super) struct Plan {
     appears: bool,
     /// Whether it is only songs on no record ([`Predicate::NoRecord`]).
     no_record: bool,
+    /// What else every row must satisfy.
+    narrow: Vec<Predicate>,
 }
 
 /// What a filter's conditions come to, gathered from its tree.
@@ -31,6 +33,7 @@ struct Conditions {
     artist: Option<Id>,
     appears: bool,
     no_record: bool,
+    narrow: Vec<Predicate>,
 }
 
 impl Conditions {
@@ -59,6 +62,16 @@ impl Conditions {
                 for each in of {
                     self.gather(kind, each)?;
                 }
+            }
+            Predicate::RatedAtLeast { .. }
+            | Predicate::AddedWithin { .. }
+            | Predicate::PlayedWithin { .. }
+            | Predicate::OfKind { .. }
+            | Predicate::Artists { .. }
+            | Predicate::Albums { .. }
+            | Predicate::Tracks { .. } => {
+                narrow::check(predicate)?;
+                self.narrow.push(predicate.clone());
             }
         }
         Ok(())
@@ -109,6 +122,7 @@ impl Plan {
             artist: conditions.artist,
             appears: conditions.appears,
             no_record: conditions.no_record,
+            narrow: conditions.narrow,
         })
     }
 }
@@ -122,11 +136,15 @@ pub(super) fn resolve(connection: &Connection, plan: &Plan, now_ms: i64) -> Resu
     let (ids, sections) = match plan.kind {
         ListKind::Artists => artists(connection, plan)?,
         ListKind::Albums => albums(connection, plan, now_ms)?,
-        ListKind::Songs => songs(connection, plan)?,
+        ListKind::Songs => songs(connection, plan, now_ms)?,
     };
+    let narrowed = |by: fn(&Predicate) -> bool| plan.narrow.iter().any(by);
     Ok(View {
         kind: plan.kind,
         sort: plan.sort,
+        by_plays: plan.sort == SortKey::Plays
+            || narrowed(|p| matches!(p, Predicate::PlayedWithin { .. })),
+        by_ratings: narrowed(|p| matches!(p, Predicate::RatedAtLeast { .. })),
         revision,
         ids,
         sections,
@@ -569,20 +587,12 @@ fn albums(
         }
         None => releases(connection, None)?,
     };
-    let mut tiles: Vec<Tile> = tiles(&releases)
-        .into_iter()
-        .filter(|tile| {
-            let Some(release) = releases.get(tile.shown) else {
-                return false;
-            };
-            (release.by_artist || appears_in.contains(&release.group))
-                && plan.text.as_ref().is_none_or(|needle| {
-                    fold::matches(&release.title, needle) || fold::matches(&release.credit, needle)
-                })
-        })
-        .collect();
-    let shown = |tile: &Tile| releases.get(tile.shown);
-    let added = if plan.sort == SortKey::Added {
+    let wants_added = plan.sort == SortKey::Added
+        || plan
+            .narrow
+            .iter()
+            .any(|p| matches!(p, Predicate::AddedWithin { .. }));
+    let added = if wants_added {
         added(connection)?
     } else {
         HashMap::new()
@@ -598,6 +608,62 @@ fn albums(
             };
             let entry = group_added.entry(key).or_insert(*at);
             *entry = (*entry).min(*at);
+        }
+    }
+    // The releases each tile stands for.
+    let mut stands_for: HashMap<i64, Vec<i64>> = HashMap::new();
+    if !plan.narrow.is_empty() || plan.sort == SortKey::Plays {
+        for release in &releases {
+            let key = if release.expanded {
+                -release.id
+            } else {
+                release.group
+            };
+            stands_for.entry(key).or_default().push(release.id);
+        }
+    }
+    let released_as = |key: i64| stands_for.get(&key).map_or(&[][..], Vec::as_slice);
+    let narrow = plan
+        .narrow
+        .iter()
+        .map(|predicate| narrow::Records::of(connection, predicate, now_ms))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tiles: Vec<Tile> = tiles(&releases)
+        .into_iter()
+        .filter(|tile| {
+            let Some(release) = releases.get(tile.shown) else {
+                return false;
+            };
+            (release.by_artist || appears_in.contains(&release.group))
+                && plan.text.as_ref().is_none_or(|needle| {
+                    fold::matches(&release.title, needle) || fold::matches(&release.credit, needle)
+                })
+                && narrow.iter().all(|one| {
+                    one.holds(&narrow::Record {
+                        group: release.group,
+                        shown: release.id,
+                        releases: released_as(tile.key),
+                        kind: release.primary.as_deref(),
+                        added: group_added.get(&tile.key).copied(),
+                    })
+                })
+        })
+        .collect();
+    let shown = |tile: &Tile| releases.get(tile.shown);
+    // A recording on two versions of a record is played once.
+    let mut played: HashMap<i64, u64> = HashMap::new();
+    if plan.sort == SortKey::Plays {
+        let plays = narrow::plays(connection)?;
+        let on = narrow::played_on(connection, &plays)?;
+        for tile in &tiles {
+            let recordings: HashSet<i64> = released_as(tile.key)
+                .iter()
+                .filter_map(|release| on.get(release))
+                .flatten()
+                .copied()
+                .collect();
+            let count = recordings.iter().filter_map(|one| plays.get(one)).sum();
+            played.insert(tile.key, count);
         }
     }
     // The shelf of each record, for a discography.
@@ -620,6 +686,10 @@ fn albums(
             }),
             SortKey::Title => by_name(&ra.title_key, &rb.title_key)
                 .then_with(|| by_name(&ra.artist_key, &rb.artist_key)),
+            SortKey::Plays => played
+                .get(&b.key)
+                .cmp(&played.get(&a.key))
+                .then_with(|| by_artist(ra, a.year, rb, b.year)),
             SortKey::Year => {
                 newest_first(a.year, b.year).then_with(|| by_artist(ra, a.year, rb, b.year))
             }
@@ -633,6 +703,7 @@ fn albums(
         order.then(a.key.cmp(&b.key))
     });
     let sections = match plan.sort {
+        SortKey::Plays => Vec::new(),
         SortKey::Discography => {
             let mut sections = sections(&tiles, |tile| shelf(tile).label().to_owned());
             for section in &mut sections {
@@ -772,7 +843,11 @@ fn matching(connection: &Connection, needle: &str) -> Result<HashSet<i64>, Error
 /// was about twice as quick as reading every one.
 const LOOK_UP_AT_MOST: usize = 200_000;
 
-fn songs(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>), Error> {
+fn songs(
+    connection: &Connection,
+    plan: &Plan,
+    now_ms: i64,
+) -> Result<(Vec<i64>, Vec<Section>), Error> {
     let artist = match plan.artist {
         Some(artist) => match artist_key(connection, artist)? {
             Some(key) => Some(key),
@@ -780,10 +855,16 @@ fn songs(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>
         },
         None => None,
     };
-    let matched = match &plan.text {
+    let mut matched = match &plan.text {
         Some(needle) => Some(matching(connection, needle)?),
         None => None,
     };
+    if let Some(narrowed) = narrow::songs_of(connection, &plan.narrow, now_ms)? {
+        matched = Some(match matched {
+            Some(text) => &text & &narrowed,
+            None => narrowed,
+        });
+    }
     let all = concat!(
         "SELECT ta.id, ta.release_id, rc.canonical_id, ta.display_title,
                       ta.display_disc_number, ta.display_track_number,
@@ -906,6 +987,16 @@ fn songs(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>
     };
     let year_of = |release: &Release| release.first_year.or(release.year);
     match plan.sort {
+        SortKey::Plays => {
+            let plays = narrow::plays(connection)?;
+            songs.sort_by(|a, b| {
+                plays
+                    .get(&b.recording)
+                    .cmp(&plays.get(&a.recording))
+                    .then_with(|| by_name(&a.title_key, &b.title_key))
+                    .then(a.id.cmp(&b.id))
+            });
+        }
         SortKey::Album => songs.sort_by(|a, b| {
             let order = match (album_of(a), album_of(b)) {
                 (Some(ra), Some(rb)) => by_artist(ra, year_of(ra), rb, year_of(rb))
@@ -922,6 +1013,7 @@ fn songs(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Section>
         _ => songs.sort_by(|a, b| by_name(&a.title_key, &b.title_key).then(a.id.cmp(&b.id))),
     }
     let sections = match plan.sort {
+        SortKey::Plays => Vec::new(),
         SortKey::Album => sections(&songs, |song| {
             album_of(song)
                 .map_or('#', |release| fold::letter(&release.artist_key))

@@ -455,6 +455,16 @@ impl LibraryStore {
     /// every file bound to it, or to an appearance merged into it, that is
     /// in one of that server's roots and was found by the last scan.
     pub(crate) fn copies(&self, appearance: Id, server: Id) -> Result<Vec<Copy>, Error> {
+        let ranked = self.ranked_copies(appearance, server)?;
+        Ok(ranked.into_iter().map(|(_, copy)| copy).collect())
+    }
+
+    /// [`copies`](Self::copies), each with what it is ranked by.
+    pub(crate) fn ranked_copies(
+        &self,
+        appearance: Id,
+        server: Id,
+    ) -> Result<Vec<(Candidate, Copy)>, Error> {
         let found: Vec<(Candidate, Copy)> = self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT si.id, si.public_id, sr.revision_no, aa.id, aa.public_id, aa.lossless,
@@ -531,7 +541,7 @@ impl LibraryStore {
                 found
                     .iter()
                     .find(|(candidate, _)| candidate.source_item == chosen.source_item)
-                    .map(|(_, copy)| copy.clone())
+                    .cloned()
             })
             .collect())
     }

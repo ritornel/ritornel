@@ -506,6 +506,7 @@ async fn a_write_tells_each_view_and_each_subscriber_once_for_what_was_not_yet_r
             | Event::Playback(_)
             | Event::Progress(_)
             | Event::Players
+            | Event::Devices(_)
             | Event::Queue(_) => {}
         }
     }

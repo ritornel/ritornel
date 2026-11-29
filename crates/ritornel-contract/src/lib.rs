@@ -58,7 +58,10 @@ pub mod local;
 mod media;
 pub mod methods;
 pub mod transcode;
-pub use transcode::{JobStarted, TranscodeParams, TranscodePruneParams};
+pub use transcode::{
+    JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome, TranscodeParams,
+    TranscodePruneParams,
+};
 mod pages;
 mod permissions;
 mod platform;
@@ -70,6 +73,7 @@ mod rating;
 mod search;
 mod server;
 mod settings;
+mod sync_device;
 mod ticket;
 #[cfg(test)]
 mod typescript;
@@ -145,8 +149,8 @@ pub use link::{
 pub use list::{
     AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, FILTER_VERSION, Filter, Format, GoneRow,
     ListClosed, ListKind, ListLocateParams, ListLocated, ListOpenParams, ListOpened, ListSections,
-    ListSupport, ListWindow, ListWindowParams, Predicate, PredicateName, Quality, Query, Replaces,
-    Row, Section, Shelf, SongRow, Sort, SortKey, TrackCopy, ViewParams, Window,
+    ListSupport, ListWindow, ListWindowParams, MAX_FILTER_IDS, Predicate, PredicateName, Quality,
+    Query, Replaces, Row, Section, Shelf, SongRow, Sort, SortKey, TrackCopy, ViewParams, Window,
 };
 pub use media::{ART_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{METHODS, Method, MethodInfo, MethodKind, MethodVisitor, visit_methods};
@@ -178,6 +182,7 @@ pub use settings::{
     LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, ServerSettings,
     ServerSettingsSet, SetBy, SetLibrarySettingsParams, SetServerSettingsParams, Setting,
 };
+pub use sync_device::*;
 pub use ticket::{SocketTicket, TICKET_PARAM};
 
 /// The version of the contract these types are.
@@ -187,7 +192,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// one contract. A server refuses a client whose number is not its own,
 /// and a satellite refuses a hub of another ("Session and frames" in
 /// docs/internals/contract.md).
-pub const CONTRACT_VERSION: u32 = 10;
+pub const CONTRACT_VERSION: u32 = 11;
 
 /// The capability flags a server may list in its descriptor.
 pub mod capability {
@@ -217,6 +222,11 @@ pub mod capability {
     /// audio output has none, and refuses those calls as `unsupported`
     /// ("Audio pipeline" in docs/internals/playback.md).
     pub const PLAYBACK: &str = "playback";
+
+    /// The server syncs portable players and folders: the `devices.*` calls
+    /// and the `devices` topic. A server without it refuses those calls as
+    /// `unsupported`.
+    pub const DEVICES: &str = "devices";
 
     /// The server can ask MusicBrainz about the library:
     /// `corrections.lookup`. A server built without the catalogue refuses
@@ -256,9 +266,6 @@ pub mod route {
 
     /// An encoded audio derivative, addressed by key and read with a link session.
     pub const CACHE_DERIVATIVE: &str = "/v1/cache/derivative";
-
-    /// A packaged artifact, addressed by key and read with a link session.
-    pub const CACHE_PACKAGED: &str = "/v1/cache/packaged";
 
     /// Whether the server is up: a [`Health`]. It needs a credential.
     pub const HEALTH: &str = "/v1/health";

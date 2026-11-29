@@ -1,0 +1,573 @@
+//! The traits a device family implements, and what it and the core hand each
+//! other through them. See "Devices" in docs/internals/plugins.md.
+//!
+//! A [`DeviceDriver`] is one family: it recognises a volume and opens a
+//! [`DeviceSession`] on it. A session reads the device and, when it is
+//! allowed to, writes to it, one verb at a time. The core does everything
+//! else: which device this is, what belongs on it, what is sent and in what
+//! order, and every record of it. A session keeps nothing, so nothing it
+//! says can disagree with what the core recorded.
+//!
+//! No verb exposes how the device is reached. A file is named by an
+//! [`ObjectKey`]: a path under the storage root on a mounted volume, or the
+//! persistent ID a device gives an object where it has one. The same verbs
+//! serve both.
+//!
+//! What a session destroys it is shown first. [`DeviceSession::put`] and
+//! [`DeviceSession::delete`] take the [`Signature`] of the object that may
+//! go, and a session that finds anything else there refuses with
+//! [`DeviceError::Conflict`] and changes nothing. A new object is published
+//! whole or not at all, and only when what arrived has the digest declared.
+//! Every write carries an [`Authority`], which a session checks against the
+//! inventory it took itself.
+//!
+//! The traits are not stable until a family reached over MTP has used them.
+
+// Tests may unwrap and index. Everything else is held to the workspace's
+// lints, which CI denies.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+use std::fmt;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+/// Bytes in the first and last part of a file that its sampled hash covers.
+pub const SAMPLE_BYTES: u64 = 1 << 20;
+
+/// A BLAKE3 digest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Digest(pub [u8; 32]);
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// An ID the core made: a root, an inventory, a run. A family compares it
+/// and never reads anything into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Token(pub [u8; 16]);
+
+/// What identifies one object on a device, for as long as it is there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ObjectKey {
+    /// A path under the storage root, its parts separated by `/`. It is
+    /// relative, and has no `.` or `..` part.
+    Path(String),
+    /// The ID a device gives an object and keeps for it.
+    Persistent(u128),
+}
+
+impl ObjectKey {
+    /// The key of the object at `path`. `None` when that is not a path
+    /// under a root: an absolute one, or one that has an empty, `.` or `..`
+    /// part, or a backslash, which Windows reads as a separator.
+    pub fn path(path: impl Into<String>) -> Option<Self> {
+        let path = path.into();
+        let safe = !path.contains(['\\', '\0'])
+            && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+        safe.then_some(Self::Path(path))
+    }
+}
+
+/// What a file is recognised by before it is destroyed: its length, and the
+/// digest of its first and last mebibyte, or of all of it where it is no
+/// longer than both. It guards against accident, not against a file altered
+/// only in its middle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signature {
+    /// Its length in bytes.
+    pub bytes: u64,
+    /// The BLAKE3 digest of its two ends, with no byte counted twice.
+    pub sampled: Digest,
+}
+
+/// What an object must be once it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    /// Its length and the digest of its ends.
+    pub signature: Signature,
+    /// The BLAKE3 digest of all of it.
+    pub digest: Digest,
+}
+
+/// One object as an inventory or a look at it found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    /// What identifies it.
+    pub key: ObjectKey,
+    /// Where it is, under the storage root: what its key is, on a mounted
+    /// volume.
+    pub path: String,
+    /// Its length in bytes.
+    pub bytes: u64,
+    /// When it was last modified, as the device says. It is recorded and
+    /// never compared: FAT keeps local time.
+    pub modified_ms: Option<i64>,
+}
+
+/// A volume, as the system described it when it appeared. A family is
+/// handed one that is mounted and never mounts anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// Where it is mounted.
+    pub root: PathBuf,
+    /// What it is known again by.
+    pub identity: VolumeIdentity,
+    /// The filesystem, as the system names it.
+    pub filesystem: Option<String>,
+    /// Whether it can be taken away.
+    pub removable: bool,
+}
+
+/// What a volume is known again by, wherever it is mounted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct VolumeIdentity {
+    /// The filesystem's own serial.
+    pub serial: Option<String>,
+    /// Its size in bytes.
+    pub bytes: Option<u64>,
+    /// The partition's ID.
+    pub partition: Option<String>,
+}
+
+/// What a family can do and what its devices play. The core plans from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Description {
+    /// The family's name, such as `folder` or `rockbox`.
+    pub family: &'static str,
+    /// The key of the picture its devices are drawn with.
+    pub icon: &'static str,
+    /// The codecs its devices play, such as `mp3`, `opus` and `flac`.
+    pub plays: Vec<&'static str>,
+    /// The sizes of picture it offers, by longest side in pixels.
+    pub cover_px: Vec<u32>,
+    /// Whether its devices keep a log of what they played.
+    pub logs_plays: bool,
+    /// The longest path under the storage root, in UTF-8 bytes.
+    pub max_path_bytes: Option<usize>,
+    /// How fast it writes before that is measured, in bytes a second.
+    pub write_bps: u64,
+}
+
+/// What a probe found. The device's own words are kept whole beside what the
+/// family reads in them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// The model, where the device says.
+    pub model: Option<String>,
+    /// The firmware and its version.
+    pub firmware: Option<String>,
+    /// How it is connected, as a word, such as `disk_mode`.
+    pub mode: Option<String>,
+    /// Whether it logs what it plays.
+    pub logging: Logging,
+    /// The device's clock, and the host's at the same moment, in Unix
+    /// milliseconds.
+    pub clock: Option<ClockPair>,
+    /// Anything else a person should know, each a word, such as
+    /// `database_manual`.
+    pub notes: Vec<String>,
+    /// What was read, verbatim: a name and its text.
+    pub raw: Vec<(String, String)>,
+}
+
+/// Whether a device logs what it plays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Logging {
+    /// It does.
+    On,
+    /// It does not: what is played now is lost.
+    Off,
+    /// It does not say.
+    #[default]
+    Unknown,
+}
+
+/// Two clocks read at the same moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockPair {
+    /// The device's, in Unix milliseconds.
+    pub device_ms: i64,
+    /// The host's, in Unix milliseconds.
+    pub host_ms: i64,
+}
+
+/// A device's storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Storage {
+    /// Its size in bytes.
+    pub total_bytes: u64,
+    /// What is free.
+    pub free_bytes: u64,
+    /// What a file's length is rounded up to.
+    pub cluster_bytes: u64,
+}
+
+/// What an inventory walks, and the ID the core gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryScope {
+    /// The inventory's ID, which an [`Authority`] then names.
+    pub inventory: Token,
+    /// The folder walked, under the storage root.
+    pub music_root: String,
+}
+
+/// One page of an inventory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InventoryPage {
+    /// The objects found.
+    pub objects: Vec<Object>,
+    /// What the next page is asked for with. `None` when the walk is
+    /// complete.
+    pub next: Option<u64>,
+}
+
+/// One log a device keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayLog {
+    /// Its name on the device.
+    pub name: String,
+    /// Its length in bytes now.
+    pub bytes: u64,
+}
+
+/// What lets a write happen: the inventory the core committed, taken in this
+/// session, for this root and this epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Authority {
+    /// The inventory. A session refuses one it did not complete itself.
+    pub inventory: Token,
+    /// The root ID the device's marker names, or is about to on its first
+    /// sync.
+    pub root: Token,
+    /// The epoch of the device's storage.
+    pub epoch: u64,
+    /// The bytes that must stay free.
+    pub reserve_bytes: u64,
+}
+
+/// A new object to publish.
+pub struct Put<'a> {
+    /// Where it goes, under the storage root.
+    pub path: &'a str,
+    /// What must be there once it is written.
+    pub expected: Expected,
+    /// The object it takes the place of. `None` publishes only where
+    /// nothing is.
+    pub replaces: Option<Replaces<'a>>,
+    /// Its bytes.
+    pub reader: &'a mut dyn Read,
+}
+
+impl fmt::Debug for Put<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Put")
+            .field("path", &self.path)
+            .field("expected", &self.expected)
+            .field("replaces", &self.replaces)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The object a [`Put`] takes the place of.
+#[derive(Debug, Clone, Copy)]
+pub struct Replaces<'a> {
+    /// What identifies it.
+    pub key: &'a ObjectKey,
+    /// What it must be, checked before it is destroyed.
+    pub signature: Signature,
+    /// Whether it goes before the new one is written, which is done only
+    /// when there is no room for both.
+    pub delete_first: bool,
+}
+
+/// The small files a session writes for the core itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    /// `.ritornel/root.json`: which target, epoch and run the storage holds.
+    Root,
+}
+
+impl Marker {
+    /// Where it is, under the storage root.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Root => ".ritornel/root.json",
+        }
+    }
+}
+
+/// What a session asks while it works, and what it says of how far it is.
+pub trait Progress {
+    /// Whether to give up what is under way.
+    fn cancelled(&self) -> bool;
+    /// How many bytes of the object have been written.
+    fn written(&self, bytes: u64);
+}
+
+/// How a verb failed.
+#[derive(Debug)]
+pub enum DeviceError {
+    /// The device is gone.
+    Detached,
+    /// The object named is not there.
+    NotFound,
+    /// What is there is not what may be destroyed, or something is where
+    /// nothing should be. Nothing was changed. It holds what was found,
+    /// where it could be read.
+    Conflict(Option<Signature>),
+    /// The write would take the bytes held in reserve, or there is no room.
+    NoSpace,
+    /// The inventory is not this session's, or the root or epoch is not the
+    /// device's.
+    NotAuthorised,
+    /// What arrived, or what was written, is not what was declared. Nothing
+    /// was published.
+    DigestMismatch,
+    /// The caller gave up.
+    Cancelled,
+    /// This family does not do it.
+    Unsupported,
+    /// The device is in use.
+    Busy,
+    /// The system failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Detached => f.write_str("the device is gone"),
+            Self::NotFound => f.write_str("the object is not on the device"),
+            Self::Conflict(_) => f.write_str("what is on the device is not what was recorded"),
+            Self::NoSpace => f.write_str("there is no room on the device"),
+            Self::NotAuthorised => {
+                f.write_str("the write does not stand on this session's inventory")
+            }
+            Self::DigestMismatch => f.write_str("what was written is not what was declared"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Unsupported => f.write_str("this kind of device does not do it"),
+            Self::Busy => f.write_str("the device is in use"),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for DeviceError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::NoSpace,
+            io::ErrorKind::ResourceBusy => Self::Busy,
+            _ => Self::Io(error),
+        }
+    }
+}
+
+/// What a verb returns.
+pub type Result<T> = std::result::Result<T, DeviceError>;
+
+/// One family of devices.
+pub trait DeviceDriver: Send + Sync {
+    /// What it can do and what its devices play.
+    fn description(&self) -> Description;
+
+    /// Whether the volume is one of its devices. It reads a little and
+    /// writes nothing, and a volume it cannot read is not one.
+    fn recognises(&self, volume: &Volume) -> bool;
+
+    /// Opens a session. It writes nothing.
+    fn open(&self, volume: &Volume) -> Result<Box<dyn DeviceSession>>;
+}
+
+/// One device, held open. Its verbs run one at a time.
+///
+/// The reads change nothing on the device. Each write is checked against its
+/// [`Authority`] before anything else, and one that fails leaves the object
+/// it was about as it was, or, for a replace that deletes first, gone.
+pub trait DeviceSession: Send {
+    /// What the device says it is.
+    fn probe(&mut self) -> Result<Probe>;
+
+    /// One page of every object under the music root, from the start when
+    /// `cursor` is `None`. Once the last page is read the inventory is
+    /// complete and can authorise writes, until the next is begun.
+    fn inventory(&mut self, scope: &InventoryScope, cursor: Option<u64>) -> Result<InventoryPage>;
+
+    /// Each object asked for, in order, or `None` where it is not there. It
+    /// asks the device itself, apart from any inventory.
+    fn stat(&mut self, keys: &[ObjectKey]) -> Result<Vec<Option<Object>>>;
+
+    /// Up to `len` bytes of an object from `offset`. Fewer at its end.
+    fn read_range(&mut self, key: &ObjectKey, offset: u64, len: usize) -> Result<Vec<u8>>;
+
+    /// What an object is recognised by before it is destroyed.
+    fn signature(&mut self, key: &ObjectKey) -> Result<Signature>;
+
+    /// The logs the device keeps of what it played.
+    fn play_logs(&mut self) -> Result<Vec<PlayLog>>;
+
+    /// Up to `len` bytes of a log from `offset`, verbatim. A log is never
+    /// written, moved or cleared.
+    fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>>;
+
+    /// How much room there is.
+    fn storage(&mut self) -> Result<Storage>;
+
+    /// The marker's text, or `None` where there is none.
+    fn read_marker(&mut self, marker: Marker) -> Result<Option<String>>;
+
+    /// Writes an object whole and looks at it again, or publishes nothing.
+    fn put(
+        &mut self,
+        authority: &Authority,
+        put: Put<'_>,
+        progress: &dyn Progress,
+    ) -> Result<Object>;
+
+    /// Deletes an object that is what `signature` says.
+    fn delete(
+        &mut self,
+        authority: &Authority,
+        key: &ObjectKey,
+        signature: Signature,
+    ) -> Result<()>;
+
+    /// Writes a marker whole, in place of the one that is there.
+    fn write_marker(&mut self, authority: &Authority, marker: Marker, text: &str) -> Result<()>;
+
+    /// Clears what an earlier run left half written.
+    fn clear_partial(&mut self, authority: &Authority) -> Result<()>;
+
+    /// Waits until what was written is on the device.
+    fn flush(&mut self) -> Result<()>;
+
+    /// Ends the session, and with [`Close::Eject`] returns only when the
+    /// device is safe to unplug.
+    fn close(self: Box<Self>, how: Close) -> Result<()>;
+}
+
+/// How a session ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Close {
+    /// The device stays.
+    Keep,
+    /// The device is ejected.
+    Eject,
+}
+
+/// The file at `path`, under `root`, as long as it names one inside it. The
+/// path is only put together: the caller still refuses to follow a link.
+pub fn under(root: &Path, path: &str) -> Option<PathBuf> {
+    match ObjectKey::path(path)? {
+        ObjectKey::Path(path) => Some(
+            path.split('/')
+                .fold(root.to_owned(), |at, part| at.join(part)),
+        ),
+        ObjectKey::Persistent(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_stays_under_its_root() {
+        for path in [
+            "Music/Moss Arcade/01 Paper Kites.mp3",
+            "a",
+            ".ritornel/root.json",
+        ] {
+            assert_eq!(
+                ObjectKey::path(path),
+                Some(ObjectKey::Path(path.to_owned()))
+            );
+        }
+        for path in [
+            "", "/a", "a/", "a//b", "../a", "a/../b", "a/./b", "a\\b", "a\0b",
+        ] {
+            assert_eq!(ObjectKey::path(path), None, "{path:?}");
+            assert_eq!(under(Path::new("/volume"), path), None, "{path:?}");
+        }
+        assert_eq!(
+            under(Path::new("volume"), "Music/a.mp3"),
+            Some(Path::new("volume").join("Music").join("a.mp3"))
+        );
+    }
+
+    #[test]
+    fn a_system_failure_a_verb_names_is_that_one() {
+        let of = |kind: io::ErrorKind| DeviceError::from(io::Error::from(kind));
+        assert!(matches!(of(io::ErrorKind::NotFound), DeviceError::NotFound));
+        assert!(matches!(
+            of(io::ErrorKind::StorageFull),
+            DeviceError::NoSpace
+        ));
+        assert!(matches!(of(io::ErrorKind::ResourceBusy), DeviceError::Busy));
+        assert!(matches!(
+            of(io::ErrorKind::PermissionDenied),
+            DeviceError::Io(_)
+        ));
+    }
+
+    /// A family and the core meet through these alone, so they are usable
+    /// as trait objects.
+    struct Nothing;
+
+    impl DeviceDriver for Nothing {
+        fn description(&self) -> Description {
+            Description {
+                family: "nothing",
+                icon: "player.other",
+                plays: vec!["mp3"],
+                cover_px: vec![300, 500],
+                logs_plays: false,
+                max_path_bytes: Some(250),
+                write_bps: 5_000_000,
+            }
+        }
+        fn recognises(&self, _: &Volume) -> bool {
+            false
+        }
+        fn open(&self, _: &Volume) -> Result<Box<dyn DeviceSession>> {
+            Err(DeviceError::Detached)
+        }
+    }
+
+    #[test]
+    fn a_family_is_a_trait_object() {
+        let family: Box<dyn DeviceDriver> = Box::new(Nothing);
+        let volume = Volume {
+            root: PathBuf::from("volume"),
+            identity: VolumeIdentity::default(),
+            filesystem: None,
+            removable: true,
+        };
+        assert!(!family.recognises(&volume));
+        let Err(error) = family.open(&volume) else {
+            panic!("nothing opens");
+        };
+        assert_eq!(error.to_string(), "the device is gone");
+        assert_eq!(family.description().family, "nothing");
+    }
+}

@@ -1,5 +1,4 @@
 use super::*;
-use ritornel_domain::selection::Candidate;
 
 pub(super) fn pcm() -> Pcm {
     Pcm::open(
@@ -61,14 +60,41 @@ fn canonical_profiles_resolve_defaults_and_reject_unknown_or_invalid_settings() 
         max_rate_hz: Some(48000),
         ..Dsp::default()
     };
-    assert!(
-        Profile {
-            target: Target::Flac {},
-            dsp
-        }
-        .validate()
-        .is_err()
+    let flac = |dsp| Profile {
+        target: Target::Flac {},
+        dsp,
+    };
+    flac(dsp).validate().unwrap();
+    assert_eq!(
+        flac(Dsp {
+            max_bits: Some(16),
+            ..dsp
+        })
+        .canonical_json()
+        .unwrap(),
+        r#"{"target":{"codec":"flac"},"dsp":{"replay_gain":"off","max_rate_hz":48000,"max_bits":16}}"#
     );
+    for refused in [
+        // A player applies the gain it reads in the tags.
+        flac(Dsp {
+            replay_gain: ReplayGain::Track,
+            ..dsp
+        }),
+        flac(Dsp {
+            max_bits: Some(20),
+            ..dsp
+        }),
+        // A lossy format has no bits a sample.
+        Profile {
+            dsp: Dsp {
+                max_bits: Some(16),
+                ..dsp
+            },
+            ..mp3()
+        },
+    ] {
+        assert!(refused.validate().is_err(), "{refused:?}");
+    }
     assert!(
         Dsp {
             max_rate_hz: Some(0),
@@ -196,39 +222,170 @@ fn baked_keys_use_the_selected_gain_tags_even_for_identical_audio() {
 
 #[test]
 fn source_policy_uses_the_best_eligible_master() {
+    use ritornel_contract::transcode::TranscodeBlocked::{NoFormat, NoSource};
+    use ritornel_domain::selection::Candidate;
     let copy = |asset, lossless, missing| Candidate {
         asset,
         source_item: asset,
         lossless,
         sample_rate_hz: 44100,
-        bit_depth: None,
+        bit_depth: lossless.then_some(16),
         bitrate_kbps: None,
         missing,
     };
-    let copies = [
-        (copy(1, false, false), "mp3"),
-        (copy(2, false, false), "aac"),
-        (copy(3, true, false), "alac"),
-        (copy(4, true, false), "flac"),
-        (copy(0, true, true), "flac"),
+    let hi_res = Candidate {
+        sample_rate_hz: 96_000,
+        bit_depth: Some(24),
+        ..copy(5, true, false)
+    };
+    let candidates = [
+        copy(1, false, false),
+        copy(2, false, false),
+        copy(3, true, false),
+        copy(4, true, false),
+        copy(0, true, true),
+        hi_res,
     ];
-    let choose = |count, p, accepted, allow| {
-        choose_source(&copies[..count], p, |codec| codec == accepted, allow).unwrap()
+    let stored = [
+        ("mp3", "mp3"),
+        ("aac", "isomp4"),
+        ("alac", "isomp4"),
+        ("flac", "flac"),
+        ("flac", "flac"),
+        ("flac", "flac"),
+    ];
+    let of = |which: &[usize]| -> Vec<SourceCopy<'_>> {
+        which
+            .iter()
+            .map(|at| SourceCopy {
+                candidate: &candidates[*at],
+                codec: stored[*at].0,
+                container: Some(stored[*at].1),
+            })
+            .collect()
+    };
+    let choose = |which: &[usize], p| choose_source(&of(which), p, |_| true).unwrap();
+    let flac = profile(Target::Flac {});
+    let cd = Profile {
+        dsp: Dsp {
+            max_rate_hz: Some(44_100),
+            max_bits: Some(16),
+            ..Dsp::default()
+        },
+        ..flac
     };
     let invalid = profile(Target::Mp3 { mode: Mp3::Cbr(17) });
-    assert!(choose_source(&copies, invalid, |_| true, true).is_err());
+    assert!(choose_source(&of(&[0]), invalid, |_| true).is_err());
     use SourceChoice::*;
-    assert_eq!(choose(0, mp3(), "mp3", true), Blocked);
-    assert_eq!(choose(5, mp3(), "mp3", true), Encode(&copies[2].0));
+    assert_eq!(choose(&[], mp3()), Blocked(NoSource));
+    assert_eq!(choose(&[4], mp3()), Blocked(NoSource));
+    assert_eq!(choose(&[0, 1, 2, 3, 4], mp3()), Encode(&candidates[2]));
     assert_eq!(
-        choose(5, profile(Target::Flac {}), "flac", false),
-        PassThrough(&copies[3].0)
+        choose(&[0, 1, 2, 3, 4], flac),
+        PassThrough(&candidates[3], Codec::Flac)
     );
-    assert_eq!(choose(3, profile(Target::Flac {}), "flac", true), Blocked);
-    assert_eq!(choose(2, mp3(), "aac", true), PassThrough(&copies[1].0));
-    assert_eq!(choose(2, opus(), "opus", false), Blocked);
-    assert_eq!(choose(2, opus(), "opus", true), Encode(&copies[0].0));
-    assert_eq!(choose(2, profile(Target::Flac {}), "flac", true), Blocked);
+    // Lossless in another format is made FLAC where no copy is.
+    assert_eq!(choose(&[0, 1, 2], flac), Encode(&candidates[2]));
+    // Only what is above a ceiling is brought down.
+    assert_eq!(choose(&[5], flac), PassThrough(&candidates[5], Codec::Flac));
+    assert_eq!(choose(&[5, 3], cd), Encode(&candidates[5]));
+    assert_eq!(choose(&[3], cd), PassThrough(&candidates[3], Codec::Flac));
+    // Lossy is sent as it is, whatever the profile encodes to, or not at all.
+    for p in [mp3(), opus(), flac] {
+        assert_eq!(choose(&[0, 1], p), PassThrough(&candidates[0], Codec::Mp3));
+        assert_eq!(choose(&[1], p), Blocked(NoFormat));
+    }
+    let opus_only = choose_source(&of(&[0, 1]), mp3(), |codec| codec == Codec::Opus).unwrap();
+    assert_eq!(opus_only, Blocked(NoFormat));
+    // The tag writer knows a codec in one container.
+    for container in [Some("mkv"), None] {
+        let elsewhere = SourceCopy {
+            candidate: &candidates[0],
+            codec: "opus",
+            container,
+        };
+        assert_eq!(
+            choose_source(&[elsewhere], opus(), |_| true).unwrap(),
+            Blocked(NoFormat)
+        );
+    }
+}
+
+#[test]
+fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
+    if FlacEncoder.probe().unwrap().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("master.wav");
+    std::fs::write(&master, crate::testing::hi_res_wav(88_200, 4_410)).unwrap();
+    let cd = Profile {
+        target: Target::Flac {},
+        dsp: Dsp {
+            max_rate_hz: Some(44_100),
+            max_bits: Some(16),
+            ..Dsp::default()
+        },
+    };
+    let encode = |name: &str, seed: &[u8]| {
+        let path = dir.path().join(name);
+        let pcm = Pcm::open(&master, None).unwrap().known_as(
+            AudioAsset {
+                scheme: 1,
+                hash: blake3::hash(seed),
+            },
+            GainTags::default(),
+        );
+        FlacEncoder
+            .encode(
+                pcm,
+                cd,
+                blake3::hash(b"key"),
+                &path,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        path
+    };
+    let one = encode("one.flac", b"a");
+    let read = |path: &Path| std::fs::read(path).unwrap();
+    assert_eq!(read(&one), read(&encode("again.flac", b"a")));
+    assert_ne!(read(&one), read(&encode("other.flac", b"b")));
+    let payload = crate::media::read_file(dir.path(), "one.flac", 0, 0, Vec::new());
+    let audio = payload.audio.unwrap();
+    assert_eq!(payload.error, None);
+    assert_eq!(payload.container.as_deref(), Some("flac"));
+    assert_eq!(
+        (audio.sample_rate, audio.bits, audio.channels),
+        (Some(44_100), Some(16), Some(2))
+    );
+    assert_eq!(audio.duration_ms, 50);
+
+    // A master the format holds whole loses nothing on the way.
+    let exact = dir.path().join("exact.flac");
+    let wav = dir.path().join("cd.wav");
+    std::fs::write(&wav, crate::testing::cd_wav(5, 8)).unwrap();
+    FlacEncoder
+        .encode(
+            Pcm::open(&wav, None).unwrap(),
+            cd,
+            blake3::hash(b"key"),
+            &exact,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let samples = |path: &Path| {
+        let mut all = Vec::new();
+        Pcm::open(path, None)
+            .unwrap()
+            .stream(Dsp::default(), &AtomicBool::new(false), &mut |block| {
+                all.extend_from_slice(block);
+                Ok(())
+            })
+            .unwrap();
+        all
+    };
+    assert_eq!(samples(&wav), samples(&exact));
 }
 
 #[test]

@@ -1,7 +1,8 @@
-//! Two layers of immutable audio files. Publication, access and eviction
-//! share a lock. File I/O runs outside SQLite transactions.
+//! Immutable encodes, and the scratch files of tagged copies that are made
+//! for one transfer and not kept. Publication, access and eviction share a
+//! lock. File I/O runs outside SQLite transactions.
 
-use super::{AudioAsset, Codec, EncoderId, GainTags, Package, PackageSource, Profile, Target};
+use super::{AudioAsset, Codec, EncoderId, GainTags, Profile, Target};
 use crate::{Error, Id, ServerStore};
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::HashSet;
@@ -37,72 +38,39 @@ impl Derivative<'_> {
         let codec = match self.profile.target {
             Target::Mp3 { .. } => Codec::Mp3,
             Target::Opus { .. } => Codec::Opus,
-            Target::Flac {} => {
-                return Err(Error::Invalid("FLAC pass-through uses the master directly"));
-            }
+            Target::Flac {} => Codec::Flac,
         };
         let key = self
             .encoder
             .derivative_key(self.asset, self.profile, self.gain_tags)
             .map_err(Error::Io)?;
-        Ok(Object {
-            key,
-            layer: Layer::Derivative,
-            codec,
-            source: None,
-            master_scheme: None,
-        })
+        Ok(Object { key, codec })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Layer {
-    Derivative,
-    Packaged,
-}
-impl Layer {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Derivative => "derivative",
-            Self::Packaged => "packaged",
-        }
-    }
-    fn directory(self) -> &'static str {
-        match self {
-            Self::Derivative => "transcodes",
-            Self::Packaged => "packaged",
-        }
-    }
-}
+/// What a scratch folder of an encode under way is called by.
+const ATTEMPT: &str = "transcode-";
+
+/// What a scratch folder of a tagged copy is called by.
+const SCRATCH: &str = "transfer-";
+
+/// The folder the encodes are in.
+const ENCODES: &str = "transcodes";
+
+/// The folder tagged copies were once kept in. Its index is gone, and it is
+/// removed when the cache opens, until it is.
+const RETIRED: &str = "packaged";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Object {
     pub(super) key: blake3::Hash,
-    layer: Layer,
     pub(super) codec: Codec,
-    source: Option<blake3::Hash>,
-    master_scheme: Option<u32>,
 }
 
 impl Object {
-    pub(super) fn package(
-        key: blake3::Hash,
-        codec: Codec,
-        source: blake3::Hash,
-        master_scheme: Option<u32>,
-    ) -> Self {
-        Self {
-            key,
-            layer: Layer::Packaged,
-            codec,
-            source: Some(source),
-            master_scheme,
-        }
-    }
-
     fn path(self, root: &Path) -> PathBuf {
         let key = self.key.to_hex();
-        root.join(self.layer.directory())
+        root.join(ENCODES)
             .join(key.as_str().get(..2).unwrap_or_default())
             .join(format!("{key}.{}", self.codec.extension()))
     }
@@ -126,9 +94,6 @@ impl CacheEntry {
     pub fn codec(&self) -> Codec {
         self.object.codec
     }
-    pub fn is_derivative(&self) -> bool {
-        self.object.layer == Layer::Derivative
-    }
 }
 
 #[derive(Debug)]
@@ -147,17 +112,22 @@ impl TranscodeCache {
     /// by a crash, including a restored index with absent files.
     pub fn open(store: &ServerStore, root: &Path, boot_id: Id, budget: u64) -> Result<Self, Error> {
         ensure_directory(root)?;
-        for name in ["tmp", "transcodes", "packaged"] {
+        for name in ["tmp", ENCODES] {
             ensure_directory(&root.join(name))?;
+        }
+        // What is left of it holds nothing the library cannot make again,
+        // and a server that could not remove it all starts without it.
+        let retired = root.join(RETIRED);
+        if fs::symlink_metadata(&retired).is_ok_and(|found| found.is_dir()) {
+            let _ = fs::remove_dir_all(&retired);
         }
         for entry in fs::read_dir(root.join("tmp")).map_err(Error::Io)? {
             let entry = entry.map_err(Error::Io)?;
             if entry.file_type().map_err(Error::Io)?.is_dir()
                 && entry.path().extension().is_some_and(|ext| ext == "part")
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("transcode-")
+                && [ATTEMPT, SCRATCH]
+                    .iter()
+                    .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix))
             {
                 fs::remove_dir_all(entry.path()).map_err(Error::Io)?;
             }
@@ -177,7 +147,7 @@ impl TranscodeCache {
         })?;
         let rows = store.read(|db| {
             let mut stmt =
-                db.prepare("SELECT id,cache_key,layer,codec,size_bytes FROM transcode_entry")?;
+                db.prepare("SELECT id,cache_key,codec,size_bytes FROM transcode_entry")?;
             Ok(stmt
                 .query_map([], IndexedFile::read)?
                 .collect::<Result<Vec<_>, _>>()?)
@@ -198,21 +168,19 @@ impl TranscodeCache {
             }
             Ok(())
         })?;
-        // Only descend into the two cache-owned trees, never through a link.
-        for layer in [Layer::Derivative, Layer::Packaged] {
-            for bucket in fs::read_dir(root.join(layer.directory())).map_err(Error::Io)? {
-                let bucket = bucket.map_err(Error::Io)?;
-                if !bucket.file_type().map_err(Error::Io)?.is_dir() {
-                    continue;
-                }
-                for entry in fs::read_dir(bucket.path()).map_err(Error::Io)? {
-                    let entry = entry.map_err(Error::Io)?;
-                    if entry.file_type().map_err(Error::Io)?.is_file()
-                        && is_object_path(&entry.path())
-                        && !kept.contains(&entry.path())
-                    {
-                        fs::remove_file(entry.path()).map_err(Error::Io)?;
-                    }
+        // Only descend into the cache-owned tree, never through a link.
+        for bucket in fs::read_dir(root.join(ENCODES)).map_err(Error::Io)? {
+            let bucket = bucket.map_err(Error::Io)?;
+            if !bucket.file_type().map_err(Error::Io)?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(bucket.path()).map_err(Error::Io)? {
+                let entry = entry.map_err(Error::Io)?;
+                if entry.file_type().map_err(Error::Io)?.is_file()
+                    && is_object_path(&entry.path())
+                    && !kept.contains(&entry.path())
+                {
+                    fs::remove_file(entry.path()).map_err(Error::Io)?;
                 }
             }
         }
@@ -235,27 +203,6 @@ impl TranscodeCache {
         })
     }
 
-    pub fn package(
-        &self,
-        store: &ServerStore,
-        source: PackageSource<'_>,
-        package: &Package<'_>,
-        pin: Pin,
-    ) -> Result<CacheEntry, Error> {
-        if let PackageSource::Derivative(entry) = source
-            && !entry.is_derivative()
-        {
-            return Err(Error::Invalid(
-                "a packaged file cannot be a derivative source",
-            ));
-        }
-        let object = package.object(source).map_err(Error::Io)?;
-        let cancel = AtomicBool::new(false);
-        self.ensure(store, object, pin, &cancel, |path| {
-            package.write(source, path, &cancel)
-        })
-    }
-
     pub(super) fn ensure(
         &self,
         store: &ServerStore,
@@ -273,7 +220,7 @@ impl TranscodeCache {
         // The encoder may make its own scratch files. Keep the entire
         // attempt in a private directory swept as a unit on restart.
         let attempt = tempfile::Builder::new()
-            .prefix("transcode-")
+            .prefix(ATTEMPT)
             .suffix(".part")
             .tempdir_in(self.root.join("tmp"))
             .map_err(Error::Io)?;
@@ -309,15 +256,12 @@ impl TranscodeCache {
             let key = object.key.to_hex().to_string();
             tx.execute(
                 "INSERT INTO transcode_entry
-                 (cache_key, layer, codec, source_key, master_scheme, size_bytes,
-                  file_hash, sampled_hash, created_at_ms, last_used_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                 (cache_key, codec, size_bytes, file_hash, sampled_hash,
+                  created_at_ms, last_used_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 params![
                     key,
-                    object.layer.name(),
                     object.codec.extension(),
-                    object.source.map(|hash| hash.to_hex().to_string()),
-                    object.master_scheme,
                     sql_size,
                     file_hash.as_bytes(),
                     sampled_hash.as_bytes(),
@@ -531,10 +475,18 @@ fn hold(tx: &Transaction<'_>, entry: i64, boot: Id, pin: Pin, now: i64) -> Resul
     Ok(())
 }
 
+fn codec_named(name: &str) -> Result<Codec, Error> {
+    match name {
+        "flac" => Ok(Codec::Flac),
+        "mp3" => Ok(Codec::Mp3),
+        "opus" => Ok(Codec::Opus),
+        _ => Err(Error::Corrupt("bad transcode codec")),
+    }
+}
+
 struct IndexedFile {
     id: i64,
     key: String,
-    layer: String,
     codec: String,
     size: u64,
 }
@@ -543,34 +495,16 @@ impl IndexedFile {
         Ok(Self {
             id: row.get(0)?,
             key: row.get(1)?,
-            layer: row.get(2)?,
-            codec: row.get(3)?,
-            size: size_column(row, 4)?,
+            codec: row.get(2)?,
+            size: size_column(row, 3)?,
         })
     }
 
     fn path(&self, root: &Path) -> Result<PathBuf, Error> {
         let key = blake3::Hash::from_hex(&self.key)
             .map_err(|_| Error::Corrupt("bad transcode cache key"))?;
-        let layer = match self.layer.as_str() {
-            "packaged" => Layer::Packaged,
-            "derivative" => Layer::Derivative,
-            _ => return Err(Error::Corrupt("bad transcode layer")),
-        };
-        let codec = match self.codec.as_str() {
-            "flac" => Codec::Flac,
-            "mp3" => Codec::Mp3,
-            "opus" => Codec::Opus,
-            _ => return Err(Error::Corrupt("bad transcode codec")),
-        };
-        Ok(Object {
-            key,
-            layer,
-            codec,
-            source: None,
-            master_scheme: None,
-        }
-        .path(root))
+        let codec = codec_named(&self.codec)?;
+        Ok(Object { key, codec }.path(root))
     }
 }
 
@@ -587,11 +521,10 @@ fn victims(
     let needed = total.saturating_sub(budget);
     let mut victims = Vec::new();
     if total > budget {
-        // The index orders 'packaged' ahead of 'derivative' within this closed enum.
         let mut oldest = db.prepare(
-            "SELECT id, cache_key, layer, codec, size_bytes FROM transcode_entry e
+            "SELECT id, cache_key, codec, size_bytes FROM transcode_entry e
              WHERE NOT EXISTS (SELECT 1 FROM transcode_pin p WHERE p.entry_id = e.id)
-             ORDER BY layer DESC, last_used_at_ms, id LIMIT -1 OFFSET ?1",
+             ORDER BY last_used_at_ms, id LIMIT -1 OFFSET ?1",
         )?;
         for row in oldest.query_map([unavailable], IndexedFile::read)? {
             let row = row?;
@@ -607,7 +540,10 @@ fn victims(
 
 /// Hash short files once. Above two MiB the sample is the concatenation of
 /// the first and last MiB, with no overlapping bytes.
-fn hashes(file: &mut File, cancel: &AtomicBool) -> io::Result<(u64, blake3::Hash, blake3::Hash)> {
+pub(super) fn hashes(
+    file: &mut File,
+    cancel: &AtomicBool,
+) -> io::Result<(u64, blake3::Hash, blake3::Hash)> {
     const MIB: u64 = 1 << 20;
     let size = file.metadata()?.len();
     if size == 0 {
@@ -630,14 +566,13 @@ fn hashes(file: &mut File, cancel: &AtomicBool) -> io::Result<(u64, blake3::Hash
 }
 
 impl TranscodeCache {
-    /// Occupied bytes and entry counts in each layer, in one index snapshot.
-    pub fn usage(&self, store: &ServerStore) -> Result<(u64, u64, u64), Error> {
+    /// Occupied bytes and the number of encodes, in one index snapshot.
+    pub fn usage(&self, store: &ServerStore) -> Result<(u64, u64), Error> {
         store.read(|db| {
             Ok(db.query_row(
-                "SELECT coalesce(sum(size_bytes),0), count(*) FILTER (WHERE layer='derivative'),
-             count(*) FILTER (WHERE layer='packaged') FROM transcode_entry",
+                "SELECT coalesce(sum(size_bytes),0), count(*) FROM transcode_entry",
                 [],
-                |r| Ok((size_column(r, 0)?, size_column(r, 1)?, size_column(r, 2)?)),
+                |r| Ok((size_column(r, 0)?, size_column(r, 1)?)),
             )?)
         })
     }
@@ -650,18 +585,21 @@ impl TranscodeCache {
         self.prune_to(store, 0)
     }
 
+    /// A private folder for one tagged copy, removed when it is dropped and
+    /// swept as a unit on restart.
+    pub(super) fn scratch(&self) -> io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix(SCRATCH)
+            .suffix(".part")
+            .tempdir_in(self.root.join("tmp"))
+    }
+
     pub(super) fn transfer(
         &self,
         store: &ServerStore,
         key: blake3::Hash,
-        layer: ritornel_contract::transcode::ArtifactLayer,
         pin: Pin,
     ) -> Result<Option<CacheEntry>, Error> {
-        use ritornel_contract::transcode::ArtifactLayer;
-        let layer = match layer {
-            ArtifactLayer::Derivative => Layer::Derivative,
-            ArtifactLayer::Packaged => Layer::Packaged,
-        };
         let _lock = self
             .publication
             .lock()
@@ -669,30 +607,17 @@ impl TranscodeCache {
         let codec: Option<String> = store.read(|db| {
             Ok(db
                 .query_row(
-                    "SELECT codec FROM transcode_entry WHERE cache_key=?1 AND layer=?2",
-                    params![key.to_hex().as_str(), layer.name()],
+                    "SELECT codec FROM transcode_entry WHERE cache_key=?1",
+                    [key.to_hex().as_str()],
                     |r| r.get(0),
                 )
                 .optional()?)
         })?;
-        let codec = match codec.as_deref() {
-            Some("mp3") => Codec::Mp3,
-            Some("opus") => Codec::Opus,
-            Some("flac") => Codec::Flac,
-            None => return Ok(None),
-            _ => return Err(Error::Corrupt("bad transcode codec")),
+        let Some(codec) = codec else {
+            return Ok(None);
         };
-        self.hit(
-            store,
-            Object {
-                key,
-                layer,
-                codec,
-                source: None,
-                master_scheme: None,
-            },
-            pin,
-        )
+        let codec = codec_named(&codec)?;
+        self.hit(store, Object { key, codec }, pin)
     }
 }
 

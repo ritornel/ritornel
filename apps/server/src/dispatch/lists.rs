@@ -62,11 +62,10 @@ impl Fanout {
     /// docs/internals/contract.md:
     /// a change of play counts or ratings reorders only views that sort or
     /// filter on them, a change of portraits none, and any other change
-    /// reorders every view. No view sorts or filters on plays, ratings or
-    /// portraits, so a change of them alone reorders none: only the views
-    /// whose rows show them are told, to read their windows again in place.
-    /// A listen delivered while others browse costs them a window's read in
-    /// a list of songs, and nothing anywhere else.
+    /// reorders every view. Of the rest, only the views whose rows show what
+    /// changed are told, to read their windows again in place. A listen
+    /// delivered while others browse costs them a window's read in a list of
+    /// songs, and nothing in any other that plays do not choose or order.
     pub(crate) fn changed(&self, committed: Committed) {
         let revision = revision(committed.revision);
         let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
@@ -79,12 +78,12 @@ impl Fanout {
         if changed.is_empty() {
             return;
         }
-        // Plays and ratings show only on songs, portraits only on artists,
-        // and none of them orders a list.
-        let plays_only = matches!(
-            changed.as_slice(),
-            [LibraryChange::Stats] | [LibraryChange::Ratings]
-        );
+        // Plays and ratings show only on songs, portraits only on artists.
+        // A view that says when is chosen or ordered by one of the first two.
+        let only = match changed.as_slice() {
+            [change @ (LibraryChange::Stats | LibraryChange::Ratings)] => Some(*change),
+            _ => None,
+        };
         let portraits = is_portraits(committed.method);
         for session in sessions {
             session.publish(Event::Library(LibraryEvent {
@@ -92,14 +91,20 @@ impl Fanout {
                 changed: changed.clone(),
             }));
             for (view, held) in session.held_views() {
-                if plays_only && !held.shows_plays() || portraits && held.kind != ListKind::Artists
+                let reorder = match only {
+                    Some(LibraryChange::Stats) => held.by_plays,
+                    Some(LibraryChange::Ratings) => held.by_ratings,
+                    _ => !portraits,
+                };
+                if only.is_some() && !reorder && !held.shows_plays()
+                    || portraits && held.kind != ListKind::Artists
                 {
                     continue;
                 }
                 session.publish(Event::List(ListEvent {
                     view,
                     library_revision: revision,
-                    reorder: !plays_only && !portraits,
+                    reorder,
                 }));
             }
         }
@@ -463,6 +468,8 @@ mod tests {
         Arc::new(View {
             kind,
             sort: SortKey::Title,
+            by_plays: false,
+            by_ratings: false,
             revision: 1,
             ids: vec![1, 2, 3],
             sections: Vec::new(),
@@ -517,6 +524,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("songs", false)]
         );
+    }
+
+    #[test]
+    fn a_view_chosen_or_ordered_by_plays_or_ratings_is_reordered_by_a_change_of_them() {
+        let (session, fanout) = watching();
+        let by = |by_plays, by_ratings| {
+            Arc::new(View {
+                by_plays,
+                by_ratings,
+                ..(*view(ListKind::Albums)).clone()
+            })
+        };
+        session.hold_view("most played".to_owned(), by(true, false));
+        session.hold_view("rated".to_owned(), by(false, true));
+        for (method, told_of) in [
+            (ritornel_engine::INGEST_METHOD, ("most played", true)),
+            (
+                ritornel_contract::methods::RatingsSet::NAME,
+                ("rated", true),
+            ),
+        ] {
+            fanout.changed(Committed {
+                revision: 9,
+                method,
+                shown: true,
+            });
+            let (_, lists) = told(&session);
+            assert_eq!(
+                lists
+                    .iter()
+                    .map(|event| (event.view.as_str(), event.reorder))
+                    .collect::<Vec<_>>(),
+                [told_of, ("songs", false)]
+            );
+        }
     }
 
     #[test]

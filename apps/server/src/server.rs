@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ritornel_contract::local::Preparing;
 use ritornel_contract::{Id, PermissionSet, TokenRole};
 use ritornel_engine::transcode::{
-    Encoder, EncoderId, LameEncoder, OpusEncoder, TranscodeCache, TranscodePool,
+    Encoder, EncoderId, FlacEncoder, LameEncoder, OpusEncoder, TranscodeCache, TranscodePool,
 };
 use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -26,11 +26,12 @@ use crate::ticket::Tickets;
 use crate::{Bounds, Error, Listen, Run, library, memory};
 
 async fn probe_encoders() -> Vec<EncoderId> {
-    let (lame, opus) = tokio::join!(
+    let (lame, opus, flac) = tokio::join!(
         tokio::task::spawn_blocking(|| LameEncoder.probe()),
-        tokio::task::spawn_blocking(|| OpusEncoder.probe())
+        tokio::task::spawn_blocking(|| OpusEncoder.probe()),
+        tokio::task::spawn_blocking(|| FlacEncoder.probe())
     );
-    [("lame", lame), ("opusenc", opus)]
+    [("lame", lame), ("opusenc", opus), ("flac", flac)]
         .into_iter()
         .filter_map(|(family, result)| {
             match result
@@ -284,6 +285,16 @@ impl Server {
                      this build: the library is unchanged, and the server does not start on it"
                 );
             })?;
+            // Nothing served today stands on it, and what is not read yet
+            // is said, so the server starts without it.
+            match library.read_replay_gain() {
+                Ok(0) => {}
+                Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
+                Err(failed) => warn!(
+                    error = %failed,
+                    "the ReplayGain of files scanned before could not be read"
+                ),
+            }
             // A scrobble a dead run was sending may have arrived: it is
             // never sent again.
             let abandoned = library.abandon_sending()?;

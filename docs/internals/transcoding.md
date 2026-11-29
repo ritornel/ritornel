@@ -1,10 +1,10 @@
 # Transcoding
 
-The hub produces audio derivatives and tagged files for linked clients. The engine owns the encoders, packaging and disk cache in `ritornel-engine::transcode`. The server selects library copies, queues jobs and serves completed files. The [playback guide](playback.md#audio-pipeline) describes the shared PCM decoder, and the [server guide](server.md#transcode-cache) covers worker scheduling, pin lifetimes and crash recovery.
+The hub produces audio derivatives for linked clients, and tagged copies for the devices the library is synced to. The engine owns the encoders, tagging and disk cache in `ritornel-engine::transcode`. The server selects library copies, queues jobs and serves completed encodes. The [playback guide](playback.md#audio-pipeline) describes the shared PCM decoder, and the [server guide](server.md#transcode-cache) covers worker scheduling, pin lifetimes and crash recovery.
 
 ## Profiles and capabilities
 
-A named profile selects MP3, Opus or native FLAC pass-through. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192` and `passthrough-flac`. At startup the server probes `lame` and `opusenc` on its search path. `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. FLAC pass-through uses the existing FLAC audio and works without an external encoder.
+A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. At startup the server probes `lame`, `opusenc` and `flac` on its search path. `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
 
 Each server reports its local cache budget. The budget limits occupied bytes and reserves no disk space. The server reads these settings at startup. A flag takes precedence over the environment, then `config.toml`, then the default.
 
@@ -33,29 +33,63 @@ max_rate_hz = 48000
 
 An explicit worker count can range from 1 to 1024. The profile flag and environment variable accept a JSON object with the same structure as the `transcode_profiles` table. The winning table adds to the built-ins and can override a built-in by name. Names accept 1–64 ASCII letters, digits, hyphens or underscores. The server validates each effective profile before listening.
 
-MP3 accepts `mode = "v0"`, `mode = "v2"` or a CBR setting such as `mode = { cbr = 192 }` in kbps. Opus accepts 6–256 kbps, complexity 0–10, and `variable`, `constrained` or `hard_cbr` VBR mode. DSP defaults to unchanged gain and no sample-rate ceiling. FLAC pass-through requires unchanged audio.
+MP3 accepts `mode = "v0"`, `mode = "v2"` or a CBR setting such as `mode = { cbr = 192 }` in kbps. Opus accepts 6–256 kbps, complexity 0–10, and `variable`, `constrained` or `hard_cbr` VBR mode. DSP defaults to unchanged gain and no ceilings. `max_rate_hz` caps the sample rate of any target. `max_bits` (16 or 24) caps the bit depth of FLAC alone, and a FLAC profile bakes in no gain: a player applies what it reads in the tags.
 
-## Materialization and inspection
+## Encoding and inspection
 
-`ritornelctl transcode encoders` lists the detected programs. `ritornelctl transcode stats` reports the effective profiles, worker count, used bytes, budget and entry counts. With `--json`, settings include the source of each value.
+`ritornelctl transcode encoders` lists the detected programs. `ritornelctl transcode stats` reports the effective profiles, worker count, used bytes, budget and entry count. With `--json`, settings include the source of each value.
 
 ```text
 ritornelctl transcode run --profile mp3-v2 <appearance-id>
-ritornelctl transcode run --profile opus-160 --derivative <appearance-id> <appearance-id>
+ritornelctl transcode run --profile opus-160 <appearance-id> <appearance-id>
 ritornelctl transcode prune
 ```
 
-A full session on the hub submits one to 128 track appearance IDs to `transcode.start`. The durable job records the resolved profile and selects a local, present lossless copy of each appearance. MP3 and Opus stream decoded PCM to the selected encoder. The FLAC profile packages a copy of an existing FLAC master. A missing lossless copy or unavailable encoder fails the job with a reason. The CLI waits for the terminal job and returns a failing exit status on error. Interrupting the CLI leaves the durable job on the hub. A client can cancel it with `jobs.cancel`.
+A full session on the hub submits one to 128 track appearance IDs to `transcode.start`, which warms the encode cache. The durable job records the resolved profile and chooses a local, present copy of each appearance without opening it. `jobs.get` then says what came of each, in request order:
 
-A derivative contains encoded audio. A package adds the catalog title, artist, album, disc and track numbers when available, and, when its source is available, embeds the selected cover as a baseline JPEG up to 500 pixels on its longest side. MP3 packages use ID3v2 and an ID3v1 trailer. Opus and FLAC use Vorbis comments and embedded pictures. Changing tags or artwork creates a new package key and can reuse the derivative. Pass-through FLAC has only a packaged result.
+| Outcome | Meaning |
+|---|---|
+| `encoded` | An encode is in the cache, with its key, exact byte length, full BLAKE3 digest and sampled digest over the first and last MiB. |
+| `passed_through` | The master is sent as it is, so there is nothing to encode: a FLAC within the profile's ceilings, or a lossy copy in a format the tag writer knows (MP3, or Opus in Ogg). |
+| `blocked` | No copy can be sent: `no_source` (none is on this server), `no_format` (every copy is lossy, in another format) or `no_encoder` (the program is not installed). |
+| `failed` | Encoding it failed, with the reason. Sessions without `folders:manage` are told only that it did, since a reason can name a path. |
 
-`jobs.get` returns completed artifacts in request order. Each identifies its layer, key, exact byte length, full BLAKE3 digest and sampled digest over the first and last MiB. `transcode.prune` removes unpinned entries from both layers. The server leaves the masters in place.
+One track that is blocked or fails does not fail the batch: the job succeeds and counts it. The CLI waits for the terminal job, prints each outcome and returns a failing exit status if any track was blocked or failed. Interrupting the CLI leaves the durable job on the hub. A client can cancel it with `jobs.cancel`. `transcode.prune` removes unpinned encodes. The server leaves the masters in place.
+
+## Prepared transfers
+
+A device is sent a tagged copy, which `TranscodePool::prepare` makes for one transfer. A `PreparedTransfer` has an ID, the exact length, the BLAKE3 digest and the sampled digest of its bytes (`ritornel_device::Expected`), and as many readers as are asked for. Nothing outside the cache is given a path.
+
+- **Its file** is a scratch file under `cache/tmp/`, owned by the transfer and held by each reader. It goes with the last of them, and a start clears what a stopped run left.
+- **Made again:** a copy whose file has gone is made again when a reader is asked for, and read only if its digest is the one promised. Otherwise the reader is refused as `TransferError::Changed`.
+- **How many:** four stand at once. Another waits until one ends.
+- **Its encode** is held in the cache until that transfer ends, and no longer.
+
+## Tags and artwork
+
+`Package` writes tags onto a separate copy of the audio and never touches the master or the encode. MP3 takes ID3v2.3, with an ID3v1 trailer where asked, and never APEv2. FLAC and Opus take Vorbis comments. All carry the title, artist, album, album artist, year, disc and track numbers, the ReplayGain track and album gain and peak, and `RITORNEL_ID`. A cover is embedded as a baseline JPEG, never progressive, no longer on its longest side than the size asked for (`COVER_SIZES` offers 300 and 500 pixels), or left out.
+
+- **The same bytes every time.** ID3v2 frames are ordered by frame ID and then by description, since ReplayGain and Ritornel's ID are several `TXXX` frames.
+- **`RITORNEL_ID`** names the library, the source item and the appearance, under a version of its own. It is a hint for recovering a file that has nothing else with it. No plan, check or readback uses it.
+- **`projection_key`** is what a file on a device is told by: the master's audio hash, the format by value, the tags, the picture's hash and size, and `TAGGING_VERSION`. It leaves out the encoder's build and `RITORNEL_ID`, so neither a newer encoder nor a regrouped record is a reason to send a file again.
+
+## ReplayGain
+
+The scan keeps each file's ReplayGain in `revision_replay_gain`, read from the tags its payload stored (`ritornel-engine/src/replay_gain.rs`), by the rules the decoder reads them by: a block of tags before the audio wins over one after it, and a gain and its peak come from one block. Every key and every tag can then be worked out from `library.db` with no master opened.
+
+A row of `NULL`s is a file that was read and has none. No row is a file that has not been read. Files scanned before the table existed are read once at startup, from their stored payloads, a few thousand to a write; no file is opened, so one whose folder is away is read too. `LibraryStore::replay_gain_unread` counts what is left.
+
+ReplayGain is applied once. A profile that bakes gain into the audio writes no gain tags, which `prepare` sees to, and one that does not writes the tags and leaves the audio. A profile that bakes gain is refused for a master whose gain has not been read.
 
 ## Downloads
 
-Materialization and pruning require a full session on the hub. Once the caller supplies a published key, a linked client can download it with its link-session bearer token. A completed job retains the key but releases its pin, so eviction or pruning can cause a subsequent download to return 404. `GET /v1/cache/derivative/{key}` streams audio and `GET /v1/cache/packaged/{key}` streams the tagged file. The hub pins the entry for the lifetime of the response. It serves the file directly with its exact `Content-Length`. A client can use `HEAD` to inspect headers or request one byte range to resume a transfer. The strong `ETag` is the full file digest. A matching `If-Range` resumes the selected bytes and a stale validator returns the entire current file. See the [contract](contract.md#transport-routes-and-authentication) for response codes.
+Encoding and pruning require a full session on the hub. Once the caller supplies a published key, a linked client can download it with its link-session bearer token. A completed job retains the key but releases its pin, so eviction or pruning can cause a subsequent download to return 404. `GET /v1/cache/derivative/{key}` streams the bare encode. The hub pins the entry for the lifetime of the response. It serves the file directly with its exact `Content-Length`. A client can use `HEAD` to inspect headers or request one byte range to resume a transfer. The strong `ETag` is the full file digest. A matching `If-Range` resumes the selected bytes and a stale validator returns the entire current file. See the [contract](contract.md#transport-routes-and-authentication) for response codes.
 
 ## Decisions
 
-- **Split audio from presentation.** The derivative key includes the scanned audio hash scheme and digest, encoder version, compatibility epoch, profile and DSP inputs. The package key adds the projected tags, artwork, resize and packaging options. An artwork edit therefore costs a packaging pass while a change to the encoder can require a new encode.
-- **Serve published files by digest.** The hub decodes the key into 32 bytes and looks up the requested layer in its index. Only a completed entry has a downloadable size and hashes. An evicted file yields a cache miss, which lets clients distinguish a missing artifact from an incomplete transfer.
+- **Encodes are kept and tagged copies are not.** An encode is slow to make and a tagged copy is quick, so the budget is spent on encodes alone. A retag or a new cover costs a copy and no encode.
+- **Lossy audio is never encoded again.** A copy that cannot be sent as it is blocks its track, with the reason, rather than lose more.
+- **Dither is seeded from the master's audio hash.** A master brought down to 16 bits is the same file every time it is made, so a copy made again has the digest that was promised.
+- **The tag writer knows a codec by its container.** FLAC or Opus in another container is decoded where it is lossless and blocked where it is not, rather than handed to a writer that would not find the stream.
+- **ReplayGain is read from the stored payload, not the file.** A revision already holds every tag verbatim, so what was read of it is fixed with it, and reading a library's worth of gain touches no disk but the database's.
+- **Serve published files by digest.** The hub decodes the key into 32 bytes and looks it up in its index. Only a completed entry has a downloadable size and hashes. An evicted file yields a cache miss, which lets clients distinguish a missing encode from an incomplete transfer.

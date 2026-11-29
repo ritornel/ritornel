@@ -2164,6 +2164,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-device"
+version = "0.1.0"
+
+[[package]]
 name = "ritornel-domain"
 version = "0.1.0"
 dependencies = [
@@ -2189,6 +2193,7 @@ dependencies = [
  "jiff",
  "lofty",
  "ritornel-contract",
+ "ritornel-device",
  "ritornel-domain",
  "ritornel-source",
  "ritornel-windows",

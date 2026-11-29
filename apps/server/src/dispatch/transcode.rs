@@ -5,18 +5,17 @@ use super::{Core, Stores};
 use crate::session::Session;
 use ritornel_contract::methods::{Method, TranscodePrune, TranscodeStart};
 use ritornel_contract::transcode::{
-    ArtifactLayer, EncoderCapability, JobStarted, TranscodeArtifact, TranscodeParams,
-    TranscodeStatus,
+    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome,
+    TranscodeParams, TranscodeStatus,
 };
 use ritornel_contract::{ErrorCode, Id, Receipt, ReceiptStatus, RpcError, Setting};
 use ritornel_engine::transcode::{
-    BatchItem, Codec, Cover, Encoder, EncoderId, Encoding, LameEncoder, OpusEncoder, PackageAudio,
-    Packaging, Pcm, Profile, ReplayGain, Tags, Target, TranscodePool,
+    EncodeItem, Encoder, EncoderId, Encoding, FlacEncoder, LameEncoder, MasterChoice, OpusEncoder,
+    Profile, Target, TranscodePool,
 };
 use ritornel_engine::{
     Command, Error, JobCancel, JobState, JobStop, LibraryStore, NewJob, Progress, ServerStore,
 };
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak, atomic::AtomicBool};
 
@@ -32,7 +31,12 @@ pub(crate) struct Transcodes {
 struct BatchRequest {
     appearances: Vec<Id>,
     profile: Profile,
-    layer: ArtifactLayer,
+}
+
+/// What is to be done for one appearance of a batch.
+enum Planned {
+    Encode(EncodeItem),
+    Settled(TranscodeOutcome),
 }
 
 impl Core {
@@ -50,7 +54,7 @@ impl Core {
         let Some(s) = self.transcodes() else {
             return Ok(None);
         };
-        let (used_bytes, derivatives, packages) = s
+        let (used_bytes, derivatives) = s
             .pool
             .cache()
             .usage(stores.server())
@@ -58,7 +62,6 @@ impl Core {
         Ok(Some(TranscodeStatus {
             used_bytes,
             derivatives,
-            packages,
             budget_bytes: Setting {
                 value: s.config.budget,
                 set_by: set_by(s.origins.transcode_cache_size),
@@ -86,6 +89,7 @@ impl Core {
                     formats: match e.family {
                         "lame" => vec!["mp3".into()],
                         "opusenc" => vec!["opus".into()],
+                        "flac" => vec!["flac".into()],
                         _ => Vec::new(),
                     },
                 })
@@ -125,19 +129,9 @@ impl Core {
             .profiles
             .get(&p.profile)
             .ok_or_else(|| RpcError::new(ErrorCode::Invalid, "unknown transcode profile"))?;
-        if matches!(
-            (profile.target, p.layer),
-            (Target::Flac {}, ArtifactLayer::Derivative)
-        ) {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "FLAC pass-through needs the packaged layer",
-            ));
-        }
         let request = BatchRequest {
             appearances: p.appearances.clone(),
             profile,
-            layer: p.layer,
         };
         serde_json::to_string(&request)
             .map_err(|_| RpcError::new(ErrorCode::Internal, "cannot serialize transcode request"))
@@ -212,50 +206,75 @@ impl Core {
             }
             let request: BatchRequest =
                 serde_json::from_str(&job.params_json).map_err(Error::Json)?;
-            let items = self
-                .with_library(|store, lib| s.items(lib, store, self.server_id, &request, &cancel))
+            let planned = self
+                .with_library(|store, lib| s.plan(lib, store, self.server_id, &request, &cancel))
                 .ok_or(Error::NoLibrary)??;
+            let mut outcomes: Vec<Option<TranscodeOutcome>> = Vec::new();
+            let (mut at, mut items) = (Vec::new(), Vec::new());
+            for (index, one) in planned.into_iter().enumerate() {
+                outcomes.push(match one {
+                    Planned::Settled(outcome) => Some(outcome),
+                    Planned::Encode(item) => {
+                        at.push(index);
+                        items.push(item);
+                        None
+                    }
+                });
+            }
+            let total = outcomes.len() as i64;
             let runtime = self.runtime.as_ref().ok_or(Error::WriterStopped)?;
-            let mut bytes = 0i64;
+            let mut progress = Progress {
+                done: total - items.len() as i64,
+                total: Some(total),
+                failed: outcomes.iter().flatten().filter(|o| unsent(o)).count() as i64,
+                ..Default::default()
+            };
             let mut saved = std::time::Instant::now();
-            let batch = runtime.block_on(s.pool.ensure_batch(items, &cancel, |event| {
-                bytes = bytes.saturating_add(i64::try_from(event.size_bytes).unwrap_or(i64::MAX));
+            // Each encode is let go as soon as it is known of: the cache
+            // keeps what its budget has room for.
+            runtime.block_on(s.pool.encode_batch(items, &cancel, |index, result| {
+                let outcome = match result {
+                    Ok(encoded) => {
+                        let entry = encoded.entry();
+                        progress.bytes = progress
+                            .bytes
+                            .saturating_add(i64::try_from(entry.size_bytes).unwrap_or(i64::MAX));
+                        TranscodeOutcome::Encoded {
+                            key: entry.key().to_hex().to_string(),
+                            size_bytes: entry.size_bytes,
+                            file_hash: entry.file_hash.to_hex().to_string(),
+                            sampled_hash: entry.sampled_hash.to_hex().to_string(),
+                        }
+                    }
+                    Err(error) => TranscodeOutcome::Failed {
+                        reason: error.to_string(),
+                    },
+                };
+                progress.done += 1;
+                progress.failed += i64::from(unsent(&outcome));
+                if let Some(slot) = at.get(index).and_then(|place| outcomes.get_mut(*place)) {
+                    *slot = Some(outcome);
+                }
                 if saved.elapsed() >= crate::jobs::SAVE_EVERY {
                     saved = std::time::Instant::now();
-                    let progress = Progress {
-                        done: event.completed as i64,
-                        total: Some(event.total as i64),
-                        bytes,
-                        ..Default::default()
-                    };
                     if let Some(Ok(job)) =
-                        self.with_stores(|s| s.server().save_progress(job.id, progress))
+                        self.with_stores(|s| s.server().save_progress(job.id, progress.clone()))
                     {
                         self.publish_job(&job);
                     }
                 }
             }))?;
-            let artifacts: Vec<_> = batch
-                .entries()
-                .zip(request.appearances)
-                .map(|(entry, appearance_id)| TranscodeArtifact {
+            let items: Vec<_> = request
+                .appearances
+                .into_iter()
+                .zip(outcomes.into_iter().flatten())
+                .map(|(appearance_id, outcome)| TranscodeItem {
                     appearance_id,
-                    layer: request.layer,
-                    key: entry.key().to_hex().to_string(),
-                    size_bytes: entry.size_bytes,
-                    file_hash: entry.file_hash.to_hex().to_string(),
-                    sampled_hash: entry.sampled_hash.to_hex().to_string(),
+                    outcome,
                 })
                 .collect();
-            let done = artifacts.len() as i64;
-            let progress = Progress {
-                step: 1,
-                done,
-                total: Some(done),
-                bytes,
-                checkpoint_json: Some(serde_json::to_string(&artifacts).map_err(Error::Json)?),
-                ..Default::default()
-            };
+            progress.step = 1;
+            progress.checkpoint_json = Some(serde_json::to_string(&items).map_err(Error::Json)?);
             self.with_stores(|stores| stores.server().save_progress(job.id, progress))
                 .ok_or(Error::WriterStopped)??;
             Ok(())
@@ -274,96 +293,72 @@ impl Core {
     }
 }
 
+/// Whether an outcome leaves its track with nothing to send.
+fn unsent(outcome: &TranscodeOutcome) -> bool {
+    matches!(
+        outcome,
+        TranscodeOutcome::Blocked { .. } | TranscodeOutcome::Failed { .. }
+    )
+}
+
 impl Transcodes {
-    fn items(
+    /// The encoder a profile is encoded with, if this server has it.
+    fn encoder(&self, target: Target) -> Option<(Arc<dyn Encoder>, &EncoderId)> {
+        let (backend, family): (Arc<dyn Encoder>, &str) = match target {
+            Target::Mp3 { .. } => (Arc::new(LameEncoder), "lame"),
+            Target::Opus { .. } => (Arc::new(OpusEncoder), "opusenc"),
+            Target::Flac {} => (Arc::new(FlacEncoder), "flac"),
+        };
+        let id = self.encoders.iter().find(|e| e.family == family)?;
+        Some((backend, id))
+    }
+
+    /// What is to be done for each appearance, in order. No master is opened.
+    fn plan(
         &self,
         library: &LibraryStore,
         store: &ServerStore,
         server: Id,
         request: &BatchRequest,
         cancel: &JobCancel,
-    ) -> Result<Vec<BatchItem>, Error> {
+    ) -> Result<Vec<Planned>, Error> {
         let roots = store.roots()?;
         let paths = roots
             .iter()
             .map(|(n, p)| (n.clone(), PathBuf::from(p)))
             .collect();
-        let mut covers: HashMap<Id, Option<Cover>> = HashMap::new();
-        let backend: Option<(Arc<dyn Encoder>, &str)> = match request.profile.target {
-            Target::Mp3 { .. } => Some((Arc::new(LameEncoder), "lame")),
-            Target::Opus { .. } => Some((Arc::new(OpusEncoder), "opusenc")),
-            Target::Flac {} => None,
-        };
-        let mut items = Vec::new();
+        let encoder = self.encoder(request.profile.target);
+        let mut planned = Vec::new();
         for id in &request.appearances {
             if let Some(stop) = cancel.stopped() {
                 return Err(Error::JobStopped(stop));
             }
-            let master = library
-                .transcode_master(*id, server, &paths, backend.is_none())?
-                .ok_or_else(|| {
-                    Error::Io(std::io::Error::other(format!(
-                        "appearance {id} has no eligible local lossless master"
-                    )))
-                })?;
-            let audio = if let Some((backend, family)) = &backend {
-                let encoder = self
-                    .encoders
-                    .iter()
-                    .find(|e| e.family == *family)
-                    .ok_or(Error::Invalid("the profile's encoder is unavailable"))?;
-                let gain_tags = if request.profile.dsp.replay_gain == ReplayGain::Off {
-                    Default::default()
-                } else {
-                    Pcm::open(&master.path, Some(master.facts))
-                        .map_err(Error::Io)?
-                        .gain_tags()
-                };
-                let encoding = Encoding {
-                    backend: backend.clone(),
-                    id: encoder.clone(),
-                    profile: request.profile,
-                    gain_tags,
-                };
-                if request.layer == ArtifactLayer::Derivative {
-                    items.push(BatchItem::Derivative { master, encoding });
-                    continue;
+            // Whoever sends it says what it plays: here, all that can be
+            // sent as it is.
+            let choice =
+                library.transcode_master(*id, server, &paths, request.profile, |_| true)?;
+            planned.push(match (choice, &encoder) {
+                (MasterChoice::Encode(master), Some((backend, id))) => {
+                    Planned::Encode(EncodeItem {
+                        master,
+                        encoding: Encoding {
+                            backend: backend.clone(),
+                            id: (*id).clone(),
+                            profile: request.profile,
+                        },
+                    })
                 }
-                PackageAudio::Encode(encoding)
-            } else {
-                PackageAudio::PassThrough(Codec::Flac)
-            };
-            let track = library
-                .track(*id)?
-                .ok_or(Error::NotFound("unknown track appearance"))?;
-            let cover = match track.art {
-                Some(art) => {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = covers.entry(art) {
-                        let bytes = library.original_cover(art, &roots)?;
-                        slot.insert(bytes.map(|bytes| Cover::new(bytes.into(), 500)));
-                    }
-                    covers.get(&art).cloned().flatten()
-                }
-                None => None,
-            };
-            let tags = Tags {
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                disc: track.disc.and_then(|v| v.try_into().ok()),
-                track: track.track.and_then(|v| v.try_into().ok()),
-                ..Tags::default()
-            };
-            items.push(BatchItem::Package {
-                master,
-                audio,
-                packaging: Arc::new(Packaging {
-                    tags,
-                    cover,
-                    id3v1: matches!(request.profile.target, Target::Mp3 { .. }),
+                (MasterChoice::Encode(_), None) => Planned::Settled(TranscodeOutcome::Blocked {
+                    reason: TranscodeBlocked::NoEncoder,
                 }),
+                (MasterChoice::PassThrough(..), _) => {
+                    Planned::Settled(TranscodeOutcome::PassedThrough)
+                }
+                (MasterChoice::Blocked(reason), _) => {
+                    Planned::Settled(TranscodeOutcome::Blocked { reason })
+                }
             });
         }
-        Ok(items)
+        Ok(planned)
     }
 }

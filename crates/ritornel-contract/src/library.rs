@@ -369,9 +369,9 @@ pub struct JobItem {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct JobDetail {
-    /// Outputs from a successful materialization in request order. Job history does not pin them.
+    /// What came of each appearance of an encode batch, in request order. Job history pins no file.
     #[serde(default)]
-    pub artifacts: Vec<crate::transcode::TranscodeArtifact>,
+    pub transcodes: Vec<crate::transcode::TranscodeItem>,
     /// The job.
     pub job: Job,
     /// The first of its items that failed.

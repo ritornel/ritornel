@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Id;
+use crate::{Id, RecordType};
 
 /// What a list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,8 +56,9 @@ impl ListKind {
                 SortKey::Year,
                 SortKey::Added,
                 SortKey::Discography,
+                SortKey::Plays,
             ],
-            Self::Songs => &[SortKey::Title, SortKey::Album],
+            Self::Songs => &[SortKey::Title, SortKey::Album, SortKey::Plays],
         }
     }
 
@@ -68,11 +69,24 @@ impl ListKind {
             Self::Albums => &[
                 PredicateName::ByArtist,
                 PredicateName::WithArtist,
+                PredicateName::RatedAtLeast,
+                PredicateName::AddedWithin,
+                PredicateName::PlayedWithin,
+                PredicateName::OfKind,
+                PredicateName::Artists,
+                PredicateName::Albums,
                 PredicateName::All,
             ],
             Self::Songs => &[
                 PredicateName::ByArtist,
                 PredicateName::NoRecord,
+                PredicateName::RatedAtLeast,
+                PredicateName::AddedWithin,
+                PredicateName::PlayedWithin,
+                PredicateName::OfKind,
+                PredicateName::Artists,
+                PredicateName::Albums,
+                PredicateName::Tracks,
                 PredicateName::All,
             ],
         }
@@ -113,6 +127,9 @@ pub enum SortKey {
     /// [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it
     /// is refused as `invalid`.
     Discography,
+    /// Records and songs: by plays that count, most first. A song has its
+    /// recording's, and a record all its songs'.
+    Plays,
 }
 
 /// One key of a query's order.
@@ -127,6 +144,9 @@ pub struct Sort {
 /// The version of the filter language this server reads. A filter carries
 /// the version it was written in, so a saved one can be read later.
 pub const FILTER_VERSION: u32 = 1;
+
+/// The most IDs a predicate that takes a set may hold.
+pub const MAX_FILTER_IDS: usize = 1_000;
 
 /// A filter: a versioned query tree ("Large lists" in
 /// docs/internals/contract.md). Version 1 supports the [`Predicate`] variants
@@ -165,6 +185,48 @@ pub enum Predicate {
     },
     /// Songs on no record: files that name no album. Songs only.
     NoRecord,
+    /// Songs rated at least so, and records with such a song.
+    RatedAtLeast {
+        /// The rating, from 1 to 100.
+        rating: u8,
+    },
+    /// Songs and records that came into the library in the last so many
+    /// days. A record came in when the oldest of its songs did.
+    AddedWithin {
+        /// How many days, at least 1.
+        days: u32,
+    },
+    /// Songs with a play that counts in the last so many days, and records
+    /// with such a song.
+    PlayedWithin {
+        /// How many days, at least 1.
+        days: u32,
+    },
+    /// Records of this kind, or the songs on them. A record whose kind is
+    /// not known is of none.
+    OfKind {
+        /// The kind.
+        kind: RecordType,
+    },
+    /// Records whose artist credit names any of these artists, or songs
+    /// whose credit or record's does. It is a set, and so may stand beside
+    /// another predicate that names an artist.
+    Artists {
+        /// The artists, at most 1000.
+        #[serde(rename = "artistIds")]
+        artist_ids: Vec<Id>,
+    },
+    /// These records, or the songs on them.
+    Albums {
+        /// The records, at most 1000: release groups or releases.
+        albums: Vec<AlbumRef>,
+    },
+    /// These songs. Songs only.
+    Tracks {
+        /// The track appearances, at most 1000.
+        #[serde(rename = "appearanceIds")]
+        appearance_ids: Vec<Id>,
+    },
     /// Every one of these holds. At most one of them may name an artist.
     All {
         /// The conditions.
@@ -179,6 +241,13 @@ impl Predicate {
             Self::ByArtist { .. } => PredicateName::ByArtist,
             Self::WithArtist { .. } => PredicateName::WithArtist,
             Self::NoRecord => PredicateName::NoRecord,
+            Self::RatedAtLeast { .. } => PredicateName::RatedAtLeast,
+            Self::AddedWithin { .. } => PredicateName::AddedWithin,
+            Self::PlayedWithin { .. } => PredicateName::PlayedWithin,
+            Self::OfKind { .. } => PredicateName::OfKind,
+            Self::Artists { .. } => PredicateName::Artists,
+            Self::Albums { .. } => PredicateName::Albums,
+            Self::Tracks { .. } => PredicateName::Tracks,
             Self::All { .. } => PredicateName::All,
         }
     }
@@ -195,6 +264,20 @@ pub enum PredicateName {
     WithArtist,
     /// [`Predicate::NoRecord`].
     NoRecord,
+    /// [`Predicate::RatedAtLeast`].
+    RatedAtLeast,
+    /// [`Predicate::AddedWithin`].
+    AddedWithin,
+    /// [`Predicate::PlayedWithin`].
+    PlayedWithin,
+    /// [`Predicate::OfKind`].
+    OfKind,
+    /// [`Predicate::Artists`].
+    Artists,
+    /// [`Predicate::Albums`].
+    Albums,
+    /// [`Predicate::Tracks`].
+    Tracks,
     /// [`Predicate::All`].
     All,
 }
@@ -756,9 +839,61 @@ mod tests {
             [
                 PredicateName::ByArtist,
                 PredicateName::NoRecord,
-                PredicateName::All
+                PredicateName::RatedAtLeast,
+                PredicateName::AddedWithin,
+                PredicateName::PlayedWithin,
+                PredicateName::OfKind,
+                PredicateName::Artists,
+                PredicateName::Albums,
+                PredicateName::Tracks,
+                PredicateName::All,
             ]
         );
+        assert!(!support[1].predicates.contains(&PredicateName::Tracks));
+    }
+
+    #[test]
+    fn a_predicate_names_its_figures_and_its_sets() {
+        for (predicate, wire) in [
+            (
+                Predicate::RatedAtLeast { rating: 80 },
+                json!({ "is": "rated_at_least", "rating": 80 }),
+            ),
+            (
+                Predicate::PlayedWithin { days: 30 },
+                json!({ "is": "played_within", "days": 30 }),
+            ),
+            (
+                Predicate::OfKind {
+                    kind: RecordType::Ep,
+                },
+                json!({ "is": "of_kind", "kind": "ep" }),
+            ),
+            (
+                Predicate::Artists {
+                    artist_ids: vec![id(1)],
+                },
+                json!({ "is": "artists", "artistIds": [id(1)] }),
+            ),
+            (
+                Predicate::Albums {
+                    albums: vec![AlbumRef::ReleaseGroup { id: id(2) }],
+                },
+                json!({ "is": "albums", "albums": [{ "type": "release_group", "id": id(2) }] }),
+            ),
+            (
+                Predicate::Tracks {
+                    appearance_ids: vec![id(3)],
+                },
+                json!({ "is": "tracks", "appearanceIds": [id(3)] }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&predicate).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Predicate>(wire).unwrap(),
+                predicate
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Encoder capabilities, reported profiles, materialization jobs and download keys.
+//! Encoder capabilities, reported profiles, encode jobs and download keys.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,9 @@ pub struct Dsp {
     pub replay_gain: ReplayGain,
     /// Sample-rate ceiling in Hz, or null to use the encoder default.
     pub max_rate_hz: Option<u32>,
+    /// Bit-depth ceiling for FLAC, or null to keep the master's.
+    #[serde(default)]
+    pub max_bits: Option<u16>,
 }
 
 /// Opus rate control mode.
@@ -66,7 +69,7 @@ pub enum Target {
         /// Bitrate control mode.
         vbr: Vbr,
     },
-    /// Package a FLAC master with unchanged audio packets.
+    /// A FLAC master as it is, or encoded where it is above a ceiling. Another lossless master is encoded.
     Flac {},
 }
 
@@ -98,34 +101,21 @@ pub struct EncoderCapability {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeStatus {
-    /// Available external encoders. Native FLAC pass-through needs no program.
+    /// Available external encoders. A master sent as it is needs no program.
     pub encoders: Vec<EncoderCapability>,
     /// Built-ins overlaid by the winning profile table. The source identifies the overlay.
     pub profiles: crate::Setting<std::collections::BTreeMap<String, Profile>>,
-    /// Maximum number of simultaneous encode or package tasks.
+    /// Maximum number of simultaneous encode or tagging tasks.
     pub workers: crate::Setting<u32>,
     /// Maximum cache size in bytes, subject to active pins.
     pub budget_bytes: crate::Setting<u64>,
-    /// Bytes occupied by indexed files across both layers.
+    /// Bytes occupied by indexed encodes.
     pub used_bytes: u64,
-    /// Number of encoded audio entries.
+    /// Number of indexed encodes.
     pub derivatives: u64,
-    /// Number of tagged artifact entries.
-    pub packages: u64,
 }
 
-/// The cache layer that holds the requested file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "lowercase")]
-pub enum ArtifactLayer {
-    /// Encoded audio without catalog tags or cover art.
-    Derivative,
-    /// A file with the projected metadata and available artwork.
-    Packaged,
-}
-
-/// Materialize a batch on the library hub.
+/// Encode a batch into the hub's cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -136,8 +126,6 @@ pub struct TranscodeParams {
     pub appearances: Vec<crate::Id>,
     /// Name of the configured profile.
     pub profile: String,
-    /// Which cache route serves the output.
-    pub layer: ArtifactLayer,
 }
 
 /// Evict all currently unpinned entries on the hub.
@@ -149,7 +137,7 @@ pub struct TranscodePruneParams {
     pub idempotency_key: crate::Id,
 }
 
-/// Receipt and durable job for a materialization or prune request.
+/// Receipt and durable job for an encode or prune request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -161,21 +149,70 @@ pub struct JobStarted {
     pub job: crate::Job,
 }
 
-/// One completed output. Its job retains the key after eviction, so a later download can return 404.
+/// What came of one appearance of a batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct TranscodeArtifact {
+pub struct TranscodeItem {
     /// Appearance requested by the caller.
     pub appearance_id: crate::Id,
-    /// Which cache route serves the output.
-    pub layer: ArtifactLayer,
-    /// BLAKE3 cache key, encoded as 64 hexadecimal digits.
-    pub key: String,
-    /// Exact length of the published file.
-    pub size_bytes: u64,
-    /// BLAKE3 digest of the entire file.
-    pub file_hash: String,
-    /// BLAKE3 of the first and last MiB, counting overlapping bytes once.
-    pub sampled_hash: String,
+    /// What came of it.
+    #[serde(flatten)]
+    pub outcome: TranscodeOutcome,
+}
+
+/// What came of encoding one appearance. One that could not be encoded says
+/// nothing of the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TranscodeOutcome {
+    /// An encode is in the cache. The job keeps the key after eviction, so a later download can return 404.
+    #[serde(rename_all = "camelCase")]
+    Encoded {
+        /// BLAKE3 cache key, encoded as 64 hexadecimal digits.
+        key: String,
+        /// Exact length of the published file.
+        size_bytes: u64,
+        /// BLAKE3 digest of the entire file.
+        file_hash: String,
+        /// BLAKE3 of the first and last MiB, counting overlapping bytes once.
+        sampled_hash: String,
+    },
+    /// The master is sent as it is, so there is nothing to encode.
+    PassedThrough,
+    /// No copy of it can be sent in this profile.
+    Blocked {
+        /// Why.
+        reason: TranscodeBlocked,
+    },
+    /// Encoding it failed.
+    Failed {
+        /// What the server said.
+        reason: String,
+    },
+}
+
+/// Why no copy of an appearance can be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TranscodeBlocked {
+    /// The library has no such track, or no copy of it on this server.
+    NoSource,
+    /// Every copy is lossy, in a format that is not sent as it is. Lossy audio is never encoded again.
+    NoFormat,
+    /// The hub has not got the encoder the profile needs.
+    NoEncoder,
+}
+
+impl TranscodeBlocked {
+    /// The reason as it is written on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSource => "no_source",
+            Self::NoFormat => "no_format",
+            Self::NoEncoder => "no_encoder",
+        }
+    }
 }

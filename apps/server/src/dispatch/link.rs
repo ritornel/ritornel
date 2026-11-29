@@ -81,6 +81,7 @@ pub(super) enum Route {
 pub(super) fn classify_on_satellite(method: &str) -> Option<Route> {
     const FOLDERS: &str = "the library's folders are on its hub's machine: do this on the hub";
     const TRANSCODES: &str = "manage the transcode cache on the library hub";
+    const DEVICE_FOLDERS: &str = "add a folder to sync to on the library hub";
     const LASTFM: &str = "connect or configure Last.fm on the library hub";
     Some(match method {
         // The satellite's own: its session, status, settings, backups,
@@ -182,7 +183,19 @@ pub(super) fn classify_on_satellite(method: &str) -> Option<Route> {
         | "inspect.entity"
         | "inspect.play"
         | "inspect.conflicts"
-        | "library.revisions" => Route::Hub,
+        | "library.revisions"
+        | "devices.list"
+        | "devices.get"
+        | "devices.formats"
+        | "devices.actions"
+        | "devices.unmanaged"
+        | "devices.plays"
+        | "devices.set"
+        | "devices.resolve"
+        | "devices.sync"
+        | "devices.eject"
+        | "devices.forget" => Route::Hub,
+        "devices.addFolder" => Route::Refused(DEVICE_FOLDERS),
         "transcode.start" | "transcode.prune" => Route::Refused(TRANSCODES),
         "lastfm.signInStart"
         | "lastfm.signInFinish"
@@ -1678,6 +1691,7 @@ mod tests {
             ("transcode.start", json!({})),
             ("lastfm.signInStart", json!({})),
             ("sources.add", json!({})),
+            ("devices.addFolder", json!({})),
             ("library.wipe", json!({})),
             // The hub's own player is reached only by naming it.
             ("playback.pause", json!({})),

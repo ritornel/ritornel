@@ -1,8 +1,10 @@
 //! Project tags and cover art onto a separate, seekable copy of the audio.
 
+use lofty::TextEncoding;
 use lofty::config::WriteOptions;
 use lofty::file::FileType;
-use lofty::id3::v2::Id3v2Tag;
+use lofty::id3::v2::{ExtendedTextFrame, Frame, Id3v2Tag};
+use lofty::ogg::tag::VorbisComments;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey, TagExt};
 use lofty::probe::Probe;
@@ -12,9 +14,42 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek};
 use std::path::Path;
 
+use crate::Id;
 use crate::playback::FileFacts;
 
-use super::{AudioAsset, CacheEntry, cache::Object};
+use super::{AudioAsset, CacheEntry, GainTag, GainTags, Profile};
+
+/// The version of the tag writer, the JPEG settings and the metadata
+/// projection, together: what a tagged copy of given inputs looks like. A
+/// change to any of them raises it, and every copy already sent is then one
+/// with other tags.
+pub const TAGGING_VERSION: u32 = 1;
+
+/// The longest sides a device is offered embedded pictures at, in pixels.
+pub const COVER_SIZES: [u32; 2] = [300, 500];
+
+/// The name of Ritornel's own tag.
+const RITORNEL_ID: &str = "RITORNEL_ID";
+
+/// What a file Ritornel made says it was made from: a hint for a person, or
+/// a program, that has the file and nothing else. No plan, check or readback
+/// uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RitornelId {
+    pub library: Id,
+    pub source_item: Id,
+    pub appearance: Id,
+}
+
+impl std::fmt::Display for RitornelId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "1/{}/{}/{}",
+            self.library, self.source_item, self.appearance
+        )
+    }
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +81,21 @@ pub struct Tags {
     pub disc: Option<u32>,
     pub year: Option<u16>,
     pub genre: Option<String>,
+    /// What the player applies. A copy whose audio has the gain in it is
+    /// written without.
+    #[serde(serialize_with = "gain_bits")]
+    pub replay_gain: GainTags,
+    /// Left out of what a projection is told by: a record regrouped is not
+    /// sent again for it.
+    #[serde(skip)]
+    pub id: Option<RitornelId>,
+}
+
+/// Gain by its bits, so that a key is of the exact figures.
+fn gain_bits<S: serde::Serializer>(tags: &GainTags, to: S) -> Result<S::Ok, S::Error> {
+    [tags.track, tags.album]
+        .map(|tag| [tag.gain_db, tag.peak].map(|n| n.map(f32::to_bits)))
+        .serialize(to)
 }
 
 impl Tags {
@@ -73,6 +123,34 @@ impl Tags {
         }
         tag
     }
+
+    /// The gain tags as taggers write them, then Ritornel's own, in the
+    /// order they are written.
+    fn named(&self) -> Vec<(&'static str, String)> {
+        let mut named = Vec::new();
+        let mut pair = |tag: GainTag, gain: &'static str, peak: &'static str| {
+            if let Some(db) = tag.gain_db {
+                named.push((gain, format!("{db:.2} dB")));
+            }
+            if let Some(n) = tag.peak {
+                named.push((peak, format!("{n:.6}")));
+            }
+        };
+        pair(
+            self.replay_gain.track,
+            "REPLAYGAIN_TRACK_GAIN",
+            "REPLAYGAIN_TRACK_PEAK",
+        );
+        pair(
+            self.replay_gain.album,
+            "REPLAYGAIN_ALBUM_GAIN",
+            "REPLAYGAIN_ALBUM_PEAK",
+        );
+        if let Some(id) = self.id {
+            named.push((RITORNEL_ID, id.to_string()));
+        }
+        named
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,7 +160,7 @@ pub struct Artwork<'a> {
     pub max_side: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Package<'a> {
     pub tags: &'a Tags,
     /// A supplied cover must decode successfully for this package to be published.
@@ -91,7 +169,7 @@ pub struct Package<'a> {
     pub id3v1: bool,
 }
 
-/// Keep the pin on a derivative until the package call returns.
+/// Keep the hold on a derivative until the package call returns.
 #[derive(Debug, Clone, Copy)]
 pub enum PackageSource<'a> {
     Derivative(&'a CacheEntry),
@@ -107,12 +185,6 @@ impl PackageSource<'_> {
         match self {
             Self::Derivative(entry) => entry.codec(),
             Self::Master { codec, .. } => codec,
-        }
-    }
-    pub(super) fn hash(self) -> blake3::Hash {
-        match self {
-            Self::Derivative(entry) => entry.key(),
-            Self::Master { asset, .. } => asset.hash,
         }
     }
     fn verify(self, input: &File) -> io::Result<()> {
@@ -132,48 +204,14 @@ impl PackageSource<'_> {
 }
 
 impl Package<'_> {
-    pub fn key(&self, source: PackageSource<'_>) -> io::Result<blake3::Hash> {
-        Ok(self.object(source)?.key)
-    }
-
-    pub(super) fn object(&self, source: PackageSource<'_>) -> io::Result<Object> {
-        let scheme = match source {
-            PackageSource::Master { asset, .. } => Some(asset.scheme),
-            PackageSource::Derivative(_) => None,
-        };
-        self.object_for(
-            source.hash(),
-            scheme,
-            source.codec(),
-            self.artwork.map(|a| (blake3::hash(a.bytes), a.max_side)),
-        )
-    }
-
-    pub(super) fn object_for(
-        &self,
-        hash: blake3::Hash,
-        scheme: Option<u32>,
-        codec: Codec,
-        artwork: Option<(blake3::Hash, u32)>,
-    ) -> io::Result<Object> {
+    fn check(&self, codec: Codec) -> io::Result<()> {
         if self.id3v1 && codec != Codec::Mp3 {
             return Err(io::Error::other("ID3v1 requires MP3 audio"));
         }
-        if artwork.is_some_and(|(_, max_side)| max_side == 0) {
+        if self.artwork.is_some_and(|art| art.max_side == 0) {
             return Err(io::Error::other("cover size must be positive"));
         }
-        let art = artwork.map(|(hash, max_side)| (hash.to_hex().to_string(), max_side));
-        // Version the tag writer, JPEG settings and metadata projection together.
-        let bytes = serde_json::to_vec(&(
-            "ritornel-package-v1",
-            scheme,
-            hash.to_hex().as_str(),
-            codec,
-            self.tags,
-            art,
-            self.id3v1,
-        ))?;
-        Ok(Object::package(blake3::hash(&bytes), codec, hash, scheme))
+        Ok(())
     }
 
     pub(super) fn write(
@@ -182,9 +220,10 @@ impl Package<'_> {
         staged: &Path,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> io::Result<()> {
+        let codec = source.codec();
+        self.check(codec)?;
         let mut input = File::open(source.path())?;
         source.verify(&input)?;
-        let codec = source.codec();
         let expected = match codec {
             Codec::Mp3 => FileType::Mpeg,
             Codec::Opus => FileType::Opus,
@@ -227,18 +266,32 @@ impl Package<'_> {
         let options = WriteOptions::new()
             .use_id3v23(true)
             .respect_read_only(false);
+        let named = self.tags.named();
         if codec == Codec::Mp3 {
-            // Conversion groups fields by frame ID in a hash map. The projection
-            // has at most one frame per ID, so sorting makes rebuilds byte-stable.
-            let mut frames: Vec<_> = Id3v2Tag::from(tag).into_iter().collect();
-            frames.sort_unstable_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
+            let mut converted = Id3v2Tag::from(tag);
+            for (name, value) in named {
+                converted.insert(Frame::UserText(ExtendedTextFrame::new(
+                    TextEncoding::Latin1,
+                    name,
+                    value,
+                )));
+            }
+            // Conversion groups fields by frame ID in a hash map. One frame
+            // of an ID is told from another by its description, so sorting
+            // by both makes the same copy the same bytes every time.
+            let mut frames: Vec<_> = converted.into_iter().collect();
+            frames.sort_by(|a, b| frame_order(a).cmp(&frame_order(b)));
             let mut ordered = Id3v2Tag::new();
             for frame in frames {
                 ordered.insert(frame);
             }
             ordered.save_to(&mut output, options.remove_others(true))
         } else {
-            tag.save_to(&mut output, options.remove_others(true))
+            let mut comments = VorbisComments::from(tag);
+            for (name, value) in named {
+                comments.insert(name.to_owned(), value);
+            }
+            comments.save_to(&mut output, options.remove_others(true))
         }
         .map_err(io::Error::other)?;
         if self.id3v1 {
@@ -251,3 +304,54 @@ impl Package<'_> {
         Ok(())
     }
 }
+
+/// What one frame of a tag is ordered by: its ID, then what tells it from
+/// another of that ID.
+fn frame_order<'a>(frame: &'a Frame<'_>) -> (&'a str, &'a str) {
+    let description = match frame {
+        Frame::UserText(text) => text.description.as_ref(),
+        _ => "",
+    };
+    (frame.id().as_str(), description)
+}
+
+/// What a file on a device is told by: the master's audio, the format it is
+/// sent in, the tags, the picture and how they are written. It is worked out
+/// from the library alone. The encoder's build and Ritornel's own tag are
+/// left out of it, so a newer encoder or a regrouped record sends no file
+/// again by itself.
+pub fn projection_key(
+    asset: AudioAsset,
+    sent: Sent,
+    tags: &Tags,
+    picture: Option<(blake3::Hash, u32)>,
+    id3v1: bool,
+) -> io::Result<blake3::Hash> {
+    let sent = match sent {
+        Sent::AsIs(codec) => (Some(codec), None),
+        Sent::Encoded(profile) => (None, Some(profile.canonical_json()?)),
+    };
+    let bytes = serde_json::to_vec(&(
+        "ritornel-projection-v1",
+        TAGGING_VERSION,
+        asset.scheme,
+        asset.hash.to_hex().as_str(),
+        sent,
+        tags,
+        picture.map(|(hash, side)| (hash.to_hex().to_string(), side)),
+        id3v1,
+    ))?;
+    Ok(blake3::hash(&bytes))
+}
+
+/// How a file's audio is made, by value.
+#[derive(Debug, Clone, Copy)]
+pub enum Sent {
+    /// The master's own.
+    AsIs(Codec),
+    /// Encoded with these settings, whichever build encodes it.
+    Encoded(Profile),
+}
+
+#[cfg(test)]
+mod tests;
