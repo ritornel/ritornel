@@ -168,6 +168,13 @@ impl Folder {
         fs::remove_dir(self.at(name)?)
     }
 
+    /// Whether nothing is in the folder, read no further than the first
+    /// thing that is.
+    pub(crate) fn is_empty(&self) -> io::Result<bool> {
+        let first = fs::read_dir(self.at("")?)?.next().transpose()?;
+        Ok(first.is_none())
+    }
+
     /// Everything in the folder. What goes while it is read is left out.
     pub(crate) fn list(&self) -> io::Result<Vec<(OsString, Entry)>> {
         let mut found = Vec::new();

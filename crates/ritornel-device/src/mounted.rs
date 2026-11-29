@@ -283,7 +283,10 @@ pub fn on_disk(bytes: u64, cluster: u64) -> u64 {
 struct Inventory {
     scope: InventoryScope,
     objects: Vec<Object>,
+    /// The `._` files it saw, [`folded`].
     sidecars: BTreeSet<String>,
+    /// The folders it saw inside the music root, [`folded`].
+    folders: BTreeSet<String>,
     complete: bool,
 }
 
@@ -324,21 +327,32 @@ fn sidecar_of(name: &str) -> String {
 }
 
 /// Whether `name` in `folder` is a plain file that opens as an AppleDouble
-/// does. Fails where nothing is there.
-fn is_apple_double(folder: &Folder, name: &str) -> io::Result<bool> {
+/// does. `None` where nothing is there, or could be: `._` makes the longest
+/// names too long.
+fn is_apple_double(folder: &Folder, name: &str) -> Option<bool> {
     let mut header = [0; APPLE_DOUBLE.len()];
     match folder.read(name) {
-        Ok(mut file) => Ok(file.read_exact(&mut header).is_ok() && header == APPLE_DOUBLE),
-        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(gone),
-        Err(_) => Ok(false),
+        Ok(mut file) => Some(file.read_exact(&mut header).is_ok() && header == APPLE_DOUBLE),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename => None,
+            _ => Some(false),
+        },
+    }
+}
+
+/// Removes `name` from `folder` if it is an AppleDouble and can be.
+fn clear_double(folder: &Folder, name: &str) {
+    if is_apple_double(folder, name) == Some(true) {
+        let _ = folder.remove(name);
     }
 }
 
 /// Removes the folder `name` from `above` if nothing is in it. It is looked
-/// into first: macOS removes one that holds only `._` files, whosever they
-/// are.
+/// into first, and beside: macOS removes one that holds only `._` files, and
+/// with any folder what has its sidecar's name, whosever they are.
 fn remove_empty(above: &Folder, name: &str) -> io::Result<()> {
-    if !above.folder(name)?.list()?.is_empty() {
+    if !above.folder(name)?.is_empty()? || is_apple_double(above, &sidecar_of(name)) == Some(false)
+    {
         return Err(io::ErrorKind::DirectoryNotEmpty.into());
     }
     above.remove_folder(name)
@@ -589,8 +603,10 @@ impl<F: Family> MountedSession<F> {
         Ok(())
     }
 
-    fn walk(&self, scope: &InventoryScope) -> Result<(Vec<Object>, BTreeSet<String>)> {
-        let (mut objects, mut sidecars) = (Vec::new(), BTreeSet::new());
+    /// The inventory of `scope`, whose pages are all still to be given.
+    fn walk(&self, scope: &InventoryScope) -> Result<Inventory> {
+        let mut objects = Vec::new();
+        let (mut sidecars, mut folders) = (BTreeSet::new(), BTreeSet::new());
         let start: Vec<String> = match &scope.music_root {
             Some(root) => root.as_str().split('/').map(str::to_owned).collect(),
             None => Vec::new(),
@@ -620,6 +636,7 @@ impl<F: Family> MountedSession<F> {
                 let mut path = at.clone();
                 path.push(name.clone());
                 if entry.kind == Kind::Folder {
+                    folders.insert(folded(&path.join("/")));
                     todo.push(path);
                     continue;
                 }
@@ -638,7 +655,13 @@ impl<F: Family> MountedSession<F> {
             }
         }
         objects.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok((objects, sidecars))
+        Ok(Inventory {
+            scope: scope.clone(),
+            objects,
+            sidecars,
+            folders,
+            complete: false,
+        })
     }
 }
 
@@ -669,13 +692,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         }
         if cursor.is_none() {
             self.inventory = None;
-            let (objects, sidecars) = self.walk(scope)?;
-            self.inventory = Some(Inventory {
-                scope: scope.clone(),
-                objects,
-                sidecars,
-                complete: false,
-            });
+            self.inventory = Some(self.walk(scope)?);
         }
         let taken = self
             .inventory
@@ -863,18 +880,17 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         if self.files.object(&path)?.is_some() {
             self.clear_partial(authority)?;
             let own = self.files.folder(&folders)?;
-            // Where another system forgets what macOS wrote, these would keep
-            // the folder. They go before the marker that allows it.
-            for sidecar in [sidecar_of(name), sidecar_of(STAGING)] {
-                if is_apple_double(&own, &sidecar).unwrap_or(false) {
-                    let _ = own.remove(&sidecar);
-                }
-            }
+            // Where another system forgets what macOS wrote, this would keep
+            // the folder. It goes before the marker that allows it.
+            clear_double(&own, &sidecar_of(name));
             own.remove(name)?;
         }
         let root = self.files.folder(&[])?;
-        if let Ok(own) = root.folder(OWN) {
-            let _ = remove_empty(&own, STAGING);
+        if let Ok(own) = root.folder(OWN)
+            && remove_empty(&own, STAGING).is_ok()
+        {
+            // macOS has taken it already.
+            clear_double(&own, &sidecar_of(STAGING));
         }
         let _ = remove_empty(&root, OWN);
         root.sync()?;
@@ -916,16 +932,19 @@ impl<F: Family> DeviceSession for MountedSession<F> {
             let path = self.path_of(key)?;
             self.in_scope(authority, path)?;
             let (folders, name) = parts(&self.files.root, path)?;
-            // Each folder above the file inside the music root, and the file.
-            let above = (kept..folders.len()).filter_map(|depth| {
-                Some((folders.get(..depth)?, *folders.get(depth)?, Kind::Folder))
+            // Each folder above the file inside the music root that was made
+            // since, and the file.
+            let made = (kept..folders.len()).filter_map(|depth| {
+                let path = folders.get(..=depth)?.join("/");
+                let made = !taken.folders.contains(&folded(&path));
+                made.then_some((folders.get(..depth)?, *folders.get(depth)?, Kind::Folder))
             });
-            for (folders, name, kind) in above.chain([(folders.as_slice(), name, Kind::File)]) {
+            for (folders, name, kind) in made.chain([(folders.as_slice(), name, Kind::File)]) {
                 let sidecar = sidecar_of(name);
                 let mut beside = folders.to_vec();
                 beside.push(&sidecar);
-                let at = folded(&beside.join("/"));
-                if taken.sidecars.contains(&at) || !looked_at.insert(at) {
+                let at = beside.join("/");
+                if taken.sidecars.contains(&folded(&at)) || !looked_at.insert(at) {
                     continue;
                 }
                 let folder = match self.files.folder(folders) {
@@ -933,7 +952,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
                     Err(DeviceError::NotFound) => continue,
                     Err(error) => return Err(error),
                 };
-                let Ok(apple) = is_apple_double(&folder, &sidecar) else {
+                let Some(apple) = is_apple_double(&folder, &sidecar) else {
                     continue;
                 };
                 // Only beside what it is of.

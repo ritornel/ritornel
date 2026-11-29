@@ -371,7 +371,7 @@ pub struct PlayLine {
 }
 
 /// What became of the sidecar files beside the files a run wrote and the
-/// folders they are in.
+/// folders made for them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sidecars {
     /// How many were deleted.
@@ -616,9 +616,10 @@ pub trait DeviceSession: Send {
 
     /// Deletes the sidecar files the system made beside `written`, files the
     /// core recorded writing since this session's inventory, and beside each
-    /// folder above them inside the music root, and counts those left. One
-    /// that the inventory saw, or that is not the system's by its own header,
-    /// stays.
+    /// folder above them inside the music root that was made since, and counts
+    /// those left. One that the inventory saw, or that is not the system's by
+    /// its own header, stays. One beside a folder that the inventory saw is
+    /// not looked at.
     fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
         let _ = (authority, written);
         Ok(Sidecars::default())

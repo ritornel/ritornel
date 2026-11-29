@@ -862,6 +862,131 @@ fn a_folder_that_holds_only_a_sidecar_is_not_tidied_away() {
 }
 
 #[test]
+fn a_sidecar_beside_a_folder_the_inventory_saw_stays() {
+    let dir = scratch();
+    let music = dir.path().join("Music");
+    fs::create_dir_all(music.join("Moss Arcade/Album")).unwrap();
+    let mut session = adopted(dir.path());
+    let written = [
+        "Music/Moss Arcade/Album/01.mp3",
+        "Music/Moss Arcade/Single/01.mp3",
+    ];
+    for path in written {
+        put(&mut session, path, b"a", None).unwrap();
+    }
+    // As when someone tags the folders after the inventory.
+    let theirs = ["._Moss Arcade", "Moss Arcade/._Album"];
+    let made = ["Moss Arcade/._Single", "Moss Arcade/Album/._01.mp3"];
+    for sidecar in theirs.iter().chain(&made) {
+        fs::write(music.join(sidecar), APPLE_DOUBLE).unwrap();
+    }
+    let found = session
+        .clear_sidecars(&ALLOWED, &written.map(keyed))
+        .unwrap();
+    assert_eq!(
+        found,
+        Sidecars {
+            removed: 2,
+            left: 0
+        }
+    );
+    for sidecar in theirs {
+        assert!(music.join(sidecar).exists(), "{sidecar}");
+    }
+    for sidecar in made {
+        assert!(!music.join(sidecar).exists(), "{sidecar}");
+    }
+}
+
+#[test]
+fn folders_told_apart_by_case_are_each_looked_beside() {
+    let dir = scratch();
+    fs::create_dir(dir.path().join("a")).unwrap();
+    if dir.path().join("A").exists() {
+        // Here they are one folder.
+        return;
+    }
+    let music = dir.path().join("Music");
+    let mut session = adopted(dir.path());
+    let written = ["Music/Artist/01.mp3", "Music/artist/01.mp3"];
+    for path in written {
+        put(&mut session, path, b"a", None).unwrap();
+    }
+    for sidecar in ["._Artist", "._artist"] {
+        fs::write(music.join(sidecar), APPLE_DOUBLE).unwrap();
+    }
+    let found = session
+        .clear_sidecars(&ALLOWED, &written.map(keyed))
+        .unwrap();
+    assert_eq!(
+        found,
+        Sidecars {
+            removed: 2,
+            left: 0
+        }
+    );
+    for sidecar in ["._Artist", "._artist"] {
+        assert!(!music.join(sidecar).exists(), "{sidecar}");
+    }
+}
+
+#[test]
+fn a_forgotten_devices_staging_folder_that_holds_anything_keeps_its_sidecar() {
+    let dir = scratch();
+    let own = dir.path().join(".ritornel");
+    let mut session = adopted(dir.path());
+    fs::write(own.join("tmp/note.txt"), b"theirs").unwrap();
+    fs::write(own.join("._tmp"), APPLE_DOUBLE).unwrap();
+    session.remove_marker(&ALLOWED, Marker::Root).unwrap();
+    assert!(!own.join("root.json").exists());
+    assert_eq!(fs::read(own.join("tmp/note.txt")).unwrap(), b"theirs");
+    assert_eq!(fs::read(own.join("._tmp")).unwrap(), APPLE_DOUBLE);
+}
+
+#[test]
+fn a_folder_beside_what_only_has_its_sidecars_name_is_not_tidied_away() {
+    let dir = scratch();
+    let music = dir.path().join("Music");
+    let elsewhere = scratch();
+    let target = elsewhere.path().join("double");
+    fs::write(&target, APPLE_DOUBLE).unwrap();
+    let mut session = adopted(dir.path());
+    for album in ["Album", "Linked", "Tagged"] {
+        put(&mut session, &format!("Music/{album}/01.mp3"), b"a", None).unwrap();
+    }
+    fs::write(music.join("._Album"), b"theirs").unwrap();
+    link(&target, &music.join("._Linked"));
+    fs::write(music.join("._Tagged"), APPLE_DOUBLE).unwrap();
+    for album in ["Album", "Linked", "Tagged"] {
+        let key = keyed(&format!("Music/{album}/01.mp3"));
+        let signature = session.signature(&key).unwrap();
+        session.delete(&ALLOWED, &key, signature).unwrap();
+    }
+    assert!(music.join("Album").is_dir());
+    assert_eq!(fs::read(music.join("._Album")).unwrap(), b"theirs");
+    assert!(music.join("Linked").is_dir());
+    assert!(music.join("._Linked").symlink_metadata().is_ok());
+    // The system's own keeps nothing.
+    assert!(!music.join("Tagged").exists());
+}
+
+#[test]
+fn a_folder_whose_name_leaves_no_room_for_a_sidecars_is_tidied_away() {
+    let dir = scratch();
+    let album = "a".repeat(255);
+    let mut session = adopted(dir.path());
+    let path = format!("Music/{album}/1");
+    if put(&mut session, &path, b"a", None).is_err() {
+        // Here no name, or no path, is that long.
+        return;
+    }
+    let key = keyed(&path);
+    let signature = session.signature(&key).unwrap();
+    session.delete(&ALLOWED, &key, signature).unwrap();
+    assert!(!dir.path().join("Music").join(album).exists());
+}
+
+#[test]
 fn a_log_is_read_by_its_name_alone() {
     let dir = scratch();
     fs::create_dir_all(dir.path().join(".player")).unwrap();

@@ -142,6 +142,17 @@ impl Folder {
         Ok(unlinkat(&self.0, name, AtFlags::REMOVEDIR)?)
     }
 
+    /// Whether nothing is in the folder, read no further than the first
+    /// thing that is.
+    pub(crate) fn is_empty(&self) -> io::Result<bool> {
+        for item in Dir::read_from(&self.0)? {
+            if ![&b"."[..], b".."].contains(&item?.file_name().to_bytes()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Everything in the folder. What goes while it is read is left out.
     pub(crate) fn list(&self) -> io::Result<Vec<(OsString, Entry)>> {
         let mut found = Vec::new();
