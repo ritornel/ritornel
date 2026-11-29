@@ -233,6 +233,32 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
 }
 
 #[test]
+fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
+    let db = library();
+    let change = "UPDATE history_endpoint SET kind = 'service' WHERE id = 90";
+    // A target names it.
+    refused(&db, change);
+    db.execute_batch(
+        "INSERT INTO device_log_read
+           (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
+            host_server_id, rev)
+         VALUES (1, 90, 'playback.log', 1, zeroblob(32), 20, 5, 1, 8);
+         UPDATE sync_target SET endpoint_id = NULL;",
+    )
+    .unwrap();
+    // A read of it does, when no target does any more.
+    refused(&db, change);
+    // Its name is its own to change, and one nothing names may change kind.
+    db.execute_batch(
+        "UPDATE history_endpoint SET name = 'renamed', kind = 'device_log' WHERE id = 90;
+         INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+         VALUES (91, randomblob(16), 'device_log', 'another', 8);
+         UPDATE history_endpoint SET kind = 'service' WHERE id = 91;",
+    )
+    .unwrap();
+}
+
+#[test]
 fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind() {
     let db = library();
     let read = |endpoint: i64, clock: &str| {

@@ -485,6 +485,59 @@ async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
     assert_eq!(setup.pool.context.prepared.available_permits(), PREPARED);
 }
 
+// What is open can be unlinked, and stays on the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_copy_a_reader_has_open_counts_beside_the_one_made_again() {
+    let setup = Setup::new(1, 0);
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let free = || setup.pool.context.prepared.available_permits();
+    let lose = || {
+        for entry in setup.dir.path().join("tmp").read_dir().unwrap() {
+            let file = entry.unwrap().path().join("audio.part");
+            fs::remove_file(file).unwrap();
+        }
+    };
+    let copy = setup.pool.prepare(flac(0)).await.unwrap();
+    let mut old = copy.reader().await.unwrap();
+    assert_eq!(free(), PREPARED - 1);
+    lose();
+    let mut new = copy.reader().await.unwrap();
+    assert!(!Arc::ptr_eq(&old.scratch, &new.scratch));
+    assert_eq!(free(), PREPARED - 2);
+    let (mut lost, mut made) = (Vec::new(), Vec::new());
+    old.read_to_end(&mut lost).unwrap();
+    new.read_to_end(&mut made).unwrap();
+    assert_eq!(lost, made);
+    drop(old);
+    assert_eq!(free(), PREPARED - 1);
+    drop(new);
+
+    // With every other place taken it waits only for its own reader.
+    let others: Vec<_> = futures_util::future::try_join_all(
+        (1..PREPARED).map(|n| setup.pool.prepare(flac(n as u8))),
+    )
+    .await
+    .unwrap();
+    let held = copy.reader().await.unwrap();
+    lose();
+    let mut again = Box::pin(copy.reader());
+    assert!(again.as_mut().now_or_never().is_none());
+    drop(held);
+    let reader = tokio::time::timeout(WAIT, again).await.unwrap().unwrap();
+    drop(reader);
+    // With none open it takes its own place, at capacity too.
+    let copy_file = copy.scratch.lock().unwrap().as_ref().unwrap().file();
+    fs::remove_file(copy_file).unwrap();
+    assert_eq!(free(), 0);
+    let _reader = tokio::time::timeout(WAIT, copy.reader())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(free(), 0);
+    drop(others);
+}
+
 #[tokio::test]
 async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_once() {
     let setup = Setup::new(1, 0);

@@ -36,6 +36,12 @@ pub use selection::{SourceChoice, SourceCopy, choose_source};
 /// The most bits a sample a FLAC encode holds: what the decoder's samples do.
 pub(crate) const DEEPEST_FLAC: u16 = 24;
 
+/// Whether audio, by its codec and the bits a sample where those are known,
+/// holds more than a FLAC encode does. Floating point always does.
+fn deeper_than_flac(codec: &str, bits: Option<i64>) -> bool {
+    codec.starts_with("pcm_f") || bits.is_some_and(|bits| bits > i64::from(DEEPEST_FLAC))
+}
+
 /// One master held open read-only, ready to stream once. Sample blocks are
 /// interleaved in source channel order.
 #[derive(Debug)]
@@ -76,15 +82,11 @@ impl Pcm {
         dsp.max_bits.map_or(master, |max| max.min(master))
     }
 
-    /// Whether the master has more bits than a FLAC encode holds, and no
-    /// ceiling says it may be written with fewer.
+    /// Whether the master holds more than a FLAC encode does, and no ceiling
+    /// says it may be written with less.
     pub(super) fn too_deep(&self, dsp: Dsp) -> bool {
-        dsp.max_bits.is_none()
-            && self
-                .source
-                .info
-                .bits
-                .is_some_and(|bits| bits > u32::from(DEEPEST_FLAC))
+        let info = &self.source.info;
+        dsp.max_bits.is_none() && deeper_than_flac(&info.codec, info.bits.map(i64::from))
     }
 
     /// Whether writing `width` bits a sample loses what the samples hold,

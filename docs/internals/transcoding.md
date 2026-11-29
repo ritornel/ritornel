@@ -62,7 +62,7 @@ A device is sent a tagged copy, which `TranscodePool::prepare` makes for one tra
 
 - **Its file** is a scratch file under `cache/tmp/`, owned by the transfer and held by each reader. It goes with the last of them, and a start clears what a stopped run left.
 - **Made again:** a copy whose file has gone is made again when a reader is asked for, once however many ask, and read only if its digest is the one promised. Otherwise the reader is refused as `TransferError::Changed`.
-- **How many:** four stand at once, a copy a reader still holds among them. Another waits until one has gone.
+- **How many:** four stand at once, a copy a reader still holds among them, and one that was lost while a reader had it open. Another waits until one has gone.
 - **Its encode** is held in the cache until that transfer ends, and no longer.
 
 ## Tags and artwork

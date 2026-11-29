@@ -15,7 +15,7 @@
 --   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
 --   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
 --   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
---   0012_portable_sync  5096e43734bf6730e31e87813f992b4030a6ac999fc8e05cb3e4b40da61effb1
+--   0012_portable_sync  a7f4b43cb7cf91a0024c7ba1c6da38b7ee4541a44d4ce76352536790525547ca
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1946,6 +1946,15 @@ WHEN NEW.endpoint_id IS NOT NULL
   AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
 BEGIN
   SELECT RAISE(ABORT, 'a sync target has the endpoint of a device log');
+END;
+
+CREATE TRIGGER history_endpoint_device_log_stays
+BEFORE UPDATE OF kind ON history_endpoint
+WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
+  AND (EXISTS (SELECT 1 FROM sync_target WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_log_read WHERE endpoint_id = OLD.id))
+BEGIN
+  SELECT RAISE(ABORT, 'an endpoint a device log is read from stays one');
 END;
 
 CREATE TRIGGER device_log_endpoint_kind

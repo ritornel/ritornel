@@ -265,6 +265,14 @@ impl Context {
         self.derivative(master, encoding, object).await
     }
 
+    /// A place among the copies that stand, waited for while all are taken.
+    async fn slot(&self) -> Result<Slot, Error> {
+        let permit = self.prepared.clone().acquire_owned().await;
+        permit
+            .map(Arc::new)
+            .map_err(|_| Error::Io(io::Error::other("transcode pool is closed")))
+    }
+
     fn pin(&self) -> Result<Pin, Error> {
         Ok(Pin {
             id: self.store.new_id()?,
@@ -474,7 +482,8 @@ pub struct PreparedTransfer {
     bytes: u64,
     digest: blake3::Hash,
     sampled: blake3::Hash,
-    scratch: Mutex<Arc<Scratch>>,
+    /// The copy that stands. `None` once a lost one is left to its readers.
+    scratch: Mutex<Option<Arc<Scratch>>>,
     /// Held by whoever makes a lost copy again, so that the rest read that.
     again: tokio::sync::Mutex<()>,
     recipe: Arc<Recipe>,
@@ -504,16 +513,35 @@ impl PreparedTransfer {
 
     /// A reader of the copy that stands, if its file is still there.
     fn standing(&self) -> Result<Option<TransferReader>, TransferError> {
-        let scratch = self
-            .scratch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        // Opened before the lock is let go, so that the copy is only ever
+        // held by this transfer and by readers of it.
+        let held = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(scratch) = held.as_ref() else {
+            return Ok(None);
+        };
         match File::open(scratch.file()) {
-            Ok(file) => Ok(Some(TransferReader { file, scratch })),
+            Ok(file) => Ok(Some(TransferReader {
+                file,
+                scratch: scratch.clone(),
+            })),
             Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(failed) => Err(TransferError::engine(Error::Io(failed))),
         }
+    }
+
+    /// The place of the copy that was lost, to make it again in, so that a
+    /// transfer never waits on itself. A lost copy some reader has open is
+    /// on the disk until that reader ends, and keeps its place until then:
+    /// it is left to the reader, and there is none to take.
+    fn place_of_the_lost(&self) -> Option<Slot> {
+        let mut held = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        if held
+            .as_ref()
+            .is_some_and(|lost| Arc::strong_count(lost) > 1)
+        {
+            *held = None;
+        }
+        held.as_ref().map(|lost| lost.slot.clone())
     }
 
     /// The bytes, from the start. A copy whose file has gone is made again,
@@ -530,13 +558,15 @@ impl PreparedTransfer {
         if self.recipe.master_changed() {
             return Err(TransferError::Changed);
         }
-        // It stands where the one that was lost did.
-        let slot = self
-            .scratch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .slot
-            .clone();
+        let slot = match self.place_of_the_lost() {
+            Some(slot) => slot,
+            None => self
+                .pool
+                .context
+                .slot()
+                .await
+                .map_err(TransferError::engine)?,
+        };
         let made = self
             .pool
             .make(self.recipe.clone(), slot)
@@ -548,7 +578,7 @@ impl PreparedTransfer {
         let scratch = Arc::new(made.scratch);
         let file = File::open(scratch.file())
             .map_err(|failed| TransferError::engine(Error::Io(failed)))?;
-        *self.scratch.lock().unwrap_or_else(PoisonError::into_inner) = scratch.clone();
+        *self.scratch.lock().unwrap_or_else(PoisonError::into_inner) = Some(scratch.clone());
         Ok(TransferReader { file, scratch })
     }
 }
@@ -690,13 +720,7 @@ impl TranscodePool {
             audio,
             mut packaging,
         } = item;
-        let slot = self
-            .context
-            .prepared
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Io(io::Error::other("transcode pool is closed")))?;
+        let slot = self.context.slot().await?;
         let audio = match audio {
             TransferAudio::Encode(encoding) => {
                 // Gain is applied once: the player would add what is tagged
@@ -720,14 +744,14 @@ impl TranscodePool {
             audio,
             packaging,
         });
-        let made = self.make(recipe.clone(), Arc::new(slot)).await?;
+        let made = self.make(recipe.clone(), slot).await?;
         Ok(PreparedTransfer {
             id: self.context.store.new_id()?,
             codec: recipe.source().codec(),
             bytes: made.bytes,
             digest: made.digest,
             sampled: made.sampled,
-            scratch: Mutex::new(Arc::new(made.scratch)),
+            scratch: Mutex::new(Some(Arc::new(made.scratch))),
             again: tokio::sync::Mutex::default(),
             recipe,
             pool: self.clone(),

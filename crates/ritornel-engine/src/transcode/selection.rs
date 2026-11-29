@@ -1,7 +1,7 @@
 //! Decide before opening a decoder. A pass-through uses the selected master
 //! file directly, so its gapless metadata and compressed audio stay intact.
 
-use super::{Codec, DEEPEST_FLAC, Profile, Target};
+use super::{Codec, Profile, Target, deeper_than_flac};
 use ritornel_contract::transcode::TranscodeBlocked;
 use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::{Candidate, preference};
@@ -34,17 +34,12 @@ impl SourceCopy<'_> {
     }
 
     /// Whether encoding it in `profile` loses nothing the profile does not
-    /// say it loses. A FLAC encode holds no more than [`DEEPEST_FLAC`] bits,
-    /// so a deeper master, or one in floating point, is only encoded to a
-    /// profile that has a ceiling.
+    /// say it loses: a master that holds more than a FLAC encode does is only
+    /// encoded to a profile that has a ceiling.
     fn encodes_to(&self, profile: Profile) -> bool {
         !matches!(profile.target, Target::Flac {})
             || profile.dsp.max_bits.is_some()
-            || (!self.codec.starts_with("pcm_f")
-                && self
-                    .candidate
-                    .bit_depth
-                    .is_none_or(|bits| bits <= i64::from(DEEPEST_FLAC)))
+            || !deeper_than_flac(self.codec, self.candidate.bit_depth)
     }
 }
 
@@ -74,19 +69,19 @@ pub fn choose_source<'a>(
     if available().any(|c| c.lossless()) {
         let mut ranked: Vec<_> = available().filter(|c| c.lossless()).collect();
         ranked.sort_by(best);
-        // For FLAC the best FLAC copy comes first: another is encoded to it
-        // only where that cannot be sent.
-        if matches!(profile.target, Target::Flac {})
-            && let Some(at) = ranked
-                .iter()
-                .position(|c| c.taggable() == Some(Codec::Flac))
-        {
-            let flac = ranked.remove(at);
-            let c = flac.candidate;
-            if !profile.dsp.lowers(c.sample_rate_hz, c.bit_depth) {
-                return Ok(SourceChoice::PassThrough(c, Codec::Flac));
+        // For FLAC the best FLAC copy that is within the ceilings is sent as
+        // it is. Failing one, FLAC copies are brought down before any other
+        // is encoded.
+        if matches!(profile.target, Target::Flac {}) {
+            let is_flac = |c: &&SourceCopy<'a>| c.taggable() == Some(Codec::Flac);
+            let within = |c: &&SourceCopy<'a>| {
+                let c = c.candidate;
+                !profile.dsp.lowers(c.sample_rate_hz, c.bit_depth)
+            };
+            if let Some(whole) = ranked.iter().copied().filter(is_flac).find(within) {
+                return Ok(SourceChoice::PassThrough(whole.candidate, Codec::Flac));
             }
-            ranked.insert(0, flac);
+            ranked.sort_by_key(|c| !is_flac(c));
         }
         return Ok(ranked
             .iter()

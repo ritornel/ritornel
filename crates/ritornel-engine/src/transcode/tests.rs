@@ -288,7 +288,13 @@ fn source_policy_uses_the_best_eligible_master() {
     assert_eq!(choose(&[0, 1, 2], flac), Encode(&candidates[2]));
     // Only what is above a ceiling is brought down.
     assert_eq!(choose(&[5], flac), PassThrough(&candidates[5], Codec::Flac));
-    assert_eq!(choose(&[5, 3], cd), Encode(&candidates[5]));
+    assert_eq!(choose(&[5], cd), Encode(&candidates[5]));
+    // A FLAC that is within it already is sent before one is made.
+    assert_eq!(
+        choose(&[5, 3], cd),
+        PassThrough(&candidates[3], Codec::Flac)
+    );
+    assert_eq!(choose(&[5, 2], cd), Encode(&candidates[5]));
     assert_eq!(choose(&[3], cd), PassThrough(&candidates[3], Codec::Flac));
     // Lossy is sent as it is, whatever the profile encodes to, or not at all.
     for p in [mp3(), opus(), flac] {
@@ -432,6 +438,74 @@ fn a_copy_that_can_be_kept_whole_is_taken_over_a_deeper_one_that_cannot() {
         choose_source(&copies, mp3(), |_| true).unwrap(),
         SourceChoice::Encode(&deep)
     );
+}
+
+#[test]
+fn a_flac_within_the_ceiling_is_sent_though_a_better_one_is_not_within_it() {
+    use ritornel_domain::selection::Candidate;
+    let candidate = |item, rate| Candidate {
+        asset: item,
+        source_item: item,
+        lossless: true,
+        sample_rate_hz: rate,
+        bit_depth: Some(32),
+        bitrate_kbps: None,
+        missing: false,
+    };
+    let (fine, plain) = (candidate(1, 96_000), candidate(2, 44_100));
+    let copy = |candidate| SourceCopy {
+        candidate,
+        codec: "flac",
+        container: Some("flac"),
+    };
+    let capped_rate = Profile {
+        dsp: Dsp {
+            max_rate_hz: Some(44_100),
+            ..Dsp::default()
+        },
+        ..profile(Target::Flac {})
+    };
+    let choose = |copies: &[SourceCopy<'_>]| match choose_source(copies, capped_rate, |_| true) {
+        Ok(SourceChoice::PassThrough(c, Codec::Flac)) => Some(c.source_item),
+        Ok(SourceChoice::Blocked(_)) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(choose(&[copy(&fine), copy(&plain)]), Some(2));
+    assert_eq!(choose(&[copy(&plain), copy(&fine)]), Some(2));
+    // Alone, it can neither be sent as it is nor encoded whole.
+    assert_eq!(choose(&[copy(&fine)]), None);
+}
+
+#[test]
+fn floating_point_is_too_deep_whatever_the_decoder_says_of_its_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("float.wav");
+    let mut bytes = deep_wav(&[0x3f00_0000; 441]);
+    // The format code of floating point, in place of an integer's.
+    bytes[20] = 3;
+    std::fs::write(&path, bytes).unwrap();
+    let capped = Dsp {
+        max_bits: Some(24),
+        ..Dsp::default()
+    };
+    for bits in [Some(32), None] {
+        let mut pcm = Pcm::open(&path, None).unwrap();
+        assert_eq!(pcm.source.info.codec, "pcm_f32le");
+        pcm.source.info.bits = bits;
+        assert!(!pcm.too_deep(capped));
+        let out = dir.path().join("float.flac");
+        let refused = FlacEncoder
+            .encode(
+                pcm,
+                profile(Target::Flac {}),
+                blake3::hash(b"key"),
+                &out,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(refused.to_string().contains("more bits"), "{refused}");
+        assert!(!out.exists());
+    }
 }
 
 #[test]

@@ -49,7 +49,7 @@ Three things hold for every write:
 - **What may be destroyed is shown first.** `delete`, and a `put` that replaces, take the `Signature` (length and sampled digest) of the object that may go. Anything else found there is `DeviceError::Conflict`, and nothing changes.
 - **What is published is whole.** A `put` declares the length and digest of what must be there (`Expected`), and publishes nothing when what arrived is not that. One that replaces nothing publishes only where nothing is.
 
-An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or the persistent ID a device gives it. An `ObjectPath` cannot lead up or be absolute, and `ObjectPath::under` is the only way to make it a path on the host: it refuses a name that some host reads as another place, such as a Windows drive or stream, so no such file is ever opened, written or deleted. No verb exposes how a device is reached.
+An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or the persistent ID a device gives it. An `ObjectPath` cannot lead up or be absolute, and `ObjectPath::under` is the only way to make it a path on the host: it refuses a name that some host reads as another place, such as a Windows drive, stream or device, or as another file, so no such file is ever opened, written or deleted. No verb exposes how a device is reached.
 
 ## Shipped crates and Cargo features
 

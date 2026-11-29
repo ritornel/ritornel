@@ -85,10 +85,11 @@ impl ObjectPath {
     /// path is only put together: the caller still refuses to follow a
     /// link.
     ///
-    /// `None` when a part is not one plain name on every host. Windows
-    /// reads `C:a` as a path on another drive and `a:b` as a stream of the
-    /// file `a`, and drops the dots and spaces a name ends in, so that
-    /// `.. ` would lead up. No name Ritornel writes is one of these.
+    /// `None` when a part is not one plain name, and the same one, on every
+    /// host. Windows reads `C:a` as a path on another drive, `a:b` as a
+    /// stream of the file `a` and `NUL.mp3` as a device, and drops the dots
+    /// and spaces a name ends in, so that `.. ` would lead up and `a.` be
+    /// the file `a`. No name Ritornel writes is one of these.
     pub fn under(&self, root: &Path) -> Option<PathBuf> {
         let mut at = root.to_owned();
         for part in self.0.split('/') {
@@ -96,7 +97,8 @@ impl ObjectPath {
             let plain = matches!(components.next(), Some(Component::Normal(name)) if name == part)
                 && components.next().is_none()
                 && !part.contains(':')
-                && !part.trim_end_matches(['.', ' ']).is_empty();
+                && !part.ends_with(['.', ' '])
+                && !names_a_windows_device(part);
             if !plain {
                 return None;
             }
@@ -104,6 +106,26 @@ impl ObjectPath {
         }
         Some(at)
     }
+}
+
+/// Whether Windows takes a file name for a device's, as it does whatever
+/// follows the first dot.
+fn names_a_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    // A superscript one, two or three is a digit to it too.
+    port.is_some_and(|port| {
+        matches!(
+            port,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    })
 }
 
 impl fmt::Display for ObjectPath {
@@ -533,6 +555,9 @@ mod tests {
             "a",
             ".ritornel/root.json",
             "...a",
+            "Music/Console.mp3",
+            "Music/COM10/LPT.mp3",
+            "Music/a.NUL",
         ] {
             let at = ObjectPath::new(path).unwrap();
             assert_eq!(at.as_str(), path);
@@ -563,6 +588,15 @@ mod tests {
             ".. /up",
             "Music/. .",
             "Music/...",
+            "Music/song.mp3.",
+            "Music /song.mp3",
+            "NUL.mp3",
+            "Music/nul",
+            "Music/Con.flac.mp3",
+            "aux /song.mp3",
+            "COM1.mp3",
+            "Music/lpt9",
+            "COM¹",
         ] {
             let named = ObjectPath::new(path).unwrap();
             assert_eq!(named.under(Path::new("volume")), None, "{path:?}");

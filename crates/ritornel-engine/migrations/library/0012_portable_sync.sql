@@ -367,6 +367,15 @@ BEGIN
   SELECT RAISE(ABORT, 'a sync target has the endpoint of a device log');
 END;
 
+CREATE TRIGGER history_endpoint_device_log_stays
+BEFORE UPDATE OF kind ON history_endpoint
+WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
+  AND (EXISTS (SELECT 1 FROM sync_target WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_log_read WHERE endpoint_id = OLD.id))
+BEGIN
+  SELECT RAISE(ABORT, 'an endpoint a device log is read from stays one');
+END;
+
 CREATE TRIGGER device_log_endpoint_kind
 BEFORE INSERT ON device_log_read
 WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
