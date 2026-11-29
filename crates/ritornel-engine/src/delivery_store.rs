@@ -3,7 +3,7 @@
 //! what became of it. See "Last.fm" in docs/internals/history.md.
 //!
 //! A delivery is durable and names the play's primary observation, a
-//! listen, never the derived play. It is written as `pending`, becomes
+//! listen or a line of a player's log, never the derived play. It is written as `pending`, becomes
 //! `sending` in its own transaction before the request leaves, and ends as
 //! what the service answered: `accepted` or `ignored`, which are final and
 //! kept apart, or `refused`. One that may have been sent and got no answer
@@ -15,7 +15,10 @@
 //!
 //! Eligible to scrobble: counted, dated, a trusted clock, `observed`, not
 //! excluded, with no observation from that same account, and recent enough
-//! for the service to take it. The rule is its own, pinned to the
+//! for the service to take it. A listen's clock is trusted when it is dated
+//! by its age. A line's is when its time is within what the hub knows, the
+//! player's clock was checked at the read that brought it in and agreed, and
+//! the player's own scrobbling is on. The rule is its own, pinned to the
 //! service's, and equals play rule 1 today because a play counts by that
 //! rule.
 
@@ -33,12 +36,38 @@ use crate::{Error, Id, LibraryStore, WriteRequest};
 pub const DELIVERY_METHOD: &str = "history.deliver";
 
 /// The version of the eligibility rule.
-pub const ELIGIBILITY_VERSION: i64 = 1;
+pub const ELIGIBILITY_VERSION: i64 = 2;
 
 /// The oldest a play may be and still be sent. Last.fm ignores a scrobble
 /// dated more than about two weeks back and documents no number, so a day
 /// is kept in hand.
 pub const SEND_WITHIN_MS: i64 = 13 * 24 * 60 * 60 * 1000;
+
+/// The condition that the play `pe`, led by the observation `lead`, is dated
+/// by a clock that is trusted: the hub's own measure of a listen's age, or a
+/// player's clock that was checked when the line was read, for a player that
+/// is in use and whose plays are scrobbled. A line's time being within what
+/// the hub knows is what gives its play a `device_wall` time at all.
+macro_rules! trusted_clock {
+    ($lead:literal) => {
+        concat!(
+            "(pe.clock_basis = 'hub_age' OR (pe.clock_basis = 'device_wall' AND EXISTS (
+               SELECT 1 FROM observation_device_log line
+               JOIN device_log_read r ON r.id = line.read_id AND r.clock_agreed = 1
+               JOIN history_observation lo ON lo.id = line.observation_id
+               JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
+                AND target.setup = 'ready' AND target.read_plays = 1
+                AND target.scrobble_plays = 1
+               WHERE line.observation_id = ",
+            $lead,
+            ")))"
+        )
+    };
+}
+
+/// The kinds of observation a play of this library's own is led by: what a
+/// scrobble is sent for, and what its echo joins.
+const OURS: &str = "('listen', 'device_log')";
 
 /// One delivery whose turn has come, as it is to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +217,7 @@ fn foreign_scrobbles(
     artist: &str,
     title: &str,
 ) -> Result<Vec<i64>, Error> {
-    let mut statement = connection.prepare_cached(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT i.played_at_utc_ms, i.artist, i.title FROM observation_import i
          JOIN history_observation o ON o.id = i.observation_id
          WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms BETWEEN ?2 AND ?3
@@ -199,11 +228,11 @@ fn foreign_scrobbles(
                AND (pe.excluded = 1
                     OR EXISTS (SELECT 1 FROM play_event_observation y
                                JOIN history_observation yo
-                                 ON yo.id = y.observation_id AND yo.kind = 'listen'
+                                 ON yo.id = y.observation_id AND yo.kind IN {OURS}
                                WHERE y.play_event_id = pe.id))
            )
-         ORDER BY i.played_at_utc_ms, o.id",
-    )?;
+         ORDER BY i.played_at_utc_ms, o.id"
+    ))?;
     let rows = statement.query_map((endpoint, lo * 1000, hi * 1000 + 999), |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -341,7 +370,8 @@ fn check_pending(
         counts: bool,
         excluded: bool,
         at: Option<i64>,
-        clock: String,
+        trusted: bool,
+        from_device: bool,
         evidence: String,
         account_has_it: bool,
         sent_from_another: bool,
@@ -355,8 +385,7 @@ fn check_pending(
     }
     let play: Option<PlayNow> = connection
         .prepare_cached(&format!(
-            "SELECT pe.counts, pe.excluded, pe.event_at_utc_ms, pe.clock_basis,
-                    pe.evidence_class,
+            "SELECT pe.counts, pe.excluded, pe.event_at_utc_ms, {}, pe.evidence_class,
                     EXISTS (SELECT 1 FROM play_event_observation x
                             JOIN history_observation xo ON xo.id = x.observation_id
                             WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2),
@@ -365,7 +394,8 @@ fn check_pending(
                             WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
                               AND other.id <> d.id
                               AND other.state NOT IN ('pending', 'withdrawn')),
-                    pe.recording_id, {NAMES}, pe.track_duration_ms
+                    pe.recording_id, {NAMES}, pe.track_duration_ms,
+                    pe.clock_basis = 'device_wall'
              FROM history_delivery d
              JOIN play_event_observation peo
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
@@ -373,14 +403,16 @@ fn check_pending(
              LEFT JOIN recording r ON r.id = pe.recording_id
              LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
              {NAME_JOINS}
-             WHERE d.id = ?1"
+             WHERE d.id = ?1",
+            trusted_clock!("d.observation_id")
         ))?
         .query_row((delivery, endpoint), |row| {
             Ok(PlayNow {
                 counts: row.get(0)?,
                 excluded: row.get(1)?,
                 at: row.get(2)?,
-                clock: row.get(3)?,
+                trusted: row.get(3)?,
+                from_device: row.get(14)?,
                 evidence: row.get(4)?,
                 account_has_it: row.get(5)?,
                 sent_from_another: row.get(6)?,
@@ -460,7 +492,12 @@ fn check_pending(
     if play.excluded {
         return Ok(PendingCheck::Withdraw("its play is excluded"));
     }
-    if play.clock != "hub_age" || play.evidence != "observed" {
+    if play.from_device && !play.trusted {
+        return Ok(PendingCheck::Withdraw(
+            "its player's scrobbling is off, or its clock was not checked",
+        ));
+    }
+    if !play.trusted || play.evidence != "observed" {
         return Ok(PendingCheck::Withdraw(
             "its play is not dated by a trusted clock",
         ));
@@ -572,12 +609,15 @@ struct UnplannedListen {
 /// Which clock bases `unplanned_listens` accepts.
 #[derive(Clone, Copy)]
 enum ClockScope {
-    /// Normal planning for outward sends: trusted `hub_age` plays only.
-    HubAgeOnly,
+    /// Normal planning for outward sends: plays dated by a trusted clock.
+    Trusted,
     /// Post-restore reconciliation: also include `server_wall` plays because
     /// a staged/outbox listen closed after a reboot falls back to `server_wall`
-    /// even though the pre-restore server may have dated it `hub_age` and sent it.
-    HubAgeOrWall,
+    /// even though the pre-restore server may have dated it `hub_age` and sent
+    /// it, and every play dated by a player's clock, whatever its read and its
+    /// player's settings are now: one that was sent before is known by its
+    /// second and its names.
+    OrWall,
 }
 
 /// The plays eligible to be sent to the account's endpoint that have no
@@ -593,13 +633,7 @@ fn eligible(
     listener: i64,
     from_ms: i64,
 ) -> Result<Vec<UnplannedListen>, Error> {
-    unplanned_listens(
-        connection,
-        endpoint,
-        listener,
-        from_ms,
-        ClockScope::HubAgeOnly,
-    )
+    unplanned_listens(connection, endpoint, listener, from_ms, ClockScope::Trusted)
 }
 
 fn unplanned_listens(
@@ -610,15 +644,15 @@ fn unplanned_listens(
     scope: ClockScope,
 ) -> Result<Vec<UnplannedListen>, Error> {
     let clock_clause = match scope {
-        ClockScope::HubAgeOnly => "pe.clock_basis = 'hub_age'",
-        ClockScope::HubAgeOrWall => "pe.clock_basis IN ('hub_age', 'server_wall')",
+        ClockScope::Trusted => trusted_clock!("peo.observation_id"),
+        ClockScope::OrWall => "pe.clock_basis IN ('hub_age', 'server_wall', 'device_wall')",
     };
     let mut statement = connection.prepare(&format!(
         "SELECT peo.observation_id, pe.event_at_utc_ms, pe.clock_basis, pe.time_precision_ms,
                 {NAMES}, pe.track_duration_ms
          FROM play_event pe
          JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
-         JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'listen'
+         JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
          JOIN recording r ON r.id = pe.recording_id
          LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
          {NAME_JOINS}
@@ -1310,7 +1344,7 @@ fn unmatched_imports_in(
 ) -> Result<Vec<UnmatchedImport>, Error> {
     let min_ms = min_s.saturating_mul(1000);
     let max_ms = max_s.saturating_mul(1000);
-    let mut statement = connection.prepare_cached(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT o.id, i.played_at_utc_ms, i.artist, i.title
          FROM observation_import i
          JOIN history_observation o ON o.id = i.observation_id
@@ -1324,11 +1358,11 @@ fn unmatched_imports_in(
                AND (pe.excluded = 1
                     OR EXISTS (SELECT 1 FROM play_event_observation y
                                JOIN history_observation yo
-                                 ON yo.id = y.observation_id AND yo.kind = 'listen'
+                                 ON yo.id = y.observation_id AND yo.kind IN {OURS}
                                WHERE y.play_event_id = pe.id))
            )
-         ORDER BY o.id",
-    )?;
+         ORDER BY o.id"
+    ))?;
     let rows = statement.query_map((endpoint, min_ms, max_ms), |row| {
         let at_ms: i64 = row.get(1)?;
         Ok(UnmatchedImport {
@@ -1652,7 +1686,7 @@ fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Resul
     Ok(())
 }
 
-/// Reconciles a newly ingested listen against any active post-restore window
+/// Reconciles a newly ingested listen, or line of a player's log, against any active post-restore window
 /// (for satellites reconnecting or deferred local outbox rows delivered after
 /// `release_hold`). Runs inside the listen-ingest transaction before
 /// `plan_deliveries` can observe the listen.
@@ -1710,7 +1744,7 @@ pub(crate) fn reconcile_late_listen(
                  JOIN play_event_observation primary_peo
                    ON primary_peo.play_event_id = pe.id AND primary_peo.role = 'primary'
                  JOIN history_observation o
-                   ON o.id = primary_peo.observation_id AND o.kind = 'listen'
+                   ON o.id = primary_peo.observation_id AND o.kind IN {OURS}
                  JOIN recording r ON r.id = pe.recording_id
                  LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
                  {NAME_JOINS}
@@ -1718,7 +1752,7 @@ pub(crate) fn reconcile_late_listen(
                    AND pe.listener_id = ?2
                    AND pe.event_at_utc_ms BETWEEN ?4 AND ?5
                    AND pe.counts = 1 AND pe.excluded = 0 AND pe.evidence_class = 'observed'
-                   AND pe.clock_basis IN ('hub_age', 'server_wall')
+                   AND pe.clock_basis IN ('hub_age', 'server_wall', 'device_wall')
                    AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                                    JOIN history_observation xo ON xo.id = x.observation_id
                                    WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
@@ -1786,12 +1820,14 @@ pub(crate) fn reconcile_late_listen(
                 return Ok(None);
             }
             let plays: i64 = connection.query_row(
-                "SELECT count(*) FROM play_event pe
-                 JOIN play_event_observation peo
-                   ON peo.play_event_id = pe.id AND peo.role = 'primary'
-                 JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'listen'
-                 WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
-                   AND pe.counts = 1 AND pe.excluded = 0",
+                &format!(
+                    "SELECT count(*) FROM play_event pe
+                     JOIN play_event_observation peo
+                       ON peo.play_event_id = pe.id AND peo.role = 'primary'
+                     JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
+                     WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
+                       AND pe.counts = 1 AND pe.excluded = 0"
+                ),
                 (listener, play_s * 1000, play_s * 1000 + 999),
                 |row| row.get(0),
             )?;
@@ -2000,7 +2036,7 @@ impl LibraryStore {
                     endpoint,
                     listener,
                     held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
-                    ClockScope::HubAgeOrWall,
+                    ClockScope::OrWall,
                 )?;
                 candidates.extend(unplanned.into_iter().map(ReconcileCandidate::Unplanned));
 

@@ -2,7 +2,7 @@
 
 Optional integrations in Ritornel are compiled-in Rust crates behind narrow traits, toggled by Cargo features on `ritornel-server`. The core server owns the library, identity resolution, listening history, audio playback, and the wire contract (`ARCHITECTURE.md`); plugins extend that core without forcing every build to carry every dependency.
 
-This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
+This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), the Rockbox device family (`crates/ritornel-device-rockbox`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
 
 ## Plugin model
 
@@ -16,7 +16,8 @@ ritornel-source ◄── ritornel-musicbrainz ◄── ritornel-server (featur
 
 This boundary is checked in CI by `scripts/check-deps.py`:
 
-- `ritornel-source` and `ritornel-device` depend on no other workspace crate.
+- `ritornel-source` depends on no other workspace crate, and `ritornel-device` on none but `ritornel-windows`, whose calls it reads a mounted volume with on Windows.
+- `ritornel-device-rockbox` depends only on `ritornel-device` among the core's crates and never links `rusqlite`, and `ritornel-engine` never depends on it.
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
@@ -38,10 +39,11 @@ Traits in `ritornel-source` are treated as unstable until at least two plugins i
 
 ## Devices
 
-`crates/ritornel-device` defines what a device family implements and the transport-independent types it shares with the engine, as `ritornel-source` does for a source. No family implements it yet.
+`crates/ritornel-device` defines what a device family implements and the transport-independent types it shares with the engine, as `ritornel-source` does for a source. Two families implement it: the folder, built into the engine (`sync::FolderDriver`), and Rockbox.
 
 - **`DeviceDriver`** is one family: what it can do and what its devices play (`Description`), whether a mounted `Volume` is one of its devices (`recognises`), and a session on one (`open`). It never mounts anything.
 - **`DeviceSession`** is one device held open. It reads a probe, an inventory in pages, named objects (`stat`), a range of a file, its play logs, its storage and its marker. It writes an object from a reader (`put`), deletes one, and writes or removes the marker. It closes with or without ejecting. It keeps nothing. On `Probe`, `log_clock` (`LogClock::Local` or `LogClock::Utc`) reports which clock the device writes its play log in where it keeps one (seeded from the first probe that reports one without overwriting a stored choice), and `clock` (`ClockPair`) reports the host's Unix ms alongside the device's raw clock face value encoded as though UTC, interpreted by the hub using the target's stored `log_clock`.
+- **`DeviceDriver::play_lines`** reads the lines of a family's own log from bytes, with no device, so a log that was kept can be read again.
 
 Three things hold for every write:
 
@@ -51,12 +53,35 @@ Three things hold for every write:
 
 An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or the persistent ID a device gives it. An `ObjectPath` cannot lead up or be absolute, and `ObjectPath::under` is the only way to make it a path on the host: it refuses a name that some host reads as another place, such as a Windows drive, stream or device, or as another file, so no such file is ever opened, written or deleted. No verb exposes how a device is reached.
 
+### Mounted volumes
+
+`ritornel_device::mounted` is what every family reached as a mounted volume does the same way. `MountedSession` implements `DeviceSession`, and a family adds only what it knows besides (`Family`: its probe and where its logs are).
+
+- **Through no link.** Every path is walked one folder at a time from the root. On macOS and Linux each folder is opened relative to the last without following a link (`openat` with `O_NOFOLLOW`), so what is swapped meanwhile changes nothing; on Windows each part is looked at and refused if it is a link or a junction. A link is listed in an inventory as something in the way, with no length, and is never read, written through or deleted. So is a name that `ObjectPath::under` refuses, as something that takes its length.
+- **In scope.** Writes stay inside the music root of the inventory they stand on, and inside `.ritornel/`.
+- **The marker.** `.ritornel/root.json` (`RootMarker`) names the target, the root, the epoch and the last run that finished. A write is refused unless the marker names its authority's root and epoch. The marker itself is written only for the root and epoch its own text names, and `remove_marker` removes only one that names its authority's, with what was left half written and the folder if nothing else is in it. One that is not there is removed already.
+- **Publishing.** A file is staged as `.ritornel/tmp/*.part` while it is hashed, synced, and its sample read back, then renamed. A rename that refuses an occupied name is used where the system has one, and otherwise the name is looked at first: on FAT those are two steps, and Ritornel being the one writer is what closes the gap. A replace looks at the old file's signature again right before it is renamed over. With `delete_first` the old file goes before the new one is staged.
+- **Room.** A put that would leave less than the reserve free, its length rounded up to the device's cluster, is refused as `NoSpace`.
+- **Sidecars.** No extended attribute is written, and macOS may still make a `._` file beside one Ritornel wrote. `clear_sidecars` deletes one only when the caller names the file it is beside, this session's inventory did not see it, its file is there, and it opens with AppleDouble's own magic number. Every other one is counted and left.
+- **Eject** is the host's (`mounted::Eject`), handed to the family when it is made. A family without one, or a volume that is not removable, answers `Unsupported`.
+
+### The folder
+
+`sync::FolderDriver` is a plain directory, on a server's own disk or a removable volume. `sync::check_folder` refuses one that is, holds or lies inside one of the library's folders, the data directory or another target's folder, by its real path and by what the system says each folder is, and one whose marker names a target that is bound elsewhere. Where a folder is on this machine is in `server.db` (`sync_root`). `sync::find_folder` finds a removable one wherever its volume is mounted, by the volume's serial, size and partition and by its marker, and `sync::root_here` says whether an always-present one is where it was.
+
+### Rockbox
+
+`crates/ritornel-device-rockbox` recognises a mounted volume that has `.rockbox/rockbox-info.txt`, so one record serves Rockbox's own USB mode and Apple's disk mode. What the USB device says of itself (`Volume::usb`) is kept with the probe and recognises nothing. The probe reads `rockbox-info.txt` and `config.cfg`: `play log: off` is `Logging::Off` and the note `logging_off`, and a database that does not update itself is `database_manual`. A setting that is not written is at its default, so a log that is not mentioned is `Unknown`. Nothing under `.rockbox/` is ever written. The family plays FLAC and MP3, and starts at 5 MB/s.
+
+`playback.log` is `timestamp:elapsed_ms:total_ms:path` (`log::lines`). A line that starts with `#` is a comment wherever it is. A path's volume, such as `/<HDD0>/`, is stripped, and a plain `/Music/…` is taken too. A last line with no line end is left for the next read. The probe shows no clock, since nothing Rockbox leaves on the volume does, so no play read from one is sent outward until something does ([`docs/internals/history.md`](history.md), "Device logs").
+
 ## Shipped crates and Cargo features
 
 | Crate or feature | Role |
 |---|---|
 | `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Question`, `Reply`, `Error`). Zero workspace dependencies. |
-| `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, and data types (`Description`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `Marker`, `DeviceError`). Zero workspace dependencies. |
+| `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, and data types (`Description`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `PlayLine`, `RootMarker`, `DeviceError`), and the session every mounted volume shares (`mounted`). No workspace dependency but `ritornel-windows`, on Windows. |
+| `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. The server does not link it yet. |
 | `crates/ritornel-lastfm` | Last.fm plugin built on `scrobl`. Implements `HistorySource` (`LastfmSource`) for chunked, page-checked history import and loved tracks, plus sign-in (`SignIn`, `Account`), Now Playing, and scrobbling (`scrobble` module). Exposes a `fake` feature providing a loopback mock server for integration tests. |
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue`, on `reqwest` with rustls and a runtime of its own: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, at most one request a second. Exposes a `fake` feature providing a loopback mock server for tests. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `corrections.lookup`. The hub is built with it. Without it, `corrections.lookup` answers `unavailable` with the reason `no_catalogue`. |

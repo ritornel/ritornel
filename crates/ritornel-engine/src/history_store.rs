@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{DeviceKind, PlayedVia};
 use ritornel_domain::history::{
-    self as derive, Binding, ContextKind, CopyKind, Correction, EndReason, Import, Inputs, Listen,
-    Play, PlayRule, Received, RecordingOverride, StartReason, Verb, Window, ZonePeriod,
+    self as derive, Binding, ContextKind, CopyKind, Correction, DeviceLine, EndReason, Import,
+    Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason, Verb, Window,
+    ZonePeriod,
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -391,6 +392,52 @@ fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
         if let Some(listen) = one.query_row([observation], listen).optional()? {
             found.push(listen);
         }
+    }
+    Ok(found)
+}
+
+const LINE_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
+    d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
+    min(r.read_at_ms, coalesce(held.ended_at_ms, r.read_at_ms)),
+    coalesce(r.clock_agreed, 0), d.possible_repeat, json_extract(o.payload_json, '$.hostZone')
+    FROM history_observation o
+    JOIN observation_device_log d ON d.observation_id = o.id
+    JOIN device_log_read r ON r.id = d.read_id
+    JOIN sync_object held ON held.id = d.sync_object_id";
+
+fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
+    Ok(DeviceLine {
+        observation: row.get(0)?,
+        endpoint: row.get(1)?,
+        listener: row.get(2)?,
+        source_item: row.get(3)?,
+        ended_wall_s: row.get(4)?,
+        position_ms: row.get(5)?,
+        length_ms: row.get(6)?,
+        written_at_ms: row.get(7)?,
+        read_at_ms: row.get(8)?,
+        clock_agreed: row.get(9)?,
+        possible_repeat: row.get(10)?,
+        host_zone: row.get(11)?,
+    })
+}
+
+/// The lines of play logs with these observation IDs, or every one, of those
+/// that resolved to a file Ritornel wrote.
+fn device_lines(
+    connection: &Connection,
+    only: Option<&BTreeSet<i64>>,
+) -> Result<Vec<DeviceLine>, Error> {
+    let Some(only) = only else {
+        let mut statement =
+            connection.prepare_cached(&format!("SELECT {LINE_COLUMNS} ORDER BY o.id"))?;
+        let all = statement.query_map([], device_line)?;
+        return Ok(all.collect::<Result<_, _>>()?);
+    };
+    let mut one = connection.prepare_cached(&format!("SELECT {LINE_COLUMNS} WHERE o.id = ?1"))?;
+    let mut found = Vec::new();
+    for observation in only {
+        found.extend(one.query_row([observation], device_line).optional()?);
     }
     Ok(found)
 }
@@ -797,6 +844,26 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
             )?);
         }
         near.extend(crate::history_streams::neighbours(connection, at)?);
+    } else if what == "device_log" {
+        // The same line in another log.
+        let joined: Vec<i64> = connection
+            .prepare_cached(
+                "SELECT other.observation_id FROM observation_device_log mine
+                 JOIN history_observation o ON o.id = mine.observation_id
+                 JOIN history_endpoint e ON e.kind = 'device_log' AND e.id <> o.endpoint_id
+                 JOIN history_observation p ON p.endpoint_id = e.id
+                                           AND p.listener_id = o.listener_id
+                 JOIN observation_device_log other
+                   ON other.observation_id = p.id
+                  AND other.device_ended_at = mine.device_ended_at
+                  AND other.position_ms IS mine.position_ms
+                  AND other.track_length_ms IS mine.track_length_ms
+                 WHERE mine.observation_id = ?1",
+            )?
+            .query_map([at], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        near.extend(joined);
+        near.extend(echoes_of(connection, at)?);
     } else {
         for sql in [
             "SELECT p.id FROM history_observation o
@@ -905,10 +972,10 @@ fn link_plays(
                     zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow,
                     calendar_basis, evidence_class, ms_played, track_duration_ms, outcome, counts,
                     count_basis, play_rule_version, grouper_version, excluded, context_kind,
-                    context_ref, shuffle, rev)
+                    context_ref, shuffle, rev, not_before_ms, not_after_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                          ?17, 'observed', ?18, ?19, ?20, ?21, ?29, ?22, ?23, ?24, ?25,
-                         ?26, ?27, ?28)",
+                         ?26, ?27, ?28, ?30, ?31)",
             )?
             .execute(rusqlite::params![
                 play_id(&endpoint, &key),
@@ -940,6 +1007,8 @@ fn link_plays(
                 play.shuffle,
                 write.rev(),
                 play.count_basis.as_str(),
+                time.bounds_ms.map(|(from, _)| from),
+                time.bounds_ms.map(|(_, to)| to),
             ])?;
         let event = connection.last_insert_rowid();
         heard.link(&crate::history_heard::ToLink {
@@ -1052,17 +1121,20 @@ pub(crate) fn rederive(
     drop_plays_of(write, &around, &mut heard)?;
     let listens = listens(connection, Some(&around))?;
     let imports = imports(connection, Some(&around))?;
+    let lines = device_lines(connection, Some(&around))?;
     let streams = crate::history_streams::streams(connection, Some(&around))?;
     let items: BTreeSet<i64> = listens
         .iter()
         .map(|listen| listen.source_item)
         .chain(imports.iter().map(|import| import.source_item))
+        .chain(lines.iter().map(|line| line.source_item))
         .chain(streams.iter().map(|stream| stream.source_item))
         .collect();
     let tracks: BTreeSet<i64> = streams.iter().map(|stream| stream.source_item).collect();
     let plays = derive::derive(&Inputs {
         listens: &listens,
         imports: &imports,
+        device_lines: &lines,
         bindings: &bindings(connection, Some(&items))?,
         corrections: &corrections(connection)?,
         zone_periods: &zone_periods(connection)?,
@@ -1082,6 +1154,7 @@ pub(crate) fn derive_all(connection: &Connection, rule: PlayRule) -> Result<Vec<
     Ok(derive::derive(&Inputs {
         listens: &listens,
         imports: &imports,
+        device_lines: &device_lines(connection, None)?,
         bindings: &bindings(connection, None)?,
         corrections: &corrections(connection)?,
         zone_periods: &zone_periods(connection)?,
@@ -1195,8 +1268,23 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     })? {
         found.push(id?);
     }
+    let (line_where, line_params) = window_where(window, LINE_TIME);
+    let mut lines = connection.prepare(&format!(
+        "SELECT o.id FROM history_observation o
+         JOIN observation_device_log d ON d.observation_id = o.id
+         WHERE {line_where}"
+    ))?;
+    for id in lines.query_map(rusqlite::params_from_iter(line_params), |row| {
+        row.get::<_, i64>(0)
+    })? {
+        found.push(id?);
+    }
     Ok(found)
 }
+
+/// What a correction's window takes a log's line to be at: the device's own
+/// time, and before any other where the line gives none.
+const LINE_TIME: &str = "coalesce(d.device_ended_at * 1000, -9223372036854775808)";
 
 /// Sets aside each of `targets`, observations of the account's history,
 /// with an `exclude` correction of its own on the manual endpoint, which
@@ -1453,6 +1541,19 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
                ON l.observation_id = o.id
               AND (w.from_ms IS NULL OR l.started_at_utc_ms >= w.from_ms)
               AND (w.to_ms IS NULL OR l.started_at_utc_ms < w.to_ms)
+             JOIN play_event_observation peo ON peo.observation_id = o.id
+             UNION ALL
+             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
+             FROM active_win w
+             JOIN history_observation o
+               ON o.endpoint_id = w.endpoint_id
+              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
+             JOIN observation_device_log d
+               ON d.observation_id = o.id
+              AND (w.from_ms IS NULL
+                   OR coalesce(d.device_ended_at * 1000, -9223372036854775808) >= w.from_ms)
+              AND (w.to_ms IS NULL
+                   OR coalesce(d.device_ended_at * 1000, -9223372036854775808) < w.to_ms)
              JOIN play_event_observation peo ON peo.observation_id = o.id
          ),
          winner AS (
@@ -1765,6 +1866,11 @@ fn play_rows(
            CASE WHEN pe.recording_id IS NULL THEN
              (SELECT l.queued_appearance_id FROM play_event_observation peo
               JOIN observation_listen l ON l.observation_id = peo.observation_id
+              WHERE peo.play_event_id = pe.id AND peo.role = 'primary'
+              UNION ALL
+              SELECT held.appearance_id FROM play_event_observation peo
+              JOIN observation_device_log d ON d.observation_id = peo.observation_id
+              JOIN sync_object held ON held.id = d.sync_object_id
               WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
            END)
          LEFT JOIN artist_credit ac

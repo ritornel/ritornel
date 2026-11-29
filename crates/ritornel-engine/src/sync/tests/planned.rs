@@ -1,0 +1,925 @@
+//! Every outcome of a plan, from states made up for the purpose.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ritornel_contract::{
+    Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceBasis,
+    SyncDeviceChoice, SyncDeviceHow, SyncDeviceWhenFull,
+};
+use ritornel_device::{Digest, Object, ObjectKey, ObjectPath, Signature, Storage};
+
+use crate::Id;
+use crate::sync::*;
+use crate::transcode::{AudioAsset, Codec, ProjectionKey, Sent, Tags, projection_key};
+
+const CLUSTER: u64 = 1_000;
+const SOURCE: Id = Id::from_bytes([0xa0; 16]);
+
+/// What a track's file is told by: its audio, its title and its picture.
+fn key(n: i64, title: &str, codec: Codec, cover: u8) -> ProjectionKey {
+    projection_key(
+        AudioAsset {
+            scheme: 1,
+            hash: blake3::hash(&n.to_be_bytes()),
+        },
+        Sent::AsIs(codec),
+        &Tags {
+            title: Some(title.to_owned()),
+            ..Tags::default()
+        },
+        Some((blake3::hash(&[cover]), 500)),
+        false,
+    )
+    .unwrap()
+}
+
+fn format(codec: Codec) -> Format {
+    Format {
+        codec: codec.extension().to_owned(),
+        lossless: codec == Codec::Flac,
+        bit_depth: None,
+        sample_rate_hz: 44_100,
+        bitrate_kbps: None,
+    }
+}
+
+fn id(n: i64) -> Id {
+    Id::from_bytes([u8::try_from(n).unwrap(); 16])
+}
+
+fn made(n: i64, bytes: u64) -> Made {
+    Made {
+        key: key(n, "Kites", Codec::Flac, 1),
+        codec: Codec::Flac,
+        how: SyncDeviceHow::AsIs,
+        size: FileSize { bytes, exact: true },
+        encode_ms: 0,
+        item: n,
+        revision: n,
+        from: format(Codec::Flac),
+        to: format(Codec::Flac),
+    }
+}
+
+fn path(n: i64) -> String {
+    format!("Music/Moss Arcade/Tin Weather/{n:02} Kites.flac")
+}
+
+fn keyed(path: &str) -> ObjectKey {
+    ObjectKey::Path(ObjectPath::new(path).unwrap())
+}
+
+fn sig(bytes: u64, n: u8) -> Signature {
+    Signature {
+        bytes,
+        sampled: Digest([n; 32]),
+    }
+}
+
+/// Three states, in the making.
+struct States {
+    units: Vec<Unit>,
+    tracks: HashMap<i64, Track>,
+    baselines: Vec<Baseline>,
+    seen: Seen,
+    storage: Storage,
+    settings: Settings,
+    choices: Vec<Choice>,
+    masters: HashMap<i64, Master>,
+    speed: Speed,
+}
+
+impl States {
+    fn new() -> Self {
+        Self {
+            units: Vec::new(),
+            tracks: HashMap::new(),
+            baselines: Vec::new(),
+            seen: Seen::default(),
+            storage: Storage {
+                total_bytes: 1_000_000,
+                free_bytes: 500_000,
+                cluster_bytes: CLUSTER,
+            },
+            settings: Settings {
+                reserve_bytes: Some(0),
+                limit_bytes: None,
+                when_full: SyncDeviceWhenFull::Ask,
+            },
+            choices: Vec::new(),
+            masters: HashMap::new(),
+            speed: Speed {
+                write_bps: 5_000_000,
+                encode_rate: 100.0,
+            },
+        }
+    }
+
+    /// Wants track `n`, in a unit of its own.
+    fn want(&mut self, n: i64, file: Result<Made, Unmade>) -> &mut Self {
+        self.units.push(Unit {
+            source: SOURCE,
+            tracks: vec![n],
+        });
+        self.tracks.insert(
+            n,
+            Track {
+                appearance: n,
+                id: id(n),
+                album: Some(id(99)),
+                names: Names {
+                    album_artist: Some("Moss Arcade".to_owned()),
+                    album: Some("Tin Weather".to_owned()),
+                    title: Some("Kites".to_owned()),
+                    disc: None,
+                    track: u32::try_from(n).ok(),
+                },
+                file,
+            },
+        );
+        self
+    }
+
+    /// Track `n` was written, `bytes` long, as it would be now.
+    fn wrote(&mut self, n: i64, bytes: u64) -> &mut Self {
+        self.baselines.push(Baseline {
+            object: 100 + n,
+            appearance: n,
+            id: id(n),
+            album: Some(id(99)),
+            path: path(n),
+            key: key(n, "Kites", Codec::Flac, 1),
+            signature: sig(bytes, u8::try_from(n).unwrap()),
+        });
+        self
+    }
+
+    fn see(&mut self, path: &str, bytes: u64) -> &mut Self {
+        self.seen.objects.push(Object {
+            key: keyed(path),
+            path: path.to_owned(),
+            bytes,
+            modified_ms: Some(7),
+        });
+        self
+    }
+
+    /// Track `n` was written and is there.
+    fn holds(&mut self, n: i64, bytes: u64) -> &mut Self {
+        self.wrote(n, bytes).see(&path(n), bytes)
+    }
+
+    fn absent(&mut self, n: i64) -> &mut Self {
+        self.seen.asked.insert(path(n), None);
+        self
+    }
+
+    fn plan(&self) -> Plan {
+        Plan::of(&Inputs {
+            target: id(1),
+            naming: Naming {
+                music_root: "Music",
+                prefix_bytes: 0,
+                max_bytes: 250,
+            },
+            units: &self.units,
+            tracks: &self.tracks,
+            baselines: &self.baselines,
+            seen: &self.seen,
+            basis: SyncDeviceBasis::Live,
+            storage: self.storage,
+            settings: self.settings,
+            choices: &self.choices,
+            speed: self.speed,
+            master: &|appearance| {
+                self.masters
+                    .get(&appearance)
+                    .copied()
+                    .unwrap_or(Master::Here)
+            },
+        })
+    }
+
+    /// Each action: what it does, why, and to what.
+    fn told(&self) -> Vec<(Kind, Reason, i64)> {
+        told(&self.plan())
+    }
+
+    fn choose(&mut self, choice: SyncDeviceChoice) {
+        let conflict = self
+            .plan()
+            .actions
+            .into_iter()
+            .find(|action| action.kind == Kind::Conflict)
+            .unwrap();
+        self.choices.push(Choice {
+            action: conflict.id,
+            signature: signature_text(&conflict.conflict.unwrap().signature.unwrap()),
+            choice,
+        });
+    }
+}
+
+fn told(plan: &Plan) -> Vec<(Kind, Reason, i64)> {
+    plan.actions
+        .iter()
+        .map(|action| {
+            (
+                action.kind,
+                action.reason,
+                action.appearance.unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn what_is_wanted_and_not_there_is_added_and_a_second_run_does_nothing() {
+    let mut first = States::new();
+    for n in 1..=3 {
+        first.want(n, Ok(made(n, 4_500)));
+    }
+    let plan = first.plan();
+    assert_eq!(
+        told(&plan),
+        [
+            (Kind::Add, Reason::Source, 1),
+            (Kind::Add, Reason::Source, 2),
+            (Kind::Add, Reason::Source, 3)
+        ]
+    );
+    let add = &plan.actions[1];
+    assert_eq!(add.path, Some(path(2)));
+    assert_eq!((add.source, add.album), (Some(SOURCE), Some(id(99))));
+    assert_eq!((add.expect_old, &add.old), (None, &None));
+    assert_eq!(plan.figures.to_copy_bytes, 13_500);
+    // Each is five clusters.
+    assert_eq!(plan.figures.free_after_bytes, 500_000 - 15_000);
+    assert!(plan.fits && plan.figures.exact && plan.close.is_empty());
+    let mut second = States::new();
+    for n in 1..=3 {
+        second.want(n, Ok(made(n, 4_500))).holds(n, 4_500);
+    }
+    let plan = second.plan();
+    assert!(plan.actions.is_empty() && plan.close.is_empty());
+    assert_eq!((plan.figures.to_copy_bytes, plan.managed), (0, 3));
+    assert_eq!(plan.figures.estimated_ms, 0);
+    assert_ne!(plan.fingerprint(), first.plan().fingerprint());
+    // The second run opens no file, and asks whether none is there.
+    assert_eq!(plan, {
+        for n in 1..=3 {
+            second.masters.insert(n, Master::Gone);
+        }
+        second.plan()
+    });
+}
+
+#[test]
+fn a_file_is_replaced_for_the_most_that_changed_and_keeps_its_path_but_for_its_format() {
+    for (n, new, reason) in [
+        (1, key(1, "Lanterns", Codec::Flac, 1), Reason::Tags),
+        (1, key(1, "Kites", Codec::Flac, 2), Reason::Cover),
+        (1, key(1, "Lanterns", Codec::Flac, 2), Reason::Tags),
+        (1, key(9, "Lanterns", Codec::Flac, 2), Reason::Audio),
+    ] {
+        let mut states = States::new();
+        let mut file = made(n, 4_500);
+        file.key = new;
+        states.want(n, Ok(file)).holds(n, 4_600);
+        let plan = states.plan();
+        assert_eq!(told(&plan), [(Kind::Replace, reason, 1)]);
+        let replace = &plan.actions[0];
+        assert_eq!(replace.path, Some(path(1)));
+        assert_eq!(replace.old, Some((101, path(1))));
+        assert_eq!(replace.expect_old, Some(sig(4_600, 1)));
+        assert_eq!(
+            plan.to_do(true).count(),
+            usize::from(reason == Reason::Audio)
+        );
+        assert_eq!(plan.to_do(false).count(), 1);
+    }
+    let mut states = States::new();
+    let mut file = made(1, 4_500);
+    (file.key, file.codec) = (key(1, "Kites", Codec::Mp3, 1), Codec::Mp3);
+    states.want(1, Ok(file)).holds(1, 4_600);
+    let plan = states.plan();
+    assert_eq!(told(&plan), [(Kind::Replace, Reason::Format, 1)]);
+    assert_eq!(
+        plan.actions[0].path.as_deref(),
+        Some("Music/Moss Arcade/Tin Weather/01 Kites.mp3")
+    );
+    assert_eq!(plan.actions[0].old, Some((101, path(1))));
+}
+
+#[test]
+fn a_missing_file_is_added_again_only_once_it_was_asked_for_by_name() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500))).wrote(1, 4_500);
+    states.wrote(2, 4_500);
+    // Not listed, and not asked for: nothing is said of either.
+    assert!(states.plan().actions.is_empty());
+    assert_eq!(
+        reads_needed(&states.baselines, &states.seen.objects, &BTreeSet::new()),
+        (vec![keyed(&path(1)), keyed(&path(2))], Vec::new())
+    );
+    states.absent(1).absent(2);
+    let plan = states.plan();
+    assert_eq!(told(&plan), [(Kind::Add, Reason::Source, 1)]);
+    assert_eq!(plan.actions[0].path, Some(path(1)), "it goes where it was");
+    let missing = |object| Closing {
+        object,
+        reason: EndReason::Missing,
+    };
+    assert_eq!(plan.close, [missing(101), missing(102)]);
+    assert_eq!(plan.missing_or_unwanted, 2);
+    // Asked for by name, it is there after all.
+    let object = Object {
+        key: keyed(&path(1)),
+        path: path(1),
+        bytes: 4_500,
+        modified_ms: None,
+    };
+    states.seen.asked.insert(path(1), Some(object));
+    assert_eq!(states.plan().close, [missing(102)]);
+}
+
+#[test]
+fn what_is_wanted_no_more_is_removed_only_while_its_master_is_there() {
+    for (master, kind, reason) in [
+        (Master::Here, Kind::Remove, Reason::NotWanted),
+        (
+            Master::Unreachable,
+            Kind::Blocked,
+            Reason::MasterUnavailable,
+        ),
+        (Master::Gone, Kind::Conflict, Reason::MasterGone),
+    ] {
+        let mut states = States::new();
+        states.holds(1, 4_500).masters.insert(1, master);
+        let plan = states.plan();
+        assert_eq!(told(&plan), [(kind, reason, 1)]);
+        assert!(plan.close.is_empty());
+        assert_eq!(
+            plan.to_do(false).count(),
+            usize::from(master == Master::Here)
+        );
+        // One that goes must be what was written.
+        let expected = (kind == Kind::Remove).then(|| sig(4_500, 1));
+        assert_eq!(plan.actions[0].expect_old, expected);
+    }
+}
+
+#[test]
+fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
+    let mut states = States::new();
+    states
+        .want(1, Ok(made(1, 4_500)))
+        .wrote(1, 4_500)
+        .see(&path(1), 9_000);
+    let changed = [(Kind::Conflict, Reason::ChangedOnDevice, 1)];
+    let (asked, signed) = reads_needed(&states.baselines, &states.seen.objects, &BTreeSet::new());
+    assert_eq!((asked.len(), signed), (0, vec![keyed(&path(1))]));
+    // Unread, it can be chosen about by no one.
+    let plan = states.plan();
+    assert_eq!(told(&plan), changed);
+    assert_eq!(plan.actions[0].conflict.as_ref().unwrap().signature, None);
+    states.seen.signed.insert(path(1), sig(9_000, 50));
+    let plan = states.plan();
+    let conflict = plan.actions[0].conflict.clone().unwrap();
+    assert_eq!(
+        (
+            conflict.library_bytes,
+            conflict.device_bytes,
+            conflict.device_ms
+        ),
+        (Some(4_500), 9_000, Some(7))
+    );
+    assert_eq!(plan.counts.conflict.tracks, 1);
+    let choose = |choice| {
+        let mut states = States {
+            units: states.units.clone(),
+            tracks: states.tracks.clone(),
+            baselines: states.baselines.clone(),
+            seen: states.seen.clone(),
+            ..States::new()
+        };
+        states.choose(choice);
+        states
+    };
+    // The library's takes its place, and destroys that file and no other.
+    let library = choose(SyncDeviceChoice::KeepLibrary);
+    let plan = library.plan();
+    assert_eq!(told(&plan), [(Kind::Replace, Reason::ChangedOnDevice, 1)]);
+    assert_eq!(plan.actions[0].expect_old, Some(sig(9_000, 50)));
+    // The device's stays, and what is still wanted there is blocked by it.
+    let device = choose(SyncDeviceChoice::KeepDevice);
+    let plan = device.plan();
+    assert_eq!(told(&plan), [(Kind::Blocked, Reason::PathTaken, 1)]);
+    assert_eq!(
+        plan.close,
+        [Closing {
+            object: 101,
+            reason: EndReason::Unmanaged
+        }]
+    );
+    assert_eq!(plan.unmanaged.len(), 1);
+    // Nothing, for now.
+    let skip = choose(SyncDeviceChoice::Skip);
+    let plan = skip.plan();
+    assert_eq!(told(&plan), changed);
+    assert!(breakers(&plan, &skip.settings).is_empty());
+    assert_eq!(
+        breakers(&states.plan(), &states.settings),
+        [Breaker::Conflict]
+    );
+    // It changed again since it was shown: the choice says nothing.
+    for mut states in [library, device, skip] {
+        states.seen.signed.insert(path(1), sig(9_000, 51));
+        let plan = states.plan();
+        assert_eq!(told(&plan), changed);
+        assert_eq!(plan.actions[0].conflict.as_ref().unwrap().choice, None);
+    }
+}
+
+#[test]
+fn a_file_of_the_same_length_that_an_earlier_run_doubted_is_a_conflict_too() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500))).holds(1, 4_500);
+    let doubted = BTreeSet::from([path(1)]);
+    let (_, signed) = reads_needed(&states.baselines, &states.seen.objects, &doubted);
+    assert_eq!(signed, [keyed(&path(1))]);
+    states.seen.signed.insert(path(1), sig(4_500, 1));
+    assert!(states.plan().actions.is_empty());
+    states.seen.signed.insert(path(1), sig(4_500, 2));
+    assert_eq!(
+        states.told(),
+        [(Kind::Conflict, Reason::ChangedOnDevice, 1)]
+    );
+}
+
+#[test]
+fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
+    let of = |gone: bool, choice| {
+        let mut states = States::new();
+        if gone {
+            states.holds(1, 4_500).masters.insert(1, Master::Gone);
+        } else {
+            states.wrote(1, 4_500).see(&path(1), 9_000);
+            states.seen.signed.insert(path(1), sig(9_000, 50));
+        }
+        states.choose(choice);
+        states.plan()
+    };
+    for (gone, shown, reason) in [
+        (true, sig(4_500, 1), Reason::MasterGone),
+        (false, sig(9_000, 50), Reason::ChangedOnDevice),
+    ] {
+        let removed = of(gone, SyncDeviceChoice::KeepLibrary);
+        assert_eq!(told(&removed), [(Kind::Remove, reason, 1)]);
+        assert_eq!(removed.actions[0].expect_old, Some(shown));
+        let kept = of(gone, SyncDeviceChoice::KeepDevice);
+        assert!(kept.actions.is_empty());
+        assert_eq!(kept.close[0].reason, EndReason::Unmanaged);
+        let skipped = of(gone, SyncDeviceChoice::Skip);
+        assert_eq!(told(&skipped), [(Kind::Conflict, reason, 1)]);
+        assert!(skipped.close.is_empty());
+    }
+}
+
+#[test]
+fn what_cannot_be_written_is_blocked_and_what_is_there_stays() {
+    // Nothing to write it from, or in no format the device plays.
+    for (why, reason) in [
+        (Unmade::NoSource, Reason::NoSource),
+        (Unmade::NoFormat, Reason::NoFormat),
+    ] {
+        let mut states = States::new();
+        states.want(1, Err(why)).holds(1, 4_500).want(2, Err(why));
+        let plan = states.plan();
+        assert_eq!(
+            told(&plan),
+            [(Kind::Blocked, reason, 1), (Kind::Blocked, reason, 2)]
+        );
+        assert!(plan.close.is_empty());
+    }
+    // Its master is away, or was lost since the last scan.
+    for (master, reason) in [
+        (Master::Unreachable, Reason::MasterUnavailable),
+        (Master::Gone, Reason::NoSource),
+    ] {
+        let mut states = States::new();
+        let mut retagged = made(1, 4_500);
+        retagged.key = key(1, "Lanterns", Codec::Flac, 1);
+        states.want(1, Ok(retagged)).holds(1, 4_500);
+        states.want(2, Ok(made(2, 4_500)));
+        states.masters.extend([(1, master), (2, master)]);
+        assert_eq!(
+            states.told(),
+            [(Kind::Blocked, reason, 1), (Kind::Blocked, reason, 2)]
+        );
+    }
+    // A file Ritornel did not write is where it would go, whatever its case.
+    for taken in [path(1), path(1).to_uppercase()] {
+        let mut states = States::new();
+        states.want(1, Ok(made(1, 4_500))).see(&taken, 10);
+        let plan = states.plan();
+        assert_eq!(told(&plan), [(Kind::Blocked, Reason::PathTaken, 1)]);
+        assert_eq!(plan.unmanaged.len(), 1);
+    }
+}
+
+#[test]
+fn files_ritornel_did_not_write_are_counted_and_never_touched() {
+    let mut states = States::new();
+    states.holds(1, 4_500).want(1, Ok(made(1, 4_500)));
+    states
+        .see("Music/theirs/b.mp3", 1_500)
+        .see("Music/theirs/a.mp3", 10)
+        .see("Music/Moss Arcade/Tin Weather/._01 Kites.flac", 10);
+    let plan = states.plan();
+    assert!(plan.actions.is_empty() && plan.close.is_empty());
+    let paths: Vec<_> = plan.unmanaged.iter().map(|one| one.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "Music/Moss Arcade/Tin Weather/._01 Kites.flac",
+            "Music/theirs/a.mp3",
+            "Music/theirs/b.mp3"
+        ]
+    );
+    assert_eq!(plan.sidecars, 1);
+    assert_eq!(plan.room.now.unmanaged_bytes, 4_000);
+    assert_eq!(plan.room.now.managed_bytes, 5_000);
+}
+
+#[test]
+fn a_device_that_is_away_is_planned_from_what_was_recorded_of_it() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500))).wrote(1, 4_500);
+    states.want(2, Ok(made(2, 4_500)));
+    states.wrote(3, 4_500);
+    let theirs = Object {
+        key: keyed(&path(2)),
+        path: path(2),
+        bytes: 10,
+        modified_ms: None,
+    };
+    states.seen = Seen::as_recorded(&states.baselines, vec![theirs]);
+    assert_eq!(
+        states.told(),
+        [
+            (Kind::Remove, Reason::NotWanted, 3),
+            (Kind::Blocked, Reason::PathTaken, 2)
+        ]
+    );
+}
+
+#[test]
+fn a_name_the_device_gives_in_another_composition_is_the_same_file() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500))).wrote(1, 4_500);
+    states.baselines[0].path = "Music/Caf\u{e9}/01.flac".to_owned();
+    states.see("Music/Cafe\u{301}/01.flac", 4_500);
+    let plan = states.plan();
+    assert!(plan.actions.is_empty() && plan.unmanaged.is_empty());
+    let (asked, _) = reads_needed(&states.baselines, &states.seen.objects, &BTreeSet::new());
+    assert!(asked.is_empty());
+}
+
+#[test]
+fn a_second_file_of_one_track_as_a_merge_leaves_is_removed() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500))).holds(1, 4_500);
+    states.holds(2, 4_500);
+    states.baselines[1].appearance = 1;
+    let plan = states.plan();
+    assert_eq!(told(&plan), [(Kind::Remove, Reason::NotWanted, 1)]);
+    assert_eq!(plan.actions[0].path, Some(path(2)));
+}
+
+#[test]
+fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
+    let mut states = States::new();
+    // Room for three of five, with four and a half clusters each a file.
+    states.storage.free_bytes = 10_000;
+    for n in 1..=5 {
+        let bytes = if n == 4 { 9_000 } else { 4_500 };
+        states.want(n, Ok(made(n, bytes)));
+    }
+    states.holds(5, 4_500);
+    let plan = states.plan();
+    assert!(!plan.fits);
+    // The fourth does not fit; the fifth would, and is cut all the same.
+    assert_eq!(
+        told(&plan),
+        [
+            (Kind::Remove, Reason::NotWanted, 5),
+            (Kind::Add, Reason::Source, 1),
+            (Kind::Add, Reason::Source, 2),
+            (Kind::Add, Reason::Source, 3)
+        ]
+    );
+    assert_eq!((plan.cut.tracks, plan.cut.bytes), (2, 13_500));
+    assert_eq!(plan.by_source[0].cut.tracks, 2);
+    assert_eq!(plan.by_source[0].copy.tracks, 3);
+    assert_eq!(
+        plan.wanted,
+        [(
+            SOURCE,
+            ritornel_contract::SyncDeviceAmount {
+                albums: 1,
+                tracks: 5,
+                bytes: 27_000,
+            }
+        )]
+    );
+    assert_eq!(plan.room.over_bytes, Some(29_000 - 15_000));
+    assert_eq!(breakers(&plan, &states.settings), [Breaker::DoesNotFit]);
+    states.settings.when_full = SyncDeviceWhenFull::Fill;
+    assert!(breakers(&states.plan(), &states.settings).is_empty());
+    // An album goes whole: its second track does not fit, so it is cut.
+    let mut states = States::new();
+    states.storage.free_bytes = 12_000;
+    for n in 1..=4 {
+        states.want(n, Ok(made(n, 4_500)));
+    }
+    states.units = vec![
+        Unit {
+            source: SOURCE,
+            tracks: vec![1],
+        },
+        Unit {
+            source: SOURCE,
+            tracks: vec![2, 3, 4],
+        },
+    ];
+    assert_eq!(states.told(), [(Kind::Add, Reason::Source, 1)]);
+}
+
+#[test]
+fn the_room_is_what_is_free_and_managed_less_the_reserve_and_what_must_stay() {
+    let plan_with = |change: &dyn Fn(&mut States)| {
+        let mut states = States::new();
+        states.storage.free_bytes = 10_000;
+        for n in 1..=4 {
+            states.want(n, Ok(made(n, 5_000)));
+        }
+        change(&mut states);
+        let plan = states.plan();
+        (plan.fits, plan.counts.add.tracks)
+    };
+    assert_eq!(plan_with(&|_| {}), (false, 2));
+    // What is managed and not wanted makes room, as long as it can go.
+    assert_eq!(
+        plan_with(&|at| {
+            at.holds(9, 10_000);
+        }),
+        (true, 4)
+    );
+    for master in [Master::Unreachable, Master::Gone] {
+        assert_eq!(
+            plan_with(&|at| {
+                at.holds(9, 10_000).masters.insert(9, master);
+            }),
+            (false, 2)
+        );
+    }
+    // Nor does an undecided conflict, or what Ritornel did not write.
+    assert_eq!(
+        plan_with(&|at| {
+            at.wrote(9, 10_000).see(&path(9), 12_000);
+        }),
+        (false, 2)
+    );
+    assert_eq!(
+        plan_with(&|at| {
+            at.see("Music/theirs.mp3", 90_000);
+        }),
+        (false, 2)
+    );
+    // A file no one has looked for is not counted on.
+    assert_eq!(
+        plan_with(&|at| {
+            at.wrote(9, 10_000);
+        }),
+        (false, 2)
+    );
+    assert_eq!(
+        plan_with(&|at| at.settings.reserve_bytes = Some(5_000)),
+        (false, 1)
+    );
+    // A limit caps it, and never adds to it.
+    assert_eq!(
+        plan_with(&|at| {
+            at.storage.free_bytes = 500_000;
+            at.settings.limit_bytes = Some(15_000);
+        }),
+        (false, 3)
+    );
+    assert_eq!(
+        plan_with(&|at| at.settings.limit_bytes = Some(900_000)),
+        (false, 2)
+    );
+    // What must stay counts against the limit too.
+    assert_eq!(
+        plan_with(&|at| {
+            at.storage.free_bytes = 500_000;
+            at.settings.limit_bytes = Some(15_000);
+            at.holds(9, 5_000).masters.insert(9, Master::Gone);
+        }),
+        (false, 2)
+    );
+    // What is cut and cannot be removed takes from what is left: without it
+    // three would fit.
+    for (master, added) in [(Master::Here, 3), (Master::Gone, 2)] {
+        let mut states = States::new();
+        states.storage.free_bytes = 10_000;
+        for n in 1..=3 {
+            states.want(n, Ok(made(n, 5_000)));
+        }
+        states.want(4, Ok(made(4, 10_000))).holds(4, 10_000);
+        states.masters.insert(4, master);
+        let plan = states.plan();
+        assert_eq!((plan.fits, plan.counts.add.tracks), (false, added));
+    }
+    let default = Settings {
+        reserve_bytes: None,
+        limit_bytes: None,
+        when_full: SyncDeviceWhenFull::Ask,
+    };
+    let of = |total_bytes| {
+        default.reserve(&Storage {
+            total_bytes,
+            free_bytes: 0,
+            cluster_bytes: 1,
+        })
+    };
+    assert_eq!(of(1_000_000_000), 256_000_000);
+    assert_eq!(of(400_000_000_000), 4_000_000_000);
+}
+
+#[test]
+fn removes_come_first_then_replaces_that_shrink_then_those_that_grow_then_adds() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 5_000)));
+    for (n, bytes) in [(2, 9_000), (3, 1_000)] {
+        let mut retagged = made(n, bytes);
+        retagged.key = key(n, "Lanterns", Codec::Flac, 1);
+        states.want(n, Ok(retagged)).holds(n, 5_000);
+    }
+    states.holds(4, 5_000);
+    states.want(5, Err(Unmade::NoFormat));
+    assert_eq!(
+        states.told(),
+        [
+            (Kind::Remove, Reason::NotWanted, 4),
+            (Kind::Replace, Reason::Tags, 3),
+            (Kind::Replace, Reason::Tags, 2),
+            (Kind::Add, Reason::Source, 1),
+            (Kind::Blocked, Reason::NoFormat, 5)
+        ]
+    );
+    let storage = Storage {
+        total_bytes: 100_000,
+        free_bytes: 10_000,
+        cluster_bytes: CLUSTER,
+    };
+    assert!(!delete_first(&storage, 4_000, 5_500));
+    assert!(delete_first(&storage, 4_001, 5_500));
+}
+
+#[test]
+fn the_figures_say_what_is_estimated_and_what_skipping_retags_saves() {
+    let mut states = States::new();
+    let mut encoded = made(1, 30_000);
+    encoded.size.exact = false;
+    encoded.how = SyncDeviceHow::Encode;
+    encoded.encode_ms = 400_000;
+    let mut cached = made(2, 10_000);
+    cached.how = SyncDeviceHow::Encode;
+    let mut retagged = made(3, 20_000);
+    retagged.key = key(3, "Lanterns", Codec::Flac, 1);
+    let mut recovered = made(4, 40_000);
+    recovered.key = key(4, "Kites", Codec::Flac, 2);
+    states
+        .want(1, Ok(encoded))
+        .want(2, Ok(cached))
+        .want(3, Ok(retagged))
+        .want(4, Ok(recovered))
+        .holds(3, 25_000)
+        .holds(4, 40_000);
+    states.speed = Speed {
+        write_bps: 10_000,
+        encode_rate: 10.0,
+    };
+    let plan = states.plan();
+    assert_eq!(plan.figures.to_copy_bytes, 100_000);
+    assert!(!plan.figures.exact);
+    assert!((plan.figures.estimated_share - 0.3).abs() < 1e-9);
+    // Ten seconds of bytes and four files, or forty of encoding.
+    assert_eq!(plan.figures.estimated_ms, 40_000);
+    assert_eq!(plan.figures.free_after_bytes, 500_000 - 40_000 + 5_000);
+    let skipping = plan.figures_skipping_retags;
+    assert_eq!(skipping.to_copy_bytes, 40_000);
+    assert_eq!(skipping.free_after_bytes, 460_000);
+    assert!((skipping.estimated_share - 0.75).abs() < 1e-9);
+    assert_eq!(plan.counts.replace.tags.bytes, 20_000);
+    assert_eq!(plan.counts.replace.cover.bytes, 40_000);
+    assert_eq!((plan.encodes_needed, plan.encodes_cached), (1, 1));
+    assert_eq!(plan.to_do(true).count(), 2);
+    let after = plan.room.after.unwrap();
+    assert_eq!(after.managed_bytes, 65_000 + 100_000 - 65_000);
+    assert_eq!(after.free_bytes, plan.figures.free_after_bytes);
+}
+
+#[test]
+fn an_unattended_sync_stops_where_many_files_went_or_are_wanted_no_more() {
+    let stopped = |managed: i64, gone: i64, unwanted: i64| {
+        let mut states = States::new();
+        states.storage.free_bytes = u64::MAX / 4;
+        for n in 1..=managed {
+            // Enough of them to need more IDs than a byte has.
+            states.baselines.push(Baseline {
+                object: n,
+                appearance: n,
+                id: Id::from_bytes(u128::try_from(n).unwrap().to_be_bytes()),
+                album: None,
+                path: path(n),
+                key: key(n, "Kites", Codec::Flac, 1),
+                signature: sig(10, 1),
+            });
+            if n <= gone {
+                states.absent(n);
+                continue;
+            }
+            states.see(&path(n), 10);
+            if n > gone + unwanted {
+                states.units.push(Unit {
+                    source: SOURCE,
+                    tracks: vec![n],
+                });
+                states.tracks.insert(
+                    n,
+                    Track {
+                        appearance: n,
+                        id: Id::from_bytes(u128::try_from(n).unwrap().to_be_bytes()),
+                        album: None,
+                        names: Names::default(),
+                        file: Ok(made(n, 10)),
+                    },
+                );
+            }
+        }
+        !breakers(&states.plan(), &states.settings).is_empty()
+    };
+    // Twenty-five go by themselves, out of however few.
+    assert!(!stopped(25, 0, 25));
+    assert!(stopped(26, 0, 26));
+    assert!(stopped(100, 13, 13));
+    // Out of many, one in fifty does.
+    assert!(!stopped(2_000, 20, 20));
+    assert!(stopped(2_000, 20, 21));
+}
+
+#[test]
+fn a_plan_is_told_by_what_it_does_and_not_by_what_moves_by_itself() {
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500)));
+    let first = states.plan();
+    states.storage.free_bytes -= 5;
+    let mut better = made(1, 4_600);
+    better.size.exact = false;
+    states.tracks.get_mut(&1).unwrap().file = Ok(better);
+    let second = states.plan();
+    assert_eq!(first.fingerprint(), second.fingerprint());
+    assert_eq!(first.actions[0].id, second.actions[0].id);
+    states.want(2, Ok(made(2, 4_500)));
+    let third = states.plan();
+    assert_ne!(first.fingerprint(), third.fingerprint());
+    assert_eq!(first.actions[0].id, third.actions[0].id);
+    let ids: BTreeMap<Id, ()> = third.actions.iter().map(|one| (one.id, ())).collect();
+    assert_eq!(ids.len(), 2);
+}
+
+#[test]
+fn paths_do_not_depend_on_the_order_things_are_claimed_in() {
+    let paths = |order: [i64; 2]| {
+        let mut states = States::new();
+        for n in order {
+            states.want(n, Ok(made(n, 10)));
+            states.tracks.get_mut(&n).unwrap().names.track = Some(1);
+        }
+        let mut paths: Vec<_> = states
+            .plan()
+            .actions
+            .into_iter()
+            .map(|action| (action.appearance, action.path.unwrap()))
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(paths([1, 2]), paths([2, 1]));
+    let [(_, plain), (_, suffixed)] = paths([1, 2]).try_into().unwrap();
+    assert_eq!(plain, path(1));
+    assert_ne!(suffixed, plain);
+}

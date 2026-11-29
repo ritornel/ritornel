@@ -65,6 +65,7 @@ fn derive_with(
     derive(&Inputs {
         listens,
         imports: &[],
+        device_lines: &[],
         bindings: &bound(),
         corrections,
         zone_periods: periods,
@@ -653,6 +654,7 @@ fn derive_all(
     derive(&Inputs {
         listens,
         imports,
+        device_lines: &[],
         bindings: &bound(),
         corrections,
         zone_periods: periods,
@@ -943,6 +945,7 @@ fn a_recording_correction_by_date_range_moves_only_matching_observations() {
     let plays = derive(&Inputs {
         listens: &[],
         imports: &[early, in_range, other_item, at_end],
+        device_lines: &[],
         bindings: &bindings,
         corrections: &[range],
         zone_periods: &[],
@@ -1053,6 +1056,7 @@ fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
         derive(&Inputs {
             listens: &[],
             imports,
+            device_lines: &[],
             bindings: &bound(),
             corrections: &[],
             zone_periods: &[],
@@ -1199,4 +1203,213 @@ fn a_move_and_a_local_restart_use_different_ends_of_a_listen_held_through_shutdo
     assert_eq!(chains(&[source.clone(), after_shutdown.clone()]).len(), 2);
     after_shutdown.endpoint = source.endpoint;
     assert_eq!(chains(&[source, after_shutdown]).len(), 1);
+}
+
+/// 1 June 2026, 12:00:00 UTC, as Unix seconds.
+const WALL: i64 = 1_780_315_200;
+
+/// A line of endpoint 70's log, whose file was written a day before and
+/// which was read an hour after.
+fn line(observation: i64) -> DeviceLine {
+    DeviceLine {
+        observation,
+        endpoint: 70,
+        listener: 1,
+        source_item: 100,
+        ended_wall_s: Some(WALL),
+        position_ms: Some(200_000),
+        length_ms: Some(200_000),
+        written_at_ms: (WALL - 86_400) * 1000,
+        read_at_ms: (WALL + 3_600) * 1000,
+        clock_agreed: true,
+        possible_repeat: false,
+        host_zone: Some("Etc/UTC".to_owned()),
+    }
+}
+
+fn derive_lines_of(lines: &[DeviceLine], periods: &[ZonePeriod]) -> Vec<Play> {
+    derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: lines,
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: periods,
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    })
+}
+
+#[test]
+fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
+    let utc = &derive_lines_of(&[line(1)], &[])[0];
+    assert_eq!(utc.time.event_at_ms, Some(WALL * 1000));
+    assert_eq!(utc.time.anchor, TimeAnchor::End);
+    assert_eq!(utc.time.clock_basis, ClockBasis::DeviceWall);
+    assert_eq!(utc.time.calendar_basis, CalendarBasis::DeviceWall);
+    assert_eq!(utc.time.precision_ms, Some(DEVICE_CLOCK_TOLERANCE_MS));
+    assert_eq!(
+        (utc.counts, utc.outcome, utc.count_basis, utc.ms_played),
+        (true, Outcome::Listened, CountBasis::DevicePosition, None)
+    );
+    // Five hours behind, the same wall clock is five hours later, which is
+    // after a read an hour on: it is not believed.
+    let chicago = [ZonePeriod {
+        listener: 1,
+        zone: "America/Chicago".to_owned(),
+        from_ms: None,
+        to_ms: None,
+    }];
+    let late = &derive_lines_of(&[line(1)], &chicago)[0];
+    assert_eq!(late.time.event_at_ms, None);
+    assert_eq!(
+        late.time.bounds_ms,
+        Some(((WALL - 86_400) * 1000, (WALL + 3_600) * 1000))
+    );
+    // Read later, it is, and its local time is what the device showed.
+    let read_later = DeviceLine {
+        read_at_ms: (WALL + 6 * 3_600) * 1000,
+        ..line(1)
+    };
+    let play = &derive_lines_of(&[read_later], &chicago)[0];
+    assert_eq!(play.time.event_at_ms, Some((WALL + 5 * 3_600) * 1000));
+    assert_eq!(play.time.local.map(|local| local.hour), Some(12));
+    assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
+    // With no zone at all, its instant is not known.
+    let nowhere = DeviceLine {
+        host_zone: None,
+        ..line(1)
+    };
+    assert_eq!(derive_lines_of(&[nowhere], &[])[0].time.event_at_ms, None);
+}
+
+#[test]
+fn a_time_outside_what_the_hub_knows_makes_an_undated_play_that_still_counts() {
+    for wall_s in [
+        // A clock that fell back, one that never ran, and one ahead.
+        Some(946_685_416),
+        Some(0),
+        Some(WALL + 3_601),
+        Some(WALL - 86_401),
+        Some(i64::MAX),
+        None,
+    ] {
+        let play = &derive_lines_of(
+            &[DeviceLine {
+                ended_wall_s: wall_s,
+                ..line(1)
+            }],
+            &[],
+        )[0];
+        assert_eq!(play.time.event_at_ms, None, "{wall_s:?}");
+        assert_eq!(play.time.clock_basis, ClockBasis::None);
+        assert_eq!(play.time.local, None);
+        assert!(play.counts);
+    }
+    for at in [WALL + 3_600, WALL - 86_400] {
+        let play = &derive_lines_of(
+            &[DeviceLine {
+                ended_wall_s: Some(at),
+                clock_agreed: false,
+                ..line(1)
+            }],
+            &[],
+        )[0];
+        assert_eq!(play.time.event_at_ms, Some(at * 1000));
+        assert_eq!(play.time.precision_ms, Some(DEVICE_WALL_PRECISION_MS));
+    }
+}
+
+#[test]
+fn a_line_is_judged_by_its_position_and_a_possible_repeat_by_nothing() {
+    let of = |position_ms, length_ms, possible_repeat| {
+        let plays = derive_lines_of(
+            &[DeviceLine {
+                position_ms,
+                length_ms,
+                possible_repeat,
+                ..line(1)
+            }],
+            &[],
+        );
+        (plays[0].counts, plays[0].outcome)
+    };
+    assert_eq!(
+        of(Some(100_000), Some(200_000), false),
+        (true, Outcome::Listened)
+    );
+    assert_eq!(
+        of(Some(99_999), Some(200_000), false),
+        (false, Outcome::Partial)
+    );
+    assert_eq!(
+        of(Some(20_000), Some(20_000), false),
+        (false, Outcome::Partial)
+    );
+    assert_eq!(of(None, Some(200_000), false), (false, Outcome::Unknown));
+    assert_eq!(
+        of(Some(200_000), Some(200_000), true),
+        (false, Outcome::Unknown)
+    );
+}
+
+#[test]
+fn the_same_line_in_another_log_joins_the_first_and_one_in_the_same_log_does_not() {
+    let elsewhere = DeviceLine {
+        endpoint: 71,
+        ..line(2)
+    };
+    let plays = derive_lines_of(&[elsewhere.clone(), line(1)], &[]);
+    assert_eq!(plays.len(), 1);
+    assert_eq!(
+        plays[0].observations,
+        [(1, Role::Primary), (2, Role::Corroborating)]
+    );
+    assert_eq!(plays[0].joined, [(2, Joined::Repeat)]);
+    for other in [
+        line(2),
+        DeviceLine {
+            position_ms: Some(199_999),
+            ..elsewhere.clone()
+        },
+        DeviceLine {
+            ended_wall_s: Some(WALL + 1),
+            ..elsewhere.clone()
+        },
+        DeviceLine {
+            listener: 2,
+            ..elsewhere.clone()
+        },
+        // One with no time that can be trusted is compared with nothing.
+        DeviceLine {
+            read_at_ms: (WALL - 1) * 1000,
+            ..elsewhere.clone()
+        },
+        DeviceLine {
+            possible_repeat: true,
+            ..elsewhere
+        },
+    ] {
+        assert_eq!(derive_lines_of(&[line(1), other], &[]).len(), 2);
+    }
+}
+
+#[test]
+fn the_echo_of_a_scrobbled_line_joins_its_play() {
+    let mut echo = import(5, WALL * 1000);
+    echo.echo_of = vec![1];
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[echo],
+        device_lines: &[line(1)],
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].joined, [(5, Joined::Echo)]);
 }

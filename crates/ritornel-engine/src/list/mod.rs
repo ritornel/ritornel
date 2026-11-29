@@ -260,6 +260,73 @@ impl LibraryStore {
     }
 }
 
+/// A row of a list as the tracks it stands for: each an appearance and its
+/// release.
+pub(crate) type RowTracks = Vec<(i64, Option<i64>)>;
+
+/// The first `limit` rows of a query on a list of albums or songs, each as its
+/// tracks: a song, or the tracks of the release an album's tile shows, in
+/// disc and track order. `connection` is already in a read transaction.
+pub(crate) fn row_tracks(
+    connection: &Connection,
+    kind: ListKind,
+    query: &Query,
+    limit: Option<usize>,
+    now_ms: i64,
+) -> Result<Vec<RowTracks>, ListError> {
+    let plan = open::Plan::of(kind, query)?;
+    let mut ids = open::resolve(connection, &plan, now_ms)?.ids;
+    ids.truncate(limit.unwrap_or(usize::MAX));
+    let mut statement = connection.prepare(concat!(
+        "SELECT ta.id, r.canonical_id FROM track_appearance ta
+         LEFT JOIN release r ON r.id = ta.release_id
+         WHERE ta.redirect_to_id IS NULL AND ",
+        reached!("ta"),
+        " ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
+                   ta.display_track_number IS NULL, ta.display_track_number, ta.id"
+    ))?;
+    let tracks: RowTracks = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    match kind {
+        ListKind::Artists => Err(ListError::Invalid(
+            "a device's source is a list of albums or of songs".to_owned(),
+        )),
+        ListKind::Songs => {
+            let releases: std::collections::HashMap<i64, Option<i64>> =
+                tracks.into_iter().collect();
+            Ok(ids
+                .into_iter()
+                .map(|id| vec![(id, releases.get(&id).copied().flatten())])
+                .collect())
+        }
+        ListKind::Albums => {
+            let mut on: std::collections::HashMap<i64, RowTracks> =
+                std::collections::HashMap::new();
+            for (track, release) in tracks {
+                if let Some(release) = release {
+                    on.entry(release).or_default().push((track, Some(release)));
+                }
+            }
+            let releases = open::releases(connection, None)?;
+            let shown: std::collections::HashMap<i64, i64> = open::tiles(&releases)
+                .into_iter()
+                .filter_map(|tile| Some((tile.key, releases.get(tile.shown)?.id)))
+                .collect();
+            Ok(ids
+                .into_iter()
+                .map(|key| {
+                    shown
+                        .get(&key)
+                        .and_then(|release| on.get(release))
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect())
+        }
+    }
+}
+
 /// The Albums tiles of these release groups, in the same order, read on a
 /// connection already in a read transaction.
 pub(crate) fn album_tiles(connection: &Connection, groups: &[i64]) -> Result<Vec<Row>, Error> {

@@ -6,9 +6,26 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Nothing: a device family and the engine both build on this, so it depends
-# on neither, and on no crate of theirs.
+# No crate of the workspace but what Windows needs: a device family and the
+# engine both build on this, so it depends on neither.
 [dependencies]
+# The digest a file on a device is told by. Pinned as the engine pins it:
+# the two must agree.
+blake3 = "=1.8.7"
+# The marker on a device is JSON.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# A mounted volume is read and written one folder at a time, following no
+# link.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+ritornel-windows.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

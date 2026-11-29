@@ -12,9 +12,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FileAttributeTagInfo, FileIdInfo, GetDiskFreeSpaceExW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    VOLUME_NAME_DOS,
+    FileAttributeTagInfo, FileIdInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumePathNameW, MOVEFILE_WRITE_THROUGH, MoveFileExW, VOLUME_NAME_DOS,
 };
 
 /// Which file or folder is at `path`: the serial number of its volume and
@@ -149,6 +149,36 @@ pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
         return Err(io::Error::last_os_error());
     }
     Ok((available, total))
+}
+
+/// The size of a cluster, what a file's length is rounded up to, on the disk
+/// that holds `path`.
+pub fn cluster_bytes(path: &Path) -> io::Result<u64> {
+    let wide = crate::wide(path);
+    // The volume's mount point is no longer than the path that leads to it,
+    // with a separator.
+    let mut volume = vec![0u16; wide.len() + 4];
+    let length = u32::try_from(volume.len()).unwrap_or(u32::MAX);
+    // SAFETY: `wide` ends in a NUL, and `volume` is writable for `length`.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (mut sectors, mut bytes, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: `volume` was filled with a name that ends in a NUL, and the
+    // four output pointers are valid.
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            volume.as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(sectors) * u64::from(bytes)).max(1))
 }
 
 /// Renames the file or folder at `from` to `to`, on the same volume, and

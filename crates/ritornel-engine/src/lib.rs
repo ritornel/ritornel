@@ -40,6 +40,7 @@ pub mod backup;
 mod clock;
 pub mod covers;
 mod delivery_store;
+mod device_log;
 mod entropy;
 mod error;
 mod evidence_store;
@@ -91,6 +92,7 @@ mod service_session;
 mod sqlite;
 mod stats;
 mod stream_import;
+pub mod sync;
 #[cfg(test)]
 mod sync_schema_tests;
 #[cfg(test)]
@@ -112,6 +114,7 @@ pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, SEND_WITHIN_MS, Settled,
 };
+pub use device_log::{DeviceLogIngested, DeviceLogRead, SendingTo};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
 pub use evidence_store::{LAYOUTS_METHOD, SIDECARS_METHOD};

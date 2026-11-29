@@ -2,6 +2,8 @@
 
 The server owns audio playback, the playback queue, listen recording, and OS media controls so playback continues uninterrupted when clients disconnect or close. Audio decoding, resampling, and output live in `crates/ritornel-engine/src/playback/`, pure copy selection lives in `crates/ritornel-domain/src/selection.rs`, the server control loop, outbox delivery worker, media session, and RPC handlers live in `apps/server/src/{playback,media_session}.rs` and `apps/server/src/dispatch/{playback,media_keys,media_target}.rs`, and CLI controls live in `apps/ritornelctl/src/playback.rs`.
 
+How a portable sync is planned, in `crates/ritornel-engine/src/sync/`, is in "Portable sync".
+
 See [`docs/internals/contract.md`](contract.md) for playback/queue RPCs and events, [`docs/internals/history.md`](history.md) for how delivered listens become plays, and [`docs/internals/platforms.md`](platforms.md) for platform audio backends and headless hub builds.
 
 ## Audio pipeline
@@ -87,6 +89,47 @@ Choosing which file to play for a track appearance is a pure function in `crates
 - The player tries candidates in order and checks each file's current `(size_bytes, mtime_ms)` (`FileFacts`) against what the scan recorded so a modified file is not played under a stale identity.
 - Unplayable entries record `failed_reason` on `queue_entry` and advance automatically; `FAILURES_BEFORE_STOP` (3) consecutive failures stop the player so a broken root does not spin through the entire queue. Once a previously failed entry opens and plays, its stale `failed_reason` is cleared in memory and `server.db`. Transient hub silence (`Error::HubUnreachable`) pauses in place without blaming tracks or advancing toward `FAILURES_BEFORE_STOP`.
 
+## Portable sync
+
+How a part of the library is synced to a player or a folder is planned in `crates/ritornel-engine/src/sync/`. A plan is a pure function (`Plan::of`) of what the target's sources want, what its inventory saw, and what the library recorded it wrote (`sync_object`). What identifies a file on a device is that record and never a tag. The device families and the session they share are in [`docs/internals/plugins.md`](plugins.md), "Devices", the tables in [`docs/internals/schema.md`](schema.md), "Portable sync", and the plays read back in [`docs/internals/history.md`](history.md), "Device logs". No run carries a plan out yet.
+
+**What is wanted.** `LibraryStore::sync_inputs` asks each `sync_source` afresh: a saved `list.open` query over albums or songs (`SavedQuery`), taken to its first `row_limit` rows in the query's total order. An album's row is the tracks of the release its tile shows. `subset::claim` orders them: every `always`, then every rule, each by position, with what any `leave_out` names taken from all. An appearance belongs to the first source that claims it, and a unit is an album or a track as the source says.
+
+**Formats.** `Policy::of` checks a `SyncDeviceFormat` against what the device plays. Lossless masters encoded to FLAC are refused: sending them as they are encodes a lossless master that is not FLAC, and `hiRes` says which are brought down, so it would say one thing in two ways. A ceiling a master is known to be within is left out of its encode's settings, so a setting that does nothing to a file does not send it again. Floating point, or a depth that is not known, is within none. A file is chosen from the copies the last scan found, whether or not their folder can be reached now.
+
+**The projection key** (`ProjectionKey`) is four digests side by side: the audio, the format, the tags with `TAGGING_VERSION`, and the picture. The first that differs is why a file is replaced.
+
+| Wanted | Seen | Recorded | Outcome |
+|---|---|---|---|
+| Yes | Not there, asked for by name | No | Add |
+| Yes | Its length | The same key | Nothing |
+| Yes | Its length | Another key | Replace: `audio`, `format`, `tags` or `cover` |
+| Either | Another length, or another signature | Yes | Conflict, `changed_on_device` |
+| Yes | Not there, asked for by name | Yes | Its record ends as missing, and it is added where it was |
+| No | Its length | Yes | Remove while its master is there. `master_unavailable` keeps it, and `master_gone` is a conflict |
+| No | Not there, asked for by name | Yes | Its record ends |
+| Yes | A file Ritornel did not write, at its path | No | Blocked, `path_taken` |
+| Yes, with nothing to write | Either | Either | Blocked, `no_source`, `no_format` or `master_unavailable`; what is there stays |
+| Either | Yes | No | Unmanaged: listed, counted, never touched |
+
+A file the inventory did not list and no one asked for by name is left as it is: `reads_needed` says what to ask for and what to sign before a plan is made. A file whose last action ended as a conflict is signed too, since its length may be the same.
+
+**Choices.** A choice on a conflict names the signature of the device's file as it was shown (`signature_text`), and counts only while that is the file there. `keep_library` destroys exactly that file. `keep_device` ends the record and leaves the file. `skip` leaves the conflict, and no longer stops a sync that starts by itself.
+
+**Paths** are `<music root>/<album artist>/<album>/<disc>-<track> <title>`, the disc only where there are several (`names.rs`). Names are composed (NFC), what FAT forbids becomes `_`, trailing dots and spaces go, a name Windows takes for a device's (`names_a_windows_device`) and a leading dot take a `_`, so that every path is one `ObjectPath::under` takes, and a folder is spelled as it is on the device already. The path under the mount is at most 250 UTF-8 bytes, the title shortened first, then the album, then the artist. Two that differ only by case are told apart by a suffix hashed from the appearance. A path is chosen once and kept, but for its extension.
+
+**Sizes** are the best that is known: what the file came to when it was written with the same audio, what its encode came to (in the cache, or remembered), the master's own length where it is sent as it is, or else the length at the bitrate its settings name, multiplied by what this library's encodes in that format really came to (`NominalRatio`). Each is rounded up to the device's cluster. A sync takes its bytes at the target's measured write speed, or its family's, with a fixed time for each file, and never less than its encodes. `Figures` says what share of the bytes is estimated.
+
+**The cut.** Room is what is free and what is managed, less the reserve (1% or 256 MB, whichever is more, unless set), capped by `limitBytes`, less what must stay: an undecided conflict, a blocked file, one that is not wanted and cannot be removed. The units are walked in claim order to the first that does not fit, and nothing after it is taken. What is cut and on the device is removed, as anything not wanted is.
+
+**Actions** are ordered: removes, replaces that shrink, replaces that grow, adds, then conflicts and what is blocked. `skipRetags` leaves out replaces whose reason is `tags` or `cover`. An action's ID is a hash of its target, kind and path, so it is the same in every plan it is in. `Plan::fingerprint` says whether two plans do the same, and leaves out bytes, which get better known, and free space, which moves by itself.
+
+**Starting by itself.** `breakers` names what stops an unattended sync: a plan that does not fit where the target asks, a conflict with no choice, or more than 25 managed files, and more than one in fifty, missing or wanted no more.
+
+**What the last run left.** `sync_marker` compares the marker with the record: current, another epoch, another target's, or `RecordBehind` where it names a run this library holds neither as complete nor as about to write that marker. A run that crashed between writing its marker and recording so is made complete. `check_adopt` requires `adopt` of a device that is new, or whose marker is gone, names another root or leaves the record behind, and refuses it of any other, since beginning again gives up every file on the device. Where it begins again a plan stands on no records (`baselines_for`). `sync_settle` takes the signature at each path of `sync_in_doubt` and settles every action that was issued and not recorded: done, with its record as of when it was issued, from the master and revision its row names (`source_item_id`, `source_revision_id`); not done; the old file gone; or a conflict that touches nothing.
+
+**Windows.** A run prepares at most `SYNC_WINDOW` (3) transfers at once, under the four tagged copies that may stand. `TranscodePool::prepare_window` waits for the first alone and takes as many more as may stand now, so two runs that each hold some never wait for each other.
+
 ## Queue and session
 
 The queue and player settings are persisted in `server.db` (`queue_entry`, `playback_session`) and mirrored in memory (`playback/queue.rs`, `playback/store.rs`, `playback/player/edits.rs`):
@@ -133,6 +176,10 @@ The session shows and controls one player: the server's own, or another one the 
 - **Windows:** The System Media Transport Controls (`ritornel_windows::media`), tied to the hidden window `serve` opens (`platform/windows_media.rs`). Windows delivers their requests on a thread of its own. See "Windows" in docs/internals/platforms.md.
 
 ## Decisions
+
+- **A plan asks the library, and a run asks the disk.** Every key is worked out from what was scanned, so a second sync opens no file, and a folder that is away for a day sends nothing again when it is back. Whether a master is there is asked of the disk only for a file that would be written, and again right before one is removed (`sync_master`): a file can go while its folder stays, and the last scan would not know.
+- **Nothing is removed that could not be made again.** A library emptied by mistake makes conflicts and empties no player.
+- **A projection key says what changed.** One digest of it all could not tell a retag from a new encode, and only a retag may wait.
 
 - **Server-owned playback.** Running the player and OS media session inside `ritornel-server` lets desktop, CLI, and future remote clients share one queue and keeps music playing across window closes.
 - **`Renderer` trait seam.** Isolating `Player` from `cpal`, `symphonia`, and `rubato` lets playback, gapless joins, queue edits, crash recovery, and listen recording run deterministically in tests with a fake renderer and controlled clocks.

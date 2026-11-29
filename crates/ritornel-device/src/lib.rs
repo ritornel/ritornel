@@ -21,6 +21,9 @@
 //! Every write carries an [`Authority`], which a session checks against the
 //! inventory it took itself.
 //!
+//! A family reached as a mounted volume builds on [`mounted`], which holds
+//! what every such family does the same way.
+//!
 //! The traits are not stable until a family reached over MTP has used them.
 
 // Tests may unwrap and index. Everything else is held to the workspace's
@@ -38,6 +41,12 @@
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+
+mod marker;
+pub mod mounted;
+mod platform;
+
+pub use marker::{BadMarker, RootMarker};
 
 /// Bytes in the first and last part of a file that its sampled hash covers.
 pub const SAMPLE_BYTES: u64 = 1 << 20;
@@ -110,7 +119,7 @@ impl ObjectPath {
 
 /// Whether Windows takes a file name for a device's, as it does whatever
 /// follows the first dot.
-fn names_a_windows_device(name: &str) -> bool {
+pub fn names_a_windows_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
     if matches!(
@@ -194,6 +203,24 @@ pub struct Volume {
     pub filesystem: Option<String>,
     /// Whether it can be taken away.
     pub removable: bool,
+    /// What its USB device said of itself, where it is on one. It is
+    /// recorded and shown, and no family recognises a volume by it.
+    pub usb: Option<Usb>,
+}
+
+/// What a USB device says of itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usb {
+    /// The vendor's ID.
+    pub vendor_id: Option<u16>,
+    /// The product's.
+    pub product_id: Option<u16>,
+    /// The vendor's name.
+    pub vendor: Option<String>,
+    /// The product's.
+    pub product: Option<String>,
+    /// How fast it is connected, as a word, such as `high`.
+    pub speed: Option<String>,
 }
 
 /// What a volume is known again by, wherever it is mounted.
@@ -323,6 +350,33 @@ pub struct PlayLog {
     pub name: String,
     /// Its length in bytes now.
     pub bytes: u64,
+}
+
+/// One line of a play log, as a family reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayLine {
+    /// Where the line begins, in the bytes given.
+    pub offset: u64,
+    /// The line verbatim, without its end.
+    pub text: String,
+    /// When the play ended: the device's wall clock, written as if it were
+    /// Unix seconds. `None` where the line gives no number.
+    pub ended_wall_s: Option<i64>,
+    /// How far into the track it was then.
+    pub position_ms: Option<i64>,
+    /// How long the track is.
+    pub length_ms: Option<i64>,
+    /// The file played, under the storage root.
+    pub path: String,
+}
+
+/// What became of the sidecar files beside the files a run wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sidecars {
+    /// How many were deleted.
+    pub removed: u64,
+    /// How many are on the device still.
+    pub left: u64,
 }
 
 /// What lets a write happen: the inventory the core committed, taken in this
@@ -481,6 +535,13 @@ pub trait DeviceDriver: Send + Sync {
 
     /// Opens a session. It writes nothing.
     fn open(&self, volume: &Volume) -> Result<Box<dyn DeviceSession>>;
+
+    /// The plays in `bytes`, whole lines of the log `name`. Reading them
+    /// needs no device, so what was kept of a log can be read again.
+    fn play_lines(&self, name: &str, bytes: &[u8]) -> Vec<PlayLine> {
+        let _ = (name, bytes);
+        Vec::new()
+    }
 }
 
 /// One device, held open. Its verbs run one at a time.
@@ -539,12 +600,22 @@ pub trait DeviceSession: Send {
     /// Writes a marker whole, in place of the one that is there.
     fn write_marker(&mut self, authority: &Authority, marker: Marker, text: &str) -> Result<()>;
 
-    /// Removes a marker, as a device that is forgotten is left. One that is
-    /// not there is removed already.
+    /// Removes a marker, as a device that is forgotten is left, and the
+    /// folder it was in if nothing else is there. One that is not there is
+    /// removed already, and one that names another root or epoch stays.
     fn remove_marker(&mut self, authority: &Authority, marker: Marker) -> Result<()>;
 
     /// Clears what an earlier run left half written.
     fn clear_partial(&mut self, authority: &Authority) -> Result<()>;
+
+    /// Deletes the sidecar files the system made beside `written`, files the
+    /// core recorded writing since this session's inventory, and counts
+    /// those left. One that the inventory saw, or that is not the system's
+    /// by its own header, stays.
+    fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
+        let _ = (authority, written);
+        Ok(Sidecars::default())
+    }
 
     /// Waits until what was written is on the device.
     fn flush(&mut self) -> Result<()>;
@@ -673,6 +744,7 @@ mod tests {
             identity: VolumeIdentity::default(),
             filesystem: None,
             removable: true,
+            usb: None,
         };
         assert!(!family.recognises(&volume));
         let Err(error) = family.open(&volume) else {

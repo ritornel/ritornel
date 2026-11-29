@@ -1,0 +1,803 @@
+//! What every family reached as a mounted volume does the same way: reading
+//! and writing plain files under a root, through no link, each write checked
+//! against what this session saw and published whole or not at all.
+//!
+//! Every path is walked one part at a time from the root. A link on the way,
+//! or a link where the file should be, is refused and never followed, so
+//! nothing outside the root is read or written. Writes stay inside the music
+//! root of the inventory they stand on and inside `.ritornel/`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::platform::{Folder, Kind, not_plain, storage};
+use crate::{
+    Authority, Close, DeviceError, DeviceSession, Digest, Expected, InventoryPage, InventoryScope,
+    Marker, Object, ObjectKey, ObjectPath, PlayLog, Probe, Progress, Put, Result, RootMarker,
+    SAMPLE_BYTES, Sidecars, Signature, Storage, Volume,
+};
+
+/// The folder Ritornel keeps on a device for itself.
+const OWN: &str = ".ritornel";
+/// Where a file is written before it has its name.
+const STAGING: &str = "tmp";
+/// How many objects a page of an inventory holds.
+const PAGE: usize = 500;
+/// The most a marker may hold.
+const MARKER_BYTES: u64 = 64 * 1024;
+/// How much is read and written at a time.
+const BLOCK: usize = 64 * 1024;
+/// What an AppleDouble file opens with.
+const APPLE_DOUBLE: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+/// Ejects a volume, and returns once it is safe to unplug. Each host's
+/// system does it its own way, so the host hands one to a family.
+pub trait Eject: Send + Sync {
+    /// Ejects it.
+    fn eject(&self, volume: &Volume) -> io::Result<()>;
+}
+
+/// What one family of mounted volumes knows besides.
+pub trait Family: Send {
+    /// What the device says it is.
+    fn probe(&self, files: &Files) -> Result<Probe>;
+
+    /// The logs it keeps of what it played: each log's name and its path
+    /// under the storage root.
+    fn logs(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+}
+
+/// The plain files under a root, to read.
+#[derive(Debug)]
+pub struct Files {
+    root: PathBuf,
+}
+
+/// A path as its folders and its name, as long as each is one plain name on
+/// every host.
+fn parts<'a>(root: &Path, path: &'a ObjectPath) -> Result<(Vec<&'a str>, &'a str)> {
+    let refused = || DeviceError::Io(not_plain());
+    path.under(root).ok_or_else(refused)?;
+    let mut folders: Vec<&str> = path.as_str().split('/').collect();
+    let name = folders.pop().ok_or_else(refused)?;
+    Ok((folders, name))
+}
+
+/// The path of a marker.
+fn marker_path(marker: Marker) -> Result<ObjectPath> {
+    named(marker.path())
+}
+
+/// A path the code names.
+fn named(path: &str) -> Result<ObjectPath> {
+    ObjectPath::new(path).ok_or_else(|| DeviceError::Io(not_plain()))
+}
+
+/// What a listing found at `path`, as an object names it. A name that no
+/// object can have is listed as near as can be, as something in the way.
+fn listed(path: String, bytes: u64, modified_ms: Option<i64>) -> Option<Object> {
+    let key = ObjectPath::new(path.replace(['\\', '\0'], "\u{fffd}"))?;
+    Some(Object {
+        path: key.as_str().to_owned(),
+        key: ObjectKey::Path(key),
+        bytes,
+        modified_ms,
+    })
+}
+
+impl Files {
+    /// The files under `root`, followed if it is a link, as it was given.
+    pub fn under(root: &Path) -> Result<Self> {
+        // Held by its real path, so that a link to it changed later does
+        // not move it.
+        let files = Self {
+            root: std::fs::canonicalize(root)?,
+        };
+        files.folder(&[])?;
+        Ok(files)
+    }
+
+    fn folder(&self, folders: &[&str]) -> Result<Folder> {
+        let mut at = Folder::root(&self.root).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => DeviceError::Detached,
+            _ => DeviceError::from(error),
+        })?;
+        for part in folders {
+            at = at.folder(part)?;
+        }
+        Ok(at)
+    }
+
+    fn open(&self, path: &ObjectPath) -> Result<File> {
+        let (folders, name) = parts(&self.root, path)?;
+        Ok(self.folder(&folders)?.read(name)?)
+    }
+
+    /// Up to `len` bytes of the file at `path` from `offset`.
+    pub fn read(&self, path: &ObjectPath, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut file = self.open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(len as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// A small text file, read as UTF-8 with what is not replaced. `None`
+    /// where there is none.
+    pub fn text(&self, path: &str, cap: usize) -> Result<Option<String>> {
+        match self.read(&named(path)?, 0, cap) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(DeviceError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What is at `path`. `None` where nothing is, or a folder.
+    fn object(&self, path: &ObjectPath) -> Result<Option<Object>> {
+        let (folders, name) = parts(&self.root, path)?;
+        let found = self
+            .folder(&folders)
+            .and_then(|folder| Ok(folder.describe(name)?));
+        match found {
+            Ok(entry) if entry.kind != Kind::Folder => Ok(Some(Object {
+                key: ObjectKey::Path(path.clone()),
+                path: path.as_str().to_owned(),
+                bytes: if entry.kind == Kind::File {
+                    entry.bytes
+                } else {
+                    0
+                },
+                modified_ms: entry.modified_ms,
+            })),
+            Ok(_) | Err(DeviceError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What the file at `path` is told by.
+    fn signature(&self, path: &ObjectPath) -> Result<Signature> {
+        Ok(signature_of(&mut self.open(path)?)?)
+    }
+}
+
+/// What a file is told by: its length, and the digest of its ends, or of all
+/// of it where it is no longer than both.
+pub fn signature_of(file: &mut File) -> io::Result<Signature> {
+    let bytes = file.metadata()?.len();
+    let mut hasher = blake3::Hasher::new();
+    file.rewind()?;
+    if bytes <= 2 * SAMPLE_BYTES {
+        io::copy(file, &mut hasher)?;
+    } else {
+        io::copy(&mut Read::by_ref(file).take(SAMPLE_BYTES), &mut hasher)?;
+        file.seek(SeekFrom::Start(bytes - SAMPLE_BYTES))?;
+        io::copy(&mut Read::by_ref(file).take(SAMPLE_BYTES), &mut hasher)?;
+    }
+    Ok(Signature {
+        bytes,
+        sampled: Digest(*hasher.finalize().as_bytes()),
+    })
+}
+
+/// `bytes` rounded up to whole clusters.
+pub fn on_disk(bytes: u64, cluster: u64) -> u64 {
+    bytes
+        .div_ceil(cluster.max(1))
+        .saturating_mul(cluster.max(1))
+}
+
+/// The inventory a session last began.
+#[derive(Debug)]
+struct Inventory {
+    scope: InventoryScope,
+    objects: Vec<Object>,
+    sidecars: BTreeSet<String>,
+    complete: bool,
+}
+
+/// A session on a mounted volume.
+pub struct MountedSession<F> {
+    volume: Volume,
+    family: F,
+    files: Files,
+    inventory: Option<Inventory>,
+    staged: u64,
+    eject: Option<Arc<dyn Eject>>,
+}
+
+impl<F> fmt::Debug for MountedSession<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountedSession")
+            .field("volume", &self.volume)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F: Family> MountedSession<F> {
+    /// Opens a session on a volume. Without `eject` it cannot be ejected.
+    pub fn open(volume: &Volume, family: F, eject: Option<Arc<dyn Eject>>) -> Result<Self> {
+        Ok(Self {
+            files: Files::under(&volume.root)?,
+            volume: volume.clone(),
+            family,
+            inventory: None,
+            staged: 0,
+            eject,
+        })
+    }
+
+    /// The inventory `authority` stands on, which this session completed.
+    fn stands_on(&self, authority: &Authority) -> Result<&Inventory> {
+        self.inventory
+            .as_ref()
+            .filter(|taken| taken.complete && taken.scope.inventory == authority.inventory)
+            .ok_or(DeviceError::NotAuthorised)
+    }
+
+    /// Checks all an authority says: the inventory, and the root and epoch
+    /// the marker on the device names.
+    fn authorised(&mut self, authority: &Authority) -> Result<()> {
+        self.stands_on(authority)?;
+        let marker = self
+            .read_marker(Marker::Root)?
+            .and_then(|text| RootMarker::parse(&text).ok())
+            .ok_or(DeviceError::NotAuthorised)?;
+        if marker.root != authority.root || marker.epoch != authority.epoch {
+            return Err(DeviceError::NotAuthorised);
+        }
+        Ok(())
+    }
+
+    /// Whether `path` is inside the music root an authority's inventory
+    /// walked, and outside Ritornel's own folder.
+    fn in_scope(&self, authority: &Authority, path: &ObjectPath) -> Result<()> {
+        let music = &self.stands_on(authority)?.scope.music_root;
+        let path = path.as_str();
+        let inside = music.as_ref().is_none_or(|music| {
+            path.strip_prefix(music.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        let own = path
+            .split('/')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(OWN));
+        if !inside || own {
+            return Err(DeviceError::NotAuthorised);
+        }
+        Ok(())
+    }
+
+    /// The folder a file is staged in.
+    fn staging(&self) -> Result<Folder> {
+        Ok(self.files.folder(&[])?.make(OWN)?.make(STAGING)?)
+    }
+
+    fn path_of<'a>(&self, key: &'a ObjectKey) -> Result<&'a ObjectPath> {
+        match key {
+            ObjectKey::Path(path) => Ok(path),
+            ObjectKey::Persistent(_) => Err(DeviceError::Unsupported),
+        }
+    }
+
+    /// Refuses unless the object at `path` is what `signature` says.
+    fn must_be(&self, path: &ObjectPath, signature: Signature) -> Result<()> {
+        match self.files.signature(path) {
+            Ok(found) if found == signature => Ok(()),
+            Ok(found) => Err(DeviceError::Conflict(Some(found))),
+            // A link, or a folder, is not the file that was written.
+            Err(DeviceError::NotFound) => Err(DeviceError::Conflict(None)),
+            Err(DeviceError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                Err(DeviceError::Conflict(None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes the folders above `path` that its going left empty, up to the
+    /// music root.
+    fn tidy(&self, path: &ObjectPath, music_root: Option<&ObjectPath>) {
+        let kept = music_root.map_or(0, |root| root.as_str().split('/').count());
+        let Ok((mut folders, _)) = parts(&self.files.root, path) else {
+            return;
+        };
+        while folders.len() > kept {
+            let Some(name) = folders.pop() else { return };
+            let Ok(above) = self.files.folder(&folders) else {
+                return;
+            };
+            // One that holds anything is kept.
+            if above.remove_folder(name).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Streams an object to a new staged file, hashing it on the way, and
+    /// checks that what arrived is what was declared.
+    fn stage(
+        &mut self,
+        staging: &Folder,
+        name: &str,
+        expected: Expected,
+        reader: &mut dyn Read,
+        progress: &dyn Progress,
+    ) -> Result<()> {
+        let mut file = staging.create(name)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut block = vec![0; BLOCK];
+        let mut written: u64 = 0;
+        loop {
+            if progress.cancelled() {
+                return Err(DeviceError::Cancelled);
+            }
+            let read = match reader.read(&mut block) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // What is read is not the device: its failure is not the
+                // device's, whatever its kind.
+                Err(error) => return Err(DeviceError::Io(error)),
+            };
+            let bytes = block.get(..read).unwrap_or_default();
+            written += read as u64;
+            // No more is written than was declared and room was found for.
+            if written > expected.signature.bytes {
+                return Err(DeviceError::DigestMismatch);
+            }
+            file.write_all(bytes)?;
+            hasher.update(bytes);
+            progress.written(written);
+        }
+        if written != expected.signature.bytes
+            || hasher.finalize() != blake3::Hash::from_bytes(expected.digest.0)
+        {
+            return Err(DeviceError::DigestMismatch);
+        }
+        file.sync_all()?;
+        // Read again from the device before it has its name.
+        if signature_of(&mut file)? != expected.signature {
+            return Err(DeviceError::DigestMismatch);
+        }
+        Ok(())
+    }
+
+    /// Publishes a staged file, or a replacement of one, and tidies what it
+    /// replaced.
+    fn publish(
+        &self,
+        staging: &Folder,
+        staged: &str,
+        put: &Put<'_>,
+        music: Option<&ObjectPath>,
+    ) -> Result<()> {
+        let (folders, name) = parts(&self.files.root, put.path)?;
+        let mut to = self.files.folder(&[])?;
+        for part in &folders {
+            to = to.make(part)?;
+        }
+        let replaced = match &put.replaces {
+            Some(old) => Some((self.path_of(old.key)?, old)),
+            None => None,
+        };
+        match replaced {
+            // In place of the file that has the name, looked at again as
+            // late as can be.
+            Some((path, old)) if path == put.path && !old.delete_first => {
+                self.must_be(path, old.signature)?;
+                staging.rename_over(staged, &to, name)?;
+            }
+            _ => match staging.rename_new(staged, &to, name) {
+                Ok(()) => {}
+                Err(there) if there.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(DeviceError::Conflict(self.files.signature(put.path).ok()));
+                }
+                Err(error) => return Err(error.into()),
+            },
+        }
+        to.sync()?;
+        if let Some((path, old)) = replaced
+            && path != put.path
+            && !old.delete_first
+        {
+            // The new file stands. The old one goes only as it was, and a
+            // failure says so: both are on the device then.
+            self.remove_file(path, old.signature, music)?;
+        }
+        Ok(())
+    }
+
+    fn remove_file(
+        &self,
+        path: &ObjectPath,
+        signature: Signature,
+        music: Option<&ObjectPath>,
+    ) -> Result<()> {
+        self.must_be(path, signature)?;
+        let (folders, name) = parts(&self.files.root, path)?;
+        let folder = self.files.folder(&folders)?;
+        folder.remove(name)?;
+        folder.sync()?;
+        drop(folder);
+        self.tidy(path, music);
+        Ok(())
+    }
+
+    /// The bytes a put needs free, and those it frees first.
+    fn needs_room(&self, authority: &Authority, put: &Put<'_>) -> Result<()> {
+        let room = storage(&self.files.root)?;
+        let freed = put
+            .replaces
+            .filter(|old| old.delete_first)
+            .map_or(0, |old| on_disk(old.signature.bytes, room.cluster_bytes));
+        let needed = on_disk(put.expected.signature.bytes, room.cluster_bytes)
+            .saturating_add(authority.reserve_bytes);
+        if room.free_bytes.saturating_add(freed) < needed {
+            return Err(DeviceError::NoSpace);
+        }
+        Ok(())
+    }
+
+    fn walk(&self, scope: &InventoryScope) -> Result<(Vec<Object>, BTreeSet<String>)> {
+        let (mut objects, mut sidecars) = (Vec::new(), BTreeSet::new());
+        let start: Vec<String> = match &scope.music_root {
+            Some(root) => root.as_str().split('/').map(str::to_owned).collect(),
+            None => Vec::new(),
+        };
+        let mut todo = vec![start];
+        while let Some(at) = todo.pop() {
+            let names: Vec<&str> = at.iter().map(String::as_str).collect();
+            let folder = match self.files.folder(&names) {
+                Ok(folder) => folder,
+                // The music root is made by the first file in it.
+                Err(DeviceError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            for (name, entry) in folder.list()? {
+                // A name that is not UTF-8 is none of Ritornel's, and is
+                // listed as near as can be.
+                let name = name.to_string_lossy().into_owned();
+                if at.is_empty() && name.eq_ignore_ascii_case(OWN) {
+                    continue;
+                }
+                let mut path = at.clone();
+                path.push(name.clone());
+                if entry.kind == Kind::Folder {
+                    todo.push(path);
+                    continue;
+                }
+                let path = path.join("/");
+                if name.starts_with("._") {
+                    sidecars.insert(path.clone());
+                }
+                // A link is listed, as something in the way, and never
+                // followed.
+                let bytes = if entry.kind == Kind::File {
+                    entry.bytes
+                } else {
+                    0
+                };
+                objects.extend(listed(path, bytes, entry.modified_ms));
+            }
+        }
+        objects.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok((objects, sidecars))
+    }
+}
+
+impl<F: Family> DeviceSession for MountedSession<F> {
+    fn probe(&mut self) -> Result<Probe> {
+        let mut probe = self.family.probe(&self.files)?;
+        if let Some(usb) = &self.volume.usb {
+            let id = |id: Option<u16>| id.map(|id| format!("{id:04x}"));
+            for (name, value) in [
+                ("usb.vendor_id", id(usb.vendor_id)),
+                ("usb.product_id", id(usb.product_id)),
+                ("usb.vendor", usb.vendor.clone()),
+                ("usb.product", usb.product.clone()),
+                ("usb.speed", usb.speed.clone()),
+            ] {
+                if let Some(value) = value {
+                    probe.raw.push((name.to_owned(), value));
+                }
+            }
+        }
+        Ok(probe)
+    }
+
+    fn inventory(&mut self, scope: &InventoryScope, cursor: Option<u64>) -> Result<InventoryPage> {
+        // A root that is no folder on this host is none on the device.
+        if let Some(root) = &scope.music_root {
+            parts(&self.files.root, root)?;
+        }
+        if cursor.is_none() {
+            self.inventory = None;
+            let (objects, sidecars) = self.walk(scope)?;
+            self.inventory = Some(Inventory {
+                scope: scope.clone(),
+                objects,
+                sidecars,
+                complete: false,
+            });
+        }
+        let taken = self
+            .inventory
+            .as_mut()
+            .filter(|taken| taken.scope == *scope)
+            .ok_or(DeviceError::NotAuthorised)?;
+        let from = cursor.map_or(Ok(0), usize::try_from).unwrap_or(usize::MAX);
+        let objects: Vec<Object> = taken
+            .objects
+            .iter()
+            .skip(from)
+            .take(PAGE)
+            .cloned()
+            .collect();
+        let to = from.saturating_add(objects.len());
+        let next = (to < taken.objects.len()).then_some(to as u64);
+        if next.is_none() {
+            taken.complete = true;
+        }
+        Ok(InventoryPage { objects, next })
+    }
+
+    fn stat(&mut self, keys: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
+        // A volume taken away is not one that has lost its files.
+        self.files.folder(&[])?;
+        keys.iter()
+            .map(|key| self.files.object(self.path_of(key)?))
+            .collect()
+    }
+
+    fn read_range(&mut self, key: &ObjectKey, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.files.read(self.path_of(key)?, offset, len)
+    }
+
+    fn signature(&mut self, key: &ObjectKey) -> Result<Signature> {
+        self.files.signature(self.path_of(key)?)
+    }
+
+    fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+        let mut logs = Vec::new();
+        for (name, path) in self.family.logs() {
+            if let Some(found) = self.files.object(&named(path)?)? {
+                logs.push(PlayLog {
+                    name: (*name).to_owned(),
+                    bytes: found.bytes,
+                });
+            }
+        }
+        Ok(logs)
+    }
+
+    fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let (_, path) = self
+            .family
+            .logs()
+            .iter()
+            .find(|(log, _)| *log == name)
+            .ok_or(DeviceError::NotFound)?;
+        self.files.read(&named(path)?, offset, len)
+    }
+
+    fn storage(&mut self) -> Result<Storage> {
+        Ok(storage(&self.files.root)?)
+    }
+
+    fn read_marker(&mut self, marker: Marker) -> Result<Option<String>> {
+        let path = marker_path(marker)?;
+        let Some(found) = self.files.object(&path)? else {
+            return Ok(None);
+        };
+        if found.bytes > MARKER_BYTES {
+            return Ok(Some(String::new()));
+        }
+        let bytes = self.files.read(&path, 0, MARKER_BYTES as usize)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn put(
+        &mut self,
+        authority: &Authority,
+        put: Put<'_>,
+        progress: &dyn Progress,
+    ) -> Result<Object> {
+        self.authorised(authority)?;
+        self.in_scope(authority, put.path)?;
+        let music = self.stands_on(authority)?.scope.music_root.clone();
+        let mut occupied = self.files.object(put.path)?.is_some();
+        if let Some(old) = &put.replaces {
+            let path = self.path_of(old.key)?;
+            self.in_scope(authority, path)?;
+            self.must_be(path, old.signature)?;
+            occupied &= path != put.path;
+        }
+        if occupied {
+            return Err(DeviceError::Conflict(self.files.signature(put.path).ok()));
+        }
+        self.needs_room(authority, &put)?;
+        let staging = self.staging()?;
+        if let Some(old) = put.replaces.filter(|old| old.delete_first) {
+            self.remove_file(self.path_of(old.key)?, old.signature, music.as_ref())?;
+        }
+        self.staged += 1;
+        let name = format!("{}.part", self.staged);
+        let done = self
+            .stage(&staging, &name, put.expected, put.reader, progress)
+            .and_then(|()| self.publish(&staging, &name, &put, music.as_ref()));
+        if let Err(error) = done {
+            // Gone already where it was published.
+            let _ = staging.remove(&name);
+            return Err(self.met(error));
+        }
+        match self.files.object(put.path)? {
+            Some(object) if object.bytes == put.expected.signature.bytes => Ok(object),
+            _ => Err(DeviceError::DigestMismatch),
+        }
+    }
+
+    fn delete(
+        &mut self,
+        authority: &Authority,
+        key: &ObjectKey,
+        signature: Signature,
+    ) -> Result<()> {
+        self.authorised(authority)?;
+        let path = self.path_of(key)?;
+        self.in_scope(authority, path)?;
+        let music = self.stands_on(authority)?.scope.music_root.clone();
+        self.remove_file(path, signature, music.as_ref())
+    }
+
+    fn write_marker(&mut self, authority: &Authority, marker: Marker, text: &str) -> Result<()> {
+        self.stands_on(authority)?;
+        // It says what this authority is for and nothing else. What it
+        // takes the place of may be another root's: the core adopted the
+        // device knowing so.
+        let says = RootMarker::parse(text).map_err(|_| DeviceError::NotAuthorised)?;
+        if says.root != authority.root || says.epoch != authority.epoch {
+            return Err(DeviceError::NotAuthorised);
+        }
+        let path = marker_path(marker)?;
+        let (_, name) = parts(&self.files.root, &path)?;
+        let staging = self.staging()?;
+        self.staged += 1;
+        let staged = format!("{}.part", self.staged);
+        let mut file = staging.create(&staged)?;
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                let own = self
+                    .files
+                    .folder(&[])
+                    .map_err(io::Error::other)?
+                    .folder(OWN)?;
+                // Something that is not a plain file is not written over.
+                match own.describe(name) {
+                    Ok(there) if there.kind != Kind::File => return Err(not_plain()),
+                    _ => {}
+                }
+                staging.rename_over(&staged, &own, name)?;
+                own.sync()
+            });
+        if let Err(error) = written {
+            let _ = staging.remove(&staged);
+            return Err(self.met(error.into()));
+        }
+        Ok(())
+    }
+
+    fn remove_marker(&mut self, authority: &Authority, marker: Marker) -> Result<()> {
+        self.stands_on(authority)?;
+        let path = marker_path(marker)?;
+        let (folders, name) = parts(&self.files.root, &path)?;
+        // One that names something else is not this authority's to remove.
+        if self.files.object(&path)?.is_some() {
+            self.clear_partial(authority)?;
+            self.files.folder(&folders)?.remove(name)?;
+        }
+        let root = self.files.folder(&[])?;
+        if let Ok(own) = root.folder(OWN) {
+            let _ = own.remove_folder(STAGING);
+        }
+        let _ = root.remove_folder(OWN);
+        root.sync()?;
+        Ok(())
+    }
+
+    fn clear_partial(&mut self, authority: &Authority) -> Result<()> {
+        self.authorised(authority)?;
+        let staging = match self.files.folder(&[OWN, STAGING]) {
+            Ok(folder) => folder,
+            Err(DeviceError::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for (name, entry) in staging.list()? {
+            if let Some(name) = name.to_str()
+                && entry.kind == Kind::File
+                && name.ends_with(".part")
+            {
+                staging.remove(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
+        self.authorised(authority)?;
+        let mut found = Sidecars {
+            removed: 0,
+            left: self.stands_on(authority)?.sidecars.len() as u64,
+        };
+        for key in written {
+            let path = self.path_of(key)?;
+            self.in_scope(authority, path)?;
+            let (folders, name) = parts(&self.files.root, path)?;
+            let mut beside = folders.clone();
+            let sidecar = format!("._{name}");
+            beside.push(&sidecar);
+            let at = beside.join("/");
+            if self.stands_on(authority)?.sidecars.contains(&at) {
+                continue;
+            }
+            let folder = match self.files.folder(&folders) {
+                Ok(folder) => folder,
+                Err(DeviceError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            let mut header = [0; APPLE_DOUBLE.len()];
+            let apple = match folder.read(&sidecar) {
+                Ok(mut file) => file.read_exact(&mut header).is_ok() && header == APPLE_DOUBLE,
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => false,
+            };
+            // Only beside a file that is there.
+            if apple && self.files.object(path)?.is_some() {
+                folder.remove(&sidecar)?;
+                found.removed += 1;
+            } else {
+                found.left += 1;
+            }
+        }
+        Ok(found)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.files.folder(&[])?.sync()?;
+        Ok(())
+    }
+
+    fn close(mut self: Box<Self>, how: Close) -> Result<()> {
+        match how {
+            Close::Keep => Ok(()),
+            Close::Eject => {
+                self.flush()?;
+                match &self.eject {
+                    Some(eject) if self.volume.removable => Ok(eject.eject(&self.volume)?),
+                    _ => Err(DeviceError::Unsupported),
+                }
+            }
+        }
+    }
+}
+
+impl<F> MountedSession<F> {
+    /// A failure as what it was: with the root gone, the device is.
+    fn met(&self, error: DeviceError) -> DeviceError {
+        let of_files = matches!(error, DeviceError::Io(_) | DeviceError::NotFound);
+        if of_files && Folder::root(&self.files.root).is_err() {
+            return DeviceError::Detached;
+        }
+        error
+    }
+}
+
+#[cfg(test)]
+mod tests;

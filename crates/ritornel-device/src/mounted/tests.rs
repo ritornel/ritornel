@@ -1,0 +1,625 @@
+use std::cell::Cell;
+use std::fs;
+
+use super::*;
+use crate::platform::link;
+use crate::{Replaces, Token, VolumeIdentity};
+
+/// A family that knows nothing but a log.
+struct Plain;
+
+impl Family for Plain {
+    fn probe(&self, _: &Files) -> Result<Probe> {
+        Ok(Probe::default())
+    }
+    fn logs(&self) -> &'static [(&'static str, &'static str)] {
+        &[("plays.log", ".player/plays.log")]
+    }
+}
+
+const ROOT: Token = Token([7; 16]);
+const INVENTORY: Token = Token([8; 16]);
+
+const ALLOWED: Authority = Authority {
+    inventory: INVENTORY,
+    root: ROOT,
+    epoch: 1,
+    reserve_bytes: 0,
+};
+
+struct Going;
+impl Progress for Going {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn written(&self, _: u64) {}
+}
+
+fn scratch() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("ritornel-device-mounted-")
+        .tempdir()
+        .unwrap()
+}
+
+fn volume(root: &Path) -> Volume {
+    Volume {
+        root: root.to_owned(),
+        identity: VolumeIdentity::default(),
+        filesystem: None,
+        removable: true,
+        usb: None,
+    }
+}
+
+fn session(root: &Path) -> MountedSession<Plain> {
+    MountedSession::open(&volume(root), Plain, None).unwrap()
+}
+
+fn marker() -> RootMarker {
+    RootMarker {
+        target: Token([1; 16]),
+        root: ROOT,
+        epoch: 1,
+        run: None,
+    }
+}
+
+/// Every object, in pages, under the music root.
+fn inventory(session: &mut MountedSession<Plain>, token: Token) -> Vec<Object> {
+    let scope = InventoryScope {
+        inventory: token,
+        music_root: ObjectPath::new("Music"),
+    };
+    let (mut found, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = session.inventory(&scope, cursor).unwrap();
+        found.extend(page.objects);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return found,
+        }
+    }
+}
+
+/// A session that has read and adopted `root`.
+fn adopted(root: &Path) -> MountedSession<Plain> {
+    let mut session = session(root);
+    inventory(&mut session, INVENTORY);
+    session
+        .write_marker(&ALLOWED, Marker::Root, &marker().to_text())
+        .unwrap();
+    session
+}
+
+fn expected(bytes: &[u8]) -> Expected {
+    let digest = Digest(*blake3::hash(bytes).as_bytes());
+    let sampled = if bytes.len() as u64 <= 2 * SAMPLE_BYTES {
+        digest
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&bytes[..SAMPLE_BYTES as usize]);
+        hasher.update(&bytes[bytes.len() - SAMPLE_BYTES as usize..]);
+        Digest(*hasher.finalize().as_bytes())
+    };
+    Expected {
+        signature: Signature {
+            bytes: bytes.len() as u64,
+            sampled,
+        },
+        digest,
+    }
+}
+
+fn put(
+    session: &mut MountedSession<Plain>,
+    path: &str,
+    bytes: &[u8],
+    replaces: Option<Replaces<'_>>,
+) -> Result<Object> {
+    session.put(
+        &ALLOWED,
+        Put {
+            path: &at(path),
+            expected: expected(bytes),
+            replaces,
+            reader: &mut &bytes[..],
+        },
+        &Going,
+    )
+}
+
+fn at(path: &str) -> ObjectPath {
+    ObjectPath::new(path).unwrap()
+}
+
+fn keyed(path: &str) -> ObjectKey {
+    ObjectKey::Path(at(path))
+}
+
+fn parts_left(root: &Path) -> usize {
+    fs::read_dir(root.join(".ritornel/tmp")).map_or(0, Iterator::count)
+}
+
+#[test]
+fn a_file_is_written_whole_seen_again_and_deleted_as_it_was() {
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    let path = "Music/Moss Arcade/Paper Kites/01 Drift.mp3";
+    // Longer than both its ends, so that what is sampled is not all of it.
+    let bytes: Vec<u8> = (0..3 * SAMPLE_BYTES as u32).map(|n| n as u8).collect();
+    let object = put(&mut session, path, &bytes, None).unwrap();
+    assert_eq!((object.path.as_str(), object.bytes), (path, 3 << 20));
+    assert_eq!(fs::read(dir.path().join(path)).unwrap(), bytes);
+    assert_eq!(parts_left(dir.path()), 0);
+    let key = keyed(path);
+    let signature = session.signature(&key).unwrap();
+    assert_eq!(signature, expected(&bytes).signature);
+    assert_eq!(session.read_range(&key, 2, 3).unwrap(), [2, 3, 4]);
+    assert_eq!(
+        inventory(&mut session, INVENTORY)
+            .into_iter()
+            .map(|object| object.path)
+            .collect::<Vec<_>>(),
+        [path]
+    );
+    session.delete(&ALLOWED, &key, signature).unwrap();
+    assert_eq!(session.stat(&[key]).unwrap(), [None]);
+    // The folders it left empty go, and the music root stays.
+    assert!(!dir.path().join("Music/Moss Arcade").exists());
+    assert!(dir.path().join("Music").exists());
+}
+
+#[test]
+fn a_write_stands_on_this_sessions_inventory_and_the_markers_root_and_epoch() {
+    let dir = scratch();
+    let refused = |done: Result<Object>| matches!(done, Err(DeviceError::NotAuthorised));
+    let mut session = session(dir.path());
+    let text = marker().to_text();
+    // No inventory yet, not even for the marker.
+    assert!(session.write_marker(&ALLOWED, Marker::Root, &text).is_err());
+    inventory(&mut session, INVENTORY);
+    // Not adopted yet.
+    assert!(refused(put(&mut session, "Music/a.mp3", b"a", None)));
+    // A marker says what its authority is for.
+    let other = RootMarker {
+        epoch: 2,
+        ..marker()
+    };
+    assert!(
+        session
+            .write_marker(&ALLOWED, Marker::Root, &other.to_text())
+            .is_err()
+    );
+    session.write_marker(&ALLOWED, Marker::Root, &text).unwrap();
+    put(&mut session, "Music/a.mp3", b"a", None).unwrap();
+    for authority in [
+        Authority {
+            inventory: Token([9; 16]),
+            ..ALLOWED
+        },
+        Authority {
+            root: Token([9; 16]),
+            ..ALLOWED
+        },
+        Authority {
+            epoch: 2,
+            ..ALLOWED
+        },
+    ] {
+        let done = session.put(
+            &authority,
+            Put {
+                path: &at("Music/b.mp3"),
+                expected: expected(b"b"),
+                replaces: None,
+                reader: &mut &b"b"[..],
+            },
+            &Going,
+        );
+        assert!(refused(done), "{authority:?}");
+    }
+    // One begun and not finished authorises nothing.
+    for at in 0..PAGE {
+        fs::write(dir.path().join(format!("Music/{at}.mp3")), b"x").unwrap();
+    }
+    let page = session
+        .inventory(
+            &InventoryScope {
+                inventory: INVENTORY,
+                music_root: ObjectPath::new("Music"),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!((page.objects.len(), page.next), (PAGE, Some(PAGE as u64)));
+    assert!(refused(put(&mut session, "Music/b.mp3", b"b", None)));
+    // Another session's does not carry over.
+    let mut again = super::tests::session(dir.path());
+    assert!(refused(put(&mut again, "Music/b.mp3", b"b", None)));
+}
+
+#[test]
+fn nothing_is_written_outside_the_music_root_or_through_a_link() {
+    let dir = scratch();
+    let elsewhere = scratch();
+    fs::write(elsewhere.path().join("kept.mp3"), b"kept").unwrap();
+    let mut session = adopted(dir.path());
+    for path in [
+        "a.mp3",
+        "Musical/a.mp3",
+        ".ritornel/a.mp3",
+        "Music",
+        // What some host reads as another place, or another file.
+        "Music/C:a.mp3",
+        "Music/a.mp3:stream",
+        "Music/a.mp3.",
+        "Music/.. /a.mp3",
+        "Music/NUL.mp3",
+    ] {
+        assert!(put(&mut session, path, b"a", None).is_err(), "{path}");
+        assert!(session.read_range(&keyed(path), 0, 1).is_err(), "{path}");
+    }
+    assert!(!dir.path().join("Music").exists());
+    fs::create_dir(dir.path().join("Music")).unwrap();
+    link(elsewhere.path(), &dir.path().join("Music/linked"));
+    link(
+        &elsewhere.path().join("kept.mp3"),
+        &dir.path().join("Music/kept.mp3"),
+    );
+    assert!(put(&mut session, "Music/linked/a.mp3", b"a", None).is_err());
+    let file = put(&mut session, "Music/kept.mp3", b"a", None);
+    assert!(matches!(file, Err(DeviceError::Conflict(_))), "{file:?}");
+    // Nor is one followed to be read, hashed or deleted.
+    let through = keyed("Music/kept.mp3");
+    assert!(session.read_range(&through, 0, 4).is_err());
+    assert!(session.signature(&through).is_err());
+    let under = keyed("Music/linked/kept.mp3");
+    assert!(session.read_range(&under, 0, 4).is_err());
+    for key in [&through, &under] {
+        assert!(
+            session
+                .delete(&ALLOWED, key, expected(b"kept").signature)
+                .is_err()
+        );
+    }
+    assert_eq!(
+        fs::read(elsewhere.path().join("kept.mp3")).unwrap(),
+        b"kept"
+    );
+    assert!(!elsewhere.path().join("a.mp3").exists());
+    // A link is listed as something in the way, and what is behind it is not.
+    let seen: Vec<_> = inventory(&mut session, INVENTORY)
+        .into_iter()
+        .map(|object| (object.path, object.bytes))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Music/kept.mp3".to_owned(), 0),
+            ("Music/linked".to_owned(), 0)
+        ]
+    );
+    // Ritornel's own folder may not be one either.
+    let other = scratch();
+    link(elsewhere.path(), &other.path().join(".ritornel"));
+    let mut session = super::tests::session(other.path());
+    inventory(&mut session, INVENTORY);
+    assert!(
+        session
+            .write_marker(&ALLOWED, Marker::Root, &marker().to_text())
+            .is_err()
+    );
+    assert!(!elsewhere.path().join("root.json").exists());
+}
+
+#[test]
+fn an_add_never_overwrites_and_a_replace_destroys_only_what_it_was_shown() {
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    let at = |path: &str| dir.path().join(path);
+    put(&mut session, "Music/a.mp3", b"old", None).unwrap();
+    let Err(DeviceError::Conflict(Some(found))) = put(&mut session, "Music/a.mp3", b"new", None)
+    else {
+        panic!("an add over a file is refused");
+    };
+    assert_eq!(found, expected(b"old").signature);
+    let key = keyed("Music/a.mp3");
+    let shown = |bytes: &[u8], delete_first| Replaces {
+        key: &key,
+        signature: expected(bytes).signature,
+        delete_first,
+    };
+    for delete_first in [false, true] {
+        let done = put(
+            &mut session,
+            "Music/a.mp3",
+            b"new",
+            Some(shown(b"odd", delete_first)),
+        );
+        assert!(matches!(done, Err(DeviceError::Conflict(Some(_)))));
+        assert_eq!(fs::read(at("Music/a.mp3")).unwrap(), b"old");
+    }
+    put(
+        &mut session,
+        "Music/a.mp3",
+        b"newer",
+        Some(shown(b"old", false)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(at("Music/a.mp3")).unwrap(), b"newer");
+    put(
+        &mut session,
+        "Music/a.mp3",
+        b"newest",
+        Some(shown(b"newer", true)),
+    )
+    .unwrap();
+    assert_eq!(fs::read(at("Music/a.mp3")).unwrap(), b"newest");
+    // One of another format has another name, and the old one goes.
+    put(
+        &mut session,
+        "Music/a.flac",
+        b"flac",
+        Some(shown(b"newest", false)),
+    )
+    .unwrap();
+    assert!(!at("Music/a.mp3").exists());
+    assert_eq!(fs::read(at("Music/a.flac")).unwrap(), b"flac");
+    // A delete of what is not there, or not the same, is a conflict too.
+    for (path, bytes) in [("Music/a.mp3", b"newest"), ("Music/a.flac", b"other!")] {
+        let done = session.delete(&ALLOWED, &keyed(path), expected(bytes).signature);
+        assert!(matches!(done, Err(DeviceError::Conflict(_))), "{path}");
+    }
+    assert!(at("Music/a.flac").exists());
+}
+
+#[test]
+fn what_arrives_wrong_or_is_given_up_publishes_nothing() {
+    struct Stops(Cell<u32>);
+    impl Progress for Stops {
+        fn cancelled(&self) -> bool {
+            self.0.get() > 0
+        }
+        fn written(&self, _: u64) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    struct Breaks;
+    impl Read for Breaks {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    let big = vec![5; 3 * BLOCK];
+    let go = |session: &mut MountedSession<Plain>,
+              expected: Expected,
+              reader: &mut dyn Read,
+              progress: &dyn Progress| {
+        session.put(
+            &ALLOWED,
+            Put {
+                path: &at("Music/a.mp3"),
+                expected,
+                replaces: None,
+                reader,
+            },
+            progress,
+        )
+    };
+    let good = expected(&big);
+    for wrong in [&big[1..], &[&big[..], &[0]].concat(), &vec![6; 3 * BLOCK]] {
+        let done = go(&mut session, good, &mut &wrong[..], &Going);
+        assert!(matches!(done, Err(DeviceError::DigestMismatch)));
+    }
+    let done = go(&mut session, good, &mut &big[..], &Stops(Cell::new(0)));
+    assert!(matches!(done, Err(DeviceError::Cancelled)));
+    let done = go(&mut session, good, &mut Breaks, &Going);
+    assert!(matches!(done, Err(DeviceError::Io(_))), "{done:?}");
+    assert!(!dir.path().join("Music/a.mp3").exists());
+    assert_eq!(parts_left(dir.path()), 0);
+}
+
+#[test]
+fn a_put_that_would_eat_the_reserve_is_refused_and_a_crash_leaves_only_parts() {
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    let free = session.storage().unwrap().free_bytes;
+    let mut bytes = &b"a"[..];
+    let done = session.put(
+        &Authority {
+            reserve_bytes: free.saturating_mul(2),
+            ..ALLOWED
+        },
+        Put {
+            path: &at("Music/a.mp3"),
+            expected: expected(b"a"),
+            replaces: None,
+            reader: &mut bytes,
+        },
+        &Going,
+    );
+    assert!(matches!(done, Err(DeviceError::NoSpace)));
+    fs::write(dir.path().join(".ritornel/tmp/9.part"), b"half").unwrap();
+    fs::write(dir.path().join(".ritornel/tmp/note.txt"), b"theirs").unwrap();
+    session.clear_partial(&ALLOWED).unwrap();
+    assert_eq!(parts_left(dir.path()), 1);
+}
+
+#[test]
+fn a_marker_is_removed_with_its_folder_only_by_its_own_root_and_epoch() {
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    put(&mut session, "Music/a.mp3", b"a", None).unwrap();
+    fs::write(dir.path().join(".ritornel/tmp/9.part"), b"half").unwrap();
+    for authority in [
+        Authority {
+            inventory: Token([9; 16]),
+            ..ALLOWED
+        },
+        Authority {
+            root: Token([9; 16]),
+            ..ALLOWED
+        },
+        Authority {
+            epoch: 2,
+            ..ALLOWED
+        },
+    ] {
+        let done = session.remove_marker(&authority, Marker::Root);
+        assert!(matches!(done, Err(DeviceError::NotAuthorised)));
+        assert!(session.read_marker(Marker::Root).unwrap().is_some());
+    }
+    session.remove_marker(&ALLOWED, Marker::Root).unwrap();
+    assert_eq!(session.read_marker(Marker::Root).unwrap(), None);
+    assert!(!dir.path().join(".ritornel").exists());
+    // The files stay, and one that is not there is removed already.
+    assert!(dir.path().join("Music/a.mp3").exists());
+    session.remove_marker(&ALLOWED, Marker::Root).unwrap();
+    // What is not Ritornel's keeps the folder, and a marker that cannot be
+    // read is no one's to remove.
+    let mut session = adopted(dir.path());
+    fs::write(dir.path().join(".ritornel/note.txt"), b"theirs").unwrap();
+    session.remove_marker(&ALLOWED, Marker::Root).unwrap();
+    assert!(dir.path().join(".ritornel/note.txt").exists());
+    fs::write(dir.path().join(".ritornel/root.json"), b"odd").unwrap();
+    assert!(session.remove_marker(&ALLOWED, Marker::Root).is_err());
+    assert!(dir.path().join(".ritornel/root.json").exists());
+    // Nor is a link followed to one.
+    let elsewhere = scratch();
+    fs::write(elsewhere.path().join("root.json"), marker().to_text()).unwrap();
+    let other = scratch();
+    link(elsewhere.path(), &other.path().join(".ritornel"));
+    let mut session = super::tests::session(other.path());
+    inventory(&mut session, INVENTORY);
+    assert!(session.remove_marker(&ALLOWED, Marker::Root).is_err());
+    assert!(elsewhere.path().join("root.json").exists());
+}
+
+#[test]
+fn a_sidecar_goes_only_beside_a_file_written_since_the_inventory_with_its_own_header() {
+    const HEADER: &[u8] = &[0, 5, 0x16, 7, 0, 2, 0, 0];
+    let dir = scratch();
+    let music = dir.path().join("Music");
+    fs::create_dir(&music).unwrap();
+    // There before anything was written.
+    fs::write(music.join("._old.mp3"), HEADER).unwrap();
+    let mut session = adopted(dir.path());
+    let keys: Vec<ObjectKey> = ["new.mp3", "old.mp3", "odd.mp3", "bare.mp3", "gone.mp3"]
+        .iter()
+        .map(|name| keyed(&format!("Music/{name}")))
+        .collect();
+    for path in [
+        "Music/new.mp3",
+        "Music/old.mp3",
+        "Music/odd.mp3",
+        "Music/bare.mp3",
+    ] {
+        put(&mut session, path, b"a", None).unwrap();
+    }
+    fs::write(music.join("._new.mp3"), HEADER).unwrap();
+    fs::write(music.join("._odd.mp3"), b"not one of the system's").unwrap();
+    // Beside nothing Ritornel wrote.
+    fs::write(music.join("._gone.mp3"), HEADER).unwrap();
+    fs::write(music.join("._theirs.mp3"), HEADER).unwrap();
+    let found = session.clear_sidecars(&ALLOWED, &keys).unwrap();
+    // The old one, the odd one and the one whose file is gone stay. One
+    // beside a file never asked about is not looked at.
+    assert_eq!(
+        found,
+        Sidecars {
+            removed: 1,
+            left: 3
+        }
+    );
+    assert!(!music.join("._new.mp3").exists());
+    for name in ["._old.mp3", "._odd.mp3", "._gone.mp3", "._theirs.mp3"] {
+        assert!(music.join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_log_is_read_by_its_name_alone_and_a_volume_taken_away_is_detached() {
+    let dir = scratch();
+    let root = dir.path().join("volume");
+    fs::create_dir_all(root.join(".player")).unwrap();
+    fs::write(root.join(".player/plays.log"), b"one\ntwo\n").unwrap();
+    let mut session = adopted(&root);
+    assert_eq!(
+        session.play_logs().unwrap(),
+        [PlayLog {
+            name: "plays.log".to_owned(),
+            bytes: 8
+        }]
+    );
+    assert_eq!(
+        session.read_play_log("plays.log", 4, 100).unwrap(),
+        b"two\n"
+    );
+    assert!(session.read_play_log(".player/plays.log", 0, 1).is_err());
+    fs::remove_dir_all(&root).unwrap();
+    let key = keyed("Music/a.mp3");
+    let gone = |done: Result<()>| matches!(done, Err(DeviceError::Detached));
+    assert!(gone(session.stat(&[key]).map(drop)));
+    assert!(gone(put(&mut session, "Music/a.mp3", b"a", None).map(drop)));
+    assert!(gone(session.read_marker(Marker::Root).map(drop)));
+}
+
+#[test]
+fn only_a_volume_that_can_be_taken_away_is_ejected_and_by_its_host() {
+    struct Ejects;
+    impl Eject for Ejects {
+        fn eject(&self, _: &Volume) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = scratch();
+    let open = |removable, eject: Option<Arc<dyn Eject>>| {
+        let volume = Volume {
+            removable,
+            ..volume(dir.path())
+        };
+        Box::new(MountedSession::open(&volume, Plain, eject).unwrap())
+    };
+    assert!(
+        open(true, Some(Arc::new(Ejects)))
+            .close(Close::Eject)
+            .is_ok()
+    );
+    for session in [open(true, None), open(false, Some(Arc::new(Ejects)))] {
+        assert!(matches!(
+            session.close(Close::Eject),
+            Err(DeviceError::Unsupported)
+        ));
+    }
+    assert!(open(false, None).close(Close::Keep).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_no_host_can_be_trusted_with_is_listed_and_never_opened() {
+    let dir = scratch();
+    fs::create_dir(dir.path().join("Music")).unwrap();
+    for name in ["NUL.mp3", "a.mp3.", "back\\slash.mp3"] {
+        fs::write(dir.path().join("Music").join(name), b"theirs").unwrap();
+    }
+    let mut session = adopted(dir.path());
+    let objects = inventory(&mut session, INVENTORY);
+    let listed: Vec<_> = objects.iter().map(|one| one.path.as_str()).collect();
+    assert_eq!(
+        listed,
+        [
+            "Music/NUL.mp3",
+            "Music/a.mp3.",
+            "Music/back\u{fffd}slash.mp3"
+        ]
+    );
+    for object in &objects {
+        assert!(session.read_range(&object.key, 0, 1).is_err());
+        let signature = expected(b"theirs").signature;
+        assert!(session.delete(&ALLOWED, &object.key, signature).is_err());
+    }
+    assert_eq!(inventory(&mut session, INVENTORY).len(), 3);
+}

@@ -29,6 +29,12 @@ use workers::{JoinWorkers, Workers};
 /// written. Each is as large as the file it is of.
 const PREPARED: usize = 4;
 
+/// The most actions of a sync a window holds. Every transfer of a window
+/// stands at once, so it is no more than may, with one left for another
+/// device's.
+pub const SYNC_WINDOW: usize = 3;
+const _: () = assert!(SYNC_WINDOW < PREPARED);
+
 #[derive(Clone, Debug)]
 pub struct Master {
     pub path: PathBuf,
@@ -727,12 +733,20 @@ impl TranscodePool {
         self: &Arc<Self>,
         item: TransferItem,
     ) -> Result<PreparedTransfer, Arc<Error>> {
+        let slot = self.context.slot().await?;
+        self.prepare_in(slot, item).await
+    }
+
+    async fn prepare_in(
+        self: &Arc<Self>,
+        slot: Slot,
+        item: TransferItem,
+    ) -> Result<PreparedTransfer, Arc<Error>> {
         let TransferItem {
             master,
             audio,
             mut packaging,
         } = item;
-        let slot = self.context.slot().await?;
         let audio = match audio {
             TransferAudio::Encode(encoding) => {
                 // Gain is applied once: the player would add what is tagged
@@ -768,6 +782,39 @@ impl TranscodePool {
             recipe,
             pool: self.clone(),
         })
+    }
+
+    /// Makes the tagged copies of a window, in order, as many of them as may
+    /// stand now and at least the first. A caller writes what it gets, lets
+    /// it go and asks for the rest: one that waited for more while it held
+    /// some could wait for another that did the same. For the same reason a
+    /// caller that holds any is to use [`Self::prepare_ahead`].
+    pub async fn prepare_window(
+        self: &Arc<Self>,
+        items: Vec<TransferItem>,
+    ) -> Vec<Result<PreparedTransfer, Arc<Error>>> {
+        let mut items = items.into_iter().take(SYNC_WINDOW);
+        let mut made = Vec::new();
+        if let Some(first) = items.next() {
+            made.push(self.prepare(first).await);
+        }
+        for item in items {
+            match self.prepare_ahead(item).await {
+                Some(next) => made.push(next),
+                None => break,
+            }
+        }
+        made
+    }
+
+    /// Makes one tagged copy if one more may stand now, and `None` without
+    /// waiting if it may not.
+    pub async fn prepare_ahead(
+        self: &Arc<Self>,
+        item: TransferItem,
+    ) -> Option<Result<PreparedTransfer, Arc<Error>>> {
+        let slot = self.context.prepared.clone().try_acquire_owned().ok()?;
+        Some(self.prepare_in(slot, item).await)
     }
 
     /// Has each encode in the cache and hands `each` what came of it as it

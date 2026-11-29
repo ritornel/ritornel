@@ -71,7 +71,7 @@ A device is sent a tagged copy, which `TranscodePool::prepare` makes for one tra
 
 - **The same bytes every time.** ID3v2 text frames are written in a deterministic order (sorted by frame ID and description before ID3v2.3 maps `TDRC` to `TYER`, since ReplayGain and Ritornel's ID are several `TXXX` frames), followed by `APIC` last with a Latin-1 empty description so hardware players read every text field before the cover payload and locate the JPEG cleanly.
 - **`RITORNEL_ID`** names the library, the source item and the appearance, under a version of its own. It is a hint for recovering a file that has nothing else with it. No plan, check or readback uses it.
-- **`projection_key`** is what a file on a device is told by: the master's audio hash, the format by value, the tags, the picture's hash and size, and `TAGGING_VERSION`. It leaves out the encoder's build and `RITORNEL_ID`, so neither a newer encoder nor a regrouped record is a reason to send a file again.
+- **`projection_key`** is what a file on a device is told by: the master's audio hash, the format by value, the tags, the picture's hash and size, and `TAGGING_VERSION`. It leaves out the encoder's build and `RITORNEL_ID`, so neither a newer encoder nor a regrouped record is a reason to send a file again. It is four digests side by side, so two keys say what changed (`ProjectionKey::changed_since`).
 
 ## ReplayGain
 

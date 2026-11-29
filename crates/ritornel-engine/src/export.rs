@@ -6,7 +6,8 @@
 //! manifest.json        what this is: its format and version, the library, and
 //!                      the endpoints, listeners and sources the lines name
 //! observations.jsonl   every observation, oldest first: a listen, an import
-//!                      record or a correction, with the record as it was received
+//!                      record, a line of a player's log or a correction, with
+//!                      the record as it was received
 //! ratings.jsonl        every rating and love as it was said, a clearing included
 //! deliveries.jsonl     every play sent, or to be sent, to a service such as
 //!                      Last.fm: what was sent and what became of it
@@ -19,6 +20,14 @@
 //! A stream is an import whose line has a `stream` object: what only a
 //! stream knows. It is in force while a run that held it is: one whose
 //! newest ledger entry in runs.jsonl is `applied`.
+//!
+//! A line of a player's log has a `deviceLog` object. One whose `file` is
+//! `null` resolved to no file Ritornel wrote, and makes no play. Another's
+//! play ended at `endedAtWall`, the player's own clock, read in the
+//! listener's zone then or else in `record.hostZone`, when that is no earlier
+//! than `file.writtenAt` and no later than `readAt` or `file.endedAt`.
+//! Otherwise it is undated. It counts by `positionMs` of `trackDurationMs`,
+//! unless it may repeat a line held before.
 //!
 //! An observation is named by its endpoint and its source key, never by
 //! the ID of a play, which a rebuild can change. The observations and the ratings are the record; the plays are derived
@@ -72,8 +81,9 @@ pub const EXPORT_FORMAT: &str = "ritornel-record";
 
 /// The format's version. A change a reader of one version would misread is
 /// the next. Version 2 added `deliveries.jsonl`, and version 3 streams,
-/// `runs.jsonl` and `run_streams.jsonl`.
-pub const EXPORT_VERSION: u32 = 3;
+/// `runs.jsonl` and `run_streams.jsonl`. Version 4 added the lines of
+/// players' logs.
+pub const EXPORT_VERSION: u32 = 4;
 
 /// How many of each were written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -347,6 +357,7 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "listen" => put(&mut value, "listen", listen(connection, id)?),
             "import" => put(&mut value, "import", import(connection, id)?),
             "correction" => put(&mut value, "correction", correction(connection, id)?),
+            "device_log" => put(&mut value, "deviceLog", device_log(connection, id)?),
             _ => {}
         }
         line(&mut file, &value)?;
@@ -452,6 +463,61 @@ fn import(connection: &Connection, observation: i64) -> Result<Value, Error> {
             );
         }
         Ok(import)
+    })?)
+}
+
+/// A line of a player's log: what it says, the read that brought it in and
+/// the file it resolved to.
+fn device_log(connection: &Connection, observation: i64) -> Result<Value, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT d.log_name, d.generation, d.byte_offset, d.device_ended_at, d.position_ms,
+                d.track_length_ms, d.device_path, d.possible_repeat, r.read_at_ms, s.public_id,
+                r.device_clock_ms, r.host_clock_ms, r.clock_agreed, held.object_key,
+                held.written_at_ms, held.ended_at_ms, ta.public_id
+         FROM observation_device_log d
+         JOIN device_log_read r ON r.id = d.read_id
+         JOIN server s ON s.id = r.host_server_id
+         LEFT JOIN sync_object held ON held.id = d.sync_object_id
+         LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
+         WHERE d.observation_id = ?1",
+    )?;
+    Ok(statement.query_row([observation], |row| {
+        let wall = |seconds: Option<i64>| {
+            let text = seconds
+                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+                .map(|at| at.to_string());
+            // A wall clock's, so no zone.
+            text.map_or(Value::Null, |text| {
+                Value::String(text.trim_end_matches('Z').to_owned())
+            })
+        };
+        let file: Option<String> = row.get(13)?;
+        Ok(json!({
+            "log": row.get::<_, String>(0)?,
+            "generation": row.get::<_, i64>(1)?,
+            "offset": row.get::<_, i64>(2)?,
+            "endedAtWall": wall(row.get(3)?),
+            "positionMs": row.get::<_, Option<i64>>(4)?,
+            "trackDurationMs": row.get::<_, Option<i64>>(5)?,
+            "path": row.get::<_, String>(6)?,
+            "possibleRepeat": row.get::<_, bool>(7)?,
+            "readAt": utc(row.get(8)?),
+            "readBy": key(row.get(9)?),
+            "clock": {
+                "deviceMs": row.get::<_, Option<i64>>(10)?,
+                "hostMs": row.get::<_, Option<i64>>(11)?,
+                "agreed": row.get::<_, Option<bool>>(12)?,
+            },
+            "file": match file {
+                None => Value::Null,
+                Some(path) => json!({
+                    "path": path,
+                    "writtenAt": utc(row.get(14)?),
+                    "endedAt": utc(row.get(15)?),
+                    "appearance": key(row.get(16)?),
+                }),
+            },
+        }))
     })?)
 }
 

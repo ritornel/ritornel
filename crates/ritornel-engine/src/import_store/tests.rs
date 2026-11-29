@@ -1595,7 +1595,7 @@ fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
         &std::fs::read_to_string(scratch.path().join("manifest.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(manifest["version"], 3);
+    assert_eq!(manifest["version"], crate::EXPORT_VERSION);
 }
 
 #[test]

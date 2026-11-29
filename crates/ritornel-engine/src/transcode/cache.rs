@@ -415,6 +415,27 @@ impl TranscodeCache {
         }
     }
 
+    /// The length of an encode that was made once, and whether it is in the
+    /// cache now.
+    pub fn known(
+        &self,
+        store: &ServerStore,
+        key: blake3::Hash,
+    ) -> Result<Option<(u64, bool)>, Error> {
+        store.read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT size_bytes, 1 FROM transcode_entry WHERE cache_key=?1
+                     UNION ALL SELECT size_bytes, 0 FROM transcode_size_hint WHERE cache_key=?1
+                     LIMIT 1",
+                )?
+                .query_row([key.to_hex().as_str()], |row| {
+                    Ok((size_column(row, 0)?, row.get(1)?))
+                })
+                .optional()?)
+        })
+    }
+
     pub fn size_hint(&self, store: &ServerStore, key: blake3::Hash) -> Result<Option<u64>, Error> {
         store.read(|db| {
             Ok(db

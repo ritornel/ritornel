@@ -667,6 +667,34 @@ async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_o
     assert_eq!(left, 0);
 }
 
+#[tokio::test]
+async fn a_window_is_as_much_as_may_stand_now_and_never_waits_while_it_holds_any() {
+    let setup = Setup::new(1, 0);
+    let fast: Arc<dyn Encoder> = Arc::new(Copies);
+    let item = |n| {
+        transfer(
+            n,
+            TransferAudio::Encode(encoding(fast.clone())),
+            titled("One"),
+        )
+    };
+    let window = || (0..9).map(item).collect::<Vec<_>>();
+    let first = setup.pool.prepare_window(window()).await;
+    assert_eq!(first.len(), SYNC_WINDOW);
+    // Another device's run has what is left, and neither waits for the other.
+    let second = setup.pool.prepare_window(window()).await;
+    assert_eq!(second.len(), PREPARED - SYNC_WINDOW);
+    assert!(second.iter().all(Result::is_ok));
+    assert!(setup.pool.prepare_ahead(item(9)).await.is_none());
+    // One that holds nothing waits until any is let go.
+    let mut third = Box::pin(setup.pool.prepare_window(window()));
+    assert!(third.as_mut().now_or_never().is_none());
+    drop(second);
+    let third = tokio::time::timeout(WAIT, third).await.unwrap();
+    assert_eq!(third.len(), PREPARED - SYNC_WINDOW);
+    assert!(setup.pool.prepare_window(Vec::new()).await.is_empty());
+}
+
 /// An encoder whose encode is a file that can be tagged.
 struct Copies;
 impl Encoder for Copies {
