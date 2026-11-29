@@ -60,10 +60,17 @@ fn render_play(play: &Play) -> String {
     } else {
         "-"
     };
-    // A play another service reported says only that it was played.
     let heard = match play.ms_played {
         Some(ms) => format!("{:>5} of {:<5}", clock(ms), length),
-        None => format!("{:<14}", "scrobbled"),
+        None => {
+            let label = match play.clock_basis.as_str() {
+                "source_utc" => "scrobbled",
+                // An undated device log has no clock basis.
+                "device_wall" | "device_offset" | "none" => "on device",
+                _ => "unknown",
+            };
+            format!("{label:<14}")
+        }
     };
     let mut text = format!(
         "{}  {:<8} {:<8} {heard}  {what}\n",
@@ -633,6 +640,42 @@ pub(crate) fn history(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn history_shows_time_heard_or_the_source_of_the_play() {
+        for (basis, at, ms_played, duration, heard) in [
+            (
+                "hub_age",
+                Some(0),
+                Some(65_000),
+                Some(90_000),
+                " 1:05 of 1:30 ",
+            ),
+            ("source_utc", Some(0), None, None, "scrobbled     "),
+            ("source_utc", Some(0), Some(65_000), None, " 1:05 of ?    "),
+            ("device_wall", Some(0), None, Some(90_000), "on device     "),
+            (
+                "device_offset",
+                Some(0),
+                None,
+                Some(90_000),
+                "on device     ",
+            ),
+            ("none", None, None, None, "on device     "),
+        ] {
+            let play: Play = serde_json::from_value(json!({
+                "playId": Id::from_bytes([1; 16]), "at": at, "clockBasis": basis,
+                "track": {"title": "Test track"}, "msPlayed": ms_played,
+                "durationMs": duration, "outcome": "listened", "counts": true,
+                "excluded": false, "listens": [],
+            }))
+            .unwrap();
+            assert!(
+                render_play(&play).ends_with(&format!("counts   {heard}  Test track\n")),
+                "{basis}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn an_exact_artist_on_the_second_page_wins() {
