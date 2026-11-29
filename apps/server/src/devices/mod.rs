@@ -21,6 +21,7 @@ mod run;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -49,6 +50,12 @@ pub trait VolumeHost: fmt::Debug + Send + Sync {
     /// omits Finder-hidden volumes, including backup mounts.
     fn volumes(&self) -> Vec<Volume>;
 
+    /// Whether the folder is on a removable volume hidden from discovery.
+    fn is_hidden_removable(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+
     /// Ejects one, and returns once it is safe to unplug.
     fn eject(&self, volume: &Volume) -> std::io::Result<()>;
 
@@ -72,6 +79,10 @@ pub struct SystemVolumes;
 impl VolumeHost for SystemVolumes {
     fn volumes(&self) -> Vec<Volume> {
         crate::platform::volumes()
+    }
+
+    fn is_hidden_removable(&self, path: &Path) -> bool {
+        crate::platform::is_hidden_removable(path)
     }
 
     fn eject(&self, volume: &Volume) -> std::io::Result<()> {
@@ -628,6 +639,12 @@ impl Devices {
     fn eject(&self) -> Option<Arc<dyn Eject>> {
         let host = self.run()?.host.clone()?;
         Some(Arc::new(HostEject(host)))
+    }
+
+    pub(crate) fn is_hidden_removable(&self, path: &Path) -> bool {
+        self.run()
+            .and_then(|run| run.host.as_ref())
+            .is_some_and(|host| host.is_hidden_removable(path))
     }
 
     /// The volumes there are now.

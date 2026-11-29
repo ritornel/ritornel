@@ -118,6 +118,7 @@ struct Machine {
     disk_fails: AtomicBool,
     /// How often they were listed for a call, and the one that is left out.
     calls: AtomicU64,
+    hidden_volume: Mutex<Option<PathBuf>>,
     unlisted: Mutex<Option<String>>,
     /// Whether an eject takes until this is so no more, and whether one does.
     slow: AtomicBool,
@@ -182,6 +183,15 @@ impl Machine {
 struct Shared(Arc<Machine>);
 
 impl VolumeHost for Shared {
+    fn is_hidden_removable(&self, path: &Path) -> bool {
+        self.0
+            .hidden_volume
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root))
+    }
+
     fn volumes(&self) -> Vec<Volume> {
         if std::thread::current().name() == Some("ritornel-devices") {
             self.0.looks.fetch_add(1, Ordering::SeqCst);
@@ -2232,6 +2242,26 @@ async fn a_folder_is_registered_once_and_for_one_thing() {
         assert_eq!(refusal(refused), in_field());
         // Away, what it is on is another's to use.
         rig.try_source(&dir("PLAYER/Sync"), "theirs").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_on_a_hidden_removable_volume_is_refused() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let volume = rig.scratch.0.join("backup");
+        let folder = volume.join("Sync");
+        std::fs::create_dir_all(&folder).unwrap();
+        *rig.machine.hidden_volume.lock().unwrap() = Some(volume.canonicalize().unwrap());
+
+        let refused = rig.try_add(&folder).await.unwrap_err();
+        assert_eq!(
+            refusal(refused),
+            (ErrorCode::Invalid, Some("path".to_owned()))
+        );
+        assert!(rig.list().await.is_empty());
+        assert_eq!(folder.read_dir().unwrap().count(), 0);
     })
     .await;
 }

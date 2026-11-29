@@ -1282,10 +1282,12 @@ impl Core {
         };
         let written = root.and_then(|root| {
             let identity = self.identity_of(&path, root, &volumes);
-            if identity.relative_path.is_none() && crate::platform::is_hidden_removable(&path) {
+            // A browsable volume already has a relative path. Check the rest
+            // before recording a folder on a hidden removable volume as fixed.
+            if identity.relative_path.is_none() && self.synced().is_hidden_removable(&path) {
                 return Err(invalid(
                     "path",
-                    "the folder is on a hidden removable volume",
+                    "the folder is on a removable volume that Finder hides",
                 ));
             }
             register_folder(at, request, known, name, &path, params.purpose, identity)

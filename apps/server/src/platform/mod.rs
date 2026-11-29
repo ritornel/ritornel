@@ -79,18 +79,10 @@ pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WIT
 pub(crate) use system::{
     check_secret, check_secret_files, close_to_others, create_new_private_dir, create_owner_only,
     create_private_dir, create_private_file, disk_of, disk_space, eject_volume, install_service,
-    lock_shareable, no_hard_links, plain_path, rename_dir, rename_new_file, run_service,
-    service_status, stay_awake, sync_dir, take_lock, uninstall_service, volumes, wait,
+    is_hidden_removable, lock_shareable, no_hard_links, plain_path, rename_dir, rename_new_file,
+    run_service, service_status, stay_awake, sync_dir, take_lock, uninstall_service, volumes, wait,
     watch_signals, watch_volumes,
 };
-
-#[cfg(target_os = "macos")]
-pub(crate) use mac_volumes::is_hidden_removable;
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn is_hidden_removable(_: &std::path::Path) -> bool {
-    false
-}
 
 /// The computer's name, as the person who set it up named it: what a server
 /// is called by default. `None` when it cannot be read.
@@ -164,8 +156,9 @@ mod other_unix {
         HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER,
     };
     pub(crate) use super::fallback::{
-        computer_name, disk_of, eject_volume, install_service, legacy_computer_name, mdns_host,
-        run_service, service_status, stay_awake, uninstall_service, volumes, wait, watch_volumes,
+        computer_name, disk_of, eject_volume, install_service, is_hidden_removable,
+        legacy_computer_name, mdns_host, run_service, service_status, stay_awake,
+        uninstall_service, volumes, wait, watch_volumes,
     };
     pub(crate) use super::unix::*;
 }
@@ -235,6 +228,10 @@ mod fallback {
             std::io::ErrorKind::Unsupported,
             "keeping the machine awake is built for macOS and Linux only so far",
         ))
+    }
+
+    pub(crate) fn is_hidden_removable(_: &std::path::Path) -> bool {
+        false
     }
 
     /// No volume is looked for here.

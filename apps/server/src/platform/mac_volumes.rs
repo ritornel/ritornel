@@ -37,7 +37,7 @@ fn plist(program: &str, args: &[&str]) -> Option<Value> {
 }
 
 /// Removable volumes available for discovery and sync. Skip Finder-hidden
-/// mounts before asking `diskutil info` so backup disks stay out of both.
+/// mounts before asking `diskutil info` so hidden backup disks are neither found nor synced to.
 pub(crate) fn volumes() -> Vec<Volume> {
     let Some(list) = plist("/usr/sbin/diskutil", &["list", "-plist"]) else {
         return Vec::new();

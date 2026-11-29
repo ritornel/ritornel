@@ -33,6 +33,10 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+pub(crate) fn is_hidden_removable(_: &Path) -> bool {
+    false
+}
+
 /// Every drive that can be taken away and holds a volume.
 pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
     use ritornel_windows::volume;

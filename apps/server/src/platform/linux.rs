@@ -24,6 +24,10 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+pub(crate) fn is_hidden_removable(_: &Path) -> bool {
+    false
+}
+
 /// Every mounted volume that can be taken away.
 pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
     super::linux_volumes::Places::default().volumes()
