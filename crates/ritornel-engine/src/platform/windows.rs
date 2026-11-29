@@ -50,11 +50,14 @@ fn reg_value(key: &str, name: &str) -> Option<String> {
 }
 
 /// Starts `command` at a lower priority than the programs a person is
-/// using. This replaces any creation flags the command was given.
+/// using, and with no console window: a console program started by one
+/// without a console, as the background service is, gets one of its own
+/// unless told not to. This replaces any creation flags the command was
+/// given.
 pub(crate) fn spawn_in_background(command: &mut Command) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
-    // BELOW_NORMAL_PRIORITY_CLASS.
-    command.creation_flags(0x0000_4000).spawn()
+    // BELOW_NORMAL_PRIORITY_CLASS and CREATE_NO_WINDOW.
+    command.creation_flags(0x0000_4000 | 0x0800_0000).spawn()
 }
 
 /// Which file or folder is at `path`: its volume's serial number and its

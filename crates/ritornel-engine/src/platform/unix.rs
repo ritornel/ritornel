@@ -29,6 +29,10 @@ const BACKGROUND_NICE: i32 = 10;
 /// Starts `command` at a lower priority than the programs a person is
 /// using. One whose priority cannot be lowered, or that has ended already,
 /// runs as it is.
+///
+/// Linux lowers the program's first thread alone, and a thread that starts
+/// after takes on its priority. That is all of an encoder: each works in one
+/// thread, and waits for its standard input first.
 pub(crate) fn spawn_in_background(command: &mut Command) -> std::io::Result<Child> {
     let child = command.spawn()?;
     // The child has not been waited for, so its process ID is still its own.
