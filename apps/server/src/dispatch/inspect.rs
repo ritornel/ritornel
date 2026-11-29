@@ -324,7 +324,7 @@ impl Core {
             // `output_runtime()` and `AudioTelemetry::snapshot()` (matching the
             // control thread's lock order) so a concurrent diagnostics flush
             // cannot double-count a pending glitch delta.
-            let player = lock(&self.player);
+            let player = self.own.lock();
             let (runtime, failing, pending) = player
                 .as_ref()
                 .map(ritornel_engine::playback::Player::output_runtime)

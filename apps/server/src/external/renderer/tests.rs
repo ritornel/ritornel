@@ -362,7 +362,7 @@ async fn a_blocked_soap_call_does_not_delay_skip_or_republish_a_cancelled_track(
     let r = Rig::new(false).await;
     let gate = Arc::new(PlayGate::default());
     r.mock.firmware.lock().unwrap().play_gate = Some(gate.clone());
-    let mut actor_output = UpnpRenderer::new(
+    let (mut actor_output, _) = UpnpRenderer::new(
         &Handle::current(),
         r.output.id,
         r.devices.subscribe(),

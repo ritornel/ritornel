@@ -30,6 +30,9 @@ pub(crate) struct Device {
     pub control: Upnp,
     pub fixed_volume: bool,
     pub external_source: Option<String>,
+    /// The device's own volume, 0 to 100, and mute, as last probed.
+    pub volume: Option<u8>,
+    pub muted: Option<bool>,
     pub reachable: bool,
     /// When the current reachability began, in Unix milliseconds.
     pub since_ms: i64,
@@ -48,16 +51,19 @@ impl Drop for ExternalDiscovery {
 }
 
 impl ExternalDiscovery {
+    /// Multicast is for a hub on the private network. One on loopback probes
+    /// only the devices it was given, and with none there is nothing to do.
     pub(crate) fn start_for_hub(
         listen: Listen,
         manual: Vec<Url>,
         clock: Arc<dyn Clock>,
         updates: watch::Sender<Devices>,
     ) -> Option<Self> {
-        if !listen.is_private() {
+        let browse = listen.is_private();
+        if !browse && manual.is_empty() {
             return None;
         }
-        let task = tokio::spawn(discover(manual, clock, updates));
+        let task = tokio::spawn(discover(browse, manual, clock, updates));
         Some(Self { task })
     }
 }
@@ -119,6 +125,8 @@ async fn inspect(
         control: upnp,
         fixed_volume,
         external_source: info.external_source(),
+        volume: info.volume,
+        muted: info.muted,
         reachable: true,
         since_ms: 0,
     }))
@@ -201,11 +209,18 @@ impl Registry {
     }
 }
 
-async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sender<Devices>) {
+async fn discover(
+    browse: bool,
+    manual: Vec<Url>,
+    clock: Arc<dyn Clock>,
+    updates: watch::Sender<Devices>,
+) {
     let (source, mut candidates) = mpsc::channel(128);
     let mut browsers = JoinSet::new();
-    browsers.spawn(mdns(source.clone()));
-    browsers.spawn(ssdp(source));
+    if browse {
+        browsers.spawn(mdns(source.clone()));
+        browsers.spawn(ssdp(source));
+    }
     let mut refresh = tokio::time::interval(PROBE_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut registry = Registry {
@@ -644,17 +659,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn loopback_probes_only_what_it_was_given() {
+        let start = |manual| {
+            let (updates, devices) = watch::channel(Devices::default());
+            let clock = Arc::new(ritornel_engine::SystemClock);
+            let running =
+                ExternalDiscovery::start_for_hub(Listen::on_port(0), manual, clock, updates);
+            (running, devices)
+        };
+        assert!(start(vec![]).0.is_none());
+        let mock = Mock::new().await;
+        let (running, mut devices) = start(vec![mock.url.clone()]);
+        assert!(running.is_some());
+        let found = devices.wait_for(|devices| !devices.is_empty()).await;
+        let device = found.unwrap().values().next().unwrap().clone();
+        assert_eq!((device.volume, device.muted), (Some(30), Some(false)));
+    }
+
     #[test]
-    fn loopback_does_not_start_browsers_and_ssdp_locations_belong_to_the_responder() {
-        assert!(
-            ExternalDiscovery::start_for_hub(
-                Listen::on_port(0),
-                vec![],
-                Arc::new(ritornel_engine::SystemClock),
-                watch::channel(Devices::default()).0
-            )
-            .is_none()
-        );
+    fn ssdp_locations_belong_to_the_responder() {
         let response =
             b"HTTP/1.1 200 OK\r\nLoCaTiOn: http://192.168.1.2:49152/description.xml\r\n\r\n";
         assert!(ssdp_location(response, "192.168.1.2:1900".parse().unwrap()).is_some());

@@ -1,5 +1,5 @@
-//! The player's threads: the control loop, which ticks the player a few
-//! times a second; the effect worker, which delivers finished listens from
+//! The players' threads: the control loop, which ticks each player of this
+//! server a few times a second; the effect worker, which delivers finished listens from
 //! the outbox to history; and on a satellite, the puller, which pulls the
 //! masters the player waits for. See "Audio pipeline" and "Recording a
 //! listen" in docs/internals/playback.md, and "Jobs and outbox" in
@@ -30,7 +30,8 @@ use crate::dispatch::Core;
 /// How often the control loop reads what the output has played.
 const TICK: Duration = Duration::from_millis(50);
 
-/// The longest the effect worker sleeps with nothing due.
+/// The longest the effect worker sleeps with nothing due, and the control
+/// loop with no player.
 const IDLE: Duration = Duration::from_secs(60);
 
 /// How this run plays, with what the crash tests ask of it.
@@ -463,24 +464,27 @@ pub(crate) struct Workers {
 }
 
 impl Workers {
-    /// Starts the control loop and the puller, if there is a player, and
-    /// the effect worker.
+    /// Starts the control loop, the puller, if this server has a player of
+    /// its own, and the effect worker.
     pub(crate) fn start(core: Arc<Core>, run: PlaybackRun, run_id: Id) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let cancel_pull = tokio::sync::watch::Sender::new(false);
-        let (ticker, puller) = if core.has_player() {
+        let puller = if core.has_player() {
             let (pulling, stop_pulling) = (Arc::clone(&core), Arc::clone(&stop));
             let cancel = cancel_pull.subscribe();
             let puller = std::thread::Builder::new()
                 .name("ritornel-pull".to_owned())
                 .spawn(move || pull(&pulling, &stop_pulling, &cancel))?;
-            let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
-            let ticker = std::thread::Builder::new()
-                .name("ritornel-player".to_owned())
-                .spawn(move || tick(&core, &stop))?;
-            (Some(ticker), Some(puller))
+            Some(puller)
         } else {
-            (None, None)
+            None
+        };
+        // A hub with no output of its own may come to have external players.
+        let ticker = {
+            let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
+            std::thread::Builder::new()
+                .name("ritornel-player".to_owned())
+                .spawn(move || tick(&core, &stop))?
         };
         let deliverer = {
             let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
@@ -495,7 +499,7 @@ impl Workers {
             run_id,
             stop,
             cancel_pull,
-            ticker,
+            ticker: Some(ticker),
             puller,
             deliverer: Some(deliverer),
         })
@@ -535,6 +539,7 @@ impl Workers {
         self.stop.store(true, Ordering::SeqCst);
         self.cancel_pull.send_replace(true);
         self.core.deliveries().wake();
+        self.core.ticks().wake();
         self.core.pulls().wake();
     }
 }
@@ -570,17 +575,25 @@ fn deliver_now(
     .or_else(|| core.deliver_to_hub(clock, &stamps, after_ingest))
 }
 
+/// Ticks every player of this server. One that fails holds up no other.
 fn tick(core: &Core, stop: &AtomicBool) {
     while !stop.load(Ordering::SeqCst) {
-        match core.tick_player() {
-            Ok(()) => {}
-            Err(EngineError::FailPoint) => {
-                // The crash test asked for the server to die here, with the
-                // listen open and its last checkpoint saved.
-                warn!("stopping at a fail point, as a crash would");
-                std::process::abort();
+        let players = core.players_here();
+        if players.is_empty() {
+            core.ticks().wait(IDLE);
+            continue;
+        }
+        for player in players {
+            match core.tick_player(&player) {
+                Ok(()) => {}
+                Err(EngineError::FailPoint) => {
+                    // The crash test asked for the server to die here, with the
+                    // listen open and its last checkpoint saved.
+                    warn!("stopping at a fail point, as a crash would");
+                    std::process::abort();
+                }
+                Err(failed) => error!(error = %failed, "the player's tick failed"),
             }
-            Err(failed) => error!(error = %failed, "the player's tick failed"),
         }
         std::thread::sleep(TICK);
     }

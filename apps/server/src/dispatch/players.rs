@@ -162,7 +162,7 @@ pub(super) fn is_player_method(name: &str) -> bool {
     )
 }
 
-fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
+pub(super) fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
         .with_detail("reason", "player_unreachable")
         .with_detail("name", name.to_owned())
@@ -209,6 +209,20 @@ fn online_satellite(
     Ok((&peer.name, session))
 }
 
+/// What the list of players says of one in this state.
+pub(super) fn summary_of(playback: &PlaybackState) -> PlayerSummary {
+    PlayerSummary {
+        status: playback.status,
+        title: playback
+            .track
+            .as_ref()
+            .and_then(|track| track.title.clone())
+            .filter(|_| playback.status != PlaybackStatus::Stopped),
+        output: (playback.output.sample_rate_hz > 0 || playback.output.problem.is_some())
+            .then(|| playback.output.clone()),
+    }
+}
+
 impl Core {
     /// `playback.setMediaTarget`: for a client on this machine alone, as
     /// the keys are this machine's. The same calls are refused whether this
@@ -229,6 +243,7 @@ impl Core {
         if let Some(player) = player
             && self.uplink().is_none()
             && !self.is_linked_player(player)
+            && !self.is_external(player)
         {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -348,7 +363,7 @@ impl Core {
                 .is_some_and(|p| p.get(field).is_some())
         };
         let outcome = if request.method == LinkHandoff::NAME {
-            super::run::<LinkHandoff>(request.params, |p| self.local_handoff(p))
+            super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
         } else if matches!(
             request.method.as_str(),
             InspectRuntime::NAME | ServerLogsCall::NAME
@@ -391,10 +406,6 @@ impl Core {
 
     /// Publishes a report with the player's identity from this server or the authenticated session.
     pub(super) fn publish_player_event(&self, player: Option<Id>, mut report: LinkPlayerEvent) {
-        #[cfg(feature = "lastfm")]
-        if player.is_none() {
-            self.observe_now_playing(self.server_id, &report);
-        }
         let event = match &mut report {
             LinkPlayerEvent::Playback(e) => {
                 e.player = player;
@@ -447,16 +458,7 @@ impl Core {
     }
 
     pub(super) fn player_state_changed(&self, playback: &PlaybackState) {
-        let summary = PlayerSummary {
-            status: playback.status,
-            title: playback
-                .track
-                .as_ref()
-                .and_then(|track| track.title.clone())
-                .filter(|_| playback.status != PlaybackStatus::Stopped),
-            output: (playback.output.sample_rate_hz > 0 || playback.output.problem.is_some())
-                .then(|| playback.output.clone()),
-        };
+        let summary = summary_of(playback);
         if self.players.local.send_if_modified(|current| {
             if let Some((rev, held)) = current {
                 if *rev > playback.revision {
@@ -521,6 +523,7 @@ impl Core {
                 ),
             );
         }
+        players.extend(self.external_rows());
         Ok(PlayersList { players })
     }
 
@@ -745,7 +748,7 @@ fn stale() -> RpcError {
     )
 }
 
-fn clean_optional_text(text: &str) -> Option<String> {
+pub(super) fn clean_optional_text(text: &str) -> Option<String> {
     let cleaned: String = text
         .chars()
         .filter(|c| !c.is_control())

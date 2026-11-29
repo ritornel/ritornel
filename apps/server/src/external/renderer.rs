@@ -19,6 +19,7 @@ use std::{
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -92,7 +93,8 @@ impl fmt::Debug for UpnpRenderer {
 }
 impl UpnpRenderer {
     /// The bound listener supplies its actual port. Routing selects the address
-    /// reachable on the device's interface even on a multihomed hub.
+    /// reachable on the device's interface even on a multihomed hub. The task
+    /// returned ends once the renderer is dropped and its last command is sent.
     pub(crate) fn new(
         runtime: &Handle,
         id: ritornel_contract::Id,
@@ -100,10 +102,9 @@ impl UpnpRenderer {
         listener: SocketAddr,
         tokens: StreamTokens,
         timing: Timing,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<(Self, JoinHandle<()>), RenderError> {
         let (renderer, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
-        runtime.spawn(actor.run());
-        Ok(renderer)
+        Ok((renderer, runtime.spawn(actor.run())))
     }
     fn prepare_actor(
         id: ritornel_contract::Id,
@@ -115,7 +116,18 @@ impl UpnpRenderer {
         if timing.poll.is_zero() {
             return Err(unreachable("the renderer poll interval must be positive"));
         }
-        let shared = Arc::new(Mutex::new(State::new(listener, timing)));
+        let mut state = State::new(listener, timing);
+        // Before the first command, which may change one setting alone and
+        // sends the other as the player has it.
+        if let Some(device) = devices.borrow().get(&id)
+            && let (Some(volume), Some(muted)) = (device.volume, device.muted)
+        {
+            state.events.push(Event::RemoteVolume {
+                volume: f32::from(volume) / 100.,
+                muted,
+            });
+        }
+        let shared = Arc::new(Mutex::new(state));
         let (commands, rx) = mpsc::unbounded_channel();
         let actor = Actor {
             id,

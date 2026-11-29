@@ -201,19 +201,27 @@ impl Core {
             } else {
                 Err(no_player())
             }
+        } else if self.is_external(id) {
+            self.require_reachable_device(id)
         } else {
             self.require_online_player(id)
         }
     }
 
-    pub(super) fn local_handoff(&self, p: LinkHandoffParams) -> Result<HandoffResult, RpcError> {
+    /// Runs a step on the player `on` of this server. A queue given to an
+    /// external player is the first command some have, and makes them.
+    pub(super) fn local_handoff(
+        &self,
+        on: Id,
+        p: LinkHandoffParams,
+    ) -> Result<HandoffResult, RpcError> {
         let target = match &p {
             LinkHandoffParams::Load { movement, .. } => movement.to,
             LinkHandoffParams::Take { movement } | LinkHandoffParams::Release { movement } => {
                 movement.from
             }
         };
-        if target != self.server_id {
+        if target != on {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "handoff names another player",
@@ -230,7 +238,16 @@ impl Core {
             result?;
         }
         self.with_stores(|s| {
-            self.with_player(s, |player, server, _| {
+            let slot = if on == self.server_id {
+                Arc::clone(&self.own)
+            } else if matches!(&p, LinkHandoffParams::Load { .. }) {
+                self.external_player(s, on)?
+            } else {
+                self.external_slot(on).ok_or_else(|| {
+                    RpcError::new(ErrorCode::Invalid, "nothing has been played there")
+                })?
+            };
+            self.with_player(s, &slot, |player, server, _| {
                 let mut events = Vec::new();
                 let result = player.handoff(p, server, &mut events).map_err(refused);
                 Ok((result, events))
@@ -246,7 +263,7 @@ impl Core {
         within: Duration,
     ) -> Result<HandoffResult, RpcError> {
         let rt = self.runtime.as_ref().ok_or_else(stopping)?;
-        if id == self.server_id {
+        if id == self.server_id || self.is_external(id) {
             let core = self
                 .moves
                 .core
@@ -256,7 +273,7 @@ impl Core {
             rt.block_on(async {
                 tokio::time::timeout(
                     within,
-                    tokio::task::spawn_blocking(move || core.local_handoff(p)),
+                    tokio::task::spawn_blocking(move || core.local_handoff(id, p)),
                 )
                 .await
                 .map_err(|_| {
