@@ -1,7 +1,6 @@
 //! Serialize SOAP requests and reconcile polling with newer player commands.
 
 use super::*;
-use tokio::time::MissedTickBehavior;
 
 impl Action {
     async fn send(&self, upnp: &Upnp) -> Result<(), upnp::Error> {
@@ -26,12 +25,16 @@ impl Action {
 }
 
 impl Actor {
-    pub(super) async fn run(mut self, interval: Duration) {
-        let mut poll = tokio::time::interval(interval);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    pub(super) async fn run(mut self) {
+        let mut last_poll = None;
         loop {
+            let delay = lock(&self.shared).poll_interval();
+            let due = last_poll.map_or_else(Instant::now, |at: Instant| at + delay);
             tokio::select! {
-                _ = poll.tick() => self.poll(Instant::now).await,
+                _ = tokio::time::sleep_until(due) => {
+                    self.poll(Instant::now).await;
+                    last_poll = Some(Instant::now());
+                }
                 command = self.commands.recv() => match command {
                     Some(command) => self.control(command).await,
                     None => break,
@@ -43,13 +46,16 @@ impl Actor {
         self.devices
             .borrow()
             .get(&self.id)
-            .filter(|d| d.reachable)
             .map(|d| d.control.clone())
     }
     pub(super) async fn control(&mut self, command: Command) {
         if matches!(command.action, Action::Volume) {
+            let Some(device) = self.connection() else {
+                lock(&self.shared).forget_volume();
+                return;
+            };
             let requested = lock(&self.shared).pending_volume.take();
-            if let (Some((volume, muted)), Some(device)) = (requested, self.connection()) {
+            if let Some((volume, muted)) = requested {
                 if let Some(volume) = volume
                     && let Err(error) = device.set_volume(volume).await
                 {
@@ -100,15 +106,19 @@ impl Actor {
                     s.loading.get_or_insert_with(Instant::now);
                 }
             }
-            Action::Seek { .. } if result.is_ok() => {
-                s.settling = Some(Instant::now() + s.timing.seek_settle)
+            Action::Seek { .. } => {
+                let now = Instant::now();
+                s.settling = result.is_ok().then_some(now + s.timing.seek_settle);
+                if let Some(track) = &mut s.current {
+                    track.sampled = Some(now);
+                }
             }
             Action::Uri {
                 next: true, uri, ..
             } if result.is_err() && s.next.as_ref().is_some_and(|t| &t.uri == uri) => {
                 s.discard_next();
             }
-            Action::Uri { next: false, .. } | Action::Seek { .. } => {
+            Action::Uri { next: false, .. } => {
                 if let Err(e) = result {
                     s.fail(control_error(e));
                 }
@@ -205,7 +215,10 @@ impl Actor {
             if s.serial == self.serial {
                 match result {
                     Ok(()) => s.settling = Some(now() + s.timing.seek_settle),
-                    Err(e) => s.fail(control_error(e)),
+                    Err(error) => {
+                        s.settling = None;
+                        tracing::debug!(%error, "renderer declined the initial seek");
+                    }
                 }
             }
         }

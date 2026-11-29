@@ -582,6 +582,7 @@ fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
     device.player.stop(request, &rig.server).unwrap();
     let heard = rig.server.staged_listen(listen).unwrap().unwrap().heard;
     assert_eq!((heard.ms_played, heard.seek_count), (10000, 2));
+    assert_eq!(device.player.state().seeks, 2);
     assert_eq!(heard.ranges_json, "[[0,5000],[50000,52000]]");
 }
 

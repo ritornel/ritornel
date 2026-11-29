@@ -3,6 +3,8 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+const CLOCK_SLACK_MS: u64 = 1500;
+
 pub(super) struct Track {
     pub(super) lease: Lease,
     pub(super) endpoint: SocketAddr,
@@ -58,30 +60,46 @@ impl Track {
         }
     }
 
-    /// Device time is quantized to seconds. A jump outside the elapsed interval
-    /// closes the heard range and starts a new one at the reported playhead.
-    fn sample(&mut self, position: u64, now: Instant, was_playing: bool) -> Option<Event> {
-        let elapsed = self.sampled.replace(now).map_or(0, |at| {
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        self.sampled.map_or(0, |at| {
             u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
-        });
-        let prior = std::mem::replace(&mut self.position, position);
-        let advance = position.saturating_sub(prior);
-        let jump = position < prior
-            || advance > elapsed.saturating_add(2000)
-            || (!was_playing && advance > 0);
-        let heard = if !was_playing {
-            0
-        } else if jump {
-            advance.min(elapsed)
-        } else {
-            advance
-        };
-        self.frames = self.frames.saturating_add(heard);
-        jump.then_some(Event::RemoteSeek {
-            span: self.span,
-            frames: self.frames,
-            position_ms: position,
         })
+    }
+
+    /// A confirmed boundary can supply the final partial second that REL_TIME omitted.
+    fn finish_if_reached(&mut self, duration: u64, now: Instant) -> bool {
+        let end = duration.max(self.position);
+        let remaining = end - self.position;
+        if remaining > self.elapsed_ms(now).saturating_add(CLOCK_SLACK_MS) {
+            return false;
+        }
+        self.frames = self.frames.saturating_add(remaining);
+        self.position = end;
+        true
+    }
+
+    /// A seconds-only clock can round down or cross its next second between polls.
+    /// Credit at most the elapsed time and carry a small forward difference to the next poll.
+    fn sample(&mut self, position: u64, now: Instant, audible: bool) -> Option<Event> {
+        let elapsed = self.elapsed_ms(now);
+        self.sampled = Some(now);
+        let advance = position.saturating_sub(self.position);
+        let available = if audible { elapsed } else { 0 };
+        let jumped = self.position.saturating_sub(position) > CLOCK_SLACK_MS
+            || advance > available.saturating_add(CLOCK_SLACK_MS);
+        let heard = advance.min(available);
+        self.frames = self.frames.saturating_add(heard);
+        if jumped {
+            self.position = position;
+            Some(Event::RemoteSeek {
+                span: self.span,
+                frames: self.frames,
+                position_ms: position,
+            })
+        } else {
+            self.position += heard;
+            None
+        }
     }
 }
 
@@ -282,6 +300,20 @@ impl State {
         }
         Ok(actions)
     }
+    pub(super) fn poll_interval(&self) -> Duration {
+        if self.current.is_some()
+            && (self.playing || self.loading.is_some() || self.transport.value == Some(true))
+        {
+            self.timing.poll
+        } else {
+            self.timing.poll.saturating_mul(5)
+        }
+    }
+    pub(super) fn forget_volume(&mut self) {
+        self.volume = Setting::default();
+        self.muted = Setting::default();
+        self.pending_volume = None;
+    }
     pub(super) fn observe_volume(&mut self, info: &upnp::Info, now: Instant) {
         let volume = self.volume.observe(info.volume, now);
         let mute = self.muted.observe(info.muted, now);
@@ -323,14 +355,17 @@ impl State {
             let next = self.next.take()?;
             let mut old = self.current.replace(next)?;
             let prior = old.position;
-            if let Some(duration) = old.meta.duration_ms.filter(|d| d.abs_diff(prior) <= 2000)
-                && let Some(event) = old.sample(duration, now, self.playing)
-            {
-                self.events.push(event);
-            }
             let new = self.current.as_mut()?;
-            self.events
-                .push(old.end(at, End::Joined { next: new.span }));
+            let early = old
+                .meta
+                .duration_ms
+                .is_some_and(|duration| !self.playing || !old.finish_if_reached(duration, now));
+            let end = if early {
+                End::Skipped { next: new.span }
+            } else {
+                End::Joined { next: new.span }
+            };
+            self.events.push(old.end(at, end));
             self.previous = Some((old.span, old.file, old.meta));
             self.events.push(Event::Began { span: new.span, at });
             new.began = true;
@@ -342,6 +377,9 @@ impl State {
 
         let was_playing = self.playing;
         let track = self.current.as_mut()?;
+        if owned && playing && self.carry.is_none() && track.meta.duration_ms.is_none() {
+            track.meta.duration_ms = info.duration_ms.filter(|ms| *ms > 0);
+        }
         let starting = !track.began && playing;
         if starting {
             self.events.push(Event::Began {
@@ -349,7 +387,7 @@ impl State {
                 at,
             });
             track.began = true;
-            track.sampled = Some(now);
+            track.sampled.get_or_insert(now);
         }
         if playing || paused {
             self.loading = None;
@@ -392,7 +430,9 @@ impl State {
                 && self.playing
                 && let Some(end) = end
             {
-                if let Some(event) = track.sample(end, now, true) {
+                if !track.finish_if_reached(end, now)
+                    && let Some(event) = track.sample(end, now, true)
+                {
                     self.events.push(event);
                 }
                 self.events.push(track.end(at, End::Drained));
@@ -419,7 +459,7 @@ impl State {
                 return None;
             }
             self.carry = None;
-            if let Some(event) = track.sample(p, now, was_playing || starting || joining) {
+            if let Some(event) = track.sample(p, now, was_playing || playing) {
                 self.events.push(event);
             }
         }

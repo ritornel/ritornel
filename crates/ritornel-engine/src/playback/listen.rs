@@ -439,6 +439,7 @@ impl Recorder {
         }
         let reason = match end {
             End::Joined { .. } | End::Drained => EndReason::Finished,
+            End::Skipped { .. } => EndReason::Next,
             End::Failed(_) => EndReason::Error,
             End::Replaced => spec.end.unwrap_or(EndReason::Stopped),
         };
@@ -567,6 +568,43 @@ mod tests {
             context_ref: None,
             shuffle: false,
             library: None,
+        }
+    }
+
+    #[test]
+    fn advancing_into_a_prepared_span_records_the_reason_and_frames_heard() {
+        for (end, frames, reason) in [
+            (End::Skipped { next: 2 }, 5000, EndReason::Next),
+            (End::Joined { next: 2 }, 60000, EndReason::Finished),
+        ] {
+            let mut recorder = Recorder::default();
+            let mut listen = started(1);
+            listen.track_duration_ms = 60000;
+            recorder.register(
+                1,
+                Span {
+                    listen,
+                    continues: None,
+                    from_ms: 0,
+                    rate: 1000,
+                    end: None,
+                },
+            );
+            recorder.fold(&Event::Began { span: 1, at: 0 }, &|_| (0, 0));
+            recorder.fold(
+                &Event::Ended {
+                    span: 1,
+                    frames,
+                    at: frames,
+                    end,
+                },
+                &|at| (at as i64, at as i64),
+            );
+            let [closed] = recorder.closed.as_slice() else {
+                panic!("expected a completed listen")
+            };
+            assert_eq!(closed.ended.as_ref().unwrap().end_reason, reason);
+            assert_eq!(closed.ms_played(0), frames as i64);
         }
     }
 

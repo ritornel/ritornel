@@ -402,7 +402,7 @@ pub(crate) struct DeviceInfo {
 pub(crate) struct Upnp {
     pub device: Description,
     http: Http,
-    standard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dialect: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 // A registry update is observable when the endpoint changes. Connection pools
@@ -419,7 +419,7 @@ impl Upnp {
         Self {
             device,
             http: client(),
-            standard: Default::default(),
+            dialect: Default::default(),
         }
     }
 
@@ -508,11 +508,20 @@ impl Upnp {
             .map(drop)
     }
     pub(crate) async fn info(&self) -> Result<Info, Error> {
-        use std::sync::atomic::Ordering;
-        if !self.standard.load(Ordering::Relaxed) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Zero is unprobed. Once GetInfoEx succeeds, a later fault can only
+        // trigger a single standard poll, including when two requests overlap.
+        const STANDARD_ONLY: u8 = 1;
+        const EXTENDED: u8 = 2;
+        if self.dialect.load(Relaxed) != STANDARD_ONLY {
             match self.action(AV, "GetInfoEx", &[]).await {
-                Ok(fields) => return Ok(Info::from_fields(fields)),
-                Err(Error::Fault) => self.standard.store(true, Ordering::Relaxed),
+                Ok(fields) => {
+                    self.dialect.store(EXTENDED, Relaxed);
+                    return Ok(Info::from_fields(fields));
+                }
+                Err(Error::Fault) => {
+                    self.dialect.fetch_max(STANDARD_ONLY, Relaxed);
+                }
                 Err(e) => return Err(e),
             }
         }

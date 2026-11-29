@@ -102,7 +102,7 @@ impl UpnpRenderer {
         timing: Timing,
     ) -> Result<Self, RenderError> {
         let (renderer, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
-        runtime.spawn(actor.run(timing.poll));
+        runtime.spawn(actor.run());
         Ok(renderer)
     }
     fn prepare_actor(
@@ -142,7 +142,6 @@ impl UpnpRenderer {
         self.devices
             .borrow()
             .get(&self.id)
-            .filter(|d| d.reachable)
             .cloned()
             .ok_or_else(|| unreachable("the external player is offline"))
     }
@@ -423,7 +422,7 @@ impl Renderer for UpnpRenderer {
                 matches!(
                     e,
                     Event::Ended {
-                        end: End::Joined { .. },
+                        end: End::Joined { .. } | End::Skipped { .. },
                         ..
                     }
                 )
@@ -456,6 +455,7 @@ impl Renderer for UpnpRenderer {
     }
     fn set_output_volume(&mut self, volume: f32, muted: bool) {
         let Ok(device) = self.device() else {
+            lock(&self.shared).forget_volume();
             return;
         };
         let mut s = lock(&self.shared);

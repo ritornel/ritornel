@@ -647,6 +647,8 @@ async fn a_startup_pause_can_outlast_the_pull_deadline_and_still_follow_playback
 #[tokio::test]
 async fn a_remote_skip_never_credits_the_unheard_tail_and_carry_expires() {
     let mut r = Rig::new(false).await;
+    // The device supplies the duration when the catalogue has none.
+    r.meta.duration_ms = None;
     r.load(0).await;
     r.playing().await;
     r.output.drain();
@@ -661,7 +663,7 @@ async fn a_remote_skip_never_credits_the_unheard_tail_and_carry_expires() {
             Event::Ended {
                 span: 1,
                 frames: 5000,
-                end: End::Joined { next: 2 },
+                end: End::Skipped { next: 2 },
                 ..
             },
             Event::Began { span: 2, .. }
@@ -874,4 +876,149 @@ async fn a_device_address_change_reissues_both_grants_and_resumes_the_same_span(
     assert_eq!(r.calls("Seek", "Target"), ["00:00:05"]);
     assert_eq!(r.output.progress().frames, 5000);
     assert!(r.output.drain().is_empty());
+}
+
+#[tokio::test]
+async fn the_first_second_after_a_hub_resume_is_heard_without_a_seek() {
+    let mut r = Rig::new(false).await;
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+    r.load(0).await;
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(1)
+    );
+    r.playing().await;
+    r.output.drain();
+    r.output.pause();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PAUSED_PLAYBACK");
+    r.poll(1000).await;
+    assert_eq!(
+        lock(&r.output.shared).poll_interval(),
+        Duration::from_secs(5)
+    );
+    r.output.play();
+    r.flush().await;
+    r.mock.set("CurrentTransportState", "PLAYING");
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    assert_eq!(r.output.progress().frames, 1000);
+    assert!(r.output.drain().is_empty());
+}
+
+#[tokio::test]
+async fn fractional_initial_and_explicit_seeks_accept_the_rounded_device_clock() {
+    for initial in [true, false] {
+        let mut r = Rig::new(false).await;
+        r.load(if initial { 20700 } else { 0 }).await;
+        r.playing().await;
+        if !initial {
+            r.output.seek(1, 20700, 3).unwrap();
+            r.flush().await;
+        }
+        assert_eq!(r.calls("Seek", "Target"), ["00:00:20"]);
+        r.mock.set("RelTime", "00:00:20");
+        r.poll(2000).await;
+        assert_eq!(r.output.progress().frames, 0);
+        r.mock.set("RelTime", "00:00:21");
+        r.poll(1000).await;
+        assert_eq!(r.output.progress().frames, 300);
+        assert!(
+            !r.output
+                .drain()
+                .iter()
+                .any(|e| matches!(e, Event::RemoteSeek { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_natural_join_can_cross_a_poll_gap_or_a_rounded_catalogue_duration() {
+    for (last, elapsed, expected) in [("00:00:49", 49000, 60000), ("00:01:01", 61000, 61000)] {
+        let mut r = Rig::new(false).await;
+        r.load(0).await;
+        r.playing().await;
+        r.output.drain();
+        let next = r.queue().await;
+        r.mock.set("RelTime", last);
+        r.poll(elapsed).await;
+        r.mock.set("TrackURI", &next);
+        r.poll(60000u64.saturating_sub(elapsed)).await;
+        assert!(matches!(r.output.drain().as_slice(), [
+            Event::Ended { span: 1, frames, end: End::Joined {next: 2}, .. },
+            Event::Began {span: 2, ..}
+        ] if *frames == expected));
+    }
+}
+
+#[tokio::test]
+async fn one_failed_discovery_probe_keeps_the_endpoint_for_controls() {
+    let mut r = Rig::new(false).await;
+    r.devices
+        .send_modify(|d| d.values_mut().next().unwrap().reachable = false);
+    r.load(0).await;
+    r.playing().await;
+    r.output.pause();
+    r.flush().await;
+    r.output.seek(1, 2000, 3).unwrap();
+    r.flush().await;
+    r.output.unload();
+    r.flush().await;
+    assert_eq!(r.calls("Pause", "InstanceID"), ["0"]);
+    assert_eq!(r.calls("Seek", "Target"), ["00:00:02"]);
+    assert_eq!(r.calls("Stop", "InstanceID"), ["0"]);
+}
+
+#[tokio::test]
+async fn a_rejected_seek_follows_the_device_position_and_keeps_the_grant() {
+    for initial in [true, false] {
+        let mut r = Rig::new(false).await;
+        r.mock.firmware.lock().unwrap().faults.insert("Seek".into());
+        r.load(if initial { 30000 } else { 0 }).await;
+        r.playing().await;
+        if !initial {
+            r.output.seek(1, 30000, 3).unwrap();
+            r.flush().await;
+        }
+        r.mock.set("RelTime", "00:00:01");
+        r.poll(1000).await;
+        assert!(r.output.lost().is_none());
+        assert!(r.live(&r.uri()));
+        assert!(r.output.drain().iter().any(|e| matches!(
+            e,
+            Event::RemoteSeek {
+                position_ms: 1000,
+                frames: 0,
+                ..
+            }
+        )));
+        r.mock.set("RelTime", "00:00:02");
+        r.poll(1000).await;
+        assert_eq!(r.output.progress().frames, 1000);
+    }
+}
+
+#[tokio::test]
+async fn an_offline_volume_request_is_reconciled_when_the_endpoint_returns() {
+    for already_queued in [false, true] {
+        let mut r = Rig::new(false).await;
+        r.poll(0).await;
+        let real = r.output.drain();
+        assert!(matches!(real.as_slice(), [Event::RemoteVolume { .. }]));
+        if already_queued {
+            r.output.set_output_volume(0.8, true);
+        }
+        let snapshot = r.devices.send_replace(Devices::new());
+        if !already_queued {
+            r.output.set_output_volume(0.8, true);
+        }
+        r.flush().await;
+        r.devices.send_replace(snapshot);
+        r.poll(1000).await;
+        assert_eq!(r.output.drain(), real);
+        assert!(r.calls("SetVolume", "DesiredVolume").is_empty());
+    }
 }

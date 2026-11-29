@@ -1,6 +1,6 @@
 //! Discovery sources supply description URLs. Only a successful UPnP probe identifies a player.
 
-use super::upnp::{Error, Upnp, external_player_id, fetch_description};
+use super::upnp::{Description, Error, Upnp, external_player_id, fetch_description};
 use crate::Listen;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use ritornel_contract::Id;
@@ -69,9 +69,11 @@ struct Candidate {
     manual: bool,
 }
 
-enum Observation {
-    Visible(Box<Device>),
-    Hidden(Id),
+struct Observation {
+    url: Url,
+    id: Id,
+    // A parsed description establishes the identity even if its controls fail.
+    device: Result<Option<Device>, Error>,
 }
 
 async fn probe(c: &Candidate, known: &watch::Sender<Devices>) -> Result<Observation, Error> {
@@ -82,7 +84,20 @@ async fn probe(c: &Candidate, known: &watch::Sender<Devices>) -> Result<Observat
         result => result?,
     };
     let id = external_player_id(&desc.udn);
-    if !c.manual && !desc.is_wiim_or_linkplay() {
+    Ok(Observation {
+        url: desc.description_url.clone(),
+        id,
+        device: inspect(desc, id, c.manual, known).await,
+    })
+}
+
+async fn inspect(
+    desc: Description,
+    id: Id,
+    manual: bool,
+    known: &watch::Sender<Devices>,
+) -> Result<Option<Device>, Error> {
+    if !manual && !desc.is_wiim_or_linkplay() {
         return Err(Error::Invalid);
     }
     let upnp = match known.borrow().get(&id) {
@@ -91,7 +106,7 @@ async fn probe(c: &Candidate, known: &watch::Sender<Devices>) -> Result<Observat
     };
     let info = upnp.info().await?;
     if info.slave {
-        return Ok(Observation::Hidden(id));
+        return Ok(None);
     }
     let fixed_volume = upnp
         .device_info()
@@ -99,14 +114,14 @@ async fn probe(c: &Candidate, known: &watch::Sender<Devices>) -> Result<Observat
         .ok()
         .and_then(|i| i.volume_control)
         .is_some_and(|v| v != "0");
-    Ok(Observation::Visible(Box::new(Device {
+    Ok(Some(Device {
         player_id: id,
         control: upnp,
         fixed_volume,
         external_source: info.external_source(),
         reachable: true,
         since_ms: 0,
-    })))
+    }))
 }
 
 #[derive(Default)]
@@ -118,43 +133,60 @@ struct Registry {
 }
 impl Registry {
     fn observe(&mut self, url: &Url, result: Result<Observation, Error>, now: Instant, ms: i64) {
-        match result {
-            Ok(Observation::Visible(mut device)) => {
-                // Keep the manual URL while it answers. Equal priority aliases
-                // have a deterministic order independent of probe completion.
-                let priority = |url: &Url| !self.manual.contains(url);
-                if let Some(old) = self.origins.get(&device.player_id)
-                    && !self.offline.contains_key(&device.player_id)
-                    && (priority(old), old) < (priority(url), url)
-                {
-                    return;
-                }
-                self.offline.remove(&device.player_id);
-                self.origins.insert(device.player_id, url.clone());
-                device.since_ms = self
-                    .devices
-                    .get(&device.player_id)
-                    .filter(|d| d.reachable)
-                    .map_or(ms, |d| d.since_ms);
-                self.devices.insert(device.player_id, *device);
-            }
-            Ok(Observation::Hidden(id)) => {
-                self.devices.remove(&id);
-                self.offline.remove(&id);
-                self.origins.remove(&id);
-            }
-            Err(_) => {
-                for d in self
-                    .devices
-                    .values_mut()
-                    .filter(|d| d.reachable && self.origins.get(&d.player_id) == Some(url))
-                {
-                    d.reachable = false;
-                    d.since_ms = ms;
-                    self.offline.insert(d.player_id, now);
-                }
-            }
+        let observed = match result {
+            Ok(observed) => observed,
+            Err(error) => return self.probe_failed(url, error, now, ms),
+        };
+        let id = observed.id;
+        let url = observed.url;
+        // A verified identity change withdraws the old endpoint even if the
+        // new device is hidden or its controls fail.
+        if let Some(previous) = self
+            .origins
+            .iter()
+            .find_map(|(old, origin)| (*old != id && *origin == url).then_some(*old))
+        {
+            self.remove(previous);
         }
+        let mut device = match observed.device {
+            Ok(Some(device)) => device,
+            Ok(None) => return self.remove(id),
+            Err(error) => return self.probe_failed(&url, error, now, ms),
+        };
+        // Keep the manual URL while it answers. Equal priority aliases
+        // have a deterministic order independent of probe completion.
+        let priority = |url: &Url| !self.manual.contains(url);
+        if let Some(old) = self.origins.get(&id)
+            && !self.offline.contains_key(&id)
+            && (priority(old), old) < (priority(&url), &url)
+        {
+            return;
+        }
+        self.offline.remove(&id);
+        self.origins.insert(id, url);
+        device.since_ms = self
+            .devices
+            .get(&id)
+            .filter(|d| d.reachable)
+            .map_or(ms, |d| d.since_ms);
+        self.devices.insert(id, device);
+    }
+    fn probe_failed(&mut self, url: &Url, error: Error, now: Instant, ms: i64) {
+        tracing::debug!(%error, "renderer discovery probe failed");
+        for d in self
+            .devices
+            .values_mut()
+            .filter(|d| d.reachable && self.origins.get(&d.player_id) == Some(url))
+        {
+            d.reachable = false;
+            d.since_ms = ms;
+            self.offline.insert(d.player_id, now);
+        }
+    }
+    fn remove(&mut self, id: Id) {
+        self.devices.remove(&id);
+        self.offline.remove(&id);
+        self.origins.remove(&id);
     }
     fn expire(&mut self, now: Instant, grace: Duration) {
         self.offline.retain(|id, since| {
@@ -194,13 +226,7 @@ async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sende
             let known = updates.clone();
             probes.spawn(async move {
                 let result = probe(&c, &known).await;
-                let url = match &result {
-                    Ok(Observation::Visible(d)) if !c.manual => {
-                        d.control.device.description_url.clone()
-                    }
-                    _ => c.url.clone(),
-                };
-                (c.url, url, result)
+                (c.url, result)
             });
         }
         tokio::select! {
@@ -217,11 +243,8 @@ async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sende
                     work.push_back(candidate);
                 }
             }
-            Some(Ok((candidate, url, result))) = probes.join_next(), if !probes.is_empty() => {
-                pending.remove(&candidate);
-                if let Err(error) = &result {
-                    tracing::debug!(%error, "renderer discovery probe failed");
-                }
+            Some(Ok((url, result))) = probes.join_next(), if !probes.is_empty() => {
+                pending.remove(&url);
                 registry.observe(&url, result, Instant::now(), clock.now_ms());
             }
             _ = async { if let Some(since)=registry.offline.values().min(){
@@ -454,13 +477,13 @@ mod tests {
             manual: false,
         };
         assert!(matches!(
-            probe(&candidate, &known).await,
+            probe(&candidate, &known).await.unwrap().device,
             Err(Error::Invalid)
         ));
         candidate.manual = true;
         assert!(matches!(
-            probe(&candidate, &known).await,
-            Ok(Observation::Visible(_))
+            probe(&candidate, &known).await.unwrap().device,
+            Ok(Some(_))
         ));
     }
 
@@ -558,6 +581,48 @@ mod tests {
             .filter(|(n, _)| n == "GetInfoEx")
             .count();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_transient_fault_on_a_known_extended_device_only_falls_back_once() {
+        let mock = Mock::new().await;
+        let client = Upnp::new(mock.description().await);
+        mock.set("SpotifyActive", "1");
+        assert!(client.info().await.unwrap().spotify_active);
+        mock.firmware.lock().unwrap().standard = true;
+        assert!(!client.info().await.unwrap().spotify_active);
+        mock.firmware.lock().unwrap().standard = false;
+        assert!(client.info().await.unwrap().spotify_active);
+    }
+
+    #[tokio::test]
+    async fn a_reassigned_description_url_is_withdrawn_from_the_previous_player() {
+        let mock = Mock::new().await;
+        let candidate = Candidate {
+            url: mock.url.clone(),
+            fallback: None,
+            manual: false,
+        };
+        let known = watch::channel(Devices::new()).0;
+        let prior = Id::from_bytes([2; 16]);
+        for hidden in [true, false] {
+            let mut registry = Registry::default();
+            let mut old = mock.device().await;
+            let new_id = old.player_id;
+            old.player_id = prior;
+            registry.devices.insert(prior, old);
+            registry.origins.insert(prior, mock.url.clone());
+            mock.set("SlaveFlag", if hidden { "1" } else { "0" });
+            registry.observe(
+                &mock.url,
+                probe(&candidate, &known).await,
+                Instant::now(),
+                20,
+            );
+            assert!(!registry.devices.contains_key(&prior));
+            assert!(!registry.origins.contains_key(&prior));
+            assert_eq!(registry.devices.contains_key(&new_id), !hidden);
+        }
     }
 
     #[test]

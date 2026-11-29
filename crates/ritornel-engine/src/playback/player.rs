@@ -880,7 +880,7 @@ impl Player {
         };
         loaded.ended = Some(*frames);
         match end {
-            End::Joined { next } => self.joined(*next, events),
+            End::Joined { next } | End::Skipped { next } => self.joined(*next, events),
             End::Drained | End::Failed(_) => self.ran_out = Some((end.clone(), heard)),
             End::Replaced => {}
         }
@@ -902,6 +902,7 @@ impl Player {
                 if let Some(loaded) = self.loaded.as_mut().filter(|l| l.span == span) {
                     loaded.from_ms = i64::try_from(position_ms).unwrap_or(i64::MAX);
                     loaded.from_frame = frames;
+                    self.seeks += 1;
                     self.taken_at = None;
                     self.changed(events);
                 }
