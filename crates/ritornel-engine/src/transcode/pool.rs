@@ -780,11 +780,24 @@ impl TranscodePool {
         &'pool self,
         items: Vec<EncodeItem>,
         cancel: &JobCancel,
+        each: impl FnMut(usize, Result<Encoded<'pool>, Arc<Error>>),
+    ) -> Result<(), Error> {
+        self.encode_batch_limited(items, self.workers, cancel, each)
+            .await
+    }
+
+    /// [`TranscodePool::encode_batch`], with at most `limit` of the items
+    /// under way at once, and never more than the pool has workers.
+    pub async fn encode_batch_limited<'pool>(
+        &'pool self,
+        items: Vec<EncodeItem>,
+        limit: NonZeroUsize,
+        cancel: &JobCancel,
         mut each: impl FnMut(usize, Result<Encoded<'pool>, Arc<Error>>),
     ) -> Result<(), Error> {
         let mut pending = stream::iter(items.into_iter().enumerate())
             .map(|(index, item)| async move { (index, self.context.encode(item).await) })
-            .buffer_unordered(self.workers.get());
+            .buffer_unordered(limit.min(self.workers).get());
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

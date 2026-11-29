@@ -194,6 +194,38 @@ async fn two_workers_encode_together_and_a_third_item_waits() {
 }
 
 #[tokio::test]
+async fn a_limited_batch_leaves_the_other_workers_to_others() {
+    let setup = Setup::new(2, u64::MAX);
+    let (encoder, mut started) = held();
+    let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
+    let (job, other) = (setup.job(1), setup.job(2));
+    let mut done = Vec::new();
+    let run = setup.pool.encode_batch_limited(
+        vec![item(0, &encoder), item(1, &encoder)],
+        NonZeroUsize::MIN,
+        &job,
+        |_, result| done.push(result.unwrap().entry().key()),
+    );
+    let control = async {
+        let first = started.recv().await.unwrap();
+        // The second worker takes another's encode from start to finish. A
+        // second item of the batch would have been ahead of it, and held.
+        batch(&setup.pool, vec![item(2, &fast)], &other)
+            .await
+            .unwrap();
+        assert!(started.try_recv().is_err());
+        first.finish.send(Ok(())).unwrap();
+        let second = started.recv().await.unwrap();
+        second.finish.send(Ok(())).unwrap();
+    };
+    let (run, ()) = tokio::time::timeout(WAIT, async { tokio::join!(run, control) })
+        .await
+        .unwrap();
+    run.unwrap();
+    assert_eq!(done.len(), 2);
+}
+
+#[tokio::test]
 async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() {
     let setup = Setup::new(1, 0);
     let (encoder, mut started) = held();

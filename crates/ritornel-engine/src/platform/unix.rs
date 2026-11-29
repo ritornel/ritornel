@@ -1,14 +1,16 @@
 //! What every Unix shares: its clocks, a file's device and inode, listing,
-//! describing and opening relative to an open folder, and reading at an
-//! offset.
+//! describing and opening relative to an open folder, reading at an offset,
+//! and starting a program at a lower priority.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::{Child, Command};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
+use rustix::process::{Pid, getpriority_process, setpriority_process};
 use rustix::time::ClockId;
 
 use super::{Described, Kind};
@@ -19,6 +21,23 @@ pub(super) fn clock_ms(clock: ClockId) -> i64 {
     now.tv_sec
         .saturating_mul(1000)
         .saturating_add(now.tv_nsec / 1_000_000)
+}
+
+/// How nice a program in the background is, at least.
+const BACKGROUND_NICE: i32 = 10;
+
+/// Starts `command` at a lower priority than the programs a person is
+/// using. One whose priority cannot be lowered, or that has ended already,
+/// runs as it is.
+pub(crate) fn spawn_in_background(command: &mut Command) -> std::io::Result<Child> {
+    let child = command.spawn()?;
+    // The child has not been waited for, so its process ID is still its own.
+    let pid = Some(Pid::from_child(&child));
+    // A server that is nicer still has passed that on, and it is kept.
+    if getpriority_process(pid).is_ok_and(|nice| nice < BACKGROUND_NICE) {
+        let _ = setpriority_process(pid, BACKGROUND_NICE);
+    }
+    Ok(child)
 }
 
 /// Which file or folder `metadata` is: its device and inode.
@@ -198,5 +217,35 @@ pub(crate) fn seal(root: &Path, sealed: bool) {
             }
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(folder)).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[test]
+    fn a_program_in_the_background_is_at_least_as_nice_as_asked() {
+        // It runs until its standard input is closed.
+        let mut child = spawn_in_background(
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null()),
+        )
+        .unwrap();
+        let ours = getpriority_process(None).unwrap();
+        let nice = getpriority_process(Some(Pid::from_child(&child))).unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(nice, ours.max(BACKGROUND_NICE));
+    }
+
+    #[test]
+    fn a_program_that_ends_at_once_or_is_not_there_is_reported_as_it_is() {
+        let mut child = spawn_in_background(&mut Command::new("true")).unwrap();
+        assert!(child.wait().unwrap().success());
+        let absent = spawn_in_background(&mut Command::new("ritornel-no-such-program"));
+        assert_eq!(absent.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }

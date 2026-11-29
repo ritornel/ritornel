@@ -351,11 +351,10 @@ pub(super) fn encode(
     let stage = staged(output)?;
     let mut stderr = tempfile::tempfile()?;
     files(cmd, &std::path::absolute(stage.path())?);
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
+        .stderr(stderr.try_clone()?);
+    let mut child = crate::platform::spawn_in_background(cmd)?;
     let mut input = child
         .stdin
         .take()
@@ -545,6 +544,28 @@ mod tests {
         assert!(version("flac", "flac: not").is_err());
         assert!(version("lame", "unknown").is_err());
         assert!(version("opusenc", "opusenc opus-tools 0.2").is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_runs_at_a_lower_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("audio");
+        // It looks at its priority once it has read all it is fed, which is
+        // after the spawn, and writes it as what it encoded.
+        encode(
+            Command::new("sh").args(["-c", r#"cat >/dev/null; ps -o nice= -p $$ >"$1""#]),
+            from_stdin,
+            Feed {
+                pcm: pcm(),
+                profile: mp3(),
+                samples: Quantiser::wide(),
+            },
+            &output,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let nice = std::fs::read_to_string(output).unwrap();
+        assert!(nice.trim().parse::<i32>().unwrap() >= 10, "{nice}");
     }
     #[test]
     fn child_failures_do_not_publish_partial_output() {
