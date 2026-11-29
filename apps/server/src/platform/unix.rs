@@ -113,14 +113,33 @@ pub(crate) fn check_secret(path: &Path, file: &File) -> Result<(), Error> {
 
 fn check_secret_mode(path: &Path, meta: &std::fs::Metadata) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
+    if !meta.is_file() {
+        return Err(Error::Credential(format!(
+            "cannot use {}: must be a regular file",
+            safe_path(path)
+        )));
+    }
     if meta.permissions().mode() & 0o077 != 0 {
         let argument = shell_path(path);
-        return Err(io_error("use", path)(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("group or other users have access. Run:\nchmod 600 {argument}"),
+        return Err(Error::Credential(format!(
+            "cannot use {}: group or other users have access; run: chmod 600 {argument}",
+            safe_path(path)
         )));
     }
     Ok(())
+}
+
+/// Escapes control characters so error messages remain a single line.
+fn safe_path(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Quote the path for the shell, including paths with a quote in them.
@@ -206,10 +225,17 @@ pub(crate) fn path_is_private(path: &Path) -> bool {
     mode(path) & 0o077 == 0
 }
 
+/// Checks that `path` exists and has no permission bit for group or others.
+#[cfg(test)]
+pub(crate) fn assert_private_mode(path: &Path) {
+    assert!(path.exists(), "{}", path.display());
+    assert!(path_is_private(path), "{}", path.display());
+}
+
 /// Opens a file to other users, as a copy that did not keep its mode might
 /// be.
 #[cfg(test)]
-pub(crate) fn open_to_others(path: &Path) {
+pub(crate) fn set_shared_mode(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
@@ -244,7 +270,7 @@ mod tests {
         ];
         for name in names {
             std::fs::write(root.join(name), "").unwrap();
-            open_to_others(&root.join(name));
+            set_shared_mode(&root.join(name));
             assert!(!path_is_private(&root.join(name)));
         }
 
@@ -282,15 +308,21 @@ mod tests {
         std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
         check_secret_files(&root).unwrap();
 
-        // Group-readable credential is refused with a single-quoted chmod command.
+        // Group-readable credential is refused on a single line with a quoted chmod command.
         std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o640)).unwrap();
         let err = check_secret_files(&root).unwrap_err().to_string();
-        assert!(err.contains("group or other users have access"), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
         let expected_fix = format!(
             "chmod 600 '{}'",
             cred.display().to_string().replace('\'', "'\\''")
         );
-        assert_eq!(err.lines().last().unwrap(), expected_fix);
+        assert_eq!(
+            err,
+            format!(
+                "cannot use {}: group or other users have access; run: {expected_fix}",
+                cred.display()
+            )
+        );
 
         // Fixing credential lets check_secret_files proceed to lastfm.env.
         std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -298,15 +330,35 @@ mod tests {
         std::fs::write(&lastfm, "SCROBL_API_SECRET=invented\n").unwrap();
         std::fs::set_permissions(&lastfm, std::fs::Permissions::from_mode(0o604)).unwrap();
         let err = check_secret_files(&root).unwrap_err().to_string();
+        assert_eq!(err.lines().count(), 1, "{err}");
         assert_eq!(
-            err.lines().last().unwrap(),
+            err,
             format!(
-                "chmod 600 '{}'",
+                "cannot use {}: group or other users have access; run: chmod 600 '{}'",
+                lastfm.display(),
                 lastfm.display().to_string().replace('\'', "'\\''")
             )
         );
 
-        // Control characters fall back to single-line printf quoting.
+        // A directory at a secret path is rejected without suggesting chmod 600.
+        std::fs::remove_file(&lastfm).unwrap();
+        std::fs::create_dir(&lastfm).unwrap();
+        let err = check_secret_files(&root).unwrap_err().to_string();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("must be a regular file"), "{err}");
+        assert!(!err.contains("chmod 600"), "{err}");
+
+        // Control characters in paths are escaped in both the display path and the shell fix.
+        let weird_dir = scratch.path().join(OsStr::from_bytes(b"a\nb"));
+        std::fs::create_dir_all(&weird_dir).unwrap();
+        let weird_cred = weird_dir.join(ritornel_contract::local::CREDENTIAL);
+        std::fs::write(&weird_cred, "token\n").unwrap();
+        std::fs::set_permissions(&weird_cred, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = check_secret_files(&weird_dir).unwrap_err().to_string();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains(r"a\nb"), "{err}");
+        assert!(err.contains("$(printf '"), "{err}");
+
         let weird = Path::new(OsStr::from_bytes(b"/tmp/a\nb/credential"));
         assert_eq!(
             shell_path(weird),
@@ -321,7 +373,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("server.db");
         std::fs::write(&db, "").unwrap();
-        open_to_others(&db);
+        set_shared_mode(&db);
         let _lock =
             crate::lock::DirLock::acquire(&root, &root.join(ritornel_contract::local::SERVER_LOCK))
                 .unwrap();

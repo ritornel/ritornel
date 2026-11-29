@@ -29,7 +29,6 @@
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-
 use std::sync::Arc;
 
 use ritornel_contract::local;
@@ -212,11 +211,13 @@ impl HeldDir {
         create_private_dir(&root)?;
         let held = Self::take_existing(root)?;
         let dir = held.dir();
+        // Whatever `server.json` and `preparing.json` say now, a server
+        // that is gone wrote them.
+        server_json::remove(&dir.server_json())?;
+        server_json::remove(&dir.preparing_json())?;
         crate::platform::check_secret_files(dir.root())?;
         create_private_dir(&dir.logs())?;
         dir.prepare_databases()?;
-        server_json::remove(&dir.server_json())?;
-        server_json::remove(&dir.preparing_json())?;
         Ok(held)
     }
 

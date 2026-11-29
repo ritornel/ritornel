@@ -2,18 +2,35 @@
 
 use std::path::Path;
 
-/// Refuses a credentials file whose Unix mode grants group or other access,
-/// printing a one-line `chmod 600` command to fix it.
+/// Refuses a credentials file that is not a regular file or whose Unix mode
+/// grants group or other access, printing a single-line error with a `chmod 600`
+/// fix.
 pub(crate) fn check_private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
+    if !meta.is_file() {
+        return Err(format!("{} must be a regular file", safe_path(path)));
+    }
     if meta.permissions().mode() & 0o077 != 0 {
         let argument = shell_path(path);
         return Err(format!(
-            "{} can be read by other users. Run:\nchmod 600 {argument}",
-            path.display()
+            "{} can be read by other users; run: chmod 600 {argument}",
+            safe_path(path)
         ));
     }
     Ok(())
+}
+
+fn safe_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .flat_map(|ch| {
+            if ch.is_control() {
+                ch.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![ch]
+            }
+        })
+        .collect()
 }
 
 fn shell_path(path: &Path) -> String {
@@ -56,11 +73,13 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let refused = ApiCredentials::find(none, &dir).unwrap_err();
+        assert_eq!(refused.lines().count(), 1, "{refused}");
         assert!(refused.contains("chmod 600"), "{refused}");
         assert!(!refused.contains("SENTINEL"), "{refused}");
         // The permissions error must precede any attempt to decode these bytes.
         std::fs::write(&path, [0xff]).unwrap();
         let refused = ApiCredentials::find(none, &dir).unwrap_err();
+        assert_eq!(refused.lines().count(), 1, "{refused}");
         assert!(refused.contains("chmod 600"), "{refused}");
         std::fs::write(&path, "SCROBL_API_KEY=test\nSCROBL_API_SECRET=test").unwrap();
         super::close_to_others(&path);

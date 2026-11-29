@@ -18,13 +18,21 @@ fn a_loose_secret_stops_startup_and_prints_its_shell_command() {
         if name == "lastfm.env" {
             fs::write(&path, "SCROBL_API_SECRET=invented").unwrap();
         }
+        // A stale server.json from a dead server is removed as soon as the
+        // lock is taken, even when startup stops on loose secret permissions.
+        fs::write(root.join("server.json"), "stale").unwrap();
         fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
         let mut cmd = serve(&root, &[]);
         cmd.env("SCROBL_API_KEY", "override")
             .env("SCROBL_API_SECRET", "override");
         let refused = run(cmd);
         assert_eq!(refused.code, Some(1), "{refused:?}");
-        let fix = refused.stderr.lines().last().unwrap();
+        assert_eq!(refused.stderr.lines().count(), 1, "{refused:?}");
+        let line = refused.stderr.trim_end();
+        let fix = line
+            .split_once("; run: ")
+            .unwrap_or_else(|| panic!("expected `; run: ` in {line}"))
+            .1;
         assert_eq!(
             fix,
             format!(

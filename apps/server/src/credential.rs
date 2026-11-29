@@ -4,15 +4,16 @@
 //! "Local credentials, sessions, and tokens" in docs/internals/linking.md.
 //!
 //! `server.db` keeps only the token's hash, so the file is the one place the
-//! token is. If the file is lost or holds a different token, the server revokes that session and issues a
-//! new one. That gives away nothing: whoever could remove the file could
-//! also have read it.
+//! token is. If the file is lost or holds a different token, the server
+//! revokes that session and issues a new one. That gives away nothing:
+//! whoever could remove the file could also have read it.
 
 use std::fmt;
 use std::fs::File;
-use std::io;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ritornel_contract::Id;
 use ritornel_engine::{Client, ServerStore, SessionToken, SubjectKind};
@@ -29,8 +30,8 @@ pub(crate) enum Credential {
     Issued,
     /// The file holds the local credential. Nothing was changed.
     Kept,
-    /// The file was missing or not the local
-    /// credential. The old session was revoked and a new token written.
+    /// The file was missing or not the local credential. The old session was
+    /// revoked and a new token written.
     Replaced,
 }
 
@@ -100,7 +101,7 @@ pub(crate) fn ensure(
     issued: Option<SessionToken>,
 ) -> Result<(Credential, Verifier), Error> {
     if let Some(token) = issued {
-        write(path, &token).map_err(io_error("write", path))?;
+        write(path, &token, &AtomicBool::new(false)).map_err(io_error("write", path))?;
         return Ok((Credential::Issued, Verifier::of(&token, store)?));
     }
     if let Some(token) = read(path)?
@@ -140,27 +141,48 @@ pub(crate) fn rotate(
     if store.identity()?.is_none() {
         let _ = store.close();
         return Err(Error::Store(ritornel_engine::Error::Invalid(
-            "server.db has no server identity yet; start the server once before rotating its credential",
+            "no server identity yet; start the server once before rotating its credential",
         )));
     }
-    reissue(&store, &held.dir().credential())?;
+    let path = held.dir().credential();
+    reissue_tracked(&store, &path)
+        .map_err(|(published, error)| rotation_error(&path, published, error))?;
     store.close()?;
     writeln!(out, "Rotated the local credential.").map_err(Error::Output)
 }
 
 fn reissue(store: &ServerStore, path: &Path) -> Result<SessionToken, Error> {
+    reissue_tracked(store, path).map_err(|(_, error)| match error {
+        ritornel_engine::Error::Publish(source) => io_error("write", path)(source),
+        other => Error::Store(other),
+    })
+}
+
+fn reissue_tracked(
+    store: &ServerStore,
+    path: &Path,
+) -> Result<SessionToken, (bool, ritornel_engine::Error)> {
     let target = path.to_owned();
+    let published = Arc::new(AtomicBool::new(false));
+    let mark = Arc::clone(&published);
     store
-        .reissue_local_credential_with(move |token| write(&target, token))
-        .map_err(|error| match error {
-            ritornel_engine::Error::CredentialFile(source) => io_error("write", path)(source),
-            other => Error::Store(other),
-        })
+        .reissue_local_credential_with(move |token| write(&target, token, &mark))
+        .map_err(|error| (published.load(Ordering::Acquire), error))
+}
+
+fn rotation_error(path: &Path, published: bool, error: ritornel_engine::Error) -> Error {
+    match error {
+        ritornel_engine::Error::Publish(source) => io_error("write", path)(source),
+        other if published => Error::Credential(format!(
+            "server.db: {other}; the credential file may have changed, so run `ritornel-server credential rotate` again"
+        )),
+        other => Error::Store(other),
+    }
 }
 
 /// Writes the token under a temporary name, readable by the OS user alone
 /// from the moment it exists, then renames it into place.
-fn write(path: &Path, token: &SessionToken) -> io::Result<()> {
+fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     match std::fs::remove_file(&temporary) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
@@ -175,8 +197,11 @@ fn write(path: &Path, token: &SessionToken) -> io::Result<()> {
             file.sync_all()?;
         }
         std::fs::rename(&temporary, path)?;
+        published.store(true, Ordering::Release);
         if let Some(parent) = path.parent() {
-            platform::sync_dir(parent)?;
+            // Best effort: the file is already replaced, so a directory sync
+            // failure must not roll back the database commit.
+            let _ = platform::sync_dir(parent);
         }
         Ok(())
     })();
@@ -363,7 +388,10 @@ mod tests {
         let store = ServerStore::open(&db, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
         store.close().unwrap();
         let err = rotate(Some(&uninit), &env(&[]), &mut out).unwrap_err();
-        assert!(err.to_string().contains("no server identity"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "server.db: no server identity yet; start the server once before rotating its credential"
+        );
         assert!(!uninit.join("credential").exists());
 
         // Initialized server: rotate revokes old token, writes a new private one, and closes WAL.
@@ -399,6 +427,78 @@ mod tests {
         let store = ServerStore::open(&db, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
         assert!(store.is_local_credential(&rotated).unwrap());
         assert!(!store.is_local_credential(&old).unwrap());
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn commit_failure_after_rename_warns_to_rotate_again_and_next_start_heals() {
+        use crate::testing::env;
+
+        let scratch = Scratch::new();
+        let data = scratch.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db = data.join("server.db");
+        let cred = data.join("credential");
+        let store = ServerStore::open(&db, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let (_, issued) = store.ensure_identity("desk").unwrap();
+        let old = issued.clone().unwrap();
+        ensure(&store, &cred, issued).unwrap();
+        store.close().unwrap();
+
+        // Force COMMIT to fail via a deferred foreign-key violation triggered
+        // by inserting the new session, after `credential::write` has already
+        // renamed the new file into place.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE test_parent (id INTEGER PRIMARY KEY) STRICT;
+                 CREATE TABLE test_child (
+                     parent_id INTEGER NOT NULL REFERENCES test_parent(id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 ) STRICT;
+                 CREATE TRIGGER fail_session_commit AFTER INSERT ON session BEGIN
+                     INSERT INTO test_child (parent_id) VALUES (999);
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let mut out = Vec::new();
+        let err = rotate(Some(&data), &env(&[]), &mut out)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(
+            err.contains("the credential file may have changed, so run `ritornel-server credential rotate` again"),
+            "{err}"
+        );
+        let orphaned = token_in(&cred);
+        assert_ne!(orphaned.expose(), old.expose());
+
+        // Clear the injected failure and simulate the next server start.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER fail_session_commit;
+                 DROP TABLE test_child;
+                 DROP TABLE test_parent;",
+            )
+            .unwrap();
+        }
+
+        let store = ServerStore::open(&db, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        assert!(store.is_local_credential(&old).unwrap());
+        assert!(!store.is_local_credential(&orphaned).unwrap());
+
+        let (did, verifier) = ensure(&store, &cred, None).unwrap();
+        assert_eq!(did, Credential::Replaced);
+        let healed = token_in(&cred);
+        assert_ne!(healed.expose(), old.expose());
+        assert_ne!(healed.expose(), orphaned.expose());
+        assert!(verifier.accepts(&healed));
+        assert!(store.is_local_credential(&healed).unwrap());
+        assert!(!store.is_local_credential(&old).unwrap());
+        assert!(!store.is_local_credential(&orphaned).unwrap());
         store.close().unwrap();
     }
 }

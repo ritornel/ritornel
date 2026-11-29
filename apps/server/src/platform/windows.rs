@@ -1,8 +1,8 @@
-//! Windows: files inherit access from their parent directory, a lock on one byte past the end of `server.lock`, in place of
-//! signals, the console's events and a hidden window, to which the system's
-//! media transport controls are tied (`windows_media.rs`), and a background
-//! service that is a task at sign-in (`windows_service.rs`). What the
-//! standard library cannot ask is in
+//! Windows: files inherit access from their parent directory, a lock on one
+//! byte past the end of `server.lock`, in place of signals the console's
+//! events and a hidden window to which the system's media transport controls
+//! are tied (`windows_media.rs`), and a background service that is a task at
+//! sign-in (`windows_service.rs`). What the standard library cannot ask is in
 //! `ritornel-windows`.
 
 use std::fs::{File, OpenOptions};
@@ -225,4 +225,14 @@ pub(crate) fn watch_signals(runtime: &Runtime, stop: &Sender<Stop>) -> std::io::
     #[cfg(feature = "media-session")]
     super::windows_media::tie_to(window.handle());
     Ok(Signals(window))
+}
+
+/// Nothing to change on Windows, where files inherit their parent's ACL.
+#[cfg(test)]
+pub(crate) fn set_shared_mode(_path: &Path) {}
+
+/// Checks that `path` exists; Windows relies on the parent directory's ACL.
+#[cfg(test)]
+pub(crate) fn assert_private_mode(path: &Path) {
+    assert!(path.exists(), "{}", path.display());
 }

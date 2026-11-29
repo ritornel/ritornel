@@ -135,18 +135,7 @@ impl Drop for Awake {
     }
 }
 #[cfg(test)]
-pub(crate) fn set_shared_mode(_path: &std::path::Path) {
-    #[cfg(unix)]
-    unix::open_to_others(_path);
-}
-
-/// Checks the mode on systems that have Unix permissions.
-#[cfg(test)]
-pub(crate) fn assert_private_mode(path: &std::path::Path) {
-    assert!(path.exists(), "{}", path.display());
-    #[cfg(unix)]
-    assert!(unix::path_is_private(path), "{}", path.display());
-}
+pub(crate) use system::{assert_private_mode, set_shared_mode};
 
 /// Any other Unix: what every Unix shares, and nothing of its own.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]

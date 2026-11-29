@@ -269,7 +269,7 @@ impl ServerStore {
     ///
     /// The token is returned only by the call that created it. The database
     /// keeps its hash, so the caller must put the token where the local
-    /// owner can read it, or [reissue](Self::reissue_local_credential) it.
+    /// owner can read it, or [reissue](Self::reissue_local_credential_with) it.
     /// `name` is used only when the identity is created.
     pub fn ensure_identity(
         &self,
@@ -567,12 +567,16 @@ impl ServerStore {
     /// Revokes the local credential's session and issues a new one, in one
     /// transaction. This is what puts things right when the token has been
     /// lost: only its hash is kept, so it cannot be read back.
+    #[cfg(test)]
     pub fn reissue_local_credential(&self) -> Result<SessionToken, Error> {
         self.reissue_local_credential_with(|_| Ok(()))
     }
 
     /// Publishes the replacement before committing its hash and revoking the
-    /// old session. A file write failure rolls the transaction back.
+    /// old session. A failure before `publish` replaces the file rolls the
+    /// transaction back and changes nothing; if committing fails after the
+    /// file was replaced, the next start sees a mismatch and issues another
+    /// credential.
     pub fn reissue_local_credential_with(
         &self,
         publish: impl FnOnce(&SessionToken) -> std::io::Result<()> + Send + 'static,
@@ -589,7 +593,7 @@ impl ServerStore {
                 (now_ms, LOCAL_CREDENTIAL_SESSION),
             )?;
             let token = issue_local_credential(&transaction, now_ms, &*entropy)?;
-            publish(&token).map_err(Error::CredentialFile)?;
+            publish(&token).map_err(Error::Publish)?;
             transaction.commit()?;
             Ok(token)
         })

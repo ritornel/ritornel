@@ -45,7 +45,8 @@ Usage:
 Commands:
   serve              Run until asked to stop: by SIGINT or SIGTERM, or
                      with --owned by the end of standard input
-  credential rotate  Replace the local owner credential while the server is stopped
+  credential rotate  Replace the local owner credential while the server is
+                     stopped
   service install    Run serve on the data directory in the background,
                      now and at each login, as a launchd user agent on
                      macOS, a systemd user unit on Linux, or a task at

@@ -85,6 +85,9 @@ pub enum Error {
     Service(String),
     /// A local outbox maintenance command encountered corrupt or unexportable rows.
     Outbox(String),
+    /// A secret file is not a regular file, is accessible to other users, or
+    /// failed to commit after replacing the file on disk.
+    Credential(String),
 }
 
 impl Error {
@@ -158,6 +161,7 @@ impl fmt::Display for Error {
             Self::LoggerSet => f.write_str("this process already has a logger"),
             Self::Service(why) => write!(f, "the background service: {why}"),
             Self::Outbox(why) => write!(f, "outbox: {why}"),
+            Self::Credential(why) => f.write_str(why),
         }
     }
 }
