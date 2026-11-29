@@ -1359,7 +1359,15 @@ mod tests {
                 )?)
             })
             .unwrap();
-        crate::testing::takes_the_contracts_words(&sql);
+        let list = |words: Vec<&str>| format!("IN ('{}')", words.join("', '"));
+        let kinds = ritornel_contract::DeviceKind::ALL;
+        let vias = ritornel_contract::PlayedVia::ALL;
+        for expected in [
+            list(kinds.iter().map(|kind| kind.as_str()).collect()),
+            list(vias.iter().map(|via| via.as_str()).collect()),
+        ] {
+            assert!(sql.contains(&expected), "{expected} in {sql}");
+        }
     }
 
     #[test]

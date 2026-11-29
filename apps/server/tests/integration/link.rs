@@ -16,10 +16,9 @@ use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InviteLink,
     LinkInviteParams, LinkJoinParams, LinkListenParams, LinkPingParams, LinkRequest, LinkStatus,
     ListKind, ListOpenParams, ListenTaken, NoParams, Permission, PermissionSet, PlaySource,
-    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerInfo,
-    PlayerKind, Query, QueueWindowParams, RatingSetParams, Row, ServerRole, SetBy,
-    SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, Window, capability, hex,
-    link_request_proof, route,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind,
+    Query, QueueWindowParams, RatingSetParams, Row, ServerRole, SetBy, SetServerSettingsParams,
+    SourcesAddParams, TokenRole, Topic, Window, capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -2499,19 +2498,11 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
             .call::<PlayersListCall>(&NoParams {})
             .await
             .unwrap();
-        // What drives each is the same whichever server is asked.
-        let kind = |player: &PlayerInfo| {
-            if player.server_id == hub.server_id() {
-                PlayerKind::Local
-            } else {
-                PlayerKind::Satellite
-            }
-        };
         assert_eq!(list.players.len(), 2);
         for p in &list.players {
             assert!(p.reachable);
             assert_eq!(p.is_local, p.server_id == hub.server_id());
-            assert_eq!(p.kind, kind(p));
+            assert_eq!(p.kind, PlayerKind::Server);
             assert_eq!(
                 (p.fixed_volume, p.external_source.as_deref()),
                 (false, None)
@@ -2537,7 +2528,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
                 .find(|q| q.player_id == p.player_id)
                 .unwrap();
             assert_eq!(p.is_local, p.server_id == desk.server_id());
-            assert_eq!(p.kind, kind(&p));
+            assert_eq!(p.kind, PlayerKind::Server);
             assert_eq!(p.since_ms, from_hub.since_ms);
         }
         desk_client.subscribe(&[Topic::Players]).await.unwrap();
@@ -2594,7 +2585,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         assert_eq!(offline.players.len(), 1);
         assert_eq!(offline.players[0].server_id, desk.server_id());
         assert!(offline.players[0].is_local && offline.players[0].reachable);
-        assert_eq!(offline.players[0].kind, PlayerKind::Satellite);
+        assert_eq!(offline.players[0].kind, PlayerKind::Server);
         desk.stop().await.unwrap();
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         assert!(

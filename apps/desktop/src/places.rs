@@ -928,11 +928,7 @@ pub(crate) mod tests {
         PlayerInfo {
             player_id: id,
             name: name.to_owned(),
-            kind: if local {
-                PlayerKind::Local
-            } else {
-                PlayerKind::Satellite
-            },
+            kind: PlayerKind::Server,
             server_id: id,
             is_local: local,
             reachable,

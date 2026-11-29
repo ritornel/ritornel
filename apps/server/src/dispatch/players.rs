@@ -119,7 +119,6 @@ impl Players {
 fn row(
     id: Id,
     name: String,
-    kind: PlayerKind,
     local: bool,
     reachable: bool,
     since_ms: i64,
@@ -127,7 +126,7 @@ fn row(
 ) -> PlayerInfo {
     PlayerInfo {
         player_id: id,
-        kind,
+        kind: PlayerKind::Server,
         server_id: id,
         name,
         is_local: local,
@@ -477,8 +476,7 @@ impl Core {
 
     pub(super) fn players_list(&self) -> Result<PlayersList, RpcError> {
         let mut players = Vec::new();
-        let uplink = self.uplink();
-        if let Some(up) = &uplink {
+        if let Some(up) = self.uplink() {
             if !up.away() {
                 match up.call("players.list", serde_json::json!({})) {
                     Ok(answer) => {
@@ -502,7 +500,6 @@ impl Core {
                         row(
                             id,
                             p.name.clone(),
-                            PlayerKind::Satellite,
                             false,
                             p.online.is_some(),
                             p.since_ms,
@@ -512,16 +509,11 @@ impl Core {
             );
         }
         if let Some((_, state)) = &*self.players.local.borrow() {
-            let kind = match uplink {
-                Some(_) => PlayerKind::Satellite,
-                None => PlayerKind::Local,
-            };
             players.insert(
                 0,
                 row(
                     self.server_id,
                     self.name(),
-                    kind,
                     true,
                     true,
                     self.players.started_ms,

@@ -137,10 +137,8 @@ pub struct PlayerSummary {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerKind {
-    /// The hub's own player, or that of a server linked to no hub.
-    Local,
-    /// A linked satellite's player.
-    Satellite,
+    /// A Ritornel server, whatever its role, through an output of its own.
+    Server,
     /// A network device that a hub drives.
     External,
 }
@@ -970,12 +968,10 @@ mod tests {
         wire["externalSource"] = json!("Evening Radio");
         assert_eq!(serde_json::to_value(&player).unwrap(), wire);
         assert_eq!(serde_json::from_value::<PlayerInfo>(wire).unwrap(), player);
-        for (kind, word) in [
-            (PlayerKind::Local, "local"),
-            (PlayerKind::Satellite, "satellite"),
-        ] {
-            assert_eq!(serde_json::to_value(kind).unwrap(), json!(word));
-        }
+        assert_eq!(
+            serde_json::to_value(PlayerKind::Server).unwrap(),
+            json!("server")
+        );
     }
 
     fn public() -> PublicDescriptor {

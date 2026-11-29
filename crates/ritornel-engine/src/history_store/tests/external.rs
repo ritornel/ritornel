@@ -470,14 +470,44 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         .max();
     assert_eq!(chained, Some(3));
 
-    let sql: String = store
-        .read(|connection| {
-            Ok(connection.query_row(
-                "SELECT sql FROM sqlite_schema WHERE name = 'observation_listen'",
+    // The table takes any word, so that one the contract adds later needs no
+    // change here, but never an empty one. Nothing of this is kept.
+    let undone = store.write(
+        WriteRequest {
+            method: "test.words",
+            command: None,
+            client: None,
+        },
+        |write| {
+            let connection = write.connection();
+            connection.execute(
+                "INSERT INTO history_observation
+                   (id, endpoint_id, source_key, kind, source_item_id, listener_id,
+                    captured_at_utc_ms, received_at_utc_ms, zone_basis, payload_json, rev)
+                 SELECT 99, endpoint_id, zeroblob(16), kind, source_item_id, listener_id,
+                        captured_at_utc_ms, received_at_utc_ms, 'none', '{}', rev
+                 FROM history_observation WHERE id = 4",
+                [],
+            )?;
+            let columns: String = connection.query_row(
+                "SELECT group_concat(name, ', ') FROM pragma_table_info('observation_listen')
+                 WHERE name NOT IN ('observation_id', 'device_kind', 'via')",
                 [],
                 |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    crate::testing::takes_the_contracts_words(&sql);
+            )?;
+            let mut insert = connection.prepare(&format!(
+                "INSERT INTO observation_listen (observation_id, device_kind, via, {columns})
+                 SELECT 99, ?1, ?2, {columns} FROM observation_listen WHERE observation_id = 4"
+            ))?;
+            for (kind, via) in [("", "upnp"), ("speaker", "")] {
+                assert!(insert.execute((kind, via)).is_err(), "{kind:?} {via:?}");
+            }
+            assert_eq!(insert.execute(("headphones", "bluetooth"))?, 1);
+            Err::<String, _>(Error::Invalid("undone"))
+        },
+    );
+    assert!(
+        matches!(undone, Err(Error::Invalid("undone"))),
+        "{undone:?}"
+    );
 }

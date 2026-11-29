@@ -6405,7 +6405,7 @@ export type PlayerInfo = {
 /**
  * What drives a player. It does not depend on which server is asked.
  */
-export type PlayerKind = "local" | "satellite" | "external";
+export type PlayerKind = "server" | "external";
 
 /**
  * The fields shown for a reachable player.

@@ -43,6 +43,6 @@ BEGIN
   SELECT RAISE(ABORT, 'a player endpoint names its player, and no other does');
 END;
 
--- The hardware a listen's sound came out of, and how that hardware played it, where the player says.
-ALTER TABLE observation_listen ADD COLUMN device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('computer', 'phone', 'tablet', 'watch', 'speaker', 'tv', 'car', 'console', 'group', 'other'));
-ALTER TABLE observation_listen ADD COLUMN via TEXT CHECK (via IS NULL OR via IN ('app', 'web', 'cast', 'connect', 'airplay', 'upnp', 'other'));
+-- The hardware a listen's sound came out of, and how that hardware played it, where the player says. Ingest takes only the contract's words. They are not listed here, so a word added later makes nothing again: observation_listen is immutable and grows with every listen.
+ALTER TABLE observation_listen ADD COLUMN device_kind TEXT CHECK (device_kind IS NULL OR length(device_kind) > 0);
+ALTER TABLE observation_listen ADD COLUMN via TEXT CHECK (via IS NULL OR length(via) > 0);

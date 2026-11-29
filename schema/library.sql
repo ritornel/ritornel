@@ -14,7 +14,7 @@
 --   0008_spotify_streams  e9ce8045bd8ecad934d57ecb7150f891907050e0591b711f9884c1231d1747e1
 --   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
 --   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
---   0011_external_players  811233e045abc945298a59e32c798267b974177b87f601757ab05c7489663bf5
+--   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -507,7 +507,7 @@ CREATE TABLE observation_listen (
   context_ref               BLOB CHECK (length(context_ref) = 16),           -- public ID of the release, playlist, definition or agent session
   shuffle                   INTEGER NOT NULL CHECK (shuffle IN (0, 1)),
   rev                       INTEGER NOT NULL
-, device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('computer', 'phone', 'tablet', 'watch', 'speaker', 'tv', 'car', 'console', 'group', 'other')), via TEXT CHECK (via IS NULL OR via IN ('app', 'web', 'cast', 'connect', 'airplay', 'upnp', 'other'))) STRICT;
+, device_kind TEXT CHECK (device_kind IS NULL OR length(device_kind) > 0), via TEXT CHECK (via IS NULL OR length(via) > 0)) STRICT;
 
 CREATE INDEX observation_listen_continues ON observation_listen (continues_source_key)
   WHERE continues_source_key IS NOT NULL;
