@@ -317,6 +317,38 @@ fn not_what_was_written(error: DeviceError) -> DeviceError {
     }
 }
 
+/// What macOS names the file it keeps beside `name`, where the filesystem has
+/// no extended attributes.
+fn sidecar_of(name: &str) -> String {
+    format!("._{name}")
+}
+
+/// Whether `name` in `folder` is a plain file that opens as an AppleDouble
+/// does. Fails where nothing is there.
+fn is_apple_double(folder: &Folder, name: &str) -> io::Result<bool> {
+    let mut header = [0; APPLE_DOUBLE.len()];
+    match folder.read(name) {
+        Ok(mut file) => Ok(file.read_exact(&mut header).is_ok() && header == APPLE_DOUBLE),
+        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(gone),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Removes the folder `name` from `above` if nothing is in it. It is looked
+/// into first: macOS removes one that holds only `._` files, whosever they
+/// are.
+fn remove_empty(above: &Folder, name: &str) -> io::Result<()> {
+    if !above.folder(name)?.list()?.is_empty() {
+        return Err(io::ErrorKind::DirectoryNotEmpty.into());
+    }
+    above.remove_folder(name)
+}
+
+/// How many folders deep the music root is.
+fn depth_of(music_root: Option<&ObjectPath>) -> usize {
+    music_root.map_or(0, |root| root.as_str().split('/').count())
+}
+
 /// Refuses unless `name` in `folder` is what `signature` says.
 fn must_be_in(folder: &Folder, name: &str, signature: Signature) -> Result<()> {
     let found = folder
@@ -418,7 +450,7 @@ impl<F: Family> MountedSession<F> {
     /// Removes the folders above `path` that its going left empty, up to the
     /// music root.
     fn tidy(&self, path: &ObjectPath, music_root: Option<&ObjectPath>) {
-        let kept = music_root.map_or(0, |root| root.as_str().split('/').count());
+        let kept = depth_of(music_root);
         let Ok((mut folders, _)) = parts(&self.files.root, path) else {
             return;
         };
@@ -427,8 +459,9 @@ impl<F: Family> MountedSession<F> {
             let Ok(above) = self.files.folder(&folders) else {
                 return;
             };
-            // One that holds anything is kept.
-            if above.remove_folder(name).is_err() {
+            // One that holds anything is kept. The sidecar macOS made beside
+            // one it removes goes with it.
+            if remove_empty(&above, name).is_err() {
                 return;
             }
         }
@@ -829,13 +862,21 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         // One that names something else is not this authority's to remove.
         if self.files.object(&path)?.is_some() {
             self.clear_partial(authority)?;
-            self.files.folder(&folders)?.remove(name)?;
+            let own = self.files.folder(&folders)?;
+            // Where another system forgets what macOS wrote, these would keep
+            // the folder. They go before the marker that allows it.
+            for sidecar in [sidecar_of(name), sidecar_of(STAGING)] {
+                if is_apple_double(&own, &sidecar).unwrap_or(false) {
+                    let _ = own.remove(&sidecar);
+                }
+            }
+            own.remove(name)?;
         }
         let root = self.files.folder(&[])?;
         if let Ok(own) = root.folder(OWN) {
-            let _ = own.remove_folder(STAGING);
+            let _ = remove_empty(&own, STAGING);
         }
-        let _ = root.remove_folder(OWN);
+        let _ = remove_empty(&root, OWN);
         root.sync()?;
         Ok(())
     }
@@ -852,7 +893,11 @@ impl<F: Family> DeviceSession for MountedSession<F> {
                 && entry.kind == Kind::File
                 && name.ends_with(".part")
             {
-                staging.remove(name)?;
+                match staging.remove(name) {
+                    // macOS takes a file's sidecar with it.
+                    Err(gone) if gone.kind() == io::ErrorKind::NotFound => {}
+                    done => done?,
+                }
             }
         }
         Ok(())
@@ -860,42 +905,45 @@ impl<F: Family> DeviceSession for MountedSession<F> {
 
     fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
         self.authorised(authority)?;
+        let taken = self.stands_on(authority)?;
+        let kept = depth_of(taken.scope.music_root.as_ref());
         let mut found = Sidecars {
             removed: 0,
-            left: self.stands_on(authority)?.sidecars.len() as u64,
+            left: taken.sidecars.len() as u64,
         };
         let mut looked_at = BTreeSet::new();
         for key in written {
             let path = self.path_of(key)?;
             self.in_scope(authority, path)?;
             let (folders, name) = parts(&self.files.root, path)?;
-            let sidecar = format!("._{name}");
-            let mut beside = folders.clone();
-            beside.push(&sidecar);
-            let at = folded(&beside.join("/"));
-            if self.stands_on(authority)?.sidecars.contains(&at) || !looked_at.insert(at) {
-                continue;
-            }
-            let folder = match self.files.folder(&folders) {
-                Ok(folder) => folder,
-                Err(DeviceError::NotFound) => continue,
-                Err(error) => return Err(error),
-            };
-            let mut header = [0; APPLE_DOUBLE.len()];
-            let apple = match folder.read(&sidecar) {
-                Ok(mut file) => file.read_exact(&mut header).is_ok() && header == APPLE_DOUBLE,
-                Err(gone) if gone.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => false,
-            };
-            // Only beside a file that is there.
-            let its_file = folder
-                .describe(name)
-                .is_ok_and(|there| there.kind == Kind::File);
-            if apple && its_file {
-                folder.remove(&sidecar)?;
-                found.removed += 1;
-            } else {
-                found.left += 1;
+            // Each folder above the file inside the music root, and the file.
+            let above = (kept..folders.len()).filter_map(|depth| {
+                Some((folders.get(..depth)?, *folders.get(depth)?, Kind::Folder))
+            });
+            for (folders, name, kind) in above.chain([(folders.as_slice(), name, Kind::File)]) {
+                let sidecar = sidecar_of(name);
+                let mut beside = folders.to_vec();
+                beside.push(&sidecar);
+                let at = folded(&beside.join("/"));
+                if taken.sidecars.contains(&at) || !looked_at.insert(at) {
+                    continue;
+                }
+                let folder = match self.files.folder(folders) {
+                    Ok(folder) => folder,
+                    Err(DeviceError::NotFound) => continue,
+                    Err(error) => return Err(error),
+                };
+                let Ok(apple) = is_apple_double(&folder, &sidecar) else {
+                    continue;
+                };
+                // Only beside what it is of.
+                let is_there = folder.describe(name).is_ok_and(|there| there.kind == kind);
+                if apple && is_there {
+                    folder.remove(&sidecar)?;
+                    found.removed += 1;
+                } else {
+                    found.left += 1;
+                }
             }
         }
         Ok(found)

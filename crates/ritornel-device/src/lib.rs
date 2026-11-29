@@ -370,7 +370,8 @@ pub struct PlayLine {
     pub path: String,
 }
 
-/// What became of the sidecar files beside the files a run wrote.
+/// What became of the sidecar files beside the files a run wrote and the
+/// folders they are in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sidecars {
     /// How many were deleted.
@@ -605,7 +606,8 @@ pub trait DeviceSession: Send {
     fn write_marker(&mut self, authority: &Authority, marker: Marker, text: &str) -> Result<()>;
 
     /// Removes a marker, as a device that is forgotten is left, and the
-    /// folder it was in if nothing else is there. One that is not there is
+    /// folder it was in if nothing else is there but what the system made
+    /// beside what Ritornel keeps in it. One that is not there is
     /// removed already, and one that names another root or epoch stays.
     fn remove_marker(&mut self, authority: &Authority, marker: Marker) -> Result<()>;
 
@@ -613,9 +615,10 @@ pub trait DeviceSession: Send {
     fn clear_partial(&mut self, authority: &Authority) -> Result<()>;
 
     /// Deletes the sidecar files the system made beside `written`, files the
-    /// core recorded writing since this session's inventory, and counts
-    /// those left. One that the inventory saw, or that is not the system's
-    /// by its own header, stays.
+    /// core recorded writing since this session's inventory, and beside each
+    /// folder above them inside the music root, and counts those left. One
+    /// that the inventory saw, or that is not the system's by its own header,
+    /// stays.
     fn clear_sidecars(&mut self, authority: &Authority, written: &[ObjectKey]) -> Result<Sidecars> {
         let _ = (authority, written);
         Ok(Sidecars::default())
