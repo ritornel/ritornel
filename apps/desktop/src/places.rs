@@ -25,9 +25,12 @@ use ritornel_contract::{
 };
 
 use crate::link::{Link, LinkEvent};
+use crate::marks::Mark;
 use crate::net::Net;
+use crate::notices::Notices;
 use crate::player::Player;
 use crate::settings::words::{Clock, capital, when};
+use crate::theme::Status;
 
 /// How far ⌥↑ and ⌥↓ move the volume.
 pub(crate) const VOLUME_STEP: f64 = 0.05;
@@ -190,20 +193,20 @@ impl Trouble {
     /// Its colour: a place out of reach waits on it coming back and one
     /// taken over on being taken back, and one whose output failed or
     /// cannot be reached has gone wrong.
-    pub(crate) fn status(&self) -> crate::theme::Status {
+    pub(crate) fn status(&self) -> Status {
         match self {
-            Self::Away { .. } | Self::TakenOver { .. } => crate::theme::Status::Need,
-            Self::Output { .. } | Self::Unreachable { .. } => crate::theme::Status::Fail,
+            Self::Away { .. } | Self::TakenOver { .. } => Status::Need,
+            Self::Output { .. } | Self::Unreachable { .. } => Status::Fail,
         }
     }
 
     /// Its mark: a ring while the place is out of reach, since it comes and
     /// goes, and a dot while it is there with something wrong.
-    pub(crate) fn mark(&self) -> crate::marks::Mark {
+    pub(crate) fn mark(&self) -> Mark {
         match self {
-            Self::Away { .. } => crate::marks::Mark::away(self.status()),
+            Self::Away { .. } => Mark::away(self.status()),
             Self::Output { .. } | Self::TakenOver { .. } | Self::Unreachable { .. } => {
-                crate::marks::Mark::here(self.status())
+                Mark::here(self.status())
             }
         }
     }
@@ -473,13 +476,18 @@ pub(crate) fn volume_key(keystroke: &gpui::Keystroke) -> Option<f64> {
     }
 }
 
-/// What a move that failed says. Short: the widget names the place.
-fn move_failed(error: &Error, to: &str) -> String {
+/// What a move that failed says, after its mark. Short: the widget names the
+/// place.
+fn move_failed(error: Option<&Error>, to: &str) -> (Mark, String) {
     match error {
-        Error::Call(rpc) if crate::player::reason(rpc) == Some("player_unreachable") => {
-            format!("Can’t reach {to} right now")
-        }
-        _ => format!("Couldn’t move the music to {to}"),
+        Some(Error::Call(rpc)) if crate::player::reason(rpc) == Some("player_unreachable") => (
+            Mark::away(Status::Need),
+            format!("Can’t reach {to} right now"),
+        ),
+        _ => (
+            Mark::here(Status::Fail),
+            format!("Couldn’t move the music to {to}"),
+        ),
     }
 }
 
@@ -487,6 +495,7 @@ fn move_failed(error: &Error, to: &str) -> String {
 pub(crate) struct Places {
     net: Option<Arc<Net>>,
     player: Entity<Player>,
+    notices: Entity<Notices>,
     /// The places as last read; none where the server lists none.
     pub list: Vec<PlayerInfo>,
     /// The last read asked for: an older one that answers late is dropped.
@@ -511,7 +520,12 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    pub(crate) fn new(link: &Entity<Link>, player: Entity<Player>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        link: &Entity<Link>,
+        player: Entity<Player>,
+        notices: Entity<Notices>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let followed = cx.subscribe(link, |places, _, event: &LinkEvent, cx| match event {
             LinkEvent::Connected(net) => {
                 places.net = Some(Arc::clone(net));
@@ -545,6 +559,7 @@ impl Places {
         let mut places = Self {
             net: None,
             player,
+            notices,
             list: Vec::new(),
             reading: 0,
             moving: None,
@@ -758,7 +773,8 @@ impl Places {
                 if left <= 0 {
                     self.away_said = Some((id, since_ms));
                     self.away_check = None;
-                    self.say(
+                    self.say_status(
+                        Mark::away(Status::Need),
                         match kind {
                             PlayerKind::Server => {
                                 format!("Can’t reach {name}. It plays on by itself.")
@@ -793,7 +809,13 @@ impl Places {
     }
 
     fn say(&self, words: String, cx: &mut Context<Self>) {
-        self.player.update(cx, |player, cx| player.say(words, cx));
+        self.notices
+            .update(cx, |notices, cx| notices.say(words, cx));
+    }
+
+    fn say_status(&self, mark: Mark, words: String, cx: &mut Context<Self>) {
+        self.notices
+            .update(cx, |notices, cx| notices.say_status(mark, words, cx));
     }
 
     /// Opens the picker, or closes it.
@@ -897,7 +919,8 @@ impl Places {
             return;
         };
         let Ok(key) = idempotency_key() else {
-            self.say(format!("Couldn’t move the music to {}", row.name), cx);
+            let (mark, words) = move_failed(None, &row.name);
+            self.say_status(mark, words, cx);
             return;
         };
         crate::debug(format_args!("places: moving from {from} to {to}"));
@@ -953,7 +976,8 @@ impl Places {
                         places
                             .player
                             .update(cx, |player, cx| player.move_failed(cx));
-                        places.say(move_failed(&error, &movement.name), cx);
+                        let (mark, words) = move_failed(Some(&error), &movement.name);
+                        places.say_status(mark, words, cx);
                         places.read(cx);
                     }
                     Err(_) => {
@@ -961,7 +985,8 @@ impl Places {
                         places
                             .player
                             .update(cx, |player, cx| player.move_failed(cx));
-                        places.say(format!("Couldn’t move the music to {}", movement.name), cx);
+                        let (mark, words) = move_failed(None, &movement.name);
+                        places.say_status(mark, words, cx);
                     }
                 }
                 cx.notify();
@@ -1638,18 +1663,21 @@ pub(crate) mod tests {
         pub link: Entity<Link>,
         pub player: Entity<Player>,
         pub places: Entity<Places>,
+        pub notices: Entity<Notices>,
     }
 
     pub(crate) fn rig(cx: &mut TestAppContext, remembered: Option<Id>) -> Rig {
         cx.executor().allow_parking();
         let link = cx.update(crate::link::unlinked);
-        let player = cx.new(|cx| Player::new(&link, cx));
-        let places = cx.new(|cx| Places::new(&link, player.clone(), cx));
+        let notices = cx.new(|_| Notices::default());
+        let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+        let places = cx.new(|cx| Places::new(&link, player.clone(), notices.clone(), cx));
         places.update(cx, |places, _| places.remembered = remembered);
         Rig {
             link,
             player,
             places,
+            notices,
         }
     }
 
@@ -1862,6 +1890,7 @@ pub(crate) mod tests {
             link,
             player,
             places,
+            ..
         } = rig;
         drop((link, player, places));
         cx.update(|_| {});
@@ -1905,10 +1934,18 @@ pub(crate) mod tests {
         });
         assert_eq!(asked.of("playback.move").len(), 1);
         assert_eq!(target(&rig, cx), None);
-        let said = rig.player.read_with(cx, |player, _| {
-            player.toast.as_ref().map(|(words, _)| words.to_string())
+        let said = rig.notices.read_with(cx, |notices, _| {
+            notices
+                .shown()
+                .map(|notice| (notice.text.to_string(), notice.mark))
         });
-        assert_eq!(said.as_deref(), Some("Can’t reach Living Room right now"));
+        assert_eq!(
+            said,
+            Some((
+                "Can’t reach Living Room right now".to_owned(),
+                Some(Mark::away(Status::Need))
+            ))
+        );
         assert!(
             asked
                 .of("events.subscribe")

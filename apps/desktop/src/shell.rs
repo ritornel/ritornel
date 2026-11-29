@@ -27,6 +27,7 @@ use crate::frost;
 use crate::history::HistoryPage;
 use crate::link::Link;
 use crate::moves::{self, Arrival, Leaving, Phase};
+use crate::notices::Notices;
 use crate::player::Player;
 use crate::record::{Landings, Lift};
 use crate::search::{SearchBox, SearchEvent};
@@ -251,6 +252,8 @@ pub(crate) struct Shell {
     link: Entity<Link>,
     pub wall: Entity<Wall>,
     pub player: Entity<Player>,
+    /// What the window says for a moment, over the player bar.
+    notices: Entity<Notices>,
     /// Where the music plays, and the bar's picker of places.
     places: Entity<crate::places::Places>,
     bar: Entity<PlayerBar>,
@@ -282,6 +285,7 @@ pub(crate) struct Shell {
     _search: Subscription,
     _link: Subscription,
     _player: Subscription,
+    _notices: Subscription,
 }
 
 impl Shell {
@@ -289,6 +293,7 @@ impl Shell {
         link: Entity<Link>,
         wall: Entity<Wall>,
         player: Entity<Player>,
+        notices: Entity<Notices>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -301,9 +306,11 @@ impl Shell {
             },
         );
         let followed = cx.observe(&link, |_, _, cx| cx.notify());
-        // The notice, and the song playing marked on the page.
+        // The song playing is marked on the page.
         let heard = cx.observe(&player, |_, _, cx| cx.notify());
-        let places = cx.new(|cx| crate::places::Places::new(&link, player.clone(), cx));
+        let noticed = cx.observe(&notices, |_, _, cx| cx.notify());
+        let places =
+            cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
         let bar = cx.new(|cx| PlayerBar::new(link.clone(), player.clone(), places.clone(), cx));
         // The bar's cover, or its album's name, opens the album.
         let from_bar = cx.subscribe_in(
@@ -346,6 +353,7 @@ impl Shell {
             link,
             wall,
             player,
+            notices,
             places,
             bar,
             search,
@@ -367,6 +375,7 @@ impl Shell {
             _search: from_search,
             _link: followed,
             _player: heard,
+            _notices: noticed,
         }
     }
 
@@ -1955,11 +1964,10 @@ impl Render for Shell {
             window.request_animation_frame();
         }
         let toast = self
-            .player
+            .notices
             .read(cx)
-            .toast
-            .clone()
-            .map(|(text, since)| crate::bar::toast(text, since, width, window));
+            .shown()
+            .map(|notice| crate::bar::toast(notice, width, still, window));
 
         div()
             .id("shell")
@@ -2348,5 +2356,36 @@ mod fade_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_window_says_what_the_player_could_not_do(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let link = crate::link::unlinked(cx);
+            let notices = cx.new(|_| Notices::default());
+            let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+            let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
+            Shell::new(link, wall, player, notices, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast").is_none());
+        // Nothing is connected, so the call fails.
+        let player = shell.read_with(cx, |shell, _| shell.player.clone());
+        player.update(cx, |player, cx| {
+            player.set_shuffle(true, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast").is_some());
+        // And goes by itself.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(crate::notices::SHOWN_MS));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast").is_none());
     }
 }

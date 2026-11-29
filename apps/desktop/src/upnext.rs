@@ -1279,7 +1279,7 @@ mod tests {
     #[gpui::test]
     fn snapshot_changes_on_optimistic_queue_move(cx: &mut gpui::TestAppContext) {
         let link = cx.update(crate::link::unlinked);
-        let player = cx.new(|cx| Player::new(&link, cx));
+        let player = cx.new(|cx| Player::unheard(&link, cx));
         let mut e1 = entry(1);
         let mut e2 = entry(2);
         e1.track.duration_ms = Some(180_000);
@@ -1362,7 +1362,7 @@ mod tests {
             link.state = crate::link::State::Connected(Arc::clone(&net));
             cx.notify();
         });
-        let player = cx.new(|cx| Player::new(&link, cx));
+        let player = cx.new(|cx| Player::unheard(&link, cx));
         player.update(cx, |player, _| {
             player.up_next = Some(crate::player::UpNext {
                 revision: 9,

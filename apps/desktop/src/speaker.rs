@@ -35,9 +35,6 @@ use crate::player::Player;
 use crate::theme;
 use crate::theme::Status;
 
-/// How big a place's mark is beside its line in the picker.
-const PICKER_MARK: f32 = 8.;
-
 /// The widget's width, in every state.
 pub(crate) const WIDTH: f32 = 164.;
 /// Its height: two lines, the name and the slider.
@@ -697,24 +694,13 @@ impl Speaker {
                             .child({
                                 // A place in trouble says so in its colour,
                                 // after its mark.
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .min_w_0()
-                                    .text_size(px(12.))
-                                    .line_height(px(15.))
-                                    .text_color(
-                                        trouble.as_ref().map_or(theme::dim(), |trouble| {
-                                            trouble.status().text()
-                                        }),
-                                    )
-                                    .children(
-                                        trouble
-                                            .as_ref()
-                                            .map(|trouble| trouble.mark().draw(PICKER_MARK)),
-                                    )
-                                    .child(div().min_w_0().truncate().child(line(row, &clock)))
+                                let words = line(row, &clock);
+                                match &trouble {
+                                    Some(trouble) => crate::marks::said(trouble.mark(), words),
+                                    None => div().truncate().text_color(theme::dim()).child(words),
+                                }
+                                .text_size(px(12.))
+                                .line_height(px(15.))
                             }),
                     )
                     .when(playing, |row| {

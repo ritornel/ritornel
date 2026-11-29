@@ -134,7 +134,6 @@ pub(crate) fn need_text() -> Rgba {
     pick(NEED_TEXT)
 }
 /// The ground of a box that says what waits on you.
-#[allow(dead_code, reason = "no box says what waits on you yet")]
 pub(crate) fn need_tint() -> Rgba {
     pick(NEED_TINT)
 }
@@ -147,7 +146,6 @@ pub(crate) fn fail_text() -> Rgba {
     pick(FAIL_TEXT)
 }
 /// The ground of a box that says what went wrong.
-#[allow(dead_code, reason = "no box says what went wrong yet")]
 pub(crate) fn fail_tint() -> Rgba {
     pick(FAIL_TINT)
 }
@@ -223,6 +221,35 @@ impl Status {
             Self::Need => need_text(),
             Self::Fail => fail_text(),
         }
+    }
+
+    /// The ground of a box that says it (`controls::notice`): only what
+    /// waits on you or went wrong has one.
+    pub(crate) fn tint(self) -> Option<Rgba> {
+        match self {
+            Self::Quiet | Self::Ok | Self::Working => None,
+            Self::Need => Some(need_tint()),
+            Self::Fail => Some(fail_tint()),
+        }
+    }
+
+    /// Its mark's colour on the ink, the ground of a passing notice. The ink
+    /// is about the other appearance's page, so this is its colour there.
+    pub(crate) fn mark_on_ink(self) -> Rgba {
+        pick(self.on_ink())
+    }
+
+    /// The same, as a token: the other appearance's text form, since amber's
+    /// mark there shows on the page but not on the ink.
+    fn on_ink(self) -> Token {
+        let (dark, light) = match self {
+            Self::Quiet => FAINT,
+            Self::Ok => OK_TEXT,
+            Self::Working => WORKING,
+            Self::Need => NEED_TEXT,
+            Self::Fail => FAIL_TEXT,
+        };
+        (light, dark)
     }
 }
 /// What is lit: the system's accent as the palette wears it (`accent.rs`),
@@ -789,6 +816,43 @@ mod tests {
                     ratio >= 4.5,
                     "dark {dark}: {words:08x?} on fill: {ratio:.2}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_waits_or_went_wrong_has_a_box_and_its_words_and_mark_read_on_it() {
+        for status in [Status::Quiet, Status::Ok, Status::Working] {
+            assert_eq!(status.tint(), None);
+        }
+        assert_eq!(Status::Need.tint(), Some(need_tint()));
+        assert_eq!(Status::Fail.tint(), Some(fail_tint()));
+        for dark in [true, false] {
+            for (mark, tint) in [(NEED_TEXT, NEED_TINT), (FAIL_TEXT, FAIL_TINT)] {
+                let tint = side(tint, dark);
+                let on = mix(side(BG, dark), Rgba { a: 1., ..tint }, tint.a);
+                for words in [INK, DIM] {
+                    let ratio = accent::contrast(side(words, dark), on);
+                    assert!(ratio >= 4.5, "dark {dark}: {words:08x?}: {ratio:.2}");
+                }
+                let ratio = accent::contrast(side(mark, dark), on);
+                assert!(ratio >= 3., "dark {dark}: {mark:08x?}: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_s_mark_shows_on_the_ink() {
+        for dark in [true, false] {
+            for status in [
+                Status::Quiet,
+                Status::Ok,
+                Status::Working,
+                Status::Need,
+                Status::Fail,
+            ] {
+                let ratio = accent::contrast(side(status.on_ink(), dark), side(INK, dark));
+                assert!(ratio >= 3., "dark {dark}: {status:?}: {ratio:.2}");
             }
         }
     }
