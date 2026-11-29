@@ -274,15 +274,14 @@ impl Core {
         self.external_slot(id).is_some() || self.devices.borrow().contains_key(&id)
     }
 
-    /// Whether the volume of `slot`'s player cannot be set.
-    pub(super) fn has_fixed_volume(&self, slot: &Slot) -> bool {
-        let Some(external) = &slot.external else {
-            return false;
-        };
-        match self.devices.borrow().get(&slot.id) {
-            Some(device) => device.fixed_volume,
-            None => lock(&external.seen).fixed_volume,
+    /// Whether the volume of a device found or played to cannot be set.
+    pub(super) fn has_fixed_volume(&self, id: Id) -> bool {
+        if let Some(device) = self.devices.borrow().get(&id) {
+            return device.fixed_volume;
         }
+        self.external_slot(id)
+            .and_then(|slot| Some(lock(&slot.external.as_ref()?.seen).fixed_volume))
+            .unwrap_or(false)
     }
 
     pub(super) fn external_slot(&self, id: Id) -> Option<Arc<Slot>> {
@@ -826,7 +825,29 @@ mod tests {
         // Gone, it is as it was last found, and this server's own is not fixed.
         hub.finds(None);
         refuses(5).await;
-        assert!(!hub.core.has_fixed_volume(&hub.core.own));
+        assert!(!hub.core.has_fixed_volume(hub.core.server_id()));
+    }
+
+    #[tokio::test]
+    async fn a_fixed_volume_refused_makes_no_player() {
+        let hub = Hub::new().await;
+        hub.finds(Some(Device {
+            fixed_volume: true,
+            ..hub.device.clone()
+        }));
+        let id = hub.device.player_id;
+        let set = json!({ "player": id, "idempotencyKey": key(3), "volume": 0.2 });
+        let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+        let refused =
+            tokio::task::spawn_blocking(move || core.call(&session, "playback.set", Some(set)))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(refused.data.details["reason"], "fixed_volume");
+        assert!(hub.core.external_slot(id).is_none());
+        assert_eq!(hub.endpoint(), None);
+        hub.mute(3).await;
+        assert!(hub.core.external_slot(id).is_some());
     }
 
     #[tokio::test]

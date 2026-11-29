@@ -57,39 +57,46 @@ fn render(list: &PlayersList) -> String {
 /// What a player does, what is wrong with it, and whether its volume is
 /// fixed.
 fn doing(player: &PlayerInfo) -> String {
-    let playing = matches!(
-        player.status,
-        Some(PlaybackStatus::Playing | PlaybackStatus::Buffering)
-    );
     let problem = player
         .output
         .as_ref()
         .and_then(|output| output.problem.as_ref());
-    // What took it over is not said twice.
-    let said = problem.and_then(|problem| problem.source.as_deref());
-    let source = player
-        .external_source
-        .as_deref()
-        .map(str::trim)
-        .filter(|source| !source.is_empty() && !playing && said != Some(source))
-        .map(|source| format!("In use by {}", server::safe_text(source)));
     let mut parts = Vec::new();
-    if !player.reachable {
+    if player.reachable {
+        parts.extend(problem.map(wrong));
+        // What took it over is not said twice.
+        let said = problem
+            .filter(|problem| problem.reason == Some(OutputProblemReason::TakenOver))
+            .and_then(|problem| problem.source.as_deref().map(str::trim));
+        if let Some(source) = in_use_by(player)
+            && said != Some(source)
+        {
+            let in_use = if parts.is_empty() { "In" } else { "in" };
+            parts.push(format!("{in_use} use by {}", server::safe_text(source)));
+        }
+        if parts.is_empty() {
+            parts.push(status(player));
+        }
+    } else {
         parts.push(format!(
             "Away since {}",
             crate::lastfm::utc(player.since_ms)
         ));
-    } else {
-        parts.extend(problem.map(wrong));
-        parts.extend(source);
-        if parts.is_empty() {
-            parts.push(status(player));
-        }
     }
     if player.fixed_volume {
         parts.push("fixed volume".to_owned());
     }
     parts.join(", ")
+}
+
+/// What an external player plays instead of Ritornel's music.
+fn in_use_by(player: &PlayerInfo) -> Option<&str> {
+    let playing = matches!(
+        player.status,
+        Some(PlaybackStatus::Playing | PlaybackStatus::Buffering)
+    );
+    let source = player.external_source.as_deref()?.trim();
+    (player.kind == PlayerKind::External && !playing && !source.is_empty()).then_some(source)
 }
 
 fn status(player: &PlayerInfo) -> String {
@@ -194,6 +201,10 @@ mod tests {
         assert_eq!(doing(&row), "In use by AirPlay");
         row.external_source = Some(" ".to_owned());
         assert_eq!(doing(&row), "Paused: Nightjar");
+        // Nor is it said of a server.
+        row.kind = PlayerKind::Server;
+        row.external_source = Some("AirPlay".to_owned());
+        assert_eq!(doing(&row), "Paused: Nightjar");
     }
 
     #[test]
@@ -229,8 +240,23 @@ mod tests {
         );
         assert_eq!(
             says(Some(TakenOver), Some("AirPlay"), Some("Spotify")),
-            "Taken over by AirPlay, In use by Spotify"
+            "Taken over by AirPlay, in use by Spotify"
         );
+        assert_eq!(
+            says(Some(TakenOver), Some(" AirPlay "), Some("AirPlay\n")),
+            "Taken over by AirPlay"
+        );
+        // Only what took it over is left out, not another problem's source.
+        for (reason, what) in [
+            (Some(Unreachable), "Unreachable"),
+            (Some(Lost), "Not working"),
+            (None, "Not working"),
+        ] {
+            assert_eq!(
+                says(reason, Some("AirPlay"), Some("AirPlay")),
+                format!("{what}, in use by AirPlay")
+            );
+        }
         assert_eq!(says(Some(Unreachable), None, None), "Unreachable");
         assert_eq!(says(Some(Lost), None, None), "Not working");
         assert_eq!(says(None, None, None), "Not working");
