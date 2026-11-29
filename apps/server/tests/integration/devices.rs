@@ -3098,6 +3098,67 @@ async fn a_cut_short_eject_is_refused_even_while_its_disk_is_busy() {
 }
 
 #[tokio::test]
+async fn a_cut_short_eject_is_refused_even_while_another_eject_is_in_flight() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let folder = async |rig: &Rig, card: &str, serial: &str| {
+            let card = rig.scratch.0.join(card);
+            std::fs::create_dir_all(card.join("Sync")).unwrap();
+            rig.machine.plug(&card, serial);
+            let device = rig.add(&card.join("Sync"), serial).await;
+            rig.ready(device).await;
+            device
+        };
+        let one = folder(&rig, "one", "ONE").await;
+        let two = folder(&rig, "two", "TWO").await;
+        rig.machine.one_disk.store(true, Ordering::SeqCst);
+        let stale_one = command(one);
+        let stale_two = command(two);
+        rig.stop().await;
+        for stale in [&stale_one, &stale_two] {
+            let params = serde_json::to_vec(stale).unwrap();
+            let command = ritornel_engine::Command {
+                id: stale.idempotency_key,
+                fingerprint: ritornel_engine::Fingerprint::of("devices.eject", &params),
+            };
+            rig.store()
+                .begin_eject(command, "devices.eject", Id::from_bytes([9; 16]), 1)
+                .unwrap();
+        }
+        rig.begin(None).await;
+        rig.ready(one).await;
+        rig.ready(two).await;
+        rig.machine.slow.store(true, Ordering::SeqCst);
+        rig.machine.in_use.store(true, Ordering::SeqCst);
+        let fresh = command(one);
+        let active = rig.client.call::<DevicesEject>(&fresh);
+        let again = (ErrorCode::Conflict, Some("attached_again".to_owned()));
+        let meanwhile = async {
+            set_soon(&rig.machine.ejecting).await;
+            let other = owner(rig.server()).await;
+            for stale in [&stale_one, &stale_two] {
+                let refused = other.call::<DevicesEject>(stale).await.unwrap_err();
+                assert_eq!(refusal(refused), again);
+            }
+            rig.machine.slow.store(false, Ordering::SeqCst);
+            other
+        };
+        let (failed, other) = tokio::join!(active, meanwhile);
+        assert_eq!(refusal(failed.unwrap_err()).1.as_deref(), Some("busy"));
+        // Even after unplugging, both persisted refusals stay refused rather
+        // than flipping to done.
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        for stale in [&stale_one, &stale_two] {
+            let refused = other.call::<DevicesEject>(stale).await.unwrap_err();
+            assert_eq!(refusal(refused), again);
+        }
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_failed_eject_retry_does_not_report_done_when_the_device_leaves() {
     bounded(async {
         let rig = Rig::new().await;
@@ -3110,8 +3171,11 @@ async fn a_failed_eject_retry_does_not_report_done_when_the_device_leaves() {
         let second = async {
             set_soon(&rig.machine.ejecting).await;
             let other = owner(rig.server()).await;
-            // While the first eject holds the device, a retry with the same
-            // key sees busy rather than racing receipt settlement.
+            // Observe the device away while the first eject still holds it:
+            // a retry with the same key must see busy rather than settling
+            // the in-flight `Begun` receipt to `Done`.
+            rig.machine.unplug();
+            rig.machine.looked().await;
             let while_in_flight = other.call::<DevicesEject>(&ask).await.unwrap_err();
             assert_eq!(refusal(while_in_flight).1.as_deref(), Some("busy"));
             rig.machine.slow.store(false, Ordering::SeqCst);
@@ -3119,10 +3183,8 @@ async fn a_failed_eject_retry_does_not_report_done_when_the_device_leaves() {
         };
         let (failed, other) = tokio::join!(first, second);
         assert_eq!(refusal(failed.unwrap_err()).1.as_deref(), Some("busy"));
-        // After the failed eject deletes its receipt and the device is
-        // unplugged, retrying the same key reports not_attached (never done).
-        rig.machine.unplug();
-        rig.machine.looked().await;
+        // After the failed eject deletes its receipt and the device is away,
+        // retrying the same key reports not_attached (never done).
         let away = other.call::<DevicesEject>(&ask).await.unwrap_err();
         assert_eq!(refusal(away).1.as_deref(), Some("not_attached"));
         // Reattaching and retrying with the same key still works because no

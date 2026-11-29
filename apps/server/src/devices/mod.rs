@@ -455,6 +455,16 @@ struct Ejecting {
     over: u64,
 }
 
+/// The volumes of players that were forgotten while they were attached:
+/// each is new again only once it has been away.
+#[derive(Debug, Default)]
+struct Forgotten {
+    /// How many forgets have been recorded: a look whose volumes were listed
+    /// before one of them does not clear what was added after.
+    seen: u64,
+    volumes: Vec<(u64, VolumeIdentity)>,
+}
+
 /// The devices of a server.
 #[derive(Debug, Default)]
 pub(crate) struct Devices {
@@ -466,10 +476,9 @@ pub(crate) struct Devices {
     outbox: Outbox,
     threads: Mutex<Vec<JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
-    /// The volumes of players that were forgotten while they were attached,
-    /// each paired with a monotonic sequence number so a look whose volume
-    /// snapshot began earlier cannot prune a newer suppression.
-    forgotten: Mutex<(u64, Vec<(u64, VolumeIdentity)>)>,
+    /// The volumes of players that were forgotten while they were attached:
+    /// each is new again only once it has been away.
+    forgotten: Mutex<Forgotten>,
     /// The devices that are forgotten, for a look that began before.
     gone: Mutex<BTreeSet<Id>>,
     /// The disks that are being ejected: nothing on one is found or claimed.
@@ -532,21 +541,20 @@ impl Devices {
     /// Says that a device is about to be forgotten, before the library is
     /// told: no look finds it from then on, and a player that is attached is
     /// new again only once it has been away.
-    pub(crate) fn forgetting(&self, target: &SyncTarget) {
+    pub(crate) fn forgetting(&self, target: &SyncTarget) -> u64 {
         lock(&self.gone).insert(target.id);
         let mut forgotten = lock(&self.forgotten);
-        forgotten.0 += 1;
-        let seq = forgotten.0;
+        forgotten.seen += 1;
+        let mark = forgotten.seen;
         forgotten
-            .1
-            .extend(volumes_of(target).cloned().map(|id| (seq, id)));
+            .volumes
+            .extend(volumes_of(target).cloned().map(|volume| (mark, volume)));
+        mark
     }
 
     /// Takes back what [`Self::forgetting`] said.
-    pub(crate) fn not_forgotten(&self, target: &SyncTarget) {
-        lock(&self.forgotten)
-            .1
-            .retain(|(_, one)| !volumes_of(target).any(|own| own == one));
+    pub(crate) fn not_forgotten(&self, target: &SyncTarget, mark: u64) {
+        lock(&self.forgotten).volumes.retain(|(at, _)| *at != mark);
         lock(&self.gone).remove(&target.id);
     }
 
@@ -637,6 +645,30 @@ pub(crate) enum DiskHeld {
     Busy,
     /// What else is on it is not known.
     Unknown(std::io::Error),
+}
+
+/// A claimed device, let go of when dropped unless handed to [`Disk`].
+pub(crate) struct Claimed<'a> {
+    core: &'a Core,
+    device: Arc<Device>,
+    held: bool,
+}
+
+impl Claimed<'_> {
+    fn into_device(mut self) -> Arc<Device> {
+        self.held = false;
+        Arc::clone(&self.device)
+    }
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.core.device_idle(&self.device);
+            // What is here still is found and read again.
+            self.core.look_at_devices();
+        }
+    }
 }
 
 /// A disk that is being ejected, with every device on it claimed. Nothing on
@@ -839,19 +871,33 @@ impl Core {
         self.synced().lines.look();
     }
 
-    /// Claims the disk that the device at `here` is on, to eject it, with
-    /// every other device on it. The device itself was claimed by the caller,
-    /// and is let go of with the disk, or here where that cannot be had.
-    pub(crate) fn hold_disk(
+    /// Claims a device until dropped or handed to [`Self::hold_disk`].
+    pub(crate) fn claim_device(
         &self,
         device: &Arc<Device>,
+        activity: SyncDeviceActivity,
+    ) -> Option<Claimed<'_>> {
+        self.synced().claim(device, activity).then(|| Claimed {
+            core: self,
+            device: Arc::clone(device),
+            held: true,
+        })
+    }
+
+    /// Claims the disk that the device at `here` is on, to eject it, with
+    /// every other device on it. Takes the caller's claim on the device, and
+    /// lets go of it with the disk, or here where that cannot be had.
+    pub(crate) fn hold_disk(
+        &self,
+        claimed: Claimed<'_>,
         here: &Here,
     ) -> Result<Disk<'_>, DiskHeld> {
+        let device = claimed.into_device();
         let devices = self.synced();
         let mut disk = Disk {
             core: self,
             name: None,
-            devices: vec![Arc::clone(device)],
+            devices: vec![Arc::clone(&device)],
         };
         let host = devices.run().and_then(|run| run.host.as_ref());
         let host = host.ok_or_else(|| {

@@ -29,11 +29,13 @@ pub(super) fn look(core: &Arc<Core>) {
     }
     let devices = core.synced();
     let ejected = super::lock(&devices.ejecting).over;
-    let forgotten_before = super::lock(&devices.forgotten).0;
+    let forgotten = super::lock(&devices.forgotten).seen;
     let volumes = devices.volumes();
-    super::lock(&devices.forgotten).1.retain(|(seq, gone)| {
-        *seq > forgotten_before || volumes.iter().any(|volume| volume.identity == *gone)
-    });
+    super::lock(&devices.forgotten)
+        .volumes
+        .retain(|(at, gone)| {
+            *at > forgotten || volumes.iter().any(|volume| volume.identity == *gone)
+        });
     // Read before the databases are held: a disk may be slow to answer.
     let families = devices.families();
     let players: Vec<Player> = volumes
@@ -91,7 +93,7 @@ fn with_new_players(
             .iter()
             .any(|target| is_player_on(target, driver, &volume.identity));
         let forgotten = super::lock(&devices.forgotten)
-            .1
+            .volumes
             .iter()
             .any(|(_, gone)| *gone == volume.identity);
         if known || forgotten {
