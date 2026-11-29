@@ -302,6 +302,62 @@ fn a_copy_is_the_same_bytes_every_time_it_is_made() {
 }
 
 #[test]
+fn mp3_writes_text_frames_before_a_latin1_apic_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cover, tags) = (picture(9), tags());
+    let path = dir.path().join("ordered.mp3");
+    Package {
+        tags: &tags,
+        artwork: Some(Artwork {
+            bytes: &cover,
+            max_side: 10,
+        }),
+        id3v1: false,
+    }
+    .write(
+        source(Codec::Mp3, &fixture(Codec::Mp3)),
+        &path,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..6], b"ID3\x03\x00\x00");
+    let tag_len = ((usize::from(bytes[6]) & 0x7f) << 21)
+        | ((usize::from(bytes[7]) & 0x7f) << 14)
+        | ((usize::from(bytes[8]) & 0x7f) << 7)
+        | (usize::from(bytes[9]) & 0x7f);
+    let end = 10 + tag_len;
+    let mut at = 10;
+    let mut ids = Vec::new();
+    let mut apic = None;
+    while at + 10 <= end && bytes[at] != 0 {
+        let id = std::str::from_utf8(&bytes[at..at + 4]).unwrap().to_owned();
+        let len = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[at + 8..at + 10], &[0, 0], "{id}");
+        let payload = &bytes[at + 10..at + 10 + len];
+        if id == "APIC" {
+            apic = Some(payload);
+        }
+        ids.push(id);
+        at += 10 + len;
+    }
+    assert_eq!(ids.last().map(String::as_str), Some("APIC"), "{ids:?}");
+    for text in [
+        "TALB", "TIT2", "TPE1", "TPE2", "TPOS", "TRCK", "TXXX", "TYER",
+    ] {
+        assert!(ids.iter().any(|id| id == text), "missing {text} in {ids:?}");
+    }
+    let apic = apic.expect("APIC frame");
+    // Latin-1 (0x00), MIME "image/jpeg\0", front cover (0x03), empty Latin-1
+    // description (0x00), then the JPEG SOI marker (0xFF 0xD8).
+    assert!(
+        apic.starts_with(b"\x00image/jpeg\x00\x03\x00\xff\xd8"),
+        "unexpected APIC prefix: {:02x?}",
+        &apic[..apic.len().min(24)]
+    );
+}
+
+#[test]
 fn a_projection_follows_what_is_sent_and_neither_the_encoder_nor_the_hint() {
     let asset = AudioAsset {
         scheme: 1,

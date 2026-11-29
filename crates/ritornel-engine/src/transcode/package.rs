@@ -3,7 +3,7 @@
 use lofty::TextEncoding;
 use lofty::config::WriteOptions;
 use lofty::file::FileType;
-use lofty::id3::v2::{ExtendedTextFrame, Frame, Id3v2Tag};
+use lofty::id3::v2::{AttachedPictureFrame, ExtendedTextFrame, Frame, Id3v2Tag};
 use lofty::ogg::tag::VorbisComments;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey, TagExt};
@@ -260,19 +260,18 @@ impl Package<'_> {
         source.verify(&input)?;
         output.rewind()?;
         let mut tag = self.tags.tag(expected.primary_tag_type());
-        if let Some(art) = self.artwork {
-            match art.jpeg() {
-                Ok(jpeg) => tag.push_picture(
-                    Picture::unchecked(jpeg)
-                        .pic_type(PictureType::CoverFront)
-                        .mime_type(MimeType::Jpeg)
-                        .build(),
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "a cover could not be embedded, so a copy goes without");
-                }
+        let cover = self.artwork.and_then(|art| match art.jpeg() {
+            Ok(jpeg) => Some(
+                Picture::unchecked(jpeg)
+                    .pic_type(PictureType::CoverFront)
+                    .mime_type(MimeType::Jpeg)
+                    .build(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "a cover could not be embedded, so a copy goes without");
+                None
             }
-        }
+        });
         super::check_cancel(cancel)?;
         let options = WriteOptions::new()
             .use_id3v23(true)
@@ -289,15 +288,29 @@ impl Package<'_> {
             }
             // Conversion groups fields by frame ID in a hash map. One frame
             // of an ID is told from another by its description, so sorting
-            // by both makes the same copy the same bytes every time.
+            // by both makes the same copy the same bytes every time. Text
+            // frames come before APIC so hardware players read every text
+            // field before the cover payload.
             let mut frames: Vec<_> = converted.into_iter().collect();
             frames.sort_by(|a, b| frame_order(a).cmp(&frame_order(b)));
             let mut ordered = Id3v2Tag::new();
             for frame in frames {
                 ordered.insert(frame);
             }
+            if let Some(picture) = cover {
+                // Use Latin-1 (0x00) for the empty picture description: a
+                // UTF-16 BOM + double-null trips embedded-art parsers on
+                // hardware players.
+                ordered.insert(Frame::Picture(AttachedPictureFrame::new(
+                    TextEncoding::Latin1,
+                    picture,
+                )));
+            }
             ordered.save_to(&mut output, options.remove_others(true))
         } else {
+            if let Some(picture) = cover {
+                tag.push_picture(picture);
+            }
             let mut comments = VorbisComments::from(tag);
             for (name, value) in named {
                 comments.insert(name.to_owned(), value);
