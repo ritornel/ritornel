@@ -15,6 +15,9 @@ pub(super) struct Track {
     pub(super) position: u64,
     pub(super) meta: TrackMeta,
     pub(super) began: bool,
+    /// True after a fresh load, seek or relocation until the device's clock
+    /// advances; false across a gapless join so the playhead keeps gliding.
+    pub(super) priming: bool,
     pub(super) frames: u64,
     pub(super) sampled: Option<Instant>,
 }
@@ -35,6 +38,7 @@ impl Track {
         self.uri = lease.url(endpoint, name);
         self.endpoint = endpoint;
         self.lease = lease;
+        self.priming = !next;
         let file = Arc::make_mut(&mut self.file);
         file.allowed_audio_ip = ip;
         file.audio_hits = Default::default();
@@ -80,8 +84,21 @@ impl Track {
 
     /// A seconds-only clock can round down or cross its next second between polls.
     /// Credit at most the elapsed time and carry a small forward difference to the next poll.
-    fn sample(&mut self, position: u64, now: Instant, audible: bool) -> Option<Event> {
+    fn sample(
+        &mut self,
+        position: u64,
+        now: Instant,
+        audible: bool,
+        playing_now: bool,
+    ) -> Option<Event> {
         let elapsed = self.elapsed_ms(now);
+        // Preserve the sample timestamp across brief whole-second boundary
+        // jitter while actively playing so the next tick that crosses two
+        // seconds credits honestly (this widens elapsed bounds by up to one poll).
+        if playing_now && position == self.position && elapsed < CLOCK_SLACK_MS {
+            self.sampled.get_or_insert(now);
+            return None;
+        }
         self.sampled = Some(now);
         let advance = position.saturating_sub(self.position);
         let available = if audible { elapsed } else { 0 };
@@ -89,6 +106,9 @@ impl Track {
             || advance > available.saturating_add(CLOCK_SLACK_MS);
         let heard = advance.min(available);
         self.frames = self.frames.saturating_add(heard);
+        if heard > 0 || jumped {
+            self.priming = false;
+        }
         if jumped {
             self.position = position;
             Some(Event::RemoteSeek {
@@ -149,6 +169,10 @@ pub(super) struct State {
     pub(super) seek_sent: bool,
     pub(super) restart_at: Option<u64>,
     pub(super) settling: Option<Instant>,
+    pub(super) last_rel: Option<u64>,
+    pub(super) seek_from_rel: Option<u64>,
+    /// Set on TakenOver so the next load stops the competing source first.
+    pub(super) was_taken_over: bool,
     pub(super) carry: Option<(u64, Instant)>,
     pub(super) volume: Setting<u8>,
     pub(super) muted: Setting<bool>,
@@ -177,6 +201,9 @@ impl State {
             seek_sent: false,
             restart_at: None,
             settling: None,
+            last_rel: None,
+            seek_from_rel: None,
+            was_taken_over: false,
             carry: None,
             volume: Setting::default(),
             muted: Setting::default(),
@@ -188,14 +215,23 @@ impl State {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
     pub(super) fn progress(&self) -> Progress {
-        let (span, frames) = match (&self.current, &self.failed_end) {
-            (Some(track), _) => (track.span, track.frames),
-            (_, Some(Event::Ended { span, frames, .. })) => (*span, *frames),
-            _ => (0, 0),
+        let (span, frames, waiting) = match (&self.current, &self.failed_end) {
+            (Some(track), _) => (
+                track.span,
+                track.frames,
+                !track.began
+                    || !self.playing
+                    || self.restart_at.is_some()
+                    || self.settling.is_some()
+                    || track.priming,
+            ),
+            (_, Some(Event::Ended { span, frames, .. })) => (*span, *frames, false),
+            _ => (0, 0, false),
         };
         Progress {
             span,
             frames,
+            waiting,
             lost: self
                 .lost
                 .is_some()
@@ -225,16 +261,25 @@ impl State {
         self.seek_sent = false;
         self.restart_at = None;
         self.settling = None;
+        self.last_rel = None;
+        self.seek_from_rel = None;
         self.carry = None;
         self.poll_failed = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
     pub(super) fn fail(&mut self, error: RenderError) {
+        let taken_over = error
+            .fault
+            .as_ref()
+            .is_some_and(|f| f.reason == OutputProblemReason::TakenOver);
         let ended = self
             .current
             .take()
             .map(|track| track.end(self.now(), End::Replaced));
         self.reset();
+        if taken_over {
+            self.was_taken_over = true;
+        }
         self.failed_end = ended;
         self.lost = Some(error);
     }
@@ -407,14 +452,29 @@ impl State {
         if let Some(ms) = seek.filter(|ms| *ms >= 1000) {
             self.seek_sent = true;
             self.settling = Some(now + self.timing.seek_settle);
+            self.seek_from_rel = info.position_ms;
             return Some(ms);
         }
         self.observe_volume(info, now);
         let track = self.current.as_mut()?;
         if self.settling.is_some_and(|until| now < until) {
-            return None;
+            let arrived = playing
+                && info.position_ms.is_some_and(|p| {
+                    // Reject a clock still frozen at the exact pre-seek sample.
+                    let frozen = self.seek_from_rel == Some(p)
+                        && p.abs_diff(track.position) > CLOCK_SLACK_MS;
+                    let elapsed = track.elapsed_ms(now);
+                    !frozen
+                        && track.position.saturating_sub(p) <= CLOCK_SLACK_MS
+                        && p.saturating_sub(track.position)
+                            <= elapsed.saturating_add(CLOCK_SLACK_MS)
+                });
+            if !arrived {
+                return None;
+            }
         }
         self.settling = None;
+        self.seek_from_rel = None;
         if matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
             let duration = info
                 .duration_ms
@@ -431,7 +491,7 @@ impl State {
                 && let Some(end) = end
             {
                 if !track.finish_if_reached(end, now)
-                    && let Some(event) = track.sample(end, now, true)
+                    && let Some(event) = track.sample(end, now, true, false)
                 {
                     self.events.push(event);
                 }
@@ -459,7 +519,8 @@ impl State {
                 return None;
             }
             self.carry = None;
-            if let Some(event) = track.sample(p, now, was_playing || playing) {
+            self.last_rel = Some(p);
+            if let Some(event) = track.sample(p, now, was_playing || playing, playing) {
                 self.events.push(event);
             }
         }

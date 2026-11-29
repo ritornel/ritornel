@@ -154,8 +154,11 @@ fn client() -> Http {
     Client::builder(TokioExecutor::new()).build_http()
 }
 
-async fn read(http: &Http, request: Request<Body>) -> Result<String, Error> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn read(http: &Http, request: Request<Body>, timeout: Duration) -> Result<String, Error> {
+    tokio::time::timeout(timeout, async {
         let response = http
             .request(request)
             .await
@@ -201,7 +204,7 @@ pub(crate) async fn fetch_description(url: Url) -> Result<Description, Error> {
         .header("host", url.authority())
         .body(Body::empty())
         .map_err(|_| Error::Invalid)?;
-    let xml = read(&client(), request).await?;
+    let xml = read(&client(), request, DEFAULT_TIMEOUT).await?;
     description(&xml, url, ip)
 }
 
@@ -347,12 +350,19 @@ impl Info {
         }
     }
     pub(crate) fn external_source(&self) -> Option<String> {
-        if self.spotify_active {
+        if let Some(name) = input_name(&self.medium).or_else(|| input_name(&self.track_source)) {
+            return Some(name.to_owned());
+        }
+        // LinkPlay keeps SpotifyActive=1 after a DLNA source takes back
+        // control (PlayMedium becomes THIRD-DLNA while Spotify Connect stays
+        // attached). Only fall back to it when PlayMedium is absent or the
+        // active URI is still Spotify's.
+        if self.spotify_active
+            && (self.medium.trim().is_empty() || self.uri.trim_start().starts_with("spotify:"))
+        {
             return Some("Spotify".into());
         }
-        input_name(&self.medium)
-            .or_else(|| input_name(&self.track_source))
-            .map(str::to_owned)
+        None
     }
 }
 
@@ -436,6 +446,17 @@ impl Upnp {
         action: &str,
         args: &[(&str, &str)],
     ) -> Result<Fields, Error> {
+        self.action_with_timeout(service, action, args, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    async fn action_with_timeout(
+        &self,
+        service: &str,
+        action: &str,
+        args: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Fields, Error> {
         use std::fmt::Write;
         let url = if service == AV {
             &self.device.av_transport_url
@@ -456,6 +477,7 @@ impl Upnp {
                 .header("SOAPAction", format!("\"{service}#{action}\""))
                 .body(Body::from(body))
                 .map_err(|_| Error::Invalid)?,
+            timeout,
         )
         .await?;
         let doc = Document::parse(&xml).map_err(|_| Error::Invalid)?;
@@ -489,7 +511,10 @@ impl Upnp {
         } else {
             ("SetAVTransportURI", "CurrentURI", "CurrentURIMetaData")
         };
-        self.action(AV, action, &[(url, uri), (meta, metadata)])
+        // Switching away from an active external source such as AirPlay can
+        // take several seconds before SetAVTransportURI answers.
+        let timeout = if next { DEFAULT_TIMEOUT } else { LOAD_TIMEOUT };
+        self.action_with_timeout(AV, action, &[(url, uri), (meta, metadata)], timeout)
             .await
             .map(drop)
     }

@@ -279,7 +279,7 @@ async fn mdns(source: mpsc::Sender<Candidate>) {
             return;
         }
     };
-    let events = match daemon.0.browse("_linkplay._tcp.local.") {
+    let mut events = match daemon.0.browse("_linkplay._tcp.local.") {
         Ok(events) => events,
         Err(error) => {
             tracing::warn!(%error, "could not browse LinkPlay services");
@@ -289,9 +289,27 @@ async fn mdns(source: mpsc::Sender<Candidate>) {
     let mut resolved = MdnsServices::default();
     let mut refresh = tokio::time::interval(PROBE_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut empty_ticks = 0u32;
     loop {
         let candidates = tokio::select! {
-            _ = refresh.tick() => resolved.candidates(),
+            _ = refresh.tick() => {
+                let candidates = resolved.candidates();
+                if candidates.is_empty() {
+                    empty_ticks = empty_ticks.saturating_add(1);
+                    // Restart the browse a few times while nothing has answered yet so
+                    // delayed permission prompts (such as macOS Local Network privacy)
+                    // recover promptly without defeating mdns-sd's backoff forever on
+                    // networks with no LinkPlay devices.
+                    if matches!(empty_ticks, 3 | 6 | 12 | 30)
+                        && let Ok(fresh) = daemon.0.browse("_linkplay._tcp.local.")
+                    {
+                        events = fresh;
+                    }
+                } else {
+                    empty_ticks = 0;
+                }
+                candidates
+            }
             event = events.recv_async() => match event {
                 Ok(ServiceEvent::ServiceResolved(service)) => {
                     let port = service.get_port();
@@ -448,6 +466,7 @@ mod tests {
         let mut reg = Registry::default();
         let known = watch::channel(Devices::new()).0;
         let now = Instant::now();
+        mock.set("PlayMedium", "SPOTIFY");
         mock.set("SpotifyActive", "1");
         reg.observe(&mock.url, probe(&candidate, &known).await, now, 25);
         assert!(reg.devices[&id].fixed_volume);

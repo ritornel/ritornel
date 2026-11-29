@@ -45,7 +45,7 @@ impl Default for Timing {
             control_settle: Duration::from_secs(4),
             carry_settle: Duration::from_millis(2500),
             startup: Duration::from_secs(5),
-            seek_settle: Duration::from_millis(1500),
+            seek_settle: Duration::from_secs(3),
         }
     }
 }
@@ -212,6 +212,7 @@ impl UpnpRenderer {
             position: start,
             meta: meta.clone(),
             began: false,
+            priming: !next,
             frames: 0,
             sampled: None,
         };
@@ -292,11 +293,19 @@ impl Renderer for UpnpRenderer {
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
+        let external_active = self.device()?.external_source.is_some();
         let (track, format, action) = self.prepare(path, facts, meta, span, start_ms, false)?;
         let mut s = lock(&self.shared);
+        // Stop an active external source (such as Spotify Connect) before
+        // loading our URI so firmware does not mix both audio streams at once.
+        let taken = std::mem::take(&mut s.was_taken_over);
+        let stop_first = external_active || taken;
         s.reset();
         s.endpoint = track.endpoint;
         s.current = Some(track);
+        if stop_first {
+            self.send(&mut s, Action::Stop);
+        }
         self.send(&mut s, action);
         Ok(format)
     }
@@ -396,6 +405,7 @@ impl Renderer for UpnpRenderer {
         track.sampled = None;
         let seek_now = !restarting && (track.began || seek_in_flight);
         track.began = false;
+        track.priming = true;
         if restarting {
             s.restart_at = Some(ms);
         }
@@ -404,6 +414,7 @@ impl Renderer for UpnpRenderer {
         s.carry = None;
         if seek_now {
             s.seek_sent = true;
+            s.seek_from_rel = s.last_rel;
             self.send(&mut s, Action::Seek { ms, clear_next });
         } else if clear_next {
             self.send(&mut s, clear_uri());

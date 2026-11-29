@@ -202,6 +202,7 @@ async fn queued_uri_is_live_for_prefetch_and_changes_spans_before_its_clock_rese
     r.poll(59000).await;
     r.mock.set("TrackURI", &next);
     r.poll(1000).await;
+    assert!(!r.output.progress().waiting);
     assert!(!r.output.cancel_next());
     assert!(matches!(
         r.output.drain().as_slice(),
@@ -244,7 +245,7 @@ async fn queued_uri_is_live_for_prefetch_and_changes_spans_before_its_clock_rese
 async fn takeover_releases_both_tracks_without_stopping_the_new_source() {
     for (key, value, source) in [
         ("PlayMedium", "Airplay", Some("AirPlay")),
-        ("SpotifyActive", "1", Some("Spotify")),
+        ("PlayMedium", "SPOTIFY", Some("Spotify")),
         ("TrackURI", "http://127.0.0.1/other", None),
         ("CurrentTransportState", "STOPPED", None),
         ("CurrentTransportState", "NO_MEDIA_PRESENT", None),
@@ -1021,4 +1022,194 @@ async fn an_offline_volume_request_is_reconciled_when_the_endpoint_returns() {
         assert_eq!(r.output.drain(), real);
         assert!(r.calls("SetVolume", "DesiredVolume").is_empty());
     }
+}
+
+#[tokio::test]
+async fn sticky_spotify_active_does_not_block_dlna_or_mask_airplay() {
+    let mut r = Rig::new(false).await;
+    r.mock.set("PlayMedium", "THIRD-DLNA");
+    r.mock.set("SpotifyActive", "1");
+    r.load(0).await;
+    r.playing().await;
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_none());
+    assert_eq!(r.output.progress().frames, 1000);
+
+    // When AirPlay actually takes over while SpotifyActive is still set,
+    // PlayMedium wins and reports AirPlay rather than Spotify.
+    r.mock.set("PlayMedium", "AIRPLAY");
+    r.mock.set("TrackURI", "wiimu_airplay");
+    r.poll(1000).await;
+    let lost = r.output.lost().unwrap();
+    assert_eq!(lost.fault.unwrap().source.as_deref(), Some("AirPlay"));
+
+    // Without PlayMedium, SpotifyActive still identifies Spotify.
+    let info = upnp::Info {
+        spotify_active: true,
+        ..Default::default()
+    };
+    assert_eq!(info.external_source().as_deref(), Some("Spotify"));
+    let spotify_uri = upnp::Info {
+        medium: "NONE".into(),
+        uri: "spotify:track:123".into(),
+        spotify_active: true,
+        ..Default::default()
+    };
+    assert_eq!(spotify_uri.external_source().as_deref(), Some("Spotify"));
+}
+
+#[tokio::test]
+async fn progress_waits_through_startup_priming_and_slow_seek_and_handles_jitter() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    assert!(r.output.progress().waiting);
+
+    // WiiM can report PLAYING at RelTime 00:00:00 while priming its buffer.
+    r.playing().await;
+    assert!(r.output.progress().waiting);
+    r.poll(1000).await;
+    assert!(r.output.progress().waiting);
+
+    // Once RelTime advances to 00:00:01, waiting clears.
+    r.mock.set("RelTime", "00:00:01");
+    r.poll(1000).await;
+    let p = r.output.progress();
+    assert!(!p.waiting);
+    assert_eq!(p.frames, 1000);
+
+    // Whole-second boundary jitter (same RelTime across 1 s, then +2 s on the
+    // next poll) credits both seconds without falling behind.
+    r.poll(1000).await;
+    assert_eq!(r.output.progress().frames, 1000);
+    r.mock.set("RelTime", "00:00:03");
+    r.poll(1000).await;
+    assert_eq!(r.output.progress().frames, 3000);
+
+    // A slow seek holds waiting and tolerates stale RelTime up to 3 s,
+    // settling early as soon as RelTime reaches the target.
+    r.output.seek(1, 30000, 3).unwrap();
+    r.flush().await;
+    r.clock = Instant::now();
+    assert!(r.output.progress().waiting);
+    r.mock.set("RelTime", "00:00:03");
+    r.poll(2000).await;
+    assert!(r.output.progress().waiting);
+    assert!(
+        !r.output
+            .drain()
+            .iter()
+            .any(|e| matches!(e, Event::RemoteSeek { .. }))
+    );
+    r.mock.set("RelTime", "00:00:31");
+    r.poll(500).await;
+    assert!(!r.output.progress().waiting);
+    assert_eq!(r.output.progress().frames, 1000);
+
+    // A backward seek with RelTime frozen at the old position does not settle early.
+    r.mock.set("RelTime", "00:00:40");
+    r.poll(9000).await;
+    r.output.drain();
+    r.output.seek(3, 37000, 4).unwrap();
+    r.flush().await;
+    r.clock = Instant::now();
+    r.poll(2000).await;
+    assert!(r.output.progress().waiting);
+    assert!(
+        !r.output
+            .drain()
+            .iter()
+            .any(|e| matches!(e, Event::RemoteSeek { .. }))
+    );
+    r.mock.set("RelTime", "00:00:37");
+    r.poll(500).await;
+    assert!(r.output.progress().waiting);
+    r.mock.set("RelTime", "00:00:38");
+    r.poll(1000).await;
+    assert!(!r.output.progress().waiting);
+
+    // Advancing to a prepared track never re-enters waiting.
+    let next = r.queue().await;
+    r.mock.set("TrackURI", &next);
+    r.poll(1000).await;
+    assert!(!r.output.progress().waiting);
+    assert_eq!(r.output.progress().span, 2);
+}
+
+#[tokio::test]
+async fn taking_over_an_external_source_stops_it_before_loading() {
+    // 1. Device already reported an external source via discovery.
+    let mut r = Rig::new(false).await;
+    r.devices.send_modify(|map| {
+        map.get_mut(&r.output.id).unwrap().external_source = Some("Spotify".into());
+    });
+    r.load(0).await;
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(calls, ["Stop", "SetAVTransportURI", "Play"]);
+
+    // 2. Normal track switch while Ritornel owns the device sends no Stop.
+    r.devices.send_modify(|map| {
+        map.get_mut(&r.output.id).unwrap().external_source = None;
+    });
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.load(0).await;
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(calls, ["SetAVTransportURI", "Play"]);
+
+    // 3. After a TakenOver fault, load stops the competing source even when
+    // discovery also reported external_source, and clears the flag so a
+    // subsequent normal switch sends no Stop.
+    r.playing().await;
+    r.mock.set("PlayMedium", "SPOTIFY");
+    r.poll(1000).await;
+    assert!(r.output.lost().is_some());
+    r.output.unload();
+    r.flush().await;
+    r.devices.send_modify(|map| {
+        map.get_mut(&r.output.id).unwrap().external_source = Some("Spotify".into());
+    });
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.load(0).await;
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(calls, ["Stop", "SetAVTransportURI", "Play"]);
+
+    r.devices.send_modify(|map| {
+        map.get_mut(&r.output.id).unwrap().external_source = None;
+    });
+    r.mock.firmware.lock().unwrap().calls.clear();
+    r.load(0).await;
+    let calls: Vec<_> = r
+        .mock
+        .firmware
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .map(|(action, _)| action.clone())
+        .collect();
+    assert_eq!(calls, ["SetAVTransportURI", "Play"]);
 }

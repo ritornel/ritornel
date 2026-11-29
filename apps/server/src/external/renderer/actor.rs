@@ -100,10 +100,20 @@ impl Actor {
         match &command.action {
             Action::Play => {
                 s.activated = true;
+                if result.is_ok() && s.transport.value == Some(true) {
+                    let until = Instant::now() + s.timing.control_settle;
+                    s.transport.command(true, until);
+                }
                 if s.transport.value != Some(false)
                     && (s.restart_at.is_some() || s.current.as_ref().is_some_and(|t| !t.began))
                 {
                     s.loading.get_or_insert_with(Instant::now);
+                }
+            }
+            Action::Pause => {
+                if result.is_ok() && s.transport.value == Some(false) {
+                    let until = Instant::now() + s.timing.control_settle;
+                    s.transport.command(false, until);
                 }
             }
             Action::Seek { .. } => {
@@ -214,9 +224,16 @@ impl Actor {
             let mut s = lock(&self.shared);
             if s.serial == self.serial {
                 match result {
-                    Ok(()) => s.settling = Some(now() + s.timing.seek_settle),
+                    Ok(()) => {
+                        let at = now();
+                        s.settling = Some(at + s.timing.seek_settle);
+                        if let Some(track) = &mut s.current {
+                            track.sampled = Some(at);
+                        }
+                    }
                     Err(error) => {
                         s.settling = None;
+                        s.seek_from_rel = None;
                         tracing::debug!(%error, "renderer declined the initial seek");
                     }
                 }
