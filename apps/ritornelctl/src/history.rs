@@ -29,8 +29,8 @@ use crate::server;
 fn when(play: &Play) -> String {
     let (Some(date), Some(at)) = (&play.local_date, play.at) else {
         return match play.at {
-            Some(_) => "(no local date)   ".to_owned(),
-            None => "(undated)         ".to_owned(),
+            Some(_) => "(no local date) ".to_owned(),
+            None => "(undated)       ".to_owned(),
         };
     };
     let offset_ms = i64::from(play.utc_offset_minutes.unwrap_or(0)) * 60_000;
@@ -62,11 +62,12 @@ fn render_play(play: &Play) -> String {
     };
     let heard = match play.ms_played {
         Some(ms) => format!("{:>5} of {:<5}", clock(ms), length),
+        // Neither a scrobble nor a player's log says how long was heard.
         None => {
             let label = match play.clock_basis.as_str() {
                 "source_utc" => "scrobbled",
-                // An undated device log has no clock basis.
-                "device_wall" | "device_offset" | "none" => "on device",
+                // An undated play from a player's log has no clock.
+                "device_wall" | "device_offset" | "none" => "on a player",
                 _ => "unknown",
             };
             format!("{label:<14}")
@@ -643,35 +644,33 @@ mod tests {
 
     #[test]
     fn history_shows_time_heard_or_the_source_of_the_play() {
-        for (basis, at, ms_played, duration, heard) in [
+        let dated = (Some(0), Some("1970-01-01"), "1970-01-01 00:00");
+        let no_local_date = (Some(0), None, "(no local date) ");
+        let undated = (None, None, "(undated)       ");
+        for (basis, (at, date, when), ms_played, duration, heard) in [
             (
                 "hub_age",
-                Some(0),
+                dated,
                 Some(65_000),
                 Some(90_000),
                 " 1:05 of 1:30 ",
             ),
-            ("source_utc", Some(0), None, None, "scrobbled     "),
-            ("source_utc", Some(0), Some(65_000), None, " 1:05 of ?    "),
-            ("device_wall", Some(0), None, Some(90_000), "on device     "),
-            (
-                "device_offset",
-                Some(0),
-                None,
-                Some(90_000),
-                "on device     ",
-            ),
-            ("none", None, None, None, "on device     "),
+            ("source_utc", no_local_date, None, None, "scrobbled     "),
+            ("source_utc", dated, Some(65_000), None, " 1:05 of ?    "),
+            ("device_wall", dated, None, Some(90_000), "on a player   "),
+            ("device_offset", dated, None, Some(90_000), "on a player   "),
+            ("none", undated, None, None, "on a player   "),
         ] {
             let play: Play = serde_json::from_value(json!({
-                "playId": Id::from_bytes([1; 16]), "at": at, "clockBasis": basis,
+                "playId": Id::from_bytes([1; 16]), "at": at, "localDate": date, "clockBasis": basis,
                 "track": {"title": "Test track"}, "msPlayed": ms_played,
                 "durationMs": duration, "outcome": "listened", "counts": true,
                 "excluded": false, "listens": [],
             }))
             .unwrap();
-            assert!(
-                render_play(&play).ends_with(&format!("counts   {heard}  Test track\n")),
+            assert_eq!(
+                render_play(&play),
+                format!("{when}  listened counts   {heard}  Test track\n"),
                 "{basis}"
             );
         }
