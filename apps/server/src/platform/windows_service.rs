@@ -29,7 +29,6 @@ use ritornel_windows::window::{self, Window};
 
 use super::service::{installed, prepare};
 use super::windows::plain_path as plain;
-use super::{close_to_others, create_owner_only};
 use crate::data_dir::{self, DataDir};
 use crate::error::io_error;
 use crate::{Env, Error};
@@ -445,21 +444,19 @@ enum Heard {
 /// Runs `serve --owned` on `data_dir` until it stops cleanly or this is
 /// asked to stop, starting it again ten seconds after each exit that was
 /// not clean. What it says, and what the server writes to its standard
-/// output and error, go to `service.log` beside the server's own log, which
-/// only the OS user may read. Its window opens once all that is ready, so
-/// that `install` knows it started.
+/// output and error, go to `service.log` beside the server's own log,
+/// inheriting access from the data directory. Its window opens once all
+/// that is ready, so that `install` knows it started.
 pub(crate) fn run_service(data_dir: &Path, env: Env<'_>) -> Result<(), Error> {
-    let dir = DataDir::prepare(data_dir::resolve(Some(data_dir), env)?)?;
+    let dir = DataDir::prepare_logs(data_dir::resolve(Some(data_dir), env)?)?;
     let program = std::env::current_exe()
         .map_err(|error| Error::Service(format!("cannot find this program: {error}")))?;
     let log_path = dir.logs().join("service.log");
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    create_owner_only(&mut options);
-    let log = options
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
         .open(&log_path)
         .map_err(io_error("open", &log_path))?;
-    close_to_others(&log_path).map_err(io_error("close", &log_path))?;
     let mut notes = log.try_clone().map_err(io_error("open", &log_path))?;
     let (heard, hearing) = mpsc::channel();
     let window = Window::open(SUPERVISOR, {

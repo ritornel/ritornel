@@ -309,8 +309,6 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
             }
-            #[cfg(windows)]
-            assert!(ritornel_windows::private::path_is_private(&path)?);
             let text = fs::read_to_string(path)?;
             for line in text.lines() {
                 records.push(serde_json::from_str::<Value>(line)?);

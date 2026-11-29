@@ -49,6 +49,16 @@ fn serve(data_dir: &Path, extra: &[&str]) -> Command {
     command
 }
 
+/// `ritornel-server credential rotate` on `data_dir`.
+fn rotate(data_dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
+    command
+        .args(["credential", "rotate", "--data-dir"])
+        .arg(data_dir)
+        .env_remove("RITORNEL_DATA_DIR");
+    command
+}
+
 /// Runs a command that should end by itself, and returns how it ended and
 /// what it printed. It is killed, and the test fails, if it has not ended
 /// within [`WAIT`].
@@ -227,20 +237,7 @@ const TERM_REASON: &str = if cfg!(windows) {
     "SIGTERM"
 };
 
-/// Whether only the owner can open a file or directory: the modes `0600`
-/// and `0700` on Unix, and an access list that names the owner alone on
-/// Windows.
-fn private(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o077 == 0
-    }
-    #[cfg(windows)]
-    {
-        ritornel_windows::private::path_is_private(path).unwrap()
-    }
-}
+mod platform;
 
 fn credential(data_dir: &Path) -> String {
     std::fs::read_to_string(data_dir.join("credential")).unwrap()
@@ -326,9 +323,9 @@ fn a_restart_keeps_the_identity_and_the_credential() {
 
     let token = credential(&data_dir);
     assert_eq!(token.trim().len(), 64);
-    assert!(private(&data_dir.join("credential")));
-    assert!(private(&data_dir));
-    assert!(private(&data_dir.join("server.db")));
+    platform::assert_private_mode(&data_dir.join("credential"));
+    platform::assert_private_mode(&data_dir);
+    platform::assert_private_mode(&data_dir.join("server.db"));
     assert!(accepts(&data_dir, &token));
 
     let second = Server::start(&data_dir, &[]);
@@ -406,7 +403,7 @@ fn a_lost_credential_file_is_replaced_at_the_next_start() {
 
     let replacement = credential(&data_dir);
     assert_ne!(replacement, lost);
-    assert!(private(&data_dir.join("credential")));
+    platform::assert_private_mode(&data_dir.join("credential"));
     assert!(accepts(&data_dir, &replacement));
     assert!(!accepts(&data_dir, &lost));
     let lines = log_lines(&data_dir);
@@ -418,6 +415,41 @@ fn a_lost_credential_file_is_replaced_at_the_next_start() {
                 .starts_with("the credential file was missing")),
         "{lines:?}"
     );
+}
+
+#[test]
+fn credential_rotate_replaces_a_stopped_servers_credential_and_refuses_a_running_one() {
+    let scratch = scratch();
+    let data_dir = scratch.data_dir();
+    let first = Server::start(&data_dir, &[]);
+    let server_id = first.server_id.clone();
+    let original = credential(&data_dir);
+
+    // Refused with exit code 3 while the server holds the directory lock.
+    let while_running = run(rotate(&data_dir));
+    assert_eq!(while_running.code, Some(3), "{while_running:?}");
+    assert_eq!(credential(&data_dir), original);
+
+    first.stop(&data_dir);
+
+    let rotated = run(rotate(&data_dir));
+    assert_eq!(rotated.code, Some(0), "{rotated:?}");
+    assert_eq!(rotated.stdout, "Rotated the local credential.\n");
+    assert_eq!(rotated.stderr, "");
+    assert!(!data_dir.join("server.db-wal").exists());
+
+    let fresh = credential(&data_dir);
+    assert_eq!(fresh.trim().len(), 64);
+    assert_ne!(fresh, original);
+    platform::assert_private_mode(&data_dir.join("credential"));
+    assert!(accepts(&data_dir, &fresh));
+    assert!(!accepts(&data_dir, &original));
+
+    // Next start keeps the server identity and the rotated credential.
+    let second = Server::start(&data_dir, &[]);
+    assert_eq!(second.server_id, server_id);
+    second.stop(&data_dir);
+    assert_eq!(credential(&data_dir), fresh);
 }
 
 #[test]

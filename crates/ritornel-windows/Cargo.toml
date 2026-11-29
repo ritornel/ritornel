@@ -1,6 +1,6 @@
 [package]
 name = "ritornel-windows"
-description = "What Ritornel asks of Windows that the standard library cannot: a lock on one byte, owner-only access, a file's identity, opening and listing relative to an open folder, a rename written through to the disk, a clock that counts through sleep, the machine's name as it was set, a hidden window, and the system's media transport controls."
+description = "What Ritornel asks of Windows that the standard library cannot: a lock on one byte, a file's identity, opening and listing relative to an open folder, a rename written through to the disk, a clock that counts through sleep, the machine's name as it was set, a hidden window, and the system's media transport controls."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

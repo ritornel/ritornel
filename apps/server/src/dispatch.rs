@@ -2515,7 +2515,7 @@ mod tests {
 
         // The library is a file only the OS user can read.
         let library_db = scratch.path().join("data/library.db");
-        assert!(crate::platform::path_is_private(&library_db));
+        crate::platform::assert_private_mode(&library_db);
     }
 
     #[test]

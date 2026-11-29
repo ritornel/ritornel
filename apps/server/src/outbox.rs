@@ -7,15 +7,13 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::{Args, Subcommand};
+use ritornel_engine::Id;
 use ritornel_engine::playback::{OutboxListen, OutboxSelection};
-use ritornel_engine::{Clock, Entropy, Id, OsEntropy, ServerStore, SystemClock};
 use serde::Serialize;
 
-use crate::data_dir::{self, HeldDir};
-use crate::error::io_error;
+use crate::data_dir::open_existing;
 use crate::{Env, Error};
 
 /// The arguments of `ritornel-server outbox`.
@@ -133,25 +131,6 @@ fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
         ids.push(id);
     }
     Ok(OutboxSelection::Ids(ids))
-}
-
-fn open_existing(
-    data_dir: Option<&std::path::Path>,
-    env: Env<'_>,
-) -> Result<(HeldDir, ServerStore), Error> {
-    let resolved = data_dir::resolve(data_dir, env)?;
-    let held = HeldDir::take_existing(resolved)?;
-    let db = held.dir().server_db();
-    if !db.is_file() {
-        return Err(io_error("open", &db)(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no server.db in data directory",
-        )));
-    }
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let entropy: Arc<dyn Entropy> = Arc::new(OsEntropy);
-    let store = ServerStore::open_existing(&db, clock, entropy)?;
-    Ok((held, store))
 }
 
 fn listed_row(item: &OutboxListen) -> ListedRow<'_> {

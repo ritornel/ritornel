@@ -1,13 +1,50 @@
 //! Unix: a file's owner alone may read it when its mode says so.
 
-#[cfg(test)]
 use std::path::Path;
 
-/// Whether only the file's owner may read or write it: no permission bit
-/// for the group or others.
-pub(crate) fn private(meta: &std::fs::Metadata) -> bool {
+/// Refuses a credentials file that is not a regular file or whose Unix mode
+/// grants group or other access, printing a single-line error with a `chmod 600`
+/// fix.
+pub(crate) fn check_private(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o077 == 0
+    if !meta.is_file() {
+        return Err(format!("{} must be a regular file", safe_path(path)));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        let argument = shell_path(path);
+        return Err(format!(
+            "{} can be read by other users; run: chmod 600 {argument}",
+            safe_path(path)
+        ));
+    }
+    Ok(())
+}
+
+fn safe_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .flat_map(|ch| {
+            if ch.is_control() {
+                ch.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![ch]
+            }
+        })
+        .collect()
+}
+
+fn shell_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(text) = path.to_str().filter(|s| !s.chars().any(char::is_control)) {
+        return format!("'{}'", text.replace('\'', "'\\''"));
+    }
+    let octal: String = path
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("\\{b:03o}"))
+        .collect();
+    format!("\"$(printf '{octal}')\"")
 }
 
 /// Makes the file at `path` one only its owner may read: mode `0600`.
@@ -36,11 +73,13 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let refused = ApiCredentials::find(none, &dir).unwrap_err();
+        assert_eq!(refused.lines().count(), 1, "{refused}");
         assert!(refused.contains("chmod 600"), "{refused}");
         assert!(!refused.contains("SENTINEL"), "{refused}");
         // The permissions error must precede any attempt to decode these bytes.
         std::fs::write(&path, [0xff]).unwrap();
         let refused = ApiCredentials::find(none, &dir).unwrap_err();
+        assert_eq!(refused.lines().count(), 1, "{refused}");
         assert!(refused.contains("chmod 600"), "{refused}");
         std::fs::write(&path, "SCROBL_API_KEY=test\nSCROBL_API_SECRET=test").unwrap();
         super::close_to_others(&path);

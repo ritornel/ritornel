@@ -20,7 +20,7 @@ pub(crate) fn prepare(data_dir: Option<&Path>, env: Env<'_>) -> Result<(DataDir,
     for path in [&root, &program] {
         check_path(path)?;
     }
-    Ok((DataDir::prepare(root)?, program))
+    Ok((DataDir::prepare_logs(root)?, program))
 }
 
 // These paths are written as text in a service definition.
