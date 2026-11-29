@@ -28,6 +28,7 @@ mod library;
 mod link;
 mod logs;
 mod playback;
+mod players;
 mod scan;
 mod server;
 mod settings;

@@ -20,13 +20,14 @@ use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{PlaybackMove, PlayersListCall};
 use ritornel_contract::{
-    Id, NoParams, PlaybackMoveParams, PlaybackState, PlaybackStatus, PlayerInfo, Topic,
+    Id, NoParams, OutputProblem, OutputProblemReason, PlaybackMoveParams, PlaybackState,
+    PlaybackStatus, PlayerInfo, PlayerKind, Topic,
 };
 
 use crate::link::{Link, LinkEvent};
 use crate::net::Net;
 use crate::player::Player;
-use crate::settings::words::{Clock, when};
+use crate::settings::words::{Clock, capital, when};
 
 /// How far ⌥↑ and ⌥↓ move the volume.
 pub(crate) const VOLUME_STEP: f64 = 0.05;
@@ -82,8 +83,8 @@ pub(crate) enum Look {
     /// slider led by a volume icon under `always`.
     Here { icon: bool, slider: Option<f64> },
     /// Another place, lit: its name, and its volume under it unless the
-    /// control is `never` or its volume is not known yet. In trouble, what
-    /// is wrong, and the slider stops answering.
+    /// control is `never`, its volume cannot be set or is not known yet. In
+    /// trouble, what is wrong, and the slider stops answering.
     There {
         name: String,
         slider: Option<f64>,
@@ -108,42 +109,102 @@ impl Look {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Trouble {
     /// It cannot be reached, since then (Unix milliseconds).
-    Away { since_ms: i64 },
+    Away { since_ms: i64, kind: PlayerKind },
     /// Its output stopped working, since then, in the system's words.
     Output { since_ms: i64, detail: String },
+    /// Something else plays on it, since then: what, where it is named.
+    TakenOver {
+        since_ms: i64,
+        source: Option<String>,
+    },
+    /// It does not answer the hub, or cannot fetch audio from it, since
+    /// then, in the hub's words.
+    Unreachable { since_ms: i64, detail: String },
 }
 
 impl Trouble {
-    /// The two lines under the title, short, since the widget names the
-    /// place.
-    pub(crate) fn lines(&self, clock: &Clock) -> (String, String) {
-        match self {
-            Self::Away { since_ms } => (
-                format!("Out of reach since {}", since(*since_ms, clock)),
-                "It plays on by itself".to_owned(),
-            ),
-            Self::Output { since_ms, .. } => (
-                format!("Speakers not working since {}", since(*since_ms, clock)),
-                "Check they’re on, then press Play".to_owned(),
-            ),
+    /// What a problem with a place's output comes to.
+    fn of(problem: &OutputProblem) -> Self {
+        let since_ms = problem.since;
+        match problem.reason {
+            Some(OutputProblemReason::TakenOver) => Self::TakenOver {
+                since_ms,
+                source: said(problem.source.as_deref()).map(str::to_owned),
+            },
+            Some(OutputProblemReason::Unreachable) => Self::Unreachable {
+                since_ms,
+                detail: problem.detail.clone(),
+            },
+            Some(OutputProblemReason::Lost) | None => Self::Output {
+                since_ms,
+                detail: problem.detail.clone(),
+            },
         }
     }
 
-    /// Its colour: a place out of reach waits on it coming back, and one
-    /// whose output failed has gone wrong.
+    /// What is wrong and since when, as a line.
+    fn what(&self, clock: &Clock) -> String {
+        match self {
+            Self::Away { since_ms, .. } => {
+                format!("Out of reach since {}", since(*since_ms, clock))
+            }
+            Self::Output { since_ms, .. } => {
+                format!("Speakers not working since {}", since(*since_ms, clock))
+            }
+            Self::TakenOver { since_ms, source } => {
+                let at = when(*since_ms, clock);
+                let at = at.strip_prefix("today ").unwrap_or(&at);
+                match source {
+                    Some(source) => format!("Switched to {source} {at}"),
+                    None => format!("Taken over {at}"),
+                }
+            }
+            Self::Unreachable { since_ms, .. } => {
+                format!("Unreachable since {}", since(*since_ms, clock))
+            }
+        }
+    }
+
+    /// The two lines under the title, short, since the widget names the
+    /// place.
+    pub(crate) fn lines(&self, clock: &Clock) -> (String, String) {
+        let then = match self {
+            Self::Away {
+                kind: PlayerKind::Server,
+                ..
+            } => "It plays on by itself".to_owned(),
+            Self::Away {
+                kind: PlayerKind::External,
+                ..
+            } => "Check it’s on and connected".to_owned(),
+            Self::Output { .. } => "Check they’re on, then press Play".to_owned(),
+            Self::TakenOver { .. } => "Press Play to resume".to_owned(),
+            Self::Unreachable { detail, .. } => match said(Some(detail)) {
+                Some(detail) => capital(detail),
+                None => "Check the network, then press Play".to_owned(),
+            },
+        };
+        (self.what(clock), then)
+    }
+
+    /// Its colour: a place out of reach waits on it coming back and one
+    /// taken over on being taken back, and one whose output failed or
+    /// cannot be reached has gone wrong.
     pub(crate) fn status(&self) -> crate::theme::Status {
         match self {
-            Self::Away { .. } => crate::theme::Status::Need,
-            Self::Output { .. } => crate::theme::Status::Fail,
+            Self::Away { .. } | Self::TakenOver { .. } => crate::theme::Status::Need,
+            Self::Output { .. } | Self::Unreachable { .. } => crate::theme::Status::Fail,
         }
     }
 
     /// Its mark: a ring while the place is out of reach, since it comes and
-    /// goes, and a dot while it is there with its output failed.
+    /// goes, and a dot while it is there with something wrong.
     pub(crate) fn mark(&self) -> crate::marks::Mark {
         match self {
             Self::Away { .. } => crate::marks::Mark::away(self.status()),
-            Self::Output { .. } => crate::marks::Mark::here(self.status()),
+            Self::Output { .. } | Self::TakenOver { .. } | Self::Unreachable { .. } => {
+                crate::marks::Mark::here(self.status())
+            }
         }
     }
 
@@ -151,23 +212,31 @@ impl Trouble {
     /// system's own words for it.
     pub(crate) fn sentence(&self, clock: &Clock) -> String {
         match self {
-            Self::Away { since_ms } => format!(
-                "Out of reach since {}. It plays on by itself.",
-                since(*since_ms, clock)
-            ),
-            Self::Output { since_ms, detail } => {
-                let detail = detail.trim();
-                if detail.is_empty() {
-                    format!("Speakers not working since {}.", since(*since_ms, clock))
-                } else {
-                    format!(
-                        "Speakers not working since {}: {detail}.",
-                        since(*since_ms, clock)
-                    )
+            Self::Away { .. } | Self::TakenOver { .. } => {
+                let (what, then) = self.lines(clock);
+                format!("{what}. {then}.")
+            }
+            Self::Output { detail, .. } | Self::Unreachable { detail, .. } => {
+                let what = self.what(clock);
+                match said(Some(detail)) {
+                    Some(detail) => format!("{what}: {detail}."),
+                    None => format!("{what}."),
                 }
             }
         }
     }
+}
+
+/// What a device or its server said, if that is anything.
+fn said(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// What a place that can be reached plays instead of Ritornel's music.
+fn in_use_by(row: &PlayerInfo) -> Option<&str> {
+    (row.kind == PlayerKind::External && row.reachable && !plays(row))
+        .then(|| said(row.external_source.as_deref()))
+        .flatten()
 }
 
 /// Since when, as a person reads it: a time today, or a day and a time.
@@ -184,6 +253,7 @@ pub(crate) fn trouble(row: &PlayerInfo, state: Option<&PlaybackState>) -> Option
     if !row.reachable {
         return Some(Trouble::Away {
             since_ms: row.since_ms,
+            kind: row.kind,
         });
     }
     let problem = state
@@ -193,10 +263,7 @@ pub(crate) fn trouble(row: &PlayerInfo, state: Option<&PlaybackState>) -> Option
                 .as_ref()
                 .and_then(|output| output.problem.as_ref())
         })?;
-    Some(Trouble::Output {
-        since_ms: problem.since,
-        detail: problem.detail.clone(),
-    })
+    Some(Trouble::of(problem))
 }
 
 /// What the widget shows. `places` is empty where the server lists none;
@@ -212,7 +279,7 @@ pub(crate) fn look(
     match chosen {
         Some(row) => Look::There {
             name: row.name.clone(),
-            slider: volume.filter(|_| control != VolumeControl::Never),
+            slider: volume.filter(|_| control != VolumeControl::Never && !row.fixed_volume),
             trouble: trouble(row, state),
         },
         None => {
@@ -265,12 +332,15 @@ pub(crate) fn line(row: &PlayerInfo, clock: &Clock) -> String {
     if !row.reachable {
         return format!("Away since {}", since(row.since_ms, clock));
     }
-    if let Some(problem) = row
-        .output
-        .as_ref()
-        .and_then(|output| output.problem.as_ref())
+    let trouble = trouble(row, None);
+    // What took it over says more while it still plays there.
+    if let Some(source) = in_use_by(row)
+        && matches!(trouble, None | Some(Trouble::TakenOver { .. }))
     {
-        return format!("Speakers not working since {}", since(problem.since, clock));
+        return format!("In use by {source}");
+    }
+    if let Some(trouble) = trouble {
+        return trouble.what(clock);
     }
     let titled = |what: &str| match row.title.as_deref() {
         Some(title) if !title.is_empty() => format!("{what} · {title}"),
@@ -530,6 +600,11 @@ impl Places {
             .or_else(|| self.local().map(|row| row.player_id))
     }
 
+    /// Whether the volume of the place played on cannot be set.
+    pub(crate) fn fixed_volume(&self, cx: &gpui::App) -> bool {
+        self.chosen(cx).is_some_and(|row| row.fixed_volume)
+    }
+
     /// What the widget shows now.
     pub(crate) fn look(&self, cx: &gpui::App) -> Look {
         // Through a move the place left's level stays shown, so the widget
@@ -664,7 +739,7 @@ impl Places {
         let away = self
             .chosen(cx)
             .filter(|row| !row.reachable)
-            .map(|row| (row.player_id, row.since_ms, row.name.clone()));
+            .map(|row| (row.player_id, row.since_ms, row.name.clone(), row.kind));
         let out = away.is_some();
         self.player.update(cx, |player, cx| {
             if player.out_of_reach != out {
@@ -677,13 +752,21 @@ impl Places {
             }
         });
         match away {
-            Some((id, since_ms, name)) if self.away_said != Some((id, since_ms)) => {
+            Some((id, since_ms, name, kind)) if self.away_said != Some((id, since_ms)) => {
                 let now = crate::away::now_ms();
                 let left = crate::away::QUIET_MS - now.saturating_sub(since_ms);
                 if left <= 0 {
                     self.away_said = Some((id, since_ms));
                     self.away_check = None;
-                    self.say(format!("Can’t reach {name}. It plays on by itself."), cx);
+                    self.say(
+                        match kind {
+                            PlayerKind::Server => {
+                                format!("Can’t reach {name}. It plays on by itself.")
+                            }
+                            PlayerKind::External => format!("Can’t reach {name}."),
+                        },
+                        cx,
+                    );
                 } else if self.away_check.is_none() {
                     let wait = Duration::from_millis(u64::try_from(left).unwrap_or(0));
                     self.away_check = Some(cx.spawn(async move |this, cx| {
@@ -910,8 +993,7 @@ pub(crate) mod tests {
 
     use gpui::{AppContext, Keystroke, Modifiers, TestAppContext};
     use ritornel_contract::{
-        ErrorCode, Event, Frame, OutputProblem, PlaybackEvent, PlayerKind, Response, RpcError,
-        ServerRole,
+        ErrorCode, Event, Frame, PlaybackEvent, Response, RpcError, ServerRole,
     };
     use serde_json::{Value, json};
 
@@ -1117,7 +1199,10 @@ pub(crate) mod tests {
     fn a_place_out_of_reach_is_an_amber_ring_and_a_failed_output_a_red_dot() {
         use crate::marks::Mark;
         use crate::theme::Status;
-        let away = Trouble::Away { since_ms: 0 };
+        let away = Trouble::Away {
+            since_ms: 0,
+            kind: PlayerKind::Server,
+        };
         let output = Trouble::Output {
             since_ms: 0,
             detail: String::new(),
@@ -1126,6 +1211,17 @@ pub(crate) mod tests {
         assert_eq!(away.mark(), Mark::away(Status::Need));
         assert_eq!(output.status(), Status::Fail);
         assert_eq!(output.mark(), Mark::here(Status::Fail));
+        // One taken over is there, and waits; one the hub cannot reach has failed.
+        let taken = Trouble::TakenOver {
+            since_ms: 0,
+            source: None,
+        };
+        let unreachable = Trouble::Unreachable {
+            since_ms: 0,
+            detail: String::new(),
+        };
+        assert_eq!(taken.mark(), Mark::here(Status::Need));
+        assert_eq!(unreachable.mark(), Mark::here(Status::Fail));
     }
 
     #[test]
@@ -1143,7 +1239,8 @@ pub(crate) mod tests {
         assert_eq!(
             trouble,
             &Some(Trouble::Away {
-                since_ms: 1_794_776_400_000
+                since_ms: 1_794_776_400_000,
+                kind: PlayerKind::Server
             })
         );
         assert!(!away.adjustable());
@@ -1168,7 +1265,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             Trouble::Away {
-                since_ms: 1_794_776_400_000
+                since_ms: 1_794_776_400_000,
+                kind: PlayerKind::Server
             }
             .lines(&clock()),
             (
@@ -1176,6 +1274,226 @@ pub(crate) mod tests {
                 "It plays on by itself".to_owned()
             )
         );
+        // A device the hub drives plays nothing by itself.
+        let gone = Trouble::Away {
+            since_ms: 1_794_776_400_000,
+            kind: PlayerKind::External,
+        };
+        assert_eq!(
+            gone.sentence(&clock()),
+            "Out of reach since 9:00 PM. Check it’s on and connected."
+        );
+    }
+
+    /// A network speaker that the hub drives.
+    fn speaker() -> PlayerInfo {
+        PlayerInfo {
+            kind: PlayerKind::External,
+            server_id: HERE,
+            ..place(LIVING_ROOM, "Living Room", false, true)
+        }
+    }
+
+    fn problem(
+        reason: Option<OutputProblemReason>,
+        detail: &str,
+        source: Option<&str>,
+    ) -> OutputProblem {
+        OutputProblem {
+            since: 1_794_776_400_000,
+            detail: detail.to_owned(),
+            reason,
+            source: source.map(str::to_owned),
+        }
+    }
+
+    /// `row` with a problem, as `players.list` gives it.
+    fn failing(mut row: PlayerInfo, problem: OutputProblem) -> PlayerInfo {
+        row.status = Some(PlaybackStatus::Paused);
+        row.title = Some("Nightjar".to_owned());
+        row.output = Some(ritornel_contract::OutputInfo {
+            mode: ritornel_contract::OutputMode::Direct,
+            sample_rate_hz: 0,
+            problem: Some(problem),
+            ..state(0.4).output
+        });
+        row
+    }
+
+    #[test]
+    fn a_speaker_is_listed_among_the_places_and_says_what_else_plays_on_it() {
+        let clock = clock();
+        let mut list = places();
+        list.retain(|row| row.player_id != LIVING_ROOM);
+        list.push(speaker());
+        assert_eq!(order(&list), [HERE, LIVING_ROOM, STUDIO, DESK]);
+        let mut picker = Picker::open(&list, Some(HERE));
+        picker.step(1, &list);
+        assert_eq!(picker.at, Some(LIVING_ROOM));
+
+        let mut row = speaker();
+        assert_eq!(line(&row, &clock), "Idle");
+        row.external_source = Some(" AirPlay \n".to_owned());
+        assert_eq!(line(&row, &clock), "In use by AirPlay");
+        assert!(trouble(&row, None).is_none());
+        let mut paused = playing(row.clone(), "Nightjar");
+        paused.status = Some(PlaybackStatus::Paused);
+        assert_eq!(line(&paused, &clock), "In use by AirPlay");
+        // Not while it plays Ritornel's music, nor out of reach.
+        assert_eq!(
+            line(&playing(row.clone(), "Nightjar"), &clock),
+            "Playing · Nightjar"
+        );
+        let away = PlayerInfo {
+            reachable: false,
+            ..row.clone()
+        };
+        assert_eq!(line(&away, &clock), "Away since 9:00 PM");
+        // Nor where it names nothing, nor for a server.
+        row.external_source = Some("  ".to_owned());
+        assert_eq!(line(&row, &clock), "Idle");
+        let server = PlayerInfo {
+            external_source: Some("AirPlay".to_owned()),
+            ..place(STUDIO, "Studio", false, true)
+        };
+        assert_eq!(line(&server, &clock), "Idle");
+    }
+
+    #[test]
+    fn a_speaker_in_trouble_says_which_in_its_row() {
+        use OutputProblemReason::{Lost, TakenOver, Unreachable};
+        let clock = clock();
+        let says = |reason, source| {
+            let mut row = failing(speaker(), problem(reason, "it stopped", Some("AirPlay")));
+            row.external_source = source;
+            line(&row, &clock)
+        };
+        let in_use = || Some("AirPlay".to_owned());
+        assert_eq!(
+            says(Some(TakenOver), None),
+            "Switched to AirPlay at 9:00 PM"
+        );
+        assert_eq!(says(Some(TakenOver), in_use()), "In use by AirPlay");
+        assert_eq!(says(Some(Unreachable), None), "Unreachable since 9:00 PM");
+        assert_eq!(
+            says(Some(Unreachable), in_use()),
+            "Unreachable since 9:00 PM"
+        );
+        for reason in [Some(Lost), None] {
+            assert_eq!(says(reason, None), "Speakers not working since 9:00 PM");
+        }
+    }
+
+    #[test]
+    fn a_speaker_taken_over_unreachable_or_lost_says_so_and_its_slider_stops_answering() {
+        use OutputProblemReason::{Lost, TakenOver, Unreachable};
+        const DETAIL: &str = "no audio was fetched from http://192.0.2.7:4747";
+        let clock = clock();
+        let said = |reason, detail, source| {
+            let mut there = state(0.4);
+            there.output.problem = Some(problem(reason, detail, source));
+            let shown = look(
+                &places(),
+                Some(&speaker()),
+                VolumeControl::Remote,
+                Some(&there),
+            );
+            assert!(!shown.adjustable(), "{shown:?}");
+            let Look::There {
+                slider: Some(_),
+                trouble: Some(trouble),
+                ..
+            } = shown
+            else {
+                panic!("no trouble: {shown:?}");
+            };
+            let (wrong, then) = trouble.lines(&clock);
+            (wrong, then, trouble.sentence(&clock))
+        };
+        let lines = |wrong: &str, then: &str, sentence: &str| {
+            (wrong.to_owned(), then.to_owned(), sentence.to_owned())
+        };
+        assert_eq!(
+            said(
+                Some(TakenOver),
+                "playback changed at the renderer",
+                Some(" AirPlay ")
+            ),
+            lines(
+                "Switched to AirPlay at 9:00 PM",
+                "Press Play to resume",
+                "Switched to AirPlay at 9:00 PM. Press Play to resume."
+            )
+        );
+        for source in [None, Some(" \t")] {
+            assert_eq!(
+                said(Some(TakenOver), "playback stopped at the renderer", source),
+                lines(
+                    "Taken over at 9:00 PM",
+                    "Press Play to resume",
+                    "Taken over at 9:00 PM. Press Play to resume."
+                )
+            );
+        }
+        assert_eq!(
+            said(Some(Unreachable), DETAIL, None),
+            lines(
+                "Unreachable since 9:00 PM",
+                "No audio was fetched from http://192.0.2.7:4747",
+                "Unreachable since 9:00 PM: no audio was fetched from http://192.0.2.7:4747."
+            )
+        );
+        assert_eq!(
+            said(Some(Unreachable), " ", None),
+            lines(
+                "Unreachable since 9:00 PM",
+                "Check the network, then press Play",
+                "Unreachable since 9:00 PM."
+            )
+        );
+        for reason in [Some(Lost), None] {
+            assert_eq!(
+                said(reason, "no device is there", None),
+                lines(
+                    "Speakers not working since 9:00 PM",
+                    "Check they’re on, then press Play",
+                    "Speakers not working since 9:00 PM: no device is there."
+                )
+            );
+        }
+        // Another day, the day is said too.
+        let yesterday = Trouble::TakenOver {
+            since_ms: 1_794_776_400_000 - 86_400_000,
+            source: Some("AirPlay".to_owned()),
+        };
+        assert_eq!(
+            yesterday.lines(&clock).0,
+            "Switched to AirPlay yesterday at 9:00 PM"
+        );
+    }
+
+    #[test]
+    fn a_place_whose_volume_cannot_be_set_has_no_slider_whatever_the_setting() {
+        let fixed = PlayerInfo {
+            fixed_volume: true,
+            ..speaker()
+        };
+        for control in VolumeControl::ALL {
+            let shown = look(&places(), Some(&fixed), control, Some(&state(0.4)));
+            assert_eq!(
+                shown,
+                Look::There {
+                    name: "Living Room".to_owned(),
+                    slider: None,
+                    trouble: None
+                }
+            );
+            assert!(!shown.adjustable());
+        }
+        for control in [VolumeControl::Remote, VolumeControl::Always] {
+            let shown = look(&places(), Some(&speaker()), control, Some(&state(0.4)));
+            assert!(shown.adjustable(), "{shown:?}");
+        }
     }
 
     fn trouble_of(row: &PlayerInfo, state: &PlaybackState) -> Trouble {
@@ -1456,6 +1774,61 @@ pub(crate) mod tests {
         assert_eq!(back.len(), 2);
         assert_eq!(back[1]["from"], json!(LIVING_ROOM.to_string()));
         assert_eq!(back[1]["to"], json!(HERE.to_string()));
+    }
+
+    #[gpui::test]
+    fn a_fixed_volume_speaker_takes_the_music_and_the_media_keys_and_no_volume(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = rig(cx, None);
+        let fixed = PlayerInfo {
+            fixed_volume: true,
+            ..speaker()
+        };
+        let list = vec![place(HERE, "Workbench", true, true), fixed];
+        let (net, asked) = hub(list, Answers::default());
+        connect(&rig, net, cx);
+        until(cx, "read the places and the player", |cx| listed(&rig, cx));
+        cx.update(|cx| crate::remember::set_volume_control(VolumeControl::Always, cx));
+        assert!(rig.places.read_with(cx, |places, cx| places.adjustable(cx)));
+        rig.places
+            .update(cx, |places, cx| places.choose(LIVING_ROOM, cx));
+        until(cx, "heard from the speaker", |cx| {
+            target(&rig, cx) == Some(LIVING_ROOM)
+                && rig
+                    .player
+                    .read_with(cx, |player, _| player.state.is_some() && !player.stale())
+        });
+        until(cx, "pointed the media keys at the speaker", |_| {
+            asked.of("playback.setMediaTarget") == [json!({ "player": LIVING_ROOM })]
+        });
+        for key in ["up", "down"] {
+            let took = rig
+                .places
+                .update(cx, |places, cx| places.key(&volume(key), cx));
+            assert!(!took, "{key}");
+        }
+        assert!(asked.of("playback.set").is_empty());
+
+        // Taken over, its volume answers no more than it did, and Play
+        // takes it back.
+        rig.player.update(cx, |player, cx| {
+            if let Some(state) = &mut player.state {
+                state.status = PlaybackStatus::Paused;
+                state.output.problem = Some(problem(
+                    Some(OutputProblemReason::TakenOver),
+                    "playback changed at the renderer",
+                    Some("AirPlay"),
+                ));
+            }
+            player.toggle(cx);
+        });
+        until(cx, "resumed the speaker", |_| {
+            asked
+                .of("playback.resume")
+                .iter()
+                .any(|params| params["player"] == json!(LIVING_ROOM.to_string()))
+        });
     }
 
     #[gpui::test]

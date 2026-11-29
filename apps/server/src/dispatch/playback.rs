@@ -1205,6 +1205,17 @@ impl Core {
         on: &Slot,
         params: &PlaybackSetParams,
     ) -> Result<PlaybackChanged, RpcError> {
+        if params.volume.is_some() && self.has_fixed_volume(on) {
+            if let Some(answer) =
+                Self::answered_before::<PlaybackSet>(stores, params.idempotency_key, params)?
+            {
+                return Ok(answer);
+            }
+            return Err(
+                RpcError::new(ErrorCode::Invalid, "this player has fixed volume output")
+                    .with_detail("reason", "fixed_volume"),
+            );
+        }
         let settings = Settings {
             volume: params.volume,
             muted: params.muted,

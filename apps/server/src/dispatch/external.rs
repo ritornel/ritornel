@@ -274,6 +274,17 @@ impl Core {
         self.external_slot(id).is_some() || self.devices.borrow().contains_key(&id)
     }
 
+    /// Whether the volume of `slot`'s player cannot be set.
+    pub(super) fn has_fixed_volume(&self, slot: &Slot) -> bool {
+        let Some(external) = &slot.external else {
+            return false;
+        };
+        match self.devices.borrow().get(&slot.id) {
+            Some(device) => device.fixed_volume,
+            None => lock(&external.seen).fixed_volume,
+        }
+    }
+
     pub(super) fn external_slot(&self, id: Id) -> Option<Arc<Slot>> {
         lock(&self.externals.slots).get(&id).cloned()
     }
@@ -752,6 +763,70 @@ mod tests {
             // A volume would have been sent before the mute.
             assert!(!sent("SetVolume"), "{volume:?} {muted:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_volume_is_refused_where_it_is_fixed_and_the_rest_of_a_set_is_not() {
+        let hub = Hub::new().await;
+        let player = hub.device.player_id;
+        let set = |byte: u8, what: Value| {
+            let mut params = json!({ "player": player, "idempotencyKey": key(byte) });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(what.as_object().unwrap().clone());
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            tokio::task::spawn_blocking(move || core.call(&session, "playback.set", Some(params)))
+        };
+        let state = async || hub.call("playback.get", json!({ "player": player })).await;
+        let accepted = set(3, json!({ "volume": 0.5 })).await.unwrap().unwrap();
+        assert_eq!(state().await["volume"], 0.5);
+
+        let fixed = Device {
+            fixed_volume: true,
+            ..hub.device.clone()
+        };
+        hub.finds(Some(fixed));
+        let before = state().await;
+        let refuses = async |byte| {
+            for what in [
+                json!({ "volume": 0.2 }),
+                json!({ "volume": 0.2, "muted": true }),
+            ] {
+                let refused = set(byte, what).await.unwrap().unwrap_err();
+                assert_eq!(refused.kind(), ErrorCode::Invalid);
+                assert_eq!(refused.message, "this player has fixed volume output");
+                assert_eq!(refused.data.details["reason"], "fixed_volume");
+            }
+        };
+        refuses(4).await;
+        assert_eq!(state().await, before);
+        let calls = |action: &str| {
+            let firmware = lock(&hub.mock.firmware);
+            let calls = firmware.calls.iter();
+            calls.filter(|(name, _)| name == action).count()
+        };
+        // A set sent again is answered as it was, and a key refused is free.
+        let again = set(3, json!({ "volume": 0.5 })).await.unwrap().unwrap();
+        assert_eq!(again["commandId"], accepted["commandId"]);
+        let rest = json!({ "muted": true, "shuffle": true, "repeat": "all" });
+        set(4, rest).await.unwrap().unwrap();
+        let after = state().await;
+        assert_eq!(
+            (&after["muted"], &after["shuffle"], &after["repeat"]),
+            (&json!(true), &json!(true), &json!("all"))
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while calls("SetMute") == 0 {
+            assert!(Instant::now() < deadline, "the device was never muted");
+            // sleep: between looks at what the device was sent.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Gone, it is as it was last found, and this server's own is not fixed.
+        hub.finds(None);
+        refuses(5).await;
+        assert!(!hub.core.has_fixed_volume(&hub.core.own));
     }
 
     #[tokio::test]
