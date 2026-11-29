@@ -248,7 +248,7 @@ fn plan_of(
     inputs: &SyncInputs,
     basis: &Basis,
 ) -> Result<Plan, Error> {
-    let choices = server.sync_choices(target.id)?;
+    let choices = server.sync_choices(target.id, &inputs.baselines)?;
     let prefix = target
         .identities
         .first()
@@ -305,6 +305,7 @@ pub(crate) fn make_plan(
     device: &Device,
 ) -> Result<Planned, NoPlan> {
     let _planning = super::lock(&device.planning);
+    device.state().unplanned = false;
     let (here, read) = here_and_read(device);
     let target = library
         .sync_target(device.id)?

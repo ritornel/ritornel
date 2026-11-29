@@ -1337,6 +1337,18 @@ fn read_inputs(
     })
 }
 
+/// A folder target whose root is about to be another.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Moving {
+    from: Id,
+    to: Id,
+}
+
+pub(super) fn moving_key(target: Id) -> String {
+    format!("sync.moving.{target}")
+}
+
 impl ServerStore {
     /// Where the folder target with this root is on this machine.
     pub fn sync_root(&self, root: Token) -> Result<Option<PathBuf>, Error> {
@@ -1385,6 +1397,55 @@ impl ServerStore {
             )?;
             Ok(())
         })
+    }
+
+    /// Says that a folder target which is bound by the root `from` is about to
+    /// be given the root `to`, by which the library knows it from then on.
+    /// The library is another file: whichever of the two a crash leaves it
+    /// with, [`sync_folder`](Self::sync_folder) finds the folder by it.
+    pub fn expect_sync_root(&self, target: Id, from: Token, to: Token) -> Result<(), Error> {
+        let moving = serde_json::to_string(&Moving {
+            from: Id::from_bytes(from.0),
+            to: Id::from_bytes(to.0),
+        })?;
+        self.transact(move |tx, _, _| {
+            tx.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                (moving_key(target), &moving),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Where a folder target with this root is on this machine. One that was
+    /// given the root as a server stopped is bound by it first.
+    pub fn sync_folder(&self, target: Id, root: Token) -> Result<Option<PathBuf>, Error> {
+        if let Some(path) = self.sync_root(root)? {
+            return Ok(Some(path));
+        }
+        let moving: Option<String> = self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [moving_key(target)],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        let Some(moving) = moving else {
+            return Ok(None);
+        };
+        let moving: Moving = serde_json::from_str(&moving)?;
+        if *moving.to.as_bytes() != root.0 {
+            return Ok(None);
+        }
+        let from = Token(*moving.from.as_bytes());
+        let path = self.sync_root(from)?;
+        if let Some(path) = &path {
+            self.bind_sync_root(root, path)?;
+        }
+        Ok(path)
     }
 
     /// Forgets where a folder target was on this machine.

@@ -2,7 +2,7 @@
 //! it is wanted, and the record of nothing. Only a choice made on one of its
 //! conflicts outlives it, until a run has carried that out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ritornel_contract::{
     Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceBasis,
@@ -11,7 +11,7 @@ use ritornel_contract::{
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::plan::{Action, Choice, Plan, signature_text};
+use super::plan::{Action, Baseline, Choice, Plan, signature_text};
 use super::records::{SyncLabel, of_word, word};
 use super::store::sql_bytes;
 use crate::{Command, Error, Id, ServerStore};
@@ -89,6 +89,9 @@ pub struct RowConflict {
     pub signature: String,
     /// The choice made.
     pub choice: Option<SyncDeviceChoice>,
+    /// The record of the file on the device: a choice is of it alone.
+    #[serde(default)]
+    pub object: Option<i64>,
 }
 
 impl PlanRow {
@@ -129,6 +132,7 @@ impl PlanRow {
                         .map(signature_text)
                         .unwrap_or_default(),
                     choice: conflict.choice,
+                    object: action.old.as_ref().map(|(object, _)| *object),
                 }),
             },
         }
@@ -183,17 +187,36 @@ pub struct StoredPlan {
     pub summary_json: String,
 }
 
-/// A choice on a conflict, as it is kept.
+/// A choice on a conflict, as it is kept. It is of one record of a file: what
+/// carries it out ends that record in the transaction that says it was done,
+/// so that a choice is never carried out twice, whatever stops in between.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeptChoice {
     action: Id,
+    object: i64,
     signature: String,
     choice: SyncDeviceChoice,
 }
 
 fn choices_key(target: Id) -> String {
     format!("sync.choices.{target}")
+}
+
+/// An eject that was begun and is not known to be over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ejecting {
+    /// The command that asked for it.
+    pub command: Id,
+    /// The run of the server that began it.
+    pub boot: Id,
+    /// Which of the times that run saw the device come.
+    pub arrival: u64,
+}
+
+fn ejecting_key(target: Id) -> String {
+    format!("sync.ejecting.{target}")
 }
 
 impl ServerStore {
@@ -331,26 +354,34 @@ impl ServerStore {
         })
     }
 
-    /// Forgets a target's preview and every choice on it.
+    /// Forgets a target's preview, every choice on it, and what it was in the
+    /// middle of.
     pub fn delete_sync_plan(&self, target: Id) -> Result<(), Error> {
         self.transact(move |tx, _, _| {
             tx.execute(
                 "DELETE FROM sync_plan WHERE target_pid = ?1",
                 [target.as_bytes()],
             )?;
-            tx.execute(
-                "DELETE FROM server_setting WHERE key = ?1",
-                [choices_key(target)],
-            )?;
+            for key in [
+                choices_key(target),
+                ejecting_key(target),
+                super::store::moving_key(target),
+            ] {
+                tx.execute("DELETE FROM server_setting WHERE key = ?1", [key])?;
+            }
             Ok(())
         })
     }
 
-    /// The choices made on a target's conflicts.
-    pub fn sync_choices(&self, target: Id) -> Result<Vec<Choice>, Error> {
+    /// The choices made on a target's conflicts that are of the files it is
+    /// recorded to hold now. One whose file was replaced, removed or let go
+    /// of since has been carried out.
+    pub fn sync_choices(&self, target: Id, recorded: &[Baseline]) -> Result<Vec<Choice>, Error> {
+        let open: HashSet<i64> = recorded.iter().map(|one| one.object).collect();
         self.read(|db| {
             Ok(held_choices(db, target)?
                 .into_iter()
+                .filter(|one| open.contains(&one.object))
                 .map(|one| Choice {
                     action: one.action,
                     signature: one.signature,
@@ -361,23 +392,25 @@ impl ServerStore {
     }
 
     /// Carries out the command that makes choices on a target's conflicts,
-    /// once. A later choice on a conflict takes the place of one before.
+    /// once, each with the record of the file it is of. A later choice on a
+    /// conflict takes the place of one before.
     pub fn choose_sync(
         &self,
         command: Command,
         method: &'static str,
         target: Id,
-        made: Vec<Choice>,
+        made: Vec<(i64, Choice)>,
     ) -> Result<(), Error> {
         self.transact(move |tx, now, _| {
             if crate::jobs::receipt(tx, &command)?.is_some() {
                 return Ok(());
             }
             let mut kept = held_choices(tx, target)?;
-            for choice in &made {
+            for (object, choice) in &made {
                 kept.retain(|one| one.action != choice.action);
                 kept.push(KeptChoice {
                     action: choice.action,
+                    object: *object,
                     signature: choice.signature.clone(),
                     choice: choice.choice,
                 });
@@ -387,8 +420,9 @@ impl ServerStore {
         })
     }
 
-    /// Lets go of the choices a run has carried out: those that destroy or
-    /// give up a file. One to skip stays for as long as its conflict does.
+    /// Lets go of the choices that a run which did all of it has left nothing
+    /// for: those that destroy or give up a file. One to skip stays for as
+    /// long as its conflict does.
     pub fn choices_carried_out(&self, target: Id) -> Result<(), Error> {
         self.transact(move |tx, _, _| {
             let mut kept = held_choices(tx, target)?;
@@ -407,18 +441,52 @@ impl ServerStore {
         self.read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
     }
 
-    /// Records that a command that changed nothing here was carried out.
-    pub fn record_device_command(
+    /// Says that a device is about to be ejected, before the system is asked:
+    /// what the command came to is then told after a crash.
+    pub fn begin_eject(&self, target: Id, ejecting: &Ejecting) -> Result<(), Error> {
+        let ejecting = serde_json::to_string(ejecting)?;
+        self.transact(move |tx, _, _| {
+            tx.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                (ejecting_key(target), &ejecting),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The eject of a device that was begun and is not known to be over.
+    pub fn ejecting(&self, target: Id) -> Result<Option<Ejecting>, Error> {
+        let held: Option<String> = self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [ejecting_key(target)],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(held.map(|held| serde_json::from_str(&held)).transpose()?)
+    }
+
+    /// Ends the eject of a device: with the receipt of the `command` that it
+    /// carried out, or with none where the device was not ejected.
+    pub fn end_eject(
         &self,
-        command: Command,
-        method: &'static str,
         target: Id,
+        carried_out: Option<(Command, &'static str)>,
     ) -> Result<(), Error> {
         self.transact(move |tx, now, _| {
-            if crate::jobs::receipt(tx, &command)?.is_some() {
-                return Ok(());
+            tx.execute(
+                "DELETE FROM server_setting WHERE key = ?1",
+                [ejecting_key(target)],
+            )?;
+            match carried_out {
+                Some((command, method)) if crate::jobs::receipt(tx, &command)?.is_none() => {
+                    crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)
+                }
+                _ => Ok(()),
             }
-            crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)
         })
     }
 }

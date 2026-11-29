@@ -337,7 +337,7 @@ impl Core {
         session: &Session,
         params: &SourcesAddParams,
     ) -> Result<SourceAdded, RpcError> {
-        let _adding = lock(&stores.adding_source);
+        let _registering = lock(&stores.registering);
         let command = Command {
             id: params.idempotency_key,
             fingerprint: fingerprint::<SourcesAdd>(params)?,
@@ -399,6 +399,17 @@ impl Core {
                     "This folder {relation} {} ({}). Choose a separate music folder.",
                     source.name, path
                 ),
+            )
+            .with_detail("field", "path"));
+        }
+        let on_a_device = Self::library(stores, |library| {
+            self.on_a_device(stores.server(), library, &resolved)
+        })?;
+        if on_a_device {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "This folder overlaps a device the library is synced to. Choose a separate music \
+                 folder.",
             )
             .with_detail("field", "path"));
         }

@@ -1328,17 +1328,17 @@ impl LibraryStore {
         Ok(())
     }
 
-    /// Ends a run, with the write speed it measured where it did. One whose
-    /// actions were frozen takes the place of the runs before it, whose rows
-    /// go: what was in doubt of them was settled before it was planned, and
-    /// what was in conflict is in its own plan where it still is.
+    /// Ends a run, with the write speed it measured where it did. One that
+    /// came to its end takes the place of the runs before it, whose rows go:
+    /// what was in doubt of them was settled before it was planned. A file
+    /// that one of them found changed is in doubt until it is another's: its
+    /// row stays while its record does, unless this run says the same of it.
     pub fn close_sync_run(
         &self,
         run: Id,
         outcome: SyncDeviceOutcome,
         error: Option<String>,
         write_bps: Option<u64>,
-        frozen: bool,
     ) -> Result<(), Error> {
         self.write(request(), move |write| {
             let connection = write.connection();
@@ -1350,10 +1350,20 @@ impl LibraryStore {
                     params![target, sql_bytes(bps), write.rev()],
                 )?;
             }
-            if frozen {
+            if matches!(
+                outcome,
+                SyncDeviceOutcome::Complete | SyncDeviceOutcome::FailedInPart
+            ) {
                 connection.execute(
-                    "DELETE FROM sync_action
-                     WHERE target_id = ?1 AND run_id <> ?2 AND state <> 'issued'",
+                    "DELETE FROM sync_action AS earlier
+                     WHERE target_id = ?1 AND run_id <> ?2 AND state <> 'issued'
+                       AND NOT (state = 'conflict'
+                                AND EXISTS (SELECT 1 FROM sync_object so
+                                            WHERE so.id = earlier.object_id
+                                              AND so.ended_at_ms IS NULL)
+                                AND NOT EXISTS (SELECT 1 FROM sync_action own
+                                                WHERE own.run_id = ?2 AND own.state = 'conflict'
+                                                  AND own.object_id = earlier.object_id))",
                     [target, row],
                 )?;
             }
@@ -1435,19 +1445,22 @@ impl LibraryStore {
     }
 
     /// The rows of a run, in order: `None` once a later run's have taken
-    /// their place.
+    /// their place. What is in doubt of it still is shown until it is settled.
     pub fn sync_run_rows(&self, run: Id) -> Result<Option<Vec<PlanRow>>, Error> {
         self.read_snapshot(move |connection| {
             let (row, target) = run_row(connection, run)?;
             let rows = run_rows(connection, row)?;
             let replaced: bool = connection.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sync_run
-                                WHERE target_id = ?1 AND id > ?2 AND inventory_pid IS NOT NULL
-                                  AND ended_at_ms IS NOT NULL)",
+                                WHERE target_id = ?1 AND id > ?2
+                                  AND outcome IN ('complete', 'failed_in_part'))",
                 [target, row],
                 |found| found.get(0),
             )?;
-            Ok((!rows.is_empty() || !replaced).then_some(rows))
+            let in_doubt = rows
+                .iter()
+                .any(|row| row.state.as_deref() == Some("issued"));
+            Ok((in_doubt || !replaced).then_some(rows))
         })
     }
 

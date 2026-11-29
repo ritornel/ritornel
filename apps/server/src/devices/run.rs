@@ -53,6 +53,9 @@ const FAILED_IN_A_ROW: u32 = 5;
 /// The least written for its speed to be worth keeping.
 const MEASURED_BYTES: u64 = 8 << 20;
 
+/// Why a job that an earlier run of the server left is failed.
+pub(super) const SERVER_STOPPED: &str = "the server stopped before the sync had ended";
+
 /// What a job of a run was asked for.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +100,7 @@ impl From<read::ReadFailed> for Ended {
             read::ReadFailed::Device(DeviceError::Detached) | read::ReadFailed::Closed => {
                 Self::CutOff
             }
+            read::ReadFailed::Stopped => Self::Stopped,
             read::ReadFailed::Device(error) => Self::Failed("read_failed", Some(error.to_string())),
             read::ReadFailed::Engine(error) => error.into(),
         }
@@ -114,7 +118,7 @@ impl From<DeviceError> for Ended {
 }
 
 /// Queues a run of a device that was claimed for one, and says so of it. The
-/// claim is let go if it cannot be.
+/// claim is let go if it cannot be, or if its command was carried out before.
 pub(crate) fn start_job(
     core: &Core,
     stores: &crate::dispatch::Stores,
@@ -126,7 +130,7 @@ pub(crate) fn start_job(
     let queued = serde_json::to_string(&params)
         .map_err(Error::Json)
         .and_then(|params_json| {
-            stores.server().start_job(
+            stores.server().start_job_of_its_own(
                 command,
                 JOB,
                 NewJob {
@@ -140,9 +144,16 @@ pub(crate) fn start_job(
             )
         });
     let job = match queued {
-        Ok((job, _)) => job,
+        Ok((job, true)) => job,
+        // Sent twice at once: it is the other's, which has ended or the claim
+        // would be its own.
+        Ok((job, false)) => {
+            core.device_idle(device);
+            let run = run_of(job.public_id);
+            return Ok((job, run));
+        }
         Err(failed) => {
-            device.turn(None);
+            core.device_idle(device);
             return Err(failed);
         }
     };
@@ -169,7 +180,7 @@ pub(super) fn start_unattended(core: &Arc<Core>, device: &Arc<Device>, planned: 
         return;
     }
     let Some(boot) = core.synced().boot() else {
-        return device.turn(None);
+        return core.device_idle(device);
     };
     let params = RunParams {
         device_id: device.id,
@@ -189,14 +200,14 @@ pub(super) fn start_unattended(core: &Arc<Core>, device: &Arc<Device>, planned: 
     let command = match command {
         Ok(command) => command,
         Err(failed) => {
-            device.turn(None);
+            core.device_idle(device);
             return log_failed(device.id, "a sync could not start by itself", &failed);
         }
     };
     // It lets the claim go if it cannot begin.
     let started = core.with_stores(|stores| start_job(core, stores, device, command, params, None));
     let Some(started) = started else {
-        return device.turn(None);
+        return core.device_idle(device);
     };
     match started {
         Ok((job, _)) => {
@@ -212,44 +223,47 @@ pub(super) fn start_unattended(core: &Arc<Core>, device: &Arc<Device>, planned: 
 /// another job takes minutes, and holds none of them up.
 pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     let (row, job_id) = (job.id, job.public_id);
+    let device = serde_json::from_str::<RunParams>(&job.params_json)
+        .ok()
+        .and_then(|params| core.synced().get(params.device_id));
     let spawned = {
-        let (core_, shutdown) = (Arc::clone(core), Arc::clone(shutdown));
+        let (core_, device) = (Arc::clone(core), device.clone());
+        let shutdown = Arc::clone(shutdown);
         core.synced().spawn("ritornel-device-sync", move || {
-            let device = serde_json::from_str::<RunParams>(&job.params_json)
-                .ok()
-                .and_then(|params| core_.synced().get(params.device_id));
             crate::jobs::caught(&core_, job, |job| carry(&core_, job, &shutdown));
-            // One that never began, or that panicked, is let go of, with
-            // whatever it left open: the next read settles what it was at.
             if let Some(device) = device {
-                let mut state = device.state();
-                let left = state
-                    .run
-                    .as_ref()
-                    .is_some_and(|live| live.job == job_id && !live.crashed);
-                if left {
-                    state.run = None;
-                    state.read = None;
-                    drop(state);
-                    let _ = core_.with_library(|_, library| {
-                        library.close_sync_run(
-                            run_of(job_id),
-                            SyncDeviceOutcome::CutOff,
-                            None,
-                            None,
-                            false,
-                        )
-                    });
-                    core_.device_idle(&device);
-                    core_.look_at_devices();
-                }
+                let_go(&core_, &device, job_id);
             }
         })
     };
     if let Err(failed) = spawned {
         error!(job_id = %job_id, error = %failed, "a sync could not begin");
         finish_job(core, row, JobState::Failed, Some(failed.to_string()));
+        if let Some(device) = device {
+            let_go(core, &device, job_id);
+        }
     }
+}
+
+/// Lets go of a device whose run never began, or panicked, with whatever it
+/// left open: the next read settles what it was at.
+fn let_go(core: &Core, device: &Device, job: Id) {
+    let mut state = device.state();
+    let left = state
+        .run
+        .as_ref()
+        .is_some_and(|live| live.job == job && !live.crashed);
+    if !left {
+        return;
+    }
+    state.run = None;
+    state.read = None;
+    drop(state);
+    let _ = core.with_library(|_, library| {
+        library.close_sync_run(run_of(job), SyncDeviceOutcome::CutOff, None, None)
+    });
+    core.device_idle(device);
+    core.look_at_devices();
 }
 
 /// A job of a run that was cancelled before it was claimed: its device is
@@ -312,11 +326,15 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
             core,
             job.id,
             JobState::Failed,
-            Some("the server stopped before the sync had ended".to_owned()),
+            Some(SERVER_STOPPED.to_owned()),
         );
     };
-    let Some(Ok(cancel)) = crate::jobs::cancel_handle(core, job.id, shutdown) else {
-        return;
+    let cancel = match crate::jobs::cancel_handle(core, job.id, shutdown) {
+        Some(Ok(cancel)) => cancel,
+        Some(Err(failed)) => {
+            return finish_job(core, job.id, JobState::Failed, Some(failed.to_string()));
+        }
+        None => return,
     };
     // Its session ends with it, before the next read opens another.
     let ended = Run::new(core, &device, &job, params, cancel).carry_out();
@@ -350,8 +368,10 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
             }
         });
     }
-    core.device_idle(&device);
+    // The job ends first: a sync that is asked for as soon as the device may
+    // be claimed is a job of its own.
     finish_job(core, job.id, state, failure);
+    core.device_done(&device);
     core.look_at_devices();
 }
 
@@ -363,7 +383,6 @@ struct Run<'a> {
     params: RunParams,
     cancel: JobCancel,
     run: Id,
-    frozen: bool,
     write_bps: Option<u64>,
     saved: Instant,
 }
@@ -383,7 +402,6 @@ impl<'a> Run<'a> {
             params,
             cancel,
             run: run_of(job.public_id),
-            frozen: false,
             write_bps: None,
             saved: Instant::now(),
         }
@@ -477,13 +495,7 @@ impl<'a> Run<'a> {
             SyncDeviceOutcome::Complete | SyncDeviceOutcome::FailedInPart => {}
             _ => {
                 let closed = self.library(|_, library| {
-                    library.close_sync_run(
-                        self.run,
-                        outcome,
-                        why.clone(),
-                        self.write_bps,
-                        self.frozen,
-                    )
+                    library.close_sync_run(self.run, outcome, why.clone(), self.write_bps)
                 });
                 if let Err(Ended::Failed(_, Some(failed))) = closed {
                     error!(run = %self.run, error = %failed, "a run could not be closed");
@@ -535,7 +547,11 @@ impl<'a> Run<'a> {
     /// What is on the device now: every write stands on what its own session
     /// read.
     fn read(&self) -> Result<(Arc<ReadNow>, Open), Ended> {
-        let (read, open) = read::read(self.core, self.device)?;
+        let read = read::read(self.core, self.device, &|| self.go_on().is_err());
+        if matches!(read, Err(read::ReadFailed::Stopped)) {
+            self.go_on()?;
+        }
+        let (read, open) = read?;
         let read = Arc::new(read);
         self.device.state().read = Some(Arc::clone(&read));
         self.read_plays(read.plays_read);
@@ -553,9 +569,9 @@ impl<'a> Run<'a> {
     }
 
     /// Sets up a device that is new, now that its plan stands, and keeps its
-    /// plays before anything on it changes: a line is of what held its path
-    /// then, and a file this run writes is not that. How many plays the run
-    /// read, its own read's included.
+    /// plays and what else it holds before anything on it changes: a line is
+    /// of what held its path then, and a file this run writes is not that.
+    /// How many plays the run read, its own read's included.
     fn set_up(&self, read: &ReadNow, planned: &plan::Planned) -> Result<u64, Ended> {
         if planned.target.setup == SyncDeviceSetup::Ready {
             return Ok(read.plays_read);
@@ -563,6 +579,7 @@ impl<'a> Run<'a> {
         let here = self.device.state().here.clone().ok_or(Ended::CutOff)?;
         let plays = self.library(|_, library| {
             library.sync_set_up(self.run)?;
+            library.record_sync_unmanaged(self.device.id, &planned.plan.unmanaged)?;
             if !planned.target.settings.read_plays || read.logs.is_empty() {
                 return Ok(0);
             }
@@ -612,7 +629,7 @@ impl<'a> Run<'a> {
     }
 
     fn freeze(
-        &mut self,
+        &self,
         read: &ReadNow,
         planned: &plan::Planned,
         plays_read: u64,
@@ -669,7 +686,6 @@ impl<'a> Run<'a> {
                 },
             )
         })?;
-        self.frozen = true;
         if let Some(live) = &mut self.device.state().run {
             live.actions_total = total;
             live.bytes_total = bytes;
@@ -698,7 +714,10 @@ impl<'a> Run<'a> {
             .and_then(|text| RootMarker::parse(text).ok())
             .filter(|marker| marker.target == target)
             .map_or(1, |marker| marker.epoch.saturating_add(1));
-        let folder = planned.target.kind == SyncDeviceKind::Folder;
+        let here = match planned.target.kind {
+            SyncDeviceKind::Folder => Some(self.device.state().here.clone().ok_or(Ended::CutOff)?),
+            SyncDeviceKind::Player => None,
+        };
         let held = planned
             .target
             .identities
@@ -713,15 +732,16 @@ impl<'a> Run<'a> {
                 .core
                 .backups()
                 .map(crate::backup::Backups::writing_both);
-            let epoch = library.begin_sync_epoch(self.run, beyond, root)?;
-            if folder {
-                let at = self.device.state().here.clone();
-                if let Some(here) = at {
-                    server.bind_sync_root(root, &here.volume.root)?;
-                }
+            if let Some(held) = held.filter(|held| *held != root && here.is_some()) {
+                server.expect_sync_root(self.device.id, held, root)?;
             }
+            let epoch = library.begin_sync_epoch(self.run, beyond, root)?;
             Ok((root, epoch))
         })?;
+        self.at(RunPoint::EpochBegun)?;
+        if let Some(here) = here {
+            self.library(|server, _| server.bind_sync_root(root, &here.volume.root))?;
+        }
         let authority = Authority {
             inventory: read.inventory,
             root,
@@ -774,7 +794,7 @@ impl<'a> Run<'a> {
             SyncDeviceOutcome::Complete
         };
         self.library(|server, library| {
-            library.close_sync_run(self.run, outcome, None, self.write_bps, true)?;
+            library.close_sync_run(self.run, outcome, None, self.write_bps)?;
             if outcome == SyncDeviceOutcome::Complete {
                 server.choices_carried_out(self.device.id)?;
             }
@@ -855,6 +875,8 @@ struct Copying<'r, 'a> {
     cover: Option<(Id, Option<Arc<[u8]>>)>,
     warming: Option<Warming>,
     in_a_row: u32,
+    /// Whether one more file did not fit.
+    full: bool,
     /// What Ritornel's files take on the device.
     managed: u64,
     cluster: u64,
@@ -866,6 +888,12 @@ struct Copying<'r, 'a> {
 struct Warming {
     task: tokio::task::JoinHandle<()>,
     through: u64,
+}
+
+impl Drop for Warming {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl<'r, 'a> Copying<'r, 'a> {
@@ -910,6 +938,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             cover: None,
             warming: None,
             in_a_row: 0,
+            full: false,
             managed: planned.plan.room.now.managed_bytes,
             cluster,
             spent: Duration::ZERO,
@@ -1034,37 +1063,34 @@ impl<'r, 'a> Copying<'r, 'a> {
             let Some(next) = self.todo.pop_front() else {
                 break;
             };
-            let Some(appearance) = next.action.appearance_id else {
-                self.left_out(&next, "failed", "no_track", None);
-                continue;
-            };
-            let server_id = self.run.core.server_id();
-            let roots = &self.roots;
-            let master = self
-                .run
-                .library(|_, library| library.sync_master(appearance, server_id, roots))?;
-            let chosen = matches!(
-                next.action.reason,
-                Reason::MasterGone | Reason::ChangedOnDevice
-            );
-            match master {
-                Master::Here => {}
-                Master::Gone if chosen => {}
-                Master::Gone => {
-                    self.left_out(&next, "conflict", "master_gone", None);
-                    continue;
-                }
-                Master::Unreachable => {
-                    self.left_out(&next, "skipped", "master_unavailable", None);
-                    continue;
-                }
+            match self.keeps(&next.action)? {
+                Some((state, code)) => self.left_out(&next, state, code, None),
+                None => window.push(Asked {
+                    todo: next,
+                    transfer: None,
+                }),
             }
-            window.push(Asked {
-                todo: next,
-                transfer: None,
-            });
         }
         Ok(window)
+    }
+
+    /// What keeps a file from being removed now, if anything does: the state
+    /// and the reason its action ends with.
+    fn keeps(&self, action: &Action) -> Result<Option<(&'static str, &'static str)>, Ended> {
+        let Some(appearance) = action.appearance_id else {
+            return Ok(Some(("failed", "no_track")));
+        };
+        let (server_id, roots) = (self.run.core.server_id(), &self.roots);
+        let master = self
+            .run
+            .library(|_, library| library.sync_master(appearance, server_id, roots))?;
+        let chosen = matches!(action.reason, Reason::MasterGone | Reason::ChangedOnDevice);
+        Ok(match master {
+            Master::Here => None,
+            Master::Gone if chosen => None,
+            Master::Gone => Some(("conflict", "master_gone")),
+            Master::Unreachable => Some(("skipped", "master_unavailable")),
+        })
     }
 
     /// What an action's file is made from.
@@ -1186,9 +1212,9 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// Ends what is being made ahead, and waits until it holds nothing.
     fn stop_warming(&mut self) {
-        if let Some(warming) = self.warming.take() {
+        if let Some(mut warming) = self.warming.take() {
             warming.task.abort();
-            let _ = self.runtime.block_on(warming.task);
+            let _ = self.runtime.block_on(&mut warming.task);
         }
     }
 
@@ -1197,7 +1223,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         let working = ordinals
             .filter_map(|ordinal| {
                 let row = self.rows.get(usize::try_from(ordinal).ok()?)?;
-                let mut shown = track_row(row, true);
+                let mut shown = track_row(row, false);
                 shown.action_id = ritornel_engine::sync::run_row_id(self.run.run, row.id);
                 shown.state = state;
                 Some(shown)
@@ -1258,32 +1284,40 @@ impl<'r, 'a> Copying<'r, 'a> {
             SyncDeviceActionState::Waiting,
         );
         let mut window = VecDeque::from(window);
-        while let Some(asked) = window.pop_front() {
-            let stop = self.run.go_on();
-            let stop = match stop {
-                Err(ended) => Err(ended),
-                Ok(()) => self.one(asked),
+        loop {
+            let went = match (self.run.go_on(), window.front()) {
+                (Err(ended), _) => Err(ended),
+                (Ok(()), None) => return Ok(()),
+                (Ok(()), Some(next)) if self.full && next.todo.action.kind == Kind::Add => {
+                    if let Some(next) = window.pop_front() {
+                        self.not_asked(&next.todo, "skipped", "no_space");
+                        self.copied.in_part = true;
+                    }
+                    continue;
+                }
+                (Ok(()), Some(_)) => match window.pop_front() {
+                    Some(next) => self.one(next),
+                    None => return Ok(()),
+                },
             };
-            if let Err(ended) = stop {
+            if let Err(ended) = went {
                 if matches!(ended, Ended::Stopped) {
-                    // The device was asked for none of what is left: it is
-                    // as it was.
                     for left in window {
-                        self.not_asked(&left.todo);
+                        self.not_asked(&left.todo, "skipped", "stopped");
                     }
                 }
                 return Err(ended);
             }
             self.run.save(&self.copied, false);
         }
-        Ok(())
     }
 
-    fn not_asked(&mut self, todo: &Todo) {
+    /// What was issued and the device was not asked for: it is as it was.
+    fn not_asked(&mut self, todo: &Todo, state: &'static str, code: &'static str) {
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: Some(Settled::NotDone),
-            failed: Some(("skipped", "stopped", None)),
+            failed: Some((state, code, None)),
         });
     }
 
@@ -1294,6 +1328,15 @@ impl<'r, 'a> Copying<'r, 'a> {
         let Some(path) = todo.action.path.as_deref().and_then(ObjectPath::new) else {
             return Err(Ended::Failed("device", None));
         };
+        // A master may have gone since its window was made.
+        if transfer.is_none()
+            && let Some((state, code)) = self.keeps(&todo.action)?
+        {
+            self.not_asked(&todo, state, code);
+            self.copied.in_part = true;
+            self.copied.failed += u64::from(state != "skipped");
+            return Ok(());
+        }
         let expected = transfer.as_ref().map(PreparedTransfer::expected);
         let began = Instant::now();
         let done = match &transfer {
@@ -1526,8 +1569,9 @@ impl<'r, 'a> Copying<'r, 'a> {
                 return Err(Ended::Failed("not_authorised", None));
             }
             // What is left is left whole, so that the last of what is wanted
-            // is what goes without.
+            // is what goes without: what is of this window too.
             DeviceError::NoSpace if action.kind == Kind::Add => {
+                self.full = true;
                 let left: Vec<Todo> = self
                     .todo
                     .iter()

@@ -135,7 +135,9 @@ pub(crate) enum Received {
 pub(crate) struct Stores {
     /// `server.db`.
     server: Arc<ServerStore>,
-    adding_source: Mutex<()>,
+    /// Held while a folder is registered, as a source or for a device: each
+    /// is checked against every other.
+    registering: Mutex<()>,
     /// `library.db`, on a server that is a hub. Creating a library puts it
     /// here, and holds this for writing while it does, so that of two calls
     /// to create one the second finds the first's.
@@ -146,7 +148,7 @@ impl Stores {
     pub(crate) fn new(server: impl Into<Arc<ServerStore>>, library: Option<LibraryStore>) -> Self {
         Self {
             server: server.into(),
-            adding_source: Mutex::default(),
+            registering: Mutex::default(),
             library: RwLock::new(library),
         }
     }

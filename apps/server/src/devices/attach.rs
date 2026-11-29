@@ -194,7 +194,9 @@ fn place(
             driver,
         })));
     }
-    let bound = server.sync_root(root)?.filter(|path| path.is_dir());
+    let bound = server
+        .sync_folder(target.id, root)?
+        .filter(|path| path.is_dir());
     let (Some(path), Some(true)) = (bound, identity.host.map(|host| host == core.server_id()))
     else {
         return Ok(Place::Away(Some(SyncDeviceProblemReason::RootUnbound)));
@@ -272,6 +274,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place) {
                     (false, state.read.is_none() && state.trouble.is_none())
                 } else {
                     state.here = Some(here);
+                    state.arrivals += 1;
                     state.since_ms = Some(now);
                     state.problem = None;
                     state.read = None;

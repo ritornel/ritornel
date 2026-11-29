@@ -201,6 +201,20 @@ impl Places {
     }
 }
 
+impl Places {
+    /// Every volume that is on the disk this one is on.
+    pub(super) fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
+        let disk = |volume: &Volume| Some(self.on_disk(volume)?.0);
+        let Some(own) = disk(volume) else {
+            return Vec::new();
+        };
+        self.volumes()
+            .into_iter()
+            .filter(|one| disk(one).as_ref() == Some(&own))
+            .collect()
+    }
+}
+
 fn text(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let text = text.trim();
@@ -315,6 +329,29 @@ mod tests {
         assert_eq!(usb.speed.as_deref(), Some("high"));
         assert_eq!(volumes[1].root, Path::new("/media/card"));
         assert_eq!(volumes[1].usb, None);
+    }
+
+    #[test]
+    fn the_volumes_of_one_disk_are_ejected_together() {
+        let (dir, places) = machine();
+        let usb = dir.path().join("sys/devices/pci0/usb1/1-2/host1/block/sdb");
+        fs::create_dir_all(usb.join("sdb2")).unwrap();
+        fs::write(usb.join("sdb2/partition"), "2").unwrap();
+        std::os::unix::fs::symlink(usb.join("sdb2"), dir.path().join("sys/dev/block/8:18"))
+            .unwrap();
+        let more = "34 22 8:18 / /media/second rw - ext4 /dev/sdb2 rw\n";
+        fs::write(dir.path().join("mountinfo"), format!("{MOUNTS}{more}")).unwrap();
+        let volumes = places.volumes();
+        assert_eq!(volumes.len(), 3);
+        for (volume, together) in [(0, vec![0, 2]), (1, vec![1]), (2, vec![0, 2])] {
+            let expected: Vec<_> = together.iter().map(|at| volumes[*at].clone()).collect();
+            assert_eq!(places.ejected_with(&volumes[volume]), expected);
+        }
+        let gone = Volume {
+            root: PathBuf::from("/media/gone"),
+            ..volumes[0].clone()
+        };
+        assert!(places.ejected_with(&gone).is_empty());
     }
 
     #[test]

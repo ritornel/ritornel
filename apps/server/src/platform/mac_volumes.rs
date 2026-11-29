@@ -14,7 +14,9 @@ use super::plist::{Value, parse};
 /// Where the system mounts them.
 const MOUNTS: &str = "/Volumes";
 
-/// The internal disks, which are described once: none becomes removable.
+/// What is on internal disks whose media stays in them, which is described
+/// once: none becomes removable. A slot's disk is internal too, and what is in
+/// it is another card's the next time.
 static INTERNAL: Mutex<Option<HashSet<(String, PathBuf)>>> = Mutex::new(None);
 
 fn plist(program: &str, args: &[&str]) -> Option<Value> {
@@ -44,6 +46,9 @@ pub(crate) fn volumes() -> Vec<Volume> {
             }
             let info = plist("/usr/sbin/diskutil", &["info", "-plist", &device])?;
             let Some(mut volume) = described(&info, &mount) else {
+                if !stays_internal(&info) {
+                    return None;
+                }
                 let mut internal = INTERNAL.lock().unwrap_or_else(PoisonError::into_inner);
                 internal.get_or_insert_default().insert((device, mount));
                 return None;
@@ -72,12 +77,17 @@ fn internal(device: &str, mount: &Path) -> bool {
         .is_some_and(|known| known.contains(&(device.to_owned(), mount.to_owned())))
 }
 
+/// A disk and each part of it.
+fn parts(disk: &Value) -> impl Iterator<Item = &Value> {
+    let parts = disk.array("Partitions").chain(disk.array("APFSVolumes"));
+    std::iter::once(disk).chain(parts)
+}
+
 /// Each volume that is mounted, by its device.
 fn mounted(list: &Value) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     for disk in list.array("AllDisksAndPartitions") {
-        let parts = disk.array("Partitions").chain(disk.array("APFSVolumes"));
-        for part in std::iter::once(disk).chain(parts) {
+        for part in parts(disk) {
             if let (Some(device), Some(mount)) =
                 (part.text("DeviceIdentifier"), part.text("MountPoint"))
             {
@@ -86,6 +96,52 @@ fn mounted(list: &Value) -> Vec<(String, PathBuf)> {
         }
     }
     found
+}
+
+/// Whether what is described is on this disk for good.
+fn stays_internal(info: &Value) -> bool {
+    info.flag("Internal") == Some(true) && info.flag("RemovableMedia") != Some(true)
+}
+
+/// The mounts of every volume on the disk that the one at `mount` is on. An
+/// APFS container is a disk of its own in the list, kept on a partition of a
+/// disk.
+fn together(list: &Value, mount: &Path) -> Vec<PathBuf> {
+    let disk = |entry: &Value| {
+        let store = entry.array("APFSPhysicalStores").next();
+        let name = store.unwrap_or(entry).text("DeviceIdentifier")?.to_owned();
+        // `disk4s2` is a partition of `disk4`.
+        let number = name.strip_prefix("disk")?;
+        let whole = number.split('s').next()?;
+        Some(whole.to_owned())
+    };
+    let disks: Vec<(Option<String>, Vec<PathBuf>)> = list
+        .array("AllDisksAndPartitions")
+        .map(|entry| {
+            let mounts = parts(entry).filter_map(|part| part.text("MountPoint"));
+            (disk(entry), mounts.map(PathBuf::from).collect())
+        })
+        .collect();
+    let own = disks
+        .iter()
+        .find(|(_, mounts)| mounts.iter().any(|one| one == mount))
+        .and_then(|(disk, _)| disk.clone());
+    disks
+        .into_iter()
+        .filter(|(disk, _)| own.is_some() && *disk == own)
+        .flat_map(|(_, mounts)| mounts)
+        .collect()
+}
+
+/// Every volume on the disk one is on: they are ejected together.
+pub(crate) fn volumes_ejected_with(volume: &Volume) -> Vec<Volume> {
+    let together = plist("/usr/sbin/diskutil", &["list", "-plist"])
+        .map(|list| together(&list, &volume.root))
+        .unwrap_or_default();
+    volumes()
+        .into_iter()
+        .filter(|one| together.contains(&one.root))
+        .collect()
 }
 
 /// A volume as `diskutil info` describes it, if it can be taken away.
@@ -240,6 +296,37 @@ mod tests {
     }
 
     #[test]
+    fn the_volumes_of_one_disk_are_ejected_together() {
+        let list = read(
+            "<dict><key>AllDisksAndPartitions</key><array>
+               <dict><key>DeviceIdentifier</key><string>disk4</string>
+                 <key>Partitions</key><array>
+                   <dict><key>DeviceIdentifier</key><string>disk4s1</string>
+                     <key>MountPoint</key><string>/Volumes/ONE</string></dict>
+                   <dict><key>DeviceIdentifier</key><string>disk4s2</string></dict>
+                 </array></dict>
+               <dict><key>DeviceIdentifier</key><string>disk5</string>
+                 <key>APFSPhysicalStores</key><array>
+                   <dict><key>DeviceIdentifier</key><string>disk4s2</string></dict></array>
+                 <key>APFSVolumes</key><array>
+                   <dict><key>DeviceIdentifier</key><string>disk5s1</string>
+                     <key>MountPoint</key><string>/Volumes/TWO</string></dict>
+                 </array></dict>
+               <dict><key>DeviceIdentifier</key><string>disk41</string>
+                 <key>MountPoint</key><string>/Volumes/OTHER</string></dict>
+             </array></dict>",
+        );
+        let both = ["/Volumes/ONE", "/Volumes/TWO"].map(PathBuf::from);
+        assert_eq!(together(&list, Path::new("/Volumes/ONE")), both);
+        assert_eq!(together(&list, Path::new("/Volumes/TWO")), both);
+        assert_eq!(
+            together(&list, Path::new("/Volumes/OTHER")),
+            [PathBuf::from("/Volumes/OTHER")]
+        );
+        assert!(together(&list, Path::new("/Volumes/GONE")).is_empty());
+    }
+
+    #[test]
     fn only_a_volume_that_can_be_taken_away_is_one() {
         let info = |internal: bool, bus: &str| {
             read(&format!(
@@ -256,6 +343,12 @@ mod tests {
         assert_eq!(volume.filesystem.as_deref(), Some("msdos"));
         assert!(volume.removable);
         assert!(described(&info(true, "PCI-Express"), Path::new("/")).is_none());
+        // Only what stays is never described again.
+        assert!(stays_internal(&info(true, "PCI-Express")));
+        assert!(!stays_internal(&info(false, "Disk Image")));
+        let slot = read("<dict><key>Internal</key><true/><key>RemovableMedia</key><true/></dict>");
+        assert!(!stays_internal(&slot));
+        assert!(!stays_internal(&read("<dict></dict>")));
         assert!(described(&info(false, "Disk Image"), Path::new("/Volumes/I")).is_none());
     }
 

@@ -747,7 +747,7 @@ fn progress(detail: &SyncDeviceDetail) -> String {
 
 fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     let quiet = args.server.json;
-    let (detail, ended) = server::ask_for(
+    let (started, done) = server::ask_for(
         &args.server,
         env,
         args.no_wait.then_some(server::ANSWER_WAIT),
@@ -778,12 +778,12 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                     skip_retags: args.skip_retags,
                 })
                 .await?;
+            if args.no_wait {
+                return Ok((started, None));
+            }
             let mut last = String::new();
             loop {
                 let detail = get().await?;
-                if args.no_wait {
-                    return Ok((detail, None));
-                }
                 let of_run = detail
                     .run
                     .as_ref()
@@ -796,12 +796,21 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                 }
                 let job = client.job(started.job.job_id).await?.job;
                 if job.state.ended() {
-                    return Ok((get().await?, Some(job)));
+                    return Ok((started, Some((get().await?, job))));
                 }
                 tokio::time::sleep(LOOK_EVERY).await;
             }
         },
     )?;
+    let Some((detail, job)) = done else {
+        return server::print(
+            &args.server,
+            out,
+            &started,
+            serde_json::to_string_pretty,
+            |started| format!("A sync has begun. Its job is {}.\n", started.job.job_id),
+        );
+    };
     server::print(
         &args.server,
         out,
@@ -809,10 +818,11 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
         serde_json::to_string_pretty,
         render,
     )?;
-    let outcome = detail.run.as_ref().and_then(|run| run.outcome);
-    match ended {
-        Some(job) if job.state != JobState::Succeeded => Err(Error::Job(job.state.as_str())),
-        Some(_) if outcome == Some(SyncDeviceOutcome::FailedInPart) => Err(Error::SyncInPart),
+    if job.state != JobState::Succeeded {
+        return Err(Error::Job(job.state.as_str()));
+    }
+    match detail.run.and_then(|run| run.outcome) {
+        Some(SyncDeviceOutcome::FailedInPart) => Err(Error::SyncInPart),
         _ => Ok(()),
     }
 }
@@ -1023,15 +1033,24 @@ fn render_actions(actions: &SyncDeviceActions) -> String {
         .rows
         .iter()
         .map(|row| match row {
-            SyncDeviceRow::Group(group) => format!(
-                "{}  {} - {}, {} tracks, {}, {}\n",
-                group.group_id,
-                shown(group.artist.as_deref()),
-                shown(group.title.as_deref()),
-                group.tracks,
-                size(group.bytes),
-                said(&group.state)
-            ),
+            SyncDeviceRow::Group(group) => {
+                // A source's has the name of neither.
+                let named = match (&group.artist, &group.title) {
+                    (None, None) => String::new(),
+                    (artist, title) => format!(
+                        "{} - {}, ",
+                        shown(artist.as_deref()),
+                        shown(title.as_deref())
+                    ),
+                };
+                format!(
+                    "{}  {named}{} tracks, {}, {}\n",
+                    group.group_id,
+                    group.tracks,
+                    size(group.bytes),
+                    said(&group.state)
+                )
+            }
             SyncDeviceRow::Track(row) => {
                 let error = row
                     .error
@@ -1145,6 +1164,30 @@ mod tests {
             ..SetArgs::default()
         };
         assert!(matches!(changes(&wrong), Err(Error::Usage(_))));
+    }
+
+    #[test]
+    fn a_group_with_no_name_is_shown_by_what_is_in_it() {
+        let group = |named: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "row": "group", "groupId": "source:1", "title": null, "artist": null,
+                "tracks": 3, "bytes": 0, "bytesDone": 0, "state": "waiting",
+            });
+            for (field, value) in named.as_object().unwrap() {
+                row[field] = value.clone();
+            }
+            let row: SyncDeviceRow = serde_json::from_value(row).unwrap();
+            render_actions(&SyncDeviceActions {
+                rows: vec![row],
+                total: 1,
+                offset: 0,
+            })
+        };
+        assert!(group(serde_json::json!({})).starts_with("source:1  3 tracks, "));
+        assert!(
+            group(serde_json::json!({ "title": "Tin Weather" }))
+                .starts_with("source:1  ? - Tin Weather, 3 tracks, ")
+        );
     }
 
     #[test]

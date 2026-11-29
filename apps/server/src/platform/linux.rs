@@ -29,6 +29,13 @@ pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
     super::linux_volumes::Places::default().volumes()
 }
 
+/// Every volume on the disk one is on: they are ejected together.
+pub(crate) fn volumes_ejected_with(
+    volume: &ritornel_device::Volume,
+) -> Vec<ritornel_device::Volume> {
+    super::linux_volumes::Places::default().ejected_with(volume)
+}
+
 /// Unmounts a volume and powers its disk off.
 pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
     let places = super::linux_volumes::Places::default();

@@ -59,14 +59,33 @@ pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
         .collect()
 }
 
+/// The letter a volume is at.
+fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
+    let root = plain_path(&volume.root);
+    let mut name = root.to_str()?.chars();
+    let letter = name.next().filter(char::is_ascii_alphabetic)?;
+    (name.next() == Some(':')).then_some(letter)
+}
+
+/// Every volume on the disk one is on: its media is ejected with them all.
+pub(crate) fn volumes_ejected_with(
+    volume: &ritornel_device::Volume,
+) -> Vec<ritornel_device::Volume> {
+    let disk =
+        |volume: &ritornel_device::Volume| ritornel_windows::volume::disk(letter_of(volume)?).ok();
+    let Some(own) = disk(volume) else {
+        return vec![volume.clone()];
+    };
+    volumes()
+        .into_iter()
+        .filter(|one| disk(one) == Some(own))
+        .collect()
+}
+
 /// Dismounts a drive and ejects it.
 pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
     let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
-    let letter = volume
-        .root
-        .to_str()
-        .and_then(|root| root.chars().next())
-        .ok_or_else(gone)?;
+    let letter = letter_of(volume).ok_or_else(gone)?;
     // Another card may be in it now.
     let now = ritornel_windows::volume::describe(letter).ok_or_else(gone)?;
     if now.serial != volume.identity.serial {
@@ -308,4 +327,26 @@ pub(crate) fn set_shared_mode(_path: &Path) {}
 #[cfg(test)]
 pub(crate) fn assert_private_mode(path: &Path) {
     assert!(path.exists(), "{}", path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_is_at_its_letter_however_its_root_is_written() {
+        let at = |root: &str| {
+            letter_of(&ritornel_device::Volume {
+                root: PathBuf::from(root),
+                identity: ritornel_device::VolumeIdentity::default(),
+                filesystem: None,
+                removable: true,
+                usb: None,
+            })
+        };
+        assert_eq!(at(r"E:\"), Some('E'));
+        assert_eq!(at(r"\\?\E:\Sync"), Some('E'));
+        assert_eq!(at(r"\\server\share"), None);
+        assert_eq!(at(""), None);
+    }
 }

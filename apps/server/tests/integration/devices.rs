@@ -20,11 +20,11 @@ use ritornel_client::contract::{
     SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceBasis,
     SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery, SyncDeviceDetail,
-    SyncDeviceGroupBy, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
-    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDeviceProblemReason,
-    SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup, SyncDeviceSourceSpec,
-    SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit,
-    SyncDeviceWhenFull, TokenRole, Topic,
+    SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceNotSent, SyncDeviceOnConnect,
+    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup,
+    SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow,
+    SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -110,6 +110,8 @@ struct Machine {
     ejected: AtomicU64,
     /// Whether something else uses them.
     in_use: AtomicBool,
+    /// Whether they are all on one disk.
+    one_disk: AtomicBool,
     wake: Mutex<Option<Wake>>,
 }
 
@@ -162,11 +164,19 @@ impl VolumeHost for Shared {
             return Err(io::Error::from(io::ErrorKind::ResourceBusy));
         }
         let mut volumes = self.0.volumes.lock().unwrap();
+        let one_disk = self.0.one_disk.load(Ordering::SeqCst);
         let before = volumes.len();
-        volumes.retain(|one| one.identity != volume.identity);
-        assert_eq!(volumes.len() + 1, before, "what is ejected is there");
+        volumes.retain(|one| one.identity != volume.identity && !one_disk);
+        assert!(volumes.len() < before, "what is ejected is there");
         self.0.ejected.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
+        if self.0.one_disk.load(Ordering::SeqCst) {
+            return self.volumes();
+        }
+        vec![volume.clone()]
     }
 
     fn watch(&self, wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
@@ -259,14 +269,40 @@ impl Rig {
     }
 
     async fn restart(&mut self) {
+        self.stop().await;
+        self.begin(None).await;
+    }
+
+    async fn stop(&mut self) {
         self.server.take().unwrap().stop().await.unwrap();
-        let server = start(
-            &self.scratch,
-            Self::run(Run::default(), &self.machine, None),
+    }
+
+    /// What a server that was stopped holds of its own.
+    fn store(&self) -> ritornel_engine::ServerStore {
+        ritornel_engine::ServerStore::open(
+            &self.scratch.data_dir().join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
         )
-        .await;
+        .unwrap()
+    }
+
+    /// Starts a server that was stopped.
+    async fn begin(&mut self, hook: Option<RunHook>) {
+        let run = Self::run(Run::default(), &self.machine, hook);
+        let server = start(&self.scratch, run).await;
         self.client = owner(&server).await;
         self.server = Some(server);
+    }
+
+    async fn try_add(&self, path: &Path) -> Result<Id, ritornel_client::Error> {
+        add_folder(&self.client, path).await
+    }
+
+    async fn try_source(&self, path: &Path, name: &str) -> Result<Id, ritornel_client::Error> {
+        let path = path.to_str().unwrap();
+        let added = self.client.add_source(key(), name, path).await?;
+        Ok(added.source.source_id)
     }
 
     fn server(&self) -> &Server {
@@ -370,6 +406,15 @@ impl Rig {
         .await
     }
 
+    /// Reads a device that is there as if it had just come.
+    async fn read_again(&self, device: Id) {
+        self.ready(device).await;
+        for ignored in [true, false] {
+            self.set(device, |set| set.ignored = Some(ignored)).await;
+        }
+        self.ready(device).await;
+    }
+
     async fn set(&self, device: Id, change: impl FnOnce(&mut SetSyncDeviceParams)) -> SyncDevice {
         let mut params = settings(device);
         change(&mut params);
@@ -458,6 +503,17 @@ impl Rig {
             })
             .collect()
     }
+}
+
+async fn add_folder(client: &Client, path: &Path) -> Result<Id, ritornel_client::Error> {
+    let params = AddSyncFolderParams {
+        idempotency_key: key(),
+        path: path.to_str().unwrap().to_owned(),
+        name: "Invented".to_owned(),
+        purpose: None,
+    };
+    let added = client.call::<DevicesAddFolder>(&params).await?;
+    Ok(added.device.device_id)
 }
 
 enum Of {
@@ -1242,9 +1298,9 @@ async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_i
         rig.until(device, "crashed", |_| files(&path).len() == 1)
             .await;
         rig.restart().await;
-        // The job that is put back finds its run closed.
-        let (state, _) = rig.ended(started.job.job_id).await;
-        assert_eq!(state, JobState::Failed);
+        // Its job was ended before anything could be asked of this one.
+        let left = rig.client.job(started.job.job_id).await.unwrap().job;
+        assert_eq!(left.state, JobState::Failed);
         let found = rig.ready(device).await;
         assert_eq!(found.run.unwrap().outcome, Some(SyncDeviceOutcome::CutOff));
         assert_eq!(found.facts.tracks, 1);
@@ -1469,6 +1525,376 @@ async fn a_run_that_is_stopped_leaves_nothing_half_written_and_holds_its_device_
     .await;
 }
 
+/// A hook that holds a run at the first point that `is` the one, until it is
+/// told to go on, and says that it is there.
+fn held_at(
+    is: impl Fn(RunPoint) -> bool + Send + Sync + 'static,
+) -> (RunHook, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let (reached, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (here, on) = (Arc::clone(&reached), Arc::clone(&go));
+    let hook = once_at(is, move || {
+        here.store(true, Ordering::SeqCst);
+        while !on.load(Ordering::SeqCst) {
+            // sleep: the test says when to go on.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    });
+    (hook, reached, go)
+}
+
+async fn set_soon(flag: &AtomicBool) {
+    while !flag.load(Ordering::SeqCst) {
+        tick().await;
+    }
+}
+
+fn states(rows: &[SyncDeviceTrackRow], state: SyncDeviceActionState) -> usize {
+    rows.iter().filter(|row| row.state == state).count()
+}
+
+fn codes(rows: &[SyncDeviceTrackRow]) -> Vec<Option<&str>> {
+    rows.iter()
+        .map(|row| row.error.as_ref().map(|error| error.code.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sync_that_is_asked_for_as_another_ends_is_a_job_of_its_own() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, _) = rig.set_up("car").await;
+        let plan_revision = rig.ready(device).await.plan.unwrap().plan_revision;
+        let mut jobs = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let params = SyncDeviceSyncParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision,
+                adopt: false,
+                accept_cut: false,
+                skip_retags: false,
+            };
+            // As soon as it may be.
+            let started = loop {
+                match rig.client.call::<DevicesSync>(&params).await {
+                    Ok(started) => break started,
+                    Err(refused) => {
+                        assert_eq!(refusal(refused).1.as_deref(), Some("busy"));
+                    }
+                }
+            };
+            assert!(jobs.insert(started.job.job_id), "another's job is answered");
+            assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+            // Sent again, it answers with its own.
+            let again = rig.client.call::<DevicesSync>(&params).await.unwrap();
+            assert_eq!(again.job.job_id, started.job.job_id);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sync_that_an_earlier_server_left_is_failed_and_stands_in_for_none() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let (device, _) = rig.set_up("car").await;
+        rig.stop().await;
+        let left = {
+            let store = rig.store();
+            let command = ritornel_engine::Command {
+                id: key(),
+                fingerprint: ritornel_engine::Fingerprint::of("devices.sync", b"{}"),
+            };
+            let new = ritornel_engine::NewJob {
+                kind: "devices.sync",
+                dedupe_key: device.to_string(),
+                target: device,
+                target_kind: "device",
+                params_json: "{}".to_owned(),
+                session: None,
+            };
+            let (job, created) = store.start_job(command, "devices.sync", new).unwrap();
+            assert!(created);
+            job.public_id
+        };
+        rig.begin(None).await;
+        // It is failed as the server starts: nothing ever ran it.
+        let found = rig.client.job(left).await.unwrap().job;
+        assert_eq!((found.state, found.started_at), (JobState::Failed, None));
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        assert_ne!(started.job.job_id, left);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_stopped_between_two_files_leaves_nothing_of_its_window_in_doubt() {
+    bounded(async {
+        let (hook, reached, go) = held_at(|point| point == RunPoint::AfterAction(0));
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, path) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+        rig.client
+            .cancel_job(key(), started.job.job_id)
+            .await
+            .unwrap();
+        go.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Cancelled);
+        let rows = rig.rows(device, Of::Run(started.run_id)).await;
+        // As the run wrote it down, and not as the read after it settled it.
+        assert_eq!(
+            codes(&rows),
+            [None, Some("stopped"), Some("stopped")],
+            "{rows:#?}"
+        );
+        assert_eq!(states(&rows, SyncDeviceActionState::Done), 1);
+        assert_eq!(states(&rows, SyncDeviceActionState::Skipped), 2);
+        assert_eq!(files(&path).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_is_left_of_a_window_goes_without_where_one_does_not_fit() {
+    bounded(async {
+        let full = Arc::new(AtomicBool::new(false));
+        let fill = Arc::clone(&full);
+        let hook = once_at(
+            |point| point == RunPoint::BeforeAction(1),
+            move || {
+                fill.store(true, Ordering::SeqCst);
+                true
+            },
+        );
+        let run = Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(held::Held {
+                    full: Arc::clone(&full),
+                    ..held::Held::default()
+                })]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let rig = Rig::with(run, Some(hook)).await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        rig.ended(started.job.job_id).await;
+        let found = rig.ready(device).await;
+        assert_eq!(
+            found.run.unwrap().outcome,
+            Some(SyncDeviceOutcome::FailedInPart)
+        );
+        let rows = rig.rows(device, Of::Run(started.run_id)).await;
+        assert_eq!(
+            codes(&rows),
+            [None, Some("no_space"), Some("no_space")],
+            "{rows:#?}"
+        );
+        assert_eq!(states(&rows, SyncDeviceActionState::Failed), 1);
+        assert_eq!(states(&rows, SyncDeviceActionState::Skipped), 1);
+        assert_eq!(files(&root).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_master_that_goes_as_its_file_is_about_to_be_removed_keeps_it() {
+    bounded(async {
+        let (armed, music) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PathBuf::new())),
+        );
+        let (on, at) = (Arc::clone(&armed), Arc::clone(&music));
+        // Every remove is issued: one master goes, and one is another file.
+        let hook = once_at(
+            move |point| matches!(point, RunPoint::BeforeAction(_)) && on.load(Ordering::SeqCst),
+            move || {
+                let album = at.lock().unwrap().join("Tin Weather");
+                std::fs::remove_file(album.join("03.mp3")).unwrap();
+                std::fs::write(album.join("02.mp3"), b"something else").unwrap();
+                true
+            },
+        );
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        *music.lock().unwrap() = rig.music();
+        let (device, path) = rig.set_up("car").await;
+        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        armed.store(true, Ordering::SeqCst);
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+        assert_eq!(
+            files(&path).keys().cloned().collect::<Vec<_>>(),
+            [path_of(2, "Moss Arcade"), path_of(3, "Moss Arcade")]
+        );
+        let rows = rig.rows(device, Of::Run(started.run_id)).await;
+        let of = |title: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.title.as_deref() == Some(title))
+                .unwrap();
+            (row.state, row.error.as_ref().map(|one| one.code.clone()))
+        };
+        assert_eq!(of("Paper Kites"), (SyncDeviceActionState::Done, None));
+        assert_eq!(
+            of("Lanternfish"),
+            (
+                SyncDeviceActionState::Skipped,
+                Some("master_unavailable".to_owned())
+            )
+        );
+        assert_eq!(
+            of("Salt Road"),
+            (
+                SyncDeviceActionState::Failed,
+                Some("master_gone".to_owned())
+            )
+        );
+        // Nothing of it is in doubt, and the file that stays is recorded.
+        assert_eq!(rig.ready(device).await.facts.tracks, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_choice_that_was_carried_out_is_not_again_whatever_else_failed() {
+    bounded(async {
+        let (armed, folder) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PathBuf::new())),
+        );
+        let (on, at) = (Arc::clone(&armed), Arc::clone(&folder));
+        // Something is put where the third file goes, so that the run fails
+        // in part.
+        let hook = once_at(
+            move |point| matches!(point, RunPoint::BeforeAction(_)) && on.load(Ordering::SeqCst),
+            move || {
+                let path = at.lock().unwrap().join(path_of(3, "Moss Arcade"));
+                std::fs::write(path, b"in the way").unwrap();
+                true
+            },
+        );
+        let mut rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, path) = rig.set_up("car").await;
+        *folder.lock().unwrap() = path.clone();
+        let first = files(&path);
+        let mine = path.join(path_of(1, "Moss Arcade"));
+        std::fs::write(&mine, b"another file").unwrap();
+        std::fs::remove_file(path.join(path_of(3, "Moss Arcade"))).unwrap();
+        rig.read_again(device).await;
+        let revision = rig.ready(device).await.plan.unwrap().plan_revision;
+        rig.client
+            .call::<DevicesResolve>(&ResolveSyncDeviceParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision: revision,
+                choices: Vec::new(),
+                all: Some(SyncDeviceChoice::KeepLibrary),
+            })
+            .await
+            .unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
+        assert_eq!(
+            files(&path)[&path_of(1, "Moss Arcade")],
+            first[&path_of(1, "Moss Arcade")]
+        );
+        // The same file put there again is another's to choose about.
+        std::fs::write(&mine, b"another file").unwrap();
+        std::fs::remove_file(path.join(path_of(3, "Moss Arcade"))).unwrap();
+        rig.restart().await;
+        let found = rig.ready(device).await;
+        assert_eq!(found.plan.unwrap().counts.conflict.tracks, 1);
+        assert!(reasons(&found.device).contains(&"conflict"));
+        let (_, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(std::fs::read(&mine).unwrap(), b"another file");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_a_device_held_is_kept_before_anything_is_written_to_it() {
+    bounded(async {
+        let hook = once_at(|point| point == RunPoint::BeforeAction(0), || false);
+        let mut rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, path) = rig.folder("car").await;
+        std::fs::create_dir_all(path.join("Music/Old")).unwrap();
+        std::fs::write(path.join("Music/Old/mine.mp3"), b"mine").unwrap();
+        rig.read_again(device).await;
+        rig.want_everything(device).await;
+        rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        rig.until(device, "set up", |found| {
+            found.device.setup == SyncDeviceSetup::Ready
+                && found.run.as_ref().is_some_and(|run| run.actions_total == 3)
+        })
+        .await;
+        rig.stop().await;
+        // It is not read again, and what is said of it is what was kept.
+        std::fs::rename(&path, rig.scratch.0.join("elsewhere")).unwrap();
+        rig.begin(None).await;
+        let found = rig
+            .client
+            .call::<DevicesUnmanaged>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.total, 1);
+        assert_eq!(found.files[0].path, "Music/Old/mine.mp3");
+        let found = rig.get(device).await;
+        assert!(!found.device.connection.attached);
+        assert_eq!(files(&rig.scratch.0.join("elsewhere")).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_that_begins_again_is_found_after_a_crash_in_the_middle_of_it() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let (device, path) = rig.set_up("car").await;
+        rig.stop().await;
+        std::fs::remove_dir_all(path.join(".ritornel")).unwrap();
+        // Its new root is the library's, and not yet this machine's.
+        let (reached, at) = (Arc::new(AtomicBool::new(false)), RunPoint::EpochBegun);
+        let here = Arc::clone(&reached);
+        let hook = once_at(
+            move |point| point == at,
+            move || {
+                here.store(true, Ordering::SeqCst);
+                false
+            },
+        );
+        rig.begin(Some(hook)).await;
+        let found = rig.ready(device).await;
+        assert!(reasons(&found.device).contains(&"storage_changed"));
+        rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+        rig.restart().await;
+        let found = rig.ready(device).await;
+        assert!(is_at(&found, &path), "{found:#?}");
+        assert!(reasons(&found.device).contains(&"storage_changed"));
+        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        // And is there still by what its marker names.
+        rig.restart().await;
+        assert!(is_at(&rig.ready(device).await, &path));
+    })
+    .await;
+}
+
 // ------------------------------------------------------------ what it stands on
 
 #[tokio::test]
@@ -1627,6 +2053,100 @@ async fn a_folder_that_is_synced_when_the_library_changes_is_and_stops_at_a_brea
     .await;
 }
 
+#[tokio::test]
+async fn a_folder_is_registered_once_and_for_one_thing() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let dir = |name: &str| {
+            let path = rig.scratch.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let in_field = || (ErrorCode::Invalid, Some("path".to_owned()));
+        // At once, by two clients, one of two is and the other is told why
+        // not.
+        let other = owner(rig.server()).await;
+        for at in 0..12 {
+            let (a, b) = (dir(&format!("{at}/outer")), dir(&format!("{at}/outer/in")));
+            let one = add_folder(&rig.client, &a);
+            let two = add_folder(&other, if at % 2 == 0 { &a } else { &b });
+            let (one, two) = tokio::join!(one, two);
+            assert!(one.is_ok() != two.is_ok(), "{at}: {one:?} {two:?}");
+            let both = dir(&format!("{at}/both"));
+            let device = add_folder(&other, &both);
+            let name = format!("both {at}");
+            let (device, source) = tokio::join!(device, rig.try_source(&both, &name));
+            assert!(
+                device.is_ok() != source.is_ok(),
+                "{at}: {device:?} {source:?}"
+            );
+        }
+        // A source is no folder of a device's, in either direction.
+        let (_, synced) = rig.folder("devices/one").await;
+        for path in [
+            synced.clone(),
+            dir("devices/one/in"),
+            rig.scratch.0.join("devices"),
+        ] {
+            let refused = rig.try_source(&path, "music").await.unwrap_err();
+            assert_eq!(refusal(refused), in_field(), "{path:?}");
+        }
+        // Nor is any of them on a player that is attached.
+        let (player, root) = plugged_among(&rig).await;
+        rig.ready(player).await;
+        for path in [root.clone(), dir("PLAYER/Sync"), rig.scratch.0.clone()] {
+            assert_eq!(refusal(rig.try_add(&path).await.unwrap_err()), in_field());
+            let refused = rig.try_source(&path, "music").await.unwrap_err();
+            assert_eq!(refusal(refused), in_field(), "{path:?}");
+        }
+        // One whose marker is a player's is not a folder of its own.
+        rig.want_everything(player).await;
+        rig.synced(player, |ask| ask.adopt = true).await;
+        let copy = dir("copy/.ritornel");
+        std::fs::copy(root.join(".ritornel/root.json"), copy.join("root.json")).unwrap();
+        rig.machine.unplug();
+        rig.until(player, "away", |found| !found.device.connection.attached)
+            .await;
+        let refused = rig.try_add(&rig.scratch.0.join("copy")).await.unwrap_err();
+        assert_eq!(refusal(refused), in_field());
+        // Away, what it is on is another's to use.
+        rig.try_source(&dir("PLAYER/Sync"), "theirs").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_setting_that_changes_as_a_device_is_synced_is_planned_for_once_it_is_not() {
+    bounded(async {
+        let (hook, reached, go) = held_at(|point| point == RunPoint::BeforeAction(1));
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, _) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+        let before = rig.get(device).await.plan.unwrap().plan_revision;
+        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        assert_eq!(rig.get(device).await.plan.unwrap().plan_revision, before);
+        go.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+        let found = rig.ready(device).await;
+        assert_eq!(found.plan.unwrap().counts.remove.tracks, 3);
+        // What it was already is no change, and it does not come again.
+        let since = found.device.connection.since_ms;
+        let device_revision = found.device.device_revision;
+        rig.set(device, |set| set.ignored = Some(false)).await;
+        let same = rig.get(device).await;
+        assert!(same.device.connection.attached && same.device.connection.since_ms == since);
+        assert_eq!(same.device.activity, SyncDeviceActivity::Idle);
+        assert!(same.device.device_revision >= device_revision);
+        // What is wanted again is read as if it had just come.
+        rig.set(device, |set| set.ignored = Some(true)).await;
+        rig.set(device, |set| set.ignored = Some(false)).await;
+        assert_eq!(rig.ready(device).await.device.setup, SyncDeviceSetup::Ready);
+    })
+    .await;
+}
+
 // --------------------------------------------------------------- the player
 
 /// A player of this test's, on a volume of its own.
@@ -1647,7 +2167,10 @@ fn player(rig: &Rig) -> PathBuf {
 }
 
 async fn plugged(rig: &Rig) -> (Id, PathBuf) {
-    let root = player(rig);
+    plugged_at(rig, player(rig)).await
+}
+
+async fn plugged_at(rig: &Rig, root: PathBuf) -> (Id, PathBuf) {
     rig.machine.plug(&root, "1234-ABCD");
     let device = loop {
         if let Some(device) = rig.list().await.first() {
@@ -1656,6 +2179,22 @@ async fn plugged(rig: &Rig) -> (Id, PathBuf) {
         tick().await;
     };
     (device, root)
+}
+
+/// As [`plugged`], where there are other devices.
+async fn plugged_among(rig: &Rig) -> (Id, PathBuf) {
+    let root = player(rig);
+    rig.machine.plug(&root, "1234-ABCD");
+    loop {
+        let devices = rig.list().await;
+        if let Some(device) = devices
+            .iter()
+            .find(|device| device.kind == SyncDeviceKind::Player)
+        {
+            return (device.device_id, root);
+        }
+        tick().await;
+    }
 }
 
 /// A line of a player's log: a track heard to its end.
@@ -1927,6 +2466,207 @@ async fn a_folder_on_a_card_follows_it_to_wherever_that_is_mounted() {
     .await;
 }
 
+#[tokio::test]
+async fn a_play_of_a_file_that_was_in_doubt_is_of_the_track_it_was_found_to_be() {
+    bounded(async {
+        // The first file is on the player and that is not written down.
+        let reached = Arc::new(AtomicBool::new(false));
+        let here = Arc::clone(&reached);
+        let hook = once_at(
+            |point| point == RunPoint::AfterAction(0),
+            move || {
+                here.store(true, Ordering::SeqCst);
+                false
+            },
+        );
+        let mut rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+        rig.stop().await;
+        // Pulled out as it is, it plays what it got.
+        let heard = (1..=3)
+            .find(|number| files(&root).contains_key(&path_of(*number, "Moss Arcade")))
+            .unwrap();
+        next_second().await;
+        log_line(&root, wall_now(), heard);
+        rig.begin(None).await;
+        let found = rig.ready(device).await;
+        assert_eq!(found.facts.tracks, 1);
+        assert_eq!(found.plays.unwrap().count, 1);
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            plays.plays[0].title.as_deref(),
+            Some(TRACKS[heard - 1].1),
+            "{plays:#?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_players_logs_are_read_only_where_its_plays_are_wanted() {
+    bounded(async {
+        let logs = Arc::new(AtomicU64::new(0));
+        let run = Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(held::Held {
+                    logs: Arc::clone(&logs),
+                    ..held::Held::default()
+                })]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let rig = Rig::with(run, None).await;
+        let root = player(&rig);
+        std::fs::write(
+            root.join(".rockbox/config.cfg"),
+            "play log: off\ntagcache_autoupdate: on\n",
+        )
+        .unwrap();
+        log_line(&root, 1_700_000_000, 1);
+        let (device, root) = plugged_at(&rig, root).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        rig.synced(device, |ask| ask.adopt = true).await;
+        let found = rig.ready(device).await;
+        assert!(reasons(&found.device).contains(&"logging_off"));
+        let replug = async || {
+            rig.machine.unplug();
+            rig.until(device, "away", |found| !found.device.connection.attached)
+                .await;
+            rig.machine.plug(&root, "1234-ABCD");
+            rig.ready(device).await
+        };
+        rig.set(device, |set| set.read_plays = Some(false)).await;
+        let before = logs.load(Ordering::SeqCst);
+        assert!(before > 0);
+        let found = replug().await;
+        assert_eq!(logs.load(Ordering::SeqCst), before);
+        // That it is not logging matters to no one, and is said of it still.
+        assert!(!reasons(&found.device).contains(&"logging_off"));
+        rig.set(device, |set| set.read_plays = Some(true)).await;
+        replug().await;
+        assert!(logs.load(Ordering::SeqCst) > before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn devices_on_one_disk_are_ejected_together_and_not_while_one_is_used() {
+    bounded(async {
+        let (hook, reached, go) = held_at(|point| point == RunPoint::BeforeAction(0));
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let folder = async |card: &str, serial: &str| {
+            let card = rig.scratch.0.join(card);
+            std::fs::create_dir_all(card.join("Sync")).unwrap();
+            rig.machine.plug(&card, serial);
+            let device = rig.add(&card.join("Sync"), serial).await;
+            rig.ready(device).await;
+            device
+        };
+        let one = folder("one", "ONE").await;
+        let two = folder("two", "TWO").await;
+        rig.want_everything(one).await;
+        rig.machine.one_disk.store(true, Ordering::SeqCst);
+        let started = rig.sync(one, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+        let refused = rig
+            .client
+            .call::<DevicesEject>(&command(two))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(refused),
+            (ErrorCode::Conflict, Some("busy".to_owned()))
+        );
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 0);
+        // It was let go of, and is nobody's.
+        assert_eq!(rig.get(two).await.device.activity, SyncDeviceActivity::Idle);
+        go.store(true, Ordering::SeqCst);
+        rig.ended(started.job.job_id).await;
+        rig.ready(one).await;
+        rig.ready(two).await;
+        rig.client
+            .call::<DevicesEject>(&command(two))
+            .await
+            .unwrap();
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+        for device in [one, two] {
+            let found = rig.get(device).await.device;
+            assert!(!found.connection.attached);
+            assert_eq!(found.activity, SyncDeviceActivity::Idle);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_eject_cut_short_is_told_by_what_is_there_when_it_is_asked_again() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        // Two ejects that a server was stopped in the middle of.
+        let begun = async |rig: &mut Rig, eject: &SyncDeviceCommandParams| {
+            rig.stop().await;
+            let ejecting = ritornel_engine::sync::Ejecting {
+                command: eject.idempotency_key,
+                boot: Id::from_bytes([9; 16]),
+                arrival: 1,
+            };
+            rig.store().begin_eject(device, &ejecting).unwrap();
+        };
+        let eject = command(device);
+        begun(&mut rig, &eject).await;
+        rig.begin(None).await;
+        rig.ready(device).await;
+        // It is here: ejected and back again, or never ejected.
+        let refused = rig.client.call::<DevicesEject>(&eject).await.unwrap_err();
+        assert_eq!(
+            refusal(refused),
+            (ErrorCode::Conflict, Some("attached_again".to_owned()))
+        );
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 0);
+        rig.client
+            .call::<DevicesEject>(&command(device))
+            .await
+            .unwrap();
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+        // It is away: it was ejected, and stays so when it is asked again.
+        let eject = command(device);
+        begun(&mut rig, &eject).await;
+        rig.begin(None).await;
+        loop {
+            match rig.client.call::<DevicesEject>(&eject).await {
+                Ok(_) => break,
+                // Not looked for yet.
+                Err(refused) => {
+                    assert_eq!(refusal(refused).1.as_deref(), Some("not_attached"));
+                    tick().await;
+                }
+            }
+        }
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.ready(device).await;
+        rig.client.call::<DevicesEject>(&eject).await.unwrap();
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+        assert!(rig.get(device).await.device.connection.attached);
+    })
+    .await;
+}
+
 // ------------------------------------------------------- plays sent outward
 
 /// Rockbox in the test's hands: its clock shows where it is told to, and it is
@@ -1947,9 +2687,15 @@ mod held {
         pub(super) gone: Arc<AtomicBool>,
         /// How many sessions hold it.
         pub(super) held: Arc<AtomicU64>,
+        /// Whether nothing more fits on it.
+        pub(super) full: Arc<AtomicBool>,
+        /// How often its logs were read.
+        pub(super) logs: Arc<AtomicU64>,
     }
 
     struct Session {
+        full: Arc<AtomicBool>,
+        logs: Arc<AtomicU64>,
         inner: Option<Box<dyn DeviceSession>>,
         clock: bool,
         gone: Arc<AtomicBool>,
@@ -1992,6 +2738,8 @@ mod held {
                 clock: self.clock,
                 gone: Arc::clone(&self.gone),
                 held: Arc::clone(&self.held),
+                full: Arc::clone(&self.full),
+                logs: Arc::clone(&self.logs),
             }))
         }
         fn play_lines(&self, name: &str, bytes: &[u8]) -> Vec<PlayLine> {
@@ -2032,6 +2780,7 @@ mod held {
             self.there()?.play_logs()
         }
         fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.logs.fetch_add(1, Ordering::SeqCst);
             self.there()?.read_play_log(name, offset, len)
         }
         fn storage(&mut self) -> Result<Storage> {
@@ -2046,6 +2795,9 @@ mod held {
             put: Put<'_>,
             progress: &dyn Progress,
         ) -> Result<Object> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(DeviceError::NoSpace);
+            }
             self.there()?.put(authority, put, progress)
         }
         fn delete(

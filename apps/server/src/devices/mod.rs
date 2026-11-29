@@ -50,6 +50,12 @@ pub trait VolumeHost: fmt::Debug + Send + Sync {
     /// Ejects one, and returns once it is safe to unplug.
     fn eject(&self, volume: &Volume) -> std::io::Result<()>;
 
+    /// The volumes that go when this one is ejected, itself among them: those
+    /// of one disk go together.
+    fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
+        vec![volume.clone()]
+    }
+
     /// Calls `wake` whenever a volume may have come or gone, until what it
     /// returns is dropped. `None` where the system does not say: the volumes
     /// are looked at every so often either way.
@@ -72,6 +78,10 @@ impl VolumeHost for SystemVolumes {
         crate::platform::eject_volume(volume)
     }
 
+    fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
+        crate::platform::volumes_ejected_with(volume)
+    }
+
     fn watch(&self, wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
         crate::platform::watch_volumes(wake)
     }
@@ -80,6 +90,9 @@ impl VolumeHost for SystemVolumes {
 /// Where in a run a test is told it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunPoint {
+    /// After a new epoch was begun in the library, before this machine binds
+    /// a folder by its root.
+    EpochBegun,
     /// Before the device is asked for an action, after it was written down.
     BeforeAction(u64),
     /// After it carried one out, before that is written down.
@@ -132,14 +145,23 @@ struct HostEject(Arc<dyn VolumeHost>);
 
 impl Eject for HostEject {
     fn eject(&self, volume: &Volume) -> std::io::Result<()> {
-        // A folder's root is inside the volume that is ejected with it.
-        let whole = self
-            .0
-            .volumes()
-            .into_iter()
-            .find(|one| one.identity == volume.identity && volume.root.starts_with(&one.root));
-        self.0.eject(whole.as_ref().unwrap_or(volume))
+        self.0.eject(&whole(self.0.as_ref(), volume))
     }
+}
+
+/// The volume a device is on: a folder's root is inside it.
+fn whole(host: &dyn VolumeHost, volume: &Volume) -> Volume {
+    host.volumes()
+        .into_iter()
+        .find(|one| is_on(volume, one))
+        .unwrap_or_else(|| volume.clone())
+}
+
+/// Whether a device, at its own root, is on a volume.
+fn is_on(device: &Volume, volume: &Volume) -> bool {
+    use crate::platform::plain_path;
+    device.identity == volume.identity
+        && plain_path(&device.root).starts_with(plain_path(&volume.root))
 }
 
 /// Where a device is attached.
@@ -253,6 +275,8 @@ pub(crate) fn steps(
 pub(crate) struct State {
     /// Where it is, while it is attached.
     pub(crate) here: Option<Here>,
+    /// How often this run saw it come.
+    pub(crate) arrivals: u64,
     /// Since when it has been attached, or away, where this run saw that.
     pub(crate) since_ms: Option<i64>,
     /// What keeps it from being reached.
@@ -269,6 +293,8 @@ pub(crate) struct State {
     pub(crate) looked: bool,
     /// Whether the library changed while something was being done with it.
     pub(crate) stale: bool,
+    /// Whether what it is set to changed then too.
+    pub(crate) unplanned: bool,
     /// Counts what is said of it.
     revision: u64,
     changed: BTreeSet<SyncDeviceChange>,
@@ -512,6 +538,27 @@ impl Devices {
         Some(Arc::new(HostEject(host)))
     }
 
+    /// The other devices that are ejected with the one at `here`.
+    pub(crate) fn ejected_with(&self, device: &Device, here: &Here) -> Vec<Arc<Device>> {
+        let Some(host) = self.run().and_then(|run| run.host.as_ref()) else {
+            return Vec::new();
+        };
+        let own = whole(host.as_ref(), &here.volume);
+        let gone = host.ejected_with(&own);
+        self.all()
+            .into_iter()
+            .filter(|other| other.id != device.id)
+            .filter(|other| {
+                other.state().here.as_ref().is_some_and(|there| {
+                    there.volume.removable
+                        && std::iter::once(&own)
+                            .chain(&gone)
+                            .any(|one| is_on(&there.volume, one))
+                })
+            })
+            .collect()
+    }
+
     /// The volumes there are now.
     pub(crate) fn volumes(&self) -> Vec<Volume> {
         self.run()
@@ -530,10 +577,11 @@ pub(crate) struct Tending {
 
 impl Tending {
     /// Starts them, for the run `boot`. Every run of a device an earlier run
-    /// of the server left open is closed first: no session holds it now.
+    /// of the server left open is closed first, with its job: no session
+    /// holds it now, and a job left queued or running would stand in for one
+    /// that is asked for from now on.
     pub(crate) fn start(core: Arc<Core>, run: DevicesRun, boot: Id) -> std::io::Result<Self> {
         let devices = core.synced();
-        let _ = devices.boot.set(boot);
         let _ = devices
             .first_revision
             .set(u64::try_from(core.now_ms()).unwrap_or(1));
@@ -552,7 +600,18 @@ impl Tending {
                 error!(error = %failed, "runs an earlier server left open could not be closed");
             }
         }
+        match core.with_stores(|stores| stores.server().fail_jobs_left(JOB, run::SERVER_STOPPED)) {
+            Some(Ok(0)) | None => {}
+            Some(Ok(failed)) => {
+                tracing::info!(failed, "syncs an earlier server left are failed");
+            }
+            Some(Err(failed)) => {
+                error!(error = %failed, "syncs an earlier server left could not be failed");
+            }
+        }
         let _ = devices.run.set(run);
+        // What a sync is started by: none is before this.
+        let _ = devices.boot.set(boot);
         let mut threads = Vec::new();
         for (name, work) in [
             ("ritornel-devices", tend as fn(&Arc<Core>)),
@@ -685,13 +744,33 @@ impl Core {
         self.synced().lines.look();
     }
 
+    /// As [`Self::device_idle`], for a caller that holds no database: what it
+    /// was set to meanwhile is planned for before it is let go.
+    fn device_done(&self, device: &Device) {
+        while device.state().unplanned {
+            let planned = self.with_library(|server, library| {
+                plan::replan(self, server, library, device).map(drop)
+            });
+            match planned {
+                Some(Ok(())) => {}
+                Some(Err(failed)) => {
+                    log_failed(device.id, "a sync could not be planned again", &failed);
+                    break;
+                }
+                None => break,
+            }
+        }
+        self.device_idle(device);
+    }
+
     /// Lets a device go that something was done with. What the library
     /// changed meanwhile is planned for now.
-    fn device_idle(&self, device: &Device) {
+    pub(crate) fn device_idle(&self, device: &Device) {
         let stale = {
             let mut state = device.state();
             state.activity = None;
-            std::mem::take(&mut state.stale)
+            let unplanned = std::mem::take(&mut state.unplanned);
+            std::mem::take(&mut state.stale) || unplanned
         };
         self.synced().changed(device, &[SyncDeviceChange::State]);
         if stale {

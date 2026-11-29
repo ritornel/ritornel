@@ -255,13 +255,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
     assert!(at.issue(1, Vec::new(), &[2]).is_err());
     at.issue(1, vec![done(2)], &[]).unwrap();
     at.library
-        .close_sync_run(
-            run_id(1),
-            SyncDeviceOutcome::FailedInPart,
-            None,
-            Some(5),
-            true,
-        )
+        .close_sync_run(run_id(1), SyncDeviceOutcome::FailedInPart, None, Some(5))
         .unwrap();
     let target = at.library.sync_target(at.target).unwrap().unwrap();
     assert_eq!((target.tracks, target.write_bps), (2, Some(5)));
@@ -285,7 +279,7 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
     at.issue(1, Vec::new(), &[0]).unwrap();
     at.issue(1, vec![done(0)], &[]).unwrap();
     at.library
-        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None, true)
+        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None)
         .unwrap();
     // It was asked for at one time and recorded at another, and once the
     // clock was set back between two runs.
@@ -300,7 +294,7 @@ fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_d
         at.clock.set(recorded);
         at.issue(n, vec![done(0)], &[]).unwrap();
         at.library
-            .close_sync_run(run_id(n), SyncDeviceOutcome::Complete, None, None, true)
+            .close_sync_run(run_id(n), SyncDeviceOutcome::Complete, None, None)
             .unwrap();
         let ended = format!("SELECT ended_at_ms FROM sync_object WHERE id = {object}");
         assert_eq!(at.count(&ended), began);
@@ -355,13 +349,13 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
     // One that never froze its actions leaves the rows there are.
     at.open(2, false).unwrap();
     at.library
-        .close_sync_run(run_id(2), SyncDeviceOutcome::Failed, None, None, false)
+        .close_sync_run(run_id(2), SyncDeviceOutcome::Failed, None, None)
         .unwrap();
     assert!(at.library.sync_run_rows(run_id(1)).unwrap().is_some());
     // The same actions again are rows of their own.
     at.frozen(3, 2, false);
     at.library
-        .close_sync_run(run_id(3), SyncDeviceOutcome::Complete, None, None, true)
+        .close_sync_run(run_id(3), SyncDeviceOutcome::Complete, None, None)
         .unwrap();
     let left = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
     assert_eq!(left.len(), 1);
@@ -374,7 +368,7 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
         .unwrap();
     at.frozen(4, 0, false);
     at.library
-        .close_sync_run(run_id(4), SyncDeviceOutcome::Complete, None, None, true)
+        .close_sync_run(run_id(4), SyncDeviceOutcome::Complete, None, None)
         .unwrap();
     for gone in [1, 3] {
         assert_eq!(at.library.sync_run_rows(run_id(gone)).unwrap(), None);
@@ -398,7 +392,7 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
     .to_text();
     at.library.expect_sync_marker(run_id(1), &marker).unwrap();
     at.library
-        .close_sync_run(run_id(1), SyncDeviceOutcome::FailedInPart, None, None, true)
+        .close_sync_run(run_id(1), SyncDeviceOutcome::FailedInPart, None, None)
         .unwrap();
     let state = || at.library.sync_marker(at.target, Some(&marker)).unwrap();
     assert_eq!(state(), MarkerState::Current);
@@ -437,7 +431,7 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
     at.issue(1, Vec::new(), &[0]).unwrap();
     at.issue(1, vec![done(0)], &[]).unwrap();
     at.library
-        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None, true)
+        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None)
         .unwrap();
     assert!(at.library.sync_root_used(ROOT).unwrap());
     let root = Token([0xe2; 16]);
@@ -484,11 +478,12 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         fingerprint: Fingerprint::of("devices.resolve", &[n]),
     };
     let choose = |n: u8, choice| {
-        let made = vec![Choice {
+        let one = Choice {
             action: conflict.id,
             signature: "1:ab".to_owned(),
             choice,
-        }];
+        };
+        let made = vec![(7, one)];
         at.servers
             .choose_sync(command(n), "devices.resolve", at.target, made)
             .unwrap();
@@ -503,15 +498,131 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         at.servers.sync_plan_rows(at.target, 2).unwrap(),
         Some(Vec::new())
     );
-    let held = at.servers.sync_choices(at.target).unwrap();
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].choice, SyncDeviceChoice::KeepDevice);
+    // It is of the file that is recorded: once that is another, it has been
+    // carried out, and its own record is let go of when there is one.
+    let recorded = |object: i64| Baseline {
+        object,
+        appearance: 1,
+        id: Id::from_bytes([1; 16]),
+        album: None,
+        path: "Music/1.flac".to_owned(),
+        key: ProjectionKey::from_bytes([7; 32]),
+        signature: expected(1).signature,
+    };
+    let choices = |object| {
+        at.servers
+            .sync_choices(at.target, &[recorded(object)])
+            .unwrap()
+    };
+    assert_eq!(choices(7).len(), 1);
+    assert_eq!(choices(7)[0].choice, SyncDeviceChoice::KeepDevice);
+    assert!(choices(8).is_empty());
     at.servers.choices_carried_out(at.target).unwrap();
-    assert!(at.servers.sync_choices(at.target).unwrap().is_empty());
+    assert!(choices(7).is_empty());
     choose(3, SyncDeviceChoice::Skip);
     at.servers.choices_carried_out(at.target).unwrap();
-    assert_eq!(at.servers.sync_choices(at.target).unwrap().len(), 1);
+    assert_eq!(choices(7).len(), 1);
     at.servers.delete_sync_plan(at.target).unwrap();
-    assert!(at.servers.sync_choices(at.target).unwrap().is_empty());
+    assert!(choices(7).is_empty());
     assert_eq!(at.servers.sync_plan(at.target).unwrap(), None);
+}
+
+#[test]
+fn a_changed_file_stays_in_doubt_until_a_later_run_says_what_it_is() {
+    let at = rig();
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    let close = |n: u8, outcome| {
+        at.library
+            .close_sync_run(run_id(n), outcome, None, None)
+            .unwrap();
+    };
+    close(1, SyncDeviceOutcome::Complete);
+    let object = at.count("SELECT id FROM sync_object WHERE ended_at_ms IS NULL");
+    let replacing = Some((object, expected(1).signature));
+    let conflict = WindowResult {
+        ordinal: 0,
+        settled: None,
+        failed: Some(("conflict", "changed_on_device", None)),
+    };
+    let doubted = || at.library.sync_recorded(at.target).unwrap().1.len();
+    let held = |n: u8| {
+        at.count(&format!(
+            "SELECT count(*) FROM sync_action a JOIN sync_run r ON r.id = a.run_id
+             WHERE hex(r.public_id) = '{}' AND a.state = 'conflict'",
+            format!("{n:02X}").repeat(16)
+        ))
+    };
+    at.frozen_to(2, 1, false, replacing);
+    at.issue(2, vec![conflict.clone()], &[]).unwrap();
+    close(2, SyncDeviceOutcome::FailedInPart);
+    assert_eq!((held(2), doubted()), (1, 1));
+    // One that came to no end took nothing's place.
+    at.frozen(3, 1, false);
+    close(3, SyncDeviceOutcome::Stopped);
+    assert!(at.library.sync_run_rows(run_id(2)).unwrap().is_some());
+    // Nor does one that says nothing of the file.
+    at.frozen(4, 0, false);
+    close(4, SyncDeviceOutcome::Complete);
+    assert_eq!((held(2), doubted()), (1, 1));
+    assert_eq!(at.library.sync_run_rows(run_id(2)).unwrap(), None);
+    // One that finds it changed too says so itself.
+    at.frozen_to(5, 1, false, replacing);
+    at.issue(5, vec![conflict], &[]).unwrap();
+    close(5, SyncDeviceOutcome::FailedInPart);
+    assert_eq!((held(2), held(5), doubted()), (0, 1, 1));
+    // Once the file is another's, nothing is left in doubt.
+    at.frozen_to(6, 1, false, replacing);
+    at.issue(6, Vec::new(), &[0]).unwrap();
+    at.issue(6, vec![done(0)], &[]).unwrap();
+    close(6, SyncDeviceOutcome::Complete);
+    assert_eq!((held(5), doubted()), (0, 0));
+}
+
+#[test]
+fn a_folder_is_found_by_its_new_root_wherever_a_crash_left_it() {
+    let at = rig();
+    let path = std::env::temp_dir().join("invented-folder");
+    let to = Token([0xe2; 16]);
+    at.servers.bind_sync_root(ROOT, &path).unwrap();
+    let found = |root| at.servers.sync_folder(at.target, root).unwrap();
+    // Before the library knew of it, it is where it was.
+    at.servers.expect_sync_root(at.target, ROOT, to).unwrap();
+    assert_eq!(found(ROOT), Some(path.clone()));
+    // After, it is there by the new one alone.
+    assert_eq!(found(to), Some(path.clone()));
+    assert_eq!(at.servers.sync_roots().unwrap(), [(to, path.clone())]);
+    assert_eq!(found(ROOT), None);
+    assert_eq!(found(Token([0xe3; 16])), None);
+    assert_eq!(found(to), Some(path));
+}
+
+#[test]
+fn an_eject_is_begun_before_it_is_asked_and_ends_with_its_receipt() {
+    let at = rig();
+    let command = Command {
+        id: Id::from_bytes([1; 16]),
+        fingerprint: Fingerprint::of("devices.eject", b"1"),
+    };
+    let ejecting = Ejecting {
+        command: command.id,
+        boot: run_id(9),
+        arrival: 3,
+    };
+    let held = || at.servers.ejecting(at.target).unwrap();
+    at.servers.begin_eject(at.target, &ejecting).unwrap();
+    assert_eq!(held(), Some(ejecting.clone()));
+    at.servers.end_eject(at.target, None).unwrap();
+    assert_eq!(held(), None);
+    assert!(!at.servers.device_command_done(&command).unwrap());
+    at.servers.begin_eject(at.target, &ejecting).unwrap();
+    at.servers
+        .end_eject(at.target, Some((command, "devices.eject")))
+        .unwrap();
+    assert_eq!(held(), None);
+    assert!(at.servers.device_command_done(&command).unwrap());
+    at.servers.begin_eject(at.target, &ejecting).unwrap();
+    at.servers.delete_sync_plan(at.target).unwrap();
+    assert_eq!(held(), None);
 }

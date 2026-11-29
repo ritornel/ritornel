@@ -159,6 +159,9 @@ pub enum Error {
     /// cancelled, which will not do it. Asked again once it has ended, it
     /// starts a job of its own.
     JobEnding,
+    /// A job of the same kind and key has not ended, and is not what is asked
+    /// for. The command is kept for none.
+    JobUnderWay,
 }
 
 impl fmt::Display for Error {
@@ -267,6 +270,7 @@ impl fmt::Display for Error {
             Self::JobEnding => {
                 f.write_str("a job like this one is being cancelled: ask again once it has ended")
             }
+            Self::JobUnderWay => f.write_str("a job like this one has not ended"),
         }
     }
 }

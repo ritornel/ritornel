@@ -266,6 +266,17 @@ fn end(
     job_by_row(transaction, job)
 }
 
+/// What a job of the same kind and key that has not ended is to one that is
+/// asked for.
+enum Like<U> {
+    /// What is asked for.
+    Same,
+    /// What is asked for once its params are what this gives.
+    Upgraded(U),
+    /// Another's.
+    Another,
+}
+
 /// The stored result of a server-local command, if it was carried out
 /// before. The same ID with another request is refused.
 pub(crate) fn receipt(connection: &Connection, command: &Command) -> Result<Option<String>, Error> {
@@ -408,7 +419,30 @@ impl ServerStore {
         method: &'static str,
         new: NewJob,
     ) -> Result<(Job, bool), Error> {
-        self.start_with(command, method, new, None::<fn(&str) -> Option<String>>)
+        self.start_with(
+            command,
+            method,
+            new,
+            Like::<fn(&str) -> Option<String>>::Same,
+        )
+    }
+
+    /// As [`start_job`](Self::start_job), for what no job under way stands in
+    /// for: where one of the same kind and key has not ended it is refused as
+    /// [`Error::JobUnderWay`], and the command is not kept. A command that was
+    /// carried out before finds its own job.
+    pub fn start_job_of_its_own(
+        &self,
+        command: Command,
+        method: &'static str,
+        new: NewJob,
+    ) -> Result<(Job, bool), Error> {
+        self.start_with(
+            command,
+            method,
+            new,
+            Like::<fn(&str) -> Option<String>>::Another,
+        )
     }
 
     /// As [`start_job`](Self::start_job), and asks more of a queued or
@@ -426,7 +460,7 @@ impl ServerStore {
         new: NewJob,
         upgrade: impl FnOnce(&str) -> Option<String> + Send + 'static,
     ) -> Result<(Job, bool), Error> {
-        self.start_with(command, method, new, Some(upgrade))
+        self.start_with(command, method, new, Like::Upgraded(upgrade))
     }
 
     fn start_with(
@@ -434,7 +468,7 @@ impl ServerStore {
         command: Command,
         method: &'static str,
         new: NewJob,
-        upgrade: Option<impl FnOnce(&str) -> Option<String> + Send + 'static>,
+        like: Like<impl FnOnce(&str) -> Option<String> + Send + 'static>,
     ) -> Result<(Job, bool), Error> {
         self.transact(move |transaction, now_ms, entropy| {
             if let Some(result) = receipt(transaction, &command)? {
@@ -453,7 +487,10 @@ impl ServerStore {
                 .optional()?;
             let (row, created) = match running {
                 Some(row) => {
-                    if let Some(upgrade) = upgrade {
+                    if matches!(like, Like::Another) {
+                        return Err(Error::JobUnderWay);
+                    }
+                    if let Like::Upgraded(upgrade) = like {
                         let current = job_by_row(transaction, row)?;
                         // One being cancelled will do nothing more that is
                         // asked of it, and the command is kept for none.
@@ -518,6 +555,24 @@ impl ServerStore {
                 "UPDATE job SET state = 'queued', claimed_boot_id = NULL
                  WHERE state = 'running' AND claimed_boot_id IS NOT ?1",
                 [boot.as_bytes()],
+            )?)
+        })
+    }
+
+    /// Fails every job of a kind that has not ended, which the run that
+    /// started it is gone with, and returns how many. It is asked before any
+    /// is started or claimed by this run. One that was asked to stop is
+    /// cancelled instead.
+    pub fn fail_jobs_left(&self, kind: &'static str, error: &'static str) -> Result<usize, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            Ok(transaction.execute(
+                "UPDATE job
+                 SET state = CASE WHEN cancel_requested_at_ms IS NULL THEN 'failed'
+                                  ELSE 'cancelled' END,
+                     error_json = CASE WHEN cancel_requested_at_ms IS NULL THEN ?2 END,
+                     finished_at_ms = ?3, claimed_boot_id = NULL, current_label = NULL
+                 WHERE kind = ?1 AND state IN ('queued', 'running', 'cancelling')",
+                (kind, error, now_ms),
             )?)
         })
     }
@@ -1129,6 +1184,10 @@ mod tests {
             );
             assert!(matches!(asked, Err(Error::JobEnding)), "{asked:?}");
         }
+        // Nor is one that is to be of its own another's.
+        let own =
+            |key: u8| store.start_job_of_its_own(command(key, "{}"), "scan.start", scan("main"));
+        assert!(matches!(own(13), Err(Error::JobUnderWay)));
         // A plain start finds the job that is ending, as before.
         let (found, created) = store
             .start_job(command(12, "{}"), "scan.start", scan("main"))
@@ -1139,6 +1198,58 @@ mod tests {
             .unwrap();
         let (fresh, created) = ask(11, "{\"full\":true}");
         assert!(created && fresh.id != dying.id);
+        assert!(matches!(own(13), Err(Error::JobUnderWay)));
+        store
+            .finish_job(fresh.id, JobState::Succeeded, None)
+            .unwrap();
+        let (its_own, created) = own(13).unwrap();
+        assert!(created && its_own.id != fresh.id);
+        // Sent again, it finds the one it started.
+        let (again, created) = own(13).unwrap();
+        assert_eq!((again.id, created), (its_own.id, false));
+    }
+
+    #[test]
+    fn jobs_of_a_kind_that_an_earlier_run_left_are_failed_and_others_are_not() {
+        let store = store(&Arc::new(FixedClock::at(T0)));
+        let left = |key: u8, kind: &'static str, dedupe: &str| {
+            let new = NewJob {
+                kind,
+                ..scan(dedupe)
+            };
+            store
+                .start_job(command(key, "{}"), "scan.start", new)
+                .unwrap()
+                .0
+        };
+        let running = left(1, "devices.sync", "a");
+        store.claim_job(id(0xb0)).unwrap().unwrap();
+        let stopping = left(2, "devices.sync", "b");
+        store.claim_job(id(0xb0)).unwrap().unwrap();
+        store
+            .cancel_job(command(3, "cancel"), "jobs.cancel", stopping.public_id)
+            .unwrap();
+        let queued = left(4, "devices.sync", "c");
+        let other = left(5, "scan", "main");
+        assert_eq!(store.fail_jobs_left("devices.sync", "gone").unwrap(), 3);
+        for (job, state) in [
+            (&running, JobState::Failed),
+            (&stopping, JobState::Cancelled),
+            (&queued, JobState::Failed),
+            (&other, JobState::Queued),
+        ] {
+            assert_eq!(store.job(job.public_id).unwrap().unwrap().state, state);
+        }
+        assert_eq!(store.fail_jobs_left("devices.sync", "gone").unwrap(), 0);
+        // What is asked for again is a job of its own.
+        let new = NewJob {
+            kind: "devices.sync",
+            ..scan("a")
+        };
+        let (next, created) = store
+            .start_job_of_its_own(command(6, "{}"), "scan.start", new)
+            .unwrap();
+        assert!(created && next.id != running.id);
     }
 
     #[test]

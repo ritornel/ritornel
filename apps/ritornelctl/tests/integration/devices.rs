@@ -118,6 +118,15 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     );
     ok(&dir, &["devices", "sync", "The car"]);
     assert_ne!(std::fs::read(&changed).unwrap(), b"another file");
+    // One that is not waited for is answered as it was accepted.
+    until(&dir, &["devices", "get", "The car"], idle);
+    let started = json(&dir, &["devices", "sync", "The car", "--no-wait"]);
+    assert_eq!(started["status"], "accepted");
+    let job = started["job"]["jobId"].as_str().unwrap();
+    assert!(started["runId"].is_string() && started.get("deviceId").is_none());
+    until(&dir, &["jobs", job], |found| {
+        found["job"]["state"] == "succeeded"
+    });
 
     assert!(ok(&dir, &["devices", "plays", "The car"]).contains("No plays"));
     ok(&dir, &["devices", "unmanaged", "The car"]);

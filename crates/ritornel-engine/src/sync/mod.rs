@@ -23,7 +23,7 @@ mod subset;
 pub use estimate::{FileSize, MasterFacts, NominalRatio, Speed, nominal_bytes};
 pub use folder::{
     BoundRoot, FolderDriver, FolderRefused, KnownFolder, Overlaps, check_folder, find_folder,
-    root_here,
+    folders_overlap, root_here,
 };
 pub use names::{Names, Naming, clean};
 pub use plan::{
@@ -31,7 +31,7 @@ pub use plan::{
     Plan, Seen, Settings, Track, Unmade, breakers, delete_first, reads_needed, signature_text,
 };
 pub use policy::{BadFormat, Policy, PurposeDefaults, purpose_defaults};
-pub use preview::{PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, group_key};
+pub use preview::{Ejecting, PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, group_key};
 pub use records::{
     FrozenAction, FrozenRun, Issue, NewIdentity, NewTarget, OpenRun, ReadRecord, StoredProbe,
     SyncLabel, SyncRun, SyncTarget, TargetChanges, TargetIdentity, WindowResult, run_row_id,

@@ -8,7 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeMmc, BusTypeSd, BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
     GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
@@ -16,13 +16,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_STORAGE_EJECT_MEDIA,
-    IOCTL_STORAGE_MEDIA_REMOVAL, IOCTL_STORAGE_QUERY_PROPERTY, PREVENT_MEDIA_REMOVAL,
-    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    StorageDeviceProperty,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_MEDIA_REMOVAL, IOCTL_STORAGE_QUERY_PROPERTY,
+    PREVENT_MEDIA_REMOVAL, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
 
 /// What `GetDriveTypeW` says of a drive whose media is taken out.
 const DRIVE_REMOVABLE: u32 = 2;
+/// And of a disk, which may be on USB. Every other kind is no disk of this
+/// machine's, and one on a network may be long in answering.
+const DRIVE_FIXED: u32 = 3;
 
 /// Read and write.
 const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
@@ -67,6 +70,9 @@ pub fn describe(letter: char) -> Option<Drive> {
     let wide = crate::wide(Path::new(&root));
     // SAFETY: the path ends in a NUL and is open for the call.
     let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    if kind != DRIVE_REMOVABLE && kind != DRIVE_FIXED {
+        return None;
+    }
     let bus = bus(letter).ok();
     let on_usb = bus.as_ref().is_some_and(|(bus, ..)| *bus == BusTypeUsb);
     let on_card = bus
@@ -111,13 +117,47 @@ pub fn describe(letter: char) -> Option<Drive> {
     })
 }
 
-/// The bus a drive is on, and the vendor and product its device names. It
-/// opens the volume to read nothing, which needs no right to it.
-fn bus(letter: char) -> io::Result<(i32, Option<String>, Option<String>)> {
-    let volume = OpenOptions::new()
+/// A volume opened to read nothing, which needs no right to it.
+fn opened(letter: char) -> io::Result<File> {
+    OpenOptions::new()
         .access_mode(0)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(format!(r"\\.\{letter}:"))?;
+        .open(format!(r"\\.\{letter}:"))
+}
+
+/// What tells the disk the drive `letter` is on from another: its kind and its
+/// number.
+pub fn disk(letter: char) -> io::Result<(u32, u32)> {
+    let volume = opened(letter)?;
+    let mut number = STORAGE_DEVICE_NUMBER {
+        DeviceType: 0,
+        DeviceNumber: 0,
+        PartitionNumber: 0,
+    };
+    let mut returned = 0_u32;
+    // SAFETY: the handle is open for the call, nothing is read, `number` is
+    // written and is as long as its length says, and nothing is overlapped.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle() as HANDLE,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            std::ptr::null(),
+            0,
+            (&raw mut number).cast::<c_void>(),
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((number.DeviceType, number.DeviceNumber))
+}
+
+/// The bus a drive is on, and the vendor and product its device names.
+fn bus(letter: char) -> io::Result<(i32, Option<String>, Option<String>)> {
+    let volume = opened(letter)?;
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
         QueryType: PropertyStandardQuery,
@@ -196,6 +236,13 @@ fn control(volume: &File, code: u32, input: Option<&PREVENT_MEDIA_REMOVAL>) -> i
     Ok(())
 }
 
+/// Whether what was asked is nothing its driver does.
+fn cannot(error: &io::Error) -> bool {
+    [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED]
+        .iter()
+        .any(|code| error.raw_os_error() == Some(code.cast_signed()))
+}
+
 /// Ejects the drive `letter`: waits for it to be let go of by others, up to a
 /// few seconds, writes out what is waiting, dismounts it and ejects its
 /// media. A drive that others go on using is `ResourceBusy`.
@@ -217,13 +264,27 @@ pub fn eject(letter: char) -> io::Result<()> {
     let allow = PREVENT_MEDIA_REMOVAL {
         PreventMediaRemoval: false,
     };
-    control(&volume, IOCTL_STORAGE_MEDIA_REMOVAL, Some(&allow))?;
+    match control(&volume, IOCTL_STORAGE_MEDIA_REMOVAL, Some(&allow)) {
+        // A disk that never keeps its media in has nothing to allow.
+        Err(error) if cannot(&error) => {}
+        done => done?,
+    }
     control(&volume, IOCTL_STORAGE_EJECT_MEDIA, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_driver_does_not_do_is_told_from_what_fails() {
+        for code in [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED] {
+            assert!(cannot(&io::Error::from_raw_os_error(code.cast_signed())));
+        }
+        // Access denied.
+        assert!(!cannot(&io::Error::from_raw_os_error(5)));
+        assert!(!cannot(&io::Error::other("invented")));
+    }
 
     #[test]
     fn the_letters_in_use_are_read_from_their_bits() {
