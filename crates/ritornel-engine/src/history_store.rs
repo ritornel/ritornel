@@ -398,7 +398,7 @@ fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
 
 const LINE_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
     d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
-    min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms)),
+    max(held.written_at_ms, min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
     coalesce(r.clock_agreed, 0), d.possible_repeat, json_extract(o.payload_json, '$.hostZone')
     FROM history_observation o
     JOIN observation_device_log d ON d.observation_id = o.id
@@ -467,7 +467,7 @@ pub enum CorrectionTargets {
 /// every source item, the recording and appearance read through their
 /// redirects. An appearance that leads to another recording's is no
 /// appearance of this one, as for a correction.
-fn bindings(
+pub(crate) fn bindings(
     connection: &Connection,
     only: Option<&BTreeSet<i64>>,
 ) -> Result<HashMap<i64, Binding>, Error> {

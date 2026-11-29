@@ -7,11 +7,12 @@ use ritornel_contract::{
     SyncDeviceBasis, SyncDeviceBySource, SyncDeviceChoice, SyncDeviceCount, SyncDeviceCounts,
     SyncDeviceFigures, SyncDeviceHow, SyncDeviceRoom, SyncDeviceSpace, SyncDeviceWhenFull,
 };
+use ritornel_device::mounted::folded;
 use ritornel_device::{Object, ObjectKey, ObjectPath, Signature, Storage};
 use unicode_normalization::UnicodeNormalization;
 
 use super::estimate::{FileSize, Speed, takes};
-use super::names::{Allocator, Names, Naming, folded};
+use super::names::{Allocator, Names, Naming};
 use super::subset::Unit;
 use crate::Id;
 use crate::transcode::{Changed, Codec, ProjectionKey};
@@ -399,6 +400,7 @@ pub fn reads_needed(
     doubted: &BTreeSet<String>,
 ) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
     let listed = Listed::of(objects);
+    let in_the_way: HashSet<String> = objects.iter().map(|one| folded(&one.path)).collect();
     let (mut ask, mut sign) = (Vec::new(), Vec::new());
     for baseline in baselines {
         // Every path that was written is one.
@@ -406,6 +408,8 @@ pub fn reads_needed(
             continue;
         };
         match listed.at(&baseline.path) {
+            // What was found above it says that it is not there.
+            None if obstructed_by(&in_the_way, &baseline.path) => {}
             None => ask.push(key),
             Some(object)
                 if object.bytes != baseline.signature.bytes || doubted.contains(&baseline.path) =>
@@ -494,12 +498,15 @@ enum Wanted {
 /// Whether a file at `path` would be where one of these is, or under one: a
 /// file in the place of a folder is as much in the way.
 fn blocked_by(files: &HashSet<String>, path: &str) -> bool {
+    files.contains(&folded(path)) || obstructed_by(files, path)
+}
+
+/// Whether one of these is where a folder above `path` would be.
+fn obstructed_by(files: &HashSet<String>, path: &str) -> bool {
     let path = folded(path);
-    files.contains(&path)
-        || path
-            .match_indices('/')
-            .filter_map(|(at, _)| path.get(..at))
-            .any(|folder| files.contains(folder))
+    path.match_indices('/')
+        .filter_map(|(at, _)| path.get(..at))
+        .any(|folder| files.contains(folder))
 }
 
 /// A plan being made.
@@ -555,6 +562,13 @@ impl<'a> Making<'a> {
     /// How each file the library recorded stands.
     fn stand(&mut self) {
         let listed = Listed::of(&self.inputs.seen.objects);
+        let in_the_way: HashSet<String> = self
+            .inputs
+            .seen
+            .objects
+            .iter()
+            .map(|one| folded(&one.path))
+            .collect();
         let mut order: Vec<&'a Baseline> = self.inputs.baselines.iter().collect();
         order.sort_by(|a, b| a.path.cmp(&b.path));
         for baseline in order {
@@ -563,6 +577,7 @@ impl<'a> Making<'a> {
                 None => match self.inputs.seen.asked.get(&baseline.path) {
                     Some(Some(object)) => There::Present(object),
                     Some(None) => There::Absent,
+                    None if obstructed_by(&in_the_way, &baseline.path) => There::Absent,
                     None => There::Unknown,
                 },
             };

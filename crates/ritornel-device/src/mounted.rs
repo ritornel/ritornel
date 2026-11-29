@@ -175,6 +175,31 @@ impl Files {
         Ok(signature_of(&mut self.open(path)?)?)
     }
 
+    /// Whether a file or a link is where a folder above `path` would be, so
+    /// that nothing is there.
+    fn is_obstructed(&self, path: &ObjectPath) -> Result<bool> {
+        let (folders, _) = parts(&self.root, path)?;
+        match self.folder(&folders) {
+            Err(DeviceError::Io(error)) => Ok(error.kind() == io::ErrorKind::InvalidInput),
+            _ => Ok(false),
+        }
+    }
+
+    /// A failure to reach `path` as what it was: under what is no folder there
+    /// is nothing.
+    fn reached<T>(&self, path: &ObjectPath, done: Result<T>) -> Result<T> {
+        match done {
+            Err(DeviceError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                Err(if self.is_obstructed(path)? {
+                    DeviceError::NotFound
+                } else {
+                    DeviceError::Io(error)
+                })
+            }
+            done => done,
+        }
+    }
+
     /// The folder `path` is in, held, and its name there.
     fn place<'a>(&self, path: &'a ObjectPath) -> Result<(Folder, &'a str)> {
         let (folders, name) = parts(&self.root, path)?;
@@ -194,9 +219,13 @@ pub fn whole_of(file: &mut File) -> io::Result<Expected> {
     })
 }
 
-/// What two names are the same by, on a filesystem that ignores case.
-fn folded(path: &str) -> String {
-    path.nfc().collect::<String>().to_lowercase()
+/// What two names are the same by, on any filesystem that ignores case or
+/// composition. They compare by upper case, in which letters that are apart in
+/// lower case are one, such as the two small sigmas, so a name goes through
+/// both. Two names some filesystem tells apart may be the same here.
+pub fn folded(path: &str) -> String {
+    let composed: String = path.nfc().collect();
+    composed.to_lowercase().to_uppercase().nfc().collect()
 }
 
 /// What a file is told by: its length, and the digest of its ends, or of all
@@ -610,7 +639,13 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         // A volume taken away is not one that has lost its files.
         self.files.folder(&[])?;
         keys.iter()
-            .map(|key| self.files.object(self.path_of(key)?))
+            .map(|key| {
+                let path = self.path_of(key)?;
+                match self.files.reached(path, self.files.object(path)) {
+                    Err(DeviceError::NotFound) => Ok(None),
+                    done => done,
+                }
+            })
             .collect()
     }
 
@@ -619,11 +654,14 @@ impl<F: Family> DeviceSession for MountedSession<F> {
     }
 
     fn signature(&mut self, key: &ObjectKey) -> Result<Signature> {
-        self.files.signature(self.path_of(key)?)
+        let path = self.path_of(key)?;
+        self.files.reached(path, self.files.signature(path))
     }
 
     fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
-        Ok(whole_of(&mut self.files.open(self.path_of(key)?)?)?)
+        let path = self.path_of(key)?;
+        let mut file = self.files.reached(path, self.files.open(path))?;
+        Ok(whole_of(&mut file)?)
     }
 
     fn play_logs(&mut self) -> Result<Vec<PlayLog>> {

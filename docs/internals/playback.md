@@ -114,7 +114,7 @@ How a part of the library is synced to a player or a folder is planned in `crate
 
 Where one appearance has two files on the device, as a replacement by another format cut short leaves, its own is the one with the wanted key, or at least its audio, and of those the last written (`canonical`). The other is one that is not wanted.
 
-A file the inventory did not list and no one asked for by name is left as it is: `reads_needed` says what to ask for and what to sign before a plan is made. A file whose last action ended as a conflict is signed too, since its length may be the same.
+A file the inventory did not list and no one asked for by name is left as it is: `reads_needed` says what to ask for and what to sign before a plan is made. One under what the inventory found to be a file is not there, and is not asked for. A file whose last action ended as a conflict is signed too, since its length may be the same.
 
 **Choices.** A choice on a conflict names the signature of the device's file as it was shown (`signature_text`), and counts only while that is the file there. `keep_library` destroys exactly that file. `keep_device` ends the record and leaves the file. `skip` leaves the conflict, and no longer stops a sync that starts by itself.
 

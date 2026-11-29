@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension};
 
-use ritornel_domain::history::PlayRule;
+use ritornel_domain::history::{Binding, PlayRule};
 use ritornel_domain::scrobble::{corrected_track, same_track};
 
 use crate::history_store::{rederive_delivery, rederive_delivery_by};
@@ -528,15 +528,9 @@ fn check_pending(
     }
     // What is sent again keeps the second it was first sent at, which a zone
     // set since may have moved its play from: that second is held to the same
-    // bounds, to its end, as its play is.
+    // bounds as its play is.
     let sent_at = if queued.attempts > 0 {
-        at.min(
-            queued
-                .snapshot
-                .timestamp_s
-                .saturating_mul(1000)
-                .saturating_add(999),
-        )
+        at.min(queued.snapshot.timestamp_s.saturating_mul(1000))
     } else {
         at
     };
@@ -604,6 +598,80 @@ pub struct Playing {
     pub album_artist: Option<String>,
     /// The track's place on the album.
     pub track_number: Option<i64>,
+}
+
+/// A line of a player's log that makes no play yet.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineToSend {
+    /// What it is bound to.
+    pub(crate) binding: Binding,
+    /// Whose play it is.
+    pub(crate) listener: i64,
+    /// Its instant.
+    pub(crate) at_ms: i64,
+    /// How far into the track it was.
+    pub(crate) position_ms: Option<i64>,
+    /// How long the track is.
+    pub(crate) length_ms: Option<i64>,
+}
+
+/// Whether a play the line made would be sent to the account, as far as the
+/// library says: it is the account's listener's, it has the names a scrobble
+/// takes, no play there is holds the line already, and the account has no
+/// scrobble that it would be.
+pub(crate) fn would_send(
+    connection: &Connection,
+    account: Id,
+    line: &LineToSend,
+) -> Result<bool, Error> {
+    let (endpoint, listener) = endpoint_of(connection, account)?;
+    if line.listener != listener {
+        return Ok(false);
+    }
+    let (title, artist) = connection
+        .prepare_cached(&format!(
+            "SELECT {NAMES} FROM recording r
+             LEFT JOIN track_appearance ta ON ta.id = ?2
+             {NAME_JOINS}
+             WHERE r.id = ?1"
+        ))?
+        .query_row((line.binding.recording, line.binding.appearance), |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?;
+    let (Some(title), Some(artist)) = (title, artist) else {
+        return Ok(false);
+    };
+    // It would join that play, which is sent or not by itself.
+    let joins: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS (
+               SELECT 1 FROM play_event pe
+               JOIN play_event_observation peo ON peo.play_event_id = pe.id
+               JOIN observation_device_log d ON d.observation_id = peo.observation_id
+               WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
+                 AND d.position_ms IS ?4 AND d.track_length_ms IS ?5)",
+        )?
+        .query_row(
+            (
+                line.listener,
+                line.binding.recording,
+                line.at_ms,
+                line.position_ms,
+                line.length_ms,
+            ),
+            |row| row.get(0),
+        )?;
+    Ok(!joins
+        && !already_scrobbled(
+            connection,
+            endpoint,
+            line.at_ms.div_euclid(1000),
+            &artist,
+            &title,
+        )?)
 }
 
 /// One unplanned listen play, as it would be sent or reconciled.

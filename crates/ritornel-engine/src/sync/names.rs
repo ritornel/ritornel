@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ritornel_device::mounted::folded;
 use ritornel_device::names_a_windows_device;
 use unicode_normalization::UnicodeNormalization;
 
@@ -63,11 +64,6 @@ pub fn clean(part: &str) -> String {
         cleaned.push('_');
     }
     cleaned
-}
-
-/// What two names are the same by, on a filesystem that ignores case.
-pub(super) fn folded(path: &str) -> String {
-    path.nfc().collect::<String>().to_lowercase()
 }
 
 /// `part` in at most `bytes`, and never empty. A cut can leave a name that
@@ -319,6 +315,15 @@ mod tests {
         assert_eq!(path, suffixed());
         assert!(path.starts_with("Music/Moss/Tin/03 KITES ("), "{path}");
         assert!(path.ends_with(").mp3"), "{path}");
+        // Nor do two that are one in capitals, as a volume compares them.
+        let mut paths = empty();
+        paths
+            .allocate(&names("Moss", "Tin", "\u{3c3}"), "mp3", id(1))
+            .unwrap();
+        let path = paths
+            .allocate(&names("Moss", "Tin", "\u{3c2}"), "mp3", id(2))
+            .unwrap();
+        assert!(path.starts_with("Music/Moss/Tin/03 \u{3c2} ("), "{path}");
         // One of another format is another file.
         let mut paths = empty();
         for extension in ["mp3", "flac"] {

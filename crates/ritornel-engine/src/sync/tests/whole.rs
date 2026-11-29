@@ -687,6 +687,40 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
 }
 
 #[test]
+fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
+    let mut at = rig();
+    at.want_everything();
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 4);
+    at.look();
+    let artist = at.folder().join("Music/Moss Arcade");
+    fs::remove_dir_all(&artist).unwrap();
+    fs::write(&artist, b"theirs").unwrap();
+    let mut blocked = at.look();
+    assert!(blocked.seen.asked.is_empty());
+    assert_eq!(
+        blocked
+            .plan
+            .actions
+            .iter()
+            .map(|action| (action.kind, action.reason))
+            .collect::<Vec<_>>(),
+        [(Kind::Blocked, Reason::PathTaken); 4]
+    );
+    assert_eq!(blocked.plan.close.len(), 4);
+    assert_eq!(blocked.plan.unmanaged.len(), 1);
+    // Asked for by name all the same, they are not there.
+    let keys: Vec<ObjectKey> = blocked
+        .inputs
+        .baselines
+        .iter()
+        .map(|one| ObjectKey::Path(ObjectPath::new(&one.path).unwrap()))
+        .collect();
+    assert_eq!(blocked.session.stat(&keys).unwrap(), [const { None }; 4]);
+    assert_eq!(fs::read(&artist).unwrap(), b"theirs");
+}
+
+#[test]
 fn a_crash_at_the_finish_is_a_complete_run_and_a_library_put_back_is_behind() {
     let mut at = rig();
     at.want_everything();

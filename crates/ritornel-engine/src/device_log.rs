@@ -269,14 +269,17 @@ struct Reading<'a> {
 
 impl Reading<'_> {
     /// Every lifetime a file had at a logged path, over each target this
-    /// log was read for.
+    /// log was read for, but one that ended as it began, as a clock set back
+    /// leaves: no play is of it.
     fn lifetimes(&self, path: &str) -> Result<Vec<Lifetime>, Error> {
         let path: String = path.nfc().collect();
         let mut statement = self.connection.prepare_cached(
             "SELECT so.id, so.source_item_id, so.written_at_ms, so.ended_at_ms
              FROM sync_target t
              JOIN sync_object so ON so.target_id = t.id AND so.object_key = ?2
-             WHERE t.endpoint_id = ?1 ORDER BY so.written_at_ms, so.id",
+             WHERE t.endpoint_id = ?1
+               AND (so.ended_at_ms IS NULL OR so.ended_at_ms > so.written_at_ms)
+             ORDER BY so.written_at_ms, so.id",
         )?;
         let rows = statement.query_map((self.endpoint, path), |row| {
             Ok(Lifetime {
@@ -860,28 +863,61 @@ impl LibraryStore {
             let agreed = clock.is_some_and(|clock| {
                 clock_agrees(target.listener, clock, read.host_zone, &periods)
             });
-            let sent = |one: &&NewLine<'_>| {
-                let (Some(at), Some(sending)) = (one.resolved.at_ms, sending) else {
-                    return false;
+            let corrections = crate::history_store::corrections(connection)?;
+            let overrides = derive::RecordingOverrides::build(&corrections);
+            let items = new
+                .iter()
+                .filter_map(|one| Some(one.resolved.lifetime?.item))
+                .collect();
+            let bindings = crate::history_store::bindings(connection, Some(&items))?;
+            let sent = |one: &NewLine<'_>| -> Result<bool, Error> {
+                let (Some(lifetime), Some(at), Some(sending)) =
+                    (one.resolved.lifetime, one.resolved.at_ms, sending)
+                else {
+                    return Ok(false);
                 };
                 let line = one.line;
                 let counts = line
                     .position_ms
                     .zip(line.length_ms)
                     .is_some_and(|(position, length)| PlayRule::CURRENT.counts(position, length));
-                agreed
-                    && target.scrobbled
-                    && counts
-                    && at >= sending.from_ms
-                    && at >= now_ms - SEND_WITHIN_MS
+                let in_time = at >= sending.from_ms && at >= now_ms - SEND_WITHIN_MS;
+                if !(agreed && target.scrobbled && counts && in_time) {
+                    return Ok(false);
+                }
+                // As it would be bound: no correction names a line that is
+                // not kept yet, but a window may hold it.
+                let chosen = overrides.for_observation(0, endpoint, lifetime.item, at);
+                let binding = match chosen {
+                    Some((_, chosen)) => chosen.binding,
+                    None => bindings.get(&lifetime.item).copied(),
+                };
+                let Some(binding) = binding else {
+                    return Ok(false);
+                };
+                crate::delivery_store::would_send(
+                    connection,
+                    sending.account,
+                    &crate::delivery_store::LineToSend {
+                        binding,
+                        listener: target.listener,
+                        at_ms: at,
+                        position_ms: line.position_ms,
+                        length_ms: line.length_ms,
+                    },
+                )
             };
+            let mut to_scrobble = 0;
+            for one in &new {
+                to_scrobble += u64::from(sent(one)?);
+            }
             Ok(SyncDeviceFirstPlays {
                 read: new.len() as u64,
                 matched: new
                     .iter()
                     .filter(|one| one.resolved.lifetime.is_some())
                     .count() as u64,
-                to_scrobble: new.iter().filter(sent).count() as u64,
+                to_scrobble,
             })
         })
     }

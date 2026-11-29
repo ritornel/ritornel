@@ -519,6 +519,39 @@ fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_
 }
 
 #[test]
+fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
+    // A clock set back: the file was replaced at the moment it was written.
+    let at = rig();
+    at.end_file(KITES, T0 - DAY);
+    at.write_file(1, 4, KITES, T0 - DAY);
+    let reset = 946_685_416_000;
+    at.read(&format!(
+        "{}{}",
+        line(reset, 240_000, KITES),
+        line(T0 - HOUR, 240_000, KITES)
+    ));
+    let matched = "SELECT so.source_item_id FROM observation_device_log d
+         LEFT JOIN sync_object so ON so.id = d.sync_object_id ORDER BY d.observation_id";
+    assert_eq!(at.rows(matched), ["4", "4"]);
+    // With nothing after it, it is of no file.
+    let at = rig();
+    at.end_file(KITES, T0 - DAY);
+    at.read(&line(reset, 240_000, KITES));
+    assert_eq!(at.rows(matched), ["-"]);
+    // One that ended so after its line was read keeps its bounds in order.
+    let at = rig();
+    at.read(&line(reset, 240_000, KITES));
+    at.end_file(KITES, T0 - DAY);
+    at.library
+        .rebuild_history(request(), false, |_| String::new())
+        .unwrap();
+    assert_eq!(
+        at.rows("SELECT not_before_ms, not_after_ms FROM play_event"),
+        [format!("{0} {0}", T0 - DAY)]
+    );
+}
+
+#[test]
 fn a_log_is_only_previewed_until_its_player_is_set_up_and_its_plays_are_read() {
     let agreed = Some(ClockPair {
         device_ms: T0,
@@ -589,6 +622,16 @@ fn a_log_is_only_previewed_until_its_player_is_set_up_and_its_plays_are_read() {
     let found = preview(&read, Some(sending));
     assert_eq!((found.read, found.matched, found.to_scrobble), (3, 2, 1));
     assert_eq!(preview(&read, None).to_scrobble, 0);
+    // One of another listener's, one that is bound to nothing, and one the
+    // account has from elsewhere.
+    at.sql(
+        "INSERT INTO listener (id, public_id, name, rev) VALUES (50, randomblob(16), 'Other', 1);
+         UPDATE sync_target SET listener_id = 50 WHERE id = 2"
+            .to_owned(),
+    );
+    assert_eq!(preview(&read, Some(sending)).to_scrobble, 0);
+    at.sql("UPDATE sync_target SET listener_id = NULL WHERE id = 2".to_owned());
+    assert_eq!(preview(&read, Some(sending)).to_scrobble, 1);
     let late = SendingTo {
         from_ms: T0,
         ..sending
@@ -600,6 +643,38 @@ fn a_log_is_only_previewed_until_its_player_is_set_up_and_its_plays_are_read() {
     };
     assert_eq!(preview(&unchecked, Some(sending)).to_scrobble, 0);
     assert_eq!(at.rows(written), before);
+    at.scrobbled(T0 - HOUR / 2, "Lanternfish");
+    assert_eq!(preview(&read, Some(sending)).to_scrobble, 0);
+    let sooner = longer.replace(
+        &line(T0 - HOUR / 2, 240_000, LANTERN),
+        &line(T0 - HOUR / 4, 240_000, LANTERN),
+    );
+    let sooner = DeviceLogRead {
+        bytes: sooner.as_bytes(),
+        ..read
+    };
+    assert_eq!(preview(&sooner, Some(sending)).to_scrobble, 1);
+    // A play that another log's line made already is the one it would join.
+    let third = Id::from_bytes([0xd3; 16]);
+    at.player(3, third, "elsewhere");
+    at.write_file(3, 2, LANTERN, T0 - DAY);
+    at.read_by(third, &line(T0 - HOUR / 4, 240_000, LANTERN), None);
+    assert_eq!(preview(&sooner, Some(sending)).to_scrobble, 0);
+    let sooner = longer.replace(
+        &line(T0 - HOUR / 2, 240_000, LANTERN),
+        &line(T0 - HOUR / 5, 240_000, LANTERN),
+    );
+    let sooner = DeviceLogRead {
+        bytes: sooner.as_bytes(),
+        ..read
+    };
+    assert_eq!(preview(&sooner, Some(sending)).to_scrobble, 1);
+    at.sql(
+        "DROP TRIGGER assignment_no_delete; DELETE FROM assignment WHERE source_item_id = 2"
+            .to_owned(),
+    );
+    let unbound = preview(&sooner, Some(sending));
+    assert_eq!((unbound.matched, unbound.to_scrobble), (2, 0));
 }
 
 #[test]
@@ -876,9 +951,16 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
 
 #[test]
 fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() {
-    for (zone_from, why) in [
-        (None, "its play is too old for Last.fm to take"),
-        (Some(()), "its play is from before scrobbling was turned on"),
+    const TOO_OLD: &str = "its play is too old for Last.fm to take";
+    const BEFORE: &str = "its play is from before scrobbling was turned on";
+    // An hour past the bound, and half a second, within the second it was
+    // sent at. Its play is inside both.
+    for (past, why) in [
+        (HOUR, TOO_OLD),
+        (HOUR, BEFORE),
+        (500, TOO_OLD),
+        (500, BEFORE),
+        (0, ""),
     ] {
         let at = rig();
         at.sql(
@@ -917,20 +999,22 @@ fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() 
             at.plays(),
             [format!("{} 1 device_wall listened", played + 5 * HOUR)]
         );
-        let from_ms = match zone_from {
-            // Its play is inside the window yet, and the second is not.
-            None => {
-                at.clock.set(played + SEND_WITHIN_MS + HOUR);
-                0
-            }
-            Some(()) => played + HOUR,
-        };
+        let mut from_ms = 0;
+        match why {
+            TOO_OLD => at.clock.set(played + SEND_WITHIN_MS + past),
+            BEFORE => from_ms = played + past,
+            _ => from_ms = played,
+        }
         let sent = at
             .library
             .take_due_deliveries(at.account, from_ms, 50)
             .unwrap();
+        if why.is_empty() {
+            assert_eq!(sent[0].timestamp_s, played / 1000);
+            continue;
+        }
         assert!(sent.is_empty(), "{why}");
-        assert_eq!(at.withdrawn(), [why]);
+        assert_eq!(at.withdrawn(), [why], "{past}");
     }
 }
 

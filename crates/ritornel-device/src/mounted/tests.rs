@@ -449,6 +449,35 @@ fn a_put_that_would_eat_the_reserve_is_refused_and_a_crash_leaves_only_parts() {
 }
 
 #[test]
+fn a_file_in_the_place_of_a_folder_is_nothing_under_it_and_does_not_stop_a_look() {
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    put(&mut session, "Music/b.mp3", b"b", None).unwrap();
+    fs::write(dir.path().join("Music/Artist"), b"theirs").unwrap();
+    let keys = [keyed("Music/Artist/Album/old.mp3"), keyed("Music/b.mp3")];
+    let found = session.stat(&keys).unwrap();
+    assert_eq!(found[0], None);
+    assert_eq!(found[1].as_ref().map(|one| one.bytes), Some(1));
+    for done in [
+        session.signature(&keys[0]).map(drop),
+        session.whole(&keys[0]).map(drop),
+    ] {
+        assert!(matches!(done, Err(DeviceError::NotFound)), "{done:?}");
+    }
+    // Nothing is written over it.
+    assert!(put(&mut session, "Music/Artist/new.mp3", b"n", None).is_err());
+    let signature = expected(b"old").signature;
+    assert!(matches!(
+        session.delete(&ALLOWED, &keys[0], signature),
+        Err(DeviceError::Conflict(None))
+    ));
+    assert_eq!(
+        fs::read(dir.path().join("Music/Artist")).unwrap(),
+        b"theirs"
+    );
+}
+
+#[test]
 fn a_marker_is_removed_with_its_folder_only_by_its_own_root_and_epoch() {
     let dir = scratch();
     let mut session = adopted(dir.path());
@@ -549,10 +578,13 @@ fn a_sidecar_the_inventory_saw_in_another_case_or_composition_stays_and_is_count
     // As a volume that ignores case, or gives names decomposed, lists them.
     fs::write(music.join("._SONG.MP3"), HEADER).unwrap();
     fs::write(music.join("._Cafe\u{301}.mp3"), HEADER).unwrap();
+    // Two small letters with one capital.
+    fs::write(music.join("._\u{3c2}.mp3"), HEADER).unwrap();
     let mut session = adopted(dir.path());
     for (path, sidecar) in [
         ("Music/song.mp3", "._song.mp3"),
         ("Music/Caf\u{e9}.mp3", "._Caf\u{e9}.mp3"),
+        ("Music/\u{3c3}.mp3", "._\u{3c3}.mp3"),
     ] {
         put(&mut session, path, b"a", None).unwrap();
         // Where names are told apart by case, the one beside it too.
@@ -563,6 +595,7 @@ fn a_sidecar_the_inventory_saw_in_another_case_or_composition_stays_and_is_count
     let keys = [
         keyed("Music/song.mp3"),
         keyed("Music/Caf\u{e9}.mp3"),
+        keyed("Music/\u{3c3}.mp3"),
         keyed("Music/new.mp3"),
         keyed("Music/new.mp3"),
     ];
@@ -571,9 +604,11 @@ fn a_sidecar_the_inventory_saw_in_another_case_or_composition_stays_and_is_count
         found,
         Sidecars {
             removed: 0,
-            left: 3
+            left: 4
         }
     );
+    assert!(music.join("._\u{3c2}.mp3").exists());
+    assert!(music.join("._\u{3c3}.mp3").exists());
     assert!(music.join("._song.mp3").exists());
     assert!(music.join("._Caf\u{e9}.mp3").exists());
 }
@@ -767,4 +802,20 @@ fn a_name_no_host_can_be_trusted_with_is_listed_and_never_opened() {
         assert!(session.delete(&ALLOWED, &object.key, signature).is_err());
     }
     assert_eq!(inventory(&mut session, INVENTORY).len(), 3);
+}
+
+#[test]
+fn names_fold_as_a_filesystem_that_ignores_case_does() {
+    for (a, b) in [
+        ("\u{3c3}", "\u{3c2}"),
+        ("\u{3a3}", "\u{3c2}"),
+        ("SONG", "song"),
+        ("Caf\u{e9}", "CAFE\u{301}"),
+        ("\u{b5}", "\u{3bc}"),
+        ("\u{df}", "\u{1e9e}"),
+        ("K", "\u{212a}"),
+    ] {
+        assert_eq!(folded(a), folded(b), "{a} {b}");
+    }
+    assert_ne!(folded("a"), folded("\u{e1}"));
 }
