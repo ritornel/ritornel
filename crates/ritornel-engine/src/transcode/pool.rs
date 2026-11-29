@@ -350,13 +350,21 @@ impl fmt::Debug for Encoded<'_> {
     }
 }
 
+/// One of the few copies that may stand at once. It is given up when the
+/// transfer and every reader have let their file go.
+type Slot = Arc<OwnedSemaphorePermit>;
+
 /// The folder a tagged copy is in, removed with it.
 #[derive(Debug)]
-struct Scratch(tempfile::TempDir);
+struct Scratch {
+    // Removed before the slot it stands in is given up.
+    folder: tempfile::TempDir,
+    slot: Slot,
+}
 
 impl Scratch {
     fn file(&self) -> PathBuf {
-        self.0.path().join("audio.part")
+        self.folder.path().join("audio.part")
     }
 }
 
@@ -393,8 +401,11 @@ impl Recipe {
         }
     }
 
-    fn make(&self, cache: &TranscodeCache, cancel: &AtomicBool) -> Result<Made, Error> {
-        let scratch = Scratch(cache.scratch().map_err(Error::Io)?);
+    fn make(&self, cache: &TranscodeCache, slot: Slot, cancel: &AtomicBool) -> Result<Made, Error> {
+        let scratch = Scratch {
+            folder: cache.scratch().map_err(Error::Io)?,
+            slot,
+        };
         let path = scratch.file();
         self.packaging
             .package()
@@ -429,6 +440,12 @@ pub enum TransferError {
     Engine(Arc<Error>),
 }
 
+impl TransferError {
+    fn engine(error: Error) -> Self {
+        Self::Engine(Arc::new(error))
+    }
+}
+
 impl fmt::Display for TransferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -448,9 +465,9 @@ impl std::error::Error for TransferError {
 }
 
 /// A tagged copy made for one transfer: an exact length and digest, and as
-/// many readers as are asked for. The file behind it goes when the transfer
-/// and the last of its readers have, and the hold on its encode with the
-/// transfer.
+/// many readers as are asked for. The file behind it, and its place among
+/// the few that stand at once, go when the transfer and the last of its
+/// readers have, and the hold on its encode with the transfer.
 pub struct PreparedTransfer {
     id: Id,
     codec: Codec,
@@ -458,8 +475,9 @@ pub struct PreparedTransfer {
     digest: blake3::Hash,
     sampled: blake3::Hash,
     scratch: Mutex<Arc<Scratch>>,
+    /// Held by whoever makes a lost copy again, so that the rest read that.
+    again: tokio::sync::Mutex<()>,
     recipe: Arc<Recipe>,
-    _permit: OwnedSemaphorePermit,
     // The hold on the encode is let go before the last owner can join the
     // index thread.
     pool: Arc<TranscodePool>,
@@ -484,33 +502,52 @@ impl PreparedTransfer {
         }
     }
 
-    fn scratch(&self) -> Arc<Scratch> {
-        self.scratch
+    /// A reader of the copy that stands, if its file is still there.
+    fn standing(&self) -> Result<Option<TransferReader>, TransferError> {
+        let scratch = self
+            .scratch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        match File::open(scratch.file()) {
+            Ok(file) => Ok(Some(TransferReader { file, scratch })),
+            Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(failed) => Err(TransferError::engine(Error::Io(failed))),
+        }
     }
 
     /// The bytes, from the start. A copy whose file has gone is made again,
-    /// and read only if it is the one that was promised.
+    /// once however many ask, and read only if it is the one that was
+    /// promised.
     pub async fn reader(&self) -> Result<TransferReader, TransferError> {
-        let engine = |error| TransferError::Engine(Arc::new(error));
-        let scratch = self.scratch();
-        match File::open(scratch.file()) {
-            Ok(file) => return Ok(TransferReader { file, scratch }),
-            Err(gone) if gone.kind() == io::ErrorKind::NotFound => {}
-            Err(failed) => return Err(engine(Error::Io(failed))),
+        if let Some(reader) = self.standing()? {
+            return Ok(reader);
         }
-        drop(scratch);
+        let _again = self.again.lock().await;
+        if let Some(reader) = self.standing()? {
+            return Ok(reader);
+        }
         if self.recipe.master_changed() {
             return Err(TransferError::Changed);
         }
-        let made = self.pool.make(self.recipe.clone()).await.map_err(engine)?;
+        // It stands where the one that was lost did.
+        let slot = self
+            .scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slot
+            .clone();
+        let made = self
+            .pool
+            .make(self.recipe.clone(), slot)
+            .await
+            .map_err(TransferError::engine)?;
         if made.digest != self.digest || made.bytes != self.bytes {
             return Err(TransferError::Changed);
         }
         let scratch = Arc::new(made.scratch);
-        let file = File::open(scratch.file()).map_err(|failed| engine(Error::Io(failed)))?;
+        let file = File::open(scratch.file())
+            .map_err(|failed| TransferError::engine(Error::Io(failed)))?;
         *self.scratch.lock().unwrap_or_else(PoisonError::into_inner) = scratch.clone();
         Ok(TransferReader { file, scratch })
     }
@@ -532,7 +569,7 @@ impl fmt::Debug for PreparedTransfer {
 pub struct TransferReader {
     // Closed before the folder it is in can be removed.
     file: File,
-    #[expect(dead_code, reason = "the file is removed when nothing holds it")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "held for the file it is of"))]
     scratch: Arc<Scratch>,
 }
 
@@ -633,11 +670,11 @@ impl TranscodePool {
         }
     }
 
-    async fn make(&self, recipe: Arc<Recipe>) -> Result<Made, Error> {
+    async fn make(&self, recipe: Arc<Recipe>, slot: Slot) -> Result<Made, Error> {
         let cache = self.context.cache.clone();
         self.context
             .workers
-            .run(None, move |cancel| recipe.make(&cache, cancel))
+            .run(None, move |cancel| recipe.make(&cache, slot, cancel))
             .await
     }
 
@@ -653,7 +690,7 @@ impl TranscodePool {
             audio,
             mut packaging,
         } = item;
-        let permit = self
+        let slot = self
             .context
             .prepared
             .clone()
@@ -683,7 +720,7 @@ impl TranscodePool {
             audio,
             packaging,
         });
-        let made = self.make(recipe.clone()).await?;
+        let made = self.make(recipe.clone(), Arc::new(slot)).await?;
         Ok(PreparedTransfer {
             id: self.context.store.new_id()?,
             codec: recipe.source().codec(),
@@ -691,8 +728,8 @@ impl TranscodePool {
             digest: made.digest,
             sampled: made.sampled,
             scratch: Mutex::new(Arc::new(made.scratch)),
+            again: tokio::sync::Mutex::default(),
             recipe,
-            _permit: permit,
             pool: self.clone(),
         })
     }

@@ -37,7 +37,7 @@
 
 use std::fmt;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Bytes in the first and last part of a file that its sampled hash covers.
 pub const SAMPLE_BYTES: u64 = 1 << 20;
@@ -57,26 +57,68 @@ impl fmt::Debug for Digest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Token(pub [u8; 16]);
 
+/// A path under a device's storage root, its parts separated by `/`: never
+/// absolute, and with no part that leads anywhere but down.
+///
+/// It is what the device calls the file, and a device may call one what the
+/// host cannot: [`under`](Self::under) makes it a path on the host, and is
+/// the only way to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectPath(String);
+
+impl ObjectPath {
+    /// `None` when `path` is absolute, or has an empty, `.` or `..` part, a
+    /// NUL, or a backslash, which Windows reads as a separator.
+    pub fn new(path: impl Into<String>) -> Option<Self> {
+        let path = path.into();
+        let down = !path.contains(['\\', '\0'])
+            && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+        down.then_some(Self(path))
+    }
+
+    /// The path as the device has it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Where it is on the host whose `root` the storage is mounted at. The
+    /// path is only put together: the caller still refuses to follow a
+    /// link.
+    ///
+    /// `None` when a part is not one plain name on every host. Windows
+    /// reads `C:a` as a path on another drive and `a:b` as a stream of the
+    /// file `a`, and drops the dots and spaces a name ends in, so that
+    /// `.. ` would lead up. No name Ritornel writes is one of these.
+    pub fn under(&self, root: &Path) -> Option<PathBuf> {
+        let mut at = root.to_owned();
+        for part in self.0.split('/') {
+            let mut components = Path::new(part).components();
+            let plain = matches!(components.next(), Some(Component::Normal(name)) if name == part)
+                && components.next().is_none()
+                && !part.contains(':')
+                && !part.trim_end_matches(['.', ' ']).is_empty();
+            if !plain {
+                return None;
+            }
+            at.push(part);
+        }
+        Some(at)
+    }
+}
+
+impl fmt::Display for ObjectPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// What identifies one object on a device, for as long as it is there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObjectKey {
-    /// A path under the storage root, its parts separated by `/`. It is
-    /// relative, and has no `.` or `..` part.
-    Path(String),
+    /// Its path, on a mounted volume.
+    Path(ObjectPath),
     /// The ID a device gives an object and keeps for it.
     Persistent(u128),
-}
-
-impl ObjectKey {
-    /// The key of the object at `path`. `None` when that is not a path
-    /// under a root: an absolute one, or one that has an empty, `.` or `..`
-    /// part, or a backslash, which Windows reads as a separator.
-    pub fn path(path: impl Into<String>) -> Option<Self> {
-        let path = path.into();
-        let safe = !path.contains(['\\', '\0'])
-            && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
-        safe.then_some(Self::Path(path))
-    }
 }
 
 /// What a file is recognised by before it is destroyed: its length, and the
@@ -218,8 +260,8 @@ pub struct Storage {
 pub struct InventoryScope {
     /// The inventory's ID, which an [`Authority`] then names.
     pub inventory: Token,
-    /// The folder walked, under the storage root.
-    pub music_root: String,
+    /// The folder walked, or `None` for the whole storage.
+    pub music_root: Option<ObjectPath>,
 }
 
 /// One page of an inventory.
@@ -258,8 +300,8 @@ pub struct Authority {
 
 /// A new object to publish.
 pub struct Put<'a> {
-    /// Where it goes, under the storage root.
-    pub path: &'a str,
+    /// Where it goes.
+    pub path: &'a ObjectPath,
     /// What must be there once it is written.
     pub expected: Expected,
     /// The object it takes the place of. `None` publishes only where
@@ -455,6 +497,10 @@ pub trait DeviceSession: Send {
     /// Writes a marker whole, in place of the one that is there.
     fn write_marker(&mut self, authority: &Authority, marker: Marker, text: &str) -> Result<()>;
 
+    /// Removes a marker, as a device that is forgotten is left. One that is
+    /// not there is removed already.
+    fn remove_marker(&mut self, authority: &Authority, marker: Marker) -> Result<()>;
+
     /// Clears what an earlier run left half written.
     fn clear_partial(&mut self, authority: &Authority) -> Result<()>;
 
@@ -475,44 +521,53 @@ pub enum Close {
     Eject,
 }
 
-/// The file at `path`, under `root`, as long as it names one inside it. The
-/// path is only put together: the caller still refuses to follow a link.
-pub fn under(root: &Path, path: &str) -> Option<PathBuf> {
-    match ObjectKey::path(path)? {
-        ObjectKey::Path(path) => Some(
-            path.split('/')
-                .fold(root.to_owned(), |at, part| at.join(part)),
-        ),
-        ObjectKey::Persistent(_) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_path_stays_under_its_root() {
+    fn a_path_leads_down_and_stays_under_its_root() {
+        let root = Path::new("volume");
         for path in [
             "Music/Moss Arcade/01 Paper Kites.mp3",
             "a",
             ".ritornel/root.json",
+            "...a",
         ] {
+            let at = ObjectPath::new(path).unwrap();
+            assert_eq!(at.as_str(), path);
+            let on_host = at.under(root).unwrap();
+            assert!(on_host.starts_with(root));
             assert_eq!(
-                ObjectKey::path(path),
-                Some(ObjectKey::Path(path.to_owned()))
+                on_host.components().count(),
+                1 + path.split('/').count(),
+                "{path:?}"
             );
         }
         for path in [
             "", "/a", "a/", "a//b", "../a", "a/../b", "a/./b", "a\\b", "a\0b",
         ] {
-            assert_eq!(ObjectKey::path(path), None, "{path:?}");
-            assert_eq!(under(Path::new("/volume"), path), None, "{path:?}");
+            assert_eq!(ObjectPath::new(path), None, "{path:?}");
         }
-        assert_eq!(
-            under(Path::new("volume"), "Music/a.mp3"),
-            Some(Path::new("volume").join("Music").join("a.mp3"))
-        );
+    }
+
+    #[test]
+    fn a_name_a_host_reads_as_another_place_is_never_a_path_on_it() {
+        // A device may have such files, and an inventory names them. Nothing
+        // is ever opened, written or deleted by one.
+        for path in [
+            "C:evil",
+            "Music/C:evil",
+            "c:/evil",
+            "Music/a.mp3:stream",
+            ".. /up",
+            "Music/. .",
+            "Music/...",
+        ] {
+            let named = ObjectPath::new(path).unwrap();
+            assert_eq!(named.under(Path::new("volume")), None, "{path:?}");
+        }
+        assert!(ObjectPath::new(Marker::Root.path()).is_some());
     }
 
     #[test]

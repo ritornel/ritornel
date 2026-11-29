@@ -15,7 +15,7 @@
 --   0009_corrections  55ebfb0e5fc33e399a26a4e8320c51ee33b1f930f98a9327b159c5b5160676dd
 --   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
 --   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
---   0012_portable_sync  676e178480711fd0e77c74f0a256105890c2cf89f532509ab746e6fcf2e31066
+--   0012_portable_sync  5096e43734bf6730e31e87813f992b4030a6ac999fc8e05cb3e4b40da61effb1
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1822,6 +1822,8 @@ CREATE TABLE sync_action (
   reason                TEXT NOT NULL CHECK (length(reason) > 0),
   source_pid            BLOB CHECK (length(source_pid) = 16),                  -- the sync_source that claimed it, which may since be gone
   appearance_id         INTEGER REFERENCES track_appearance(id),
+  source_item_id        INTEGER,                                               -- the master its file is made from, and the revision of it
+  source_revision_id    INTEGER,
   object_id             INTEGER,                                               -- the lifetime it ends
   object_key            TEXT,
   projection_key        BLOB CHECK (length(projection_key) = 32),
@@ -1841,14 +1843,19 @@ CREATE TABLE sync_action (
   rev                   INTEGER NOT NULL,
   FOREIGN KEY (run_id, target_id) REFERENCES sync_run (id, target_id),
   FOREIGN KEY (object_id, target_id) REFERENCES sync_object (id, target_id),
+  FOREIGN KEY (source_item_id, source_revision_id) REFERENCES source_item_revision (source_item_id, id),
   UNIQUE (run_id, ordinal),
+  CHECK ((source_item_id IS NULL) = (source_revision_id IS NULL)),
   CHECK ((expect_old_bytes IS NULL) = (expect_old_sampled IS NULL)),
   CHECK ((expect_new_bytes IS NULL) = (expect_new_hash IS NULL)),
   CHECK ((expect_new_bytes IS NULL) = (expect_new_sampled IS NULL)),
   -- Nothing is asked of a device before the hub has said exactly what it may destroy and what it must leave.
   CHECK (state NOT IN ('issued', 'done') OR (issued_at_ms IS NOT NULL AND object_key IS NOT NULL)),
   CHECK (state NOT IN ('issued', 'done') OR kind NOT IN ('replace', 'remove') OR expect_old_bytes IS NOT NULL),
-  CHECK (state NOT IN ('issued', 'done') OR kind NOT IN ('add', 'replace') OR expect_new_bytes IS NOT NULL)
+  CHECK (state NOT IN ('issued', 'done') OR kind NOT IN ('add', 'replace') OR expect_new_bytes IS NOT NULL),
+  -- What a file left in doubt is recorded by, once it is found to be what was meant.
+  CHECK (state NOT IN ('issued', 'done') OR kind NOT IN ('add', 'replace')
+         OR (appearance_id IS NOT NULL AND source_item_id IS NOT NULL AND projection_key IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX sync_action_state ON sync_action (run_id, state, ordinal);
@@ -1911,6 +1918,34 @@ BEFORE INSERT ON observation_device_log
 WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'device_log'
 BEGIN
   SELECT RAISE(ABORT, 'observation_device_log holds the detail of a device log line and of nothing else');
+END;
+
+CREATE TRIGGER observation_device_log_of_its_read
+BEFORE INSERT ON observation_device_log
+WHEN NOT EXISTS (
+  SELECT 1 FROM device_log_read r
+  JOIN history_observation o ON o.endpoint_id = r.endpoint_id
+  WHERE r.id = NEW.read_id AND o.id = NEW.observation_id
+    AND r.log_name = NEW.log_name AND r.generation = NEW.generation
+)
+BEGIN
+  SELECT RAISE(ABORT, 'a device log line is of the endpoint, log and generation its read was of');
+END;
+
+CREATE TRIGGER sync_target_endpoint_kind
+BEFORE INSERT ON sync_target
+WHEN NEW.endpoint_id IS NOT NULL
+  AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+BEGIN
+  SELECT RAISE(ABORT, 'a sync target has the endpoint of a device log');
+END;
+
+CREATE TRIGGER sync_target_endpoint_stays_its_kind
+BEFORE UPDATE OF endpoint_id ON sync_target
+WHEN NEW.endpoint_id IS NOT NULL
+  AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+BEGIN
+  SELECT RAISE(ABORT, 'a sync target has the endpoint of a device log');
 END;
 
 CREATE TRIGGER device_log_endpoint_kind

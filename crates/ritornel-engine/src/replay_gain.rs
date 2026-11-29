@@ -78,9 +78,7 @@ fn of_tags(tags: &[Tag]) -> GainTags {
 
 /// Keeps a revision's ReplayGain, unless it is kept already.
 pub(crate) fn keep(write: &Write<'_>, revision: i64, tags: &[Tag]) -> Result<(), Error> {
-    // A number past any real level says nothing, and SQLite has no infinity
-    // or NaN to keep it as.
-    let kept = |number: Option<f32>| number.filter(|n| n.is_finite()).map(f64::from);
+    let kept = |number: Option<f32>| number.map(f64::from);
     let tags = of_tags(tags);
     write
         .connection()
@@ -293,6 +291,59 @@ mod tests {
                 },
                 "{name} {kinds:?}"
             );
+        }
+    }
+
+    fn written(block: &str, key: &str, value: &str) -> Tag {
+        Tag {
+            key: key.to_owned(),
+            block: Some(block.to_owned()),
+            sub: None,
+            values: vec![value.to_owned()],
+            binary_len: None,
+        }
+    }
+
+    #[test]
+    fn a_peak_with_no_gain_is_kept_and_never_paired_with_another_blocks_gain() {
+        let peak = written("id3v2", "REPLAYGAIN_TRACK_PEAK", "0.75");
+        // A later block that says nothing of it takes nothing away.
+        for other in ["id3v1", "apev2"] {
+            let alone = of_tags(&[peak.clone(), written(other, "GENRE", "Folk")]);
+            assert_eq!(
+                alone.track,
+                GainTag {
+                    gain_db: None,
+                    peak: Some(0.75),
+                }
+            );
+        }
+        // A block with a gain is taken whole, its peak or its lack of one.
+        let gain = written("apev2", "REPLAYGAIN_TRACK_GAIN", "-3 dB");
+        for tags in [[peak.clone(), gain.clone()], [gain, peak]] {
+            assert_eq!(
+                of_tags(&tags).track,
+                GainTag {
+                    gain_db: Some(-3.0),
+                    peak: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_no_number_does_not_stand_in_the_way_of_one_that_is() {
+        for corrupt in ["NaN", "inf", "-inf dB", "1e39", "loud"] {
+            assert_eq!(gain_number(corrupt), None, "{corrupt}");
+            let tags = [
+                written("flac", "REPLAYGAIN_TRACK_GAIN", corrupt),
+                written("flac", "REPLAYGAIN_TRACK_GAIN", "-5.5 dB"),
+                written("id3v2", "REPLAYGAIN_ALBUM_GAIN", corrupt),
+                written("apev2", "REPLAYGAIN_ALBUM_GAIN", "-4 dB"),
+            ];
+            let found = of_tags(&tags);
+            assert_eq!(found.track.gain_db, Some(-5.5), "{corrupt}");
+            assert_eq!(found.album.gain_db, Some(-4.0), "{corrupt}");
         }
     }
 

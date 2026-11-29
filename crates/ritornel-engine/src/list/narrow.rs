@@ -101,7 +101,9 @@ fn found(connection: &Connection, sql: &str, with: &[&dyn ToSql]) -> Result<Vec<
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The songs a predicate holds of, whether or not a file reaches them.
+/// The songs a predicate holds of. What is said or heard of a song says
+/// something of its record, so for that a song is only one a file reaches:
+/// the rest are narrowed again by whoever asked.
 fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<Vec<Found>, Error> {
     match predicate {
         Predicate::RatedAtLeast { rating } => {
@@ -109,9 +111,13 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             let keys = serde_json::to_string(&rated)?;
             found(
                 connection,
-                "SELECT ta.id, ta.release_id FROM track_appearance ta
-                 JOIN recording rc ON rc.id = ta.recording_id
-                 WHERE rc.canonical_id IN (SELECT value FROM json_each(?1))",
+                concat!(
+                    "SELECT ta.id, ta.release_id FROM track_appearance ta
+                     JOIN recording rc ON rc.id = ta.recording_id
+                     WHERE rc.canonical_id IN (SELECT value FROM json_each(?1))
+                       AND ta.redirect_to_id IS NULL AND ",
+                    reached!("ta")
+                ),
                 &[&keys],
             )
         }
@@ -122,12 +128,16 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
         ),
         Predicate::PlayedWithin { days } => found(
             connection,
-            "SELECT ta.id, ta.release_id FROM track_appearance ta
-             JOIN recording rc ON rc.id = ta.recording_id
-             WHERE rc.canonical_id IN (
-               SELECT recording_id FROM play_event
-               WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
-                 AND excluded = 0 AND event_at_utc_ms >= ?1)",
+            concat!(
+                "SELECT ta.id, ta.release_id FROM track_appearance ta
+                 JOIN recording rc ON rc.id = ta.recording_id
+                 WHERE rc.canonical_id IN (
+                   SELECT recording_id FROM play_event
+                   WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
+                     AND excluded = 0 AND event_at_utc_ms >= ?1)
+                   AND ta.redirect_to_id IS NULL AND ",
+                reached!("ta")
+            ),
             &[&since(now_ms, *days)],
         ),
         Predicate::OfKind { kind } => found(

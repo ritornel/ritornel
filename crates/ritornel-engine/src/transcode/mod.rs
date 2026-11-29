@@ -33,6 +33,9 @@ pub use cli::{FlacEncoder, LameEncoder, OpusEncoder};
 pub use profile::{Dsp, Mp3, Profile, ReplayGain, Target, Vbr};
 pub use selection::{SourceChoice, SourceCopy, choose_source};
 
+/// The most bits a sample a FLAC encode holds: what the decoder's samples do.
+pub(crate) const DEEPEST_FLAC: u16 = 24;
+
 /// One master held open read-only, ready to stream once. Sample blocks are
 /// interleaved in source channel order.
 #[derive(Debug)]
@@ -68,9 +71,20 @@ impl Pcm {
     pub(super) fn width(&self, dsp: Dsp) -> u16 {
         let master = match self.source.info.bits {
             Some(bits) if bits <= 16 => 16,
-            _ => 24,
+            _ => DEEPEST_FLAC,
         };
         dsp.max_bits.map_or(master, |max| max.min(master))
+    }
+
+    /// Whether the master has more bits than a FLAC encode holds, and no
+    /// ceiling says it may be written with fewer.
+    pub(super) fn too_deep(&self, dsp: Dsp) -> bool {
+        dsp.max_bits.is_none()
+            && self
+                .source
+                .info
+                .bits
+                .is_some_and(|bits| bits > u32::from(DEEPEST_FLAC))
     }
 
     /// Whether writing `width` bits a sample loses what the samples hold,

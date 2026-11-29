@@ -41,7 +41,7 @@ Traits in `ritornel-source` are treated as unstable until at least two plugins i
 `crates/ritornel-device` defines what a device family implements and the transport-independent types it shares with the engine, as `ritornel-source` does for a source. No family implements it yet.
 
 - **`DeviceDriver`** is one family: what it can do and what its devices play (`Description`), whether a mounted `Volume` is one of its devices (`recognises`), and a session on one (`open`). It never mounts anything.
-- **`DeviceSession`** is one device held open. It reads a probe, an inventory in pages, named objects (`stat`), a range of a file, its play logs, its storage and its marker. It writes an object from a reader (`put`), deletes one, and writes the marker. It closes with or without ejecting. It keeps nothing.
+- **`DeviceSession`** is one device held open. It reads a probe, an inventory in pages, named objects (`stat`), a range of a file, its play logs, its storage and its marker. It writes an object from a reader (`put`), deletes one, and writes or removes the marker. It closes with or without ejecting. It keeps nothing.
 
 Three things hold for every write:
 
@@ -49,14 +49,14 @@ Three things hold for every write:
 - **What may be destroyed is shown first.** `delete`, and a `put` that replaces, take the `Signature` (length and sampled digest) of the object that may go. Anything else found there is `DeviceError::Conflict`, and nothing changes.
 - **What is published is whole.** A `put` declares the length and digest of what must be there (`Expected`), and publishes nothing when what arrived is not that. One that replaces nothing publishes only where nothing is.
 
-An object is named by an `ObjectKey`: a path under the storage root, which cannot leave it, or the persistent ID a device gives it. No verb exposes how a device is reached.
+An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or the persistent ID a device gives it. An `ObjectPath` cannot lead up or be absolute, and `ObjectPath::under` is the only way to make it a path on the host: it refuses a name that some host reads as another place, such as a Windows drive or stream, so no such file is ever opened, written or deleted. No verb exposes how a device is reached.
 
 ## Shipped crates and Cargo features
 
 | Crate or feature | Role |
 |---|---|
 | `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Question`, `Reply`, `Error`). Zero workspace dependencies. |
-| `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, and data types (`Description`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `Signature`, `Expected`, `Authority`, `Put`, `Marker`, `DeviceError`). Zero workspace dependencies. |
+| `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, and data types (`Description`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `Marker`, `DeviceError`). Zero workspace dependencies. |
 | `crates/ritornel-lastfm` | Last.fm plugin built on `scrobl`. Implements `HistorySource` (`LastfmSource`) for chunked, page-checked history import and loved tracks, plus sign-in (`SignIn`, `Account`), Now Playing, and scrobbling (`scrobble` module). Exposes a `fake` feature providing a loopback mock server for integration tests. |
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue`, on `reqwest` with rustls and a runtime of its own: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, at most one request a second. Exposes a `fake` feature providing a loopback mock server for tests. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `corrections.lookup`. The hub is built with it. Without it, `corrections.lookup` answers `unavailable` with the reason `no_catalogue`. |

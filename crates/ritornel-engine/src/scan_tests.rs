@@ -2736,3 +2736,43 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     assert!(gains(&rig, "tagged.flac").track.gain_db.is_some());
     assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
 }
+
+#[test]
+fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
+    use crate::transcode::{Dsp, MasterChoice, Mp3, Profile, Target};
+    let mut rig = Rig::new();
+    rig.put("speech.wav", "a.wav");
+    rig.scan();
+    let (appearance, root): ([u8; 16], PathBuf) = (
+        rig.library
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT public_id FROM track_appearance", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap(),
+        rig.root(),
+    );
+    let appearance = Id::from_bytes(appearance);
+    let choose = |rig: &Rig| {
+        let roots = [("main".to_owned(), root.clone())].into();
+        let mp3 = Profile {
+            target: Target::Mp3 { mode: Mp3::V2 },
+            dsp: Dsp::default(),
+        };
+        rig.library
+            .transcode_master(appearance, id(0x11), &roots, mp3, |_| true)
+            .unwrap()
+    };
+    assert!(matches!(choose(&rig), MasterChoice::Encode(_)));
+    crate::invent::testing::tamper(
+        &rig.library,
+        "UPDATE audio_asset SET codec = 'pcm_mulaw', lossless = 1",
+    );
+    assert!(matches!(choose(&rig), MasterChoice::Blocked(_)));
+    let ranked = rig.library.ranked_copies(appearance, id(0x11)).unwrap();
+    assert!(ranked.iter().all(|(candidate, _)| !candidate.lossless));
+    assert_eq!(ranked.len(), 1);
+}

@@ -109,9 +109,17 @@ pub struct GainTags {
 
 impl GainTag {
     /// This pair, or `other` if this has no gain: a gain and its peak are
-    /// measured together, so they are not taken from two tags.
+    /// measured together, so they are not taken from two tags. Where neither
+    /// has a gain, a peak that either has is kept.
     pub(crate) fn or(self, other: Self) -> Self {
-        if self.gain_db.is_some() { self } else { other }
+        match (self.gain_db, other.gain_db) {
+            (Some(_), _) => self,
+            (None, Some(_)) => other,
+            (None, None) => Self {
+                gain_db: None,
+                peak: self.peak.or(other.peak),
+            },
+        }
     }
 }
 
@@ -153,7 +161,8 @@ impl GainTags {
     }
 }
 
-/// A ReplayGain value as taggers write it: "-6.02 dB", "+3.1", "0.988".
+/// A ReplayGain value as taggers write it: "-6.02 dB", "+3.1", "0.988". What
+/// is no finite number is no value, and leaves room for one that is.
 pub(crate) fn gain_number(text: &str) -> Option<f32> {
     let text = text.trim();
     let text = text
@@ -161,7 +170,8 @@ pub(crate) fn gain_number(text: &str) -> Option<f32> {
         .or_else(|| text.strip_suffix("db"))
         .unwrap_or(text)
         .trim();
-    text.strip_prefix('+').unwrap_or(text).parse().ok()
+    let number: f32 = text.strip_prefix('+').unwrap_or(text).parse().ok()?;
+    number.is_finite().then_some(number)
 }
 
 /// The ReplayGain tags the reader found, in any block of metadata.

@@ -311,6 +311,158 @@ fn source_policy_uses_the_best_eligible_master() {
     }
 }
 
+/// A 32-bit integer WAV, one channel, of these samples.
+fn deep_wav(samples: &[i32]) -> Vec<u8> {
+    let data = u32::try_from(samples.len() * 4).unwrap();
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    for word in [1_u16, 1] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    for word in [44_100_u32, 44_100 * 4] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    for word in [4_u16, 32] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep.wav");
+    // Samples told apart by their low byte alone, which 24 bits drop.
+    let low: Vec<i32> = (0..4_410).map(|n| 0x1234_5600 | (n % 251)).collect();
+    std::fs::write(&path, deep_wav(&low)).unwrap();
+    let payload = crate::media::read_file(dir.path(), "deep.wav", 0, 0, Vec::new());
+    let audio = payload.audio.unwrap();
+    assert_eq!((audio.codec.as_str(), audio.bits), ("pcm_s32le", Some(32)));
+    let flac = profile(Target::Flac {});
+    let capped = Profile {
+        dsp: Dsp {
+            max_bits: Some(24),
+            ..Dsp::default()
+        },
+        ..flac
+    };
+    let choose = |codec, bits, p| {
+        let candidate = ritornel_domain::selection::Candidate {
+            asset: 1,
+            source_item: 1,
+            lossless: true,
+            sample_rate_hz: 44_100,
+            bit_depth: bits,
+            bitrate_kbps: None,
+            missing: false,
+        };
+        let copy = SourceCopy {
+            candidate: &candidate,
+            codec,
+            container: Some("wave"),
+        };
+        match choose_source(&[copy], p, |_| true).unwrap() {
+            SourceChoice::Encode(_) => "encode",
+            SourceChoice::PassThrough(..) => "pass",
+            SourceChoice::Blocked(reason) => reason.as_str(),
+        }
+    };
+    for (codec, bits) in [
+        ("pcm_s32le", Some(32)),
+        ("pcm_f32le", Some(32)),
+        ("pcm_f64le", None),
+    ] {
+        assert_eq!(choose(codec, bits, flac), "no_format", "{codec}");
+        assert_eq!(choose(codec, bits, capped), "encode", "{codec}");
+        assert_eq!(choose(codec, bits, mp3()), "encode", "{codec}");
+    }
+    assert_eq!(choose("pcm_s24le", Some(24), flac), "encode");
+
+    // Asked all the same, the encoder says so before it runs anything.
+    let out = dir.path().join("deep.flac");
+    let encode = |p| {
+        FlacEncoder.encode(
+            Pcm::open(&path, None).unwrap(),
+            p,
+            blake3::hash(b"key"),
+            &out,
+            &AtomicBool::new(false),
+        )
+    };
+    let refused = encode(flac).unwrap_err();
+    assert!(refused.to_string().contains("more bits"), "{refused}");
+    assert!(!out.exists());
+    if FlacEncoder.probe().unwrap().is_some() {
+        encode(capped).unwrap();
+        let made = crate::media::read_file(dir.path(), "deep.flac", 0, 0, Vec::new());
+        assert_eq!(made.audio.unwrap().bits, Some(24));
+    }
+}
+
+#[test]
+fn a_copy_that_can_be_kept_whole_is_taken_over_a_deeper_one_that_cannot() {
+    use ritornel_domain::selection::Candidate;
+    let candidate = |item, bits| Candidate {
+        asset: item,
+        source_item: item,
+        lossless: true,
+        sample_rate_hz: 44_100,
+        bit_depth: Some(bits),
+        bitrate_kbps: None,
+        missing: false,
+    };
+    let (deep, cd) = (candidate(1, 32), candidate(2, 16));
+    let copies = [(&deep, "pcm_s32le"), (&cd, "pcm_s16le")].map(|(candidate, codec)| SourceCopy {
+        candidate,
+        codec,
+        container: Some("wave"),
+    });
+    assert_eq!(
+        choose_source(&copies, profile(Target::Flac {}), |_| true).unwrap(),
+        SourceChoice::Encode(&cd)
+    );
+    assert_eq!(
+        choose_source(&copies, mp3(), |_| true).unwrap(),
+        SourceChoice::Encode(&deep)
+    );
+}
+
+#[test]
+fn companded_pcm_is_lossy_whatever_its_asset_was_taken_for() {
+    use ritornel_domain::selection::Candidate;
+    for codec in ["pcm_alaw", "pcm_mulaw"] {
+        // As an asset scanned under an earlier rule has it.
+        let candidate = Candidate {
+            asset: 1,
+            source_item: 1,
+            lossless: true,
+            sample_rate_hz: 8_000,
+            bit_depth: Some(16),
+            bitrate_kbps: None,
+            missing: false,
+        };
+        let copy = SourceCopy {
+            candidate: &candidate,
+            codec,
+            container: Some("wave"),
+        };
+        for p in [mp3(), opus(), profile(Target::Flac {})] {
+            assert_eq!(
+                choose_source(&[copy], p, |_| true).unwrap(),
+                SourceChoice::Blocked(ritornel_contract::transcode::TranscodeBlocked::NoFormat),
+                "{codec}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
     if FlacEncoder.probe().unwrap().is_none() {

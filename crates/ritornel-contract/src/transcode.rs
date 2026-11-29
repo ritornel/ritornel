@@ -200,7 +200,7 @@ pub enum TranscodeOutcome {
 pub enum TranscodeBlocked {
     /// The library has no such track, or no copy of it on this server.
     NoSource,
-    /// Every copy is lossy, in a format that is not sent as it is. Lossy audio is never encoded again.
+    /// Every copy is lossy, in a format that is not sent as it is, or is deeper than 24 bits where the profile has no ceiling. Lossy audio is never encoded again, and no depth is dropped unsaid.
     NoFormat,
     /// The hub has not got the encoder the profile needs.
     NoEncoder,

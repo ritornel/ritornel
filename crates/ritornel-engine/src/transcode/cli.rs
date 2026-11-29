@@ -153,6 +153,11 @@ impl Encoder for FlacEncoder {
         if !self.supports(profile) {
             return Err(io::Error::other("expected FLAC profile"));
         }
+        if pcm.too_deep(profile.dsp) {
+            return Err(io::Error::other(
+                "the master has more bits than a FLAC encode holds: the profile needs a ceiling",
+            ));
+        }
         let width = pcm.width(profile.dsp);
         let samples = if pcm.loses(profile.dsp, width) {
             Quantiser::dithered(width, pcm.seed)

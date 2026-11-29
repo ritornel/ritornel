@@ -33,7 +33,7 @@ max_rate_hz = 48000
 
 An explicit worker count can range from 1 to 1024. The profile flag and environment variable accept a JSON object with the same structure as the `transcode_profiles` table. The winning table adds to the built-ins and can override a built-in by name. Names accept 1–64 ASCII letters, digits, hyphens or underscores. The server validates each effective profile before listening.
 
-MP3 accepts `mode = "v0"`, `mode = "v2"` or a CBR setting such as `mode = { cbr = 192 }` in kbps. Opus accepts 6–256 kbps, complexity 0–10, and `variable`, `constrained` or `hard_cbr` VBR mode. DSP defaults to unchanged gain and no ceilings. `max_rate_hz` caps the sample rate of any target. `max_bits` (16 or 24) caps the bit depth of FLAC alone, and a FLAC profile bakes in no gain: a player applies what it reads in the tags.
+MP3 accepts `mode = "v0"`, `mode = "v2"` or a CBR setting such as `mode = { cbr = 192 }` in kbps. Opus accepts 6–256 kbps, complexity 0–10, and `variable`, `constrained` or `hard_cbr` VBR mode. DSP defaults to unchanged gain and no ceilings. `max_rate_hz` caps the sample rate of any target. `max_bits` (16 or 24) caps the bit depth of FLAC alone. A FLAC encode holds at most 24 bits, so a master of 32 bits or in floating point that is not FLAC already is blocked by a profile with no ceiling rather than cut short, and encoded by one with `max_bits`. A FLAC profile bakes in no gain: a player applies what it reads in the tags.
 
 ## Encoding and inspection
 
@@ -51,7 +51,7 @@ A full session on the hub submits one to 128 track appearance IDs to `transcode.
 |---|---|
 | `encoded` | An encode is in the cache, with its key, exact byte length, full BLAKE3 digest and sampled digest over the first and last MiB. |
 | `passed_through` | The master is sent as it is, so there is nothing to encode: a FLAC within the profile's ceilings, or a lossy copy in a format the tag writer knows (MP3, or Opus in Ogg). |
-| `blocked` | No copy can be sent: `no_source` (none is on this server), `no_format` (every copy is lossy, in another format) or `no_encoder` (the program is not installed). |
+| `blocked` | No copy can be sent: `no_source` (none is on this server), `no_format` (every copy is lossy, in another format, or deeper than a FLAC encode holds) or `no_encoder` (the program is not installed). |
 | `failed` | Encoding it failed, with the reason. Sessions without `folders:manage` are told only that it did, since a reason can name a path. |
 
 One track that is blocked or fails does not fail the batch: the job succeeds and counts it. The CLI waits for the terminal job, prints each outcome and returns a failing exit status if any track was blocked or failed. Interrupting the CLI leaves the durable job on the hub. A client can cancel it with `jobs.cancel`. `transcode.prune` removes unpinned encodes. The server leaves the masters in place.
@@ -61,8 +61,8 @@ One track that is blocked or fails does not fail the batch: the job succeeds and
 A device is sent a tagged copy, which `TranscodePool::prepare` makes for one transfer. A `PreparedTransfer` has an ID, the exact length, the BLAKE3 digest and the sampled digest of its bytes (`ritornel_device::Expected`), and as many readers as are asked for. Nothing outside the cache is given a path.
 
 - **Its file** is a scratch file under `cache/tmp/`, owned by the transfer and held by each reader. It goes with the last of them, and a start clears what a stopped run left.
-- **Made again:** a copy whose file has gone is made again when a reader is asked for, and read only if its digest is the one promised. Otherwise the reader is refused as `TransferError::Changed`.
-- **How many:** four stand at once. Another waits until one ends.
+- **Made again:** a copy whose file has gone is made again when a reader is asked for, once however many ask, and read only if its digest is the one promised. Otherwise the reader is refused as `TransferError::Changed`.
+- **How many:** four stand at once, a copy a reader still holds among them. Another waits until one has gone.
 - **Its encode** is held in the cache until that transfer ends, and no longer.
 
 ## Tags and artwork

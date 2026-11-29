@@ -431,6 +431,61 @@ async fn a_copy_whose_file_has_gone_is_made_again_only_if_it_is_the_same() {
 }
 
 #[tokio::test]
+async fn a_copy_a_reader_holds_still_counts_among_those_that_stand() {
+    let setup = Setup::new(1, 0);
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let mut standing = Vec::new();
+    for n in 0..PREPARED {
+        standing.push(setup.pool.prepare(flac(n as u8)).await.unwrap());
+    }
+    let last = standing.pop().unwrap();
+    let reader = last.reader().await.unwrap();
+    drop(last);
+    // Its transfer has ended, and its file is still on the disk.
+    assert_eq!(scratch_files(&setup), PREPARED);
+    let mut more = Box::pin(setup.pool.prepare(flac(90)));
+    assert!(more.as_mut().now_or_never().is_none());
+    assert_eq!(scratch_files(&setup), PREPARED);
+    drop(reader);
+    let _more = tokio::time::timeout(WAIT, more).await.unwrap().unwrap();
+    assert_eq!(scratch_files(&setup), PREPARED);
+}
+
+#[tokio::test]
+async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
+    let setup = Setup::new(2, 0);
+    let flac = transfer(0, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let copy = setup.pool.prepare(flac).await.unwrap();
+    let first = bytes_of(&copy).await;
+    for entry in setup.dir.path().join("tmp").read_dir().unwrap() {
+        fs::remove_file(entry.unwrap().path().join("audio.part")).unwrap();
+    }
+    let (one, two, three) = tokio::time::timeout(WAIT, async {
+        tokio::join!(copy.reader(), copy.reader(), copy.reader())
+    })
+    .await
+    .unwrap();
+    let mut readers = [one.unwrap(), two.unwrap(), three.unwrap()];
+    for pair in readers.windows(2) {
+        assert!(Arc::ptr_eq(&pair[0].scratch, &pair[1].scratch));
+    }
+    for reader in &mut readers {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, first);
+    }
+    assert_eq!(scratch_files(&setup), 1);
+    // It stands in the place of the one that was lost: no other is taken.
+    assert_eq!(
+        setup.pool.context.prepared.available_permits(),
+        PREPARED - 1
+    );
+    drop(readers);
+    drop(copy);
+    assert_eq!(setup.pool.context.prepared.available_permits(), PREPARED);
+}
+
+#[tokio::test]
 async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_once() {
     let setup = Setup::new(1, 0);
     let fast: Arc<dyn Encoder> = Arc::new(Copies);

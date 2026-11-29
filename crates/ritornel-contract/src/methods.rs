@@ -831,7 +831,8 @@ methods! {
     ResolveSyncDeviceParams => SyncDeviceChanged;
 
     /// `devices.sync`: starts a run of the plan that was shown, as a job
-    /// that `jobs.cancel` stops, and sets up a device that is new. A second
+    /// that `jobs.cancel` stops. With `adopt` it sets up a device that is
+    /// new, or begins again with one whose record was lost. A second
     /// run of a device is refused as `conflict` with the reason `busy`.
     DevicesSync: "devices.sync", Command, needs: [LibraryWrite],
     SyncDeviceSyncParams => SyncDeviceStarted;

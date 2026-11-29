@@ -7523,7 +7523,7 @@ export type ResolveSyncDeviceParams = {
   /**
    * The choices.
    */
-  choices: Array<SyncDeviceResolution>,
+  choices?: Array<SyncDeviceResolution>,
   /**
    * One choice for every conflict.
    */
@@ -9485,6 +9485,11 @@ export type SyncDeviceFacts = {
    */
   albums: number,
   /**
+   * Where a folder is on its own server: said by that server alone, to a
+   * session that holds `folders:manage`.
+   */
+  path?: string,
+  /**
    * The folder Ritornel writes in, under the storage root.
    */
   musicRoot: string,
@@ -10326,18 +10331,22 @@ export type SyncDeviceSyncParams = {
    */
   planRevision: number,
   /**
-   * That a device that is new becomes Ritornel's. Required for one.
+   * That a new epoch of the device's storage begins, in which everything
+   * on it now is a file Ritornel did not write. Required for a device
+   * that is new, for one whose marker is gone or names another root, and
+   * for one whose record the library is behind (`record_behind`), which
+   * keeps its settings and sources. Refused as `invalid` for any other.
    */
-  adopt: boolean,
+  adopt?: boolean,
   /**
    * That a plan that does not fit is cut. Required for one, where the
    * device asks.
    */
-  acceptCut: boolean,
+  acceptCut?: boolean,
   /**
    * Whether replaces for tags or a picture alone wait for another day.
    */
-  skipRetags: boolean,
+  skipRetags?: boolean,
 };
 
 /**

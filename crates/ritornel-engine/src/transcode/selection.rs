@@ -1,8 +1,9 @@
 //! Decide before opening a decoder. A pass-through uses the selected master
 //! file directly, so its gapless metadata and compressed audio stay intact.
 
-use super::{Codec, Profile, Target};
+use super::{Codec, DEEPEST_FLAC, Profile, Target};
 use ritornel_contract::transcode::TranscodeBlocked;
+use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::{Candidate, preference};
 
 /// A copy and how its audio is stored, as the scan read it.
@@ -25,6 +26,26 @@ impl SourceCopy<'_> {
             _ => None,
         }
     }
+
+    /// Whether its audio is lossless: by the codec as well, whoever made
+    /// the candidate.
+    fn lossless(&self) -> bool {
+        self.candidate.lossless && lossless(self.codec)
+    }
+
+    /// Whether encoding it in `profile` loses nothing the profile does not
+    /// say it loses. A FLAC encode holds no more than [`DEEPEST_FLAC`] bits,
+    /// so a deeper master, or one in floating point, is only encoded to a
+    /// profile that has a ceiling.
+    fn encodes_to(&self, profile: Profile) -> bool {
+        !matches!(profile.target, Target::Flac {})
+            || profile.dsp.max_bits.is_some()
+            || (!self.codec.starts_with("pcm_f")
+                && self
+                    .candidate
+                    .bit_depth
+                    .is_none_or(|bits| bits <= i64::from(DEEPEST_FLAC)))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +58,8 @@ pub enum SourceChoice<'a> {
 /// A lossless master is encoded, or sent as it is where the profile is FLAC
 /// and the master is within its ceilings. With none, a lossy master is sent
 /// as it is where `accepts` takes its codec: lossy audio is never encoded
-/// again, so otherwise the track is blocked.
+/// again, so otherwise the track is blocked, as one is whose lossless masters
+/// the profile cannot hold whole.
 pub fn choose_source<'a>(
     copies: &[SourceCopy<'a>],
     profile: Profile,
@@ -49,23 +71,29 @@ pub fn choose_source<'a>(
     if available().next().is_none() {
         return Ok(SourceChoice::Blocked(TranscodeBlocked::NoSource));
     }
-    let lossless = || available().filter(|c| c.candidate.lossless);
-    if let Some(first) = lossless().min_by(best) {
-        // A FLAC copy is preferred for FLAC: another is encoded to it only
-        // where there is none.
+    if available().any(|c| c.lossless()) {
+        let mut ranked: Vec<_> = available().filter(|c| c.lossless()).collect();
+        ranked.sort_by(best);
+        // For FLAC the best FLAC copy comes first: another is encoded to it
+        // only where that cannot be sent.
         if matches!(profile.target, Target::Flac {})
-            && let Some(flac) = lossless()
-                .filter(|c| c.taggable() == Some(Codec::Flac))
-                .min_by(best)
+            && let Some(at) = ranked
+                .iter()
+                .position(|c| c.taggable() == Some(Codec::Flac))
         {
+            let flac = ranked.remove(at);
             let c = flac.candidate;
-            return Ok(if profile.dsp.lowers(c.sample_rate_hz, c.bit_depth) {
-                SourceChoice::Encode(c)
-            } else {
-                SourceChoice::PassThrough(c, Codec::Flac)
-            });
+            if !profile.dsp.lowers(c.sample_rate_hz, c.bit_depth) {
+                return Ok(SourceChoice::PassThrough(c, Codec::Flac));
+            }
+            ranked.insert(0, flac);
         }
-        return Ok(SourceChoice::Encode(first.candidate));
+        return Ok(ranked
+            .iter()
+            .find(|c| c.encodes_to(profile))
+            .map_or(SourceChoice::Blocked(TranscodeBlocked::NoFormat), |c| {
+                SourceChoice::Encode(c.candidate)
+            }));
     }
     let accepted = available()
         .filter_map(|c| Some((c, c.taggable().filter(|codec| accepts(*codec))?)))

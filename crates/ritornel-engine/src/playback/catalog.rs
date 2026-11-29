@@ -7,6 +7,7 @@
 //! and on a satellite the hub, through its link, with each copy pulled to
 //! a file of the satellite's own before it plays.
 
+use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::{self, Candidate};
 use std::collections::HashMap;
 use std::fs::File;
@@ -470,7 +471,7 @@ impl LibraryStore {
                 "SELECT si.id, si.public_id, sr.revision_no, aa.id, aa.public_id, aa.lossless,
                         aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
-                        si.size_bytes, si.mtime_ms, aa.channel_layout
+                        si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
                  FROM assignment a
                  JOIN source_item si ON si.id = a.source_item_id
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -491,7 +492,9 @@ impl LibraryStore {
                 let candidate = Candidate {
                     source_item: row.get(0)?,
                     asset: row.get(3)?,
-                    lossless: row.get(5)?,
+                    // By the codec as well: an asset scanned under an earlier
+                    // rule keeps what that said of it.
+                    lossless: row.get::<_, bool>(5)? && lossless(&row.get::<_, String>(16)?),
                     sample_rate_hz: row.get(6)?,
                     bit_depth: row.get(7)?,
                     bitrate_kbps: row.get(8)?,

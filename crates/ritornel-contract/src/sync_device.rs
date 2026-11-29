@@ -315,6 +315,11 @@ pub struct SyncDeviceFacts {
     pub tracks: u64,
     /// How many albums those are of.
     pub albums: u64,
+    /// Where a folder is on its own server: said by that server alone, to a
+    /// session that holds `folders:manage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub path: Option<String>,
     /// The folder Ritornel writes in, under the storage root.
     pub music_root: String,
     /// How its files are laid out.
@@ -1561,6 +1566,7 @@ pub struct ResolveSyncDeviceParams {
     pub plan_revision: u64,
     /// The choices.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<SyncDeviceResolution>>"))]
     pub choices: Vec<SyncDeviceResolution>,
     /// One choice for every conflict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1580,15 +1586,22 @@ pub struct SyncDeviceSyncParams {
     /// The plan that was shown. A run that comes to another ends as
     /// `plan_stale`.
     pub plan_revision: u64,
-    /// That a device that is new becomes Ritornel's. Required for one.
+    /// That a new epoch of the device's storage begins, in which everything
+    /// on it now is a file Ritornel did not write. Required for a device
+    /// that is new, for one whose marker is gone or names another root, and
+    /// for one whose record the library is behind (`record_behind`), which
+    /// keeps its settings and sources. Refused as `invalid` for any other.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub adopt: bool,
     /// That a plan that does not fit is cut. Required for one, where the
     /// device asks.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub accept_cut: bool,
     /// Whether replaces for tags or a picture alone wait for another day.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub skip_retags: bool,
 }
 
@@ -1687,6 +1700,24 @@ mod tests {
         assert_eq!(read(json!({ "coverPx": null })).cover_px, Some(None));
         assert_eq!(read(json!({ "coverPx": 300 })).cover_px, Some(Some(300)));
         assert_eq!(read(json!({ "iconKey": null })).icon_key, Some(None));
+    }
+
+    #[test]
+    fn a_command_is_read_with_everything_it_may_leave_out_left_out() {
+        let key = "0190d5a4-1c2b-7000-8000-000000000001";
+        let sync: SyncDeviceSyncParams = serde_json::from_value(json!({
+            "idempotencyKey": key, "deviceId": key, "planRevision": 3,
+        }))
+        .unwrap();
+        assert!(!sync.adopt && !sync.accept_cut && !sync.skip_retags);
+        let all: ResolveSyncDeviceParams = serde_json::from_value(json!({
+            "idempotencyKey": key, "deviceId": key, "planRevision": 3, "all": "skip",
+        }))
+        .unwrap();
+        assert_eq!(
+            (all.choices.len(), all.all),
+            (0, Some(SyncDeviceChoice::Skip))
+        );
     }
 
     #[test]

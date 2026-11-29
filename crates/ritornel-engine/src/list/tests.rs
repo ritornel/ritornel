@@ -1,7 +1,9 @@
 //! Views over an invented library: membership, order, sections, rows,
 //! search, locating and rows that have gone.
 
-use ritornel_contract::{FILTER_VERSION, Filter, ListKind, Predicate, Query, Row, Sort, SortKey};
+use ritornel_contract::{
+    AlbumRef, FILTER_VERSION, Filter, ListKind, Predicate, Query, Row, Sort, SortKey,
+};
 
 use super::fold;
 use crate::invent::testing::{Library, library};
@@ -1185,6 +1187,74 @@ fn songs_are_narrowed_by_what_is_said_of_them_and_when_they_came_and_were_played
             .collect();
         assert!(titles.is_superset(&on) && !titles.is_empty());
         assert!(titles.len() < library.invented.groups);
+    }
+}
+
+#[test]
+fn a_song_no_file_reaches_any_more_keeps_its_record_in_no_list() {
+    use crate::invent::testing::tamper;
+    let library = played_and_rated();
+    let rated = narrowed(Predicate::RatedAtLeast { rating: 1 });
+    let played = narrowed(Predicate::PlayedWithin { days: 200 });
+    let on = |query: &Query, album: AlbumRef| -> Vec<crate::Id> {
+        let of = vec![
+            query.filter.clone().unwrap().predicate,
+            Predicate::Albums {
+                albums: vec![album],
+            },
+        ];
+        song_rows(&library, &narrowed(Predicate::All { of }))
+            .iter()
+            .map(|song| song.appearance_id)
+            .collect()
+    };
+    let versions = |album: AlbumRef| -> i64 {
+        let group = album.id();
+        library
+            .store
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM release r JOIN release_group rg ON rg.id = r.release_group_id
+                     WHERE rg.public_id = ?1",
+                    [group.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    // Its files are another song's now, or it is merged into another.
+    let retired = "UPDATE source_item SET retired_at_ms = 1 WHERE id IN (
+         SELECT asg.source_item_id FROM assignment asg
+         JOIN track_appearance ta ON ta.id = asg.appearance_id
+         WHERE asg.superseded_at_ms IS NULL AND ta.public_id = ";
+    let merged = "UPDATE track_appearance
+         SET (redirect_to_id, canonical_id) =
+           (SELECT o.id, o.id FROM track_appearance o WHERE o.id <> track_appearance.id LIMIT 1)
+         WHERE id IN (SELECT id FROM track_appearance WHERE public_id = ";
+    for (query, gone) in [
+        (&rated, retired),
+        (&played, retired),
+        (&rated, merged),
+        (&played, merged),
+    ] {
+        let before = album_rows(&library, query);
+        // A record of one version that other songs keep in the library.
+        let (album, songs) = before
+            .iter()
+            .filter(|tile| versions(tile.album) == 1)
+            .map(|tile| (tile, on(query, tile.album)))
+            .find(|(tile, songs)| (songs.len() as u64) < tile.track_count)
+            .expect("a record only some songs of which are in the list");
+        assert!(!songs.is_empty());
+        for song in &songs {
+            let id = song.to_string().replace('-', "");
+            tamper(&library.store, &format!("{gone} X'{id}')"));
+        }
+        let after = album_rows(&library, query);
+        assert_eq!(after.len(), before.len() - 1, "{gone}");
+        assert!(after.iter().all(|tile| tile.album != album.album));
+        let all = album_rows(&library, &Query::default());
+        assert!(all.iter().any(|tile| tile.album == album.album));
     }
 }
 
