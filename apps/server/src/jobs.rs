@@ -56,7 +56,8 @@ impl Wake {
 /// How this run does its jobs.
 #[derive(Debug, Clone, Default)]
 pub struct Run {
-    /// Enable discovery when this server is a private-network hub, with these manual descriptions.
+    /// The devices to probe by their descriptions, besides those a hub on the private network
+    /// finds. With none of either, as in most tests, nothing is discovered.
     pub external_players: Option<Vec<url::Url>>,
     pub transcode: crate::TranscodeConfig,
     /// What names this run of the server on every job it claims. A job

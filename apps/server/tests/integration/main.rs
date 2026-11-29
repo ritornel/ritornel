@@ -14,6 +14,7 @@ mod support;
 
 mod attribution;
 mod contract;
+mod external_players;
 mod launch;
 mod link;
 mod lists;
@@ -22,4 +23,6 @@ mod pages;
 mod playback;
 mod process;
 mod ticket;
+#[path = "../../../../fixtures/support/tone.rs"]
+mod tone;
 mod watch;

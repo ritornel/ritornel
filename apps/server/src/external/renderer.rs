@@ -7,7 +7,7 @@ use super::{
 };
 use ritornel_contract::{OutputMode, OutputProblemReason};
 use ritornel_engine::playback::{
-    End, Event, FileFacts, Format, Progress, RenderError, Renderer, TrackMeta,
+    End, Event, FileFacts, Format, Progress, RenderError, Renderer, TrackMeta, VolumeAsked,
 };
 use std::{
     fmt,
@@ -19,6 +19,7 @@ use std::{
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -92,7 +93,8 @@ impl fmt::Debug for UpnpRenderer {
 }
 impl UpnpRenderer {
     /// The bound listener supplies its actual port. Routing selects the address
-    /// reachable on the device's interface even on a multihomed hub.
+    /// reachable on the device's interface even on a multihomed hub. The task
+    /// returned ends once the renderer is dropped and its last command is sent.
     pub(crate) fn new(
         runtime: &Handle,
         id: ritornel_contract::Id,
@@ -100,10 +102,9 @@ impl UpnpRenderer {
         listener: SocketAddr,
         tokens: StreamTokens,
         timing: Timing,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<(Self, JoinHandle<()>), RenderError> {
         let (renderer, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
-        runtime.spawn(actor.run());
-        Ok(renderer)
+        Ok((renderer, runtime.spawn(actor.run())))
     }
     fn prepare_actor(
         id: ritornel_contract::Id,
@@ -115,7 +116,17 @@ impl UpnpRenderer {
         if timing.poll.is_zero() {
             return Err(unreachable("the renderer poll interval must be positive"));
         }
-        let shared = Arc::new(Mutex::new(State::new(listener, timing)));
+        let mut state = State::new(listener, timing);
+        // The player shows the device's own volume from its first command on.
+        if let Some(device) = devices.borrow().get(&id)
+            && let Some(volume) = device.volume
+        {
+            state.events.push(Event::RemoteVolume {
+                volume: f32::from(volume) / 100.,
+                muted: device.muted.unwrap_or(false),
+            });
+        }
+        let shared = Arc::new(Mutex::new(state));
         let (commands, rx) = mpsc::unbounded_channel();
         let actor = Actor {
             id,
@@ -220,7 +231,11 @@ impl UpnpRenderer {
         Ok((track, format, action))
     }
 }
-fn stream_endpoint(listener: SocketAddr, ip: std::net::IpAddr) -> Result<SocketAddr, RenderError> {
+/// Where a device at `ip` fetches audio from a hub listening at `listener`.
+pub(crate) fn stream_endpoint(
+    listener: SocketAddr,
+    ip: std::net::IpAddr,
+) -> Result<SocketAddr, RenderError> {
     if listener.ip().is_loopback() && !ip.is_loopback() {
         return Err(unreachable(
             "the hub listens on loopback; enable a private-network listener for this player",
@@ -464,19 +479,30 @@ impl Renderer for UpnpRenderer {
     fn now(&self) -> u64 {
         lock(&self.shared).now()
     }
-    fn set_output_volume(&mut self, volume: f32, muted: bool) {
+    fn set_output_volume(&mut self, volume: f32, muted: bool, asked: VolumeAsked) {
         let Ok(device) = self.device() else {
             lock(&self.shared).forget_volume();
             return;
         };
         let mut s = lock(&self.shared);
-        let volume = (!device.fixed_volume).then(|| (volume.clamp(0., 1.) * 100.).round() as u8);
+        let volume = (asked.volume && !device.fixed_volume)
+            .then(|| (volume.clamp(0., 1.) * 100.).round() as u8);
+        let muted = asked.muted.then_some(muted);
+        if volume.is_none() && muted.is_none() {
+            return;
+        }
         let until = Instant::now() + s.timing.control_settle;
         if let Some(v) = volume {
             s.volume.command(v, until);
         }
-        s.muted.command(muted, until);
-        if s.pending_volume.replace((volume, muted)).is_none() {
+        if let Some(m) = muted {
+            s.muted.command(m, until);
+        }
+        // What waits to be sent is sent with this: the latest of each.
+        let waiting = s.pending_volume;
+        let (v, m) = waiting.unwrap_or_default();
+        s.pending_volume = Some((volume.or(v), muted.or(m)));
+        if waiting.is_none() {
             let _ = self.commands.send(Command {
                 epoch: s.epoch,
                 serial: s.serial,

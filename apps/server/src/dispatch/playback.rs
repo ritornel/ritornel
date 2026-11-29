@@ -14,13 +14,13 @@ use ritornel_contract::methods::{
     PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove,
 };
 use ritornel_contract::{
-    ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputProblem,
-    PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent, PlaybackJumpParams,
-    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
-    PlaybackStatus, ProgressEvent, QueueAddParams, QueueClearParams, QueueEntry, QueueEvent,
-    QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams,
-    Receipt, ReceiptStatus, Repeat, RpcError, SkipDirection, SourceTracks, SourcesTracksParams,
-    TrackSummary,
+    ContextKind, CopyInUse, ErrorCode, Id, LinkPlayerEvent, ListKind, OutputInfo, OutputMode,
+    OutputProblem, PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent,
+    PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
+    PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
+    QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
+    QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, ReceiptStatus, Repeat, RpcError,
+    SkipDirection, SourceTracks, SourcesTracksParams, TrackSummary,
 };
 use ritornel_engine::playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
@@ -31,8 +31,9 @@ use tracing::{error, warn};
 
 use crate::hub_catalog::{DEFAULT_CACHE_BYTES, FetchFailure, HubCatalog, LocalHubCatalog};
 
+use super::external::{External, Slot};
 use super::lists::expired;
-use super::{Core, Stores, fingerprint, lock};
+use super::{Core, Stores, fingerprint};
 use crate::session::Session;
 
 /// What the player reads the library through while the player lock is held:
@@ -182,9 +183,10 @@ fn bare(appearance: Id) -> TrackSummary {
 impl Core {
     /// Gives the server its player.
     pub(crate) fn set_player(&self, player: Player) {
-        self.player_state_changed(&self.playback_state(&player.state()));
-        *lock(&self.player) = Some(player);
+        self.player_state_changed(&self.playback_state(&self.own, &player.state()));
+        *self.own.lock() = Some(player);
         self.has_player.store(true, Ordering::SeqCst);
+        self.ticks.wake();
     }
 
     /// Whether the server has a player.
@@ -198,8 +200,16 @@ impl Core {
     }
 
     /// The player's state as the contract carries it.
-    fn playback_state(&self, state: &PlayerState) -> PlaybackState {
+    pub(super) fn playback_state(&self, on: &Slot, state: &PlayerState) -> PlaybackState {
         let current = state.current.as_ref();
+        let format = current.and_then(|now| now.format.as_ref());
+        // A device that renders the file itself plays it at the file's own
+        // rate, and has none while nothing is loaded.
+        let (sample_rate_hz, channels) = match (state.output_mode, format) {
+            (OutputMode::Shared, _) => (state.output.1, state.output.2),
+            (OutputMode::Direct, Some(format)) => (format.sample_rate_hz, format.channels),
+            (OutputMode::Direct, None) => (0, state.output.2),
+        };
         PlaybackState {
             revision: state.revision,
             status: match state.status {
@@ -211,16 +221,14 @@ impl Core {
             entry_id: current.map(|now| now.entry_id),
             index: current.and_then(|now| u32::try_from(now.index).ok()),
             track: current.and_then(|now| now.track.as_ref().map(track)),
-            copy: current
-                .and_then(|now| now.format.as_ref())
-                .map(|format| CopyInUse {
-                    server_id: self.server_id,
-                    role: "master".to_owned(),
-                    codec: format.codec.clone(),
-                    sample_rate_hz: format.sample_rate_hz,
-                    channels: format.channels,
-                    bit_depth: format.bits,
-                }),
+            copy: format.map(|format| CopyInUse {
+                server_id: self.server_id,
+                role: "master".to_owned(),
+                codec: format.codec.clone(),
+                sample_rate_hz: format.sample_rate_hz,
+                channels: format.channels,
+                bit_depth: format.bits,
+            }),
             position_ms: unsigned(state.position_ms),
             duration_ms: state.duration_ms.map(unsigned),
             volume: state.volume,
@@ -228,10 +236,13 @@ impl Core {
             shuffle: state.shuffle,
             repeat: repeat_to(state.repeat),
             output: OutputInfo {
-                name: state.output.0.clone(),
+                name: on
+                    .external
+                    .as_ref()
+                    .map_or_else(|| state.output.0.clone(), External::name),
                 mode: state.output_mode,
-                sample_rate_hz: state.output.1,
-                channels: state.output.2,
+                sample_rate_hz,
+                channels,
                 problem: state.output_failing.as_ref().map(|failing| OutputProblem {
                     since: failing.since_ms,
                     detail: failing.detail.clone(),
@@ -247,56 +258,60 @@ impl Core {
     /// Sends what the player says changed to the sessions that subscribed,
     /// wakes the delivery of a listen that closed, and hands Last.fm what
     /// began to play.
-    pub(crate) fn publish_player(&self, events: Vec<PlayerEvent>, state: Option<PlayerState>) {
+    pub(crate) fn publish_player(
+        &self,
+        on: &Slot,
+        events: Vec<PlayerEvent>,
+        state: Option<PlayerState>,
+    ) {
+        let report = |report: LinkPlayerEvent| {
+            #[cfg(feature = "lastfm")]
+            self.observe_now_playing(on.id, &report);
+            self.publish_player_event(on.external.as_ref().map(|_| on.id), report);
+        };
         for event in events {
             match event {
                 PlayerEvent::State => {
                     if let Some(state) = &state {
-                        let playback = self.playback_state(state);
-                        self.player_state_changed(&playback);
-                        self.publish_player_event(
-                            None,
-                            LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
-                                player: None,
-                                state: playback,
-                            })),
-                        );
+                        let playback = self.playback_state(on, state);
+                        if on.external.is_some() {
+                            self.external_state_changed(on, &playback);
+                        } else {
+                            self.player_state_changed(&playback);
+                        }
+                        report(LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
+                            player: None,
+                            state: playback,
+                        })));
                         #[cfg(feature = "media-session")]
-                        self.show_in_media_session(state);
+                        if on.external.is_none() {
+                            self.show_in_media_session(state);
+                        }
                     }
                 }
                 PlayerEvent::Began {
                     appearance,
                     duration_ms,
                 } => {
-                    self.publish_player_event(
-                        None,
-                        LinkPlayerEvent::Began {
-                            appearance_id: appearance,
-                            duration_ms: unsigned(duration_ms),
-                        },
-                    );
+                    report(LinkPlayerEvent::Began {
+                        appearance_id: appearance,
+                        duration_ms: unsigned(duration_ms),
+                    });
                 }
                 PlayerEvent::Progress {
                     entry,
                     position_ms,
                     playing,
-                } => self.publish_player_event(
-                    None,
-                    LinkPlayerEvent::Progress(ProgressEvent {
-                        player: None,
-                        entry_id: entry,
-                        position_ms: unsigned(position_ms),
-                        playing,
-                    }),
-                ),
-                PlayerEvent::Queue(revision) => self.publish_player_event(
-                    None,
-                    LinkPlayerEvent::Queue(QueueEvent {
-                        player: None,
-                        queue_revision: unsigned(revision),
-                    }),
-                ),
+                } => report(LinkPlayerEvent::Progress(ProgressEvent {
+                    player: None,
+                    entry_id: entry,
+                    position_ms: unsigned(position_ms),
+                    playing,
+                })),
+                PlayerEvent::Queue(revision) => report(LinkPlayerEvent::Queue(QueueEvent {
+                    player: None,
+                    queue_revision: unsigned(revision),
+                })),
                 PlayerEvent::ListenClosed => self.deliveries.wake(),
                 PlayerEvent::Failed { entry, reason } => {
                     warn!(entry_id = %entry, %reason, "a track could not be played");
@@ -309,6 +324,7 @@ impl Core {
     pub(super) fn with_player<T>(
         &self,
         stores: &Stores,
+        on: &Slot,
         work: impl FnOnce(
             &mut Player,
             &ServerStore,
@@ -319,11 +335,11 @@ impl Core {
             .library
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut player = lock(&self.player);
+        let mut player = on.lock();
         // Read with the player held, as unlinking ends the link with it held:
         // nothing is played from a hub this server has left.
         let hub = self.hub_catalog().map(|hub| hub.local());
-        let player = player.as_mut().ok_or_else(no_player)?;
+        let player = player.as_mut().ok_or_else(|| on.empty())?;
         let worked = work(
             player,
             &stores.server,
@@ -331,12 +347,12 @@ impl Core {
         );
         // Kept with the player held, whatever the call came to: a call that
         // failed may still have changed it.
-        self.note_sounding(player);
+        self.note_sounding(on, player);
         let (done, events) = worked.map_err(refused)?;
         let state = player.state();
         let wants = player.wanted().is_some();
         drop(library);
-        self.publish_player(events, Some(state));
+        self.publish_player(on, events, Some(state));
         if wants {
             self.pulls.wake();
         }
@@ -349,13 +365,13 @@ impl Core {
     /// What the tick did is sent before the player is let go, as a
     /// command's is, so that a command carried out just after cannot be
     /// sent first and then be overtaken by the older state.
-    pub(crate) fn tick_player(&self) -> Result<(), ritornel_engine::Error> {
+    pub(crate) fn tick_player(&self, on: &Slot) -> Result<(), ritornel_engine::Error> {
         let ticked = self.with_stores(|stores| {
             let library = stores
                 .library
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut player = lock(&self.player);
+            let mut player = on.lock();
             let hub = self.hub_catalog().map(|hub| hub.local());
             let Some(player) = player.as_mut() else {
                 return Ok(());
@@ -364,18 +380,18 @@ impl Core {
                 &stores.server,
                 local_catalog(library.as_ref(), hub.as_ref()),
             );
-            self.note_sounding(player);
+            self.note_sounding(on, player);
             // The record's sign follows the player's saves, and nothing
             // else a tick can fail at.
             match player.save_failing() {
-                Some(why) => self.listen_unsaved(why.to_owned()),
-                None => self.listen_saved(),
+                Some(why) => self.listen_unsaved(on.id, why.to_owned()),
+                None => self.listen_saved(on.id),
             }
             let events = ticked?;
             let state = (!events.is_empty()).then(|| player.state());
             let wants = player.wanted().is_some();
             drop(library);
-            self.publish_player(events, state);
+            self.publish_player(on, events, state);
             if wants {
                 self.pulls.wake();
             }
@@ -399,10 +415,16 @@ impl Core {
     /// Keeps whether the player plays, or is about to, for
     /// [`playing`](Core::playing): with the player held, so that two calls
     /// cannot leave it as the earlier one found it. One that has begun to
-    /// takes the media keys back.
-    fn note_sounding(&self, player: &Player) {
+    /// takes the media keys back, if it is this server's own.
+    fn note_sounding(&self, on: &Slot, player: &Player) {
         let sounds = player.status().wants_sound();
-        let sounded = self.sounding.swap(sounds, Ordering::Relaxed);
+        let sounded = on.sounding.swap(sounds, Ordering::Relaxed);
+        if on.external.is_some() {
+            if sounds != sounded {
+                self.external_sounds(on.id, sounds);
+            }
+            return;
+        }
         #[cfg(feature = "media-session")]
         if sounds && !sounded {
             self.media_plays_here();
@@ -434,7 +456,7 @@ impl Core {
     /// let go before the pull, so it answers meanwhile.
     pub(crate) fn wanted_master(&self) -> Option<(Fetch, HubCatalog)> {
         let hub = self.hub_catalog()?;
-        let fetch = lock(&self.player).as_ref()?.wanted()?;
+        let fetch = self.own.lock().as_ref()?.wanted()?;
         Some((fetch, hub))
     }
 
@@ -454,7 +476,7 @@ impl Core {
         let failure_kind = self.hub_cache.take_fetch_failure(fetch.appearance);
         let mut trimmed_cache = false;
         let handed = self.with_stores(|stores| {
-            self.with_player(stores, |player, server, library| match outcome {
+            self.with_player(stores, &self.own, |player, server, library| match outcome {
                 _ if !self.uplink().is_some_and(|held| through.is_through(&held)) => {
                     Ok(((), Vec::new()))
                 }
@@ -481,9 +503,9 @@ impl Core {
         if let Some(Err(error)) = handed {
             error!(%error, "a pulled master could not be handed to the player");
             // What it came to is said all the same.
-            let player = lock(&self.player);
+            let player = self.own.lock();
             let state = player.as_ref().map(Player::state);
-            self.publish_player(vec![PlayerEvent::State], state);
+            self.publish_player(&self.own, vec![PlayerEvent::State], state);
         }
     }
 
@@ -513,7 +535,7 @@ impl Core {
         if has_library {
             return Ok(());
         }
-        if self.take_known_listener(stores, &mut lock(&self.player))? {
+        if self.take_known_listener(stores, &mut self.own.lock())? {
             return Ok(());
         }
         let Some(uplink) = self.uplink() else {
@@ -526,7 +548,7 @@ impl Core {
         // Re-check under the player lock so a concurrent handoff that set
         // another listener while `first_listener` was in flight is never
         // overwritten on disk or in memory.
-        let mut player = lock(&self.player);
+        let mut player = self.own.lock();
         // The link this listener was read through has ended meanwhile, with
         // the player held: it is not the player's to take.
         if !self.follows(&uplink) {
@@ -597,7 +619,7 @@ impl Core {
         library: Id,
         unlink: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let mut player = lock(&self.player);
+        let mut player = self.own.lock();
         self.stop_player(stores, &mut player, Some(library))?;
         unlink()
     }
@@ -612,7 +634,7 @@ impl Core {
         link: impl FnOnce() -> Result<bool, RpcError>,
         follow: impl FnOnce(),
     ) -> Result<bool, RpcError> {
-        let mut player = lock(&self.player);
+        let mut player = self.own.lock();
         if !link()? {
             return Ok(false);
         }
@@ -636,8 +658,8 @@ impl Core {
             let events = player
                 .leave_library(&stores.server, library)
                 .map_err(refused)?;
-            self.note_sounding(player);
-            self.publish_player(events, Some(player.state()));
+            self.note_sounding(&self.own, player);
+            self.publish_player(&self.own, events, Some(player.state()));
         }
         Ok(())
     }
@@ -718,7 +740,7 @@ impl Core {
             lastfm.cancel_now_playing(self.server_id);
         }
         let done = self.with_stores(|stores| {
-            let mut player = lock(&self.player);
+            let mut player = self.own.lock();
             player.as_mut().map(|player| {
                 player
                     .shutdown(&stores.server)
@@ -782,16 +804,16 @@ impl Core {
         Vec<LinkPlayerEvent>,
         tokio::sync::broadcast::Receiver<(Id, LinkPlayerEvent)>,
     ) {
-        let player = lock(&self.player);
+        let player = self.own.lock();
         let mut snapshot = Vec::new();
         if let Some(player) = player.as_ref() {
-            let state = self.playback_state(&player.state());
+            let state = self.playback_state(&self.own, &player.state());
             let queue_revision = state.queue_revision;
             let progress = state.entry_id.map(|entry_id| ProgressEvent {
                 player: None,
                 entry_id,
                 position_ms: state.position_ms,
-                playing: state.status == PlaybackStatus::Playing,
+                playing: player.progress_playing(),
             });
             snapshot.push(LinkPlayerEvent::Playback(Box::new(PlaybackEvent {
                 player: None,
@@ -806,10 +828,10 @@ impl Core {
         (snapshot, self.player_events())
     }
 
-    pub(super) fn playback_get(&self, _stores: &Stores) -> Result<PlaybackState, RpcError> {
-        let player = lock(&self.player);
-        let player = player.as_ref().ok_or_else(no_player)?;
-        Ok(self.playback_state(&player.state()))
+    pub(super) fn playback_get(&self, on: &Slot) -> Result<PlaybackState, RpcError> {
+        let player = on.lock();
+        let player = player.as_ref().ok_or_else(|| on.empty())?;
+        Ok(self.playback_state(on, &player.state()))
     }
 
     /// What a command carried out before answered, read before anything it
@@ -931,11 +953,12 @@ impl Core {
     pub(super) fn playback_play(
         &self,
         stores: &Stores,
+        on: &Slot,
         session: &Session,
         params: &PlaybackPlayParams,
         tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
-        if !self.has_player() {
+        if on.external.is_none() && !self.has_player() {
             return Err(no_player());
         }
         if let Some(answer) =
@@ -970,7 +993,7 @@ impl Core {
             known: already_known || validated,
         };
         let request = self.request::<PlaybackPlay>(params.idempotency_key, params)?;
-        let done = self.with_player(stores, |player, server, library| {
+        let done = self.with_player(stores, on, |player, server, library| {
             let done = player.play(request, what, server, library)?;
             let events = done.events.clone();
             Ok((done, events))
@@ -981,6 +1004,7 @@ impl Core {
     fn transport<M>(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackCommandParams,
         act: impl FnOnce(
             &mut Player,
@@ -993,7 +1017,7 @@ impl Core {
         M: Method<Params = PlaybackCommandParams>,
     {
         let request = self.request::<M>(params.idempotency_key, params)?;
-        let done = self.with_player(stores, |player, server, library| {
+        let done = self.with_player(stores, on, |player, server, library| {
             let done = act(player, request, server, library)?;
             let events = done.events.clone();
             Ok((done, events))
@@ -1004,9 +1028,10 @@ impl Core {
     pub(super) fn playback_pause(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        self.transport::<PlaybackPause>(stores, params, |player, request, server, _| {
+        self.transport::<PlaybackPause>(stores, on, params, |player, request, server, _| {
             player.pause(request, server)
         })
     }
@@ -1014,9 +1039,10 @@ impl Core {
     pub(super) fn playback_resume(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        if !self.has_player() {
+        if on.external.is_none() && !self.has_player() {
             return Err(no_player());
         }
         if let Some(answer) =
@@ -1025,7 +1051,7 @@ impl Core {
             return Ok(answer);
         }
         self.ensure_satellite_listener(stores)?;
-        self.transport::<PlaybackResume>(stores, params, |player, request, server, library| {
+        self.transport::<PlaybackResume>(stores, on, params, |player, request, server, library| {
             player.resume(request, server, library)
         })
     }
@@ -1033,9 +1059,10 @@ impl Core {
     pub(super) fn playback_stop(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackCommandParams,
     ) -> Result<PlaybackChanged, RpcError> {
-        self.transport::<PlaybackStop>(stores, params, |player, request, server, _| {
+        self.transport::<PlaybackStop>(stores, on, params, |player, request, server, _| {
             player.stop(request, server)
         })
     }
@@ -1043,12 +1070,13 @@ impl Core {
     pub(super) fn playback_seek(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackSeekParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let request = self.request::<PlaybackSeek>(params.idempotency_key, params)?;
         let position = i64::try_from(params.position_ms).unwrap_or(i64::MAX);
         let entry = params.entry_id;
-        let done = self.with_player(stores, |player, server, library| {
+        let done = self.with_player(stores, on, |player, server, library| {
             let done = player.seek(request, entry, position, server, library)?;
             let events = done.events.clone();
             Ok((done, events))
@@ -1059,6 +1087,7 @@ impl Core {
     pub(super) fn playback_skip(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackSkipParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let request = self.request::<PlaybackSkip>(params.idempotency_key, params)?;
@@ -1067,7 +1096,7 @@ impl Core {
             SkipDirection::Previous => Direction::Previous,
         };
         let from = params.from_entry_id;
-        let done = self.with_player(stores, |player, server, library| {
+        let done = self.with_player(stores, on, |player, server, library| {
             let done = player.skip(request, from, direction, server, library)?;
             let events = done.events.clone();
             Ok((done, events))
@@ -1078,6 +1107,7 @@ impl Core {
     pub(super) fn queue_window(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &QueueWindowParams,
     ) -> Result<QueueWindow, RpcError> {
         let order = match params.order.unwrap_or(QueueOrder::Queue) {
@@ -1088,8 +1118,8 @@ impl Core {
         let limit = usize::try_from(params.limit.unwrap_or(100).min(MAX_WINDOW)).unwrap_or(0);
         let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
         let (page, revision) = {
-            let player = lock(&self.player);
-            let player = player.as_ref().ok_or_else(no_player)?;
+            let player = on.lock();
+            let player = player.as_ref().ok_or_else(|| on.empty())?;
             (
                 player.window(order, offset, limit),
                 player.state().queue_revision,
@@ -1147,6 +1177,7 @@ impl Core {
     fn command<M: Method>(
         &self,
         stores: &Stores,
+        on: &Slot,
         key: Id,
         params: &M::Params,
         act: impl FnOnce(
@@ -1156,11 +1187,11 @@ impl Core {
             Option<&dyn Catalog>,
         ) -> Result<Done, ritornel_engine::Error>,
     ) -> Result<PlaybackChanged, RpcError> {
-        if !self.has_player() {
+        if on.external.is_none() && !self.has_player() {
             return Err(no_player());
         }
         let request = self.request::<M>(key, params)?;
-        let done = self.with_player(stores, |player, server, library| {
+        let done = self.with_player(stores, on, |player, server, library| {
             let done = act(player, request, server, library)?;
             let events = done.events.clone();
             Ok((done, events))
@@ -1171,6 +1202,7 @@ impl Core {
     pub(super) fn playback_set(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackSetParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let settings = Settings {
@@ -1181,6 +1213,7 @@ impl Core {
         };
         self.command::<PlaybackSet>(
             stores,
+            on,
             params.idempotency_key,
             params,
             |player, request, server, _| player.set(request, settings, server),
@@ -1190,11 +1223,13 @@ impl Core {
     pub(super) fn playback_jump(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &PlaybackJumpParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let entry = params.entry_id;
         self.command::<PlaybackJump>(
             stores,
+            on,
             params.idempotency_key,
             params,
             |player, request, server, library| player.jump(request, entry, server, library),
@@ -1204,11 +1239,12 @@ impl Core {
     pub(super) fn queue_add(
         &self,
         stores: &Stores,
+        on: &Slot,
         session: &Session,
         params: &QueueAddParams,
         tracks_known: bool,
     ) -> Result<PlaybackChanged, RpcError> {
-        if !self.has_player() {
+        if on.external.is_none() && !self.has_player() {
             return Err(no_player());
         }
         if let Some(answer) =
@@ -1249,6 +1285,7 @@ impl Core {
         let expected = params.expected_revision.map(signed);
         self.command::<QueueAdd>(
             stores,
+            on,
             params.idempotency_key,
             params,
             |player, request, server, library| player.add(request, expected, what, server, library),
@@ -1258,12 +1295,14 @@ impl Core {
     pub(super) fn queue_remove(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &QueueRemoveParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
         let entries = params.entry_ids.clone();
         self.command::<QueueRemove>(
             stores,
+            on,
             params.idempotency_key,
             params,
             |player, request, server, library| {
@@ -1275,6 +1314,7 @@ impl Core {
     pub(super) fn queue_move(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &QueueMoveParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
@@ -1286,6 +1326,7 @@ impl Core {
         };
         self.command::<QueueMove>(
             stores,
+            on,
             params.idempotency_key,
             params,
             |player, request, server, _| {
@@ -1297,11 +1338,13 @@ impl Core {
     pub(super) fn queue_clear(
         &self,
         stores: &Stores,
+        on: &Slot,
         params: &QueueClearParams,
     ) -> Result<PlaybackChanged, RpcError> {
         let expected = params.expected_revision.map(signed);
         self.command::<QueueClear>(
             stores,
+            on,
             params.idempotency_key,
             params,
             |player, request, server, _| player.clear(request, expected, server),
@@ -1317,15 +1360,19 @@ impl Core {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(library) = library.as_ref() {
-                let mut player = lock(&self.player);
-                let Some(player) = player.as_mut() else {
-                    return;
-                };
-                match player.said_again(library) {
-                    Ok(true) => self.publish_player(vec![PlayerEvent::State], Some(player.state())),
-                    Ok(false) => {}
-                    Err(failed) => {
-                        warn!(error = %failed, "the playing song's rating could not be read");
+                for on in self.players_here() {
+                    let mut player = on.lock();
+                    let Some(player) = player.as_mut() else {
+                        continue;
+                    };
+                    match player.said_again(library) {
+                        Ok(true) => {
+                            self.publish_player(&on, vec![PlayerEvent::State], Some(player.state()))
+                        }
+                        Ok(false) => {}
+                        Err(failed) => {
+                            warn!(error = %failed, "the playing song's rating could not be read");
+                        }
                     }
                 }
                 return;
@@ -1334,22 +1381,19 @@ impl Core {
         let Some(hub) = self.hub_catalog() else {
             return;
         };
-        let Some(mut display) = lock(&self.player)
-            .as_ref()
-            .and_then(Player::current_display)
-        else {
+        let Some(mut display) = self.own.lock().as_ref().and_then(Player::current_display) else {
             return;
         };
         if let Err(failed) = hub.said_again(&mut display) {
             warn!(error = %failed, "the playing song's rating could not be read");
             return;
         }
-        let mut player = lock(&self.player);
+        let mut player = self.own.lock();
         let Some(player) = player.as_mut() else {
             return;
         };
         if player.apply_said_again(display.appearance, display.rating, display.loved) {
-            self.publish_player(vec![PlayerEvent::State], Some(player.state()));
+            self.publish_player(&self.own, vec![PlayerEvent::State], Some(player.state()));
         }
     }
 

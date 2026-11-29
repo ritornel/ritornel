@@ -98,6 +98,8 @@ pub struct Server {
     /// What follows a satellite's hub and tells its clients when the hub
     /// is away, or back.
     hub: Task,
+    /// What follows the devices a hub finds.
+    devices: Task,
     /// What lets a hub's machine sleep again once no linked server is
     /// active.
     awake: Task,
@@ -344,6 +346,8 @@ impl Server {
             core.set_player(player);
         }
         core.follow_awake_at_start(run.keep_awake);
+        // Before a move left unfinished is taken up again: it may be theirs.
+        core.start_external_players(listener.local_addr().map_err(Error::Runtime)?, boot_id)?;
         core.set_lastfm(crate::lastfm::Lastfm::new(run.lastfm, dir.root()));
         if let Some(catalogue) = crate::dispatch::catalogue(run.musicbrainz_url.as_deref()) {
             core.set_catalogue(catalogue);
@@ -369,9 +373,9 @@ impl Server {
         info!(endpoint = %listening.endpoint(), "listening");
         if listen.is_private() {
             core.set_private_port(listening.endpoint().port());
-            if let Some(manual) = run.external_players {
-                core.configure_discovery(listen, manual);
-            }
+        }
+        if let Some(manual) = run.external_players {
+            core.configure_discovery(listen, manual);
         }
         if listen.is_private() {
             warn!(
@@ -386,6 +390,9 @@ impl Server {
             crate::lastfm::Scrobbler::start(Arc::clone(&core)).map_err(Error::Runtime)?;
         let watcher = crate::watch::Watcher::start(Arc::clone(&core)).map_err(Error::Runtime)?;
         let hub = Task(tokio::spawn(crate::uplink::follow(Arc::clone(&core))));
+        let devices = Task(tokio::spawn(crate::dispatch::follow_devices(Arc::clone(
+            &core,
+        ))));
         let awake = Task(tokio::spawn(crate::awake::check(Arc::clone(&core))));
         let sweep = Task(tokio::spawn(crate::imports::sweep(Arc::clone(&core))));
 
@@ -404,6 +411,7 @@ impl Server {
             scrobbler,
             watcher,
             hub,
+            devices,
             awake,
             sweep,
             moves,
@@ -570,8 +578,16 @@ impl Server {
         // staged for the next run.
         self.core.stop_hub_within(self.bounds.stop_grace);
         drop(self.hub);
+        drop(self.devices);
         drop(self.awake);
         drop(self.sweep);
+        let stop_by = tokio::time::Instant::now() + self.bounds.stop_grace;
+        // Before the streams end under a device that plays, which would be
+        // taken for its own doing.
+        let core = Arc::clone(&self.core);
+        let external = tokio::task::spawn_blocking(move || core.stop_external_players())
+            .await
+            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
         self.core.stop_moves();
         self.core.close_sessions();
         let mut moves = self.moves;
@@ -586,6 +602,13 @@ impl Server {
         tokio::task::spawn_blocking(move || playback.stop())
             .await
             .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
+        // What tells each device to stop has had the same grace from then.
+        for mut task in external {
+            if tokio::time::timeout_at(stop_by, &mut task).await.is_err() {
+                warn!("a device did not answer its stop in time");
+                task.abort();
+            }
+        }
         // A media session served from the runtime (MPRIS) leaves the
         // session bus while the runtime still runs, and Windows' controls
         // are let go while the hidden window they are tied to is open. On

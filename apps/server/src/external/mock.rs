@@ -25,32 +25,32 @@ const DESCRIPTION: &str = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><devi
 const STATUS: &str = r#"<Status>{"firmware":"1.2.3","project":"p","DeviceName":"Hall","volume_control":"1","max_volume":100,"upnp_uuid":"TEST-123"}</Status>"#;
 
 #[derive(Default)]
-pub(super) struct Firmware {
-    pub(super) info: BTreeMap<String, String>,
-    pub(super) calls: Vec<(String, BTreeMap<String, String>)>,
-    pub(super) next: String,
-    pub(super) standard: bool,
-    pub(super) faults: std::collections::HashSet<String>,
-    pub(super) bad_info: bool,
-    pub(super) generic: bool,
-    pub(super) play_gate: Option<Arc<PlayGate>>,
+pub(crate) struct Firmware {
+    pub(crate) info: BTreeMap<String, String>,
+    pub(crate) calls: Vec<(String, BTreeMap<String, String>)>,
+    pub(crate) next: String,
+    pub(crate) standard: bool,
+    pub(crate) faults: std::collections::HashSet<String>,
+    pub(crate) bad_info: bool,
+    pub(crate) generic: bool,
+    pub(crate) play_gate: Option<Arc<PlayGate>>,
 }
 #[derive(Default)]
-pub(super) struct PlayGate {
-    pub(super) entered: tokio::sync::Notify,
-    pub(super) release: tokio::sync::Notify,
-    pub(super) stopped: tokio::sync::Notify,
+pub(crate) struct PlayGate {
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+    pub(crate) stopped: tokio::sync::Notify,
 }
 
 impl Firmware {
-    pub(super) fn set(&mut self, key: &str, value: &str) {
+    pub(crate) fn set(&mut self, key: &str, value: &str) {
         self.info.insert(key.into(), value.into());
     }
 }
 
-pub(super) struct Mock {
-    pub(super) url: Url,
-    pub(super) firmware: Arc<Mutex<Firmware>>,
+pub(crate) struct Mock {
+    pub(crate) url: Url,
+    pub(crate) firmware: Arc<Mutex<Firmware>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mock {
@@ -59,7 +59,7 @@ impl Drop for Mock {
     }
 }
 impl Mock {
-    pub(super) async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!(
             "http://{}/upnp/description.xml",
@@ -103,21 +103,23 @@ impl Mock {
             task,
         }
     }
-    pub(super) async fn description(&self) -> Description {
+    pub(crate) async fn description(&self) -> Description {
         fetch_description(self.url.clone()).await.unwrap()
     }
-    pub(super) async fn device(&self) -> Device {
+    pub(crate) async fn device(&self) -> Device {
         let description = self.description().await;
         Device {
             player_id: super::upnp::external_player_id(&description.udn),
             control: super::upnp::Upnp::new(description),
             fixed_volume: false,
             external_source: None,
+            volume: None,
+            muted: None,
             reachable: true,
             since_ms: 0,
         }
     }
-    pub(super) fn set(&self, key: &str, value: &str) {
+    pub(crate) fn set(&self, key: &str, value: &str) {
         self.firmware.lock().unwrap().set(key, value);
     }
 }

@@ -7,8 +7,10 @@
 //! until it is dismissed. What cannot be read is said too, and never taken
 //! for a record that advances.
 
+use std::collections::BTreeMap;
+
 use ritornel_contract::{
-    DismissParams, Dismissed, Receipt, ReceiptStatus, RecordProblem, RecordProblemKind,
+    DismissParams, Dismissed, Id, Receipt, ReceiptStatus, RecordProblem, RecordProblemKind,
     RecordStatus, RpcError,
 };
 use ritornel_engine::{Dismissal, Failing};
@@ -19,8 +21,8 @@ use super::{Core, Stores, lock};
 /// What the record's sign knows only while the server runs.
 #[derive(Debug, Default)]
 pub(crate) struct Signs {
-    /// A listen the player cannot save: since when, and why.
-    unsaved: Option<(i64, String)>,
+    /// The players that cannot save a listen: since when, and why.
+    unsaved: BTreeMap<Id, (i64, String)>,
     /// Since when what would say whether the record advances has failed
     /// to read, while it does.
     unreadable_since: Option<i64>,
@@ -70,36 +72,45 @@ fn unreadable(unread: &[String], since: i64) -> Option<RecordProblem> {
 
 impl Core {
     /// The player saved what it had to, or had nothing to save.
-    pub(crate) fn listen_saved(&self) {
-        if lock(&self.signs).unsaved.take().is_some() {
-            info!("the player saves its listens again");
+    pub(crate) fn listen_saved(&self, player: Id) {
+        if lock(&self.signs).unsaved.remove(&player).is_some() {
+            info!(%player, "the player saves its listens again");
         }
     }
 
     /// The player could not save the listen it is recording. It tries
     /// again at its next tick; until one works, the record has stopped.
-    pub(crate) fn listen_unsaved(&self, detail: String) {
+    pub(crate) fn listen_unsaved(&self, player: Id, detail: String) {
         let now_ms = self.clock.now_ms();
         let mut signs = lock(&self.signs);
-        if signs.unsaved.is_none() {
-            warn!(error = %detail, "the player cannot save its listens; it tries again");
+        let before = signs.unsaved.get(&player).map(|(since, _)| *since);
+        if before.is_none() {
+            warn!(%player, error = %detail, "the player cannot save its listens; it tries again");
         }
-        let since = signs.unsaved.as_ref().map_or(now_ms, |(since, _)| *since);
-        signs.unsaved = Some((since, detail));
+        signs
+            .unsaved
+            .insert(player, (before.unwrap_or(now_ms), detail));
     }
 
     /// What stops the record now, oldest first.
     pub(super) fn record_status(&self, stores: &Stores) -> RecordStatus {
         let now_ms = self.clock.now_ms();
         let (mut problems, mut unread) = (Vec::new(), Vec::new());
-        let unsaved = lock(&self.signs).unsaved.clone();
+        let unsaved = {
+            let signs = lock(&self.signs);
+            let count = signs.unsaved.len() as u64;
+            let oldest = signs.unsaved.values().min_by_key(|(since, _)| *since);
+            oldest
+                .cloned()
+                .map(|(since, detail)| (since, detail, count))
+        };
         add(
             &mut problems,
             &mut unread,
             RecordProblemKind::ListenUnsaved,
-            Ok(unsaved.map(|(since_ms, detail)| Failing {
+            Ok(unsaved.map(|(since_ms, detail, count)| Failing {
                 since_ms,
-                count: 1,
+                count,
                 detail: Some(detail),
             })),
             false,

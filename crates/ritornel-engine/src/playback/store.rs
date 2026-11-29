@@ -622,6 +622,19 @@ impl ServerStore {
         self.read(|connection| session(connection, player))
     }
 
+    /// The players besides `own` that have been used, and so have a session.
+    pub fn other_players(&self, own: Id) -> Result<Vec<Id>, Error> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT player_pid FROM playback_session WHERE player_pid <> ?1
+                 ORDER BY player_pid",
+            )?;
+            let rows =
+                statement.query_map([own.as_bytes()], |row| Ok(Id::from_bytes(row.get(0)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
     /// Every entry of the player's queue, in queue order.
     pub(crate) fn queue(&self, player: Id) -> Result<Vec<Entry>, Error> {
         self.read(|connection| {

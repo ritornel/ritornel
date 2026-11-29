@@ -291,7 +291,7 @@ async fn polling_reports_remote_controls_and_absorbs_stale_local_echoes() {
     r.playing().await;
     r.output.drain();
     r.output.pause();
-    r.output.set_output_volume(0.65, true);
+    r.output.set_output_volume(0.65, true, VolumeAsked::BOTH);
     r.flush().await;
     r.poll(0).await;
     assert!(r.output.drain().is_empty());
@@ -340,7 +340,7 @@ async fn polling_reports_remote_controls_and_absorbs_stale_local_echoes() {
 async fn fixed_output_keeps_its_volume_and_drop_revokes_before_stop_runs() {
     let mut r = Rig::new(true).await;
     r.load(0).await;
-    r.output.set_output_volume(0.2, true);
+    r.output.set_output_volume(0.2, true, VolumeAsked::BOTH);
     r.flush().await;
     assert!(r.calls("SetVolume", "DesiredVolume").is_empty());
     assert_eq!(r.calls("SetMute", "DesiredMute"), ["1"]);
@@ -362,7 +362,7 @@ async fn a_blocked_soap_call_does_not_delay_skip_or_republish_a_cancelled_track(
     let r = Rig::new(false).await;
     let gate = Arc::new(PlayGate::default());
     r.mock.firmware.lock().unwrap().play_gate = Some(gate.clone());
-    let mut actor_output = UpnpRenderer::new(
+    let (mut actor_output, _) = UpnpRenderer::new(
         &Handle::current(),
         r.output.id,
         r.devices.subscribe(),
@@ -559,7 +559,7 @@ async fn nonfatal_control_faults_reconcile_and_a_failed_clear_cannot_abort_a_see
     r.output.drain();
     let next = r.queue().await;
     r.output.pause();
-    r.output.set_output_volume(0.65, true);
+    r.output.set_output_volume(0.65, true, VolumeAsked::BOTH);
     r.flush().await;
     assert_eq!(r.calls("SetMute", "DesiredMute"), ["1"]);
     r.poll(5000).await;
@@ -606,7 +606,7 @@ async fn an_ignored_startup_pause_and_clamped_volume_reconcile_after_settling() 
             .any(|e| matches!(e, Event::Began { span: 1, .. }))
     );
     assert!(r.calls("Seek", "Target").is_empty());
-    r.output.set_output_volume(0.65, false);
+    r.output.set_output_volume(0.65, false, VolumeAsked::BOTH);
     r.flush().await;
     r.mock.set("CurrentVolume", "60");
     r.poll(500).await;
@@ -825,7 +825,8 @@ async fn restore_before_discovery_tracks_reappearance_idle_volume_and_coalesces_
         }]
     );
     for v in 0..=100 {
-        r.output.set_output_volume(v as f32 / 100., v % 2 == 0);
+        r.output
+            .set_output_volume(v as f32 / 100., v % 2 == 0, VolumeAsked::BOTH);
     }
     r.flush().await;
     assert_eq!(r.calls("SetVolume", "DesiredVolume"), ["100"]);
@@ -1010,11 +1011,11 @@ async fn an_offline_volume_request_is_reconciled_when_the_endpoint_returns() {
         let real = r.output.drain();
         assert!(matches!(real.as_slice(), [Event::RemoteVolume { .. }]));
         if already_queued {
-            r.output.set_output_volume(0.8, true);
+            r.output.set_output_volume(0.8, true, VolumeAsked::BOTH);
         }
         let snapshot = r.devices.send_replace(Devices::new());
         if !already_queued {
-            r.output.set_output_volume(0.8, true);
+            r.output.set_output_volume(0.8, true, VolumeAsked::BOTH);
         }
         r.flush().await;
         r.devices.send_replace(snapshot);
@@ -1212,4 +1213,61 @@ async fn taking_over_an_external_source_stops_it_before_loading() {
         .map(|(action, _)| action.clone())
         .collect();
     assert_eq!(calls, ["SetAVTransportURI", "Play"]);
+}
+
+#[tokio::test]
+async fn one_of_volume_and_mute_is_sent_alone_and_waits_with_the_other() {
+    let mut r = Rig::new(false).await;
+    let volume = VolumeAsked {
+        volume: true,
+        muted: false,
+    };
+    let mute = VolumeAsked {
+        volume: false,
+        muted: true,
+    };
+    r.output.set_output_volume(1.0, true, mute);
+    r.flush().await;
+    assert_eq!(r.calls("SetMute", "DesiredMute"), ["1"]);
+    assert!(r.calls("SetVolume", "DesiredVolume").is_empty());
+    r.output.set_output_volume(0.2, false, volume);
+    r.flush().await;
+    assert_eq!(r.calls("SetVolume", "DesiredVolume"), ["20"]);
+    assert_eq!(r.calls("SetMute", "DesiredMute"), ["1"]);
+    // Before the first is sent, the latest of each is kept.
+    r.output.set_output_volume(0.4, true, volume);
+    r.output.set_output_volume(0.4, false, mute);
+    r.output.set_output_volume(0.5, false, volume);
+    r.flush().await;
+    assert_eq!(r.calls("SetVolume", "DesiredVolume"), ["20", "50"]);
+    assert_eq!(r.calls("SetMute", "DesiredMute"), ["1", "0"]);
+}
+
+#[tokio::test]
+async fn a_device_with_no_mute_to_report_says_its_volume() {
+    let mut r = Rig::new(false).await;
+    r.mock.firmware.lock().unwrap().info.remove("CurrentMute");
+    let device = Device {
+        volume: Some(30),
+        muted: None,
+        ..r.mock.device().await
+    };
+    let said = [Event::RemoteVolume {
+        volume: 0.3,
+        muted: false,
+    }];
+    r.devices
+        .send_replace(Devices::from([(device.player_id, device)]));
+    (r.output, r.actor) = UpnpRenderer::prepare_actor(
+        r.output.id,
+        r.devices.subscribe(),
+        r.output.listener,
+        StreamTokens::default(),
+        Timing::default(),
+    )
+    .unwrap();
+    // At first as it was probed, and then as it was polled.
+    assert_eq!(r.output.drain(), said);
+    r.poll(0).await;
+    assert_eq!(r.output.drain(), said);
 }

@@ -415,6 +415,60 @@ async fn a_player_followed_is_shown_and_takes_the_keys() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_external_player_of_this_hub_takes_the_keys_until_it_has_gone() {
+    use crate::external::discovery::Devices;
+    let hub = Hub::new();
+    let mock = crate::external::mock::Mock::new().await;
+    let device = mock.device().await;
+    let player = device.player_id;
+    let desktop = hub.client();
+    let key = json!({ "idempotencyKey": id(1) });
+    hub.call(&desktop, "library.create", key).await.unwrap();
+    hub.core
+        .start_external_players("127.0.0.1:9".parse().unwrap(), id(2))
+        .unwrap();
+    let following = tokio::spawn(crate::dispatch::follow_devices(Arc::clone(&hub.core)));
+    let unknown = json!(MediaTarget {
+        player: Some(player)
+    });
+    let refused = hub
+        .call(&desktop, "playback.setMediaTarget", unknown)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorCode::NotFound);
+
+    hub.core
+        .devices
+        .send_replace(Devices::from([(player, device)]));
+    assert_eq!(hub.set_target(&desktop, Some(player)).await, Some(player));
+    hub.until_heard(Heard::Reachable(PlaybackStatus::Stopped))
+        .await;
+    // With nothing to show the session is closed, and the key is pressed as
+    // it would be passed on.
+    let core = Arc::clone(&hub.core);
+    tokio::task::spawn_blocking(move || core.media_key(Key::Volume(0.5)))
+        .await
+        .unwrap();
+    let sent = || lock(&mock.firmware).calls.clone();
+    until("turned the device down", || {
+        let sent = sent();
+        let volume = sent.iter().find(|(name, _)| name == "SetVolume");
+        (
+            volume.is_some_and(|(_, args)| args["DesiredVolume"] == "50"),
+            sent.len(),
+        )
+    })
+    .await;
+    // Asked for still, it is waited for.
+    hub.core.devices.send_replace(Devices::new());
+    hub.until_heard(Heard::Unreachable).await;
+    assert_eq!(hub.target(), Some(player));
+    hub.core.close_session(&desktop);
+    assert_eq!(hub.target(), None);
+    following.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_player_no_client_here_asked_for_never_takes_the_keys() {
     let hub = Hub::new();
     let speaker = hub.link(KITCHEN);

@@ -1,11 +1,11 @@
 //! When a hub keeps its machine from sleeping. A sleeping hub is one its
 //! satellites cannot reach, but a satellite or a player stays linked for
-//! good, so being linked is not reason enough. The owner chooses, with
-//! [`Awake`]: while a linked server is active, the default; always; or
-//! never. [`keeps_awake`] is the rule, and the one place it is written.
+//! good, so being linked is not reason enough. A setting chooses,
+//! [`Awake`]: while a linked server is active or an external player plays,
+//! the default; always; or never. [`keeps_awake`] is the rule, and the one place it is written.
 //! See "Keeping a hub awake" in docs/internals/server.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use ritornel_contract::{Awake, Id};
@@ -58,6 +58,8 @@ pub(crate) struct Activity {
     called: HashMap<Id, i64>,
     /// Until when each linked server that said it plays is taken to play.
     playing: HashMap<Id, i64>,
+    /// The external players of this hub that play: it sends them audio.
+    sounding: HashSet<Id>,
 }
 
 impl Activity {
@@ -76,6 +78,18 @@ impl Activity {
         }
     }
 
+    /// The external player `player` began to play at `now_ms`, or ceased to.
+    /// One that is paused fetches the rest of its track from this hub if it
+    /// is played on at the device, so the hub stays for a while after.
+    pub(crate) fn sounds(&mut self, player: Id, sounds: bool, now_ms: i64) {
+        if sounds {
+            self.sounding.insert(player);
+        } else {
+            self.sounding.remove(&player);
+            self.called(player, now_ms);
+        }
+    }
+
     /// `server` is no longer linked.
     pub(crate) fn forget(&mut self, server: Id) {
         self.called.remove(&server);
@@ -83,7 +97,7 @@ impl Activity {
     }
 
     fn plays(&self, now_ms: i64) -> bool {
-        self.playing.values().any(|until| now_ms < *until)
+        !self.sounding.is_empty() || self.playing.values().any(|until| now_ms < *until)
     }
 
     fn called_within(&self, window_ms: i64, now_ms: i64) -> bool {
@@ -134,7 +148,7 @@ impl KeptAwake {
             .is_none_or(|at| now_ms.saturating_sub(at) >= ASK_AGAIN_MS);
         if wanted && self.held.is_none() && may_ask && self.asks {
             match crate::platform::stay_awake(
-                "Ritornel keeps this hub awake for its linked servers",
+                "Ritornel keeps this hub awake for its linked servers and players",
             ) {
                 Ok(held) => {
                     info!(setting = ?self.setting, "the system is asked to keep this machine from sleeping");
@@ -250,6 +264,22 @@ mod tests {
         activity.pinged(server(2), true, 0);
         activity.pinged(server(2), false, 1);
         assert!(!keeps_awake(only_playing, &activity, 2));
+    }
+
+    #[test]
+    fn an_external_player_keeps_the_hub_awake_while_it_plays_and_a_while_after() {
+        let only_playing = Awake::WhileActive { minutes: 0 };
+        let mut activity = Activity::default();
+        activity.sounds(server(1), true, 0);
+        activity.sounds(server(2), true, 0);
+        assert!(keeps_awake(only_playing, &activity, 600 * MINUTE));
+        assert!(!keeps_awake(Awake::Never, &activity, 0));
+        activity.sounds(server(1), false, 600 * MINUTE);
+        assert!(keeps_awake(only_playing, &activity, 600 * MINUTE));
+        activity.sounds(server(2), false, 600 * MINUTE);
+        assert!(!keeps_awake(only_playing, &activity, 600 * MINUTE));
+        assert!(keeps_awake(WHILE_ACTIVE, &activity, 630 * MINUTE - 1));
+        assert!(!keeps_awake(WHILE_ACTIVE, &activity, 630 * MINUTE));
     }
 
     #[test]
