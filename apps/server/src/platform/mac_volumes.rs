@@ -14,6 +14,9 @@ use super::plist::{Value, parse};
 /// Where the system mounts them.
 const MOUNTS: &str = "/Volumes";
 
+// Darwin's <sys/mount.h>. rustix exposes statfs.f_flags as a raw integer.
+const MNT_DONTBROWSE: u32 = 0x0010_0000;
+
 /// What is on internal disks whose media stays in them, which is described
 /// once: none becomes removable. A slot's disk is internal too, and what is in
 /// it is another card's the next time.
@@ -44,6 +47,10 @@ pub(crate) fn volumes() -> Vec<Volume> {
             if internal(&device, &mount) {
                 return None;
             }
+            let fs = rustix::fs::statfs(&mount).ok()?;
+            if !browsable(fs.f_flags) {
+                return None;
+            }
             let info = plist("/usr/sbin/diskutil", &["info", "-plist", &device])?;
             let Some(mut volume) = described(&info, &mount) else {
                 if !stays_internal(&info) {
@@ -67,6 +74,10 @@ pub(crate) fn volumes() -> Vec<Volume> {
             Some(volume)
         })
         .collect()
+}
+
+fn browsable(flags: u32) -> bool {
+    flags & MNT_DONTBROWSE == 0
 }
 
 fn internal(device: &str, mount: &Path) -> bool {
@@ -248,6 +259,14 @@ mod tests {
              <plist version=\"1.0\">{body}</plist>"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn only_the_nobrowse_mount_flag_hides_a_volume() {
+        assert!(browsable(0));
+        assert!(browsable(1)); // read-only
+        assert!(!browsable(MNT_DONTBROWSE));
+        assert!(!browsable(MNT_DONTBROWSE | 1));
     }
 
     #[test]
