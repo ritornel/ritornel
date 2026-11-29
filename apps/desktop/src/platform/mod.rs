@@ -2,13 +2,14 @@
 //! plain functions and values. The rest of the app never names a system:
 //! there is no `cfg` of an operating system outside this module.
 //!
-//! Each system has a file of its own (`mac.rs`, `windows.rs`), and each
-//! offers the same names. What a system has no code of its own for, it takes
-//! from `fallback`, the plain behaviour: menus the app draws itself
-//! (`drawn.rs`), Ctrl's keys, a server held by the launcher's pipe, no
-//! stretch at a page's ends, no picture of the window. Linux (`linux.rs`)
-//! takes all of it but the server, which outlives the app there, as it
-//! does on Windows.
+//! Each system has a file of its own (`mac.rs`, `windows.rs`, `linux.rs`),
+//! and each offers the same names. What a system has no code of its own
+//! for, it takes from `fallback`, the plain behaviour: menus the app draws
+//! itself (`drawn.rs`), Ctrl's keys, a server held by the launcher's pipe,
+//! no stretch at a page's ends, no picture of the window. Linux (`linux.rs`)
+//! takes the fallback except for the server, which outlives the app there as
+//! on Windows, and the desktop portal's accent and reduced-motion
+//! preferences.
 //!
 //! What is decided here is the system's feel as well as its plumbing: a Mac
 //! page stretches at its ends because a Mac's do, not because the app's do
@@ -285,7 +286,7 @@ mod fallback {
     pub(crate) const FEEL: Feel = Feel { rubber_band: false };
 
     /// Whatever the system needs set up once the app has started.
-    pub(crate) fn start() {}
+    pub(crate) fn start(_cx: &mut gpui::App) {}
 
     pub(crate) fn scroll_details() -> Option<ScrollDetails> {
         None
@@ -460,6 +461,27 @@ mod fallback {
             );
         }
     }
+}
+
+/// Render code reads this on every frame. Sample the OS at most once
+/// every two seconds on systems that query the preference synchronously.
+#[allow(dead_code, reason = "used where a system needs it")]
+fn cached_motion(read: impl FnOnce() -> bool) -> bool {
+    thread_local! {
+        static CACHED: std::cell::Cell<Option<(std::time::Instant, bool)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    CACHED.with(|cached| {
+        if let Some((at, value)) = cached.get()
+            && now.duration_since(at) < std::time::Duration::from_secs(2)
+        {
+            return value;
+        }
+        let value = read();
+        cached.set(Some((now, value)));
+        value
+    })
 }
 
 /// Whether the system asks for motion to be reduced: then pages simply

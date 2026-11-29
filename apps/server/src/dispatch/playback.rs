@@ -5,7 +5,7 @@
 //! A server with no output has no player, and answers the player's calls
 //! with `unsupported` ("Audio pipeline" in docs/internals/playback.md).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -20,7 +20,7 @@ use ritornel_contract::{
     PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
     QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
     QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, ReceiptStatus, Repeat, RpcError,
-    SkipDirection, SourceTracks, SourcesTracksParams, TrackSummary,
+    SkipDirection, Source, SourceTracks, SourcesTracksParams, TrackSummary,
 };
 use ritornel_engine::playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
@@ -1428,19 +1428,7 @@ impl Core {
                 .with_detail("field", "path"));
         }
         let sources = self.sources_list(stores, true)?;
-        let found = sources
-            .sources
-            .iter()
-            .filter_map(|source| {
-                let root = Path::new(source.path.as_ref()?);
-                Some((
-                    root.components().count(),
-                    &source.name,
-                    path.strip_prefix(root).ok()?,
-                ))
-            })
-            .max_by_key(|(depth, _, _)| *depth);
-        let Some((_, root, relative)) = found else {
+        let Some((root, relative)) = containing_root(path, &sources.sources) else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
                 "This path is outside the music folders. Choose a file or folder inside one.",
@@ -1463,9 +1451,138 @@ impl Core {
     }
 }
 
+/// Choose the deepest local root containing `path`.
+///
+/// Try raw prefix matching first (skipping remainders with `..`) so linked
+/// files inside a root, offline roots, and virtual drives keep their stored
+/// paths without touching the filesystem. Fall back to canonicalizing both
+/// sides only when no raw root matches, handling symlinked roots and Windows
+/// verbatim paths.
+fn containing_root<'a>(path: &Path, sources: &'a [Source]) -> Option<(&'a str, PathBuf)> {
+    let raw = sources
+        .iter()
+        .filter_map(|source| {
+            let root = Path::new(source.path.as_ref()?);
+            let relative = path.strip_prefix(root).ok()?;
+            if relative
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            Some((root.components().count(), source.name.as_str(), relative))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .map(|(_, name, relative)| (name, relative.to_owned()));
+    if raw.is_some() {
+        return raw;
+    }
+    let path = path.canonicalize().ok()?;
+    sources
+        .iter()
+        .filter_map(|source| {
+            let root = Path::new(source.path.as_ref()?).canonicalize().ok()?;
+            let relative = path.strip_prefix(&root).ok()?;
+            Some((root.components().count(), source.name.as_str(), relative))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .map(|(_, name, relative)| (name, relative.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(name: &str, path: &Path) -> Source {
+        Source {
+            source_id: Id::from_bytes([1; 16]),
+            name: name.to_owned(),
+            kind: ritornel_contract::SourceKind::Folder,
+            path: Some(path.to_str().unwrap().to_owned()),
+        }
+    }
+
+    #[test]
+    fn paths_resolve_to_the_deepest_available_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let album = temp.path().join("album");
+        std::fs::create_dir(&album).unwrap();
+        let track = album.join("track.flac");
+        std::fs::write(&track, []).unwrap();
+        let nested = [
+            source("missing", &temp.path().join("gone")),
+            source("album", &album),
+            source("all", temp.path()),
+        ];
+        assert_eq!(
+            containing_root(&track, &nested),
+            Some(("album", PathBuf::from("track.flac")))
+        );
+        assert_eq!(
+            containing_root(&album.join(".."), &nested),
+            Some(("all", PathBuf::new()))
+        );
+        // Non-canonical stored root still matches a canonicalized track via fallback.
+        let unnormalized = [
+            source("missing", &temp.path().join("gone")),
+            source("album", &album.join("..").join("album")),
+        ];
+        assert_eq!(
+            containing_root(&track.canonicalize().unwrap(), &unnormalized),
+            Some(("album", PathBuf::from("track.flac")))
+        );
+    }
+
+    #[test]
+    fn offline_paths_match_their_raw_root_without_touching_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let offline = temp.path().join("unmounted");
+        let sources = [source("offline", &offline)];
+        assert_eq!(
+            containing_root(&offline.join("album").join("01.flac"), &sources),
+            Some(("offline", PathBuf::from("album").join("01.flac")))
+        );
+        assert_eq!(
+            containing_root(&offline.join("..").join("elsewhere"), &sources),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_inside_a_root_keeps_its_own_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("music");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let target = outside.join("01.flac");
+        std::fs::write(&target, []).unwrap();
+        let link = root.join("01.flac");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sources = [source("music", &root)];
+        assert_eq!(
+            containing_root(&link, &sources),
+            Some(("music", PathBuf::from("01.flac")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_matches_its_target_and_rejects_escape_on_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("music");
+        std::fs::create_dir(&root).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let sources = [source("music", &link)];
+        assert_eq!(
+            containing_root(&root, &sources),
+            Some(("music", PathBuf::new()))
+        );
+        std::os::unix::fs::symlink(temp.path(), root.join("outside")).unwrap();
+        assert_eq!(containing_root(&root.join("outside"), &sources), None);
+    }
 
     #[test]
     fn every_context_kind_is_one_the_engine_has() {

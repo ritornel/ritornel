@@ -7,6 +7,7 @@
 //! and `ritornelctl jobs` shows it.
 
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 use ritornel_client::Client;
@@ -35,15 +36,25 @@ fn progress(job: &Job) -> String {
     )
 }
 
+/// The CLI has already resolved the requested folder. A stored root can
+/// still have its original spelling, or be unavailable on this machine.
+fn same_folder(root: &str, folder: &Path) -> bool {
+    Path::new(root)
+        .canonicalize()
+        .is_ok_and(|root| root == folder)
+}
+
 /// Finds the source whose root is this folder, or adds the folder as one,
 /// and starts a scan of it.
 async fn start(client: &Client, path: &str, name: &str) -> Result<Job, ritornel_client::Error> {
     let sources = client.sources().await?;
-    let source_id: Id = match sources
-        .sources
-        .iter()
-        .find(|source| source.path.as_deref() == Some(path))
-    {
+    let folder = Path::new(path);
+    let source_id: Id = match sources.sources.iter().find(|source| {
+        source
+            .path
+            .as_deref()
+            .is_some_and(|root| same_folder(root, folder))
+    }) {
         Some(source) => source.source_id,
         None => {
             let key = ritornel_client::idempotency_key()?;
@@ -117,6 +128,38 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_root_matches_by_its_resolved_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(same_folder(child.join("..").to_str().unwrap(), &folder));
+        assert!(!same_folder(child.to_str().unwrap(), &folder));
+        assert!(!same_folder(
+            temp.path().join("gone").to_str().unwrap(),
+            &folder
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_stored_root_matches_its_target_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("music");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let link = temp.path().join("music-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let folder = target.canonicalize().unwrap();
+        assert!(same_folder(link.to_str().unwrap(), &folder));
+        assert!(!same_folder(
+            link.to_str().unwrap(),
+            &other.canonicalize().unwrap()
+        ));
+    }
 
     #[test]
     fn a_line_of_progress_says_how_far_the_scan_has_got() {

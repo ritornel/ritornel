@@ -25,7 +25,7 @@ pub(crate) fn pictures(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     // The server is given the folder's real path, as `scan` gives it.
-    let folder = std::fs::canonicalize(&args.folder).map_err(Error::Folder)?;
+    let folder = std::fs::canonicalize(&args.folder).map_err(Error::PictureFolder)?;
     let (Some(path), true) = (folder.to_str(), folder.is_dir()) else {
         return Err(Error::Usage(
             "artists pictures needs a folder whose path is UTF-8",
