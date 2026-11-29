@@ -289,16 +289,17 @@ pub(crate) fn restore(
     entropy: &Arc<dyn Entropy>,
     telemetry: Arc<AudioTelemetry>,
 ) -> Result<Option<Player>, crate::Error> {
+    // Every player's, before any is restored.
+    let crashed = server
+        .close_crashed_listens()
+        .map_err(crate::Error::Store)?;
+    if !crashed.is_empty() {
+        info!(
+            crashed = crashed.len(),
+            "listens an earlier run left open are closed as crashes"
+        );
+    }
     let Some(output) = run.output else {
-        let crashed = server
-            .close_crashed_listens()
-            .map_err(crate::Error::Store)?;
-        if !crashed.is_empty() {
-            info!(
-                crashed = crashed.len(),
-                "listens an earlier run left open are closed"
-            );
-        }
         return Ok(None);
     };
     // The output is opened when the first track is, so a server restored
@@ -319,6 +320,8 @@ pub(crate) fn restore(
     }
     let setup = PlayerSetup {
         server_id,
+        player_id: server_id,
+        device: None,
         run: run_id,
         clock: Arc::clone(clock),
         timekeeper: Arc::new(SystemTimekeeper),
@@ -328,19 +331,13 @@ pub(crate) fn restore(
         fail_at_position_ms: run.fail_at_position_ms,
         fail_saves_after_ms: run.fail_saves_after_ms,
     };
-    let (player, crashed) = Player::restore(
+    let (player, _) = Player::restore(
         setup,
         Box::new(renderer),
         server,
         library.map(|library| library as &dyn ritornel_engine::playback::Catalog),
     )
     .map_err(crate::Error::Store)?;
-    if !crashed.is_empty() {
-        info!(
-            crashed = crashed.len(),
-            "listens an earlier run left open are closed as crashes"
-        );
-    }
     let state = player.state();
     // Every start of a server with an output says this, so it is not news.
     debug!(
@@ -805,7 +802,7 @@ mod tests {
             let srv = rusqlite::Connection::open(&server_path).unwrap();
             srv.execute(
                 "INSERT INTO listen_staging (
-                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid,
+                   listen_id, queue_entry_pid, listener_pid, played_on_server_pid, player_pid,
                    appearance_pid, asset_pid, copy_kind, source_item_pid,
                    source_revision_no, started_at_utc_ms, zone_name, started_mono_ms,
                    boot_id, start_reason, continues_listen_id, start_position_ms,
@@ -813,7 +810,7 @@ mod tests {
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    checkpoint_mono_ms, end_position_ms, end_reason, ended_at_utc_ms,
                    ended_mono_ms)
-                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
+                 VALUES (?1, NULL, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'America/New_York',
                    1000, ?8, 'user_pick', NULL, 0, 240000, 180000, '[[0,180000]]', 180000,
                    'album', 0, 180000, ?9, NULL, NULL, NULL, NULL, NULL)",
                 rusqlite::params![

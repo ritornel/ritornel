@@ -292,20 +292,20 @@ const RECEIPT_SWEEP_INTERVAL: i64 = 256;
 
 fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     // A hub persists move.<key> until it releases the source. The destination
-    // may be offline when the hub probes a lost load reply. Only the latest
-    // load needs this protection: the hub resolves it before it can send
-    // another load to the same destination. An attempt to renew a link is
+    // may be offline when the hub probes a lost load reply. Only each player's
+    // latest load needs this protection: the hub resolves it before it can
+    // send another load to the same destination. An attempt to renew a link is
     // kept for good: it may be sent again for as long as the link session it
     // renewed, which no time ends.
     connection.execute(
         "WITH latest_load AS (
-             SELECT command_id FROM command_receipt WHERE method = 'link.handoff.load'
-             ORDER BY id DESC LIMIT 1
+             SELECT unhex(json_extract(value_json, '$'), '-') AS command_id
+                 FROM server_setting WHERE key GLOB 'handoff.load.*'
          ), handoff(command_id) AS (
              SELECT command_id FROM latest_load
              UNION ALL SELECT unhex(substr(key, length('move.') + 1), '-')
                  FROM server_setting WHERE key GLOB 'move.*'
-             UNION ALL SELECT unhex(substr(key, length('handoff.take.') + 1), '-')
+             UNION ALL SELECT unhex(substr(key, -36), '-')
                  FROM server_setting WHERE key GLOB 'handoff.take.*'
          )
          DELETE FROM command_receipt WHERE created_at_ms < ?1
@@ -935,9 +935,26 @@ mod tests {
             (6, "link.renew"),
         ] {
             store
-                .record_command(command(byte, method), method, "null".to_owned(), None)
+                .record_command(
+                    id(0x0d),
+                    command(byte, method),
+                    method,
+                    "null".to_owned(),
+                    None,
+                )
                 .unwrap();
         }
+        // Another player's load, later, is not this one's latest, nor does
+        // what that player does end this one's take.
+        store
+            .record_command(
+                id(0x0e),
+                command(7, "link.handoff.load"),
+                "link.handoff.load",
+                "null".to_owned(),
+                None,
+            )
+            .unwrap();
         clock.set(T0 + RECEIPT_LIFE_MS + 1);
         let kept = |byte, method| {
             store
@@ -950,10 +967,12 @@ mod tests {
         assert!(!kept(2, "link.handoff.load"));
         assert!(kept(3, "link.handoff.load"));
         assert!(kept(4, "link.handoff.take"));
+        assert!(kept(7, "link.handoff.load"));
 
         store.forget_move(pending).unwrap();
         store
             .record_command(
+                id(0x0d),
                 command(5, "queue.clear"),
                 "queue.clear",
                 "null".to_owned(),

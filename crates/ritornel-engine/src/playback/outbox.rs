@@ -64,9 +64,14 @@ pub(crate) fn record(
         listener: started.listener,
         actor_session: actor,
         played_on_server: started.played_on_server,
+        // A server's own player is the server: left out, as it was before
+        // there were others, so a listen sent again is the same record.
+        player: Some(started.player).filter(|player| *player != started.played_on_server),
         appearance: started.appearance,
         asset: started.asset,
-        copy_kind: "master".to_owned(),
+        copy_kind: started.copy_kind.as_str().to_owned(),
+        device_kind: started.device_kind,
+        via: started.via,
         source_item: started.source_item,
         source_revision: started.source_revision,
         started_at_ms: started.started_at_ms,

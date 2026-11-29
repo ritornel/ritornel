@@ -16,8 +16,8 @@ use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InviteLink,
     LinkInviteParams, LinkJoinParams, LinkListenParams, LinkPingParams, LinkRequest, LinkStatus,
     ListKind, ListOpenParams, ListenTaken, NoParams, Permission, PermissionSet, PlaySource,
-    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, Query,
-    QueueWindowParams, RatingSetParams, Row, ServerRole, SetBy, SetServerSettingsParams,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind,
+    Query, QueueWindowParams, RatingSetParams, Row, ServerRole, SetBy, SetServerSettingsParams,
     SourcesAddParams, TokenRole, Topic, Window, capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
@@ -1503,11 +1503,16 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         // report.
         let mut forged = record.clone();
         forged["playedOnServer"] = serde_json::json!(hub.server_id().to_string());
-        let refused = linked
-            .call::<LinkListen>(&send(forged, listen_id))
-            .await
-            .unwrap_err();
-        assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
+        // Nor is one of any player but its own, whoever drives it.
+        let mut external = record.clone();
+        external["player"] = serde_json::json!(hub.server_id().to_string());
+        for forged in [forged, external] {
+            let refused = linked
+                .call::<LinkListen>(&send(forged, listen_id))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), Some(ErrorCode::Forbidden), "{refused}");
+        }
         // A number no clock reaches is refused before the record sees it,
         // and the hub takes listens as before.
         let mut wild = record.clone();
@@ -2497,6 +2502,11 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         for p in &list.players {
             assert!(p.reachable);
             assert_eq!(p.is_local, p.server_id == hub.server_id());
+            assert_eq!(p.kind, PlayerKind::Server);
+            assert_eq!(
+                (p.fixed_volume, p.external_source.as_deref()),
+                (false, None)
+            );
             assert_eq!(p.status, Some(PlaybackStatus::Stopped));
             assert!(p.output.is_none());
         }
@@ -2518,6 +2528,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
                 .find(|q| q.player_id == p.player_id)
                 .unwrap();
             assert_eq!(p.is_local, p.server_id == desk.server_id());
+            assert_eq!(p.kind, PlayerKind::Server);
             assert_eq!(p.since_ms, from_hub.since_ms);
         }
         desk_client.subscribe(&[Topic::Players]).await.unwrap();
@@ -2574,6 +2585,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
         assert_eq!(offline.players.len(), 1);
         assert_eq!(offline.players[0].server_id, desk.server_id());
         assert!(offline.players[0].is_local && offline.players[0].reachable);
+        assert_eq!(offline.players[0].kind, PlayerKind::Server);
         desk.stop().await.unwrap();
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         assert!(

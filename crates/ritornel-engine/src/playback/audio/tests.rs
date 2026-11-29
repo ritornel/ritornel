@@ -12,7 +12,21 @@ use std::time::{Duration, Instant};
 
 use super::decode::{self, OutputSpec, Source};
 use super::{AudioRenderer, Output};
-use crate::playback::renderer::{End, Event, FileFacts, Progress, Renderer, ReplayGain};
+use crate::playback::renderer::{End, Event, FileFacts, Progress, Renderer, ReplayGain, TrackMeta};
+
+/// A track of which nothing is known: a renderer that decodes asks nothing.
+const NO_META: TrackMeta = TrackMeta {
+    title: None,
+    artist: None,
+    album: None,
+    duration_ms: None,
+    art_id: None,
+    mime: None,
+    size_bytes: 0,
+    sample_rate_hz: None,
+    bit_depth: None,
+    channels: None,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -263,7 +277,13 @@ fn the_null_output_plays_a_track_to_its_end_and_counts_every_frame_it_was_handed
     let mut renderer = AudioRenderer::open(Output::Null { speed: 50 }).unwrap();
     assert_eq!((renderer.rate(), renderer.channels()), (48_000, 2));
     let format = renderer
-        .load(&fixture("a.flac"), facts(&fixture("a.flac")), 0, 1)
+        .load(
+            &fixture("a.flac"),
+            facts(&fixture("a.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
     assert_eq!(
         (
@@ -294,7 +314,7 @@ fn a_seek_ends_the_span_with_its_count_and_the_next_plays_the_rest() {
     };
     let (mut renderer, _, hold) = AudioRenderer::held(spec, 5, 480).unwrap();
     renderer
-        .load(&fixture("a.mp3"), facts(&fixture("a.mp3")), 0, 1)
+        .load(&fixture("a.mp3"), facts(&fixture("a.mp3")), &NO_META, 0, 1)
         .unwrap();
     renderer.play();
     let mut said = Vec::new();
@@ -310,13 +330,20 @@ fn a_seek_ends_the_span_with_its_count_and_the_next_plays_the_rest() {
     assert_eq!(ended(&said, 2), Some((4_800, End::Drained)));
     // A paused output hands nothing over.
     renderer
-        .load(&fixture("a.flac"), facts(&fixture("a.flac")), 0, 3)
+        .load(
+            &fixture("a.flac"),
+            facts(&fixture("a.flac")),
+            &NO_META,
+            0,
+            3,
+        )
         .unwrap();
     assert_eq!(
         renderer.progress(),
         Progress {
             span: 3,
             frames: 0,
+            waiting: false,
             lost: None
         }
     );
@@ -349,7 +376,7 @@ fn a_seek_to_the_end_of_a_track_or_past_it_reads_nothing_and_ends_it_as_its_audi
     assert!(!Source::open(&cut, 500).unwrap().next().unwrap());
     let mut renderer = AudioRenderer::open(Output::Null { speed: 5 }).unwrap();
     let path = fixture("a.flac");
-    renderer.load(&path, facts(&path), 0, 1).unwrap();
+    renderer.load(&path, facts(&path), &NO_META, 0, 1).unwrap();
     renderer.play();
     heard(&renderer);
     renderer.seek(1, 500, 2).unwrap();
@@ -364,7 +391,7 @@ fn a_seek_that_cannot_open_the_file_leaves_the_span_in_hand_playing_and_counted(
     let path = scratch.path().join("a.mp3");
     std::fs::copy(fixture("a.mp3"), &path).unwrap();
     let mut renderer = AudioRenderer::open(Output::Null { speed: 5 }).unwrap();
-    renderer.load(&path, facts(&path), 0, 1).unwrap();
+    renderer.load(&path, facts(&path), &NO_META, 0, 1).unwrap();
     renderer.play();
     heard(&renderer);
     // The file is emptied where it is: nothing can be opened at 400 ms.
@@ -396,13 +423,13 @@ fn a_file_is_played_only_while_it_is_the_one_the_library_read_and_a_seek_reads_t
     let before = scratch.path().join("before.mp3");
     std::fs::rename(&path, &before).unwrap();
     std::fs::rename(&other, &path).unwrap();
-    let refused = renderer.load(&path, scanned, 0, 1).unwrap_err();
+    let refused = renderer.load(&path, scanned, &NO_META, 0, 1).unwrap_err();
     assert_eq!(refused.reason, "file_changed");
     std::fs::rename(&before, &path).unwrap();
 
     // Loaded, and then something else takes the path: a seek still reads
     // the file that was loaded, to its end.
-    renderer.load(&path, scanned, 0, 2).unwrap();
+    renderer.load(&path, scanned, &NO_META, 0, 2).unwrap();
     renderer.play();
     heard(&renderer);
     std::fs::rename(&path, &before).unwrap();
@@ -414,7 +441,9 @@ fn a_file_is_played_only_while_it_is_the_one_the_library_read_and_a_seek_reads_t
 
     // Loaded, and then written to where it is: a seek is refused, and the
     // span in hand is still counted.
-    renderer.load(&before, facts(&before), 0, 4).unwrap();
+    renderer
+        .load(&before, facts(&before), &NO_META, 0, 4)
+        .unwrap();
     renderer.play();
     heard(&renderer);
     std::fs::OpenOptions::new()
@@ -439,11 +468,13 @@ fn played(spec: OutputSpec, gain: ReplayGain, tracks: &[&str]) -> (Vec<f32>, Vec
     let (mut renderer, tap) = AudioRenderer::tapped(spec, 50).unwrap();
     renderer.set_replay_gain(gain);
     let path = |at: usize| fixture(tracks[at]);
-    renderer.load(&path(0), facts(&path(0)), 0, 1).unwrap();
+    renderer
+        .load(&path(0), facts(&path(0)), &NO_META, 0, 1)
+        .unwrap();
     let offer = |renderer: &mut AudioRenderer, at: usize| {
         if at < tracks.len() {
             let span = at as u64 + 1;
-            let format = renderer.queue_next(&path(at), facts(&path(at)), span);
+            let format = renderer.queue_next(&path(at), facts(&path(at)), &NO_META, span);
             assert!(format.unwrap().is_some(), "{} was not queued", tracks[at]);
         }
     };
@@ -587,9 +618,17 @@ fn a_joined_track_that_cannot_be_read_lets_the_one_before_end_whole_and_then_fai
     std::fs::copy(fixture("g2.flac"), &broken).unwrap();
     let (mut renderer, tap) = AudioRenderer::tapped(STEREO_48K, 50).unwrap();
     renderer
-        .load(&fixture("g1.flac"), facts(&fixture("g1.flac")), 0, 1)
+        .load(
+            &fixture("g1.flac"),
+            facts(&fixture("g1.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
-    let queued = renderer.queue_next(&broken, facts(&broken), 2).unwrap();
+    let queued = renderer
+        .queue_next(&broken, facts(&broken), &NO_META, 2)
+        .unwrap();
     assert!(queued.is_some());
     renderer.play();
     let mut said = Vec::new();
@@ -606,7 +645,13 @@ fn a_joined_track_that_cannot_be_read_lets_the_one_before_end_whole_and_then_fai
 fn a_track_offered_once_the_decoder_has_finished_is_refused_and_the_one_in_hand_ends_whole() {
     let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 1).unwrap();
     renderer
-        .load(&fixture("g1.flac"), facts(&fixture("g1.flac")), 0, 1)
+        .load(
+            &fixture("g1.flac"),
+            facts(&fixture("g1.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
     renderer.play();
     // The whole first track fits in the ring: its decoder has finished,
@@ -616,7 +661,7 @@ fn a_track_offered_once_the_decoder_has_finished_is_refused_and_the_one_in_hand_
     let next = fixture("g2.flac");
     assert!(
         renderer
-            .queue_next(&next, facts(&next), 2)
+            .queue_next(&next, facts(&next), &NO_META, 2)
             .unwrap()
             .is_none()
     );
@@ -668,7 +713,9 @@ fn a_track_shorter_than_the_rings_low_water_still_joins_when_the_next_is_queued_
     let short = scratch.path().join("short.wav");
     short_wav(&short, 1280);
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 50).unwrap();
-    renderer.load(&short, facts(&short), 0, 1).unwrap();
+    renderer
+        .load(&short, facts(&short), &NO_META, 0, 1)
+        .unwrap();
     // Loaded and not yet playing: its decoder has not started, so it cannot
     // give up on a next track before any of it has been heard.
     assert!(
@@ -678,7 +725,7 @@ fn a_track_shorter_than_the_rings_low_water_still_joins_when_the_next_is_queued_
     let next = fixture("g2.flac");
     assert!(
         renderer
-            .queue_next(&next, facts(&next), 2)
+            .queue_next(&next, facts(&next), &NO_META, 2)
             .unwrap()
             .is_some()
     );
@@ -757,7 +804,7 @@ fn a_sample_that_is_not_a_number_is_silence_and_one_far_past_full_scale_cannot_s
     // As it is, and resampled, which either would stop.
     for (spec, frames) in [(AS_IS, 8000), (STEREO_48K, 24_000)] {
         let (mut renderer, tap) = AudioRenderer::tapped(spec, 50).unwrap();
-        renderer.load(&path, facts(&path), 0, 1).unwrap();
+        renderer.load(&path, facts(&path), &NO_META, 0, 1).unwrap();
         renderer.play();
         let mut said = Vec::new();
         until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
@@ -833,7 +880,7 @@ fn replay_gain_in_an_ape_tag_after_the_audio_is_applied_and_the_tag_is_not_playe
         assert_eq!(tags.track.peak, Some(0.125), "{name}");
         let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 50).unwrap();
         renderer.set_replay_gain(ReplayGain::Track);
-        renderer.load(&path, facts(&path), 0, 1).unwrap();
+        renderer.load(&path, facts(&path), &NO_META, 0, 1).unwrap();
         renderer.play();
         let mut said = Vec::new();
         until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
@@ -952,7 +999,13 @@ fn the_volume_scales_what_is_handed_to_the_output_from_the_first_frame() {
         let (mut renderer, tap) = AudioRenderer::tapped_with_curve(AS_IS, 50, curve).unwrap();
         renderer.set_volume(0.5);
         renderer
-            .load(&fixture("a.flac"), facts(&fixture("a.flac")), 0, 1)
+            .load(
+                &fixture("a.flac"),
+                facts(&fixture("a.flac")),
+                &NO_META,
+                0,
+                1,
+            )
             .unwrap();
         renderer.play();
         until(&mut renderer, &mut Vec::new(), |said| {
@@ -969,14 +1022,18 @@ fn on_demand_keeps_its_volume_curve_when_opened_and_reopened() {
     let track = fixture("a.flac");
     let mut renderer =
         super::OnDemand::new(Output::Null { speed: 50 }).with_volume_curve(super::VolumeCurve::Log);
-    renderer.load(&track, facts(&track), 0, 1).unwrap();
+    renderer
+        .load(&track, facts(&track), &NO_META, 0, 1)
+        .unwrap();
     assert_eq!(
         renderer.opened.as_ref().unwrap().volume_curve,
         super::VolumeCurve::Log
     );
     assert!(renderer.close());
     assert!(renderer.opened.is_none());
-    renderer.load(&track, facts(&track), 0, 2).unwrap();
+    renderer
+        .load(&track, facts(&track), &NO_META, 0, 2)
+        .unwrap();
     assert_eq!(
         renderer.opened.as_ref().unwrap().volume_curve,
         super::VolumeCurve::Log
@@ -987,13 +1044,19 @@ fn on_demand_keeps_its_volume_curve_when_opened_and_reopened() {
 fn a_queued_track_let_go_in_time_is_not_played_and_the_first_ends_as_any_track_does() {
     let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 50).unwrap();
     renderer
-        .load(&fixture("g1.flac"), facts(&fixture("g1.flac")), 0, 1)
+        .load(
+            &fixture("g1.flac"),
+            facts(&fixture("g1.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
     let next = |name: &str| fixture(name);
-    let queued = renderer.queue_next(&next("g2.flac"), facts(&next("g2.flac")), 2);
+    let queued = renderer.queue_next(&next("g2.flac"), facts(&next("g2.flac")), &NO_META, 2);
     assert!(queued.unwrap().is_some());
     // Only one is queued at a time.
-    let another = renderer.queue_next(&next("b.flac"), facts(&next("b.flac")), 3);
+    let another = renderer.queue_next(&next("b.flac"), facts(&next("b.flac")), &NO_META, 3);
     assert!(another.unwrap().is_none());
     // Paused, the decoder has not reached the end of the first.
     assert!(renderer.cancel_next());
@@ -1012,10 +1075,18 @@ fn a_track_the_decoder_has_taken_is_let_go_until_the_output_reaches_it_and_never
     // long the test takes to look.
     let (mut renderer, tap, hold) = AudioRenderer::held(AS_IS, 1, 160).unwrap();
     renderer
-        .load(&fixture("g1.flac"), facts(&fixture("g1.flac")), 0, 1)
+        .load(
+            &fixture("g1.flac"),
+            facts(&fixture("g1.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
     let next = fixture("g2.flac");
-    renderer.queue_next(&next, facts(&next), 2).unwrap();
+    renderer
+        .queue_next(&next, facts(&next), &NO_META, 2)
+        .unwrap();
     renderer.play();
     // The first fits in the ring: its decoder has taken the next, and the
     // output is still on the first.
@@ -1027,7 +1098,7 @@ fn a_track_the_decoder_has_taken_is_let_go_until_the_output_reaches_it_and_never
     let other = fixture("b.flac");
     assert!(
         renderer
-            .queue_next(&other, facts(&other), 3)
+            .queue_next(&other, facts(&other), &NO_META, 3)
             .unwrap()
             .is_none()
     );
@@ -1053,12 +1124,18 @@ fn a_seek_plays_the_track_it_names_even_once_the_output_has_run_on_into_the_next
     // Hold the output after it has played at least 10 ms of the next track.
     let (mut renderer, _, hold) = AudioRenderer::held(AS_IS, 50, first_frames + 160).unwrap();
     renderer
-        .load(&fixture("g1.flac"), facts(&fixture("g1.flac")), 0, 1)
+        .load(
+            &fixture("g1.flac"),
+            facts(&fixture("g1.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
     let next = fixture("g2.flac");
     assert!(
         renderer
-            .queue_next(&next, facts(&next), 2)
+            .queue_next(&next, facts(&next), &NO_META, 2)
             .unwrap()
             .is_some()
     );
@@ -1096,7 +1173,9 @@ fn a_ten_ms_track_resampled_takes_a_next_track_before_it_plays() {
     let short = scratch.path().join("short.wav");
     short_wav(&short, 160);
     let (mut renderer, _) = AudioRenderer::tapped(STEREO_48K, 1).unwrap();
-    renderer.load(&short, facts(&short), 0, 1).unwrap();
+    renderer
+        .load(&short, facts(&short), &NO_META, 0, 1)
+        .unwrap();
     assert!(
         unstarted(&renderer),
         "a track loaded paused is not yet decoded"
@@ -1105,7 +1184,7 @@ fn a_ten_ms_track_resampled_takes_a_next_track_before_it_plays() {
     let next = fixture("g2.flac");
     assert!(
         renderer
-            .queue_next(&next, facts(&next), 2)
+            .queue_next(&next, facts(&next), &NO_META, 2)
             .unwrap()
             .is_some(),
         "the unstarted track has already closed its handoff"
@@ -1118,7 +1197,9 @@ fn a_decoder_waiting_for_a_next_track_lets_go_at_once_when_asked() {
     let short = scratch.path().join("short.wav");
     short_wav(&short, 1280);
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
-    renderer.load(&short, facts(&short), 0, 1).unwrap();
+    renderer
+        .load(&short, facts(&short), &NO_META, 0, 1)
+        .unwrap();
     assert!(
         unstarted(&renderer),
         "a track loaded paused is not yet decoded"
@@ -1126,7 +1207,7 @@ fn a_decoder_waiting_for_a_next_track_lets_go_at_once_when_asked() {
     let next = fixture("g2.flac");
     assert!(
         renderer
-            .queue_next(&next, facts(&next), 2)
+            .queue_next(&next, facts(&next), &NO_META, 2)
             .unwrap()
             .is_some()
     );
@@ -1135,7 +1216,9 @@ fn a_decoder_waiting_for_a_next_track_lets_go_at_once_when_asked() {
     renderer.seek(1, 0, 3).unwrap();
     renderer.unload();
     assert!(before.elapsed() < Duration::from_secs(1));
-    renderer.load(&short, facts(&short), 0, 4).unwrap();
+    renderer
+        .load(&short, facts(&short), &NO_META, 0, 4)
+        .unwrap();
     assert!(
         unstarted(&renderer),
         "a track loaded paused is not yet decoded"
@@ -1151,7 +1234,9 @@ fn a_short_last_track_paused_then_played_ends_with_nothing_after_it() {
     let short = scratch.path().join("short.wav");
     short_wav(&short, 1280);
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
-    renderer.load(&short, facts(&short), 0, 1).unwrap();
+    renderer
+        .load(&short, facts(&short), &NO_META, 0, 1)
+        .unwrap();
     assert!(
         unstarted(&renderer),
         "a track loaded paused is not yet decoded"
@@ -1170,8 +1255,13 @@ fn two_ten_ms_tracks_resampled_join_and_end_whole() {
     short_wav(&a, 160);
     short_wav(&b, 160);
     let (mut renderer, _) = AudioRenderer::tapped(STEREO_48K, 1).unwrap();
-    renderer.load(&a, facts(&a), 0, 1).unwrap();
-    assert!(renderer.queue_next(&b, facts(&b), 2).unwrap().is_some());
+    renderer.load(&a, facts(&a), &NO_META, 0, 1).unwrap();
+    assert!(
+        renderer
+            .queue_next(&b, facts(&b), &NO_META, 2)
+            .unwrap()
+            .is_some()
+    );
     renderer.play();
     let mut said = Vec::new();
     until(&mut renderer, &mut said, |said| ended(said, 2).is_some());
@@ -1186,9 +1276,20 @@ fn half_a_second_then_ten_ms_resampled_reach_the_join_and_both_end_whole() {
     short_wav(&b, 160);
     let (mut renderer, _) = AudioRenderer::tapped(STEREO_48K, 1).unwrap();
     renderer
-        .load(&fixture("a.flac"), facts(&fixture("a.flac")), 0, 1)
+        .load(
+            &fixture("a.flac"),
+            facts(&fixture("a.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
-    assert!(renderer.queue_next(&b, facts(&b), 2).unwrap().is_some());
+    assert!(
+        renderer
+            .queue_next(&b, facts(&b), &NO_META, 2)
+            .unwrap()
+            .is_some()
+    );
     renderer.play();
     let mut said = Vec::new();
     until(&mut renderer, &mut said, |said| ended(said, 2).is_some());
@@ -1204,9 +1305,20 @@ fn a_next_offered_once_the_decoder_has_read_past_a_short_joined_track_is_refused
     short_wav(&b, 160);
     let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 1).unwrap();
     renderer
-        .load(&fixture("a.flac"), facts(&fixture("a.flac")), 0, 1)
+        .load(
+            &fixture("a.flac"),
+            facts(&fixture("a.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
-    assert!(renderer.queue_next(&b, facts(&b), 2).unwrap().is_some());
+    assert!(
+        renderer
+            .queue_next(&b, facts(&b), &NO_META, 2)
+            .unwrap()
+            .is_some()
+    );
     renderer.play();
     let mut said = Vec::new();
     until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
@@ -1215,7 +1327,7 @@ fn a_next_offered_once_the_decoder_has_read_past_a_short_joined_track_is_refused
     let next = fixture("g2.flac");
     assert!(
         renderer
-            .queue_next(&next, facts(&next), 3)
+            .queue_next(&next, facts(&next), &NO_META, 3)
             .unwrap()
             .is_none()
     );
@@ -1258,7 +1370,9 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
         let (mut given, mut span) = (vec![1], 1);
         let (mut at, mut current, mut playing) = (0, span, true);
         expected.insert(current, whole(0));
-        renderer.load(path(0), facts(path(0)), 0, current).unwrap();
+        renderer
+            .load(path(0), facts(path(0)), &NO_META, 0, current)
+            .unwrap();
         // Often as the player does: the next as soon as a track is in hand.
         let offer = |renderer: &mut AudioRenderer,
                      at: usize,
@@ -1269,7 +1383,7 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
                 *span += 1;
                 let next = path(at + 1);
                 if renderer
-                    .queue_next(next, facts(next), *span)
+                    .queue_next(next, facts(next), &NO_META, *span)
                     .unwrap()
                     .is_some()
                 {
@@ -1329,7 +1443,7 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
                         given.push(current);
                         expected.insert(current, whole(at));
                         renderer
-                            .load(path(at), facts(path(at)), 0, current)
+                            .load(path(at), facts(path(at)), &NO_META, 0, current)
                             .unwrap();
                         renderer.play();
                     }
@@ -1405,7 +1519,7 @@ fn no_mix_of_short_tracks_nexts_pauses_and_seeks_leaves_a_span_without_an_end_or
             .iter()
             .filter_map(|event| match event {
                 Event::Ended { span, .. } => Some(*span),
-                Event::Began { .. } => None,
+                _ => None,
             })
             .collect();
         ends.sort_unstable();
@@ -1504,6 +1618,8 @@ impl Pipeline {
             .unwrap();
         let setup = PlayerSetup {
             server_id: identity.server_id,
+            player_id: identity.server_id,
+            device: None,
             run: identity.server_id,
             clock,
             timekeeper: Arc::new(SystemTimekeeper),
@@ -1719,7 +1835,11 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     // where the track was heard to.
     device.lost.store(true, Ordering::SeqCst);
     rig.until(|state| state.status == Status::Paused);
-    let saved = rig.server.playback_session().unwrap().position_ms;
+    let saved = rig
+        .server
+        .playback_session(rig.player.player_id())
+        .unwrap()
+        .position_ms;
     let [lost] = rig.staged().try_into().unwrap();
     let ended = lost.ended.clone().unwrap();
     assert_eq!(ended.end_reason.as_str(), "output_lost");
@@ -1808,7 +1928,13 @@ fn an_output_that_stops_taking_sound_while_playing_is_lost_where_it_stopped_and_
         (lost.heard.ms_played, ended.end_position_ms),
         (heard, heard)
     );
-    assert_eq!(rig.server.playback_session().unwrap().position_ms, heard);
+    assert_eq!(
+        rig.server
+            .playback_session(rig.player.player_id())
+            .unwrap()
+            .position_ms,
+        heard
+    );
     // It was noticed once the output had asked for nothing for the time a
     // stall takes.
     assert!(
@@ -1976,7 +2102,7 @@ fn an_output_told_to_play_is_stale_only_if_it_has_not_asked_once_since() {
     // It asks as it plays: not stale, however long it plays.
     let (mut playing, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
     playing.stale_after = Duration::from_millis(100);
-    playing.load(&track, facts(&track), 0, 1).unwrap();
+    playing.load(&track, facts(&track), &NO_META, 0, 1).unwrap();
     playing.play();
     eventually("a quarter of a second played", || {
         playing.progress().frames >= 4_000
@@ -1987,7 +2113,7 @@ fn an_output_told_to_play_is_stale_only_if_it_has_not_asked_once_since() {
     let (mut held, _, hold) = AudioRenderer::held(AS_IS, 1, 1_600).unwrap();
     held.stale_after = Duration::from_millis(100);
     held.stall_after = Duration::from_secs(600);
-    held.load(&track, facts(&track), 0, 1).unwrap();
+    held.load(&track, facts(&track), &NO_META, 0, 1).unwrap();
     held.play();
     eventually("the hold", || hold.waiting().is_some());
     held.pause();
@@ -2015,7 +2141,9 @@ fn a_stale_output_with_nothing_loaded_is_let_go_and_a_load_opens_a_fresh_one() {
     };
     eventually("the output going stale", || renderer.stale());
     let track = fixture("g1.flac");
-    renderer.load(&track, facts(&track), 0, 1).unwrap();
+    renderer
+        .load(&track, facts(&track), &NO_META, 0, 1)
+        .unwrap();
     assert_eq!(Arc::strong_count(&device), 1);
     renderer.play();
     eventually("a frame played", || renderer.progress().frames > 0);
@@ -2056,10 +2184,18 @@ fn an_output_that_stops_asking_just_before_a_resume_is_opened_afresh_and_plays_o
 fn a_next_the_output_has_run_into_cannot_be_let_go_before_the_player_has_heard_of_it() {
     let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 50).unwrap();
     renderer
-        .load(&fixture("g1.flac"), facts(&fixture("g1.flac")), 0, 1)
+        .load(
+            &fixture("g1.flac"),
+            facts(&fixture("g1.flac")),
+            &NO_META,
+            0,
+            1,
+        )
         .unwrap();
     let next = fixture("g2.flac");
-    renderer.queue_next(&next, facts(&next), 2).unwrap();
+    renderer
+        .queue_next(&next, facts(&next), &NO_META, 2)
+        .unwrap();
     renderer.play();
     // The output is on the second, and nothing it said has been drained.
     let deadline = Instant::now() + Duration::from_secs(60);

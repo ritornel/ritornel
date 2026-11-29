@@ -139,7 +139,7 @@ Two WAL-mode SQLite files cannot commit atomically together, so state lives in t
 | Library settings (policy/rule versions, metadata source ranks) | `library.db` | Must follow the library if moved to another hub |
 | `server_identity` (this server's UUIDv7 and Ed25519 key), local role record, local root paths (`root`) | `server.db` | Machine-local identity and filesystem paths |
 | Client `session` rows, `service_session` tokens | `server.db` | Local authentication and external-service credentials |
-| Persisted playback queue, outputs, `listen_staging` | `server.db` | Machine-local playback state |
+| Each player's queue, session and `listen_staging` rows, by `player_pid` | `server.db` | Machine-local playback state |
 | `command_receipt` (server-local commands), `job`, `outbox`, `server_setting` | `server.db` | Local durable work and delivery queue |
 
 `library.db` records the server ID allowed to write it (`library_meta`). Startup verifies the hub pointer and library ID on a read-only connection before opening `library.db` for writing, so a refused library is left byte-for-byte untouched—neither switching journal mode nor running migrations. Every file location is stored as a named root plus a relative path, while the root's absolute path lives only in that server's `server.db`.
@@ -160,6 +160,7 @@ Both stores open SQLite through `crates/ritornel-engine/src/sqlite.rs`:
 Migrations (`crates/ritornel-engine/src/migrate.rs`) are append-only numbered SQL files applied in order on the writer connection and recorded in `schema_migration` with each file's SHA-256 checksum.
 
 - A migration on `main` is never edited: startup refuses a database if any applied migration's checksum differs, or if the database's schema version is newer than the binary understands. Because shipped migration files are immutable, historical doc-path comments inside them stay frozen as written.
+- `0005_multi_player` (`server.db`) gave every queue entry, session and staged listen to the server's own player, whose ID is the server's. A queue or session with no `server_identity` row to give it to stops the migration with nothing changed.
 - Before applying pending migrations to a non-empty database, the server takes a pre-migration snapshot (to `--backup-dir` if configured, otherwise `<data-dir>/backups/`).
 - Every table in `library.db` carries a `rev` column (verified by test in `schema_snapshot.rs`), except `schema_migration` and the rebuildable FTS5 `search_text` table.
 
@@ -168,7 +169,7 @@ Migrations (`crates/ritornel-engine/src/migrate.rs`) are append-only numbered SQ
 Ritornel uses ordinary SQLite tables with idempotent command receipts, an outbox, and a per-transaction revision counter—not an event-sourced log.
 
 - **Library commands (`LibraryStore::write`):** Every state-changing library command carries a client-minted `Command` (`id` + SHA-256 `Fingerprint` of method name and parameters). Inside one `library.db` transaction, the writer checks `library_command`: an exact hit replays the stored result without mutating state; the same ID with a different fingerprint is rejected; a miss advances the library revision counter, stamps the new `rev` on every inserted or modified row, logs a `library_revision` audit row, and writes the `library_command` receipt. Rejected calls write no receipt.
-- **Server-local commands:** Mutations to `server.db` (such as queue edits) write their state change and `command_receipt` in one `server.db` transaction. Idempotency never spans two files. `prune_receipts` removes server-local receipts older than 30 days by the server wall clock after both stores finish startup migrations and after every 256 new receipts. After pruning, retrying the command can apply it again. Receipts for active jobs, a hub’s pending moves and the source’s retained queue snapshot survive until that work finishes. A destination keeps its latest handoff load receipt because an offline hub can return and ask whether that load arrived. The hub resolves a pending load before sending another to that destination.
+- **Server-local commands:** Mutations to `server.db` (such as queue edits) write their state change and `command_receipt` in one `server.db` transaction. Idempotency never spans two files. `prune_receipts` removes server-local receipts older than 30 days by the server wall clock after both stores finish startup migrations and after every 256 new receipts. After pruning, retrying the command can apply it again. Receipts for active jobs, a hub’s pending moves and the source’s retained queue snapshot survive until that work finishes. Each player keeps the receipt of the latest handoff loaded into it, named in `server_setting` as `handoff.load.<player>`, because an offline hub can return and ask whether that load arrived. The hub resolves a pending load before sending another to that player.
 - **Events are post-commit hints:** Change notifications emitted over WebSocket are sent only after commit. A reconnecting client compares its last seen library revision against the server's and refreshes state rather than trusting event delivery.
 
 ## Jobs and outbox

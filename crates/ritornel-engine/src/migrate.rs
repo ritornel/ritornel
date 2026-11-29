@@ -60,6 +60,11 @@ pub(crate) const SERVER: &[Migration] = &[
         name: "0004_session_permissions",
         sql: include_str!("../migrations/server/0004_session_permissions.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_multi_player",
+        sql: include_str!("../migrations/server/0005_multi_player.sql"),
+    },
 ];
 
 /// The migrations of `library.db`.
@@ -113,6 +118,11 @@ pub(crate) const LIBRARY: &[Migration] = &[
         version: 10,
         name: "0010_actor_attribution",
         sql: include_str!("../migrations/library/0010_actor_attribution.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "0011_external_players",
+        sql: include_str!("../migrations/library/0011_external_players.sql"),
     },
 ];
 

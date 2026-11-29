@@ -13,7 +13,7 @@ use ritornel_client::contract::methods::{
     PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesTracks,
 };
 use ritornel_client::contract::{
-    ContextKind, Id, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
+    ContextKind, Id, OutputMode, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
     PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
     PlaybackStatus, QueueWindow, QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams,
     TrackSummary,
@@ -96,8 +96,14 @@ fn render(state: &PlaybackState) -> String {
             ),
             None if output.sample_rate_hz == 0 => format!("{} (not opened yet)", output.name),
             None => format!(
-                "{}, shared, {} Hz, {} channels",
-                output.name, output.sample_rate_hz, output.channels
+                "{}, {}, {} Hz, {} channels",
+                output.name,
+                match output.mode {
+                    OutputMode::Shared => "shared",
+                    OutputMode::Direct => "direct",
+                },
+                output.sample_rate_hz,
+                output.channels
             ),
         },
     ));

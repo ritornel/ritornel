@@ -155,13 +155,13 @@ pub use pages::{
 };
 pub use permissions::{Permission, PermissionSet, TokenRole};
 pub use playback::{
-    ContextKind, CopyInUse, MediaTarget, OutputInfo, OutputMode, OutputProblem, PlayContext,
-    PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent, PlaybackGetParams,
-    PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
-    QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
-    QueueRemoveParams, QueueWindow, QueueWindowParams, Repeat, SkipDirection, SourceTracks,
-    SourcesTracksParams, TrackSummary,
+    ContextKind, CopyInUse, MediaTarget, OutputInfo, OutputMode, OutputProblem,
+    OutputProblemReason, PlayContext, PlaySource, PlaybackChanged, PlaybackCommandParams,
+    PlaybackEvent, PlaybackGetParams, PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams,
+    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent,
+    QueueAddParams, QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
+    QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Repeat, SkipDirection,
+    SourceTracks, SourcesTracksParams, TrackSummary,
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
@@ -169,7 +169,7 @@ pub use server::{
     AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason,
     BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams, Dismissed, FreeDisk,
     HelloParams, LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM,
-    NoParams, PlayerInfo, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor,
+    NoParams, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor,
     RecordProblem, RecordProblemKind, RecordStatus, ServerInfo, ServerLogs, ServerLogsParams,
     ServerRole, ServerStatus, ServersList, Versions, WatchState, WatchStatus, WatchedFolder,
     WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
@@ -187,7 +187,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// one contract. A server refuses a client whose number is not its own,
 /// and a satellite refuses a hub of another ("Session and frames" in
 /// docs/internals/contract.md).
-pub const CONTRACT_VERSION: u32 = 9;
+pub const CONTRACT_VERSION: u32 = 10;
 
 /// The capability flags a server may list in its descriptor.
 pub mod capability {

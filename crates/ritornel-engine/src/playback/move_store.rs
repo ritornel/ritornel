@@ -141,20 +141,27 @@ impl ServerStore {
         })
     }
 
-    pub(super) fn forget_take(&self, take: Command) -> Result<(), Error> {
+    pub(super) fn forget_take(&self, player: Id, take: Command) -> Result<(), Error> {
         self.transact(move |tx, _, _| {
             tx.execute(
                 "DELETE FROM server_setting WHERE key=?1",
-                [format!("handoff.take.{}", take.id)],
+                [take_key(player, take.id)],
             )?;
             Ok(())
         })
+    }
+
+    /// The player went on by itself: a deferred release of what was taken
+    /// from it must leave that playback alone.
+    pub(super) fn forget_takes(&self, player: Id) -> Result<(), Error> {
+        self.transact(move |tx, _, _| forget_takes(tx, player))
     }
 
     /// Only the current take retains its queue snapshot. Older take receipts
     /// still identify retries after that queue has changed or been released.
     pub(super) fn taken(
         &self,
+        player: Id,
         command: Command,
     ) -> Result<Option<ritornel_contract::HandoffResult>, Error> {
         use rusqlite::OptionalExtension;
@@ -162,7 +169,7 @@ impl ServerStore {
             let saved: Option<String> = db
                 .query_row(
                     "SELECT value_json FROM server_setting WHERE key=?1",
-                    [format!("handoff.take.{}", command.id)],
+                    [take_key(player, command.id)],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -173,8 +180,28 @@ impl ServerStore {
     }
 }
 
+/// Where the snapshot of the queue `take` took from `player` is kept.
+fn take_key(player: Id, take: Id) -> String {
+    format!("handoff.take.{player}.{take}")
+}
+
+/// Where the last move loaded into `player` is named, which keeps its
+/// receipt from expiring.
+fn load_key(player: Id) -> String {
+    format!("handoff.load.{player}")
+}
+
+fn forget_takes(tx: &rusqlite::Transaction<'_>, player: Id) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM server_setting WHERE key GLOB 'handoff.take.' || ?1 || '.*'",
+        [player.to_string()],
+    )?;
+    Ok(())
+}
+
 pub(super) fn record_player_receipt(
     tx: &rusqlite::Transaction<'_>,
+    player: Id,
     command: &Command,
     method: &str,
     result: &str,
@@ -188,15 +215,18 @@ pub(super) fn record_player_receipt(
         || method.starts_with("queue.")
         || method == "link.handoff.load"
     {
+        forget_takes(tx, player)?;
+    }
+    if method == "link.handoff.load" {
         tx.execute(
-            "DELETE FROM server_setting WHERE key GLOB 'handoff.take.*'",
-            [],
+            "INSERT OR REPLACE INTO server_setting(key,value_json) VALUES(?1,?2)",
+            (load_key(player), serde_json::to_string(&command.id)?),
         )?;
     }
     if takes {
         tx.execute(
             "INSERT INTO server_setting(key,value_json) VALUES(?1,?2)",
-            (format!("handoff.take.{}", command.id), result),
+            (take_key(player, command.id), result),
         )?;
     }
     record_receipt(

@@ -414,6 +414,15 @@ fn stored_run(connection: &Connection, run: Id) -> Result<Option<StoredRun>, Err
         .map_err(Error::from)
 }
 
+/// How a stream was played, as `stream_device` writes it. UPnP is no word
+/// of Spotify's, and that table takes only those.
+fn stream_via(via: PlayedVia) -> &'static str {
+    match via {
+        PlayedVia::Upnp => PlayedVia::Other.as_str(),
+        via => via.as_str(),
+    }
+}
+
 /// Stores a run's streams that are not stored yet, and records the run, the
 /// streams it held and that it is in force, in one write. A run applied
 /// before is not applied again. It derives no play: its caller does.
@@ -586,7 +595,7 @@ fn apply_in(
             observation,
             stream.record.platform.map(Platform::as_str),
             stream.record.device_kind.map(DeviceKind::as_str),
-            stream.record.via.map(PlayedVia::as_str),
+            stream.record.via.map(stream_via),
             row,
             write.rev(),
         ])?;

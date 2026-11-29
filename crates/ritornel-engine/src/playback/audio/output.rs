@@ -1027,7 +1027,7 @@ mod tests {
                 Event::Ended {
                     span, frames, end, ..
                 } => Some((*span, *frames, end.clone())),
-                Event::Began { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -1559,6 +1559,7 @@ mod tests {
             for event in rig.said() {
                 let (span, at) = match event {
                     Event::Began { span, at } | Event::Ended { span, at, .. } => (span, at),
+                    remote => panic!("seed {seed}: an output says {remote:?}"),
                 };
                 assert!(at >= last, "seed {seed}: time went back at {event:?}");
                 last = at;
@@ -1579,6 +1580,7 @@ mod tests {
                         }
                         assert_eq!(frames > 0, *began, "seed {seed}: span {span}");
                     }
+                    _ => {}
                 }
             }
             // Every span that reached the callback ended, but none let go
