@@ -209,6 +209,7 @@ fn attention_state(reason: &str) -> &'static str {
         "connect" => "Time to connect it",
         "root_unbound" => "Folder not found",
         "replay_gain_unread" => "Waiting for the library",
+        "log_too_long" => "Play log is too long",
         "sync_failed" => "Last sync failed",
         "sync_failed_in_part" => "Some files failed",
         "sync_cut_off" => "Last sync was cut off",
@@ -258,6 +259,10 @@ pub(crate) fn attention(reason: &str, level: SyncDeviceAttentionLevel) -> (Strin
             "The folder isn’t where it was.",
             "Choose it again, and Ritornel knows it by what it left there.",
         ),
+        "log_too_long" => (
+            "Its play log is too long to read.",
+            "A sync would lose the plays in it, so none can start. Move the log off the device and connect it again, or turn off Read plays under Plays.",
+        ),
         "replay_gain_unread" => (
             "The library’s volume levels are still being read.",
             "They’re part of every file’s tags. What a sync would do is worked out once they’re read, which needs nothing from you.",
@@ -305,9 +310,8 @@ pub(crate) fn attention(reason: &str, level: SyncDeviceAttentionLevel) -> (Strin
 pub(crate) fn reason_status(reason: &str, level: SyncDeviceAttentionLevel) -> Status {
     match reason {
         "does_not_fit" | "conflict" | "many_changes" | "record_behind" | "storage_changed"
-        | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "replay_gain_unread" => {
-            Status::Need
-        }
+        | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "replay_gain_unread"
+        | "log_too_long" => Status::Need,
         "sync_failed"
         | "sync_failed_in_part"
         | "sync_cut_off"
@@ -905,25 +909,49 @@ pub(crate) fn refused_for(error: &Error) -> Option<&str> {
     }
 }
 
+/// What is said of a refusal, by the word it carries.
+pub(crate) fn refused(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "busy" => "It’s busy. Try again in a moment.",
+        "not_attached" => "It isn’t connected.",
+        "not_read" => "It hasn’t been read yet. Try again in a moment.",
+        "ignored" => "It’s ignored.",
+        "folder_taken" => "Another device already uses that folder.",
+        "eject_failed" => "It couldn’t be ejected, and isn’t safe to unplug.",
+        "disk_unknown" => {
+            "It wasn’t ejected. What else is on its disk can’t be told, and would go with it."
+        }
+        "attached_again" => {
+            "It wasn’t ejected. It may have been connected again since. Press Eject again."
+        }
+        "log_too_long" => {
+            "Its play log is too long to read. Move it off the device, or turn off Read plays."
+        }
+        "signature" => "The file changed since it was shown.",
+        "replay_gain_unread" => "The library’s volume levels are still being read.",
+        "hub_unreachable" => "The hub doesn’t answer.",
+        "no_devices" => "This server syncs no devices.",
+        _ => return None,
+    })
+}
+
 /// Why something asked of a device was not done.
 pub(crate) fn refusal(error: &Error) -> String {
-    let said = match refused_for(error) {
-        Some("busy") => "It’s busy. Try again in a moment.",
-        Some("not_attached") => "It isn’t connected.",
-        Some("not_read") => "It hasn’t been read yet. Try again in a moment.",
-        Some("ignored") => "It’s ignored.",
-        Some("folder_taken") => "Another device already uses that folder.",
-        Some("eject_failed") => "It couldn’t be ejected, and isn’t safe to unplug.",
-        Some("signature") => "The file changed since it was shown.",
-        Some("replay_gain_unread") => "The library’s volume levels are still being read.",
-        Some("hub_unreachable") => "The hub doesn’t answer.",
-        Some("no_devices") => "This server syncs no devices.",
-        _ => match error {
-            Error::Call(rpc) => return capital_stop(&rpc.message),
-            other => return capital_stop(&other.to_string()),
-        },
-    };
-    said.to_owned()
+    match (refused_for(error).and_then(refused), error) {
+        (Some(said), _) => said.to_owned(),
+        (None, Error::Call(rpc)) => capital_stop(&rpc.message),
+        (None, other) => capital_stop(&other.to_string()),
+    }
+}
+
+/// Why a device was not ejected. It goes with everything on its disk, so
+/// what is busy may be another.
+pub(crate) fn eject_refusal(error: &Error) -> String {
+    if refused_for(error) == Some("busy") {
+        return "It wasn’t ejected. It’s busy, or another device on its disk is. Try again in a moment."
+            .to_owned();
+    }
+    refusal(error)
 }
 
 /// The server's words as a sentence.

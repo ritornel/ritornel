@@ -799,12 +799,16 @@ impl DevicesPage {
             };
             boxes.extend(boxed.map(|boxed| boxed.debug_selector(move || selector.clone())));
         }
-        // A player that logs nothing says so even where it is ignored, or
-        // was read before the server said it of itself.
-        let logging_off = detail.probe.as_ref().is_some_and(|probe| {
-            probe.logging == SyncDeviceLogging::Off
-                || probe.notes.iter().any(|note| note == "logging_off")
-        });
+        // A player that logs nothing says so even where it is ignored, as
+        // long as its plays are wanted.
+        let wanted = devices
+            .settings()
+            .is_some_and(|settings| settings.read_plays);
+        let logging_off = wanted
+            && detail.probe.as_ref().is_some_and(|probe| {
+                probe.logging == SyncDeviceLogging::Off
+                    || probe.notes.iter().any(|note| note == "logging_off")
+            });
         let said_so = detail
             .device
             .attention
@@ -893,6 +897,14 @@ impl DevicesPage {
                     |page, _, _, cx| {
                         page.devices
                             .update(cx, |devices, cx| devices.show(View::Music, cx));
+                    },
+                )),
+            ),
+            "log_too_long" if open.view() != View::Plays => Some(
+                Button::new(id.clone(), "Open Plays", Role::Secondary).on_click(cx.listener(
+                    |page, _, _, cx| {
+                        page.devices
+                            .update(cx, |devices, cx| devices.show(View::Plays, cx));
                     },
                 )),
             ),

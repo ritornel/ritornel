@@ -1618,6 +1618,13 @@ fn a_folder_has_no_plays_and_no_eject_and_a_player_that_logs_nothing_says_so_in_
             .collect::<Vec<_>>()
     });
     assert!(tint.is_some_and(|tint| quads.contains(&tint)), "in red");
+    // With its plays not wanted, none are lost.
+    on_player
+        .fake
+        .change(1, |device| device.settings.read_plays = false);
+    on_player.heard(1, &[SyncDeviceChange::Settings], None);
+    on_player.settle();
+    assert!(!on_player.drawn("attention-logging_off"));
 }
 
 #[gpui::test]
@@ -1877,16 +1884,23 @@ fn a_device_is_forgotten_only_once_that_is_agreed_to(cx: &mut TestAppContext) {
     assert!(open.fake.asked("devices.forget").is_empty());
     page.update(open.cx, DevicesPage::ask_to_forget);
     open.settle();
-    open.fake.hold("devices.forget", true);
+    open.act(|devices, cx| devices.rename("Pocket", cx));
+    assert!(open.look(|devices| devices.keeps_changes(id(1))));
+    // The server answers, and the device is gone from then.
+    open.fake.hold_answered("devices.forget", true);
     open.click("forget-do");
+    open.until(|fake| fake.holding() == 1);
     open.fake
         .there()
         .devices
         .retain(|device| device.device.device_id != id(1));
-    open.fake.hold("devices.forget", false);
+    open.fake.hold_answered("devices.forget", false);
     open.settle();
+    assert_eq!(open.said().as_deref(), Some("First is forgotten"));
     assert_eq!(open.fake.last("devices.forget")["deviceId"], json!(id(1)));
     assert_eq!(open.chosen(), Some(id(2)));
+    // What was being changed of it goes with it.
+    assert!(!open.look(|devices| devices.keeps_changes(id(1))));
 }
 
 #[gpui::test]
@@ -2229,6 +2243,7 @@ fn what_failed_can_be_looked_through_with_no_plan_to_show(cx: &mut TestAppContex
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
     assert!(open.drawn("no-plan") && open.drawn("filter-Failed"));
+    assert!(!open.drawn("device-group"), "there is nothing to group");
     assert!(!open.drawn("filter-Add") && !open.drawn("skip-retags"));
     open.click("way-out-sync_cut_off");
     assert!(open.drawn("row-error"));
@@ -2483,6 +2498,72 @@ fn a_reminder_set_to_other_days_is_among_those_offered() {
     assert_eq!(super::plays::reminders(Some(7)).len(), offered.len() - 1);
 }
 
+#[gpui::test]
+fn a_play_log_that_is_too_long_keeps_a_sync_from_starting_and_says_the_ways_out(
+    cx: &mut TestAppContext,
+) {
+    let mut device = player(1, "Player");
+    asks(
+        &mut device,
+        SyncDeviceAttentionLevel::NeedsYou,
+        &["log_too_long"],
+    );
+    if let Some(plan) = &mut device.plan {
+        plan.needs_you.clone_from(&device.device.attention.reasons);
+    }
+    let fake = Fake::with(vec![device]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.click("device-main");
+    assert!(open.fake.asked("devices.sync").is_empty());
+    open.click("way-out-log_too_long");
+    assert!(open.drawn("read-plays") && !open.drawn("way-out-log_too_long"));
+    open.click("read-plays");
+    assert_eq!(open.fake.last("devices.set")["readPlays"], json!(false));
+    open.fake.change(1, |device| {
+        device.settings.read_plays = false;
+        asks(device, SyncDeviceAttentionLevel::None, &[]);
+        if let Some(plan) = &mut device.plan {
+            plan.needs_you.clear();
+        }
+    });
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    open.click("device-main");
+    assert_eq!(open.fake.asked("devices.sync").len(), 1);
+
+    // One that came to be so as it was asked for is refused with it.
+    open.fake.refuse(
+        "devices.sync",
+        Some(refusal(ErrorCode::Unavailable, "log_too_long")),
+    );
+    open.click("device-main");
+    assert!(
+        open.said()
+            .is_some_and(|said| said.starts_with("Its play log is too long"))
+    );
+}
+
+#[gpui::test]
+fn an_eject_that_is_refused_says_what_else_it_would_have_taken(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    for (code, reason, said) in [
+        (ErrorCode::Conflict, "busy", "another device on its disk"),
+        (ErrorCode::Unavailable, "disk_unknown", "can’t be told"),
+        (ErrorCode::Conflict, "attached_again", "Press Eject again"),
+    ] {
+        open.fake
+            .refuse("devices.eject", Some(refusal(code, reason)));
+        open.click("device-eject");
+        assert!(
+            open.said().is_some_and(|now| now.contains(said)),
+            "{reason}"
+        );
+    }
+}
+
 // --------------------------------------------------------- pure decisions
 
 #[test]
@@ -2643,6 +2724,7 @@ fn every_word_of_the_contract_has_text_of_its_own_and_one_that_is_new_still_says
         "connect",
         "root_unbound",
         "replay_gain_unread",
+        "log_too_long",
     ];
     let wrong = [
         "sync_failed",
@@ -2718,19 +2800,29 @@ fn every_word_listed_in_the_contracts_guide_is_one_this_client_has() {
             .skip(1)
             .step_by(2)
             .collect();
-        let of_errors = cells.next().unwrap_or_default().contains("error.code");
+        let places = cells.next().unwrap_or_default();
         for word in words {
             found += 1;
-            if of_errors {
+            let mut known = false;
+            if places.contains("error.code") {
+                known = true;
                 assert_ne!(words::error(word), words::error("a_new_code"), "{word}");
-            } else {
+            }
+            // A call that is refused with it.
+            if places.contains("devices.") {
+                known = true;
+                assert!(words::refused(word).is_some(), "{word}");
+            }
+            if places.contains("attention") {
+                known = true;
                 let level = SyncDeviceAttentionLevel::Failed;
                 let unknown = words::attention("a_new_word", level).0;
                 assert_ne!(words::attention(word, level).0, unknown, "{word}");
             }
+            assert!(known, "{word} is said somewhere this client looks");
         }
     }
-    assert!(found >= 31, "{found} words");
+    assert!(found >= 35, "{found} words");
 }
 
 #[test]

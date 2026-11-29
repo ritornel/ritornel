@@ -185,8 +185,10 @@ impl DevicesPage {
                     },
                 ))
             }));
+        // There is nothing to group where no plan or run is listed.
         let grouped = matches!(open.shown, Shown::All | Shown::Kind(_))
-            && open.shown != Shown::Kind(SyncDeviceActionKind::Conflict);
+            && open.shown != Shown::Kind(SyncDeviceActionKind::Conflict)
+            && open.whose().is_some();
         let by = open.group_by;
         let groups = grouped.then(|| {
             controls::pop_up(
@@ -216,6 +218,7 @@ impl DevicesPage {
                     );
                 }),
             )
+            .debug_selector(|| "device-group".into())
         });
         view = view.child(
             div()

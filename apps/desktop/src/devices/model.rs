@@ -444,10 +444,11 @@ pub(crate) fn may_sync(detail: &SyncDeviceDetail) -> bool {
     detail.device.connection.attached
         && detail.device.connection.problem.is_none()
         && detail.device.activity == SyncDeviceActivity::Idle
-        && detail
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.basis == SyncDeviceBasis::Live)
+        && detail.plan.as_ref().is_some_and(|plan| {
+            plan.basis == SyncDeviceBasis::Live
+                    // Refused until the log is moved, or is not read.
+                    && plan.needs_you.iter().all(|one| one.reason != "log_too_long")
+        })
 }
 
 /// Whether what is wanted does not fit, and the person is asked before only
@@ -666,6 +667,12 @@ impl Devices {
                     || open.formats_reading()
             })
             || self.changing()
+    }
+
+    /// Whether changes of a device's settings are kept.
+    #[cfg(test)]
+    pub(crate) fn keeps_changes(&self, id: Id) -> bool {
+        self.sets.contains_key(&id)
     }
 
     /// Whether a change of settings is yet to be answered.
@@ -944,6 +951,9 @@ impl Devices {
                 }
             }
         }
+        // What was being changed of one that is gone goes with it.
+        self.sets
+            .retain(|id, _| list.iter().any(|device| device.device_id == *id));
         let chosen = self.open.as_ref().map(|open| open.id);
         let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == *id));
         let first = in_order(&list).first().map(|device| device.device_id);
@@ -1473,7 +1483,10 @@ impl Devices {
     }
 
     fn say_failed(&self, error: &Error, cx: &mut Context<Self>) {
-        let text = words::refusal(error);
+        self.say_wrong(words::refusal(error), cx);
+    }
+
+    fn say_wrong(&self, text: String, cx: &mut Context<Self>) {
         self.notices
             .update(cx, |notices, cx| notices.say_status(Status::Fail, text, cx));
     }
@@ -1607,7 +1620,7 @@ impl Devices {
                 devices.doing.remove(&id);
                 match answer {
                     Ok(_) => devices.say(format!("{name} is safe to unplug"), cx),
-                    Err(error) => devices.say_failed(&error, cx),
+                    Err(error) => devices.say_wrong(words::eject_refusal(&error), cx),
                 }
                 devices.read_after(id, cx);
             },
