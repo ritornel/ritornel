@@ -84,6 +84,14 @@ pub(crate) use system::{
     watch_signals, watch_volumes,
 };
 
+#[cfg(target_os = "macos")]
+pub(crate) use mac_volumes::is_hidden_removable;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_hidden_removable(_: &std::path::Path) -> bool {
+    false
+}
+
 /// The computer's name, as the person who set it up named it: what a server
 /// is called by default. `None` when it cannot be read.
 pub(crate) fn computer_name() -> Option<String> {

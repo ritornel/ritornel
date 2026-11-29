@@ -45,7 +45,8 @@ pub(crate) use run::{JOB, RunParams, cancelled_unclaimed, run_of, start_job, sta
 
 /// The volumes of the machine a server runs on.
 pub trait VolumeHost: fmt::Debug + Send + Sync {
-    /// Every mounted volume that can be taken away.
+    /// Mounted removable volumes available for discovery and sync. macOS
+    /// omits Finder-hidden volumes, including backup mounts.
     fn volumes(&self) -> Vec<Volume>;
 
     /// Ejects one, and returns once it is safe to unplug.

@@ -14,7 +14,8 @@ use super::plist::{Value, parse};
 /// Where the system mounts them.
 const MOUNTS: &str = "/Volumes";
 
-// Darwin's <sys/mount.h>. rustix exposes statfs.f_flags as a raw integer.
+/// Darwin's `<sys/mount.h>` flag for a mount that Finder hides, such as a
+/// Time Machine volume. rustix exposes `statfs.f_flags` as a raw integer.
 const MNT_DONTBROWSE: u32 = 0x0010_0000;
 
 /// What is on internal disks whose media stays in them, which is described
@@ -35,7 +36,8 @@ fn plist(program: &str, args: &[&str]) -> Option<Value> {
     parse(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Every mounted volume that can be taken away.
+/// Removable volumes available for discovery and sync. Skip Finder-hidden
+/// mounts before asking `diskutil info` so backup disks stay out of both.
 pub(crate) fn volumes() -> Vec<Volume> {
     let Some(list) = plist("/usr/sbin/diskutil", &["list", "-plist"]) else {
         return Vec::new();
@@ -78,6 +80,30 @@ pub(crate) fn volumes() -> Vec<Volume> {
 
 fn browsable(flags: u32) -> bool {
     flags & MNT_DONTBROWSE == 0
+}
+
+/// Whether the folder is on a removable volume omitted from discovery.
+pub(crate) fn is_hidden_removable(path: &Path) -> bool {
+    rustix::fs::statfs(path).is_ok_and(|fs| {
+        hidden_removable(&fs, |mount| {
+            plist("/usr/sbin/diskutil", &["info", "-plist", mount])
+        })
+    })
+}
+
+fn hidden_removable(fs: &rustix::fs::StatFs, info: impl FnOnce(&str) -> Option<Value>) -> bool {
+    if browsable(fs.f_flags) {
+        return false;
+    }
+    // diskutil accepts the mount point, even when the chosen folder is below it.
+    let bytes = fs.f_mntonname.map(i8::cast_unsigned);
+    let Some(mount) = std::ffi::CStr::from_bytes_until_nul(&bytes)
+        .ok()
+        .and_then(|s| s.to_str().ok())
+    else {
+        return false;
+    };
+    info(mount).is_some_and(|info| described(&info, Path::new(mount)).is_some())
 }
 
 fn internal(device: &str, mount: &Path) -> bool {
@@ -267,6 +293,37 @@ mod tests {
         assert!(browsable(1)); // read-only
         assert!(!browsable(MNT_DONTBROWSE));
         assert!(!browsable(MNT_DONTBROWSE | 1));
+    }
+
+    #[test]
+    fn only_hidden_removable_volumes_are_refused_as_folders() {
+        let mut fs = rustix::fs::statfs("/").unwrap();
+        fs.f_flags = 0x1020_1218; // browsable FAT player
+        assert!(!hidden_removable(&fs, |_| panic!(
+            "queried a browsable mount"
+        )));
+
+        fs.f_flags = 0x0490_9218; // nobrowse Time Machine volume
+        for (fields, refused) in [
+            ("<key>Internal</key><false/>", true),
+            (
+                "<key>Internal</key><true/><key>RemovableMedia</key><true/>",
+                true,
+            ),
+            ("<key>Internal</key><true/>", false), // internal APFS Data volume
+            (
+                "<key>Internal</key><false/><key>BusProtocol</key><string>Disk Image</string>",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                hidden_removable(&fs, |mount| {
+                    assert_eq!(mount, "/");
+                    Some(read(&format!("<dict>{fields}</dict>")))
+                }),
+                refused
+            );
+        }
     }
 
     #[test]
