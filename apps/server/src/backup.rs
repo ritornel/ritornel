@@ -1892,7 +1892,7 @@ mod tests {
             marker.lines().next().unwrap(),
             plain_path(&resolved(original.root())).to_string_lossy()
         );
-        assert!(crate::platform::path_is_private(&place.join(OWNER_FILE)));
+        crate::platform::assert_private_mode(&place.join(OWNER_FILE));
 
         // `cp -R`: the same settings, and so the same backup folder, and
         // the same server and library.
@@ -2340,12 +2340,9 @@ mod tests {
         let place = elsewhere(&scratch);
         std::fs::write(dir.config_toml(), "log_level = \"warn\"\n").unwrap();
         let taken = backup(&dir, &place, About::default()).unwrap();
-        assert!(crate::platform::path_is_private(&taken.path));
+        crate::platform::assert_private_mode(&taken.path);
         for name in ["server.db", "config.toml", "backup.json", "README.txt"] {
-            assert!(
-                crate::platform::path_is_private(&taken.path.join(name)),
-                "{name}"
-            );
+            crate::platform::assert_private_mode(&taken.path.join(name));
         }
     }
 

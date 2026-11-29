@@ -67,10 +67,10 @@ use other_unix as system;
 #[cfg(feature = "media-session")]
 pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER};
 pub(crate) use system::{
-    close_to_others, create_new_private_dir, create_owner_only, create_private_dir,
-    create_private_file, disk_space, install_service, is_private, lock_shareable, no_hard_links,
-    plain_path, rename_dir, rename_new_file, run_service, service_status, stay_awake, sync_dir,
-    take_lock, uninstall_service, wait, watch_signals,
+    check_secret, check_secret_files, close_to_others, create_new_private_dir, create_owner_only,
+    create_private_dir, create_private_file, disk_space, install_service, lock_shareable,
+    no_hard_links, plain_path, rename_dir, rename_new_file, run_service, service_status,
+    stay_awake, sync_dir, take_lock, uninstall_service, wait, watch_signals,
 };
 
 /// The computer's name, as the person who set it up named it: what a server
@@ -135,7 +135,7 @@ impl Drop for Awake {
     }
 }
 #[cfg(test)]
-pub(crate) use system::{open_to_others, path_is_private};
+pub(crate) use system::{assert_private_mode, set_shared_mode};
 
 /// Any other Unix: what every Unix shares, and nothing of its own.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]

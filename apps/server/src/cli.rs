@@ -5,6 +5,7 @@
 //!                       [--log-level <level>] [--output <output>]
 //!                       [--backup-dir <dir>] [--name <name>]
 //!                       [--cache-size <size>] [--volume-curve <curve>]
+//! ritornel-server credential rotate [--data-dir <dir>]
 //! ritornel-server service install [--data-dir <dir>]
 //! ritornel-server service uninstall | status
 //! ritornel-server outbox list | export [--quarantined] [--data-dir <dir>] [--json]
@@ -33,6 +34,7 @@ Usage:
                         [--log-level <level>] [--output <output>]
                         [--backup-dir <dir>] [--name <name>]
                         [--cache-size <size>] [--volume-curve <curve>]
+  ritornel-server credential rotate [--data-dir <dir>]
   ritornel-server service install [--data-dir <dir>]
   ritornel-server service uninstall | status
   ritornel-server outbox list [--quarantined] [--data-dir <dir>] [--json]
@@ -43,6 +45,8 @@ Usage:
 Commands:
   serve              Run until asked to stop: by SIGINT or SIGTERM, or
                      with --owned by the end of standard input
+  credential rotate  Replace the local owner credential while the server is
+                     stopped
   service install    Run serve on the data directory in the background,
                      now and at each login, as a launchd user agent on
                      macOS, a systemd user unit on Linux, or a task at
@@ -108,7 +112,8 @@ Environment:
   RITORNEL_DATA_DIR     The data directory, when --data-dir is not given.
                         With neither it is
                         ~/Library/Application Support/Ritornel on macOS,
-                        and $XDG_DATA_HOME/ritornel elsewhere, which is
+                        %LOCALAPPDATA%\\Ritornel on Windows, and otherwise
+                        $XDG_DATA_HOME/ritornel, which is
                         ~/.local/share/ritornel unless you moved it
   RITORNEL_LISTEN       The listen address, when --listen is not given
   RITORNEL_LOG_LEVEL    The log level, when --log-level is not given
@@ -142,12 +147,22 @@ struct Cli {
 #[derive(Debug, PartialEq, Subcommand)]
 enum Command {
     Serve(ServeArgs),
+    #[command(subcommand)]
+    Credential(CredentialCommand),
     Service(crate::service::ServiceArgs),
     Outbox(crate::outbox::OutboxArgs),
     /// Developer-only, and not in the help: fills a library with an
     /// invented one. See `crate::invent`.
     #[command(hide = true)]
     Invent(crate::invent::InventArgs),
+}
+
+#[derive(Debug, PartialEq, Subcommand)]
+enum CredentialCommand {
+    Rotate {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 /// The arguments of `ritornel-server serve`.
@@ -203,7 +218,7 @@ fn usage(error: &clap::Error) -> Error {
             "unknown argument; try `ritornel-server --help`"
         }
         ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-            "expected `ritornel-server serve`, `service`, or `outbox`; try `ritornel-server --help`"
+            "expected `ritornel-server serve`, `credential`, `service`, or `outbox`; try `ritornel-server --help`"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation
             if option.starts_with("--data-dir") =>
@@ -279,6 +294,9 @@ fn try_run(
         Ok(Cli {
             command: Command::Serve(args),
         }) => serve::serve(&args, env, out),
+        Ok(Cli {
+            command: Command::Credential(CredentialCommand::Rotate { data_dir }),
+        }) => crate::credential::rotate(data_dir.as_deref(), env, out),
         Ok(Cli {
             command: Command::Service(args),
         }) => crate::service::run(&args, env, out),
@@ -392,12 +410,32 @@ mod tests {
         ] {
             assert_eq!(parse(args(line)).unwrap().command, expected, "{line:?}");
         }
+        assert_eq!(
+            parse(args(&["credential", "rotate"])).unwrap().command,
+            Command::Credential(CredentialCommand::Rotate { data_dir: None })
+        );
+        assert_eq!(
+            parse(args(&[
+                "credential",
+                "rotate",
+                "--data-dir",
+                "/srv/ritornel"
+            ]))
+            .unwrap()
+            .command,
+            Command::Credential(CredentialCommand::Rotate {
+                data_dir: Some(PathBuf::from("/srv/ritornel")),
+            })
+        );
     }
 
     #[test]
     fn a_wrong_command_line_is_refused_with_the_usage_exit_code() {
         for line in [
             &[][..],
+            &["credential"],
+            &["credential", "rotate", "--data-dir"],
+            &["credential", "rotate", "--data-dir", ""],
             &["--owned"],
             &["--data-dir", "/srv/ritornel", "serve"],
             &["serve", "serve"],
@@ -437,7 +475,7 @@ mod tests {
             ),
             (
                 &[],
-                "expected `ritornel-server serve`, `service`, or `outbox`; try `ritornel-server --help`",
+                "expected `ritornel-server serve`, `credential`, `service`, or `outbox`; try `ritornel-server --help`",
             ),
             (&["serve", "--data-dir"], "--data-dir needs a directory"),
             (&["serve", "--data-dir", ""], "--data-dir needs a directory"),

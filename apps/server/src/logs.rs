@@ -932,20 +932,20 @@ pub(crate) mod tests {
 
     #[test]
     fn a_days_log_is_closed_to_other_users_whether_it_is_new_or_was_there() {
-        use crate::platform::{open_to_others, path_is_private as private};
+        use crate::platform::assert_private_mode;
         let scratch = Scratch::new();
         let first = scratch.path().join("server.2026-11-15.jsonl");
         let second = scratch.path().join("server.2026-11-16.jsonl");
         // As after a restore that did not keep modes.
         std::fs::write(&first, "").unwrap();
-        open_to_others(&first);
+        crate::platform::set_shared_mode(&first);
         logging(scratch.path(), Level::INFO, |clock| {
             info!("before midnight");
             clock.0.store(T0 + DAY, Ordering::SeqCst);
             info!("the next day");
         });
-        assert!(private(&first));
-        assert!(private(&second));
+        assert_private_mode(&first);
+        assert_private_mode(&second);
     }
 
     #[test]
