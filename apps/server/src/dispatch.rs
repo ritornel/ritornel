@@ -151,6 +151,9 @@ impl Stores {
 /// What every session of a running server shares.
 #[derive(Debug)]
 pub(crate) struct Core {
+    discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
+    discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
+    pub(crate) stream_tokens: crate::external::StreamTokens,
     server_id: Id,
     started_at_ms: i64,
     started_at: std::time::Instant,
@@ -365,6 +368,9 @@ impl Core {
         })?;
         Ok(Self {
             fanout,
+            discovery_config: Default::default(),
+            discovery: Default::default(),
+            stream_tokens: Default::default(),
             media_tokens: MediaTokens::default(),
             covers,
             cover_pool: CoverPool::start(COVER_THREADS),
@@ -437,6 +443,26 @@ impl Core {
 
     pub(crate) fn name(&self) -> String {
         lock(&self.this).name.clone()
+    }
+
+    pub(crate) fn configure_discovery(&self, listen: crate::Listen, manual: Vec<url::Url>) {
+        *lock(&self.discovery_config) = Some((listen, manual));
+        if self.is_hub() {
+            self.start_discovery();
+        }
+    }
+    fn start_discovery(&self) {
+        let mut registry = lock(&self.discovery);
+        if let (Some((listen, manual)), Some(runtime)) =
+            (lock(&self.discovery_config).take(), self.runtime.as_ref())
+        {
+            let _runtime = runtime.enter();
+            *registry = crate::external::discovery::ExternalDiscovery::start_for_hub(
+                listen,
+                manual,
+                self.clock.clone(),
+            );
+        }
     }
 
     /// Whether this server is its library's hub, the one server that
@@ -831,6 +857,12 @@ impl Core {
     /// transport stop whatever it is waiting on, and no session opens from
     /// here on.
     pub(crate) fn close_sessions(&self) {
+        self.stream_tokens.shutdown();
+        {
+            let mut discovery = lock(&self.discovery);
+            lock(&self.discovery_config).take();
+            discovery.take();
+        }
         let mut sessions = lock(&self.sessions);
         sessions.closed = true;
         if let Some(catalogue) = self.catalogue() {
@@ -1741,6 +1773,8 @@ impl Core {
                 let mut this = lock(&self.this);
                 this.role = ServerRole::Hub;
                 self.changed(&mut this);
+                drop(this);
+                self.start_discovery();
                 written
             }
         };

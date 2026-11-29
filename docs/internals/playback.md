@@ -45,6 +45,16 @@ The output callback starts counting underruns when it renders a span's first fra
 
 The renderer collects these counters on the control thread. The server logs interval counts and totals for the open output, its sample rate, the span installed at report time, the latest underrun time on the output clock and the last scheduling gap. Stream errors include a count and the most recent sampled backend error kind and message. Reports are at least five seconds apart while the output stays open, with a final flush on close. A completed span with corrupt packets gets one warning with its span ID and skipped packet count.
 
+## External network output
+
+`UpnpRenderer` in `apps/server/src/external/renderer.rs` implements direct output for a device that fetches the original audio file. The player gives it the path, scanned file facts, metadata and span number. It issues a stream capability and builds DIDL-Lite metadata with the title, artist, album, optional cover and audio resource. A Tokio task serializes plain-HTTP SOAP commands and polls transport state once a second. The player's control thread reads progress and drains events from memory. The renderer counts one frame per millisecond played from the start of the span.
+
+The first matching `PLAYING` sample begins a span. WiiM firmware can report `STOPPED` and the previous file's end time while connecting to the hub. If the device still has not started after five seconds and the hub has received no audio request, the renderer reports `unreachable` with the hub address the device tried to reach. A mid-track load seeks once playback starts. Both initial and explicit seeks give the device 1.5 seconds to replace stale position samples.
+
+A queued track has its own live capability when the device receives `SetNextAVTransportURI`, so it can fetch the file in advance. A switch to that URI ends the old span with `End::Joined`, revokes its capability and begins the new span. The renderer discards the preceding track's position until the counter drops or reaches the first two seconds of the new track.
+
+A stop within two seconds of the known duration can drain the track. An early stop, a foreign URI or a change of input ends control and reports `taken_over`. The renderer leaves the new input playing. Pause, resume, volume and mute changes observed on the same track reach the player as remote events. The renderer tracks locally requested values through their acknowledgements, and sends only mute changes to fixed-volume outputs.
+
 ## Transcoding
 
 The engine's `transcode::Pcm` opens a master read-only and streams interleaved float samples through the same decoder, ReplayGain and resampler as playback. A profile can bake the track or album gain into the audio and cap its sample rate. `EncoderId::derivative_key` includes the audio hash, encoder family and version, adapter epoch, canonical profile and the selected ReplayGain tag values. Editing those tags can change a baked derivative’s key while the master’s audio hash stays the same.

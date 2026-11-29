@@ -306,6 +306,7 @@ async fn serve(
         opened = tokio::time::timeout_at(deadline, opened) => opened,
     };
     let Ok(Some(opened)) = opened else { return };
+    let router = router.layer(Extension(peer));
     match opened {
         Opened::Tls(session) => {
             serve_http(
@@ -408,6 +409,7 @@ async fn serve_http<S>(
 fn router(core: Arc<Core>, tickets: Arc<Tickets>) -> Router {
     Router::new()
         .route(route::DESCRIPTOR, get(descriptor))
+        .route(STREAM_ROUTE, get(stream_file))
         .route(route::HEALTH, get(health))
         .route(route::TICKET, post(ticket))
         .route(route::LINK, post(join))
@@ -495,6 +497,15 @@ async fn require_credential(
             return unauthorized();
         }
     }
+    // The stream handler checks the capability and the connection's source address.
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == STREAM_ROUTE)
+    {
+        return next.run(request).await;
+    }
     // The descriptor is public.
     if request.method() == Method::GET && request.uri().path() == route::DESCRIPTOR {
         return next.run(request).await;
@@ -579,7 +590,7 @@ fn until(response: Response, ended: watch::Receiver<()>) -> Response {
                     // Nothing is sent on it.
                     biased;
                     _ = ended.changed() => {
-                        Some((Err(axum::Error::new("the link session has ended")), None))
+                        Some((Err(axum::Error::new("access to this transfer has ended")), None))
                     }
                     chunk = chunks.next() => Some((chunk?, Some((chunks, ended)))),
                 }
@@ -877,6 +888,76 @@ async fn join(
     }
 }
 
+const STREAM_ROUTE: &str = "/v1/stream/{token}/{name}";
+
+/// The accept loop already checked the TCP peer against Listen::admits. Only the
+/// renderer may fetch audio. A companion on the same LAN may display the cover.
+async fn stream_file(
+    State(core): State<Arc<Core>>,
+    Extension(peer): Extension<SocketAddr>,
+    Path((token, name)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some((entry, mut ended)) = core.stream_tokens.lookup(&token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let serve = async {
+        if name == "cover.jpg" {
+            let Some(id) = entry.art_id else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let mut response = cover(core, id, 768).await;
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, no-store"),
+            );
+            return response;
+        }
+        if !name.starts_with("track.") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if peer.ip().to_canonical() != entry.allowed_audio_ip.to_canonical() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Ok(file) = tokio::fs::File::open(&entry.path).await else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        if !file
+            .metadata()
+            .await
+            .is_ok_and(|m| FileFacts::of(&m) == entry.facts)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, &entry.mime)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("transferMode.dlna.org", "Streaming")
+            .header("contentFeatures.dlna.org", crate::external::upnp::FEATURES);
+        let response = cache::ranged(
+            response,
+            entry.facts.size_bytes,
+            None,
+            method,
+            &headers,
+            async { Ok((file, ())) },
+        )
+        .await;
+        if response.status().is_success() {
+            entry
+                .audio_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        response
+    };
+    tokio::select! {
+        biased;
+        _ = ended.changed() => StatusCode::NOT_FOUND.into_response(),
+        response = serve => until(response, ended),
+    }
+}
+
 /// A cover: `GET /v1/art/{artId}/{size}`. From the cache if it is there,
 /// or else made on a cover thread, newest request first. A client that
 /// goes before its cover is made has it dropped from the queue.
@@ -898,6 +979,10 @@ async fn art(
     if !ART_SIZES.contains(&size) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    cover(core, art, size).await
+}
+
+async fn cover(core: Arc<Core>, art: Id, size: u32) -> Response {
     let jpeg = |bytes: Vec<u8>| {
         (
             [
