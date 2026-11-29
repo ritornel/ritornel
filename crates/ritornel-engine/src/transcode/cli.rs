@@ -284,12 +284,12 @@ fn version(family: &'static str, banner: &str) -> io::Result<EncoderId> {
 
 fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
     let mut banner = tempfile::tempfile()?;
-    let child = Command::new(family)
-        .arg("--version")
+    let mut cmd = Command::new(family);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(banner.try_clone()?)
-        .stderr(banner.try_clone()?)
-        .spawn();
+        .stderr(banner.try_clone()?);
+    let child = crate::platform::spawn_hidden(&mut cmd);
     let mut child = match child {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,

@@ -235,6 +235,17 @@ fn a_picture_too_large_to_be_a_cover_is_refused() {
         super::decode(&claims),
         Err(image::ImageError::Limits(_))
     ));
+    // A lossless WebP within the side cap but over the decoded buffer cap is
+    // refused from its header too, before the decoder allocates working pixels.
+    let mut webp = picture(1, 1, ImageFormat::WebP);
+    assert_eq!(&webp[12..16], b"VP8L");
+    let head = u32::from_le_bytes(webp[21..25].try_into().unwrap());
+    let wide = (head & !0x0fff_ffff) | 4_999 | (4_999 << 14);
+    webp[21..25].copy_from_slice(&wide.to_le_bytes());
+    assert!(matches!(
+        super::decode(&webp),
+        Err(image::ImageError::Limits(_))
+    ));
 }
 
 #[test]

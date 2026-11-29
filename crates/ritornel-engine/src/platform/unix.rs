@@ -26,6 +26,11 @@ pub(super) fn clock_ms(clock: ClockId) -> i64 {
 /// How nice a program in the background is, at least.
 const BACKGROUND_NICE: i32 = 10;
 
+/// Starts `command` with no console window of its own. Unix has none to hide.
+pub(crate) fn spawn_hidden(command: &mut Command) -> std::io::Result<Child> {
+    command.spawn()
+}
+
 /// Starts `command` at a lower priority than the programs a person is
 /// using. One whose priority cannot be lowered, or that has ended already,
 /// runs as it is.

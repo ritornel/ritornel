@@ -38,9 +38,11 @@ const QUALITY: u8 = 85;
 /// The longest side of a picture that is decoded, in pixels.
 const MAX_SIDE: u32 = 8_192;
 
-/// The most memory a picture is decoded in: 128 MiB holds one of 6,600
-/// pixels square, at three bytes a pixel.
-const MAX_DECODED_BYTES: u64 = 128 << 20;
+/// The most memory a decoded picture buffer may take: 64 MiB holds one of
+/// 4,096 pixels square with alpha, or about 4,700 without, while keeping a
+/// decoder that also holds a working buffer (such as lossless WebP) well below
+/// that ceiling times two and a half.
+const MAX_DECODED_BYTES: u64 = 64 << 20;
 
 /// Why a cover could not be served.
 #[derive(Debug)]
