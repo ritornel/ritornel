@@ -357,8 +357,9 @@ struct Loaded {
     meta: TrackMeta,
     format: Format,
     duration_ms: i64,
-    /// Where the span began.
+    /// Playhead and frame count at the start of this span or its last remote seek.
     from_ms: i64,
+    from_frame: u64,
     /// What a listen of it records, decided as it was loaded or prepared.
     listen: Started,
     /// The span's count, once it has ended.
@@ -632,7 +633,10 @@ impl Player {
             None if self.progress.span == loaded.span => self.progress.frames,
             None => 0,
         };
-        let heard = frames.saturating_mul(1000) / u64::from(loaded.rate);
+        let heard = frames
+            .saturating_sub(loaded.from_frame)
+            .saturating_mul(1000)
+            / u64::from(loaded.rate);
         let heard = i64::try_from(heard).unwrap_or(i64::MAX);
         loaded
             .from_ms
@@ -876,7 +880,7 @@ impl Player {
         };
         loaded.ended = Some(*frames);
         match end {
-            End::Joined { next } => self.joined(*next, events),
+            End::Joined { next } | End::Skipped { next } => self.joined(*next, events),
             End::Drained | End::Failed(_) => self.ran_out = Some((end.clone(), heard)),
             End::Replaced => {}
         }
@@ -890,6 +894,19 @@ impl Player {
     fn mirror(&mut self, event: &Event, events: &mut Vec<PlayerEvent>) {
         let on_device = self.loaded.is_some() && !self.output_closed;
         match *event {
+            Event::RemoteSeek {
+                span,
+                frames,
+                position_ms,
+            } => {
+                if let Some(loaded) = self.loaded.as_mut().filter(|l| l.span == span) {
+                    loaded.from_ms = i64::try_from(position_ms).unwrap_or(i64::MAX);
+                    loaded.from_frame = frames;
+                    self.seeks += 1;
+                    self.taken_at = None;
+                    self.changed(events);
+                }
+            }
             Event::RemotePaused if on_device && self.status == Status::Playing => {
                 self.recorder.paused();
                 self.status = Status::Paused;
@@ -1307,6 +1324,7 @@ impl Player {
                     self.began_unsaid |= continues.is_some();
                     self.register(span, &listen, from_ms, continues);
                     return Ok(Opened::Loaded(Box::new(Loaded {
+                        from_frame: 0,
                         span,
                         format,
                         duration_ms,
@@ -1717,6 +1735,7 @@ impl Player {
         if self.output_closed {
             self.recorder.seek_held(target);
             self.loaded = Some(Loaded {
+                from_frame: 0,
                 from_ms: target,
                 ended: Some(0),
                 ..loaded
@@ -1740,6 +1759,7 @@ impl Player {
         let continues = self.recorder.open().map(|open| open.started.listen_id);
         self.register(span, &listen, target, continues);
         self.loaded = Some(Loaded {
+            from_frame: 0,
             span,
             from_ms: target,
             ended: None,
@@ -2052,6 +2072,7 @@ impl Player {
         let continues = self.open_listen();
         self.register(span, &listen, from_ms, continues);
         self.loaded = Some(Loaded {
+            from_frame: 0,
             span,
             from_ms,
             ended: None,
@@ -2324,6 +2345,7 @@ impl Player {
                     };
                     self.register(span, &listen, 0, None);
                     opened = Some(Loaded {
+                        from_frame: 0,
                         span,
                         format,
                         duration_ms,

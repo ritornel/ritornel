@@ -112,6 +112,16 @@ A server whose data directory is not the folder's owner, or cannot tell whose it
 
 A backup restored into the data directory it was taken from, with the same backup folder setting, goes on writing to the same folder. One restored to a new path that replaces the old one takes the folder over when the new path is put on the first line of `ritornel-data-dir.txt`; `README.txt` in every backup says so.
 
+## External player discovery and streaming
+
+A hub serving the private network starts `ExternalDiscovery` in `apps/server/src/external/discovery.rs`. It browses `_linkplay._tcp.local.` over mDNS and sends SSDP searches for `MediaRenderer:1` on each private IPv4 interface. mDNS uses the advertised port, with a second probe on port 49152 if the connection fails. Each candidate supplies a UPnP description. Automatic discovery accepts WiiM and LinkPlay devices, and the registry hides multi-room slaves. A UUIDv5 derived from the normalized UDN identifies a player across renames and address changes. Subscribers receive changed snapshots, including reachability, input source and fixed-volume status. An unreachable entry remains visible for a 30-second grace period. Controls can use its last known endpoint during that window. If the address identifies another player, the registry withdraws the old binding immediately. Discovery keeps probing a resolved mDNS address until the service is removed, even if the player has expired from the list. A reachable manually configured address takes precedence over other aliases.
+
+For a renderer beyond multicast reach, add a `[[external_players]]` table to `config.toml` with a LAN `host` and optional `port` (default 49152), or a plain-HTTP description `url`. Manual entries also support renderers whose model and manufacturer names omit WiiM or LinkPlay. A satellite or a loopback-only hub does not open discovery sockets.
+
+`StreamTokens` grants access to a single track and its cover while the renderer holds the track loaded or queued. Each grant contains 32 random bytes and lives in memory. The listener compares the 64 lowercase hex digits in `/v1/stream/{token}/{name}` against live grants in constant time. Audio requests must come from the renderer's IP address. The listener checks the open file against the scan's `FileFacts` before serving GET, HEAD or a byte range, with the file's media type and DLNA streaming headers. A file that changed receives HTTP 409. A connected UDP socket selects the hub address reachable on the route to each renderer. A restored player subscribes by ID before discovery completes. If a device reports the current URI at a new address, the hub revokes its old grants and issues fresh ones pinned to the new peer.
+
+A companion app can request `cover.jpg` with the same grant from any address the listener admits. This serves the release's 768-pixel JPEG through the existing cover pipeline. Releasing a track revokes its audio and artwork together and cuts off an outstanding audio transfer. Shutdown revokes every grant.
+
 ## Transcode cache
 
 See [Transcoding](transcoding.md) for profile configuration, verification commands and download routes.

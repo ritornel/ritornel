@@ -39,14 +39,30 @@ pub(super) async fn cached(
         Codec::Flac => "audio/flac",
     };
     let etag = format!("\"{}\"", entry.file_hash);
-    let mut response = Response::builder()
+    let response = Response::builder()
         .header(header::ETAG, &etag)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCEPT_RANGES, "bytes");
+        .header(header::CONTENT_TYPE, mime);
+    let path = entry.path().to_owned();
+    ranged(response, size, Some(&etag), method, &headers, async move {
+        Ok((tokio::fs::File::open(path).await?, transfer))
+    })
+    .await
+}
+
+/// Open the file only for GET. Keep its cache pin, if any, until the last chunk.
+pub(super) async fn ranged<P: Send + 'static>(
+    response: axum::http::response::Builder,
+    size: u64,
+    etag: Option<&str>,
+    method: Method,
+    headers: &HeaderMap,
+    open: impl Future<Output = std::io::Result<(tokio::fs::File, P)>>,
+) -> Response {
+    let mut response = response.header(header::ACCEPT_RANGES, "bytes");
     let (start, len) = if let Some(raw) = headers.get(header::RANGE)
         && headers
             .get(header::IF_RANGE)
-            .is_none_or(|validator| validator.as_bytes() == etag.as_bytes())
+            .is_none_or(|validator| Some(validator.as_bytes()) == etag.map(str::as_bytes))
     {
         let range = raw.to_str().ok().and_then(|value| byte_range(value, size));
         let Some((start, end)) =
@@ -68,7 +84,7 @@ pub(super) async fn cached(
     let body = if method == Method::HEAD {
         axum::body::Body::empty()
     } else {
-        let mut file = match tokio::fs::File::open(entry.path()).await {
+        let (mut file, transfer) = match open.await {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return StatusCode::NOT_FOUND.into_response();

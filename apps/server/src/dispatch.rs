@@ -151,6 +151,10 @@ impl Stores {
 /// What every session of a running server shares.
 #[derive(Debug)]
 pub(crate) struct Core {
+    devices: tokio::sync::watch::Sender<crate::external::discovery::Devices>,
+    discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
+    discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
+    pub(crate) stream_tokens: crate::external::StreamTokens,
     server_id: Id,
     started_at_ms: i64,
     started_at: std::time::Instant,
@@ -365,6 +369,10 @@ impl Core {
         })?;
         Ok(Self {
             fanout,
+            devices: tokio::sync::watch::channel(Default::default()).0,
+            discovery_config: Default::default(),
+            discovery: Default::default(),
+            stream_tokens: Default::default(),
             media_tokens: MediaTokens::default(),
             covers,
             cover_pool: CoverPool::start(COVER_THREADS),
@@ -437,6 +445,57 @@ impl Core {
 
     pub(crate) fn name(&self) -> String {
         lock(&self.this).name.clone()
+    }
+
+    pub(crate) fn external_devices(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::external::discovery::Devices> {
+        self.devices.subscribe()
+    }
+
+    /// Construct a restored network output before its first discovery result.
+    #[allow(dead_code, reason = "used by the external player dispatch layer")]
+    pub(crate) fn external_renderer(
+        &self,
+        id: Id,
+        listener: std::net::SocketAddr,
+    ) -> Result<crate::external::renderer::UpnpRenderer, ritornel_engine::playback::RenderError>
+    {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            ritornel_engine::playback::RenderError::output(
+                ritornel_contract::OutputProblemReason::Unreachable,
+                None,
+                "the hub runtime is unavailable",
+            )
+        })?;
+        crate::external::renderer::UpnpRenderer::new(
+            runtime,
+            id,
+            self.external_devices(),
+            listener,
+            self.stream_tokens.clone(),
+            Default::default(),
+        )
+    }
+    pub(crate) fn configure_discovery(&self, listen: crate::Listen, manual: Vec<url::Url>) {
+        *lock(&self.discovery_config) = Some((listen, manual));
+        if self.is_hub() {
+            self.start_discovery();
+        }
+    }
+    fn start_discovery(&self) {
+        let mut registry = lock(&self.discovery);
+        if let (Some((listen, manual)), Some(runtime)) =
+            (lock(&self.discovery_config).take(), self.runtime.as_ref())
+        {
+            let _runtime = runtime.enter();
+            *registry = crate::external::discovery::ExternalDiscovery::start_for_hub(
+                listen,
+                manual,
+                self.clock.clone(),
+                self.devices.clone(),
+            );
+        }
     }
 
     /// Whether this server is its library's hub, the one server that
@@ -831,6 +890,12 @@ impl Core {
     /// transport stop whatever it is waiting on, and no session opens from
     /// here on.
     pub(crate) fn close_sessions(&self) {
+        self.stream_tokens.shutdown();
+        {
+            let mut discovery = lock(&self.discovery);
+            lock(&self.discovery_config).take();
+            discovery.take();
+        }
         let mut sessions = lock(&self.sessions);
         sessions.closed = true;
         if let Some(catalogue) = self.catalogue() {
@@ -1741,6 +1806,8 @@ impl Core {
                 let mut this = lock(&self.this);
                 this.role = ServerRole::Hub;
                 self.changed(&mut this);
+                drop(this);
+                self.start_discovery();
                 written
             }
         };

@@ -112,6 +112,11 @@ pub enum End {
         /// The span that plays now.
         next: u64,
     },
+    /// A device advanced to the prepared span before this track finished.
+    Skipped {
+        /// The span that plays now.
+        next: u64,
+    },
     /// Its audio ran out: its track played to its end.
     Drained,
     /// Its audio ran out early, because the file could not be read on.
@@ -147,6 +152,16 @@ pub enum Event {
         /// How.
         end: End,
     },
+    /// A control point moved the playhead during this span. Frames count only
+    /// audio heard through the old position; playback continues from position_ms.
+    RemoteSeek {
+        /// The span whose playhead moved.
+        span: u64,
+        /// Cumulative frames heard in this span before the jump.
+        frames: u64,
+        /// The new playhead in milliseconds from the start of the track.
+        position_ms: u64,
+    },
     /// The device was paused at the device.
     RemotePaused,
     /// The device was played on at the device, from where it was paused.
@@ -168,7 +183,7 @@ pub(crate) fn ran_on(said: &[Event]) -> bool {
         matches!(
             event,
             Event::Ended {
-                end: End::Joined { .. },
+                end: End::Joined { .. } | End::Skipped { .. },
                 ..
             }
         )

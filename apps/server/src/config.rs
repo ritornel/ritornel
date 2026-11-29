@@ -210,6 +210,7 @@ impl Default for TranscodeConfig {
 /// The settings a run uses, each already resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
+    pub(crate) external_players: Vec<url::Url>,
     pub(crate) transcode: TranscodeConfig,
     /// The least severe level that is logged. `info` unless set.
     pub(crate) log_level: Level,
@@ -268,6 +269,8 @@ pub(crate) struct Flags {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    external_players: Vec<ManualPlayer>,
     transcode_workers: Option<u32>,
     transcode_cache_size: Option<String>,
     transcode_profiles:
@@ -278,6 +281,57 @@ struct File {
     name: Option<String>,
     cache_size: Option<String>,
     volume_curve: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualPlayer {
+    url: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+impl ManualPlayer {
+    fn location(self) -> Result<url::Url, ConfigError> {
+        let invalid = || ConfigError::ExternalPlayer;
+        let url = match (self.url, self.host, self.port) {
+            (Some(url), None, None) => url::Url::parse(&url).map_err(|_| invalid())?,
+            (None, Some(host), port) => {
+                let host = host
+                    .parse::<IpAddr>()
+                    .map(|ip| match ip {
+                        IpAddr::V4(ip) => url::Host::Ipv4(ip),
+                        IpAddr::V6(ip) => url::Host::Ipv6(ip),
+                    })
+                    .or_else(|_| url::Host::parse(&host))
+                    .map_err(|_| invalid())?;
+                if host.to_string().is_empty() {
+                    return Err(invalid());
+                }
+                url::Url::parse(&format!(
+                    "http://{host}:{}/description.xml",
+                    port.unwrap_or(49152)
+                ))
+                .map_err(|_| invalid())?
+            }
+            _ => return Err(invalid()),
+        };
+        if url.scheme() != "http"
+            || url.host().is_none()
+            || url.password().is_some()
+            || !url.username().is_empty()
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+            || url.host().is_some_and(|host| match host {
+                url::Host::Ipv4(ip) => !Listen::private_on_port(0).admits(ip.into()),
+                url::Host::Ipv6(ip) => !Listen::private_on_port(0).admits(ip.into()),
+                url::Host::Domain(_) => false,
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(url)
+    }
 }
 
 /// Where a setting's value came from.
@@ -306,6 +360,7 @@ impl Origin {
 /// A setting the server cannot use.
 #[derive(Debug)]
 pub enum ConfigError {
+    ExternalPlayer,
     Transcode(String),
     /// `config.toml` is not TOML, or holds a key that is not a setting.
     File(toml::de::Error),
@@ -330,6 +385,7 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ExternalPlayer => f.write_str("each external_players entry needs an http URL on the LAN or a host and optional nonzero port"),
             Self::Transcode(message) => f.write_str(message),
             Self::File(error) => write!(f, "config.toml: {}", error.message()),
             Self::LogLevel(origin) => write!(
@@ -378,7 +434,8 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::File(error) => Some(error),
-            Self::Transcode(_)
+            Self::ExternalPlayer
+            | Self::Transcode(_)
             | Self::LogLevel(_)
             | Self::Listen(_)
             | Self::BackupRelative(_)
@@ -563,6 +620,11 @@ fn resolve(
         }
     }
     Ok(Settings {
+        external_players: file
+            .external_players
+            .into_iter()
+            .map(ManualPlayer::location)
+            .collect::<Result<_, _>>()?,
         transcode,
         log_level,
         listen,
@@ -1126,6 +1188,7 @@ mod tests {
         assert_eq!(
             load(root, &none, &env(&[])).unwrap(),
             Settings {
+                external_players: Vec::new(),
                 log_level: Level::INFO,
                 listen: Listen::DEFAULT,
                 backup_dir: None,
@@ -1363,5 +1426,49 @@ mod tests {
                 .unwrap_err()
                 .starts_with("config.toml:")
         );
+    }
+
+    #[test]
+    fn manual_players_accept_one_lan_location_per_entry() {
+        let read = |entry: &str| {
+            resolve(
+                Path::new("."),
+                &Flags::default(),
+                &|_| None,
+                Some(&format!("[[external_players]]\n{entry}")),
+            )
+        };
+        assert_eq!(
+            read("host='speaker.local'").unwrap().external_players[0].as_str(),
+            "http://speaker.local:49152/description.xml"
+        );
+        assert_eq!(
+            read("host='192.168.2.3'\nport=1234")
+                .unwrap()
+                .external_players[0]
+                .port(),
+            Some(1234)
+        );
+        assert_eq!(
+            read("url='http://127.0.0.1/dev.xml'")
+                .unwrap()
+                .external_players[0]
+                .path(),
+            "/dev.xml"
+        );
+        for entry in [
+            "",
+            "url='https://speaker.local/'",
+            "port=1234",
+            "host='localhost'\nport=0",
+            "url='http://localhost/'\nhost='localhost'",
+            "url='http://127.0.0.1/'\nport=1234",
+            "url='http://8.8.8.8/'",
+            "host='bad/path'",
+            "url='http://name:secret@localhost/'",
+            "host='localhost'\nports=2",
+        ] {
+            assert!(read(entry).is_err(), "{entry}");
+        }
     }
 }

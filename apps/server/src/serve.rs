@@ -74,6 +74,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
     );
 
     let jobs = Run {
+        external_players: Some(settings.external_players.clone()),
         boot_id: Some(boot_id),
         scan: test_hooks(env),
         playback: playback(args.output.as_deref(), settings.volume_curve, env),
