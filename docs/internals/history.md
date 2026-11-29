@@ -193,7 +193,7 @@ Derivation reads the streams in force (`history_streams.rs`) beside the scrobble
 | `deliveries.jsonl` | Every scrobble delivery and its outcome, enabling exact echo matching outside Ritornel. |
 | `runs.jsonl` | Every run of streams applied, with its reader, records hash, counts and ledger, so a reader outside Ritornel can tell which streams are in force. |
 | `run_streams.jsonl` | The streams each run's archive held, by run, endpoint and `source_key`. |
-| `plays.csv` | Derived plays table with current track display names for immediate spreadsheet/script use. |
+| `plays.csv` | One row per derived play. `endpoint` and `source_key` identify the primary observation. `corroborated_by` lists the other observations as space-separated `endpoint:source_key` pairs, including scrobbles paired by the echo rule above. Display names come from the play's appearance or the queued appearance of an unbound listen, with fallback to the recording for artist and title and to the primary import for missing names. |
 
 ## Decisions
 
