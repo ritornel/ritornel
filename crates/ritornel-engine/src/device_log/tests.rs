@@ -519,6 +519,62 @@ fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_
 }
 
 #[test]
+fn a_preview_takes_one_play_for_each_there_is_and_one_for_each_scrobble() {
+    let other = Id::from_bytes([0xd2; 16]);
+    let one = line(T0 - HOUR, 240_000, KITES);
+    let alike = |n: usize| one.repeat(n);
+    // The log has an endpoint of its own, as once it was read.
+    let opening = line(946_685_416_000, 1, "Music/theirs.mp3");
+    let preview = |at: &Rig, n: usize| {
+        let log = format!("{opening}{}", alike(n));
+        let read = DeviceLogRead {
+            target: at.target,
+            log: "playback.log",
+            bytes: log.as_bytes(),
+            host: at.server,
+            clock: Some(ClockPair {
+                device_ms: T0,
+                host_ms: T0,
+            }),
+            host_zone: Some("Etc/UTC"),
+        };
+        let sending = SendingTo {
+            account: at.account,
+            from_ms: 0,
+        };
+        at.library
+            .preview_device_log(&read, &RockboxDriver::default(), Some(sending))
+            .unwrap()
+            .to_scrobble
+    };
+    let rig = || {
+        let at = rig();
+        at.read(&opening);
+        at
+    };
+    let at = rig();
+    assert_eq!([preview(&at, 1), preview(&at, 2)], [1, 2]);
+    // Another log's play takes the first.
+    at.player(2, other, "another");
+    at.write_file(2, 1, KITES, T0 - DAY);
+    at.read_by(other, &alike(1), None);
+    assert_eq!([preview(&at, 1), preview(&at, 2)], [0, 1]);
+    at.read_by(other, &alike(2), None);
+    assert_eq!([preview(&at, 2), preview(&at, 3)], [0, 1]);
+    // And so it comes out.
+    at.read(&format!("{opening}{}", alike(3)));
+    assert_eq!(at.plays().len(), 3);
+    // A scrobble from elsewhere stands for one, and two for two.
+    let at = rig();
+    at.scrobbled(T0 - HOUR, "Paper Kites");
+    assert_eq!([preview(&at, 1), preview(&at, 2)], [0, 1]);
+    at.scrobbled(T0 - HOUR + 1000, "Paper Kites");
+    assert_eq!([preview(&at, 2), preview(&at, 3)], [0, 1]);
+    at.read(&format!("{opening}{}", alike(3)));
+    assert_eq!(at.plan(), 1);
+}
+
+#[test]
 fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
     // A clock set back: the file was replaced at the moment it was written.
     let at = rig();

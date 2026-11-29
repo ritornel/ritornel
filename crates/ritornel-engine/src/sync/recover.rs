@@ -6,8 +6,9 @@ use ritornel_device::{Expected, RootMarker, Signature, Token};
 /// A run the library holds, as a marker's is looked up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownRun {
-    /// Whether it ended complete.
-    pub complete: bool,
+    /// Whether it ended as a run does once its marker is written: complete, or
+    /// failed in part.
+    pub finished: bool,
     /// The marker it said it was about to write.
     pub expected_marker: Option<String>,
 }
@@ -19,8 +20,8 @@ pub enum MarkerState {
     New,
     /// It is as the library has it.
     Current,
-    /// It names a run that wrote it and crashed before that was recorded:
-    /// the run is complete.
+    /// It names a run that wrote it and crashed before that was recorded: the
+    /// run has finished.
     Finished(Token),
     /// The storage is another, or was made anew: the epoch has ended, and
     /// everything is added again.
@@ -110,7 +111,7 @@ pub fn marker_state(
         return MarkerState::Current;
     };
     match run(last) {
-        Some(known) if known.complete => MarkerState::Current,
+        Some(known) if known.finished => MarkerState::Current,
         Some(known) if known.expected_marker.as_deref() == text => MarkerState::Finished(last),
         _ => MarkerState::RecordBehind,
     }
@@ -225,9 +226,9 @@ mod tests {
         })
     }
 
-    fn run(complete: bool, expected: Option<RootMarker>) -> Option<KnownRun> {
+    fn run(finished: bool, expected: Option<RootMarker>) -> Option<KnownRun> {
         Some(KnownRun {
-            complete,
+            finished,
             expected_marker: expected.map(|marker| marker.to_text()),
         })
     }

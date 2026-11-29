@@ -175,6 +175,30 @@ impl Files {
         Ok(signature_of(&mut self.open(path)?)?)
     }
 
+    /// What is in the way of these folders, where the first that is no folder
+    /// is. `None` where none is in the way any more.
+    fn obstruction(&self, folders: &[&str]) -> Result<Option<Object>> {
+        let mut at = self.folder(&[])?;
+        for (depth, name) in folders.iter().enumerate() {
+            let entry = match at.describe(name) {
+                Ok(entry) => entry,
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if entry.kind != Kind::Folder {
+                let path = folders.get(..=depth).unwrap_or_default().join("/");
+                let bytes = if entry.kind == Kind::File {
+                    entry.bytes
+                } else {
+                    0
+                };
+                return Ok(listed(path, bytes, entry.modified_ms));
+            }
+            at = at.folder(name)?;
+        }
+        Ok(None)
+    }
+
     /// Whether a file or a link is where a folder above `path` would be, so
     /// that nothing is there.
     fn is_obstructed(&self, path: &ObjectPath) -> Result<bool> {
@@ -545,6 +569,12 @@ impl<F: Family> MountedSession<F> {
                 Ok(folder) => folder,
                 // The music root is made by the first file in it.
                 Err(DeviceError::NotFound) => continue,
+                // A file or a link where a folder would be, the music root
+                // itself or one above it included, is what is there.
+                Err(DeviceError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                    objects.extend(self.files.obstruction(&names)?);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             for (name, entry) in folder.list()? {

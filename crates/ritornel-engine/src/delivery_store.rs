@@ -164,6 +164,19 @@ fn already_scrobbled(
     artist: &str,
     title: &str,
 ) -> Result<bool, Error> {
+    scrobbled_besides(connection, endpoint, seconds, artist, title, &[])
+}
+
+/// As [`already_scrobbled`], where plays of this track at the seconds
+/// `claimed` have claimed a scrobble each too, and no row says so.
+fn scrobbled_besides(
+    connection: &Connection,
+    endpoint: i64,
+    seconds: i64,
+    artist: &str,
+    title: &str,
+    claimed: &[i64],
+) -> Result<bool, Error> {
     if foreign_scrobbles(
         connection,
         endpoint,
@@ -181,7 +194,8 @@ fn already_scrobbled(
     let (mut lo, mut hi) = (seconds, seconds);
     let (scrobbled, mut plays) = loop {
         let scrobbled = foreign_scrobbles(connection, endpoint, lo - 1, hi + 1, artist, title)?;
-        let plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
+        let mut plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
+        plays.extend(claimed.iter().filter(|at| (lo - 1..=hi + 1).contains(*at)));
         let (wide_lo, wide_hi) = scrobbled
             .iter()
             .chain(&plays)
@@ -615,63 +629,110 @@ pub(crate) struct LineToSend {
     pub(crate) length_ms: Option<i64>,
 }
 
-/// Whether a play the line made would be sent to the account, as far as the
-/// library says: it is the account's listener's, it has the names a scrobble
-/// takes, no play there is holds the line already, and the account has no
-/// scrobble that it would be.
-pub(crate) fn would_send(
-    connection: &Connection,
+/// What lines of one log that are alike are alike by: the recording, the
+/// instant, the position and the length.
+type Alike = (i64, i64, Option<i64>, Option<i64>);
+
+/// Which of the plays lines of one log would make would be sent to an account,
+/// asked of one line after another in the order of their instants. A play
+/// there is takes one of them, and a scrobble the account has stands for one.
+#[derive(Debug)]
+pub(crate) struct WouldSend {
     account: Id,
-    line: &LineToSend,
-) -> Result<bool, Error> {
-    let (endpoint, listener) = endpoint_of(connection, account)?;
-    if line.listener != listener {
-        return Ok(false);
+    /// The endpoint of the log.
+    log: i64,
+    /// How many of the lines asked of are alike.
+    asked: HashMap<Alike, i64>,
+    /// The plays that a scrobble stands for already: each's second and names.
+    claimed: Vec<(i64, String, String)>,
+}
+
+impl WouldSend {
+    pub(crate) fn to(account: Id, log: i64) -> Self {
+        Self {
+            account,
+            log,
+            asked: HashMap::new(),
+            claimed: Vec::new(),
+        }
     }
-    let (title, artist) = connection
-        .prepare_cached(&format!(
-            "SELECT {NAMES} FROM recording r
-             LEFT JOIN track_appearance ta ON ta.id = ?2
-             {NAME_JOINS}
-             WHERE r.id = ?1"
-        ))?
-        .query_row((line.binding.recording, line.binding.appearance), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
-        })?;
-    let (Some(title), Some(artist)) = (title, artist) else {
-        return Ok(false);
-    };
-    // It would join that play, which is sent or not by itself.
-    let joins: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS (
-               SELECT 1 FROM play_event pe
-               JOIN play_event_observation peo ON peo.play_event_id = pe.id
-               JOIN observation_device_log d ON d.observation_id = peo.observation_id
-               WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
-                 AND d.position_ms IS ?4 AND d.track_length_ms IS ?5)",
-        )?
-        .query_row(
-            (
-                line.listener,
-                line.binding.recording,
-                line.at_ms,
-                line.position_ms,
-                line.length_ms,
-            ),
-            |row| row.get(0),
-        )?;
-    Ok(!joins
-        && !already_scrobbled(
-            connection,
-            endpoint,
-            line.at_ms.div_euclid(1000),
-            &artist,
-            &title,
-        )?)
+
+    /// Whether the play of `line` would be sent, as far as the library says:
+    /// it is the account's listener's, it has the names a scrobble takes, it
+    /// would join no play there is, and the account has no scrobble of it.
+    pub(crate) fn sends(
+        &mut self,
+        connection: &Connection,
+        line: &LineToSend,
+    ) -> Result<bool, Error> {
+        let (endpoint, listener) = endpoint_of(connection, self.account)?;
+        if line.listener != listener {
+            return Ok(false);
+        }
+        // Lines alike in two logs are joined one to one: this log's next to
+        // a play that none of its own is of.
+        let spare: i64 = connection
+            .prepare_cached(
+                "SELECT count(DISTINCT pe.id) - count(DISTINCT CASE WHEN o.endpoint_id = ?6
+                                                              THEN o.id END)
+                 FROM play_event pe
+                 JOIN play_event_observation peo ON peo.play_event_id = pe.id
+                 JOIN history_observation o ON o.id = peo.observation_id
+                 JOIN observation_device_log d ON d.observation_id = o.id
+                 WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
+                   AND d.position_ms IS ?4 AND d.track_length_ms IS ?5",
+            )?
+            .query_row(
+                (
+                    line.listener,
+                    line.binding.recording,
+                    line.at_ms,
+                    line.position_ms,
+                    line.length_ms,
+                    self.log,
+                ),
+                |row| row.get(0),
+            )?;
+        let alike = (
+            line.binding.recording,
+            line.at_ms,
+            line.position_ms,
+            line.length_ms,
+        );
+        let before = self.asked.entry(alike).or_default();
+        *before += 1;
+        if *before <= spare {
+            return Ok(false);
+        }
+        let (title, artist) = connection
+            .prepare_cached(&format!(
+                "SELECT {NAMES} FROM recording r
+                 LEFT JOIN track_appearance ta ON ta.id = ?2
+                 {NAME_JOINS}
+                 WHERE r.id = ?1"
+            ))?
+            .query_row((line.binding.recording, line.binding.appearance), |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })?;
+        let (Some(title), Some(artist)) = (title, artist) else {
+            return Ok(false);
+        };
+        let seconds = line.at_ms.div_euclid(1000);
+        let claimed: Vec<i64> = self
+            .claimed
+            .iter()
+            .filter(|(_, by, of)| same_track(&artist, &title, by, of))
+            .map(|(at, ..)| *at)
+            .collect();
+        if scrobbled_besides(connection, endpoint, seconds, &artist, &title, &claimed)? {
+            self.claimed.push((seconds, artist, title));
+            return Ok(false);
+        }
+        Ok(true)
+    }
 }
 
 /// One unplanned listen play, as it would be sent or reconciled.

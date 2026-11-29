@@ -875,7 +875,7 @@ impl LibraryStore {
 
     /// What the marker on a target's device says of what is recorded, and
     /// where it names a run that crashed as it finished, records that run
-    /// complete.
+    /// complete, or failed in part where any of its actions failed.
     pub fn sync_marker(&self, target: Id, marker: Option<&str>) -> Result<MarkerState, Error> {
         let text = marker.map(str::to_owned);
         let state = self.read(move |connection| {
@@ -890,8 +890,10 @@ impl LibraryStore {
                         (row, run.0),
                         |found| {
                             Ok(KnownRun {
-                                complete: found.get::<_, Option<String>>(0)?.as_deref()
-                                    == Some("complete"),
+                                finished: matches!(
+                                    found.get::<_, Option<String>>(0)?.as_deref(),
+                                    Some("complete" | "failed_in_part")
+                                ),
                                 expected_marker: found.get(1)?,
                             })
                         },
@@ -914,7 +916,14 @@ impl LibraryStore {
             self.write(request(), move |write| {
                 write.connection().execute(
                     "UPDATE sync_run
-                     SET outcome = 'complete', ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
+                     SET outcome = CASE WHEN actions_failed > 0 OR EXISTS (
+                           SELECT 1 FROM sync_action a
+                           WHERE a.run_id = sync_run.id
+                             AND (a.state = 'failed'
+                                  OR (a.state = 'conflict'
+                                      AND a.kind IN ('add', 'replace', 'remove'))))
+                         THEN 'failed_in_part' ELSE 'complete' END,
+                         ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
                      WHERE public_id = ?1",
                     (run.0, write.now_ms(), write.rev()),
                 )?;

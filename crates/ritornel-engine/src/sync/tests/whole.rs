@@ -696,7 +696,7 @@ fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
     let artist = at.folder().join("Music/Moss Arcade");
     fs::remove_dir_all(&artist).unwrap();
     fs::write(&artist, b"theirs").unwrap();
-    let mut blocked = at.look();
+    let blocked = at.look();
     assert!(blocked.seen.asked.is_empty());
     assert_eq!(
         blocked
@@ -709,6 +709,22 @@ fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
     );
     assert_eq!(blocked.plan.close.len(), 4);
     assert_eq!(blocked.plan.unmanaged.len(), 1);
+    // Nor where the whole of the music root is one.
+    drop(blocked);
+    let music = at.folder().join("Music");
+    fs::remove_dir_all(&music).unwrap();
+    fs::write(&music, b"theirs").unwrap();
+    let mut blocked = at.look();
+    assert_eq!(
+        blocked
+            .plan
+            .actions
+            .iter()
+            .map(|action| (action.kind, action.reason))
+            .collect::<Vec<_>>(),
+        [(Kind::Blocked, Reason::PathTaken); 4]
+    );
+    assert_eq!(blocked.plan.unmanaged[0].path, "Music");
     // Asked for by name all the same, they are not there.
     let keys: Vec<ObjectKey> = blocked
         .inputs
@@ -717,7 +733,7 @@ fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
         .map(|one| ObjectKey::Path(ObjectPath::new(&one.path).unwrap()))
         .collect();
     assert_eq!(blocked.session.stat(&keys).unwrap(), [const { None }; 4]);
-    assert_eq!(fs::read(&artist).unwrap(), b"theirs");
+    assert_eq!(fs::read(&music).unwrap(), b"theirs");
 }
 
 #[test]
@@ -760,6 +776,60 @@ fn a_crash_at_the_finish_is_a_complete_run_and_a_library_put_back_is_behind() {
     let settled = at.library.sync_settle(TARGET, gone).unwrap();
     assert_eq!((settled.done, settled.not_done), (0, 4));
     assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+}
+
+#[test]
+fn a_run_some_of_which_failed_is_never_made_complete() {
+    let mut at = rig();
+    at.want_everything();
+    let mut first = at.look();
+    at.cut_off(7, &mut first, 4);
+    at.look();
+    let text = RootMarker {
+        target: Token(*TARGET.as_bytes()),
+        root: ROOT,
+        epoch: 1,
+        run: Some(Token([7; 16])),
+    }
+    .to_text();
+    let state = || at.library.sync_marker(TARGET, Some(&text)).unwrap();
+    let outcome = |outcome: &str| {
+        at.count(&format!(
+            "SELECT count(*) FROM sync_run WHERE outcome = '{outcome}'"
+        ))
+    };
+    let crashed = |failed: &str| {
+        at.sql(&format!(
+            "UPDATE sync_run SET outcome = 'cut_off', expected_marker = '{text}',
+                    actions_failed = 0;
+             UPDATE sync_action SET state = 'done';
+             {failed}"
+        ));
+    };
+    // One that ended so has finished, and what its marker would be is no
+    // reason to say more of it.
+    crashed("UPDATE sync_run SET outcome = 'failed_in_part'");
+    assert_eq!(state(), MarkerState::Current);
+    assert_eq!(outcome("failed_in_part"), 1);
+    // One that crashed as it finished ends as what came of its actions says.
+    for failed in [
+        "UPDATE sync_action SET state = 'failed' WHERE ordinal = 2",
+        "UPDATE sync_action SET state = 'conflict' WHERE ordinal = 2",
+        "UPDATE sync_run SET actions_failed = 1",
+    ] {
+        crashed(failed);
+        assert_eq!(state(), MarkerState::Finished(Token([7; 16])), "{failed}");
+        assert_eq!(outcome("failed_in_part"), 1, "{failed}");
+        assert_eq!(state(), MarkerState::Current);
+    }
+    // A conflict that the plan had, and that no one was asked to act on, is
+    // no failure of the run.
+    crashed("UPDATE sync_action SET state = 'conflict', kind = 'conflict' WHERE ordinal = 2");
+    assert_eq!(state(), MarkerState::Finished(Token([7; 16])));
+    assert_eq!(outcome("complete"), 1);
+    crashed("");
+    assert_eq!(state(), MarkerState::Finished(Token([7; 16])));
+    assert_eq!(outcome("complete"), 1);
 }
 
 #[test]

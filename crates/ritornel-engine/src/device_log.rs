@@ -870,9 +870,15 @@ impl LibraryStore {
                 .filter_map(|one| Some(one.resolved.lifetime?.item))
                 .collect();
             let bindings = crate::history_store::bindings(connection, Some(&items))?;
-            let sent = |one: &NewLine<'_>| -> Result<bool, Error> {
-                let (Some(lifetime), Some(at), Some(sending)) =
-                    (one.resolved.lifetime, one.resolved.at_ms, sending)
+            let mut batch = sending.map(|sending| {
+                (
+                    sending,
+                    crate::delivery_store::WouldSend::to(sending.account, endpoint),
+                )
+            });
+            let mut sent = |one: &NewLine<'_>| -> Result<bool, Error> {
+                let (Some(lifetime), Some(at), Some((sending, batch))) =
+                    (one.resolved.lifetime, one.resolved.at_ms, batch.as_mut())
                 else {
                     return Ok(false);
                 };
@@ -895,9 +901,8 @@ impl LibraryStore {
                 let Some(binding) = binding else {
                     return Ok(false);
                 };
-                crate::delivery_store::would_send(
+                batch.sends(
                     connection,
-                    sending.account,
                     &crate::delivery_store::LineToSend {
                         binding,
                         listener: target.listener,
@@ -907,8 +912,11 @@ impl LibraryStore {
                     },
                 )
             };
+            // As deliveries are planned: by their instants.
+            let mut by_instant: Vec<&NewLine<'_>> = new.iter().collect();
+            by_instant.sort_by_key(|one| one.resolved.at_ms);
             let mut to_scrobble = 0;
-            for one in &new {
+            for one in by_instant {
                 to_scrobble += u64::from(sent(one)?);
             }
             Ok(SyncDeviceFirstPlays {

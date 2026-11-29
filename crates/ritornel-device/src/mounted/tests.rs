@@ -478,6 +478,48 @@ fn a_file_in_the_place_of_a_folder_is_nothing_under_it_and_does_not_stop_a_look(
 }
 
 #[test]
+fn a_file_or_a_link_where_the_music_root_would_be_is_what_an_inventory_finds() {
+    let elsewhere = scratch();
+    fs::write(elsewhere.path().join("theirs.mp3"), b"theirs").unwrap();
+    for (root, in_the_way) in [("Music", "Music"), ("A/Music", "A/Music"), ("A/Music", "A")] {
+        for linked in [false, true] {
+            let dir = scratch();
+            let path = dir.path().join(in_the_way);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if linked {
+                link(elsewhere.path(), &path);
+            } else {
+                fs::write(&path, b"theirs").unwrap();
+            }
+            let mut session = session(dir.path());
+            let scope = InventoryScope {
+                inventory: INVENTORY,
+                music_root: ObjectPath::new(root),
+            };
+            let page = session.inventory(&scope, None).unwrap();
+            assert_eq!(page.next, None);
+            let found: Vec<_> = page
+                .objects
+                .iter()
+                .map(|one| (one.path.as_str(), one.bytes))
+                .collect();
+            assert_eq!(found, [(in_the_way, if linked { 0 } else { 6 })]);
+            // The inventory is complete, and what is in the way stays so.
+            session
+                .write_marker(&ALLOWED, Marker::Root, &marker().to_text())
+                .unwrap();
+            let new = format!("{root}/Artist/a.mp3");
+            assert_eq!(session.stat(&[keyed(&new)]).unwrap(), [None]);
+            assert!(put(&mut session, &new, b"a", None).is_err());
+            if !linked {
+                assert_eq!(fs::read(&path).unwrap(), b"theirs");
+            }
+            assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
 fn a_marker_is_removed_with_its_folder_only_by_its_own_root_and_epoch() {
     let dir = scratch();
     let mut session = adopted(dir.path());
