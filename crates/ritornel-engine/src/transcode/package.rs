@@ -19,10 +19,10 @@ use crate::playback::FileFacts;
 
 use super::{AudioAsset, CacheEntry, GainTag, GainTags, Profile};
 
-/// The version of the tag writer, the picture formats read, the JPEG settings
-/// and the metadata projection, together: what a tagged copy of given inputs
-/// looks like. A change to any of them raises it, and every copy already sent
-/// is then one with other tags.
+/// The version of the tag writer, the pictures read, by format and size, the
+/// JPEG settings and the metadata projection, together: what a tagged copy of
+/// given inputs looks like. A change to any of them raises it, and every copy
+/// already sent is then one with other tags.
 pub const TAGGING_VERSION: u32 = 1;
 
 /// The longest sides a device is offered embedded pictures at, in pixels.
@@ -163,7 +163,7 @@ pub struct Artwork<'a> {
 impl Artwork<'_> {
     /// The picture as it is embedded.
     fn jpeg(self) -> io::Result<Vec<u8>> {
-        let decoded = image::load_from_memory(self.bytes).map_err(io::Error::other)?;
+        let decoded = crate::covers::decode(self.bytes).map_err(io::Error::other)?;
         crate::covers::scale(&decoded, self.max_side).map_err(io::Error::other)
     }
 }
@@ -171,7 +171,7 @@ impl Artwork<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct Package<'a> {
     pub tags: &'a Tags,
-    /// A cover that cannot be decoded or scaled is left out.
+    /// A cover that cannot be decoded, or is too large to be, is left out.
     pub artwork: Option<Artwork<'a>>,
     /// Also write an ID3v1 trailer for older MP3 players.
     pub id3v1: bool,

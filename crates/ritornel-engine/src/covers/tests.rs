@@ -164,32 +164,77 @@ fn row_id(row: &str) -> Id {
     Id::from_bytes(bytes)
 }
 
+fn picture(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let mut written = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]))
+        .write_to(&mut written, format)
+        .unwrap();
+    written.into_inner()
+}
+
+/// The only cover of a scanned folder whose image is `name`, rendered.
+fn rendered(rig: &mut Rig, name: &str, image: &[u8]) -> Result<super::Rendered, CoverError> {
+    rig.put("Other/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    std::fs::write(root.join("Other").join(name), image).unwrap();
+    rig.scan();
+    let rows = rig.rows("SELECT public_id, content_hash FROM picture");
+    let [row] = &rows[..] else {
+        panic!("{name}: {rows:?}");
+    };
+    Covers::new(&root.join("../cache"))
+        .unwrap()
+        .render(&rig.library, &rig.server, row_id(row), 64)
+}
+
 #[test]
 fn a_picture_of_any_format_read_is_served_as_a_jpeg() {
     use image::ImageFormat;
     for format in [ImageFormat::Gif, ImageFormat::WebP, ImageFormat::Bmp] {
-        let mut rig = Rig::new();
-        rig.put("Other/01.flac", "b.flac");
-        let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
-        let mut picture = std::io::Cursor::new(Vec::new());
-        image::RgbImage::from_pixel(80, 40, image::Rgb([200, 30, 30]))
-            .write_to(&mut picture, format)
-            .unwrap();
-        // A picture is known by its bytes, whatever its name says.
-        std::fs::write(root.join("Other/cover.jpg"), picture.into_inner()).unwrap();
-        rig.scan();
-        let rows = rig.rows("SELECT public_id, content_hash FROM picture");
-        let [row] = &rows[..] else {
-            panic!("{format:?}: {rows:?}");
-        };
-        let cache = Covers::new(&root.join("../cache")).unwrap();
-        let rendered = cache
-            .render(&rig.library, &rig.server, row_id(row), 64)
-            .unwrap();
-        let decoded =
-            image::load_from_memory_with_format(&rendered.bytes, ImageFormat::Jpeg).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (64, 32), "{format:?}");
+        let extension = format.extensions_str()[0];
+        // A folder's image is found by its name, and then known by its bytes,
+        // whatever the name says.
+        for name in [format!("cover.{extension}"), "cover.jpg".to_owned()] {
+            let mut rig = Rig::new();
+            let rendered = rendered(&mut rig, &name, &picture(80, 40, format)).unwrap();
+            let decoded =
+                image::load_from_memory_with_format(&rendered.bytes, ImageFormat::Jpeg).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (64, 32), "{name}");
+            assert_eq!(
+                rig.rows("SELECT mime_type, width, height FROM picture"),
+                [format!("{}|80|40", format.to_mime_type())],
+                "{name}"
+            );
+        }
     }
+}
+
+#[test]
+fn a_picture_too_large_to_be_a_cover_is_refused() {
+    use image::ImageFormat;
+    for (format, width, height) in [(ImageFormat::Png, 8_193, 1), (ImageFormat::Gif, 1, 8_193)] {
+        let bytes = picture(width, height, format);
+        let mut rig = Rig::new();
+        let name = format!("cover.{}", format.extensions_str()[0]);
+        let refused = rendered(&mut rig, &name, &bytes);
+        assert!(matches!(refused, Err(CoverError::Failed(_))), "{refused:?}");
+        assert!(matches!(
+            super::decode(&bytes),
+            Err(image::ImageError::Limits(_))
+        ));
+    }
+    // The largest sides are decoded.
+    assert!(super::decode(&picture(8_192, 1, ImageFormat::Png)).is_ok());
+    // Both at once are more than is held in memory, and a header that claims
+    // them is refused with no pixel read.
+    let mut claims = picture(1, 1, ImageFormat::Bmp);
+    for at in [18, 22] {
+        claims[at..at + 4].copy_from_slice(&8_192_u32.to_le_bytes());
+    }
+    assert!(matches!(
+        super::decode(&claims),
+        Err(image::ImageError::Limits(_))
+    ));
 }
 
 #[test]

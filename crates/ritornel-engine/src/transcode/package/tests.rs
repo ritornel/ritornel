@@ -30,7 +30,11 @@ fn picture(color: u8) -> Vec<u8> {
 }
 
 fn picture_in(color: u8, format: image::ImageFormat) -> Vec<u8> {
-    let img = image::RgbImage::from_pixel(20, 10, image::Rgb([color, 10, 90]));
+    encoded(20, 10, color, format)
+}
+
+fn encoded(width: u32, height: u32, color: u8, format: image::ImageFormat) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb([color, 10, 90]));
     let mut image = io::Cursor::new(Vec::new());
     img.write_to(&mut image, format).unwrap();
     image.into_inner()
@@ -213,6 +217,8 @@ fn a_cover_of_any_format_read_is_embedded_as_a_jpeg() {
 fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
     let dir = tempfile::tempdir().unwrap();
     let whole = picture(9);
+    let too_wide = encoded(8_193, 1, 9, image::ImageFormat::Png);
+    let too_tall = encoded(1, 8_193, 9, image::ImageFormat::Gif);
     let tags = tags();
     for codec in ALL {
         let master = fixture(codec);
@@ -237,6 +243,8 @@ fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
             ("empty", &b""[..]),
             ("not-a-picture", b"invalid"),
             ("cut-short", &whole[..whole.len() / 2]),
+            ("too-wide", &too_wide),
+            ("too-tall", &too_tall),
         ] {
             // The same copy as one that was given no cover, byte for byte.
             assert!(copy(name, Some(bytes)) == without, "{codec:?} {name}");

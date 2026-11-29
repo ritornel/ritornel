@@ -21,7 +21,7 @@
 //! made, and then it is worked out there and kept the same way.
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Cursor, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +34,13 @@ use crate::{Error, LibraryStore, ServerStore};
 
 /// The quality served covers are written at.
 const QUALITY: u8 = 85;
+
+/// The longest side of a picture that is decoded, in pixels.
+const MAX_SIDE: u32 = 8_192;
+
+/// The most memory a picture is decoded in: 128 MiB holds one of 6,600
+/// pixels square, at three bytes a pixel.
+const MAX_DECODED_BYTES: u64 = 128 << 20;
 
 /// Why a cover could not be served.
 #[derive(Debug)]
@@ -199,7 +206,7 @@ impl Covers {
         }
         // A colour is taken from a few pixels, so any size will do.
         let made = ART_SIZES.iter().find_map(|size| self.cached(art, *size))?;
-        let decoded = image::load_from_memory(&made).ok()?;
+        let decoded = decode(&made).ok()?;
         let color = color_of(&decoded);
         self.store_color(art, color);
         Some(color)
@@ -238,7 +245,7 @@ impl Covers {
             .iter()
             .find_map(|source| read_source(roots, source))
             .ok_or(CoverError::NotFound)?;
-        let decoded = image::load_from_memory(&bytes).map_err(|error| {
+        let decoded = decode(&bytes).map_err(|error| {
             CoverError::Failed(format!("the picture could not be decoded: {error}"))
         })?;
         let color = color_of(&decoded);
@@ -285,7 +292,7 @@ impl Covers {
         };
         timings.read_us = micros(started);
         let started = std::time::Instant::now();
-        let decoded = image::load_from_memory(&original).map_err(|error| {
+        let decoded = decode(&original).map_err(|error| {
             CoverError::Failed(format!("the picture could not be decoded: {error}"))
         })?;
         timings.decode_us = micros(started);
@@ -416,6 +423,19 @@ fn hls(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
         4.0 + gc - rc
     };
     ((hue / 6.0).rem_euclid(1.0), lightness, saturation)
+}
+
+/// The picture `bytes` hold, in whichever format they are. One whose header
+/// says it is larger than a cover is, is refused before it is decoded: a few
+/// bytes can claim any size.
+pub(crate) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    reader.limits(limits);
+    reader.decode()
 }
 
 /// The image scaled to fit `size` on its longer side, never up, as a JPEG.

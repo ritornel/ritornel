@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 use ritornel_domain::layout;
 
 use crate::Error;
-use crate::media::{MAX_PICTURE_BYTES, is_folder_image};
+use crate::media::{MAX_PICTURE_BYTES, folder_image_order, is_folder_image};
 use crate::platform::{Folder, Kind, entry_missing, met_a_link, refused};
 
 /// The extensions of the files a scan takes to be audio. A file Symphonia
@@ -416,7 +416,7 @@ fn walk_by(root: &Path, stop: &AtomicBool, seams: &Seams<'_>) -> Result<Walked, 
     walked.unreadable.sort();
     walked.skipped.sort();
     for images in walked.images.values_mut() {
-        images.sort_by(|a, b| a.path.cmp(&b.path));
+        images.sort_by(|a, b| folder_image_order(&a.path).cmp(&folder_image_order(&b.path)));
     }
     Ok(walked)
 }
@@ -425,6 +425,37 @@ fn walk_by(root: &Path, stop: &AtomicBool, seams: &Seams<'_>) -> Result<Walked, 
 mod tests {
     use super::*;
     use crate::testing::Scratch;
+
+    #[test]
+    fn a_folders_jpeg_or_png_comes_before_its_images_of_other_formats() {
+        let scratch = Scratch::new();
+        let root = scratch.path();
+        for name in [
+            "01.flac",
+            "cover.bmp",
+            "cover.GIF",
+            "cover.png",
+            "folder.jpg",
+            "front.webp",
+        ] {
+            std::fs::write(root.join(name), b"12345").unwrap();
+        }
+        let walked = walk(root, &AtomicBool::new(false)).unwrap();
+        let images: Vec<&str> = walked.images[""]
+            .iter()
+            .map(|seen| seen.path.as_str())
+            .collect();
+        assert_eq!(
+            images,
+            [
+                "cover.png",
+                "folder.jpg",
+                "cover.GIF",
+                "cover.bmp",
+                "front.webp"
+            ]
+        );
+    }
 
     #[test]
     fn a_walk_finds_audio_and_folder_images_in_path_order_and_nothing_else() {
