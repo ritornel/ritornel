@@ -230,14 +230,20 @@ impl Core {
         &self,
         work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
     ) -> Option<T> {
+        self.with_stores(|stores| stores.with_library(work))
+            .flatten()
+    }
+
+    /// As [`Self::with_library`], for work that writes both files: a backup
+    /// waits for it. That is taken before the library, as every call that
+    /// does so takes the two.
+    pub(crate) fn writing_both<T>(
+        &self,
+        work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
+    ) -> Option<T> {
         self.with_stores(|stores| {
-            let library = stores
-                .library
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            library
-                .as_ref()
-                .map(|library| work(&stores.server, library))
+            let _both = self.backups().map(Backups::writing_both);
+            stores.with_library(work)
         })
         .flatten()
     }

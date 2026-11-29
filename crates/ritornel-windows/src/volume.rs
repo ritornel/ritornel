@@ -295,15 +295,16 @@ fn volumes() -> io::Result<Vec<String>> {
     }
 }
 
-/// The devices of every volume on a disk. One that does not say what it is on
-/// may be on it.
+/// The devices of every volume on a disk. One that is no disk's, such as a
+/// virtual one, answers that it has no such number and is on none. Whatever
+/// else keeps a volume from being asked is an error: it may be on this one.
 fn volumes_on(disk: (u32, u32)) -> io::Result<Vec<String>> {
     let mut on = Vec::new();
     for device in volumes()? {
         match disk_of(&device) {
             Ok(one) if one == disk => on.push(device),
             Ok(_) => {}
-            // It is on no disk, or has gone.
+            // It is no disk's, or has gone.
             Err(error) if cannot(&error) || error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }

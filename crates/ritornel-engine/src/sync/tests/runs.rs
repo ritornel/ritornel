@@ -609,7 +609,7 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
     let begin = |n: u8, arrival| {
         at.servers
             .begin_eject(command(n), "devices.eject", run_id(9), arrival)
-            .unwrap();
+            .unwrap()
     };
     let begun = |arrival| {
         Some(Eject::Begun {
@@ -627,12 +627,22 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
     begin(2, 4);
     at.servers.end_eject(command(2), Some(Eject::Done)).unwrap();
     assert_eq!((of(1), of(2)), (begun(4), Some(Eject::Done)));
-    begin(1, 5);
-    assert_eq!(of(1), begun(5));
-    at.servers
-        .end_eject(command(1), Some(Eject::Refused))
-        .unwrap();
+    // Asked again at the arrival it was begun at, it goes on.
+    assert_eq!(Some(begin(1, 4)), begun(4));
+    // At another, what it was asked of may have gone and come again.
+    assert_eq!(begin(1, 5), Eject::Refused);
     assert_eq!(of(1), Some(Eject::Refused));
+    // What either came to stays, whatever is asked or said of it.
+    for (n, came_to) in [(1, Eject::Refused), (2, Eject::Done)] {
+        for arrival in [4, 6] {
+            assert_eq!(begin(n, arrival), came_to);
+        }
+        for said in [None, Some(Eject::Done), Some(Eject::Refused)] {
+            let held = at.servers.end_eject(command(n), said).unwrap();
+            assert_eq!(held, Some(came_to.clone()));
+        }
+        assert_eq!(of(n), Some(came_to));
+    }
     // The same ID asks for the same.
     let other = Command {
         id: command(1).id,

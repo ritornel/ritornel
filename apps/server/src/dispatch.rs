@@ -152,6 +152,12 @@ impl Stores {
             library: RwLock::new(library),
         }
     }
+
+    /// Runs `work` with the library, where there is one.
+    fn with_library<T>(&self, work: impl FnOnce(&ServerStore, &LibraryStore) -> T) -> Option<T> {
+        let library = self.library.read().unwrap_or_else(PoisonError::into_inner);
+        library.as_ref().map(|library| work(&self.server, library))
+    }
 }
 
 /// What every session of a running server shares.
@@ -2062,14 +2068,17 @@ mod tests {
         let session = greeted(&core, SessionGrant::OWNER);
         let create = json!({ "idempotencyKey": Id::from_bytes([9; 16]) });
         call(&core, &session, "library.create", Some(create)).unwrap();
-        // Two ways to register one, and what takes the library to itself:
-        // each waits for another, and none for ever.
+        // Two ways to register one, one that writes both files, what takes
+        // the library to itself, and a backup, which takes both files: each
+        // waits for another, and none for ever.
+        assert!(core.backups.set(crate::backup::Backups::new(None)).is_ok());
         let (done, over) = std::sync::mpsc::channel();
         let path = scratch.path().join("invented");
         let path = path.to_str().unwrap().to_owned();
         for (kind, method) in [
             (2_u8, "sources.add"),
             (3, "devices.addFolder"),
+            (4, "devices.forget"),
             (1, "library.create"),
         ] {
             let (core, session, done) = (Arc::clone(&core), Arc::clone(&session), done.clone());
@@ -2079,19 +2088,77 @@ mod tests {
                     let mut key = [kind; 16];
                     key[0] = at;
                     let key = Id::from_bytes(key);
+                    // A source is added and writes both, and nothing else is
+                    // there: no folder, no device, and a library already.
+                    let path = match kind {
+                        2 => {
+                            let path = format!("{path}/{at}");
+                            std::fs::create_dir_all(&path).unwrap();
+                            path
+                        }
+                        _ => format!("{path}/gone"),
+                    };
                     let params = match kind {
                         1 => json!({ "idempotencyKey": key }),
-                        _ => json!({ "idempotencyKey": key, "path": path, "name": "invented" }),
+                        4 => json!({ "idempotencyKey": key, "deviceId": key }),
+                        _ => json!({
+                            "idempotencyKey": key, "path": path, "name": format!("invented {at}"),
+                        }),
                     };
-                    // There is no such folder, and there is a library.
-                    assert!(call(&core, &session, method, Some(params)).is_err());
+                    let answer = call(&core, &session, method, Some(params));
+                    assert_eq!(answer.is_ok(), kind == 2, "{method}: {answer:?}");
                 }
                 done.send(method).unwrap();
             });
         }
-        for _ in 0..3 {
+        std::thread::spawn(move || {
+            for _ in 1..=250 {
+                drop(core.backups.get().unwrap().alone());
+            }
+            done.send("server.backup").unwrap();
+        });
+        for _ in 0..5 {
             over.recv_timeout(std::time::Duration::from_secs(60))
                 .expect("each is answered");
+        }
+    }
+
+    #[test]
+    fn a_call_that_waits_for_a_backup_holds_up_nothing_that_writes_the_library() {
+        let (core, scratch) = core();
+        let core = Arc::new(core);
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = |key: u8| json!({ "idempotencyKey": Id::from_bytes([key; 16]) });
+        call(&core, &session, "library.create", Some(create(9))).unwrap();
+        assert!(core.backups.set(crate::backup::Backups::new(None)).is_ok());
+        for (at, method) in [(1, "devices.addFolder"), (2, "devices.forget")] {
+            let backup = core.backups.get().unwrap().alone();
+            let waits = {
+                let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+                let gone = scratch.path().join("gone");
+                std::thread::spawn(move || {
+                    let key = Id::from_bytes([at; 16]);
+                    let params = match method {
+                        "devices.forget" => json!({ "idempotencyKey": key, "deviceId": key }),
+                        _ => json!({ "idempotencyKey": key, "path": gone, "name": "invented" }),
+                    };
+                    assert!(call(&core, &session, method, Some(params)).is_err());
+                })
+            };
+            // Wherever that call has got to, the library may be had.
+            let (done, over) = std::sync::mpsc::channel();
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    assert!(call(&core, &session, "library.create", Some(create(8))).is_err());
+                    std::thread::yield_now();
+                }
+                done.send(()).unwrap();
+            });
+            over.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the library is never had");
+            drop(backup);
+            waits.join().unwrap();
         }
     }
 

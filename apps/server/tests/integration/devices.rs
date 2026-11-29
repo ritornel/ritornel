@@ -112,8 +112,13 @@ struct Machine {
     in_use: AtomicBool,
     /// Whether they are all on one disk.
     one_disk: AtomicBool,
-    /// Whether the system does not say which they are on.
+    /// Whether the system does not say which they are on, and whether it
+    /// fails as it is asked, once.
     disk_unknown: AtomicBool,
+    disk_fails: AtomicBool,
+    /// How often they were listed for a call, and the one that is left out.
+    calls: AtomicU64,
+    unlisted: Mutex<Option<String>>,
     /// Whether an eject takes until this is so no more, and whether one does.
     slow: AtomicBool,
     ejecting: AtomicBool,
@@ -192,7 +197,11 @@ impl VolumeHost for Shared {
             }
             return volumes;
         }
-        self.0.volumes.lock().unwrap().clone()
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        let unlisted = self.0.unlisted.lock().unwrap().clone();
+        let mut volumes = self.0.volumes.lock().unwrap().clone();
+        volumes.retain(|volume| unlisted.is_none() || volume.identity.serial != unlisted);
+        volumes
     }
 
     fn eject(&self, volume: &Volume) -> io::Result<()> {
@@ -214,6 +223,9 @@ impl VolumeHost for Shared {
     }
 
     fn disk(&self, volume: &Volume) -> io::Result<String> {
+        if self.0.disk_fails.swap(false, Ordering::SeqCst) {
+            panic!("a test fails here");
+        }
         if self.0.disk_unknown.load(Ordering::SeqCst) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
@@ -478,10 +490,14 @@ impl Rig {
             .device
     }
 
-    /// Asks for everything the library has.
+    /// Asks for everything the library has, however full the disk that the
+    /// tests are run on is.
     async fn want_everything(&self, device: Id) {
-        self.set(device, |set| set.sources = Some(vec![everything()]))
-            .await;
+        self.set(device, |set| {
+            set.sources = Some(vec![everything()]);
+            set.reserve_bytes = Some(Some(0));
+        })
+        .await;
     }
 
     async fn sync(
@@ -2242,6 +2258,28 @@ async fn a_card_that_no_look_has_found_yet_is_registered_once() {
         }
         rig.machine.paused.store(false, Ordering::SeqCst);
         rig.ready(device).await;
+        // Mounted elsewhere, it is there, whatever was found of it before.
+        rig.machine.paused.store(true, Ordering::SeqCst);
+        rig.machine.volumes.lock().unwrap().clear();
+        let moved = rig.scratch.0.join("moved");
+        std::fs::rename(&card, &moved).unwrap();
+        rig.machine.plug(&moved, "CARD");
+        let before = rig.machine.calls.load(Ordering::SeqCst);
+        let refused = rig.try_source(&moved.join("Sync"), "music").await;
+        assert_eq!(
+            refusal(refused.unwrap_err()),
+            (ErrorCode::Invalid, Some("path".to_owned()))
+        );
+        assert!(rig.try_add(&moved).await.is_err());
+        // Listed once for each, however many devices there are.
+        assert_eq!(rig.machine.calls.load(Ordering::SeqCst), before + 2);
+        std::fs::create_dir_all(card.join("Sync")).unwrap();
+        rig.machine.paused.store(false, Ordering::SeqCst);
+        rig.until(device, "found where it is", |found| {
+            is_at(found, &moved.join("Sync"))
+        })
+        .await;
+        rig.ready(device).await;
         // Another card where it was is another's to use.
         rig.machine.unplug();
         rig.until(device, "away", |found| !found.device.connection.attached)
@@ -2728,6 +2766,15 @@ async fn devices_on_one_disk_are_ejected_together_and_not_while_one_is_used() {
             refusal(refused),
             (ErrorCode::Conflict, Some("busy".to_owned()))
         );
+        // Nor where the other is not listed now: it may be there, as it is.
+        *rig.machine.unlisted.lock().unwrap() = Some("ONE".to_owned());
+        let refused = rig
+            .client
+            .call::<DevicesEject>(&command(two))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(refused).1.as_deref(), Some("busy"));
+        *rig.machine.unlisted.lock().unwrap() = None;
         assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 0);
         // It was let go of, and is nobody's.
         assert_eq!(rig.get(two).await.device.activity, SyncDeviceActivity::Idle);
@@ -2745,6 +2792,70 @@ async fn devices_on_one_disk_are_ejected_together_and_not_while_one_is_used() {
             assert!(!found.connection.attached);
             assert_eq!(found.activity, SyncDeviceActivity::Idle);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_eject_that_fails_as_it_holds_its_disk_lets_go_of_it() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, _) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.machine.disk_fails.store(true, Ordering::SeqCst);
+        let client = owner(rig.server()).await;
+        let failed = client.call::<DevicesEject>(&command(device)).await;
+        assert!(failed.is_err());
+        assert!(!rig.machine.disk_fails.load(Ordering::SeqCst));
+        // It is nobody's, and is read and ejected as before.
+        let client = owner(rig.server()).await;
+        let found = client
+            .call::<DevicesGet>(&SyncDeviceParams { device_id: device })
+            .await
+            .unwrap();
+        assert_eq!(found.device.activity, SyncDeviceActivity::Idle);
+        client.call::<DevicesEject>(&command(device)).await.unwrap();
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_eject_sent_many_times_at_once_is_one() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        let eject = command(device);
+        let mut clients = Vec::new();
+        for _ in 0..6 {
+            clients.push(owner(rig.server()).await);
+        }
+        let send = async |client: &Client| client.call::<DevicesEject>(&eject).await;
+        let (a, b, c, d, e, f) = tokio::join!(
+            send(&clients[0]),
+            send(&clients[1]),
+            send(&clients[2]),
+            send(&clients[3]),
+            send(&clients[4]),
+            send(&clients[5]),
+        );
+        let answers = [a, b, c, d, e, f];
+        assert!(answers.iter().any(Result::is_ok), "{answers:?}");
+        for refused in answers.into_iter().filter_map(Result::err) {
+            let reason = refusal(refused).1.unwrap();
+            assert!(
+                ["busy", "not_attached"].contains(&reason.as_str()),
+                "{reason}"
+            );
+        }
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.ready(device).await;
+        for client in &clients {
+            send(client).await.unwrap();
+        }
+        assert_eq!(rig.machine.ejected.load(Ordering::SeqCst), 1);
     })
     .await;
 }
@@ -2911,17 +3022,17 @@ async fn an_eject_cut_short_is_told_by_what_is_there_when_it_is_asked_again() {
         rig.machine.looked().await;
         let eject = command(device);
         begun(&mut rig, &[&eject]).await;
+        rig.machine.paused.store(true, Ordering::SeqCst);
         rig.begin(None).await;
-        loop {
-            match rig.client.call::<DevicesEject>(&eject).await {
-                Ok(_) => break,
-                // Not looked for yet.
-                Err(refused) => {
-                    assert_eq!(refusal(refused).1.as_deref(), Some("not_attached"));
-                    tick().await;
-                }
-            }
-        }
+        // Until it was looked for, neither is known.
+        let refused = rig.client.call::<DevicesEject>(&eject).await.unwrap_err();
+        assert_eq!(
+            refusal(refused),
+            (ErrorCode::Unavailable, Some("not_attached".to_owned()))
+        );
+        rig.machine.paused.store(false, Ordering::SeqCst);
+        rig.machine.looked().await;
+        rig.client.call::<DevicesEject>(&eject).await.unwrap();
         rig.machine.plug(&root, "1234-ABCD");
         rig.ready(device).await;
         rig.client.call::<DevicesEject>(&eject).await.unwrap();
@@ -2984,6 +3095,34 @@ async fn a_player_that_is_forgotten_is_not_found_new_before_its_marker_is_gone()
         rig.machine.looked().await;
         assert!(rig.list().await.is_empty());
         // Away and back, it is new.
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        rig.machine.plug(&root, "1234-ABCD");
+        while rig.list().await.is_empty() {
+            tick().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_player_forgotten_before_it_is_looked_for_is_new_only_once_it_was_away() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.stop().await;
+        // It is there, and no look of this server has found it.
+        rig.machine.paused.store(true, Ordering::SeqCst);
+        rig.begin(None).await;
+        assert!(!rig.get(device).await.device.connection.attached);
+        rig.client
+            .call::<DevicesForget>(&command(device))
+            .await
+            .unwrap();
+        rig.machine.paused.store(false, Ordering::SeqCst);
+        rig.machine.looked().await;
+        assert!(rig.list().await.is_empty());
         rig.machine.unplug();
         rig.machine.looked().await;
         rig.machine.plug(&root, "1234-ABCD");

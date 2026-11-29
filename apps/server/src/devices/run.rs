@@ -744,21 +744,20 @@ impl<'a> Run<'a> {
             .identities
             .first()
             .and_then(|identity| identity.root);
-        let (root, epoch) = self.library(|server, library| {
-            let root = match held {
-                Some(root) if !library.sync_root_used(root)? => root,
-                _ => Token(*server.fresh_id()?.as_bytes()),
-            };
-            let _both = self
-                .core
-                .backups()
-                .map(crate::backup::Backups::writing_both);
-            if let Some(held) = held.filter(|held| *held != root && here.is_some()) {
-                server.expect_sync_root(self.device.id, held, root)?;
-            }
-            let epoch = library.begin_sync_epoch(self.run, beyond, root)?;
-            Ok((root, epoch))
-        })?;
+        let begun = self
+            .core
+            .writing_both(|server, library| -> Result<_, Error> {
+                let root = match held {
+                    Some(root) if !library.sync_root_used(root)? => root,
+                    _ => Token(*server.fresh_id()?.as_bytes()),
+                };
+                if let Some(held) = held.filter(|held| *held != root && here.is_some()) {
+                    server.expect_sync_root(self.device.id, held, root)?;
+                }
+                let epoch = library.begin_sync_epoch(self.run, beyond, root)?;
+                Ok((root, epoch))
+            });
+        let (root, epoch) = begun.ok_or(Ended::CutOff)??;
         self.at(RunPoint::EpochBegun)?;
         if let Some(here) = here {
             self.library(|server, _| server.bind_sync_root(root, &here.volume.root))?;

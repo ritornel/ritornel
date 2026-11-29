@@ -442,54 +442,71 @@ impl ServerStore {
     /// before. The same ID with another request is refused.
     pub fn eject(&self, command: &Command) -> Result<Option<Eject>, Error> {
         let command = *command;
-        let result = self.read(move |db| crate::jobs::receipt(db, &command))?;
-        Ok(result
-            .map(|result| serde_json::from_str(&result))
-            .transpose()?)
+        self.read(move |db| held_eject(db, &command))
     }
 
     /// Says that a device is about to be ejected, before the system is asked:
     /// the command's receipt is what is known of it after a crash, and no
-    /// other command changes it.
+    /// other command changes it. What the command came to before stays, and
+    /// one that was begun at another arrival is refused: only where this
+    /// gives [`Eject::Begun`] is the device to be ejected.
     pub fn begin_eject(
         &self,
         command: Command,
         method: &'static str,
         boot: Id,
         arrival: u64,
-    ) -> Result<(), Error> {
-        let begun = serde_json::to_string(&Eject::Begun { boot, arrival })?;
-        self.transact(
-            move |tx, now, _| match crate::jobs::receipt(tx, &command)? {
-                Some(_) => put_eject(tx, &command, &begun),
-                None => crate::jobs::record_receipt(tx, &command, method, &begun, now),
-            },
-        )
+    ) -> Result<Eject, Error> {
+        let begun = Eject::Begun { boot, arrival };
+        self.transact(move |tx, now, _| {
+            let Some(held) = held_eject(tx, &command)? else {
+                let result = serde_json::to_string(&begun)?;
+                crate::jobs::record_receipt(tx, &command, method, &result, now)?;
+                return Ok(begun);
+            };
+            if matches!(held, Eject::Begun { .. }) && held != begun {
+                put_eject(tx, &command, &Eject::Refused)?;
+                return Ok(Eject::Refused);
+            }
+            Ok(held)
+        })
     }
 
     /// Says what an eject that was begun came to: `None` where the device was
-    /// not ejected, and its command may be sent again.
-    pub fn end_eject(&self, command: Command, came_to: Option<Eject>) -> Result<(), Error> {
-        let came_to = came_to
-            .map(|came_to| serde_json::to_string(&came_to))
-            .transpose()?;
-        self.transact(move |tx, _, _| match &came_to {
-            Some(came_to) => put_eject(tx, &command, came_to),
-            None => {
-                tx.execute(
-                    "DELETE FROM command_receipt WHERE command_id = ?1",
-                    [command.id.as_bytes()],
-                )?;
-                Ok(())
+    /// not ejected, and its command may be sent again. What it came to before
+    /// stays, and is the result.
+    pub fn end_eject(
+        &self,
+        command: Command,
+        came_to: Option<Eject>,
+    ) -> Result<Option<Eject>, Error> {
+        self.transact(move |tx, _, _| match held_eject(tx, &command)? {
+            Some(Eject::Begun { .. }) => {
+                match &came_to {
+                    Some(came_to) => put_eject(tx, &command, came_to)?,
+                    None => {
+                        tx.execute(
+                            "DELETE FROM command_receipt WHERE command_id = ?1",
+                            [command.id.as_bytes()],
+                        )?;
+                    }
+                }
+                Ok(came_to)
             }
+            held => Ok(held),
         })
     }
 }
 
-fn put_eject(db: &rusqlite::Connection, command: &Command, came_to: &str) -> Result<(), Error> {
+fn held_eject(db: &rusqlite::Connection, command: &Command) -> Result<Option<Eject>, Error> {
+    let held = crate::jobs::receipt(db, command)?;
+    Ok(held.map(|held| serde_json::from_str(&held)).transpose()?)
+}
+
+fn put_eject(db: &rusqlite::Connection, command: &Command, came_to: &Eject) -> Result<(), Error> {
     db.execute(
         "UPDATE command_receipt SET result_json = ?2 WHERE command_id = ?1",
-        (command.id.as_bytes(), came_to),
+        (command.id.as_bytes(), serde_json::to_string(came_to)?),
     )?;
     Ok(())
 }
