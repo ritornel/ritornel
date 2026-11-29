@@ -15,8 +15,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use ritornel_contract::{
-    SyncDeviceDelivery, SyncDeviceDeliveryCount, SyncDeviceNotSent, SyncDevicePlay,
-    SyncDevicePlayCounts,
+    SyncDeviceDelivery, SyncDeviceDeliveryCount, SyncDeviceFirstPlays, SyncDeviceNotSent,
+    SyncDevicePlay, SyncDevicePlayCounts,
 };
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, ZonePeriod};
@@ -96,39 +96,40 @@ struct Target {
     name: String,
     endpoint: Option<i64>,
     listener: i64,
+    /// Whether it is set up and its plays are read.
+    read: bool,
+    /// Whether the plays read are scrobbled.
+    scrobbled: bool,
 }
 
 fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
-    let (setup, found) = connection
+    connection
         .query_row(
-            "SELECT setup, id, name, endpoint_id,
-                    coalesce(listener_id, (SELECT min(id) FROM listener))
+            "SELECT id, name, endpoint_id,
+                    coalesce(listener_id, (SELECT min(id) FROM listener)),
+                    setup = 'ready' AND read_plays = 1, scrobble_plays
              FROM sync_target WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    Target {
-                        row: row.get(1)?,
-                        name: row.get(2)?,
-                        endpoint: row.get(3)?,
-                        listener: row.get(4)?,
-                    },
-                ))
+                Ok(Target {
+                    row: row.get(0)?,
+                    name: row.get(1)?,
+                    endpoint: row.get(2)?,
+                    listener: row.get(3)?,
+                    read: row.get(4)?,
+                    scrobbled: row.get(5)?,
+                })
             },
         )
         .optional()?
-        .ok_or(Error::NotFound("no such device"))?;
-    match setup.as_str() {
-        "new" | "ready" => Ok(found),
-        _ => Err(Error::Invalid("the device is not in use")),
-    }
+        .ok_or(Error::NotFound("no such device"))
 }
 
-/// The newest generation of a log at an endpoint, with the bytes held of it.
+/// The newest generation of a log at an endpoint, with the bytes held of it:
+/// none, where the log was found emptied.
 fn held(connection: &Connection, endpoint: i64, log: &str) -> Result<(i64, Vec<u8>), Error> {
     let newest: Option<i64> = connection.query_row(
-        "SELECT max(generation) FROM device_log_segment WHERE endpoint_id = ?1 AND log_name = ?2",
+        "SELECT max(generation) FROM device_log_read WHERE endpoint_id = ?1 AND log_name = ?2",
         (endpoint, log),
         |row| row.get(0),
     )?;
@@ -232,8 +233,26 @@ struct Lifetime {
 #[derive(Debug, Clone, Copy, Default)]
 struct Resolved {
     lifetime: Option<Lifetime>,
-    /// Whether its time is within what the hub knows of that file.
-    dated: bool,
+    /// Its instant, where that is within what the hub knows of that file.
+    at_ms: Option<i64>,
+}
+
+/// One new line of a log.
+struct NewLine<'a> {
+    line: &'a PlayLine,
+    /// Its place among the log's lines.
+    order: u64,
+    resolved: Resolved,
+    /// Whether an earlier generation held the same text.
+    held_before: bool,
+}
+
+/// The one lifetime there is, and none of several.
+fn only_one<'a>(mut of: impl Iterator<Item = &'a Lifetime>) -> Option<Lifetime> {
+    match (of.next(), of.next()) {
+        (Some(only), None) => Some(*only),
+        _ => None,
+    }
 }
 
 /// What a read of a log is, where its lines are resolved.
@@ -272,37 +291,111 @@ impl Reading<'_> {
 
     /// The lifetime a line was about: the one that held its path at its
     /// time, or, where the time cannot be trusted, the only one that held it
-    /// since the read before.
+    /// since the read before. A path that two held at once says neither.
     fn resolve(&self, line: &PlayLine) -> Result<Resolved, Error> {
         let lifetimes = self.lifetimes(&line.path)?;
-        let at = line.ended_wall_s.and_then(|wall_s| {
-            derive::device_instant(self.listener, wall_s, self.host_zone, self.periods)
-        });
-        if let Some((at, _)) = at
-            && at <= self.read_at_ms
-            && let Some(then) = lifetimes
-                .iter()
-                .find(|one| one.written_at_ms <= at && at <= one.ended_at_ms)
-        {
-            return Ok(Resolved {
-                lifetime: Some(*then),
-                dated: true,
-            });
+        let at = line
+            .ended_wall_s
+            .and_then(|wall_s| {
+                derive::device_instant(self.listener, wall_s, self.host_zone, self.periods)
+            })
+            .map(|(at, _)| at)
+            .filter(|at| *at <= self.read_at_ms);
+        if let Some(at) = at {
+            let held = |one: &&Lifetime| one.written_at_ms <= at && at < one.ended_at_ms;
+            if lifetimes.iter().any(|one| held(&one)) {
+                let lifetime = only_one(lifetimes.iter().filter(held));
+                return Ok(Resolved {
+                    lifetime,
+                    at_ms: lifetime.map(|_| at),
+                });
+            }
         }
-        let mut since = lifetimes.iter().filter(|one| {
+        let since = |one: &&Lifetime| {
             one.written_at_ms <= self.read_at_ms
                 && self
                     .previous_ms
                     .is_none_or(|before| one.ended_at_ms > before)
-        });
+        };
         Ok(Resolved {
-            lifetime: match (since.next(), since.next()) {
-                (Some(only), None) => Some(*only),
-                _ => None,
-            },
-            dated: false,
+            lifetime: only_one(lifetimes.iter().filter(since)),
+            at_ms: None,
         })
     }
+
+    /// The new lines of a log, those that begin at `from` or after, without
+    /// copies of lines it held before, which are counted. Two plays cannot
+    /// end in the same second at the same position, as long as the second is
+    /// one that was.
+    fn new_lines<'l>(
+        &self,
+        lines: &'l [PlayLine],
+        from: u64,
+        before: &HashSet<String>,
+    ) -> Result<(Vec<NewLine<'l>>, u64), Error> {
+        let (mut new, mut copies) = (Vec::new(), 0);
+        for (order, line) in lines.iter().enumerate() {
+            if line.offset < from {
+                continue;
+            }
+            let resolved = self.resolve(line)?;
+            let held_before = before.contains(&line.text);
+            if held_before && resolved.at_ms.is_some() {
+                copies += 1;
+                continue;
+            }
+            new.push(NewLine {
+                line,
+                order: order as u64,
+                resolved,
+                held_before,
+            });
+        }
+        Ok((new, copies))
+    }
+}
+
+/// When a log was last read at an endpoint.
+fn last_read(connection: &Connection, endpoint: i64) -> Result<Option<i64>, Error> {
+    Ok(connection.query_row(
+        "SELECT max(at) FROM (
+           SELECT last_read_at_ms AS at FROM sync_target WHERE endpoint_id = ?1
+           UNION ALL SELECT read_at_ms FROM device_log_read WHERE endpoint_id = ?1)",
+        [endpoint],
+        |row| row.get(0),
+    )?)
+}
+
+/// What a log's whole lines are beside what is held of it: the generation they
+/// are of, and where what is new of them begins.
+struct Continues {
+    generation: i64,
+    from: usize,
+    /// Whether nothing is held of that generation yet, so that it is a new
+    /// one, though it may have no line.
+    starts_over: bool,
+}
+
+fn continues(
+    connection: &Connection,
+    endpoint: i64,
+    log: &str,
+    whole: &[u8],
+) -> Result<Continues, Error> {
+    let (newest, held) = held(connection, endpoint, log)?;
+    Ok(if whole.starts_with(&held) {
+        Continues {
+            generation: newest.max(1),
+            from: held.len(),
+            starts_over: false,
+        }
+    } else {
+        Continues {
+            generation: newest + 1,
+            from: 0,
+            starts_over: true,
+        }
+    })
 }
 
 /// Whether the clock a player shows agrees with its host's, read in the zone
@@ -326,6 +419,10 @@ struct ToIngest {
     target: Id,
     log: String,
     whole: Vec<u8>,
+    /// The hash and the length of all that was read, a line cut short
+    /// included.
+    file_hash: blake3::Hash,
+    file_bytes: u64,
     lines: Vec<PlayLine>,
     host: Id,
     clock: Option<ClockPair>,
@@ -337,9 +434,12 @@ impl ToIngest {
     fn store(&self, write: &Write<'_>) -> Result<DeviceLogIngested, Error> {
         let connection = write.connection();
         let target = target_of(connection, self.target)?;
+        if !target.read {
+            return Err(Error::Invalid("the device's plays are not read"));
+        }
         let mut done = DeviceLogIngested::default();
         // A log with no whole line yet tells nothing of whose it is.
-        if !self.whole.is_empty() {
+        if target.endpoint.is_some() || !self.whole.is_empty() {
             let endpoint = match target.endpoint {
                 Some(endpoint) => endpoint,
                 None => {
@@ -380,12 +480,15 @@ impl ToIngest {
         done: &mut DeviceLogIngested,
     ) -> Result<(), Error> {
         let connection = write.connection();
-        let (newest, held) = held(connection, endpoint, &self.log)?;
-        let extends = self.whole.starts_with(&held);
-        let generation = if extends { newest.max(1) } else { newest + 1 };
-        let from = if extends { held.len() } else { 0 };
+        let Continues {
+            generation,
+            from,
+            starts_over,
+        } = continues(connection, endpoint, &self.log, &self.whole)?;
         let added = self.whole.get(from..).unwrap_or_default();
-        if added.is_empty() {
+        // A log that was emptied is a generation that has no line yet: what
+        // it is found to hold next is new, whatever it repeats.
+        if added.is_empty() && !starts_over {
             return Ok(());
         }
         let host: i64 = connection
@@ -401,13 +504,7 @@ impl ToIngest {
         let agreed = self
             .clock
             .map(|clock| clock_agrees(target.listener, clock, host_zone, &periods));
-        let previous_ms: Option<i64> = connection.query_row(
-            "SELECT max(at) FROM (
-               SELECT last_read_at_ms AS at FROM sync_target WHERE endpoint_id = ?1
-               UNION ALL SELECT read_at_ms FROM device_log_read WHERE endpoint_id = ?1)",
-            [endpoint],
-            |row| row.get(0),
-        )?;
+        let previous_ms = last_read(connection, endpoint)?;
         connection.execute(
             "INSERT INTO device_log_read
                (endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
@@ -417,8 +514,8 @@ impl ToIngest {
                 endpoint,
                 self.log,
                 generation,
-                blake3::hash(&self.whole).as_bytes(),
-                sql_int(self.whole.len() as u64),
+                self.file_hash.as_bytes(),
+                sql_int(self.file_bytes),
                 self.read_at_ms,
                 host,
                 self.clock.map(|clock| clock.device_ms),
@@ -428,6 +525,9 @@ impl ToIngest {
             ],
         )?;
         let read = connection.last_insert_rowid();
+        if added.is_empty() {
+            return Ok(());
+        }
         connection.execute(
             "INSERT INTO device_log_segment
                (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
@@ -452,35 +552,26 @@ impl ToIngest {
             periods: &periods,
         };
         let before = texts_before(connection, endpoint, &self.log, generation)?;
+        let (new, copies) = reading.new_lines(&self.lines, from as u64, &before)?;
+        done.copies = copies;
         let mut observations = BTreeSet::new();
-        for (order, line) in self.lines.iter().enumerate() {
-            if line.offset < from as u64 {
-                continue;
-            }
-            let resolved = reading.resolve(line)?;
-            let held_before = before.contains(&line.text);
-            // Two plays cannot end in the same second at the same position,
-            // as long as the second is one that was.
-            if held_before && resolved.dated {
-                done.copies += 1;
-                continue;
-            }
+        for one in new {
             observations.insert(self.store_line(
                 write,
                 &Stored {
                     endpoint,
                     read,
                     generation,
-                    order: order as u64,
+                    order: one.order,
                     listener: target.listener,
-                    lifetime: resolved.lifetime,
-                    possible_repeat: held_before,
+                    lifetime: one.resolved.lifetime,
+                    possible_repeat: one.held_before,
                 },
-                line,
+                one.line,
             )?);
             done.lines += 1;
-            done.matched += u64::from(resolved.lifetime.is_some());
-            done.possible_repeats += u64::from(held_before);
+            done.matched += u64::from(one.resolved.lifetime.is_some());
+            done.possible_repeats += u64::from(one.held_before);
         }
         crate::history_store::rederive(write, &observations, PlayRule::CURRENT)?;
         for observation in observations {
@@ -585,7 +676,8 @@ const PLAYS: &str = "FROM sync_target t
     LEFT JOIN track_appearance heard ON heard.id = coalesce(pe.appearance_id, held.appearance_id)
     LEFT JOIN track_appearance ta ON ta.id = heard.canonical_id
     LEFT JOIN recording rec ON rec.id = coalesce(pe.recording_id, ta.recording_id)
-    LEFT JOIN release rel ON rel.id = ta.release_id
+    LEFT JOIN release own ON own.id = ta.release_id
+    LEFT JOIN release rel ON rel.id = own.canonical_id
     LEFT JOIN picture pic ON pic.id = rel.display_picture_id
     LEFT JOIN artist_credit ac
       ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
@@ -603,12 +695,13 @@ struct Sent {
     clock_agreed: bool,
     scrobbles: bool,
     state: Option<String>,
+    excluded: bool,
 }
 
 const SENT: &str = "d.sync_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
     CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_utc_ms END,
     coalesce(r.clock_agreed, 0), t.scrobble_plays AND t.read_plays AND t.setup = 'ready',
-    del.state, d.possible_repeat";
+    del.state, d.possible_repeat, coalesce(pe.excluded, 0)";
 
 fn sent(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Sent> {
     let possible_repeat: bool = row.get(at + 5)?;
@@ -620,6 +713,7 @@ fn sent(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Sent> {
         clock_agreed: row.get(at + 2)?,
         scrobbles: row.get(at + 3)?,
         state: row.get(at + 4)?,
+        excluded: row.get(at + 6)?,
     })
 }
 
@@ -627,6 +721,8 @@ impl Sent {
     fn delivery(&self, sending: Option<SendingTo>, now_ms: i64) -> SyncDeviceDelivery {
         let not = |why| SyncDeviceDelivery::NotSent { why };
         match self.state.as_deref() {
+            // It is withdrawn when its turn comes.
+            Some("pending") if self.excluded => return SyncDeviceDelivery::Withdrawn,
             Some("pending") => return SyncDeviceDelivery::Pending,
             Some("sending") => return SyncDeviceDelivery::Sending,
             Some("accepted") => return SyncDeviceDelivery::Accepted,
@@ -652,6 +748,9 @@ impl Sent {
         if at < now_ms - SEND_WITHIN_MS {
             return not(SyncDeviceNotSent::TooOld);
         }
+        if self.excluded {
+            return SyncDeviceDelivery::Withdrawn;
+        }
         // Recorded the next time deliveries are planned.
         SyncDeviceDelivery::Pending
     }
@@ -661,17 +760,28 @@ impl LibraryStore {
     /// Takes in one read of a log of `read.target`, whose lines `driver`
     /// reads: archives what is new of it, keeps each new line as an
     /// observation and derives its play, in one transaction. What was read
-    /// before adds nothing.
+    /// before adds nothing. A device that is not set up, or whose plays are
+    /// not read, is refused, and nothing is written.
     pub fn ingest_device_log(
         &self,
         read: &DeviceLogRead<'_>,
         driver: &dyn DeviceDriver,
     ) -> Result<DeviceLogIngested, Error> {
+        // Refused before anything is worked out, and again in the write.
+        let target = read.target;
+        if !self
+            .read(move |connection| target_of(connection, target))?
+            .read
+        {
+            return Err(Error::Invalid("the device's plays are not read"));
+        }
         let whole = whole_lines(read.bytes);
         let to_ingest = ToIngest {
             target: read.target,
             log: read.log.to_owned(),
             whole: whole.to_vec(),
+            file_hash: blake3::hash(read.bytes),
+            file_bytes: read.bytes.len() as u64,
             lines: driver.play_lines(read.log, whole),
             host: read.host,
             clock: read.clock,
@@ -703,6 +813,76 @@ impl LibraryStore {
             possible_repeats,
             copies,
             rebound,
+        })
+    }
+
+    /// What taking in a read of a log would come to, with nothing written:
+    /// how many new plays it holds, how many are of a file Ritornel wrote,
+    /// and how many would be sent to `sending`. For a device that is not set
+    /// up yet, as it is now.
+    pub fn preview_device_log(
+        &self,
+        read: &DeviceLogRead<'_>,
+        driver: &dyn DeviceDriver,
+        sending: Option<SendingTo>,
+    ) -> Result<SyncDeviceFirstPlays, Error> {
+        let whole = whole_lines(read.bytes);
+        let lines = driver.play_lines(read.log, whole);
+        let now_ms = self.clock_now_ms();
+        let (target, log, clock) = (read.target, read.log, read.clock);
+        self.read_snapshot(move |connection| {
+            let target = target_of(connection, target)?;
+            let endpoint = match target.endpoint {
+                Some(endpoint) => Some(endpoint),
+                None => forgotten_endpoint(connection, target.row, log, whole)?,
+            };
+            let Some(endpoint) = endpoint else {
+                // Every line is of a file this library knows nothing of.
+                return Ok(SyncDeviceFirstPlays {
+                    read: lines.len() as u64,
+                    matched: 0,
+                    to_scrobble: 0,
+                });
+            };
+            let continues = continues(connection, endpoint, log, whole)?;
+            let before = texts_before(connection, endpoint, log, continues.generation)?;
+            let periods = crate::history_store::zone_periods(connection)?;
+            let reading = Reading {
+                connection,
+                endpoint,
+                listener: target.listener,
+                read_at_ms: now_ms,
+                previous_ms: last_read(connection, endpoint)?,
+                host_zone: read.host_zone,
+                periods: &periods,
+            };
+            let (new, _) = reading.new_lines(&lines, continues.from as u64, &before)?;
+            let agreed = clock.is_some_and(|clock| {
+                clock_agrees(target.listener, clock, read.host_zone, &periods)
+            });
+            let sent = |one: &&NewLine<'_>| {
+                let (Some(at), Some(sending)) = (one.resolved.at_ms, sending) else {
+                    return false;
+                };
+                let line = one.line;
+                let counts = line
+                    .position_ms
+                    .zip(line.length_ms)
+                    .is_some_and(|(position, length)| PlayRule::CURRENT.counts(position, length));
+                agreed
+                    && target.scrobbled
+                    && counts
+                    && at >= sending.from_ms
+                    && at >= now_ms - SEND_WITHIN_MS
+            };
+            Ok(SyncDeviceFirstPlays {
+                read: new.len() as u64,
+                matched: new
+                    .iter()
+                    .filter(|one| one.resolved.lifetime.is_some())
+                    .count() as u64,
+                to_scrobble: new.iter().filter(sent).count() as u64,
+            })
         })
     }
 
@@ -738,6 +918,8 @@ impl LibraryStore {
     ) -> Result<(u64, Vec<SyncDevicePlay>), Error> {
         let now_ms = self.clock_now_ms();
         self.read_snapshot(move |connection| {
+            // Told from one whose log holds nothing.
+            target_of(connection, target)?;
             let endpoint = account_endpoint(connection, sending)?;
             let total: i64 = connection.query_row(
                 &format!("SELECT count(*) {PLAYS}"),
@@ -759,16 +941,16 @@ impl LibraryStore {
                 (target.as_bytes(), endpoint, sql_int(limit), sql_int(offset)),
                 |row| {
                     let sent = sent(row, 0)?;
-                    let appearance = id(row, 6)?;
+                    let appearance = id(row, 7)?;
                     Ok(SyncDevicePlay {
                         appearance_id: appearance,
-                        title: row.get(7)?,
-                        artist: row.get(8)?,
+                        title: row.get(8)?,
+                        artist: row.get(9)?,
                         path: match appearance {
                             Some(_) => None,
-                            None => Some(row.get(9)?),
+                            None => Some(row.get(10)?),
                         },
-                        art_id: id(row, 10)?,
+                        art_id: id(row, 11)?,
                         at_ms: sent.at_ms,
                         delivery: sent.delivery(sending, now_ms),
                     })

@@ -828,11 +828,14 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
          LEFT JOIN history_endpoint e ON e.id = o.endpoint_id
          LEFT JOIN observation_import imported ON imported.observation_id = o.id
          -- The track as the library shows it: the play's own appearance,
-         -- or for one not bound, the appearance its listen queued, before
-         -- the recording's own title and credit.
+         -- or for one not bound, the appearance its listen queued or its
+         -- player's file was of, before the recording's own title and credit.
          LEFT JOIN observation_listen heard ON heard.observation_id = o.id
+         LEFT JOIN observation_device_log logged ON logged.observation_id = o.id
+         LEFT JOIN sync_object held ON held.id = logged.sync_object_id
          LEFT JOIN track_appearance queued
-           ON p.recording_id IS NULL AND queued.id = heard.queued_appearance_id
+           ON p.recording_id IS NULL
+          AND queued.id = coalesce(heard.queued_appearance_id, held.appearance_id)
          LEFT JOIN release queued_release ON queued_release.id = queued.release_id
          LEFT JOIN recording rec ON rec.id = p.recording_id
          LEFT JOIN track_appearance ta ON ta.id = p.appearance_id

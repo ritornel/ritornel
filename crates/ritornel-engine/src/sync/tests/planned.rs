@@ -529,6 +529,81 @@ fn what_cannot_be_written_is_blocked_and_what_is_there_stays() {
 }
 
 #[test]
+fn a_file_in_the_place_of_a_folder_is_in_the_way_before_a_run_is_frozen() {
+    for taken in [
+        "Music/Moss Arcade",
+        "Music/moss arcade/TIN WEATHER",
+        "Music",
+    ] {
+        let mut states = States::new();
+        states.want(1, Ok(made(1, 4_500))).see(taken, 10);
+        assert_eq!(
+            states.told(),
+            [(Kind::Blocked, Reason::PathTaken, 1)],
+            "{taken}"
+        );
+        // Nor does one that went missing go back there.
+        states.wrote(1, 4_500).absent(1);
+        assert_eq!(states.told(), [(Kind::Blocked, Reason::PathTaken, 1)]);
+    }
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500)));
+    states.see("Music/Moss Arcade/Tin Weather II", 10);
+    assert_eq!(states.told(), [(Kind::Add, Reason::Source, 1)]);
+}
+
+#[test]
+fn of_two_files_of_a_track_the_one_that_is_as_it_would_be_written_is_its_own() {
+    // A replace by another format, cut short before the old file went.
+    let mut states = States::new();
+    let mut file = made(1, 3_000);
+    (file.key, file.codec) = (key(1, "Kites", Codec::Mp3, 1), Codec::Mp3);
+    states.want(1, Ok(file.clone())).holds(1, 4_500);
+    let mp3 = path(1).replace(".flac", ".mp3");
+    states.baselines.push(Baseline {
+        object: 201,
+        path: mp3.clone(),
+        key: file.key,
+        signature: sig(3_000, 2),
+        ..states.baselines[0].clone()
+    });
+    states.see(&mp3, 3_000);
+    let plan = states.plan();
+    assert_eq!(told(&plan), [(Kind::Remove, Reason::NotWanted, 1)]);
+    assert_eq!(plan.actions[0].path, Some(path(1)));
+    // Retagged since, it is still the one that has the audio.
+    let mut retagged = file;
+    retagged.key = key(1, "Lanterns", Codec::Mp3, 1);
+    states.tracks.get_mut(&1).unwrap().file = Ok(retagged);
+    let plan = states.plan();
+    assert_eq!(
+        told(&plan),
+        [
+            (Kind::Remove, Reason::NotWanted, 1),
+            (Kind::Replace, Reason::Tags, 1)
+        ]
+    );
+    assert_eq!(plan.actions[1].path, Some(mp3));
+    // With nothing to choose by, the last written is.
+    states.tracks.get_mut(&1).unwrap().file = Err(Unmade::NoSource);
+    let plan = states.plan();
+    assert_eq!(plan.actions[0].path, Some(path(1)));
+    assert_eq!(plan.actions[0].kind, Kind::Remove);
+}
+
+#[test]
+fn a_file_given_up_to_the_device_is_unmanaged_in_the_room_after() {
+    let mut states = States::new();
+    states.holds(1, 4_500).masters.insert(1, Master::Gone);
+    states.choose(SyncDeviceChoice::KeepDevice);
+    let plan = states.plan();
+    assert_eq!(plan.room.now.managed_bytes, 5_000);
+    let after = plan.room.after.unwrap();
+    assert_eq!((after.managed_bytes, after.unmanaged_bytes), (0, 5_000));
+    assert_eq!(after.free_bytes, 500_000);
+}
+
+#[test]
 fn files_ritornel_did_not_write_are_counted_and_never_touched() {
     let mut states = States::new();
     states.holds(1, 4_500).want(1, Ok(made(1, 4_500)));

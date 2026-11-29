@@ -9,8 +9,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, fsync, mkdirat, open, openat, renameat,
-    statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, fstatvfs, fsync, mkdirat, open, openat,
+    renameat, stat, statat, unlinkat,
 };
 use rustix::io::Errno;
 
@@ -52,7 +52,39 @@ fn entry(stat: &Stat) -> Entry {
     }
 }
 
+/// Which folder this is: its filesystem and its place on it.
+// The fields' types differ from one Unix to another.
+#[allow(clippy::unnecessary_cast)]
+fn id(stat: &Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
 impl Folder {
+    /// The same folder, open once more.
+    pub(crate) fn again(&self) -> io::Result<Self> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
+    /// Whether this is still the folder at `path`. A volume taken away, or
+    /// another mounted in its place, is not.
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        match (fstat(&self.0), stat(path)) {
+            (Ok(mine), Ok(there)) => id(&mine) == id(&there),
+            _ => false,
+        }
+    }
+
+    /// How much room the volume it is on has.
+    pub(crate) fn storage(&self) -> io::Result<Storage> {
+        let disk = fstatvfs(&self.0)?;
+        let cluster = disk.f_frsize.max(1);
+        Ok(Storage {
+            total_bytes: disk.f_blocks.saturating_mul(cluster),
+            free_bytes: disk.f_bavail.saturating_mul(cluster),
+            cluster_bytes: cluster,
+        })
+    }
+
     /// Opens the folder at `root`, following it if it is a link, as it was
     /// given.
     pub(crate) fn root(root: &Path) -> io::Result<Self> {
@@ -139,17 +171,6 @@ impl Folder {
             Err(error) => Err(error.into()),
         }
     }
-}
-
-/// How much room the volume that holds `root` has.
-pub(crate) fn storage(root: &Path) -> io::Result<Storage> {
-    let disk = rustix::fs::statvfs(root)?;
-    let cluster = disk.f_frsize.max(1);
-    Ok(Storage {
-        total_bytes: disk.f_blocks.saturating_mul(cluster),
-        free_bytes: disk.f_bavail.saturating_mul(cluster),
-        cluster_bytes: cluster,
-    })
 }
 
 /// Makes `link` a symbolic link to `target`.

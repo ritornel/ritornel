@@ -18,6 +18,7 @@ use ritornel_device::{
 };
 
 use crate::list::ListError;
+use crate::playback::FileFacts;
 use crate::playback::tests::{ALBUM, catalog};
 use crate::sync::*;
 use crate::testing::{CountingEntropy, FixedClock, Scratch};
@@ -82,7 +83,8 @@ fn rig() -> Rig {
     for track in &ALBUM {
         let path = rig.master(track.file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, track.title).unwrap();
+        fs::write(&path, track.title).unwrap();
+        rig.scan(track.file);
     }
     fs::create_dir(rig.folder()).unwrap();
     let format = serde_json::to_string(&SyncDeviceFormat {
@@ -152,6 +154,15 @@ impl Rig {
                 Ok(String::new())
             })
             .unwrap();
+    }
+
+    /// Records a master's length and time, as a scan does.
+    fn scan(&self, file: &str) {
+        let facts = FileFacts::of(&fs::metadata(self.master(file)).unwrap());
+        self.sql(&format!(
+            "UPDATE source_item SET size_bytes = {}, mtime_ms = {} WHERE provider_key = '{file}'",
+            facts.size_bytes, facts.mtime_ms
+        ));
     }
 
     fn count(&self, sql: &str) -> i64 {
@@ -249,8 +260,8 @@ impl Rig {
             .into_iter()
             .map(|path| {
                 let key = ObjectKey::Path(ObjectPath::new(&path).unwrap());
-                let there = match session.signature(&key) {
-                    Ok(signature) => Some(signature),
+                let there = match session.whole(&key) {
+                    Ok(whole) => Some(whole),
                     Err(DeviceError::NotFound) => None,
                     Err(error) => panic!("{error}"),
                 };
@@ -511,6 +522,127 @@ fn a_run_cut_off_is_settled_by_what_the_device_shows_and_the_next_plan_does_the_
 }
 
 #[test]
+fn a_replacement_recovered_takes_over_at_one_moment() {
+    let mut at = rig();
+    at.want_everything();
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 4);
+    at.look();
+    at.sql("UPDATE artist_credit SET display_text = 'The Moss Arcade'");
+    // The files were written long before they were asked to be replaced.
+    at.sql("DROP TRIGGER sync_object_ends_once; UPDATE sync_object SET written_at_ms = 5");
+    let mut retag = at.look();
+    at.cut_off(2, &mut retag, 4);
+    // Found an hour later, each took over when it was asked for.
+    at.clock.set(T0 + 3_600_000);
+    at.look();
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM sync_object old
+             JOIN sync_object new ON new.object_key = old.object_key
+              AND new.written_at_ms = old.ended_at_ms
+             WHERE old.end_reason = 'replaced' AND new.ended_at_ms IS NULL
+               AND old.ended_at_ms = {}",
+            T0 - 5
+        )),
+        4
+    );
+    // One written after it was asked for, by a clock set back, never ends
+    // before it began, and the next begins there.
+    at.sql("UPDATE artist_credit SET display_text = 'Moss Arcades'");
+    at.sql(&format!(
+        "UPDATE sync_object SET written_at_ms = {} WHERE ended_at_ms IS NULL",
+        T0 + 9
+    ));
+    let mut again = at.look();
+    at.cut_off(3, &mut again, 4);
+    at.look();
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM sync_object WHERE ended_at_ms = {0} AND written_at_ms = {0}",
+            T0 + 9
+        )),
+        4
+    );
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM sync_object WHERE ended_at_ms IS NULL AND written_at_ms = {}",
+            T0 + 9
+        )),
+        4
+    );
+}
+
+#[test]
+fn a_replace_by_another_format_cut_short_between_its_two_files_leaves_the_new_one() {
+    let mut at = rig();
+    at.want_everything();
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 4);
+    at.look();
+    let format = serde_json::to_string(&SyncDeviceFormat {
+        lossless: SyncDeviceLossless::Encode {
+            target: ritornel_contract::transcode::Target::Mp3 {
+                mode: ritornel_contract::transcode::Mp3::V0,
+            },
+        },
+        hi_res: SyncDeviceHiRes::AsIs,
+        lossy: SyncDeviceLossy::AsIs,
+    })
+    .unwrap();
+    at.sql(&format!("UPDATE sync_target SET format_json = '{format}'"));
+    let mut encoded = at.look();
+    assert_eq!(encoded.plan.counts.replace.format.tracks, 4);
+    let mut action = encoded.plan.actions[0].clone();
+    let (flac, mp3) = (action.old.clone().unwrap().1, action.path.clone().unwrap());
+    assert!(flac.ends_with(".flac") && mp3.ends_with(".mp3"));
+    at.cut_off(2, &mut encoded, 0);
+    // The new file was published, and the old one was not yet deleted.
+    action.old = None;
+    carry_out(&mut encoded, &action);
+    let after = at.look();
+    let of_first: Vec<_> = after
+        .plan
+        .actions
+        .iter()
+        .filter(|one| one.appearance == action.appearance)
+        .map(|one| (one.kind, one.path.clone().unwrap()))
+        .collect();
+    assert_eq!(of_first, [(Kind::Remove, flac.clone())]);
+    assert_eq!(after.plan.counts.replace.format.tracks, 3);
+    let mut after = after;
+    at.cut_off(3, &mut after, 4);
+    assert!(at.told().is_empty());
+    assert!(!at.folder().join(flac).exists());
+    assert!(at.folder().join(mp3).exists());
+}
+
+#[test]
+fn an_action_in_doubt_is_done_only_if_all_of_its_file_is_there() {
+    let mut at = rig();
+    at.want_everything();
+    let mut first = at.look();
+    at.cut_off(1, &mut first, 0);
+    // Each path holds a file whose length and ends are the ones meant.
+    let found: HashMap<String, Option<Expected>> = first
+        .plan
+        .actions
+        .iter()
+        .map(|action| {
+            let meant = expected(&bytes_of(action.file.as_ref().unwrap()));
+            let other = Expected {
+                digest: Digest([9; 32]),
+                ..meant
+            };
+            (action.path.clone().unwrap(), Some(other))
+        })
+        .collect();
+    let settled = at.library.sync_settle(TARGET, found).unwrap();
+    assert_eq!((settled.done, settled.conflicts), (0, 4));
+    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+}
+
+#[test]
 fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_next_plan() {
     let mut at = rig();
     at.want_everything();
@@ -610,6 +742,34 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
             .sync_master(at.appearances[n], at.server, &at.roots())
             .unwrap()
     };
+    assert_eq!(master(&at, 0), Master::Here);
+    // One was cut short, or written over at its length, since it was scanned:
+    // it is not the last copy's equal until a scan has read it.
+    let first = at.master(ALBUM[0].file);
+    let whole = fs::read(&first).unwrap();
+    let scanned = fs::metadata(&first).unwrap().modified().unwrap();
+    let touch = |at| {
+        fs::File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(at)
+            .unwrap()
+    };
+    fs::write(&first, &whole[..4]).unwrap();
+    touch(scanned);
+    assert_eq!(master(&at, 0), Master::Unreachable);
+    fs::write(&first, vec![b'x'; whole.len()]).unwrap();
+    touch(scanned + std::time::Duration::from_secs(60));
+    assert_eq!(master(&at, 0), Master::Unreachable);
+    assert_eq!(
+        at.told()
+            .into_iter()
+            .filter(|told| *told == (Kind::Blocked, Reason::MasterUnavailable))
+            .count(),
+        1
+    );
+    at.scan(ALBUM[0].file);
     assert_eq!(master(&at, 0), Master::Here);
     // One goes, while its folder stays and no scan has run.
     fs::remove_file(at.master(ALBUM[0].file)).unwrap();
@@ -762,7 +922,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
     assert_eq!(
         as_is.size,
         FileSize {
-            bytes: 1000,
+            bytes: ALBUM[0].title.len() as u64,
             exact: true
         }
     );
@@ -806,7 +966,7 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
         first.size,
         FileSize {
             bytes: 400_000 + around,
-            exact: true
+            exact: false
         }
     );
     assert_eq!(first.encode_ms, 240_000, "it is remembered, and not kept");
@@ -827,7 +987,8 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
         first.key.changed_since(&as_is.key),
         Some(crate::transcode::Changed::Format)
     );
-    // What was written before is as long as it was, whatever its tags.
+    // What was written before is about as long as it was, whatever its tags,
+    // and just as long where nothing changed.
     at.sql(&format!(
         "INSERT INTO sync_object
            (target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
@@ -836,12 +997,16 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
          UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = 2;",
         hex(second.key.as_bytes())
     ));
+    at.sql("UPDATE track_appearance SET display_title = 'Lanternfish' WHERE id = 2");
+    let unchanged = file(&at.inputs().unwrap(), 2).size;
+    assert_eq!((unchanged.bytes, unchanged.exact), (333, true));
+    at.sql("UPDATE track_appearance SET display_title = 'Lanterns' WHERE id = 2");
     let third = file(&at.inputs().unwrap(), 2);
     assert_eq!(
         third.size,
         FileSize {
             bytes: 333,
-            exact: true
+            exact: false
         }
     );
     assert_eq!(

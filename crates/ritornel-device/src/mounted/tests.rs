@@ -541,12 +541,49 @@ fn a_sidecar_goes_only_beside_a_file_written_since_the_inventory_with_its_own_he
 }
 
 #[test]
-fn a_log_is_read_by_its_name_alone_and_a_volume_taken_away_is_detached() {
+fn a_sidecar_the_inventory_saw_in_another_case_or_composition_stays_and_is_counted_once() {
+    const HEADER: &[u8] = &[0, 5, 0x16, 7];
     let dir = scratch();
-    let root = dir.path().join("volume");
-    fs::create_dir_all(root.join(".player")).unwrap();
-    fs::write(root.join(".player/plays.log"), b"one\ntwo\n").unwrap();
-    let mut session = adopted(&root);
+    let music = dir.path().join("Music");
+    fs::create_dir(&music).unwrap();
+    // As a volume that ignores case, or gives names decomposed, lists them.
+    fs::write(music.join("._SONG.MP3"), HEADER).unwrap();
+    fs::write(music.join("._Cafe\u{301}.mp3"), HEADER).unwrap();
+    let mut session = adopted(dir.path());
+    for (path, sidecar) in [
+        ("Music/song.mp3", "._song.mp3"),
+        ("Music/Caf\u{e9}.mp3", "._Caf\u{e9}.mp3"),
+    ] {
+        put(&mut session, path, b"a", None).unwrap();
+        // Where names are told apart by case, the one beside it too.
+        fs::write(music.join(sidecar), HEADER).unwrap();
+    }
+    put(&mut session, "Music/new.mp3", b"a", None).unwrap();
+    fs::write(music.join("._new.mp3"), b"not one of the system's").unwrap();
+    let keys = [
+        keyed("Music/song.mp3"),
+        keyed("Music/Caf\u{e9}.mp3"),
+        keyed("Music/new.mp3"),
+        keyed("Music/new.mp3"),
+    ];
+    let found = session.clear_sidecars(&ALLOWED, &keys).unwrap();
+    assert_eq!(
+        found,
+        Sidecars {
+            removed: 0,
+            left: 3
+        }
+    );
+    assert!(music.join("._song.mp3").exists());
+    assert!(music.join("._Caf\u{e9}.mp3").exists());
+}
+
+#[test]
+fn a_log_is_read_by_its_name_alone() {
+    let dir = scratch();
+    fs::create_dir_all(dir.path().join(".player")).unwrap();
+    fs::write(dir.path().join(".player/plays.log"), b"one\ntwo\n").unwrap();
+    let mut session = adopted(dir.path());
     assert_eq!(
         session.play_logs().unwrap(),
         [PlayLog {
@@ -559,12 +596,120 @@ fn a_log_is_read_by_its_name_alone_and_a_volume_taken_away_is_detached() {
         b"two\n"
     );
     assert!(session.read_play_log(".player/plays.log", 0, 1).is_err());
-    fs::remove_dir_all(&root).unwrap();
-    let key = keyed("Music/a.mp3");
+}
+
+/// The root cannot be moved away on Windows while a session holds it.
+#[cfg(unix)]
+#[test]
+fn a_volume_taken_away_is_detached_and_another_in_its_place_is_not_touched() {
+    let dir = scratch();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    let mut session = adopted(&root);
+    put(&mut session, "Music/a.mp3", b"first", None).unwrap();
+    let signature = expected(b"first").signature;
     let gone = |done: Result<()>| matches!(done, Err(DeviceError::Detached));
-    assert!(gone(session.stat(&[key]).map(drop)));
-    assert!(gone(put(&mut session, "Music/a.mp3", b"a", None).map(drop)));
-    assert!(gone(session.read_marker(Marker::Root).map(drop)));
+    let refused = |session: &mut MountedSession<Plain>| {
+        let key = keyed("Music/a.mp3");
+        assert!(gone(session.stat(std::slice::from_ref(&key)).map(drop)));
+        assert!(gone(session.signature(&key).map(drop)));
+        assert!(gone(session.whole(&key).map(drop)));
+        assert!(gone(session.read_range(&key, 0, 1).map(drop)));
+        assert!(gone(session.read_marker(Marker::Root).map(drop)));
+        assert!(gone(session.storage().map(drop)));
+        assert!(gone(put(session, "Music/b.mp3", b"b", None).map(drop)));
+        assert!(gone(session.delete(&ALLOWED, &key, signature)));
+        assert!(gone(session.write_marker(
+            &ALLOWED,
+            Marker::Root,
+            &marker().to_text()
+        )));
+        assert!(gone(session.clear_partial(&ALLOWED)));
+    };
+    let away = dir.path().join("away");
+    fs::rename(&root, &away).unwrap();
+    refused(&mut session);
+    // Another volume at the same place, with the same files and marker.
+    fs::create_dir(&root).unwrap();
+    let mut other = adopted(&root);
+    put(&mut other, "Music/a.mp3", b"first", None).unwrap();
+    refused(&mut session);
+    for volume in [&root, &away] {
+        assert_eq!(fs::read(volume.join("Music/a.mp3")).unwrap(), b"first");
+        assert!(!volume.join("Music/b.mp3").exists());
+    }
+    // Put back, it is the one that was held.
+    drop(other);
+    fs::remove_dir_all(&root).unwrap();
+    fs::rename(&away, &root).unwrap();
+    session
+        .delete(&ALLOWED, &keyed("Music/a.mp3"), signature)
+        .unwrap();
+}
+
+/// Windows refuses to move a folder a session holds.
+#[cfg(windows)]
+#[test]
+fn a_root_that_is_held_is_not_moved() {
+    let dir = scratch();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    let session = adopted(&root);
+    let away = dir.path().join("away");
+    assert!(fs::rename(&root, &away).is_err());
+    drop(session);
+    fs::rename(&root, &away).unwrap();
+}
+
+#[test]
+fn a_file_is_told_whole_where_its_ends_do_not_tell_it() {
+    let dir = scratch();
+    let mut session = adopted(dir.path());
+    let mut bytes = vec![3; 3 * SAMPLE_BYTES as usize];
+    let before = expected(&bytes);
+    put(&mut session, "Music/a.mp3", &bytes, None).unwrap();
+    let key = keyed("Music/a.mp3");
+    assert_eq!(session.whole(&key).unwrap(), before);
+    bytes[(SAMPLE_BYTES + 9) as usize] = 4;
+    fs::write(dir.path().join("Music/a.mp3"), &bytes).unwrap();
+    let after = session.whole(&key).unwrap();
+    assert_eq!(after.signature, before.signature);
+    assert_ne!(after.digest, before.digest);
+    assert_eq!(after, expected(&bytes));
+}
+
+#[test]
+fn what_an_earlier_run_staged_is_passed_over_until_it_may_be_cleared() {
+    let dir = scratch();
+    let staging = dir.path().join(".ritornel/tmp");
+    fs::create_dir_all(&staging).unwrap();
+    for part in ["1.part", "2.part"] {
+        fs::write(staging.join(part), b"half").unwrap();
+    }
+    // Nothing may be cleared before the marker is written, and it is.
+    let mut session = session(dir.path());
+    inventory(&mut session, INVENTORY);
+    assert!(session.clear_partial(&ALLOWED).is_err());
+    session
+        .write_marker(&ALLOWED, Marker::Root, &marker().to_text())
+        .unwrap();
+    put(&mut session, "Music/a.mp3", b"a", None).unwrap();
+    // A put that fails leaves what is not its own.
+    let mut short = &b"b"[..];
+    let failed = session.put(
+        &ALLOWED,
+        Put {
+            path: &at("Music/b.mp3"),
+            expected: expected(b"bb"),
+            replaces: None,
+            reader: &mut short,
+        },
+        &Going,
+    );
+    assert!(failed.is_err());
+    assert_eq!(parts_left(dir.path()), 2);
+    session.clear_partial(&ALLOWED).unwrap();
+    assert_eq!(parts_left(dir.path()), 0);
 }
 
 #[test]

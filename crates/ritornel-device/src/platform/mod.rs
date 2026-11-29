@@ -28,9 +28,9 @@ mod other_unix;
 ))]
 use other_unix as system;
 
+pub(crate) use system::Folder;
 #[cfg(test)]
 pub(crate) use system::link;
-pub(crate) use system::{Folder, storage};
 
 /// What something in a folder is, without following it if it is a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

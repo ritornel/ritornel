@@ -568,6 +568,10 @@ pub trait DeviceSession: Send {
     /// What an object is recognised by before it is destroyed.
     fn signature(&mut self, key: &ObjectKey) -> Result<Signature>;
 
+    /// All an object is told by, the digest of all of it included: what says
+    /// that it is what was to be written, where nothing recorded that it was.
+    fn whole(&mut self, key: &ObjectKey) -> Result<Expected>;
+
     /// The logs the device keeps of what it played.
     fn play_logs(&mut self) -> Result<Vec<PlayLog>>;
 

@@ -83,6 +83,21 @@ pub struct Baseline {
     pub signature: Signature,
 }
 
+/// Of the files one appearance has on a device, the one that is its own: the
+/// one that is as it would be written now, or at least has that audio, and of
+/// those the last that was written. A replacement cut short before the old
+/// file went leaves two.
+pub(super) fn canonical<'a>(
+    of: impl Iterator<Item = &'a Baseline>,
+    wanted: Option<&ProjectionKey>,
+) -> Option<&'a Baseline> {
+    of.max_by_key(|baseline| {
+        let same = wanted.is_some_and(|key| *key == baseline.key);
+        let same_audio = wanted.is_some_and(|key| key.same_audio(&baseline.key));
+        (same, same_audio, baseline.object)
+    })
+}
+
 /// Whether what a file was made from is there to make it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Master {
@@ -476,6 +491,17 @@ enum Wanted {
     Conflict,
 }
 
+/// Whether a file at `path` would be where one of these is, or under one: a
+/// file in the place of a folder is as much in the way.
+fn blocked_by(files: &HashSet<String>, path: &str) -> bool {
+    let path = folded(path);
+    files.contains(&path)
+        || path
+            .match_indices('/')
+            .filter_map(|(at, _)| path.get(..at))
+            .any(|folder| files.contains(folder))
+}
+
 /// A plan being made.
 struct Making<'a> {
     inputs: Inputs<'a>,
@@ -563,12 +589,32 @@ impl<'a> Making<'a> {
                     }
                 }
             };
-            let at = self.standing.len();
+            self.standing.push((baseline, standing));
+        }
+        let mut by_appearance: HashMap<i64, Vec<(usize, &'a Baseline)>> = HashMap::new();
+        for (at, (baseline, standing)) in self.standing.iter().enumerate() {
             // A file that stays the device's is no one's baseline.
             if !matches!(standing, Standing::Dropped) {
-                self.of_appearance.entry(baseline.appearance).or_insert(at);
+                by_appearance
+                    .entry(baseline.appearance)
+                    .or_default()
+                    .push((at, baseline));
             }
-            self.standing.push((baseline, standing));
+        }
+        for (appearance, files) in by_appearance {
+            let key = self
+                .inputs
+                .tracks
+                .get(&appearance)
+                .and_then(|track| track.file.as_ref().ok())
+                .map(|file| &file.key);
+            let own = canonical(files.iter().map(|(_, baseline)| *baseline), key);
+            if let Some((at, _)) = files
+                .iter()
+                .find(|(_, baseline)| own.is_some_and(|own| own.object == baseline.object))
+            {
+                self.of_appearance.insert(appearance, *at);
+            }
         }
     }
 
@@ -649,7 +695,7 @@ impl<'a> Making<'a> {
         let extension = file.codec.extension();
         let mut new_path = || {
             match paths.allocate(&track.names, extension, track.id) {
-                Some(path) if !in_the_way.contains(&folded(&path)) => Ok(path),
+                Some(path) if !blocked_by(in_the_way, &path) => Ok(path),
                 // What is there is left, and nothing is written beside it.
                 _ => Err(Wanted::Blocked(Reason::PathTaken)),
             }
@@ -700,7 +746,7 @@ impl<'a> Making<'a> {
             // It goes back where it was, unless it has another name now.
             Standing::Absent | Standing::Dropped => {
                 let same_format = baseline.path.ends_with(&format!(".{extension}"));
-                if same_format && !in_the_way.contains(&folded(&baseline.path)) {
+                if same_format && !blocked_by(in_the_way, &baseline.path) {
                     written(Wanted::Add(baseline.path.clone()))
                 } else {
                     match new_path() {
@@ -893,12 +939,8 @@ impl Making<'_> {
         let mut actions = Vec::new();
         let mut close = Vec::new();
         let mut missing_or_unwanted = 0;
-        let mut source_of: HashMap<i64, Id> = HashMap::new();
-        for unit in self.inputs.units {
-            for track in &unit.tracks {
-                source_of.insert(*track, unit.source);
-            }
-        }
+        // What stays on the device and is managed no more.
+        let mut given_up = 0;
         // What is wanted, in claim order.
         for unit in self.inputs.units.iter().take(cut.units) {
             for appearance in &unit.tracks {
@@ -957,7 +999,10 @@ impl Making<'_> {
                             kept.expect_old = None;
                             actions.push(kept);
                         }
-                        Unwanted::Drop => close.push(end(EndReason::Unmanaged)),
+                        Unwanted::Drop => {
+                            given_up += takes(baseline.signature.bytes, self.cluster());
+                            close.push(end(EndReason::Unmanaged));
+                        }
                         Unwanted::Conflict(choice) => actions.push(self.conflict(
                             baseline,
                             Reason::MasterGone,
@@ -988,7 +1033,7 @@ impl Making<'_> {
             unmanaged,
             cut,
             missing_or_unwanted,
-            &source_of,
+            given_up,
         )
     }
 
@@ -1103,7 +1148,7 @@ impl Making<'_> {
         unmanaged: &[&Object],
         cut: &Cut,
         missing_or_unwanted: u64,
-        source_of: &HashMap<i64, Id>,
+        given_up: u64,
     ) -> Plan {
         let cluster = self.cluster();
         let storage = &self.inputs.storage;
@@ -1192,7 +1237,7 @@ impl Making<'_> {
                 .filter(|file| encoded(file) && (file.encode_ms == 0) == made)
                 .count() as u64
         };
-        let (by_source, wanted, cut_amount) = self.amounts(&actions, cut, source_of);
+        let (by_source, wanted, cut_amount) = self.amounts(&actions, cut);
         let (gained, spent) = space_after(false);
         let unmanaged_bytes: u64 = unmanaged
             .iter()
@@ -1215,8 +1260,11 @@ impl Making<'_> {
                 reserve_bytes: cut.reserve,
                 now,
                 after: Some(SyncDeviceSpace {
-                    managed_bytes: cut.managed.saturating_sub(gained).saturating_add(spent),
-                    unmanaged_bytes,
+                    managed_bytes: cut
+                        .managed
+                        .saturating_sub(gained + given_up)
+                        .saturating_add(spent),
+                    unmanaged_bytes: unmanaged_bytes + given_up,
                     free_bytes: figures(false).free_after_bytes,
                 }),
                 over_bytes: (!fits).then(|| u64::try_from(over.max(0)).unwrap_or(u64::MAX)),
@@ -1258,7 +1306,6 @@ impl Making<'_> {
         &self,
         actions: &[Action],
         cut: &Cut,
-        source_of: &HashMap<i64, Id>,
     ) -> (
         Vec<SyncDeviceBySource>,
         Vec<(Id, SyncDeviceAmount)>,
@@ -1313,10 +1360,7 @@ impl Making<'_> {
             .iter()
             .filter(|action| matches!(action.kind, Kind::Add | Kind::Replace))
         {
-            let source = action
-                .source
-                .or_else(|| source_of.get(&action.appearance?).copied());
-            if let Some(source) = source {
+            if let Some(source) = action.source {
                 copied
                     .entry(source)
                     .or_default()

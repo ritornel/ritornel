@@ -14,7 +14,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::platform::{Folder, Kind, not_plain, storage};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::platform::{Folder, Kind, not_plain};
 use crate::{
     Authority, Close, DeviceError, DeviceSession, Digest, Expected, InventoryPage, InventoryScope,
     Marker, Object, ObjectKey, ObjectPath, PlayLog, Probe, Progress, Put, Result, RootMarker,
@@ -53,9 +55,12 @@ pub trait Family: Send {
     }
 }
 
-/// The plain files under a root, to read.
+/// The plain files under a root, to read. The root is held open, and what is
+/// under it is reached through it alone: a volume taken away while it is
+/// held, or another mounted at its path, is never taken for it.
 #[derive(Debug)]
 pub struct Files {
+    held: Folder,
     root: PathBuf,
 }
 
@@ -94,20 +99,25 @@ fn listed(path: String, bytes: u64, modified_ms: Option<i64>) -> Option<Object> 
 impl Files {
     /// The files under `root`, followed if it is a link, as it was given.
     pub fn under(root: &Path) -> Result<Self> {
-        // Held by its real path, so that a link to it changed later does
+        // Known by its real path, so that a link to it changed later does
         // not move it.
-        let files = Self {
-            root: std::fs::canonicalize(root)?,
-        };
-        files.folder(&[])?;
-        Ok(files)
+        let root = std::fs::canonicalize(root)?;
+        Ok(Self {
+            held: Folder::root(&root)?,
+            root,
+        })
+    }
+
+    /// Whether the root held is still what is at its path.
+    fn is_there(&self) -> bool {
+        self.held.is_at(&self.root)
     }
 
     fn folder(&self, folders: &[&str]) -> Result<Folder> {
-        let mut at = Folder::root(&self.root).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => DeviceError::Detached,
-            _ => DeviceError::from(error),
-        })?;
+        if !self.is_there() {
+            return Err(DeviceError::Detached);
+        }
+        let mut at = self.held.again()?;
         for part in folders {
             at = at.folder(part)?;
         }
@@ -164,6 +174,29 @@ impl Files {
     fn signature(&self, path: &ObjectPath) -> Result<Signature> {
         Ok(signature_of(&mut self.open(path)?)?)
     }
+
+    /// The folder `path` is in, held, and its name there.
+    fn place<'a>(&self, path: &'a ObjectPath) -> Result<(Folder, &'a str)> {
+        let (folders, name) = parts(&self.root, path)?;
+        Ok((self.folder(&folders)?, name))
+    }
+}
+
+/// All a file is told by, read whole from one open file.
+pub fn whole_of(file: &mut File) -> io::Result<Expected> {
+    let signature = signature_of(file)?;
+    file.rewind()?;
+    let mut hasher = blake3::Hasher::new();
+    io::copy(file, &mut hasher)?;
+    Ok(Expected {
+        signature,
+        digest: Digest(*hasher.finalize().as_bytes()),
+    })
+}
+
+/// What two names are the same by, on a filesystem that ignores case.
+fn folded(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
 }
 
 /// What a file is told by: its length, and the digest of its ends, or of all
@@ -216,6 +249,31 @@ impl<F> fmt::Debug for MountedSession<F> {
         f.debug_struct("MountedSession")
             .field("volume", &self.volume)
             .finish_non_exhaustive()
+    }
+}
+
+/// A failure to find a file that was written: a link, a folder, or nothing
+/// is not that file.
+fn not_what_was_written(error: DeviceError) -> DeviceError {
+    match error {
+        DeviceError::NotFound => DeviceError::Conflict(None),
+        DeviceError::Io(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            DeviceError::Conflict(None)
+        }
+        other => other,
+    }
+}
+
+/// Refuses unless `name` in `folder` is what `signature` says.
+fn must_be_in(folder: &Folder, name: &str, signature: Signature) -> Result<()> {
+    let found = folder
+        .read(name)
+        .and_then(|mut file| signature_of(&mut file))
+        .map_err(|error| not_what_was_written(error.into()))?;
+    if found == signature {
+        Ok(())
+    } else {
+        Err(DeviceError::Conflict(Some(found)))
     }
 }
 
@@ -273,9 +331,20 @@ impl<F: Family> MountedSession<F> {
         Ok(())
     }
 
-    /// The folder a file is staged in.
-    fn staging(&self) -> Result<Folder> {
-        Ok(self.files.folder(&[])?.make(OWN)?.make(STAGING)?)
+    /// A new staged file, with the folder it is in and its name there. What an
+    /// earlier run left under a name, before anything may be cleared, is
+    /// passed over.
+    fn staged(&mut self) -> Result<(Folder, String, File)> {
+        let staging = self.files.folder(&[])?.make(OWN)?.make(STAGING)?;
+        loop {
+            self.staged += 1;
+            let name = format!("{}.part", self.staged);
+            match staging.create(&name) {
+                Ok(file) => return Ok((staging, name, file)),
+                Err(there) if there.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     fn path_of<'a>(&self, key: &'a ObjectKey) -> Result<&'a ObjectPath> {
@@ -287,15 +356,9 @@ impl<F: Family> MountedSession<F> {
 
     /// Refuses unless the object at `path` is what `signature` says.
     fn must_be(&self, path: &ObjectPath, signature: Signature) -> Result<()> {
-        match self.files.signature(path) {
-            Ok(found) if found == signature => Ok(()),
-            Ok(found) => Err(DeviceError::Conflict(Some(found))),
-            // A link, or a folder, is not the file that was written.
-            Err(DeviceError::NotFound) => Err(DeviceError::Conflict(None)),
-            Err(DeviceError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput => {
-                Err(DeviceError::Conflict(None))
-            }
-            Err(error) => Err(error),
+        match self.files.place(path) {
+            Ok((folder, name)) => must_be_in(&folder, name, signature),
+            Err(error) => Err(not_what_was_written(error)),
         }
     }
 
@@ -318,17 +381,14 @@ impl<F: Family> MountedSession<F> {
         }
     }
 
-    /// Streams an object to a new staged file, hashing it on the way, and
+    /// Streams an object to a staged file, hashing it on the way, and
     /// checks that what arrived is what was declared.
     fn stage(
-        &mut self,
-        staging: &Folder,
-        name: &str,
+        mut file: File,
         expected: Expected,
         reader: &mut dyn Read,
         progress: &dyn Progress,
     ) -> Result<()> {
-        let mut file = staging.create(name)?;
         let mut hasher = blake3::Hasher::new();
         let mut block = vec![0; BLOCK];
         let mut written: u64 = 0;
@@ -389,7 +449,7 @@ impl<F: Family> MountedSession<F> {
             // In place of the file that has the name, looked at again as
             // late as can be.
             Some((path, old)) if path == put.path && !old.delete_first => {
-                self.must_be(path, old.signature)?;
+                must_be_in(&to, name, old.signature)?;
                 staging.rename_over(staged, &to, name)?;
             }
             _ => match staging.rename_new(staged, &to, name) {
@@ -418,9 +478,9 @@ impl<F: Family> MountedSession<F> {
         signature: Signature,
         music: Option<&ObjectPath>,
     ) -> Result<()> {
-        self.must_be(path, signature)?;
-        let (folders, name) = parts(&self.files.root, path)?;
-        let folder = self.files.folder(&folders)?;
+        let (folder, name) = self.files.place(path).map_err(not_what_was_written)?;
+        // Looked at and removed in the one folder that is held.
+        must_be_in(&folder, name, signature)?;
         folder.remove(name)?;
         folder.sync()?;
         drop(folder);
@@ -430,7 +490,7 @@ impl<F: Family> MountedSession<F> {
 
     /// The bytes a put needs free, and those it frees first.
     fn needs_room(&self, authority: &Authority, put: &Put<'_>) -> Result<()> {
-        let room = storage(&self.files.root)?;
+        let room = self.files.folder(&[])?.storage()?;
         let freed = put
             .replaces
             .filter(|old| old.delete_first)
@@ -473,7 +533,7 @@ impl<F: Family> MountedSession<F> {
                 }
                 let path = path.join("/");
                 if name.starts_with("._") {
-                    sidecars.insert(path.clone());
+                    sidecars.insert(folded(&path));
                 }
                 // A link is listed, as something in the way, and never
                 // followed.
@@ -562,6 +622,10 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         self.files.signature(self.path_of(key)?)
     }
 
+    fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
+        Ok(whole_of(&mut self.files.open(self.path_of(key)?)?)?)
+    }
+
     fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
         let mut logs = Vec::new();
         for (name, path) in self.family.logs() {
@@ -586,7 +650,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
     }
 
     fn storage(&mut self) -> Result<Storage> {
-        Ok(storage(&self.files.root)?)
+        Ok(self.files.folder(&[])?.storage()?)
     }
 
     fn read_marker(&mut self, marker: Marker) -> Result<Option<String>> {
@@ -621,14 +685,13 @@ impl<F: Family> DeviceSession for MountedSession<F> {
             return Err(DeviceError::Conflict(self.files.signature(put.path).ok()));
         }
         self.needs_room(authority, &put)?;
-        let staging = self.staging()?;
-        if let Some(old) = put.replaces.filter(|old| old.delete_first) {
-            self.remove_file(self.path_of(old.key)?, old.signature, music.as_ref())?;
-        }
-        self.staged += 1;
-        let name = format!("{}.part", self.staged);
-        let done = self
-            .stage(&staging, &name, put.expected, put.reader, progress)
+        let (staging, name, file) = self.staged()?;
+        let first = match put.replaces.filter(|old| old.delete_first) {
+            Some(old) => self.remove_file(self.path_of(old.key)?, old.signature, music.as_ref()),
+            None => Ok(()),
+        };
+        let done = first
+            .and_then(|()| Self::stage(file, put.expected, put.reader, progress))
             .and_then(|()| self.publish(&staging, &name, &put, music.as_ref()));
         if let Err(error) = done {
             // Gone already where it was published.
@@ -665,10 +728,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         }
         let path = marker_path(marker)?;
         let (_, name) = parts(&self.files.root, &path)?;
-        let staging = self.staging()?;
-        self.staged += 1;
-        let staged = format!("{}.part", self.staged);
-        let mut file = staging.create(&staged)?;
+        let (staging, staged, mut file) = self.staged()?;
         let written = file
             .write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
@@ -736,15 +796,16 @@ impl<F: Family> DeviceSession for MountedSession<F> {
             removed: 0,
             left: self.stands_on(authority)?.sidecars.len() as u64,
         };
+        let mut looked_at = BTreeSet::new();
         for key in written {
             let path = self.path_of(key)?;
             self.in_scope(authority, path)?;
             let (folders, name) = parts(&self.files.root, path)?;
-            let mut beside = folders.clone();
             let sidecar = format!("._{name}");
+            let mut beside = folders.clone();
             beside.push(&sidecar);
-            let at = beside.join("/");
-            if self.stands_on(authority)?.sidecars.contains(&at) {
+            let at = folded(&beside.join("/"));
+            if self.stands_on(authority)?.sidecars.contains(&at) || !looked_at.insert(at) {
                 continue;
             }
             let folder = match self.files.folder(&folders) {
@@ -759,7 +820,10 @@ impl<F: Family> DeviceSession for MountedSession<F> {
                 Err(_) => false,
             };
             // Only beside a file that is there.
-            if apple && self.files.object(path)?.is_some() {
+            let its_file = folder
+                .describe(name)
+                .is_ok_and(|there| there.kind == Kind::File);
+            if apple && its_file {
                 folder.remove(&sidecar)?;
                 found.removed += 1;
             } else {
@@ -775,15 +839,21 @@ impl<F: Family> DeviceSession for MountedSession<F> {
     }
 
     fn close(mut self: Box<Self>, how: Close) -> Result<()> {
-        match how {
-            Close::Keep => Ok(()),
-            Close::Eject => {
-                self.flush()?;
-                match &self.eject {
-                    Some(eject) if self.volume.removable => Ok(eject.eject(&self.volume)?),
-                    _ => Err(DeviceError::Unsupported),
-                }
-            }
+        if how == Close::Keep {
+            return Ok(());
+        }
+        self.flush()?;
+        let Self {
+            volume,
+            files,
+            eject,
+            ..
+        } = *self;
+        // A volume whose root is held is in use, and is not ejected.
+        drop(files);
+        match eject {
+            Some(eject) if volume.removable => Ok(eject.eject(&volume)?),
+            _ => Err(DeviceError::Unsupported),
         }
     }
 }
@@ -792,7 +862,7 @@ impl<F> MountedSession<F> {
     /// A failure as what it was: with the root gone, the device is.
     fn met(&self, error: DeviceError) -> DeviceError {
         let of_files = matches!(error, DeviceError::Io(_) | DeviceError::NotFound);
-        if of_files && Folder::root(&self.files.root).is_err() {
+        if of_files && !self.files.is_there() {
             return DeviceError::Detached;
         }
         error

@@ -1396,6 +1396,97 @@ fn the_same_line_in_another_log_joins_the_first_and_one_in_the_same_log_does_not
 }
 
 #[test]
+fn lines_are_alike_by_their_instant_and_joined_one_to_one() {
+    // The same wall clock in two zones is two instants, hours apart.
+    let in_zone = |observation, endpoint, zone: &str, wall_s| DeviceLine {
+        endpoint,
+        ended_wall_s: Some(wall_s),
+        host_zone: Some(zone.to_owned()),
+        read_at_ms: (WALL + 10 * 3_600) * 1000,
+        ..line(observation)
+    };
+    let apart = [
+        in_zone(1, 70, "Etc/UTC", WALL),
+        in_zone(2, 71, "America/Chicago", WALL),
+    ];
+    assert_eq!(derive_lines_of(&apart, &[]).len(), 2);
+    // Two wall clocks that show one instant are one play.
+    let one = [
+        in_zone(1, 70, "Etc/UTC", WALL),
+        in_zone(2, 71, "America/Chicago", WALL - 5 * 3_600),
+    ];
+    assert_eq!(derive_lines_of(&one, &[]).len(), 1);
+    // Two lines alike in each of two logs are two plays, each with one of
+    // each, however they are interleaved.
+    for order in [[70, 70, 71, 71], [70, 71, 70, 71], [70, 71, 71, 70]] {
+        let lines: Vec<DeviceLine> = (1..)
+            .zip(order)
+            .map(|(observation, endpoint)| DeviceLine {
+                endpoint,
+                ..line(observation)
+            })
+            .collect();
+        let plays = derive_lines_of(&lines, &[]);
+        assert_eq!(plays.len(), 2, "{order:?}");
+        assert!(plays.iter().all(|play| play.observations.len() == 2));
+    }
+    // A third in one log is a play of its own.
+    let mut lines = vec![line(1), line(2), line(3)];
+    lines.push(DeviceLine {
+        endpoint: 71,
+        ..line(4)
+    });
+    assert_eq!(derive_lines_of(&lines, &[]).len(), 3);
+}
+
+#[test]
+fn a_window_takes_a_line_by_its_instant_and_an_undated_one_only_if_it_is_open() {
+    let window = |from_ms, to_ms| {
+        let correction = Correction {
+            observation: 50,
+            verb: Verb::SetRecording,
+            targets: Vec::new(),
+            window: Some(Window {
+                endpoint: 70,
+                from_ms,
+                to_ms,
+                source_item: None,
+            }),
+            recording: Some(RecordingOverride { binding: None }),
+        };
+        let chicago = DeviceLine {
+            host_zone: Some("America/Chicago".to_owned()),
+            read_at_ms: (WALL + 10 * 3_600) * 1000,
+            ..line(1)
+        };
+        let undated = DeviceLine {
+            ended_wall_s: Some(946_685_416),
+            ..line(2)
+        };
+        derive(&Inputs {
+            listens: &[],
+            imports: &[],
+            device_lines: &[chicago, undated],
+            bindings: &bound(),
+            corrections: &[correction],
+            zone_periods: &[],
+            rule: PlayRule::V1,
+            streams: &[],
+            lengths: &HashMap::new(),
+        })
+        .iter()
+        .map(|play| play.recording.is_none())
+        .collect::<Vec<_>>()
+    };
+    // Its wall clock says noon, and it was five in the afternoon by UTC.
+    let at = |hours: i64| Some((WALL + hours * 3_600) * 1000);
+    assert_eq!(window(at(-1), at(1)), [false, false]);
+    assert_eq!(window(at(4), at(6)), [true, false]);
+    assert_eq!(window(None, at(6)), [true, false]);
+    assert_eq!(window(None, None), [true, true]);
+}
+
+#[test]
 fn the_echo_of_a_scrobbled_line_joins_its_play() {
     let mut echo = import(5, WALL * 1000);
     echo.echo_of = vec![1];

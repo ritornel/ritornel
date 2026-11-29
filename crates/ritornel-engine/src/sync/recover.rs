@@ -1,7 +1,7 @@
 //! What the last run left: which run a device's marker names, and what became
 //! of each action it was asked for.
 
-use ritornel_device::{RootMarker, Signature, Token};
+use ritornel_device::{Expected, RootMarker, Signature, Token};
 
 /// A run the library holds, as a marker's is looked up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,16 +134,17 @@ pub struct Issued {
     /// What it might destroy.
     pub expect_old: Option<Signature>,
     /// What it was to leave.
-    pub expect_new: Option<Signature>,
+    pub expect_new: Option<Expected>,
 }
 
-/// What is on the device now.
+/// What is on the device now, read whole: two files can share their length and
+/// their ends, and only all of it says that a file is the one that was meant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Found {
     /// At the path it writes.
-    pub new: Option<Signature>,
+    pub new: Option<Expected>,
     /// At the path of what it destroys.
-    pub old: Option<Signature>,
+    pub old: Option<Expected>,
 }
 
 /// What became of an issued action.
@@ -159,38 +160,36 @@ pub enum Settled {
     Conflict(Option<Signature>),
 }
 
-/// What became of an action, from what the device shows.
+/// What became of an action, from what the device shows. What it was to leave
+/// is recognised by its whole digest, and what it might destroy by its
+/// signature, which is all that was recorded of it.
 pub fn settle(issued: &Issued, found: Found) -> Settled {
-    let is = |found: Option<Signature>, expected: Option<Signature>| {
-        found.is_some() && found == expected
-    };
+    let is_new = |found: Option<Expected>| found.is_some() && found == issued.expect_new;
+    let signed = |found: Option<Expected>| found.map(|found| found.signature);
+    let is_old = |found: Option<Expected>| found.is_some() && signed(found) == issued.expect_old;
     match issued.kind {
         IssuedKind::Add => match found.new {
-            _ if is(found.new, issued.expect_new) => Settled::Done { old_remains: false },
+            new if is_new(new) => Settled::Done { old_remains: false },
             None => Settled::NotDone,
-            other => Settled::Conflict(other),
+            other => Settled::Conflict(signed(other)),
         },
         IssuedKind::Remove => match found.old {
             None => Settled::Done { old_remains: false },
-            _ if is(found.old, issued.expect_old) => Settled::NotDone,
-            other => Settled::Conflict(other),
+            old if is_old(old) => Settled::NotDone,
+            other => Settled::Conflict(signed(other)),
         },
         IssuedKind::Replace if issued.same_path => match found.new {
-            _ if is(found.new, issued.expect_new) => Settled::Done { old_remains: false },
-            _ if is(found.new, issued.expect_old) => Settled::NotDone,
+            new if is_new(new) => Settled::Done { old_remains: false },
+            new if is_old(new) => Settled::NotDone,
             None => Settled::OldGone,
-            other => Settled::Conflict(other),
+            other => Settled::Conflict(signed(other)),
         },
         IssuedKind::Replace => match (found.new, found.old) {
-            (new, None) if is(new, issued.expect_new) => Settled::Done { old_remains: false },
-            (new, old) if is(new, issued.expect_new) && is(old, issued.expect_old) => {
-                Settled::Done { old_remains: true }
-            }
-            (None, old) if is(old, issued.expect_old) => Settled::NotDone,
+            (new, None) if is_new(new) => Settled::Done { old_remains: false },
+            (new, old) if is_new(new) && is_old(old) => Settled::Done { old_remains: true },
+            (None, old) if is_old(old) => Settled::NotDone,
             (None, None) => Settled::OldGone,
-            (new, old) => {
-                Settled::Conflict(old.filter(|old| Some(*old) != issued.expect_old).or(new))
-            }
+            (new, old) => Settled::Conflict(signed(old.filter(|old| !is_old(Some(*old))).or(new))),
         },
     }
 }
@@ -323,6 +322,48 @@ mod tests {
         }
     }
 
+    fn whole(n: u8) -> Expected {
+        Expected {
+            signature: signature(n),
+            digest: Digest([n; 32]),
+        }
+    }
+
+    #[test]
+    fn a_file_that_differs_only_in_its_middle_is_not_the_one_that_was_meant() {
+        // A crash before the replacement landed: the old file has the length
+        // and the ends of the new one.
+        let meant = whole(2);
+        let before = Expected {
+            digest: Digest([9; 32]),
+            ..meant
+        };
+        let issued = Issued {
+            kind: IssuedKind::Replace,
+            same_path: true,
+            expect_old: Some(before.signature),
+            expect_new: Some(meant),
+        };
+        let at = |found| Found {
+            new: Some(found),
+            old: Some(found),
+        };
+        assert_eq!(settle(&issued, at(before)), Settled::NotDone);
+        assert_eq!(
+            settle(&issued, at(meant)),
+            Settled::Done { old_remains: false }
+        );
+        let add = Issued {
+            kind: IssuedKind::Add,
+            expect_old: None,
+            ..issued
+        };
+        assert_eq!(
+            settle(&add, at(before)),
+            Settled::Conflict(Some(before.signature))
+        );
+    }
+
     #[test]
     fn what_a_device_shows_settles_every_issued_action() {
         use IssuedKind::{Add, Remove, Replace};
@@ -361,11 +402,11 @@ mod tests {
                 kind,
                 same_path,
                 expect_old: (kind != Add).then(|| signature(OLD)),
-                expect_new: (kind != Remove).then(|| signature(NEW)),
+                expect_new: (kind != Remove).then(|| whole(NEW)),
             };
             let found = Found {
-                new: new.map(signature),
-                old: old.map(signature),
+                new: new.map(whole),
+                old: old.map(whole),
             };
             assert_eq!(settle(&issued, found), settled, "{kind:?} {found:?}");
         }

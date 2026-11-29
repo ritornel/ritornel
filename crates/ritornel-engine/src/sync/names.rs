@@ -70,14 +70,20 @@ pub(super) fn folded(path: &str) -> String {
     path.nfc().collect::<String>().to_lowercase()
 }
 
-/// `part` in at most `bytes`, and never empty.
+/// `part` in at most `bytes`, and never empty. A cut can leave a name that
+/// takes a character more, such as a device's, and is then made shorter.
 fn shortened(part: &str, bytes: usize) -> String {
     let mut end = bytes.min(part.len());
-    while !part.is_char_boundary(end) {
+    loop {
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = clean(part.get(..end).unwrap_or_default());
+        if cut.len() <= bytes || end <= 1 {
+            return cut;
+        }
         end -= 1;
     }
-    let cut = part.get(..end).unwrap_or_default();
-    clean(cut)
 }
 
 /// Gives each file a path no other has.
@@ -127,7 +133,17 @@ impl<'a> Allocator<'a> {
     /// The folder `name` in `parent`, as it is spelled already where it is.
     fn folder(&self, parent: &str, name: &str) -> String {
         let path = join(parent, name);
-        self.folders.get(&folded(&path)).cloned().unwrap_or(path)
+        let Some(there) = self.folders.get(&folded(&path)) else {
+            return path;
+        };
+        // The music root is spelled as it is set, which is what a write has
+        // to be under.
+        let root = self.naming.music_root;
+        if root.is_empty() || there.starts_with(&format!("{root}/")) {
+            return there.clone();
+        }
+        let under: Vec<&str> = there.split('/').skip(root.split('/').count()).collect();
+        join(root, &under.join("/"))
     }
 
     /// A path for a file of `names`. `None` when there is no room for one.
@@ -147,7 +163,11 @@ impl<'a> Allocator<'a> {
             };
             let path = self.path(names, &suffix, extension)?;
             let key = folded(&path);
-            if !self.files.contains(&key) && !self.folders.contains_key(&key) {
+            let under_a_file = key
+                .match_indices('/')
+                .filter_map(|(at, _)| key.get(..at))
+                .any(|folder| self.files.contains(folder));
+            if !self.files.contains(&key) && !self.folders.contains_key(&key) && !under_a_file {
                 self.files.insert(key);
                 self.note_folders(&path);
                 return Some(path);
@@ -325,6 +345,55 @@ mod tests {
                 .unwrap(),
             "Music/Brass/tin/03 Kites.mp3"
         );
+    }
+
+    #[test]
+    fn a_folder_is_spelled_as_it_is_there_under_the_root_as_it_is_set() {
+        let mut paths = Allocator::new(
+            NAMING,
+            ["MUSIC/MOSS/Tin/03 Kites.mp3"].into_iter(),
+            ["music/Brass/cover.jpg"].into_iter(),
+        );
+        for (artist, album, path) in [
+            ("Moss", "Tin", "Music/MOSS/Tin/03 Lantern.mp3"),
+            ("BRASS", "Tin", "Music/Brass/Tin/03 Lantern.mp3"),
+        ] {
+            assert_eq!(
+                paths.allocate(&names(artist, album, "Lantern"), "mp3", id(1)),
+                Some(path.to_owned())
+            );
+        }
+        // Nothing goes under a file of Ritornel's own.
+        let mut paths = Allocator::new(NAMING, ["Music/Moss"].into_iter(), std::iter::empty());
+        assert_eq!(
+            paths.allocate(&names("Moss", "Tin", "Kites"), "mp3", id(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cut_that_leaves_a_devices_name_is_cut_again() {
+        // Every length, so that some leave just "Con".
+        for room in 24..60 {
+            let mut paths = Allocator::new(
+                Naming {
+                    max_bytes: room,
+                    ..NAMING
+                },
+                std::iter::empty(),
+                std::iter::empty(),
+            );
+            let mut names = names("Console Moss", "Auxiliary Tin", "Null Kites");
+            names.track = None;
+            let path = paths.allocate(&names, "mp3", id(1)).unwrap();
+            assert!(path.len() <= room, "{path}");
+            let path = ritornel_device::ObjectPath::new(path).unwrap();
+            assert!(
+                path.under(std::path::Path::new("volume")).is_some(),
+                "{path}"
+            );
+        }
+        assert_eq!(shortened("Console", 3), "Co");
     }
 
     #[test]

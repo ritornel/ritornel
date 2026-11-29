@@ -282,12 +282,22 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     assert_eq!((done.lines, done.matched, done.copies), (1, 1, 0));
     let held = || at.rows("SELECT byte_offset, length(bytes) FROM device_log_segment ORDER BY id");
     assert_eq!(held(), [format!("0 {}", first.len())]);
+    // The read is told by all of it, its cut line included.
+    let told = |log: &str| {
+        let hash = blake3::hash(log.as_bytes()).to_hex().to_uppercase();
+        format!("{} {hash}", log.len())
+    };
+    let newest = || {
+        at.rows("SELECT file_bytes, hex(file_hash) FROM device_log_read ORDER BY id DESC LIMIT 1")
+    };
+    assert_eq!(newest(), [told(&log)]);
     // The same, then with the line it was cut in made whole.
     at.clock.set(T0 + MINUTE);
     assert_eq!(at.read(&log), DeviceLogIngested::default());
     at.clock.set(T0 + 2 * MINUTE);
     let grown = format!("{first}{cut}# after it\n");
     assert_eq!(at.read(&grown).lines, 1);
+    assert_eq!(newest(), [told(&grown)]);
     assert_eq!(
         held(),
         [
@@ -424,7 +434,6 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
     // is nothing.
     let done = at.read(&format!("# restarted\n{dated}"));
     assert_eq!((done.lines, done.copies), (0, 1));
-    assert_eq!(at.read(""), DeviceLogIngested::default());
     assert_eq!(
         at.rows("SELECT max(generation) FROM device_log_segment"),
         ["3"]
@@ -435,6 +444,162 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
         why: SyncDeviceNotSent::Undated
     }));
     at.stands();
+}
+
+#[test]
+fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
+    let reset = 946_685_416_000;
+    let undated = line(reset, 240_000, KITES);
+    let dated = line(T0 - HOUR, 240_000, LANTERN);
+    let log = format!("{undated}{dated}");
+    // Emptied, or down to a line that is not whole.
+    for emptied in ["", "94668", "# starte"] {
+        let at = rig();
+        at.read(&log);
+        at.clock.set(T0 + HOUR);
+        assert_eq!(at.read(emptied), DeviceLogIngested::default());
+        // Found so again, there is nothing more to say.
+        assert_eq!(at.read(emptied), DeviceLogIngested::default());
+        assert_eq!(
+            at.rows("SELECT generation, file_bytes FROM device_log_read ORDER BY id"),
+            [format!("1 {}", log.len()), format!("2 {}", emptied.len())]
+        );
+        // The same lines again: the dated one is a copy, and the other may be
+        // a second play.
+        at.clock.set(T0 + 2 * HOUR);
+        let done = at.read(&log);
+        assert_eq!(
+            (done.lines, done.copies, done.possible_repeats),
+            (1, 1, 1),
+            "{emptied:?}"
+        );
+        assert_eq!(
+            at.rows("SELECT generation, byte_offset FROM device_log_segment ORDER BY id"),
+            ["1 0", "2 0"]
+        );
+        assert_eq!(at.plays().len(), 3);
+        at.stands();
+    }
+    // One that never held a line has none to lose.
+    let at = rig();
+    assert_eq!(at.read(""), DeviceLogIngested::default());
+    assert_eq!(at.rows("SELECT count(*) FROM device_log_read"), ["0"]);
+}
+
+#[test]
+fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_two_overlap() {
+    let at = rig();
+    let turn = T0 - 2 * HOUR;
+    at.end_file(KITES, turn);
+    at.write_file(1, 4, KITES, turn);
+    // Two that a record made by another rule left held at once.
+    at.write_file(1, 3, LANTERN.replace("02", "03").as_str(), T0 - DAY);
+    at.end_file(&LANTERN.replace("02", "03"), turn);
+    at.sql(format!(
+        "DROP TRIGGER sync_object_ends_once;
+         UPDATE sync_object SET object_key = '{LANTERN}' WHERE object_key = '{}'",
+        LANTERN.replace("02", "03")
+    ));
+    at.read(&format!(
+        "{}{}{}{}",
+        line(turn - 1000, 240_000, KITES),
+        line(turn, 240_000, KITES),
+        line(turn - HOUR, 240_000, LANTERN),
+        line(turn + HOUR, 240_000, LANTERN),
+    ));
+    assert_eq!(
+        at.rows(
+            "SELECT so.source_item_id FROM observation_device_log d
+             LEFT JOIN sync_object so ON so.id = d.sync_object_id ORDER BY d.observation_id"
+        ),
+        ["1", "4", "-", "2"]
+    );
+    assert_eq!(at.plays().len(), 3);
+    at.stands();
+}
+
+#[test]
+fn a_log_is_only_previewed_until_its_player_is_set_up_and_its_plays_are_read() {
+    let agreed = Some(ClockPair {
+        device_ms: T0,
+        host_ms: T0,
+    });
+    let written = "SELECT (SELECT count(*) FROM device_log_read)
+         + (SELECT count(*) FROM history_endpoint WHERE kind = 'device_log')
+         + (SELECT count(*) FROM history_observation)
+         + (SELECT count(*) FROM sync_target WHERE last_read_at_ms IS NOT NULL
+            OR endpoint_id IS NOT NULL)";
+    let log = format!(
+        "{}{}{}",
+        line(T0 - HOUR, 240_000, KITES),
+        line(T0 - 2 * HOUR, 20_000, LANTERN),
+        line(T0 - HOUR, 240_000, "Music/theirs.mp3")
+    );
+    let driver = RockboxDriver::default();
+    for unread in ["setup = 'new'", "setup = 'ignored'", "read_plays = 0"] {
+        let at = rig();
+        at.sql(format!("UPDATE sync_target SET {unread}"));
+        let read = DeviceLogRead {
+            target: at.target,
+            log: "playback.log",
+            bytes: log.as_bytes(),
+            host: at.server,
+            clock: agreed,
+            host_zone: Some("Etc/UTC"),
+        };
+        assert!(at.library.ingest_device_log(&read, &driver).is_err());
+        assert_eq!(at.rows(written), ["0"], "{unread}");
+        let preview = at.library.preview_device_log(&read, &driver, None).unwrap();
+        assert_eq!((preview.read, preview.matched), (3, 0));
+        assert_eq!(at.rows(written), ["0"], "{unread}");
+    }
+    // One that would take a forgotten player's endpoint sees what it would
+    // come to, and takes nothing.
+    let at = rig();
+    let opening = line(T0 - HOUR, 240_000, KITES);
+    at.read(&opening);
+    at.forget(1);
+    let new = Id::from_bytes([0xd2; 16]);
+    at.player(2, new, "serial");
+    at.sql("UPDATE sync_target SET setup = 'new' WHERE id = 2".to_owned());
+    let longer = format!(
+        "{opening}{}{}{}",
+        line(T0 - HOUR / 2, 240_000, LANTERN),
+        line(T0 - HOUR / 3, 20_000, LANTERN),
+        line(T0 - HOUR, 240_000, "Music/theirs.mp3")
+    );
+    let read = DeviceLogRead {
+        target: new,
+        log: "playback.log",
+        bytes: longer.as_bytes(),
+        host: at.server,
+        clock: agreed,
+        host_zone: Some("Etc/UTC"),
+    };
+    let sending = SendingTo {
+        account: at.account,
+        from_ms: 0,
+    };
+    let before = at.rows(written);
+    let preview = |read: &DeviceLogRead<'_>, sending| {
+        at.library
+            .preview_device_log(read, &driver, sending)
+            .unwrap()
+    };
+    let found = preview(&read, Some(sending));
+    assert_eq!((found.read, found.matched, found.to_scrobble), (3, 2, 1));
+    assert_eq!(preview(&read, None).to_scrobble, 0);
+    let late = SendingTo {
+        from_ms: T0,
+        ..sending
+    };
+    assert_eq!(preview(&read, Some(late)).to_scrobble, 0);
+    let unchecked = DeviceLogRead {
+        clock: None,
+        ..read
+    };
+    assert_eq!(preview(&unchecked, Some(sending)).to_scrobble, 0);
+    assert_eq!(at.rows(written), before);
 }
 
 #[test]
@@ -710,69 +875,270 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
 }
 
 #[test]
-fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one() {
+fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() {
+    for (zone_from, why) in [
+        (None, "its play is too old for Last.fm to take"),
+        (Some(()), "its play is from before scrobbling was turned on"),
+    ] {
+        let at = rig();
+        at.sql(
+            "DROP TRIGGER sync_object_ends_once; UPDATE sync_object SET written_at_ms = 1".into(),
+        );
+        let played = T0 - 6 * HOUR;
+        at.read(&line(played, 240_000, KITES));
+        assert_eq!(at.plan(), 1);
+        let [due] = at.due().try_into().unwrap();
+        at.library
+            .settle_deliveries(vec![(
+                due.delivery,
+                Settled::Later {
+                    detail: "unanswered".to_owned(),
+                    at_ms: T0,
+                },
+            )])
+            .unwrap();
+        // The player's clock turns out to be New York's: the play was five
+        // hours later than it was sent as.
+        let listener = at.library.default_listener().unwrap().unwrap();
+        at.library
+            .set_zone_periods(
+                request(),
+                listener,
+                None,
+                vec![crate::ZonePeriodRow {
+                    zone: "America/New_York".to_owned(),
+                    from_ms: None,
+                    to_ms: None,
+                }],
+                |_| String::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            at.plays(),
+            [format!("{} 1 device_wall listened", played + 5 * HOUR)]
+        );
+        let from_ms = match zone_from {
+            // Its play is inside the window yet, and the second is not.
+            None => {
+                at.clock.set(played + SEND_WITHIN_MS + HOUR);
+                0
+            }
+            Some(()) => played + HOUR,
+        };
+        let sent = at
+            .library
+            .take_due_deliveries(at.account, from_ms, 50)
+            .unwrap();
+        assert!(sent.is_empty(), "{why}");
+        assert_eq!(at.withdrawn(), [why]);
+    }
+}
+
+#[test]
+fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_shown() {
+    let exclude = |at: &Rig| {
+        at.library
+            .write(request(), |write| {
+                let line: i64 = write.connection().query_row(
+                    "SELECT id FROM history_observation WHERE kind = 'device_log'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                crate::history_store::exclude(write, &[line], "not mine", None, PlayRule::CURRENT)?;
+                Ok(String::new())
+            })
+            .unwrap();
+    };
+    for queued in [false, true] {
+        let at = rig();
+        at.read(&line(T0 - HOUR, 240_000, KITES));
+        if queued {
+            at.plan();
+        }
+        assert_eq!(at.deliveries(), [SyncDeviceDelivery::Pending]);
+        exclude(&at);
+        assert_eq!(at.deliveries(), [SyncDeviceDelivery::Withdrawn]);
+        assert_eq!((at.plan(), at.due().len()), (0, 0));
+    }
     let at = rig();
-    at.read(&format!(
-        "{}{}",
-        line(T0 - 6 * HOUR, 240_000, KITES),
-        line(T0 - HOUR, 240_000, LANTERN)
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    let art = Id::from_bytes([0xc0; 16]);
+    at.sql(format!(
+        "INSERT INTO picture (id, public_id, content_hash, mime_type, size_bytes, rev)
+         VALUES (1, X'{}', randomblob(32), 'image/jpeg', 9, 1);
+         INSERT INTO release (id, public_id, release_group_id, canonical_id, display_picture_id, rev)
+         SELECT 90, randomblob(16), release_group_id, 90, 1, 1 FROM release LIMIT 1;
+         UPDATE release SET redirect_to_id = 90, canonical_id = 90 WHERE id <> 90;",
+        art.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     ));
-    let listener = at.library.default_listener().unwrap().unwrap();
-    // The player's clock is New York's, five hours behind: what it wrote an
-    // hour ago by UTC would be later than the read.
+    let (_, plays) = at.library.device_plays(at.target, None, 0, 9).unwrap();
+    assert_eq!(plays[0].art_id, Some(art));
+    // A device there is not is told from one with no plays.
+    let nobody = Id::from_bytes([9; 16]);
+    assert!(matches!(
+        at.library.device_plays(nobody, None, 0, 9),
+        Err(Error::NotFound(_))
+    ));
+    assert!(at.library.device_play_counts(nobody, None).is_err());
+}
+
+#[test]
+fn an_unbound_play_is_exported_by_the_file_its_line_was_of() {
+    let at = rig();
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    at.sql(
+        "DROP TRIGGER assignment_no_delete; DELETE FROM assignment WHERE source_item_id = 1"
+            .to_owned(),
+    );
     at.library
-        .set_zone_periods(
-            request(),
-            listener,
-            None,
-            vec![crate::ZonePeriodRow {
-                zone: "America/New_York".to_owned(),
-                from_ms: None,
-                to_ms: None,
-            }],
-            |_| String::new(),
-        )
+        .rebuild_history(request(), false, |_| String::new())
         .unwrap();
     assert_eq!(
-        at.plays(),
-        [
-            format!("{} 1 device_wall listened", T0 - HOUR),
-            "- 1 none listened".to_owned()
-        ]
+        at.rows("SELECT count(*) FROM play_event WHERE recording_id IS NULL"),
+        ["1"]
     );
-    at.stands();
-    let (endpoint, key): (Id, Vec<u8>) = at
-        .library
-        .read(|connection| {
-            Ok(connection.query_row(
-                "SELECT e.public_id, o.source_key FROM history_observation o
-                 JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE o.kind = 'device_log' ORDER BY o.id LIMIT 1",
-                [],
-                |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)),
-            )?)
-        })
-        .unwrap();
-    for targets in [
-        crate::CorrectionTargets::Observations(vec![(endpoint, key)]),
-        crate::CorrectionTargets::Window {
-            endpoint,
-            from_ms: Some(T0 - 2 * HOUR),
-            to_ms: None,
-            source_item: None,
-        },
+    let into = crate::testing::Scratch::new();
+    at.library.export_record(into.path(), T0).unwrap();
+    let plays = std::fs::read_to_string(into.path().join("plays.csv")).unwrap();
+    assert!(plays.contains("Paper Kites"), "{plays}");
+}
+
+#[test]
+fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_instant() {
+    let at = || {
+        let at = rig();
+        at.read(&format!(
+            "{}{}",
+            line(T0 - 6 * HOUR, 240_000, KITES),
+            line(T0 - HOUR, 240_000, LANTERN)
+        ));
+        let listener = at.library.default_listener().unwrap().unwrap();
+        // The player's clock is New York's, five hours behind: what it wrote
+        // an hour ago by UTC would be later than the read.
+        at.library
+            .set_zone_periods(
+                request(),
+                listener,
+                None,
+                vec![crate::ZonePeriodRow {
+                    zone: "America/New_York".to_owned(),
+                    from_ms: None,
+                    to_ms: None,
+                }],
+                |_| String::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            at.plays(),
+            [
+                format!("{} 1 device_wall listened", T0 - HOUR),
+                "- 1 none listened".to_owned()
+            ]
+        );
+        at.stands();
+        at
+    };
+    let window = |endpoint, from_ms, to_ms| crate::CorrectionTargets::Window {
+        endpoint,
+        from_ms,
+        to_ms,
+        source_item: None,
+    };
+    let around = |middle: i64| (Some(middle - HOUR / 2), Some(middle + HOUR / 2));
+    for (targets, unbound) in [
+        (None, 1),
+        // As it is dated by UTC, and as its clock had it.
+        (Some(around(T0 - HOUR)), 1),
+        (Some(around(T0 - 6 * HOUR)), 0),
+        // One that is not dated is only in a window with no ends.
+        (Some((None, Some(T0))), 1),
+        (Some((None, None)), 2),
     ] {
+        let at = at();
+        let (endpoint, key): (Id, Vec<u8>) = at
+            .library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT e.public_id, o.source_key FROM history_observation o
+                     JOIN history_endpoint e ON e.id = o.endpoint_id
+                     WHERE o.kind = 'device_log' ORDER BY o.id LIMIT 1",
+                    [],
+                    |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        let targets = match targets {
+            None => crate::CorrectionTargets::Observations(vec![(endpoint, key)]),
+            Some((from, to)) => window(endpoint, from, to),
+        };
         at.library
             .set_observation_recording(request(), targets, None, None, None)
             .unwrap();
+        // What a rebuild and a scan find is the same.
         at.stands();
+        at.library
+            .write(request(), |write| {
+                crate::history_store::rebind(write)?;
+                Ok(String::new())
+            })
+            .unwrap();
+        at.stands();
+        assert_eq!(
+            at.rows("SELECT count(*) FROM play_event WHERE recording_id IS NULL"),
+            [unbound.to_string()]
+        );
+        // Nothing unbound, or undated, is sent.
+        assert_eq!(at.plan(), usize::from(unbound == 0));
     }
-    assert_eq!(
-        at.rows("SELECT count(*) FROM play_event WHERE recording_id IS NULL"),
-        ["2"]
-    );
-    // Nothing unbound is sent.
-    assert_eq!(at.plan(), 0);
+}
+
+#[test]
+fn one_play_in_two_players_logs_is_one_play_whatever_zones_they_are_read_in() {
+    let other = Id::from_bytes([0xd2; 16]);
+    let two = || {
+        let at = rig();
+        at.player(2, other, "another");
+        at.write_file(2, 1, KITES, T0 - DAY);
+        at
+    };
+    let read = |at: &Rig, target, log: &str, zone| {
+        at.library
+            .ingest_device_log(
+                &DeviceLogRead {
+                    target,
+                    log: "playback.log",
+                    bytes: log.as_bytes(),
+                    host: at.server,
+                    clock: None,
+                    host_zone: Some(zone),
+                },
+                &RockboxDriver::default(),
+            )
+            .unwrap();
+        at.stands();
+    };
+    // One wall clock in two zones is two plays; one instant is one.
+    let (utc, chicago) = ("Etc/UTC", "America/Chicago");
+    for (theirs, plays) in [(T0 - 8 * HOUR, 2), (T0 - 14 * HOUR, 1)] {
+        let at = two();
+        read(&at, at.target, &line(T0 - 8 * HOUR, 240_000, KITES), utc);
+        read(&at, other, &line(theirs, 240_000, KITES), chicago);
+        assert_eq!(at.plays().len(), plays);
+    }
+    // Two that are alike, in both logs, are two plays, however they come.
+    let one = line(T0 - 8 * HOUR, 240_000, KITES);
+    let pair = format!("{one}{one}");
+    let at = two();
+    read(&at, at.target, &one, utc);
+    read(&at, other, &one, utc);
+    assert_eq!(at.plays().len(), 1);
+    read(&at, other, &pair, utc);
+    assert_eq!(at.plays().len(), 2);
+    read(&at, at.target, &pair, utc);
+    assert_eq!(at.plays().len(), 2);
 }
 
 #[test]

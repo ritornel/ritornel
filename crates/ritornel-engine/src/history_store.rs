@@ -398,7 +398,7 @@ fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
 
 const LINE_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
     d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
-    min(r.read_at_ms, coalesce(held.ended_at_ms, r.read_at_ms)),
+    min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms)),
     coalesce(r.clock_agreed, 0), d.possible_repeat, json_extract(o.payload_json, '$.hostZone')
     FROM history_observation o
     JOIN observation_device_log d ON d.observation_id = o.id
@@ -845,7 +845,8 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
         }
         near.extend(crate::history_streams::neighbours(connection, at)?);
     } else if what == "device_log" {
-        // The same line in another log.
+        // What may be the same line in another log, whichever zones their
+        // clocks are read in: no two are more than a day and two hours apart.
         let joined: Vec<i64> = connection
             .prepare_cached(
                 "SELECT other.observation_id FROM observation_device_log mine
@@ -855,7 +856,8 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
                                            AND p.listener_id = o.listener_id
                  JOIN observation_device_log other
                    ON other.observation_id = p.id
-                  AND other.device_ended_at = mine.device_ended_at
+                  AND other.device_ended_at BETWEEN mine.device_ended_at - 93600
+                                                AND mine.device_ended_at + 93600
                   AND other.position_ms IS mine.position_ms
                   AND other.track_length_ms IS mine.track_length_ms
                  WHERE mine.observation_id = ?1",
@@ -1268,10 +1270,14 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     })? {
         found.push(id?);
     }
-    let (line_where, line_params) = window_where(window, LINE_TIME);
+    // A line is at the instant its play is dated at, which is not what its
+    // clock shows, and one that is not dated is at none.
+    let (line_where, line_params) = window_where(window, "pe.event_at_utc_ms");
     let mut lines = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_device_log d ON d.observation_id = o.id
+         JOIN play_event_observation peo ON peo.observation_id = o.id
+         JOIN play_event pe ON pe.id = peo.play_event_id
          WHERE {line_where}"
     ))?;
     for id in lines.query_map(rusqlite::params_from_iter(line_params), |row| {
@@ -1281,10 +1287,6 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     }
     Ok(found)
 }
-
-/// What a correction's window takes a log's line to be at: the device's own
-/// time, and before any other where the line gives none.
-const LINE_TIME: &str = "coalesce(d.device_ended_at * 1000, -9223372036854775808)";
 
 /// Sets aside each of `targets`, observations of the account's history,
 /// with an `exclude` correction of its own on the manual endpoint, which
@@ -1548,13 +1550,12 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
              JOIN history_observation o
                ON o.endpoint_id = w.endpoint_id
               AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
-             JOIN observation_device_log d
-               ON d.observation_id = o.id
-              AND (w.from_ms IS NULL
-                   OR coalesce(d.device_ended_at * 1000, -9223372036854775808) >= w.from_ms)
-              AND (w.to_ms IS NULL
-                   OR coalesce(d.device_ended_at * 1000, -9223372036854775808) < w.to_ms)
+             JOIN observation_device_log d ON d.observation_id = o.id
              JOIN play_event_observation peo ON peo.observation_id = o.id
+             JOIN play_event pe
+               ON pe.id = peo.play_event_id
+              AND (w.from_ms IS NULL OR pe.event_at_utc_ms >= w.from_ms)
+              AND (w.to_ms IS NULL OR pe.event_at_utc_ms < w.to_ms)
          ),
          winner AS (
              SELECT play_event_id, want_rec, want_app,

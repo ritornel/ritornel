@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use ritornel_device::mounted::{Eject, Family, Files, MountedSession};
 use ritornel_device::{
-    Description, DeviceDriver, DeviceError, DeviceSession, Marker, Probe, RootMarker, Token,
-    Volume, VolumeIdentity,
+    Description, DeviceDriver, DeviceError, DeviceSession, Marker, ObjectPath, Probe, RootMarker,
+    Token, Volume, VolumeIdentity,
 };
 
 use crate::transcode::COVER_SIZES;
@@ -72,10 +72,13 @@ impl DeviceDriver for FolderDriver {
     }
 }
 
+/// The most of a marker that is read.
+const MARKER_BYTES: usize = 64 * 1024;
+
 /// The marker in a folder, where there is one that reads as such.
 fn marker_in(folder: &Path) -> Option<RootMarker> {
     let files = Files::under(folder).ok()?;
-    let text = files.text(Marker::Root.path(), 64 * 1024).ok()??;
+    let text = files.text(Marker::Root.path(), MARKER_BYTES).ok()??;
     RootMarker::parse(&text).ok()
 }
 
@@ -244,14 +247,27 @@ pub fn find_folder(known: &KnownFolder, volumes: &[Volume]) -> Option<PathBuf> {
             && volume.identity.bytes == known.volume.bytes
             && volume.identity.partition == known.volume.partition
     };
+    // A path that is no path under a volume is on none.
+    let relative = match known.relative_path.as_str() {
+        "" => None,
+        path => Some(ObjectPath::new(path)?),
+    };
     volumes.iter().filter(same).find_map(|volume| {
-        let folder = known
-            .relative_path
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .fold(volume.root.clone(), |at, part| at.join(part));
-        let marker = marker_in(&folder)?;
-        (marker.target == known.target && marker.root == known.root).then_some(folder)
+        let marker = match &relative {
+            None => Marker::Root.path().to_owned(),
+            Some(relative) => format!("{relative}/{}", Marker::Root.path()),
+        };
+        // Read through the volume's own root, so that no link on the way to
+        // the folder is followed.
+        let files = Files::under(&volume.root).ok()?;
+        let marker = RootMarker::parse(&files.text(&marker, MARKER_BYTES).ok()??).ok()?;
+        if marker.target != known.target || marker.root != known.root {
+            return None;
+        }
+        match &relative {
+            None => Some(volume.root.clone()),
+            Some(relative) => relative.under(&volume.root),
+        }
     })
 }
 
@@ -401,6 +417,17 @@ mod tests {
             find_folder(&known, &[volume(&first, "other"), volume(&second, "card")]),
             Some(folder.clone())
         );
+        // Through a link it is not found, nor by a path that leads elsewhere.
+        let linked = dir(&scratch, "mnt/three");
+        crate::platform::link_folder(&second.join("Sync"), &linked.join("Sync"));
+        assert_eq!(find_folder(&known, &[volume(&linked, "card")]), None);
+        for relative_path in ["../two/Sync/Music", "/Sync/Music", "Sync//Music"] {
+            let odd = KnownFolder {
+                relative_path: relative_path.to_owned(),
+                ..known.clone()
+            };
+            assert_eq!(find_folder(&odd, &[volume(&second, "card")]), None);
+        }
         // Another card there, another size, or one made anew.
         assert_eq!(find_folder(&known, &[volume(&second, "other")]), None);
         let mut resized = volume(&second, "card");

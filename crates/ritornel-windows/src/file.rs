@@ -14,7 +14,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FileAttributeTagInfo, FileIdInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumePathNameW, MOVEFILE_WRITE_THROUGH, MoveFileExW, VOLUME_NAME_DOS,
+    GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    VOLUME_NAME_DOS,
 };
 
 /// Which file or folder is at `path`: the serial number of its volume and
@@ -154,7 +155,7 @@ pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
 /// The size of a cluster, what a file's length is rounded up to, on the disk
 /// that holds `path`.
 pub fn cluster_bytes(path: &Path) -> io::Result<u64> {
-    let wide = crate::wide(path);
+    let wide = crate::wide_absolute(path)?;
     // The volume's mount point is no longer than the path that leads to it,
     // with a separator.
     let mut volume = vec![0u16; wide.len() + 4];
@@ -187,9 +188,19 @@ pub fn cluster_bytes(path: &Path) -> io::Result<u64> {
 /// holds it: a folder cannot be flushed everywhere a rename works. It fails
 /// if something is at `to` already. A path may be longer than `MAX_PATH`.
 pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
+/// Renames the file at `from` to `to`, in place of a file that is there, as
+/// [`rename_through`] does where none is.
+pub fn replace_through(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)
+}
+
+fn move_file(from: &Path, to: &Path, how: u32) -> io::Result<()> {
     let (from, to) = (crate::wide_absolute(from)?, crate::wide_absolute(to)?);
     // SAFETY: both names end in their only NUL.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), how) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

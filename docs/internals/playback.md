@@ -108,9 +108,11 @@ How a part of the library is synced to a player or a folder is planned in `crate
 | Yes | Not there, asked for by name | Yes | Its record ends as missing, and it is added where it was |
 | No | Its length | Yes | Remove while its master is there. `master_unavailable` keeps it, and `master_gone` is a conflict |
 | No | Not there, asked for by name | Yes | Its record ends |
-| Yes | A file Ritornel did not write, at its path | No | Blocked, `path_taken` |
+| Yes | A file Ritornel did not write, at its path or where a folder of it would be | No | Blocked, `path_taken` |
 | Yes, with nothing to write | Either | Either | Blocked, `no_source`, `no_format` or `master_unavailable`; what is there stays |
 | Either | Yes | No | Unmanaged: listed, counted, never touched |
+
+Where one appearance has two files on the device, as a replacement by another format cut short leaves, its own is the one with the wanted key, or at least its audio, and of those the last written (`canonical`). The other is one that is not wanted.
 
 A file the inventory did not list and no one asked for by name is left as it is: `reads_needed` says what to ask for and what to sign before a plan is made. A file whose last action ended as a conflict is signed too, since its length may be the same.
 
@@ -118,7 +120,7 @@ A file the inventory did not list and no one asked for by name is left as it is:
 
 **Paths** are `<music root>/<album artist>/<album>/<disc>-<track> <title>`, the disc only where there are several (`names.rs`). Names are composed (NFC), what FAT forbids becomes `_`, trailing dots and spaces go, a name Windows takes for a device's (`names_a_windows_device`) and a leading dot take a `_`, so that every path is one `ObjectPath::under` takes, and a folder is spelled as it is on the device already. The path under the mount is at most 250 UTF-8 bytes, the title shortened first, then the album, then the artist. Two that differ only by case are told apart by a suffix hashed from the appearance. A path is chosen once and kept, but for its extension.
 
-**Sizes** are the best that is known: what the file came to when it was written with the same audio, what its encode came to (in the cache, or remembered), the master's own length where it is sent as it is, or else the length at the bitrate its settings name, multiplied by what this library's encodes in that format really came to (`NominalRatio`). Each is rounded up to the device's cluster. A sync takes its bytes at the target's measured write speed, or its family's, with a fixed time for each file, and never less than its encodes. `Figures` says what share of the bytes is estimated.
+**Sizes** are the best that is known: what the file came to when it was written with the same audio (exact only with the same key), what its encode came to (in the cache, or remembered) with an estimate of its tags and picture, the master's own length where it is sent as it is, or else the length at the bitrate its settings name, multiplied by what this library's encodes in that format really came to (`NominalRatio`). Each is rounded up to the device's cluster. A sync takes its bytes at the target's measured write speed, or its family's, with a fixed time for each file, and never less than its encodes. `Figures` says what share of the bytes is estimated.
 
 **The cut.** Room is what is free and what is managed, less the reserve (1% or 256 MB, whichever is more, unless set), capped by `limitBytes`, less what must stay: an undecided conflict, a blocked file, one that is not wanted and cannot be removed. The units are walked in claim order to the first that does not fit, and nothing after it is taken. What is cut and on the device is removed, as anything not wanted is.
 
@@ -126,7 +128,7 @@ A file the inventory did not list and no one asked for by name is left as it is:
 
 **Starting by itself.** `breakers` names what stops an unattended sync: a plan that does not fit where the target asks, a conflict with no choice, or more than 25 managed files, and more than one in fifty, missing or wanted no more.
 
-**What the last run left.** `sync_marker` compares the marker with the record: current, another epoch, another target's, or `RecordBehind` where it names a run this library holds neither as complete nor as about to write that marker. A run that crashed between writing its marker and recording so is made complete. `check_adopt` requires `adopt` of a device that is new, or whose marker is gone, names another root or leaves the record behind, and refuses it of any other, since beginning again gives up every file on the device. Where it begins again a plan stands on no records (`baselines_for`). `sync_settle` takes the signature at each path of `sync_in_doubt` and settles every action that was issued and not recorded: done, with its record as of when it was issued, from the master and revision its row names (`source_item_id`, `source_revision_id`); not done; the old file gone; or a conflict that touches nothing.
+**What the last run left.** `sync_marker` compares the marker with the record: current, another epoch, another target's, or `RecordBehind` where it names a run this library holds neither as complete nor as about to write that marker. A run that crashed between writing its marker and recording so is made complete. `check_adopt` requires `adopt` of a device that is new, or whose marker is gone, names another root or leaves the record behind, and refuses it of any other, since beginning again gives up every file on the device. Where it begins again a plan stands on no records (`baselines_for`). `sync_settle` takes what is at each path of `sync_in_doubt`, read whole (`DeviceSession::whole`), and settles every action that was issued and not recorded: done, where all of the file is what was meant, with its record as of when it was issued and the record it takes over from ended at that same moment, from the master and revision its row names (`source_item_id`, `source_revision_id`); not done; the old file gone; or a conflict that touches nothing.
 
 **Windows.** A run prepares at most `SYNC_WINDOW` (3) transfers at once, under the four tagged copies that may stand. `TranscodePool::prepare_window` waits for the first alone and takes as many more as may stand now, so two runs that each hold some never wait for each other.
 
@@ -177,7 +179,7 @@ The session shows and controls one player: the server's own, or another one the 
 
 ## Decisions
 
-- **A plan asks the library, and a run asks the disk.** Every key is worked out from what was scanned, so a second sync opens no file, and a folder that is away for a day sends nothing again when it is back. Whether a master is there is asked of the disk only for a file that would be written, and again right before one is removed (`sync_master`): a file can go while its folder stays, and the last scan would not know.
+- **A plan asks the library, and a run asks the disk.** Every key is worked out from what was scanned, so a second sync opens no file, and a folder that is away for a day sends nothing again when it is back. Whether a master is there is asked of the disk only for a file that would be written, and again right before one is removed (`sync_master`): a file can go while its folder stays, and the last scan would not know. One whose size or time is not what was scanned is not there until a scan has read it, since it may hold another song or none.
 - **Nothing is removed that could not be made again.** A library emptied by mistake makes conflicts and empties no player.
 - **A projection key says what changed.** One digest of it all could not tell a retag from a new encode, and only a retag may wait.
 

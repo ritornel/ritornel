@@ -114,9 +114,10 @@ struct Rockbox {
     mode: Option<String>,
 }
 
-/// The value of `key` in a text of `key: value` lines.
+/// The value of `key` in a text of `key: value` lines: the last, as Rockbox
+/// reads a settings file.
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
+    text.lines().rev().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         (name.trim().eq_ignore_ascii_case(key)).then(|| value.trim())
     })
@@ -131,12 +132,20 @@ impl Family for Rockbox {
                 .and_then(|text| value(text, key))
                 .map(str::to_owned)
         };
-        let logging = match said(&config, "play log").as_deref() {
-            Some("on") => Logging::On,
-            Some("off") => Logging::Off,
+        let is = |value: &Option<String>, word: &str| {
+            value
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(word))
+        };
+        let play_log = said(&config, "play log");
+        let logging = if is(&play_log, "on") {
+            Logging::On
+        } else if is(&play_log, "off") {
+            Logging::Off
+        } else {
             // A setting at its default is not written, and which that is
             // depends on the build.
-            _ => Logging::Unknown,
+            Logging::Unknown
         };
         let mut notes = Vec::new();
         if logging == Logging::Off {
@@ -144,7 +153,7 @@ impl Family for Rockbox {
         }
         // Off unless it says otherwise, so a new file is not in Rockbox's
         // database until a person updates it.
-        if said(&config, "tagcache_autoupdate").as_deref() != Some("on") {
+        if !is(&said(&config, "tagcache_autoupdate"), "on") {
             notes.push("database_manual".to_owned());
         }
         Ok(Probe {
@@ -263,6 +272,11 @@ mod tests {
         let probe = probe_with(Some("play log: off\r\n"));
         assert_eq!(probe.logging, Logging::Off);
         assert_eq!(probe.notes, ["logging_off", "database_manual"]);
+        // The last of a setting is what Rockbox goes by, in any case.
+        let probe = probe_with(Some(
+            "play log: off\nPlay Log: On\ntagcache_autoupdate: off\ntagcache_autoupdate: ON\n",
+        ));
+        assert_eq!((probe.logging, probe.notes.len()), (Logging::On, 0));
         let probe = probe_with(None);
         assert_eq!(probe.logging, Logging::Unknown);
         assert_eq!(probe.notes, ["database_manual"]);

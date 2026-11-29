@@ -553,12 +553,21 @@ pub struct Window {
 
 impl Window {
     /// Whether an observation reported on `endpoint` for `source_item` at
-    /// `reported_at_ms` falls in this window.
-    pub fn matches(&self, endpoint: i64, source_item: i64, reported_at_ms: i64) -> bool {
+    /// `reported_at_ms` falls in this window. One with no instant falls only
+    /// in a window that is open at both ends.
+    pub fn matches(
+        &self,
+        endpoint: i64,
+        source_item: i64,
+        reported_at_ms: impl Into<Option<i64>>,
+    ) -> bool {
+        let at = reported_at_ms.into();
         self.endpoint == endpoint
             && self.source_item.is_none_or(|item| item == source_item)
-            && self.from_ms.is_none_or(|from| reported_at_ms >= from)
-            && self.to_ms.is_none_or(|to| reported_at_ms < to)
+            && self
+                .from_ms
+                .is_none_or(|from| at.is_some_and(|at| at >= from))
+            && self.to_ms.is_none_or(|to| at.is_some_and(|at| at < to))
     }
 }
 
@@ -1058,8 +1067,9 @@ impl<'a> RecordingOverrides<'a> {
         observation: i64,
         endpoint: i64,
         source_item: i64,
-        reported_at_ms: i64,
+        reported_at_ms: impl Into<Option<i64>>,
     ) -> Option<(i64, RecordingOverride)> {
+        let reported_at_ms = reported_at_ms.into();
         let mut best = self.by_target.get(&observation).copied();
         for correction in &self.windows {
             if best.is_some_and(|(best_id, _)| best_id >= correction.observation) {
@@ -1652,7 +1662,8 @@ fn derive_streams_of(
 
 /// The plays of the lines of play logs. Each is one play, but a line that
 /// another log holds too: the same listener's play of the same recording, at
-/// the same second of the same clock and the same position, joins the first.
+/// the same instant and the same position, joins the first. Lines that are
+/// alike are joined one to one, each log's first to the first, and so on.
 fn derive_lines(
     inputs: &Inputs<'_>,
     excluded: &BTreeSet<i64>,
@@ -1660,50 +1671,54 @@ fn derive_lines(
     plays: &mut Vec<Play>,
     override_ids: &mut Vec<Option<i64>>,
 ) {
-    type Same = (i64, i64, i64, Option<i64>, Option<i64>);
+    /// What two lines are alike by, and which of a log's own that are.
+    type Alike = (i64, i64, i64, Option<i64>, Option<i64>);
     let mut lines: Vec<&DeviceLine> = inputs.device_lines.iter().collect();
     lines.sort_by_key(|line| line.observation);
-    let mut first: HashMap<Same, (usize, BTreeSet<i64>)> = HashMap::new();
+    let mut seen: HashMap<(Alike, i64), usize> = HashMap::new();
+    let mut first: HashMap<(Alike, usize), usize> = HashMap::new();
     for line in lines {
+        let time = line_time(line, inputs.zone_periods);
         let chosen = overrides.for_observation(
             line.observation,
             line.endpoint,
             line.source_item,
-            line.ended_wall_s
-                .and_then(|wall_s| wall_s.checked_mul(1000))
-                .unwrap_or(i64::MIN),
+            time.event_at_ms,
         );
         let binding = match chosen {
             Some((_, chosen)) => chosen.binding,
             None => inputs.bindings.get(&line.source_item).copied(),
         };
-        let time = line_time(line, inputs.zone_periods);
         let recording = binding.map(|binding| binding.recording);
-        let same = recording
-            .zip(line.ended_wall_s)
-            .filter(|_| time.event_at_ms.is_some() && !line.possible_repeat)
-            .map(|(recording, wall_s)| {
+        let alike = recording
+            .zip(time.event_at_ms)
+            .filter(|_| !line.possible_repeat)
+            .map(|(recording, at_ms)| {
                 (
                     line.listener,
                     recording,
-                    wall_s,
+                    at_ms,
                     line.position_ms,
                     line.length_ms,
                 )
             });
-        if let Some(same) = same {
-            let (at, endpoints) = first
-                .entry(same)
-                .or_insert_with(|| (plays.len(), BTreeSet::new()));
-            // One line of each log, and no two of one.
-            if endpoints.insert(line.endpoint)
-                && let Some(play) = plays.get_mut(*at)
-            {
-                play.observations
-                    .push((line.observation, Role::Corroborating));
-                play.joined.push((line.observation, Joined::Repeat));
-                play.excluded |= excluded.contains(&line.observation);
-                continue;
+        if let Some(alike) = alike {
+            let occurrence = seen.entry((alike, line.endpoint)).or_default();
+            let nth = *occurrence;
+            *occurrence += 1;
+            match first.entry((alike, nth)) {
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    if let Some(play) = plays.get_mut(*at.get()) {
+                        play.observations
+                            .push((line.observation, Role::Corroborating));
+                        play.joined.push((line.observation, Joined::Repeat));
+                        play.excluded |= excluded.contains(&line.observation);
+                        continue;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(to) => {
+                    to.insert(plays.len());
+                }
             }
         }
         let (counts, outcome) = match (line.position_ms, line.length_ms) {

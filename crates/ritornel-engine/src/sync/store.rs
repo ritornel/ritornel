@@ -8,7 +8,7 @@ use ritornel_contract::{
     Format, ListKind, Query, SyncDeviceFormat, SyncDeviceHow, SyncDeviceRole, SyncDeviceUnit,
     SyncDeviceWhenFull,
 };
-use ritornel_device::{Digest, ObjectPath, Signature, Token};
+use ritornel_device::{Digest, Expected, ObjectPath, Signature, Token};
 use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::Candidate;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use super::estimate::{FileSize, MasterFacts, NominalRatio, around, nominal_bytes};
 use super::names::Names;
-use super::plan::{Baseline, EndReason, Made, Master, Settings, Track, Unmade, signature_text};
+use super::plan::{
+    Baseline, EndReason, Made, Master, Settings, Track, Unmade, canonical, signature_text,
+};
 use super::policy::{Policy, codec};
 use super::recover::{
     Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, marker_state, settle,
@@ -68,6 +70,8 @@ struct Place {
     /// The root it is in, by name, where that is this server's.
     root: Option<String>,
     rel_path: String,
+    /// What the scan recorded of its file.
+    facts: FileFacts,
 }
 
 /// What a wanted track is written from.
@@ -154,7 +158,7 @@ impl SyncInputs {
     }
 }
 
-/// Whether any of these places has its file now.
+/// Whether any of these places has its file now, as it was scanned.
 fn state_of(places: &[Place], roots: &HashMap<String, PathBuf>) -> Master {
     let mut away = false;
     for place in places {
@@ -166,7 +170,12 @@ fn state_of(places: &[Place], roots: &HashMap<String, PathBuf>) -> Master {
         match found {
             // A folder that has become a link is not followed to one.
             _ if !crate::walk::confined(root, &place.rel_path) => away = true,
-            Ok(found) if found.is_file() => return Master::Here,
+            Ok(found) if found.is_file() && FileFacts::of(&found) == place.facts => {
+                return Master::Here;
+            }
+            // Cut short or written over since the scan, it may hold another
+            // song or none. It is not the master until a scan says so.
+            Ok(found) if found.is_file() => away = true,
             // Its root is there, and it is not in it.
             Err(gone) if gone.kind() == std::io::ErrorKind::NotFound && root.is_dir() => {}
             Ok(_) => {}
@@ -194,6 +203,17 @@ struct CopyRow {
     duration_ms: u64,
 }
 
+/// What the scan recorded of a file, from its size and its time. One that the
+/// scan left without them matches no file.
+fn facts(size: Option<i64>, mtime_ms: Option<i64>) -> FileFacts {
+    FileFacts {
+        size_bytes: size
+            .and_then(|size| u64::try_from(size).ok())
+            .unwrap_or(u64::MAX),
+        mtime_ms: mtime_ms.unwrap_or(i64::MIN),
+    }
+}
+
 /// Every copy of every track, by appearance: those in this server's roots
 /// with where they are, and another server's as away.
 fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
@@ -219,6 +239,7 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
     let rows = statement.query_map([server.as_bytes()], |row| {
         let ours: bool = row.get(10)?;
         let codec: String = row.get(8)?;
+        let facts = facts(row.get(15)?, row.get(16)?);
         let read: bool = row.get(17)?;
         Ok((
             row.get::<_, i64>(0)?,
@@ -239,18 +260,13 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
                 place: Place {
                     root: ours.then(|| row.get(11)).transpose()?,
                     rel_path: row.get(12)?,
+                    facts,
                 },
                 asset: AudioAsset {
                     scheme: row.get(13)?,
                     hash: row.get::<_, [u8; 32]>(14)?.into(),
                 },
-                facts: FileFacts {
-                    size_bytes: row
-                        .get::<_, Option<i64>>(15)?
-                        .and_then(|size| u64::try_from(size).ok())
-                        .unwrap_or(u64::MAX),
-                    mtime_ms: row.get::<_, Option<i64>>(16)?.unwrap_or(i64::MIN),
-                },
+                facts,
                 gain: if read {
                     Some(crate::replay_gain::columns(row, 18)?)
                 } else {
@@ -515,15 +531,12 @@ fn encoded_format(profile: Profile, from: &Format) -> Format {
     Format {
         codec: codec(profile.target).extension().to_owned(),
         lossless,
-        bit_depth: from
-            .bit_depth
-            .map(|bits| {
-                profile
-                    .dsp
-                    .max_bits
-                    .map_or(bits, |max| bits.min(u32::from(max)))
-            })
-            .filter(|_| lossless),
+        // A depth that is not known is brought down to the ceiling.
+        bit_depth: match (from.bit_depth, profile.dsp.max_bits.map(u32::from)) {
+            (Some(bits), Some(max)) => Some(bits.min(max)),
+            (bits, max) => bits.or(max),
+        }
+        .filter(|_| lossless),
         sample_rate_hz: profile
             .dsp
             .max_rate_hz
@@ -549,7 +562,7 @@ struct Chosen<'a> {
 /// What a file's length is worked out from.
 struct Estimates<'a> {
     ratios: HashMap<String, NominalRatio>,
-    written: HashMap<i64, &'a Baseline>,
+    written: HashMap<i64, Vec<&'a Baseline>>,
     cover_px: Option<u32>,
 }
 
@@ -578,15 +591,25 @@ impl Estimates<'_> {
     /// its nominal length as this library's encodes have really come to.
     fn size(&self, chosen: &Chosen<'_>) -> Result<FileSize, Error> {
         let exact = |bytes| FileSize { bytes, exact: true };
-        if let Some(baseline) = self.written.get(&chosen.appearance)
+        let written = self.written.get(&chosen.appearance);
+        if let Some(baseline) =
+            written.and_then(|written| canonical(written.iter().copied(), Some(&chosen.key)))
             && baseline.key.same_audio(&chosen.key)
         {
-            return Ok(exact(baseline.signature.bytes));
+            return Ok(FileSize {
+                bytes: baseline.signature.bytes,
+                // Other tags or another picture come to another length.
+                exact: baseline.key == chosen.key,
+            });
         }
         let around = around(self.cover_px);
         Ok(match (chosen.sent, chosen.known) {
             (Sent::AsIs(_), _) => exact(chosen.copy.facts.size_bytes),
-            (Sent::Encoded(_), Some((bytes, _))) => exact(bytes + around),
+            // Its audio is known, and what is written around it is not yet.
+            (Sent::Encoded(_), Some((bytes, _))) => FileSize {
+                bytes: bytes + around,
+                exact: false,
+            },
             (Sent::Encoded(profile), None) => {
                 let nominal = nominal_bytes(Self::facts(chosen.copy), profile);
                 let ratio = self
@@ -680,7 +703,8 @@ impl LibraryStore {
             estimates
                 .written
                 .entry(baseline.appearance)
-                .or_insert(baseline);
+                .or_default()
+                .push(baseline);
         }
         let mut chosen = Vec::new();
         let mut tracks = HashMap::new();
@@ -825,7 +849,7 @@ impl LibraryStore {
     ) -> Result<Master, Error> {
         let places = self.read(move |connection| {
             let mut statement = connection.prepare_cached(
-                "SELECT s.public_id = ?2, lr.name, si.provider_key
+                "SELECT s.public_id = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
                  FROM track_appearance asked
                  JOIN track_appearance ta ON ta.canonical_id = asked.canonical_id
                  JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
@@ -841,6 +865,7 @@ impl LibraryStore {
                 Ok(Place {
                     root: ours.then(|| row.get(1)).transpose()?,
                     rel_path: row.get(2)?,
+                    facts: facts(row.get(3)?, row.get(4)?),
                 })
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -914,14 +939,14 @@ impl LibraryStore {
     }
 
     /// Settles every action in doubt of a target by what its device shows:
-    /// each path of [`Self::sync_in_doubt`] with the signature of what is
-    /// there, or with none. What was done gets its record, as of when it was
+    /// each path of [`Self::sync_in_doubt`] with what is there, read whole, or
+    /// with none. What was done gets its record, as of when it was
     /// asked for; what was not is for the next plan; and what is neither is
     /// a conflict, and nothing is touched.
     pub fn sync_settle(
         &self,
         target: Id,
-        found: HashMap<String, Option<Signature>>,
+        found: HashMap<String, Option<Expected>>,
     ) -> Result<SettledRun, Error> {
         if self.sync_in_doubt(target)?.is_empty() {
             return Ok(SettledRun::default());
@@ -930,7 +955,7 @@ impl LibraryStore {
             let row = target_row(write.connection(), target)?;
             let mut settled = SettledRun::default();
             for action in issued(write.connection(), row)? {
-                let at = |path: &Option<String>| -> Result<Option<Signature>, Error> {
+                let at = |path: &Option<String>| -> Result<Option<Expected>, Error> {
                     match path {
                         None => Ok(None),
                         Some(path) => found.get(path).copied().ok_or(Error::Invalid(
@@ -967,7 +992,7 @@ impl LibraryStore {
         self.write(request(), move |write| {
             let row = target_row(write.connection(), target)?;
             for one in &closing {
-                end(write, row, one.object, one.reason)?;
+                end(write, row, one.object, one.reason, write.now_ms())?;
             }
             Ok(String::new())
         })?;
@@ -994,16 +1019,27 @@ fn request() -> WriteRequest {
     }
 }
 
-/// Ends the record of a file on a device.
-fn end(write: &Write<'_>, target: i64, object: i64, reason: EndReason) -> Result<(), Error> {
-    write
-        .connection()
+/// Ends the record of a file on a device at `at_ms`, or when it began if that
+/// is later, and gives the moment. A lifetime is from when its file was
+/// written up to when it ended, that moment not included: the file that took
+/// its place begins there.
+fn end(
+    write: &Write<'_>,
+    target: i64,
+    object: i64,
+    reason: EndReason,
+    at_ms: i64,
+) -> Result<i64, Error> {
+    let connection = write.connection();
+    connection
         .prepare_cached(
-            "UPDATE sync_object SET ended_at_ms = ?3, end_reason = ?4, rev = ?5
+            "UPDATE sync_object SET ended_at_ms = max(written_at_ms, ?3), end_reason = ?4, rev = ?5
              WHERE id = ?1 AND target_id = ?2 AND ended_at_ms IS NULL",
         )?
-        .execute((object, target, write.now_ms(), reason.as_str(), write.rev()))?;
-    Ok(())
+        .execute((object, target, at_ms, reason.as_str(), write.rev()))?;
+    Ok(connection
+        .prepare_cached("SELECT ended_at_ms FROM sync_object WHERE id = ?1 AND target_id = ?2")?
+        .query_row((object, target), |row| row.get(0))?)
 }
 
 /// An action in doubt, as it was frozen.
@@ -1018,7 +1054,6 @@ struct InDoubt {
     path: String,
     old_path: Option<String>,
     key: Option<[u8; 32]>,
-    new_hash: Option<[u8; 32]>,
     issued_at_ms: i64,
     /// The master it was made from, and the revision of it.
     source: Option<(i64, i64)>,
@@ -1069,12 +1104,16 @@ fn issued(connection: &Connection, target: i64) -> Result<Vec<InDoubt>, Error> {
                 kind,
                 same_path: old_path.as_ref().is_none_or(|old| *old == path),
                 expect_old: pair(row, 10)?,
-                expect_new: pair(row, 12)?,
+                expect_new: pair(row, 12)?.zip(row.get::<_, Option<[u8; 32]>>(14)?).map(
+                    |(signature, digest)| Expected {
+                        signature,
+                        digest: Digest(digest),
+                    },
+                ),
             },
             // A remove names what it removes.
             old_path: old_path.or_else(|| (kind != IssuedKind::Add).then(|| path.clone())),
             path,
-            new_hash: row.get(14)?,
             issued_at_ms: row.get(15)?,
             source: item.zip(revision),
         })
@@ -1107,7 +1146,13 @@ impl InDoubt {
             Settled::OldGone => {
                 sum.not_done += 1;
                 if let Some(object) = self.object {
-                    end(write, self.target, object, EndReason::Missing)?;
+                    end(
+                        write,
+                        self.target,
+                        object,
+                        EndReason::Missing,
+                        self.issued_at_ms,
+                    )?;
                 }
                 ("failed", Some("cut_off"), None)
             }
@@ -1131,21 +1176,25 @@ impl InDoubt {
 
     fn record_done(&self, write: &Write<'_>, old_remains: bool) -> Result<(), Error> {
         let connection = write.connection();
+        // The old file went and the new one came at one moment, and no play
+        // is of both. It is when they were asked for: the new one may have
+        // been there, and played, from then on.
+        let mut at_ms = self.issued_at_ms;
         if let Some(object) = self.object.filter(|_| !old_remains) {
             let reason = match self.issued.kind {
                 IssuedKind::Remove => EndReason::Removed,
                 _ => EndReason::Replaced,
             };
-            end(write, self.target, object, reason)?;
+            at_ms = end(write, self.target, object, reason, at_ms)?;
         }
         let mut bytes = 0;
         if self.issued.kind != IssuedKind::Remove {
-            let (Some(new), Some(hash), Some(key), Some((item, revision))) =
-                (self.issued.expect_new, self.new_hash, self.key, self.source)
+            let (Some(new), Some(key), Some((item, revision))) =
+                (self.issued.expect_new, self.key, self.source)
             else {
                 return Err(Error::Corrupt("an action was issued with nothing to leave"));
             };
-            bytes = new.bytes;
+            bytes = new.signature.bytes;
             connection.execute(
                 "INSERT INTO sync_object
                    (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
@@ -1160,11 +1209,10 @@ impl InDoubt {
                     revision,
                     self.path,
                     key,
-                    i64::try_from(new.bytes).unwrap_or(i64::MAX),
-                    new.sampled.0,
-                    hash,
-                    // It may have been there, and played, from then on.
-                    self.issued_at_ms,
+                    i64::try_from(new.signature.bytes).unwrap_or(i64::MAX),
+                    new.signature.sampled.0,
+                    new.digest.0,
+                    at_ms,
                     write.rev(),
                 ],
             )?;

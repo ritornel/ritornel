@@ -16,6 +16,10 @@ blake3 = "=1.8.7"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
+# A name a device gives in another composition is the same name. The version
+# the engine pins.
+unicode-normalization = "=0.1.25"
+
 # A mounted volume is read and written one folder at a time, following no
 # link.
 [target.'cfg(unix)'.dependencies]
