@@ -8,6 +8,6 @@ pub(crate) mod upnp;
 pub(crate) use stream::StreamTokens;
 
 #[cfg(test)]
-mod mock;
+pub(crate) mod mock;
 #[cfg(test)]
 mod stream_tests;

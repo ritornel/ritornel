@@ -1936,6 +1936,11 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// What the endpoint of `player` is called, if it has one.
+    pub fn player_name(&self, player: Id) -> Result<Option<String>, Error> {
+        self.read(|connection| Ok(player_endpoint(connection, player)?.map(|(_, _, name)| name)))
+    }
+
     /// Takes in one listen through [`ingest`](Self::ingest): stores it as
     /// an observation keyed on the player's endpoint and the
     /// listen's ID, and derives its play, in one transaction. A listen sent

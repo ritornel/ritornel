@@ -16,6 +16,7 @@ use super::{Done, Player, PlayerEvent, Request, Status, Summary, no_library};
 use crate::id::new_ids;
 use crate::playback::catalog::Catalog;
 use crate::playback::queue::{Queue, QueueWrite, Random, Repeat, Where};
+use crate::playback::renderer::VolumeAsked;
 use crate::playback::store::{Change, Entry, Wrote};
 use crate::{Error, Id, ServerStore};
 
@@ -317,6 +318,10 @@ impl Player {
         }
         let mut events = Vec::new();
         self.sync(server, &mut events);
+        let asked = VolumeAsked {
+            volume: volume.is_some(),
+            muted: muted.is_some(),
+        };
         // One left out stays as it is, with what the device just said of it.
         let gain = (volume.is_some() || muted.is_some())
             .then(|| (volume.unwrap_or(self.volume), muted.unwrap_or(self.muted)));
@@ -354,7 +359,7 @@ impl Player {
         };
         if let Some((volume, muted)) = gain {
             (self.volume, self.muted) = (volume, muted);
-            self.renderer.set_output_volume(volume as f32, muted);
+            self.renderer.set_output_volume(volume as f32, muted, asked);
         }
         if reordered {
             events.push(PlayerEvent::Queue(self.queue_revision));

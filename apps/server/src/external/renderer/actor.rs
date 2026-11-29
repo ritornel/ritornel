@@ -31,14 +31,16 @@ impl Actor {
             let delay = lock(&self.shared).poll_interval();
             let due = last_poll.map_or_else(Instant::now, |at: Instant| at + delay);
             tokio::select! {
-                _ = tokio::time::sleep_until(due) => {
-                    self.poll(Instant::now).await;
-                    last_poll = Some(Instant::now());
-                }
+                // A command, or the end, goes before a poll that is due.
+                biased;
                 command = self.commands.recv() => match command {
                     Some(command) => self.control(command).await,
                     None => break,
                 },
+                _ = tokio::time::sleep_until(due) => {
+                    self.poll(Instant::now).await;
+                    last_poll = Some(Instant::now());
+                }
             }
         }
     }
@@ -61,7 +63,9 @@ impl Actor {
                 {
                     tracing::debug!(%error, "renderer declined volume");
                 }
-                if let Err(error) = device.set_mute(muted).await {
+                if let Some(muted) = muted
+                    && let Err(error) = device.set_mute(muted).await
+                {
                     tracing::debug!(%error, "renderer declined mute");
                 }
             }

@@ -3708,12 +3708,9 @@ async fn recover_lost_load(destination_kept_queue: bool) {
 }
 
 #[cfg(feature = "lastfm")]
-#[path = "../../../../fixtures/support/tone.rs"]
-mod tone;
-
-#[cfg(feature = "lastfm")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
+    use super::tone;
     use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
     use serde_json::json;
 

@@ -59,6 +59,7 @@ mod calls;
 mod churn;
 mod corrections;
 mod export;
+mod external;
 mod handoff;
 mod history;
 mod imports;
@@ -84,6 +85,7 @@ pub(crate) use transcode::Transcodes;
 pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
+pub(crate) use external::{Slot, follow_devices};
 use lists::Fanout;
 pub(crate) use lists::NoCover;
 #[cfg(feature = "media-session")]
@@ -214,8 +216,10 @@ pub(crate) struct Core {
     cover_pool: CoverPool,
     /// Orders a job's state check and publication against other publishers.
     job_events: Mutex<()>,
-    /// The player, on a server with an audio output.
-    player: Mutex<Option<ritornel_engine::playback::Player>>,
+    /// This server's own player, on a server with an audio output.
+    own: Arc<Slot>,
+    /// The external players, on a hub.
+    externals: external::Externals,
     /// Since-boot audio pipeline diagnostic counters.
     audio_telemetry: std::sync::OnceLock<Arc<crate::playback::AudioTelemetry>>,
     /// Whether there is one, read without waiting on it.
@@ -224,9 +228,8 @@ pub(crate) struct Core {
     deliveries: crate::playback::Wake,
     /// What wakes the pulling of a master a satellite's player waits for.
     pulls: crate::playback::Wake,
-    /// Whether the player is playing, or about to, as the last call or
-    /// tick left it: see [`playing`](Self::playing).
-    sounding: std::sync::atomic::AtomicBool,
+    /// What wakes the control loop of a server that had no player.
+    ticks: crate::playback::Wake,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a pull can be held open.
     audio_pace: std::sync::OnceLock<std::time::Duration>,
@@ -409,12 +412,13 @@ impl Core {
             stores: RwLock::new(Some(stores)),
             sessions: Mutex::default(),
             jobs: crate::jobs::Wake::default(),
-            player: Mutex::new(None),
+            own: Arc::new(Slot::own(identity.server_id)),
+            externals: external::Externals::default(),
             audio_telemetry: std::sync::OnceLock::new(),
             has_player: std::sync::atomic::AtomicBool::new(false),
             deliveries: crate::playback::Wake::default(),
             pulls: crate::playback::Wake::default(),
-            sounding: std::sync::atomic::AtomicBool::new(false),
+            ticks: crate::playback::Wake::default(),
             audio_pace: std::sync::OnceLock::new(),
             lastfm: std::sync::OnceLock::new(),
             staging,
@@ -453,14 +457,19 @@ impl Core {
         self.devices.subscribe()
     }
 
-    /// Construct a restored network output before its first discovery result.
-    #[allow(dead_code, reason = "used by the external player dispatch layer")]
+    /// Construct a restored network output before its first discovery result,
+    /// with the task that drives it.
     pub(crate) fn external_renderer(
         &self,
         id: Id,
         listener: std::net::SocketAddr,
-    ) -> Result<crate::external::renderer::UpnpRenderer, ritornel_engine::playback::RenderError>
-    {
+    ) -> Result<
+        (
+            crate::external::renderer::UpnpRenderer,
+            tokio::task::JoinHandle<()>,
+        ),
+        ritornel_engine::playback::RenderError,
+    > {
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             ritornel_engine::playback::RenderError::output(
                 ritornel_contract::OutputProblemReason::Unreachable,
@@ -666,13 +675,13 @@ impl Core {
     /// the async runtime, which must never wait on a lock held by what
     /// waits on the runtime.
     pub(crate) fn playing(&self) -> bool {
-        self.sounding.load(std::sync::atomic::Ordering::Relaxed)
+        self.own.sounding.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// For a test: holds the player, as a call waiting on the hub does.
     #[cfg(test)]
     pub(crate) fn hold_player(&self) -> MutexGuard<'_, Option<ritornel_engine::playback::Player>> {
-        lock(&self.player)
+        self.own.lock()
     }
 
     /// Says which port other machines reach this server on: once, when it
@@ -1168,6 +1177,7 @@ impl Core {
         }
         // Route before taking the stores: a player may need this hub to answer
         // a library call before it can answer the controller.
+        let mut external = None;
         if players::is_player_method(method)
             && let Some(target) = params.as_ref().and_then(|p| p.get("player"))
             && !target.is_null()
@@ -1179,10 +1189,14 @@ impl Core {
             {
                 return self.forward_session(&uplink, session, method, params);
             }
-            if let Some(Value::Object(fields)) = &mut params {
+            // The player named stays in the params of a call carried out
+            // here, so the same key sent for another player is refused.
+            if target != self.server_id && self.is_external(target) {
+                external = Some(target);
+            } else if let Some(Value::Object(fields)) = &mut params {
                 fields.remove("player");
             }
-            if target != self.server_id {
+            if target != self.server_id && external.is_none() {
                 let rt = self.runtime.as_ref().ok_or_else(|| {
                     RpcError::new(ErrorCode::Unavailable, "the server is stopping")
                 })?;
@@ -1248,6 +1262,16 @@ impl Core {
             .as_ref()
             .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
         let show_paths = session.has(Permission::FoldersManage);
+        if let Some(id) = external
+            && let Some(answer) = self.read_unused(id, method, params.as_ref())
+        {
+            return answer;
+        }
+        // The player a call to one is carried out on, once its params are read.
+        let on = || match external {
+            Some(id) => self.external_player(stores, id),
+            None => Ok(Arc::clone(&self.own)),
+        };
         match row.name {
             ServerHello::NAME => {
                 run::<ServerHello>(params, |hello| self.hello(stores, session, &hello))
@@ -1377,43 +1401,45 @@ impl Core {
             AlbumGet::NAME => run::<AlbumGet>(params, |params| self.album_get(stores, &params)),
             ArtistGet::NAME => run::<ArtistGet>(params, |params| self.artist_get(stores, &params)),
             MediaTokenCall::NAME => run::<MediaTokenCall>(params, |_| self.media_token(session)),
-            PlaybackGet::NAME => run::<PlaybackGet>(params, |_| self.playback_get(stores)),
+            PlaybackGet::NAME => run::<PlaybackGet>(params, |_| self.playback_get(&*on()?)),
             PlaybackPlay::NAME => run::<PlaybackPlay>(params, |params| {
-                self.playback_play(stores, session, &params, tracks_known)
+                self.playback_play(stores, &*on()?, session, &params, tracks_known)
             }),
-            PlaybackPause::NAME => {
-                run::<PlaybackPause>(params, |params| self.playback_pause(stores, &params))
-            }
-            PlaybackResume::NAME => {
-                run::<PlaybackResume>(params, |params| self.playback_resume(stores, &params))
-            }
-            PlaybackStop::NAME => {
-                run::<PlaybackStop>(params, |params| self.playback_stop(stores, &params))
-            }
-            PlaybackSeek::NAME => {
-                run::<PlaybackSeek>(params, |params| self.playback_seek(stores, &params))
-            }
-            PlaybackSkip::NAME => {
-                run::<PlaybackSkip>(params, |params| self.playback_skip(stores, &params))
-            }
-            PlaybackJump::NAME => {
-                run::<PlaybackJump>(params, |params| self.playback_jump(stores, &params))
-            }
+            PlaybackPause::NAME => run::<PlaybackPause>(params, |params| {
+                self.playback_pause(stores, &*on()?, &params)
+            }),
+            PlaybackResume::NAME => run::<PlaybackResume>(params, |params| {
+                self.playback_resume(stores, &*on()?, &params)
+            }),
+            PlaybackStop::NAME => run::<PlaybackStop>(params, |params| {
+                self.playback_stop(stores, &*on()?, &params)
+            }),
+            PlaybackSeek::NAME => run::<PlaybackSeek>(params, |params| {
+                self.playback_seek(stores, &*on()?, &params)
+            }),
+            PlaybackSkip::NAME => run::<PlaybackSkip>(params, |params| {
+                self.playback_skip(stores, &*on()?, &params)
+            }),
+            PlaybackJump::NAME => run::<PlaybackJump>(params, |params| {
+                self.playback_jump(stores, &*on()?, &params)
+            }),
             PlaybackSet::NAME => {
-                run::<PlaybackSet>(params, |params| self.playback_set(stores, &params))
+                run::<PlaybackSet>(params, |params| self.playback_set(stores, &*on()?, &params))
             }
             QueueWindow::NAME => {
-                run::<QueueWindow>(params, |params| self.queue_window(stores, &params))
+                run::<QueueWindow>(params, |params| self.queue_window(stores, &*on()?, &params))
             }
             QueueAdd::NAME => run::<QueueAdd>(params, |params| {
-                self.queue_add(stores, session, &params, tracks_known)
+                self.queue_add(stores, &*on()?, session, &params, tracks_known)
             }),
             QueueRemove::NAME => {
-                run::<QueueRemove>(params, |params| self.queue_remove(stores, &params))
+                run::<QueueRemove>(params, |params| self.queue_remove(stores, &*on()?, &params))
             }
-            QueueMove::NAME => run::<QueueMove>(params, |params| self.queue_move(stores, &params)),
+            QueueMove::NAME => {
+                run::<QueueMove>(params, |params| self.queue_move(stores, &*on()?, &params))
+            }
             QueueClear::NAME => {
-                run::<QueueClear>(params, |params| self.queue_clear(stores, &params))
+                run::<QueueClear>(params, |params| self.queue_clear(stores, &*on()?, &params))
             }
             RatingsSet::NAME => {
                 run::<RatingsSet>(params, |params| self.ratings_set(stores, session, &params))
@@ -2885,7 +2911,12 @@ mod tests {
 
     /// Gives the core a library of these fixtures, scanned, and a player
     /// playing them. Their entries, in queue order.
-    fn playing(core: &Core, session: &Session, scratch: &Path, files: &[&str]) -> Vec<Id> {
+    pub(super) fn playing(
+        core: &Core,
+        session: &Session,
+        scratch: &Path,
+        files: &[&str],
+    ) -> Vec<Id> {
         call(core, session, "library.create", Some(key(0xd0))).unwrap();
         let music = scratch.join("music");
         std::fs::create_dir_all(&music).unwrap();
@@ -3031,9 +3062,9 @@ mod tests {
         std::thread::scope(|threads| {
             // Nothing can be sent while this is held: the tick waits to send.
             let sending = lock(&core.sessions);
-            let ticking = threads.spawn(|| core.tick_player().unwrap());
+            let ticking = threads.spawn(|| core.tick_player(&core.own).unwrap());
             let deadline = Instant::now() + Duration::from_secs(60);
-            while core.player.try_lock().is_ok() {
+            while !core.own.is_held() {
                 assert!(Instant::now() < deadline, "the tick never took the player");
                 std::thread::yield_now();
             }
@@ -3041,7 +3072,7 @@ mod tests {
             // must not take.
             std::thread::sleep(Duration::from_millis(200));
             // It holds the player while it waits, so no command comes between.
-            assert!(core.player.try_lock().is_err());
+            assert!(core.own.is_held());
             let pausing = threads.spawn(|| {
                 call(&core, &session, "playback.pause", Some(key(0xd5))).unwrap();
             });
