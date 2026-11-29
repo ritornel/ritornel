@@ -36,10 +36,12 @@ mod menu;
 mod motion;
 mod moves;
 mod net;
+mod notices;
 mod places;
 mod platform;
 mod player;
 mod pretty;
+mod problem;
 mod record;
 mod remember;
 mod script;
@@ -358,7 +360,8 @@ fn open_main(
             })
             .detach();
         let scale = window.scale_factor();
-        let player = cx.new(|cx| player::Player::new(&link, cx));
+        let notices = cx.new(|_| notices::Notices::default());
+        let player = cx.new(|cx| player::Player::new(&link, notices.clone(), cx));
         let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), scale, cx));
         if let Some(measure) = measure {
             let wall = wall.clone();
@@ -378,6 +381,6 @@ fn open_main(
                 .detach();
             });
         }
-        cx.new(|cx| Shell::new(link, wall, player, window, cx))
+        cx.new(|cx| Shell::new(link, wall, player, notices, window, cx))
     })
 }

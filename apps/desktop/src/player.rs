@@ -1,6 +1,6 @@
 //! The server's player as the window shows it: what is playing and where,
-//! what is up next, the calls that change them, optimistic star ratings,
-//! and transient error notices.
+//! what is up next, the calls that change them, and optimistic star ratings.
+//! What fails is said in the window's notices (`notices.rs`).
 //!
 //! The player followed is this server's own, or another place chosen in the
 //! bar's picker (`places.rs`): then every call names it as `player`, its
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Entity, SharedString, Subscription, Task};
+use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
     AlbumGet, EventsSubscribe, EventsUnsubscribe, ListClose, ListOpen, Method, PlaybackGet,
@@ -37,10 +37,10 @@ use ritornel_contract::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::link::{Link, LinkEvent};
+use crate::marks::Mark;
 use crate::net::Net;
-
-/// How long a transient notice stays visible, in milliseconds.
-pub(crate) const TOAST_MS: u64 = 2600;
+use crate::notices::Notices;
+use crate::theme::Status;
 
 /// How many entries of Up next the card shows.
 pub(crate) const UP_NEXT: u32 = 150;
@@ -175,20 +175,25 @@ pub(crate) fn move_to(place: QueuePlace, moving: &[Id]) -> Option<QueuePlace> {
 
 /// What a call that failed says, in the window's words. `None` for a
 /// conflict, which says nothing: Up next is read again instead.
-fn said(error: &Error) -> Option<&'static str> {
+fn said(error: &Error) -> Option<(Mark, &'static str)> {
+    let failed = |words| (Mark::here(Status::Fail), words);
     Some(match error {
         // Another place's trouble is said briefly: the bar names the place.
-        Error::Call(rpc) if reason(rpc) == Some("player_unreachable") => "Out of reach right now",
-        Error::Call(rpc) if reason(rpc) == Some("player_busy") => "Busy. Try again in a moment",
-        Error::Call(rpc) => match rpc.data.code {
+        Error::Call(rpc) if reason(rpc) == Some("player_unreachable") => {
+            (Mark::away(Status::Need), "Out of reach right now")
+        }
+        Error::Call(rpc) if reason(rpc) == Some("player_busy") => {
+            (Mark::here(Status::Need), "Busy. Try again in a moment")
+        }
+        Error::Call(rpc) => failed(match rpc.data.code {
             ErrorCode::Unsupported => "There’s no player there",
             ErrorCode::Unavailable => "The server cannot play that now",
             ErrorCode::NotFound => "That is no longer in the library",
             ErrorCode::Conflict => return None,
             _ => "That did not work",
-        },
-        Error::Transport(_) => "Not connected to the server",
-        _ => "That did not work",
+        }),
+        Error::Transport(_) => failed("Not connected to the server"),
+        _ => failed("That did not work"),
     })
 }
 
@@ -420,10 +425,8 @@ pub(crate) struct Player {
     eq_base: Duration,
     eq_since: Option<Instant>,
     rated: Ratings,
-    /// What is being said, and since when.
-    pub toast: Option<(SharedString, Instant)>,
-    toast_ends: Option<Task<()>>,
-    /// The time the hub went, if the toast has said it is away and not yet
+    notices: Entity<Notices>,
+    /// The time the hub went, if a notice has said it is away and not yet
     /// that it is back. Kept across reconnecting to this app's own server,
     /// so one absence is said once and its end is not missed.
     hub_away_said: Option<i64>,
@@ -444,7 +447,11 @@ pub(crate) struct Player {
 }
 
 impl Player {
-    pub(crate) fn new(link: &Entity<Link>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        link: &Entity<Link>,
+        notices: Entity<Notices>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let followed = cx.subscribe(link, |player, _, event: &LinkEvent, cx| match event {
             LinkEvent::Connected(net) => {
                 player.state = None;
@@ -554,9 +561,8 @@ impl Player {
             eq_base: Duration::ZERO,
             eq_since: None,
             rated: Ratings::default(),
-            toast: None,
+            notices,
             hub_away_said: None,
-            toast_ends: None,
             up_next: None,
             up_next_version: 0,
             open: false,
@@ -571,6 +577,13 @@ impl Player {
             player.read(cx);
         }
         player
+    }
+
+    /// A player whose notices no window shows, for tests.
+    #[cfg(test)]
+    pub(crate) fn unheard(link: &Entity<Link>, cx: &mut Context<Self>) -> Self {
+        let notices = gpui::AppContext::new(cx, |_| Notices::default());
+        Self::new(link, notices, cx)
     }
 
     /// Whether something is playing now, or about to once its master is
@@ -826,24 +839,18 @@ impl Player {
             crate::away::notice(self.hub_away_said, net.hub.as_ref(), crate::away::now_ms());
         self.hub_away_said = said;
         if let Some(word) = word {
-            self.say(word, cx);
+            self.notices.update(cx, |notices, cx| match said {
+                Some(_) => notices.say_status(Mark::away(Status::Need), word, cx),
+                None => notices.say(word, cx),
+            });
         }
     }
 
-    /// Says `text` for a moment, in place of whatever was being said.
-    pub(crate) fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toast = Some((text.into(), Instant::now()));
-        self.toast_ends = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(TOAST_MS))
-                .await;
-            this.update(cx, |player, cx| {
-                player.toast = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+    /// Says that something failed.
+    fn say_failed(&self, words: &'static str, cx: &mut Context<Self>) {
+        self.notices.update(cx, |notices, cx| {
+            notices.say_status(Status::Fail, words, cx);
+        });
     }
 
     /// Sends a call, and says so if it fails. `None` when it did not work.
@@ -854,7 +861,7 @@ impl Player {
         M::Result: Send + 'static,
     {
         let Some(net) = self.net.clone() else {
-            self.say("Not connected to the server", cx);
+            self.say_failed("Not connected to the server", cx);
             return Task::ready(None);
         };
         let client = Arc::clone(&net.client);
@@ -871,7 +878,9 @@ impl Player {
                         return;
                     }
                     match said(&error) {
-                        Some(words) => player.say(words, cx),
+                        Some((mark, words)) => player.notices.update(cx, |notices, cx| {
+                            notices.say_status(mark, words, cx);
+                        }),
                         // Up next changed under the edit: what it is now is read again.
                         None => player.read_up_next(cx),
                     }
@@ -887,7 +896,7 @@ impl Player {
     fn key(&mut self, cx: &mut Context<Self>) -> Option<Id> {
         let key = idempotency_key().ok();
         if key.is_none() {
-            self.say("That did not work", cx);
+            self.say_failed("That did not work", cx);
         }
         key
     }
@@ -1057,7 +1066,7 @@ impl Player {
                 }
                 player.sounds_unanswered = player.sounds_unanswered.saturating_sub(1);
                 if failed {
-                    player.say("The volume could not be set", cx);
+                    player.say_failed("The volume could not be set", cx);
                     player.check_sound(set.id, cx);
                 } else if let Some(latest) = player
                     .volume_set
@@ -1331,7 +1340,9 @@ impl Player {
                 };
                 this.update(cx, |player, cx| {
                     if !player.open {
-                        player.say(words, cx);
+                        player
+                            .notices
+                            .update(cx, |notices, cx| notices.say(words, cx));
                     }
                 })
                 .ok();
@@ -1516,7 +1527,7 @@ impl Player {
                         }
                     }
                 } else if current_edit {
-                    player.say("The stars could not be saved", cx);
+                    player.say_failed("The stars could not be saved", cx);
                 }
                 cx.notify();
             })
@@ -1745,7 +1756,7 @@ mod tests {
         let song = Id::from_bytes([1; 16]);
         let link = cx.update(crate::link::unlinked);
         cx.update(|cx| cx.set_global(crate::marks::SceneClock(Instant::now())));
-        let player = cx.new(|cx| Player::new(&link, cx));
+        let player = cx.new(|cx| Player::unheard(&link, cx));
         let tracks = cx.new(|cx| Tracks::new(player.clone(), false, cx));
         let row = serde_json::from_value(serde_json::json!({
             "appearanceId": song, "recordingId": song, "playCount": 0, "copies": [], "loved": false
@@ -1831,7 +1842,7 @@ mod tests {
     fn a_wait_ends_with_the_first_sound_or_a_new_session(cx: &mut gpui::TestAppContext) {
         let (first, second) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
         let link = cx.update(crate::link::unlinked);
-        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, cx));
+        let player = gpui::AppContext::new(cx, |cx| Player::unheard(&link, cx));
         let waiting = |cx: &mut gpui::TestAppContext| {
             player.read_with(cx, |player, _| player.buffering().is_some())
         };
@@ -1906,7 +1917,7 @@ mod tests {
     ) {
         let entry = Id::from_bytes([1; 16]);
         let link = cx.update(crate::link::unlinked);
-        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, cx));
+        let player = gpui::AppContext::new(cx, |cx| Player::unheard(&link, cx));
         player.update(cx, |player, cx| {
             player.took(state_of(1, "playing", entry), cx);
             player.move_began();
@@ -1935,7 +1946,7 @@ mod tests {
         cx.executor().allow_parking();
         let entry = Id::from_bytes([1; 16]);
         let link = cx.update(crate::link::unlinked);
-        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, cx));
+        let player = gpui::AppContext::new(cx, |cx| Player::unheard(&link, cx));
         player.update(cx, |player, cx| {
             player.took(state_of(1, "playing", entry), cx);
             player.move_began();
@@ -2259,5 +2270,82 @@ mod tests {
         // Three and a half stars show as four: the fourth is the lit one.
         assert_eq!(clicked(4, Some(70)), None);
         assert_eq!(clicked(3, Some(70)), Some(60));
+    }
+
+    #[gpui::test]
+    fn what_fails_is_said_after_its_mark_and_the_hub_s_return_plainly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let notices = gpui::AppContext::new(cx, |_| Notices::default());
+        let player = gpui::AppContext::new(cx, |cx| Player::new(&link, notices.clone(), cx));
+        let said = |cx: &mut gpui::TestAppContext| {
+            notices.read_with(cx, |notices, _| {
+                notices
+                    .shown()
+                    .map(|notice| (notice.text.to_string(), notice.mark))
+            })
+        };
+        // Nothing is connected.
+        player.update(cx, |player, cx| {
+            player.set_shuffle(true, cx);
+        });
+        assert_eq!(
+            said(cx),
+            Some((
+                "Not connected to the server".to_owned(),
+                Some(Mark::here(Status::Fail))
+            ))
+        );
+
+        let _runtime = crate::net::rt().enter();
+        let restated = |answers, cx: &mut gpui::TestAppContext| {
+            let (send, _calls) = mpsc::channel(1);
+            let (_answers, receive) = mpsc::channel(1);
+            let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+            let net = Arc::new(Net::satellite(client, answers));
+            link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+            said(cx)
+        };
+        assert_eq!(
+            restated(false, cx),
+            Some((
+                "Can’t reach Studio Mac. Waiting for it to come back.".to_owned(),
+                Some(Mark::away(Status::Need))
+            ))
+        );
+        assert_eq!(
+            restated(true, cx),
+            Some(("Studio Mac is back.".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn a_place_out_of_reach_or_busy_waits_on_you_and_anything_else_failed() {
+        let call = |code, why: Option<&str>| {
+            let mut error = ritornel_contract::RpcError::new(code, "refused");
+            if let Some(why) = why {
+                error = error.with_detail("reason", why);
+            }
+            said(&Error::Call(error)).map(|(mark, _)| mark)
+        };
+        assert_eq!(
+            call(ErrorCode::Unavailable, Some("player_unreachable")),
+            Some(Mark::away(Status::Need))
+        );
+        assert_eq!(
+            call(ErrorCode::Unavailable, Some("player_busy")),
+            Some(Mark::here(Status::Need))
+        );
+        for code in [
+            ErrorCode::Unsupported,
+            ErrorCode::Unavailable,
+            ErrorCode::NotFound,
+            ErrorCode::Internal,
+        ] {
+            assert_eq!(call(code, None), Some(Mark::here(Status::Fail)));
+        }
+        assert_eq!(call(ErrorCode::Conflict, None), None);
     }
 }

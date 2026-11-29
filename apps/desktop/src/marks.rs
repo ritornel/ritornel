@@ -1,5 +1,6 @@
-//! Small marks: a status's dot, ring or turning arc, and, wherever a song
-//! appears, its five stars and the three bars of the song playing.
+//! Small marks: a status's dot, ring or turning arc, alone or before its
+//! words, and, wherever a song appears, its five stars and the three bars of
+//! the song playing.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,13 @@ enum Shape {
     Dot,
     Ring,
     Arc,
+}
+
+impl From<Status> for Mark {
+    /// The mark of a thing that is here.
+    fn from(status: Status) -> Self {
+        Self::here(status)
+    }
 }
 
 /// How long the working arc takes to turn once.
@@ -55,7 +63,11 @@ impl Mark {
     /// so nothing is laid out again while it turns, and holds still where
     /// motion is reduced.
     pub(crate) fn draw(self, side: f32) -> gpui::AnyElement {
-        let color = self.status.mark();
+        self.draw_in(side, self.status.mark())
+    }
+
+    /// The same in `color`, on a ground its own would not show on.
+    pub(crate) fn draw_in(self, side: f32, color: gpui::Rgba) -> gpui::AnyElement {
         let round = div().size(px(side)).flex_none().rounded_full();
         match self.shape() {
             Shape::Dot => round.bg(color).into_any_element(),
@@ -74,6 +86,35 @@ impl Mark {
                 .into_any_element(),
         }
     }
+}
+
+/// How big a mark is before its words, in points.
+pub(crate) const SAID: f32 = 8.;
+/// The gap between them.
+const SAID_GAP: f32 = 6.;
+
+/// A status said on one line: its mark, then its words, cut short where they
+/// do not fit. What waits on you or went wrong is said in its colour, and
+/// anything else plainly, in the caller's.
+pub(crate) fn said(mark: Mark, words: impl Into<SharedString>) -> Div {
+    said_after(mark.draw(SAID), words).when(mark.status.tint().is_some(), |line| {
+        line.text_color(mark.status.text())
+    })
+}
+
+/// The same on the ink, where the words keep the caller's colour.
+pub(crate) fn said_on_ink(mark: Mark, words: impl Into<SharedString>) -> Div {
+    said_after(mark.draw_in(SAID, mark.status.mark_on_ink()), words)
+}
+
+fn said_after(mark: gpui::AnyElement, words: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(SAID_GAP))
+        .min_w_0()
+        .child(mark)
+        .child(div().min_w_0().truncate().child(words.into()))
 }
 
 /// Five stars: in the accent when set, and while the pointer is on them,
@@ -339,5 +380,49 @@ mod tests {
             assert!(resumed.moving);
             assert_eq!((scene_phase + resumed.phase).fract(), held.phase);
         });
+    }
+
+    #[gpui::test]
+    fn a_status_is_said_on_one_line_cut_short_to_fit(cx: &mut gpui::TestAppContext) {
+        struct Lines;
+        impl gpui::Render for Lines {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                let long = "Can’t reach the invented studio’s server ".repeat(10);
+                let line = |name: &'static str, line: Div| line.debug_selector(move || name.into());
+                div()
+                    .w(px(200.))
+                    .flex()
+                    .flex_col()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .child(line(
+                        "short",
+                        said(Mark::away(Status::Need), "Offline").self_start(),
+                    ))
+                    .child(line("long", said(Status::Fail.into(), long.clone())))
+                    .child(line("ink", said_on_ink(Status::Fail.into(), long)))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Lines);
+        assert!(cx.refresh().is_ok());
+        let mut size = |name| cx.debug_bounds(name).map(|bounds| bounds.size);
+        assert!(size("short").is_some_and(|size| {
+            size.height == px(18.) && size.width > px(SAID + SAID_GAP) && size.width < px(200.)
+        }));
+        for long in ["long", "ink"] {
+            assert_eq!(size(long), Some(gpui::size(px(200.), px(18.))), "{long}");
+        }
+    }
+
+    #[test]
+    fn only_what_waits_or_went_wrong_is_said_in_its_colour() {
+        let color = |mark| gpui::Styled::style(&mut said(mark, "Said")).text.color;
+        for status in [Status::Need, Status::Fail] {
+            assert_eq!(color(Mark::here(status)), Some(status.text().into()));
+        }
+        for status in [Status::Quiet, Status::Ok, Status::Working] {
+            assert_eq!(color(Mark::here(status)), None);
+        }
+        assert_eq!(Mark::from(Status::Fail), Mark::here(Status::Fail));
     }
 }

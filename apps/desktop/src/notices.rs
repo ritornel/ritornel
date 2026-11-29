@@ -1,0 +1,137 @@
+//! The window's notices: a few words over the player bar for a moment
+//! (`bar::toast`), such as a song added to Up next or a call that failed.
+//! The shell owns and draws them, and whatever has something to say holds
+//! the same entity.
+
+use std::time::{Duration, Instant};
+
+use gpui::{Context, SharedString, Task};
+
+use crate::marks::Mark;
+
+/// How long a notice stays, in milliseconds.
+pub(crate) const SHOWN_MS: u64 = 2600;
+
+/// What is being said.
+#[derive(Debug, Clone)]
+pub(crate) struct Notice {
+    pub text: SharedString,
+    /// The mark of what waits on you or went wrong. Anything else has none.
+    pub mark: Option<Mark>,
+    pub since: Instant,
+}
+
+/// What the window says for a moment, one thing at a time.
+#[derive(Default)]
+pub(crate) struct Notices {
+    shown: Option<Notice>,
+    ends: Option<Task<()>>,
+}
+
+impl Notices {
+    /// What is being said now.
+    pub(crate) fn shown(&self) -> Option<&Notice> {
+        self.shown.as_ref()
+    }
+
+    /// Says `text` for a moment, in place of whatever was being said.
+    pub(crate) fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show(None, text.into(), cx);
+    }
+
+    /// The same, of what waits on you or went wrong, after its mark: a
+    /// status for a thing that is here, or a [`Mark`] for one that is not.
+    pub(crate) fn say_status(
+        &mut self,
+        status: impl Into<Mark>,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(Some(status.into()), text.into(), cx);
+    }
+
+    fn show(&mut self, mark: Option<Mark>, text: SharedString, cx: &mut Context<Self>) {
+        self.shown = Some(Notice {
+            text,
+            mark,
+            since: Instant::now(),
+        });
+        self.ends = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SHOWN_MS))
+                .await;
+            this.update(cx, |notices, cx| {
+                notices.shown = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, Entity, TestAppContext};
+
+    use super::*;
+    use crate::theme::Status;
+
+    fn said(notices: &Entity<Notices>, cx: &mut TestAppContext) -> Option<(String, Option<Mark>)> {
+        notices.read_with(cx, |notices, _| {
+            notices
+                .shown()
+                .map(|notice| (notice.text.to_string(), notice.mark))
+        })
+    }
+
+    #[gpui::test]
+    fn a_notice_carries_its_status_and_the_next_takes_its_place(cx: &mut TestAppContext) {
+        let notices = cx.new(|_| Notices::default());
+        assert_eq!(said(&notices, cx), None);
+
+        notices.update(cx, |notices, cx| notices.say("Invented plays next", cx));
+        assert_eq!(
+            said(&notices, cx),
+            Some(("Invented plays next".to_owned(), None))
+        );
+
+        notices.update(cx, |notices, cx| {
+            notices.say_status(Status::Fail, "That did not work", cx);
+        });
+        assert_eq!(
+            said(&notices, cx),
+            Some((
+                "That did not work".to_owned(),
+                Some(Mark::here(Status::Fail))
+            ))
+        );
+
+        // A thing that is not here keeps its ring.
+        notices.update(cx, |notices, cx| {
+            notices.say_status(Mark::away(Status::Need), "Can’t reach Studio Mac.", cx);
+        });
+        assert_eq!(
+            said(&notices, cx).and_then(|(_, mark)| mark),
+            Some(Mark::away(Status::Need))
+        );
+    }
+
+    #[gpui::test]
+    fn a_notice_goes_after_a_moment_and_a_later_one_has_a_moment_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let notices = cx.new(|_| Notices::default());
+        let most = Duration::from_millis(SHOWN_MS - 100);
+        notices.update(cx, |notices, cx| notices.say("First", cx));
+        cx.executor().advance_clock(most);
+        notices.update(cx, |notices, cx| notices.say("Second", cx));
+        // The first one's end does not end the second.
+        cx.executor().advance_clock(most);
+        cx.run_until_parked();
+        assert_eq!(said(&notices, cx), Some(("Second".to_owned(), None)));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(said(&notices, cx), None);
+    }
+}

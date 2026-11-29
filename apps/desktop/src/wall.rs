@@ -3206,7 +3206,7 @@ mod tests {
         cx.executor().allow_parking();
         let (wall, cx) = cx.add_window_view(|_, cx| {
             let link = crate::link::unlinked(cx);
-            let player = cx.new(|cx| crate::player::Player::new(&link, cx));
+            let player = cx.new(|cx| crate::player::Player::unheard(&link, cx));
             Wall::new(link, player, 1., cx)
         });
         wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));

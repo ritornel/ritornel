@@ -41,6 +41,7 @@ use crate::banner::{self, Actions, Banner, Hung};
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, NoArt};
 use crate::player::Player;
+use crate::problem::Problem;
 use crate::record::{self, Words};
 use crate::theme;
 use crate::tracks::Tracks;
@@ -135,7 +136,7 @@ pub(crate) struct Album {
     /// alone that overtakes it reads the whole page.
     whole_wanted: bool,
     reading: Option<Task<()>>,
-    problem: Option<String>,
+    problem: Option<Problem>,
     /// The wall's cover, drawn until the large one comes.
     pub small: Option<Arc<RenderImage>>,
     large: Option<(Arc<RenderImage>, Instant)>,
@@ -320,6 +321,10 @@ impl Album {
     fn read(&mut self, plays_only: bool, cx: &mut Context<Self>) {
         let plays_only = plays_only && !self.whole_wanted;
         self.whole_wanted = !plays_only;
+        if let Some(problem) = &mut self.problem {
+            problem.retrying = true;
+            cx.notify();
+        }
         let client = Arc::clone(&self.net.client);
         let album = self.album;
         let read = self.net.rt().spawn(async move {
@@ -406,17 +411,21 @@ impl Album {
                         }
                         page.took(read, cx);
                     }
-                    Ok(Err(error)) => {
-                        if page.page.is_none() {
-                            page.problem = Some(error.to_string());
-                        }
-                    }
-                    Err(error) => page.problem = Some(error.to_string()),
+                    Ok(Err(error)) => page.unreadable(error.to_string()),
+                    Err(error) => page.unreadable(error.to_string()),
                 }
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// A read failed. A page already read stays as it was.
+    fn unreadable(&mut self, detail: String) {
+        if self.page.is_none() {
+            let now = crate::away::now_ms();
+            self.problem = Some(Problem::after(self.problem.as_ref(), detail, now));
+        }
     }
 
     fn took(&mut self, read: Read, cx: &mut Context<Self>) {
@@ -1238,23 +1247,32 @@ impl Render for Album {
             self.more_pictures(more_columns(content), window.scale_factor(), cx);
             body = body.children(self.more(page, content, window, cx));
         } else {
-            body = body.child(
-                div()
-                    .when(beside, |row| {
-                        row.flex()
-                            .justify_end()
-                            .mt(px(-(banner::HEIGHT + banner::BELOW - 30.)))
-                    })
-                    .child(cover_box),
-            );
-            if let Some(problem) = &self.problem {
-                body = body.child(
+            let notice = self.problem.as_ref().map(|problem| {
+                problem.notice(
+                    "This album could not be read.",
+                    cx.listener(|page, _, _, cx| page.read(false, cx)),
+                )
+            });
+            // Where its songs would be.
+            body = if beside {
+                body.child(
                     div()
-                        .text_color(theme::fail_text())
-                        .text_size(px(13.5))
-                        .child(format!("This album could not be read: {problem}")),
-                );
-            }
+                        .flex()
+                        .items_start()
+                        .gap(px(COLUMN_GAP))
+                        .child(div().flex_1().min_w_0().children(notice))
+                        .child(
+                            div()
+                                .w(px(side))
+                                .flex_none()
+                                .mt(px(-(banner::HEIGHT + banner::BELOW - 30.)))
+                                .child(cover_box),
+                        ),
+                )
+            } else {
+                body.child(cover_box)
+                    .children(notice.map(|notice| div().mt(px(30.)).child(notice)))
+            };
         }
 
         // The page measures itself: from a mark at its head to one at its foot.
@@ -1533,5 +1551,59 @@ mod tests {
         assert_eq!(more_columns(100.), 1);
         assert_eq!(more_columns(content_width(1400.)), 10);
         assert_eq!(more_columns(content_width(3000.)), 10);
+    }
+
+    #[gpui::test]
+    fn an_album_that_could_not_be_read_says_so_and_tries_again(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub, until};
+
+        cx.executor().allow_parking();
+        let id = Id::from_bytes([7; 16]);
+        let link = cx.update(crate::link::unlinked);
+        // Every answer is a receipt, which is no album.
+        let (net, asked) = hub(Vec::new(), Answers::default());
+        let row = TileRow {
+            subject: crate::wall::Subject::Album(AlbumRef::ReleaseGroup { id }),
+            id,
+            title: "Invented Album".into(),
+            artist: "Invented Artist".into(),
+            names: (None, None),
+            initial: Default::default(),
+            round: false,
+            art: None,
+            soft: theme::soft("Invented Album"),
+            no_cover: None,
+            artist_id: None,
+        };
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let player = cx.new(|cx| Player::unheard(&link, cx));
+            let album = AlbumRef::ReleaseGroup { id };
+            let row = Arc::new(row);
+            Album::new(Arc::new(net), &link, player, album, row, None, window, cx)
+        });
+        let failed = |page: &Album| {
+            page.problem
+                .as_ref()
+                .is_some_and(|problem| !problem.retrying)
+        };
+        until(cx, "said it could not be read", |cx| {
+            page.read_with(cx, |page, _| failed(page))
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let button = cx.debug_bounds("try-again");
+        assert!(button.is_some() && cx.debug_bounds("notice").is_some());
+        // It is in view where the songs would be, under the banner.
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(button.is_some_and(|button| button.bottom() < window.height));
+        cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
+        until(cx, "read it again and failed", |cx| {
+            asked.of("album.get").len() == 2 && page.read_with(cx, |page, _| failed(page))
+        });
+        let during = page.update(cx, |page, cx| {
+            page.read(false, cx);
+            page.problem.as_ref().map(|problem| problem.retrying)
+        });
+        assert_eq!(during, Some(true));
     }
 }

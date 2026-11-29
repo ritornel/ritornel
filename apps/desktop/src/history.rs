@@ -32,6 +32,7 @@ use ritornel_contract::{Event, HistoryStream, LibraryChange, NoParams, OnThisDay
 
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, no_library};
+use crate::problem::Problem;
 use crate::stream::{self, Drawn, Pointed};
 use crate::theme;
 use crate::thisday::{self, Remembered};
@@ -100,7 +101,7 @@ type Fades = (Fade, Fade);
 pub(crate) struct HistoryPage {
     net: Option<Arc<Net>>,
     read: Option<Read>,
-    failed: bool,
+    problem: Option<Problem>,
     /// The server holds no library yet, so there is no history to read.
     unheld: bool,
     revision: u64,
@@ -174,7 +175,7 @@ impl HistoryPage {
         let mut page = Self {
             net: link.read(cx).net(),
             read: None,
-            failed: false,
+            problem: None,
             unheld: false,
             revision: 0,
             freshness: crate::stage::Freshness::default(),
@@ -206,6 +207,10 @@ impl HistoryPage {
     /// Reads the picture and this day in other years.
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(net) = &self.net else { return };
+        if let Some(problem) = &mut self.problem {
+            problem.retrying = true;
+            cx.notify();
+        }
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
             let (stream, day) = tokio::join!(
@@ -225,15 +230,16 @@ impl HistoryPage {
                             _ => Vec::new(),
                         };
                         page.read = Some(Read { stream, remembered });
-                        page.failed = false;
+                        page.problem = None;
                         page.unheld = false;
                     }
                     Ok((Err(error), _)) if no_library(&error) => {
                         page.read = None;
-                        page.failed = false;
+                        page.problem = None;
                         page.unheld = true;
                     }
-                    _ => page.failed = page.read.is_none(),
+                    Ok((Err(error), _)) => page.unreadable(error.to_string()),
+                    Err(error) => page.unreadable(error.to_string()),
                 }
                 cx.notify();
             })
@@ -241,10 +247,18 @@ impl HistoryPage {
         }));
     }
 
+    /// A read failed. A page already read stays as it was.
+    fn unreadable(&mut self, detail: String) {
+        if self.read.is_none() {
+            let now = crate::away::now_ms();
+            self.problem = Some(Problem::after(self.problem.as_ref(), detail, now));
+        }
+    }
+
     /// Whether it is ready to be seen: read, known not to be readable, or
     /// with no session to read it through.
     pub(crate) fn ready(&self) -> bool {
-        self.read.is_some() || self.failed || self.unheld || self.net.is_none()
+        self.read.is_some() || self.problem.is_some() || self.unheld || self.net.is_none()
     }
 
     /// Scrolls the page by `dy` at once, as a script's jump does.
@@ -782,16 +796,11 @@ impl Render for HistoryPage {
         {
             let (title, text) = crate::link::preparing_words(step);
             body = body.child(crate::blank::Blank::new(title, text).render(viewport));
-        } else if self.failed {
-            body = body.child(
-                div()
-                    .px(px(gutter))
-                    .my(px(8.))
-                    .text_size(px(13.5))
-                    .line_height(line(13.5, 1.4))
-                    .text_color(theme::fail_text())
-                    .child("Your history could not be read."),
-            );
+        } else if let Some(problem) = &self.problem {
+            body = body.child(div().px(px(gutter)).my(px(8.)).child(problem.notice(
+                "Your history could not be read.",
+                cx.listener(|page, _, _, cx| page.load(cx)),
+            )));
         } else if empty {
             body = body.child(
                 crate::blank::Blank::new(
@@ -945,5 +954,93 @@ mod tests {
                 "the plays are heard, to be read once they settle"
             );
         });
+    }
+
+    #[gpui::test]
+    fn a_history_that_could_not_be_read_says_so_and_tries_again(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub, until};
+        use ritornel_contract::{ErrorCode, RpcError};
+
+        cx.executor().allow_parking();
+        let refused = || {
+            let error = RpcError::new(ErrorCode::Internal, "the store is busy");
+            ("history.stream".to_owned(), Err(error))
+        };
+        let empty = serde_json::json!({
+            "months": 0, "total": [], "layers": [], "artists": [],
+            "daysLeftOut": 0, "libraryRevision": 1,
+        });
+        let answers = Answers::default();
+        if let Ok(mut answers) = answers.lock() {
+            answers.extend([
+                refused(),
+                refused(),
+                ("history.stream".to_owned(), Ok(empty)),
+            ]);
+        }
+        let (net, asked) = hub(Vec::new(), answers);
+        let net = Arc::new(net);
+        let link = cx.update(crate::link::unlinked);
+        let followed = link.clone();
+        let (page, cx) = cx.add_window_view(move |_, cx| HistoryPage::new(&followed, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net)));
+        until(cx, "said it could not be read", |cx| {
+            page.read_with(cx, |page, _| page.problem.is_some())
+        });
+        let first = page.read_with(cx, |page, _| page.problem.clone());
+        assert!(page.read_with(cx, |page, _| page.ready()));
+
+        // Tried again, it works at it until the answer, which is another refusal.
+        for refusals in [2, 3] {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let button = cx.debug_bounds("try-again");
+            assert!(button.is_some(), "Try again is drawn");
+            cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
+            until(cx, "read it again", |cx| {
+                asked.of("history.stream").len() == refusals
+                    && page.read_with(cx, |page, _| {
+                        page.problem
+                            .as_ref()
+                            .is_none_or(|problem| !problem.retrying)
+                    })
+            });
+            if refusals == 2 {
+                // It has failed since it first did.
+                assert_eq!(page.read_with(cx, |page, _| page.problem.clone()), first);
+            }
+        }
+        page.read_with(cx, |page, _| {
+            assert!(page.problem.is_none() && page.read.is_some());
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notice").is_none());
+    }
+
+    #[gpui::test]
+    fn the_page_shows_it_is_being_read_again(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub, until};
+
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        // Every answer is a receipt, which is no history.
+        let (net, _) = hub(Vec::new(), Answers::default());
+        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        let retrying = |cx: &mut gpui::TestAppContext| {
+            page.read_with(cx, |page, _| {
+                page.problem.as_ref().map(|problem| problem.retrying)
+            })
+        };
+        until(cx, "said it could not be read", |cx| {
+            retrying(cx) == Some(false)
+        });
+        let during = page.update(cx, |page, cx| {
+            page.load(cx);
+            page.problem.as_ref().map(|problem| problem.retrying)
+        });
+        assert_eq!(during, Some(true));
+        until(cx, "failed again", |cx| retrying(cx) == Some(false));
     }
 }

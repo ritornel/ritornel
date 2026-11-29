@@ -1,15 +1,18 @@
 //! Controls the main window's pages share ("Controls" in
-//! docs/internals/desktop.md): a segmented control, a pop-up button and a
-//! page's title, drawn the same wherever a page has them. The app's buttons
+//! docs/internals/desktop.md): a segmented control, a pop-up button, a
+//! page's title and a notice box, drawn the same wherever a page has them.
+//! The app's buttons
 //! are in `button.rs`, and the Settings window's controls, drawn as
 //! AppKit's, are in `settings/controls.rs`.
 
 use gpui::{
     App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use crate::theme;
+use crate::button::Button;
+use crate::marks::{Mark, SAID};
+use crate::theme::{self, Status};
 use crate::tracked::{Tracked, tracked};
 
 /// A segmented control: its choices side by side on `fill`, the one chosen
@@ -102,6 +105,63 @@ pub(crate) fn page_title(text: impl Into<gpui::SharedString>) -> Tracked {
     tracked(text, 30., 42., FontWeight::BOLD, theme::ink(), -0.022)
 }
 
+/// The most a notice box is wide: its words stay easy to read.
+const NOTICE: f32 = 680.;
+
+/// A notice box, for what waits on you (`Status::Need`) or went wrong
+/// (`Status::Fail`) on its page: what it is, after its mark, then since when
+/// and what to do about it, and the button that does it, if one can. Its
+/// words keep the ink's colours and its mark takes the status's text form,
+/// since amber's own would not show on its tint. Any other status is said
+/// on a line (`marks::said`).
+pub(crate) fn notice(
+    status: Status,
+    what: impl Into<gpui::SharedString>,
+    then: impl Into<gpui::SharedString>,
+    action: Option<Button>,
+) -> gpui::Div {
+    debug_assert!(status.tint().is_some(), "{status:?} has no box");
+    div()
+        .debug_selector(|| "notice".into())
+        .max_w(px(NOTICE))
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(10.))
+        .when_some(status.tint(), |notice, tint| notice.bg(tint))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap(px(8.))
+                .text_size(px(13.5))
+                .line_height(px(19.))
+                .text_color(theme::ink())
+                .child(
+                    // In the middle of the first line.
+                    div()
+                        .mt(px((19. - SAID) / 2.))
+                        .child(Mark::here(status).draw_in(SAID, status.text())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight(600.)).child(what.into()))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::dim())
+                                .child(then.into()),
+                        ),
+                ),
+        )
+        .children(action.map(Button::compact))
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{IntoElement, Modifiers, Render, VisualContext as _, size};
@@ -161,5 +221,80 @@ mod tests {
             cx.debug_bounds("title").map(|bounds| bounds.size.height),
             Some(px(42.)),
         );
+    }
+
+    #[derive(Default)]
+    struct Boxes {
+        status: Option<Status>,
+        action: bool,
+        clicks: usize,
+    }
+
+    impl Render for Boxes {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let action = self.action.then(|| {
+                Button::new("again", "Try again", crate::button::Role::Secondary)
+                    .on_click(cx.listener(|boxes, _, _, _| boxes.clicks += 1))
+            });
+            div()
+                .w(px(900.))
+                .flex()
+                .flex_col()
+                .children(self.status.map(|status| {
+                    notice(
+                        status,
+                        "The invented disk could not be read.",
+                        "Failing since today at 9:00 PM.",
+                        action,
+                    )
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_notice_says_need_or_fail_on_its_tint_with_or_without_a_button(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (boxes, cx) = cx.add_window_view(|_, _| Boxes::default());
+        cx.simulate_window_resize(cx.window_handle(), size(px(1000.), px(400.)));
+        for status in [Status::Need, Status::Fail] {
+            for action in [false, true] {
+                boxes.update(cx, |boxes, cx| {
+                    (boxes.status, boxes.action, boxes.clicks) = (Some(status), action, 0);
+                    cx.notify();
+                });
+                assert!(cx.refresh().is_ok());
+                let bounds = cx.debug_bounds("notice");
+                assert!(
+                    bounds.is_some_and(|bounds| bounds.size.width <= px(NOTICE)
+                        && bounds.size.height >= px(2. * 18.)),
+                    "{status:?}: {bounds:?}"
+                );
+                // It lies on its tint, after its mark.
+                let quads = cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window
+                        .rendered_scene()
+                        .quads
+                        .iter()
+                        .filter_map(|quad| quad.background.as_solid())
+                        .collect::<Vec<_>>()
+                });
+                let tint = status.tint().map(gpui::Hsla::from);
+                assert!(tint.is_some_and(|tint| quads.contains(&tint)), "{status:?}");
+                assert!(quads.contains(&status.text().into()), "{status:?}");
+
+                let button = cx.debug_bounds("again");
+                assert_eq!(button.is_some(), action, "{status:?}");
+                if let Some(button) = button {
+                    assert_eq!(button.size.height, px(28.), "a box's button is compact");
+                    cx.simulate_click(button.center(), Modifiers::none());
+                }
+                assert_eq!(
+                    boxes.read_with(cx, |boxes, _| boxes.clicks),
+                    usize::from(action)
+                );
+            }
+        }
     }
 }
