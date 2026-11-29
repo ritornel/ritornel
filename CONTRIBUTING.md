@@ -29,7 +29,7 @@ Ritornel was written with coding agents, and contributions made the same way are
 ## Two rules
 
 - **Test data is invented.** Nothing from a real music library or a real listening history is committed, and nothing invented is copied from a real catalogue.
-- **A dependency carries a licence that `deny.toml` lists.** `mise run licenses` fails on any other. Ask before adding a licence to the list.
+- **Dependencies pass licence and advisory checks.** Every dependency carries a licence that `deny.toml` lists and passes the RustSec advisory checks in `deny.advisories.toml` and `apps/desktop/deny.advisories.toml`; `mise run licenses` fails on any other. Ask before adding a licence to the list, and only ignore an advisory with a concrete reason when no safe upgrade exists.
 
 ## Licence
 

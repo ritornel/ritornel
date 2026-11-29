@@ -12,7 +12,7 @@ python = "3.15.1"
 # tones` plays. No aqua package provides ffmpeg; conda-forge builds it for
 # macOS and Linux.
 "conda:ffmpeg" = "9.0.2"
-# Checks dependency licences and RustSec advisories.
+# Checks every dependency's licence and advisories against deny.toml.
 "aqua:EmbarkStudios/cargo-deny" = "0.21.0"
 # Runs the tests, each in a process of its own, all binaries at once.
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.151"
@@ -75,10 +75,12 @@ run = "cargo doc --locked --workspace --no-deps --all-features --document-privat
 env = { RUSTDOCFLAGS = "-D rustdoc::broken_intra_doc_links" }
 
 [tasks.licenses]
-description = "Check dependency licences and RustSec advisories in both workspaces"
+description = "Check that every dependency's licence allows the app's and check RustSec advisories, in the main workspace and the desktop app's"
 run = [
-    "cargo deny --manifest-path Cargo.toml --config deny.toml check licenses advisories",
-    "cargo deny --manifest-path apps/desktop/Cargo.toml --config deny.toml check licenses advisories",
+    "cargo deny --manifest-path Cargo.toml --config deny.toml check licenses",
+    "cargo deny --manifest-path Cargo.toml --config deny.advisories.toml check advisories",
+    "cargo deny --manifest-path apps/desktop/Cargo.toml --config deny.toml check licenses",
+    "cargo deny --manifest-path apps/desktop/Cargo.toml --config apps/desktop/deny.advisories.toml check advisories",
 ]
 
 [tasks.lint]
