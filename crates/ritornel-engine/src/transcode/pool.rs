@@ -201,6 +201,9 @@ struct Context {
     index: Workers,
     release_error: Arc<Mutex<Option<Error>>>,
     prepared: Arc<Semaphore>,
+    /// For a test: run on the worker that makes the next copy, before it.
+    #[cfg(test)]
+    before_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Context {
@@ -268,9 +271,7 @@ impl Context {
     /// A place among the copies that stand, waited for while all are taken.
     async fn slot(&self) -> Result<Slot, Error> {
         let permit = self.prepared.clone().acquire_owned().await;
-        permit
-            .map(Arc::new)
-            .map_err(|_| Error::Io(io::Error::other("transcode pool is closed")))
+        permit.map_err(|_| Error::Io(io::Error::other("transcode pool is closed")))
     }
 
     fn pin(&self) -> Result<Pin, Error> {
@@ -358,9 +359,9 @@ impl fmt::Debug for Encoded<'_> {
     }
 }
 
-/// One of the few copies that may stand at once. It is given up when the
-/// transfer and every reader have let their file go.
-type Slot = Arc<OwnedSemaphorePermit>;
+/// The place of one of the few copies that may stand at once. It is given
+/// up when the transfer and every reader have let its file go.
+type Slot = OwnedSemaphorePermit;
 
 /// The folder a tagged copy is in, removed with it.
 #[derive(Debug)]
@@ -482,7 +483,8 @@ pub struct PreparedTransfer {
     bytes: u64,
     digest: blake3::Hash,
     sampled: blake3::Hash,
-    /// The copy that stands. `None` once a lost one is left to its readers.
+    /// The copy that stands. `None` from when a lost one is found until it is
+    /// made again.
     scratch: Mutex<Option<Arc<Scratch>>>,
     /// Held by whoever makes a lost copy again, so that the rest read that.
     again: tokio::sync::Mutex<()>,
@@ -530,18 +532,17 @@ impl PreparedTransfer {
     }
 
     /// The place of the copy that was lost, to make it again in, so that a
-    /// transfer never waits on itself. A lost copy some reader has open is
-    /// on the disk until that reader ends, and keeps its place until then:
-    /// it is left to the reader, and there is none to take.
+    /// transfer never waits on itself. The place is given up whole: whoever
+    /// makes the copy again has it, and a worker that is still to unwind
+    /// shares it with no other. A lost copy some reader has open is on the
+    /// disk until that reader ends, and keeps its place until then.
     fn place_of_the_lost(&self) -> Option<Slot> {
-        let mut held = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        if held
-            .as_ref()
-            .is_some_and(|lost| Arc::strong_count(lost) > 1)
-        {
-            *held = None;
-        }
-        held.as_ref().map(|lost| lost.slot.clone())
+        let lost = self
+            .scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        Arc::try_unwrap(lost).ok().map(|lost| lost.slot)
     }
 
     /// The bytes, from the start. A copy whose file has gone is made again,
@@ -658,6 +659,8 @@ impl TranscodePool {
                 release_error: Arc::default(),
                 keys: Arc::default(),
                 prepared: Arc::new(Semaphore::new(PREPARED)),
+                #[cfg(test)]
+                before_copy: Mutex::default(),
             }),
             _join: [join, join_index],
         })
@@ -701,10 +704,19 @@ impl TranscodePool {
     }
 
     async fn make(&self, recipe: Arc<Recipe>, slot: Slot) -> Result<Made, Error> {
-        let cache = self.context.cache.clone();
+        let context = self.context.clone();
         self.context
             .workers
-            .run(None, move |cancel| recipe.make(&cache, slot, cancel))
+            .run(None, move |cancel| {
+                #[cfg(test)]
+                {
+                    let hold = context.before_copy.lock().unwrap().take();
+                    if let Some(hold) = hold {
+                        hold();
+                    }
+                }
+                recipe.make(&context.cache, slot, cancel)
+            })
             .await
     }
 

@@ -485,6 +485,63 @@ async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
     assert_eq!(setup.pool.context.prepared.available_permits(), PREPARED);
 }
 
+#[tokio::test]
+async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done() {
+    let setup = Setup::new(2, 0);
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let context = setup.pool.context.clone();
+    let free = || context.prepared.available_permits();
+    let copy = setup.pool.prepare(flac(0)).await.unwrap();
+    let first = bytes_of(&copy).await;
+    let lost = copy.scratch.lock().unwrap().as_ref().unwrap().file();
+    let mut others = Vec::new();
+    for n in 1..PREPARED {
+        others.push(setup.pool.prepare(flac(n as u8)).await.unwrap());
+    }
+    fs::remove_file(lost).unwrap();
+
+    let (begin, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    *context.before_copy.lock().unwrap() = Some(Box::new(move || {
+        begin.send(()).unwrap();
+        let _ = finished.recv_timeout(WAIT);
+    }));
+    let mut abandoned = Box::pin(copy.reader());
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            _ = &mut abandoned => panic!("the copy was made while its worker was held"),
+            begun = begun.recv() => begun.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    drop(abandoned);
+
+    // The worker has the place, so one who asks again makes nothing yet: a
+    // task given to the other worker after it comes first.
+    let again = Arc::new(AtomicBool::new(false));
+    let saw = again.clone();
+    *context.before_copy.lock().unwrap() =
+        Some(Box::new(move || saw.store(true, Ordering::Release)));
+    let mut retry = Box::pin(copy.reader());
+    assert!(retry.as_mut().now_or_never().is_none());
+    tokio::time::timeout(WAIT, context.workers.run(None, |_| Ok(())))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again.load(Ordering::Acquire));
+    assert_eq!(free(), 0);
+    assert!(scratch_files(&setup) <= PREPARED);
+
+    finish.send(()).unwrap();
+    let mut reader = tokio::time::timeout(WAIT, retry).await.unwrap().unwrap();
+    assert!(again.load(Ordering::Acquire));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, first);
+    assert_eq!((free(), scratch_files(&setup)), (0, PREPARED));
+}
+
 // What is open can be unlinked, and stays on the disk.
 #[cfg(unix)]
 #[tokio::test]

@@ -113,7 +113,10 @@ impl ObjectPath {
 fn names_a_windows_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        stem.as_str(),
+        "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
+    ) {
         return true;
     }
     let port = stem
@@ -594,6 +597,8 @@ mod tests {
             "Music/nul",
             "Music/Con.flac.mp3",
             "aux /song.mp3",
+            "CONIN$",
+            "Music/conout$.mp3",
             "COM1.mp3",
             "Music/lpt9",
             "COM¹",
