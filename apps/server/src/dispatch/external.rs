@@ -29,6 +29,7 @@ use super::playback::{no_player, refused};
 use super::players::{clean_optional_text, summary_of, unreachable};
 use super::{Core, Stores, lock, run};
 use crate::external::discovery::{Device, Devices};
+use crate::external::renderer::stream_endpoint;
 
 /// What a device that gives no name is called.
 const UNNAMED: &str = "Network player";
@@ -341,12 +342,21 @@ impl Core {
         Ok(slot)
     }
 
-    /// Refuses a move to a device that does not answer, so that the music
-    /// stays where it is.
+    /// Refuses a move to a device that does not answer, or cannot reach this
+    /// hub's audio, so that the music stays where it is.
     pub(super) fn require_reachable_device(&self, id: Id) -> Result<(), RpcError> {
         let device = self.devices.borrow().get(&id).cloned();
         match (device, self.external_slot(id)) {
-            (Some(device), _) if device.reachable => Ok(()),
+            (Some(device), _) if device.reachable => {
+                let start = self.externals.start.get().ok_or_else(stopping)?;
+                let ip = device.control.device.renderer_ip;
+                stream_endpoint(start.listener, ip)
+                    .map(|_| ())
+                    .map_err(|error| {
+                        let why = format!("cannot fetch audio: {}", error.message);
+                        unreachable(&name_of(&device), device.since_ms, &why)
+                    })
+            }
             (Some(device), _) => Err(unreachable(
                 &name_of(&device),
                 device.since_ms,
@@ -455,6 +465,9 @@ impl Core {
             {
                 warn!(%error, player = %id, "an external player's new name could not be kept");
             }
+            if let Some(output) = &mut lock(&external.summary).output {
+                output.name.clone_from(&seen.name);
+            }
             *lock(&external.seen) = seen;
         }
         let shown = |devices: &Devices| -> Vec<_> {
@@ -494,21 +507,25 @@ impl Core {
         let slots = lock(&self.externals.slots).clone();
         let mut tasks = Vec::new();
         for (id, slot) in slots {
+            let done = self.with_stores(|stores| {
+                let mut player = slot.lock().take()?;
+                let saved = player.shutdown(&stores.server);
+                Some(saved.map(|_| player.save_failing().map(str::to_owned)))
+            });
+            match done.flatten() {
+                Some(Err(error)) => {
+                    error!(%error, player = %id, "an external player could not save where it was");
+                }
+                Some(Ok(Some(error))) => {
+                    error!(%error, player = %id, "an external player could not save its listens");
+                }
+                _ => {}
+            }
+            // Emptied, it says nothing more.
             #[cfg(feature = "lastfm")]
             if let Some(lastfm) = self.lastfm() {
                 lastfm.cancel_now_playing(id);
             }
-            let mut player = slot.lock();
-            let saved = self.with_stores(|stores| {
-                player
-                    .as_mut()
-                    .map(|player| player.shutdown(&stores.server).map(|_| ()))
-            });
-            if let Some(Some(Err(error))) = saved {
-                error!(%error, player = %id, "an external player could not save where it was");
-            }
-            drop(player.take());
-            drop(player);
             if slot.sounding.swap(false, Ordering::Relaxed) {
                 self.external_sounds(id, false);
             }
@@ -535,7 +552,7 @@ pub(crate) async fn follow_devices(core: Arc<Core>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::time::{Duration, Instant};
 
     use ritornel_contract::{OutputProblem, OutputProblemReason};
@@ -555,14 +572,21 @@ mod tests {
         session: Arc<Session>,
         device: Device,
         mock: Mock,
-        _scratch: Scratch,
+        scratch: Scratch,
     }
 
     impl Hub {
         /// A hub that has found a device.
         async fn new() -> Self {
             let (core, scratch) = core();
-            let core = Arc::new(core);
+            let hub = Self::on(Arc::new(core), scratch).await;
+            hub.call("library.create", json!({ "idempotencyKey": key(1) }))
+                .await;
+            hub
+        }
+
+        /// As [`new`](Self::new), with no library yet.
+        async fn on(core: Arc<Core>, scratch: Scratch) -> Self {
             let session = core.open_session(SessionGrant::OWNER).unwrap();
             session.greet();
             let mock = Mock::new().await;
@@ -576,10 +600,8 @@ mod tests {
                 session,
                 device,
                 mock,
-                _scratch: scratch,
+                scratch,
             };
-            hub.call("library.create", json!({ "idempotencyKey": key(1) }))
-                .await;
             hub.core
                 .start_external_players("127.0.0.1:9".parse().unwrap(), key(2))
                 .unwrap();
@@ -688,8 +710,14 @@ mod tests {
         assert_eq!(hub.endpoint(), None);
         hub.mute(3).await;
         assert_eq!(hub.endpoint().as_deref(), Some("Porch"));
+        hub.row_when(PlaybackStatus::Paused, true);
         hub.finds(Some(named("Veranda")));
         assert_eq!(hub.endpoint().as_deref(), Some("Veranda"));
+        let row = hub.core.external_rows().remove(0);
+        assert_eq!(
+            (&*row.name, &*row.output.unwrap().name),
+            ("Veranda", "Veranda")
+        );
         let revision = |hub: &Hub| {
             let meta = hub.core.with_library(|_, library| library.meta());
             meta.unwrap().unwrap().revision
@@ -701,21 +729,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_mute_leaves_the_device_at_its_own_volume() {
-        let hub = Hub::new().await;
-        hub.mute(3).await;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let sent = |action: &str| -> Option<BTreeMap<String, String>> {
-            let firmware = lock(&hub.mock.firmware);
-            let call = firmware.calls.iter().find(|(name, _)| name == action);
-            call.map(|(_, args)| args.clone())
-        };
-        while sent("SetMute").is_none() {
-            assert!(Instant::now() < deadline, "the device was never muted");
-            // sleep: between looks at what the device was sent.
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    async fn a_first_command_that_only_mutes_sends_no_volume() {
+        // Whatever of the two the device is known to say.
+        for (volume, muted) in [(Some(30), Some(false)), (Some(30), None), (None, None)] {
+            let hub = Hub::new().await;
+            hub.finds(Some(Device {
+                volume,
+                muted,
+                ..hub.device.clone()
+            }));
+            hub.mute(3).await;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let sent = |action: &str| {
+                let firmware = lock(&hub.mock.firmware);
+                firmware.calls.iter().any(|(name, _)| name == action)
+            };
+            while !sent("SetMute") {
+                assert!(Instant::now() < deadline, "the device was never muted");
+                // sleep: between looks at what the device was sent.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // A volume would have been sent before the mute.
+            assert!(!sent("SetVolume"), "{volume:?} {muted:?}");
         }
-        assert_eq!(sent("SetVolume").unwrap()["DesiredVolume"], "30");
     }
 
     #[tokio::test]
@@ -733,6 +769,51 @@ mod tests {
             ..hub.device.clone()
         }));
         assert_eq!(refused(&hub, id).as_deref(), Some("player_unreachable"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_to_a_device_that_cannot_reach_a_loopback_hub_leaves_the_music_playing() {
+        let (core, scratch) = core();
+        let hub = Hub::on(Arc::new(core), scratch).await;
+        let moves = hub.core.start_moves();
+        let playing = {
+            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+            let path = hub.scratch.path().to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac", "b.flac"])
+            })
+        };
+        let entry = playing.await.unwrap()[0];
+        let mut device = hub.device.clone();
+        device.control.device.renderer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        hub.finds(Some(device));
+        let movement = json!({
+            "from": hub.core.server_id(), "to": hub.device.player_id, "entryId": entry,
+            "idempotencyKey": key(5)
+        });
+        let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
+        let refused = tokio::task::spawn_blocking(move || {
+            core.call(&session, "playback.move", Some(movement))
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(refused.data.details["reason"], "player_unreachable");
+        assert!(refused.message.contains("listens on loopback"), "{refused}");
+        let state = hub.call("playback.get", json!({})).await;
+        assert_eq!(
+            (&state["status"], &state["entryId"], &state["queueLength"]),
+            (&json!("playing"), &json!(entry), &json!(2))
+        );
+        // Nothing was journaled, nor made for the device.
+        let pending = hub
+            .core
+            .with_stores(|stores| stores.server.pending_moves().unwrap().len());
+        assert_eq!(pending, Some(0));
+        assert!(hub.core.external_slot(hub.device.player_id).is_none());
+        assert_eq!(hub.endpoint(), None);
+        hub.core.stop_moves();
+        moves.await.unwrap();
     }
 
     #[tokio::test]

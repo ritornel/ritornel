@@ -315,6 +315,23 @@ impl std::fmt::Display for RenderError {
     }
 }
 
+/// Which of an output's volume and mute a change is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeAsked {
+    /// Its volume.
+    pub volume: bool,
+    /// Its mute.
+    pub muted: bool,
+}
+
+impl VolumeAsked {
+    /// Both.
+    pub const BOTH: Self = Self {
+        volume: true,
+        muted: true,
+    };
+}
+
 /// An output the player renders through.
 pub trait Renderer: Debug + Send {
     /// Output frames a second.
@@ -394,7 +411,10 @@ pub trait Renderer: Debug + Send {
     /// The player's own volume, and whether it is muted: what the player
     /// asks for. A device with a mute of its own takes the two apart, so
     /// that its volume is kept while it is muted; any other plays at 0.
-    fn set_output_volume(&mut self, volume: f32, muted: bool) {
+    /// `asked` says which of the two the change is of: a device that keeps
+    /// its own is sent no other, which the player may not know.
+    fn set_output_volume(&mut self, volume: f32, muted: bool, asked: VolumeAsked) {
+        let _ = asked;
         self.set_volume(if muted { 0.0 } else { volume });
     }
 
@@ -455,7 +475,7 @@ pub(crate) mod fake {
 
     use super::{
         End, Event, FileFacts, Format, OutputMode, OutputProblemReason, Progress, RenderError,
-        Renderer, ReplayGain, TrackMeta, ran_on,
+        Renderer, ReplayGain, TrackMeta, VolumeAsked, ran_on,
     };
     use crate::timekeeping::Timekeeper;
 
@@ -1077,7 +1097,7 @@ pub(crate) mod fake {
             std::mem::take(&mut state.said)
         }
 
-        fn set_output_volume(&mut self, volume: f32, muted: bool) {
+        fn set_output_volume(&mut self, volume: f32, muted: bool, _: VolumeAsked) {
             let direct = {
                 let mut state = self.state();
                 state.output_volume = Some((volume, muted));

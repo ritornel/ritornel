@@ -2911,7 +2911,12 @@ mod tests {
 
     /// Gives the core a library of these fixtures, scanned, and a player
     /// playing them. Their entries, in queue order.
-    fn playing(core: &Core, session: &Session, scratch: &Path, files: &[&str]) -> Vec<Id> {
+    pub(super) fn playing(
+        core: &Core,
+        session: &Session,
+        scratch: &Path,
+        files: &[&str],
+    ) -> Vec<Id> {
         call(core, session, "library.create", Some(key(0xd0))).unwrap();
         let music = scratch.join("music");
         std::fs::create_dir_all(&music).unwrap();

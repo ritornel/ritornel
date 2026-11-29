@@ -183,7 +183,7 @@ fn online_player(
     let peer = peers.get(&target).filter(|p| p.has_player).ok_or_else(|| {
         RpcError::new(
             ErrorCode::Unsupported,
-            "no such player is linked to this hub",
+            "no such player is linked to this hub or found on its network",
         )
         .with_detail("reason", "no_player")
     })?;
@@ -247,7 +247,7 @@ impl Core {
         {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
-                "no such player is linked to this hub",
+                "no such player is linked to this hub or found on its network",
             ));
         }
         #[cfg(feature = "media-session")]

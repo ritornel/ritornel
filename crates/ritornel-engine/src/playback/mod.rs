@@ -37,7 +37,7 @@ pub use player::{
 pub use queue::Repeat;
 pub use renderer::{
     End, Event, FileFacts, Format, OutputFault, OutputRuntime, PendingAudioGlitches, Progress,
-    RenderError, Renderer, TrackMeta,
+    RenderError, Renderer, TrackMeta, VolumeAsked,
 };
 /// Why a track was queued, which every listen of it records.
 pub use ritornel_domain::history::ContextKind;

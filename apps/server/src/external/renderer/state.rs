@@ -177,7 +177,7 @@ pub(super) struct State {
     pub(super) volume: Setting<u8>,
     pub(super) muted: Setting<bool>,
     pub(super) poll_failed: Option<Instant>,
-    pub(super) pending_volume: Option<(Option<u8>, bool)>,
+    pub(super) pending_volume: Option<(Option<u8>, Option<bool>)>,
 }
 impl State {
     pub(super) fn new(endpoint: SocketAddr, timing: Timing) -> Self {
@@ -363,11 +363,12 @@ impl State {
         let volume = self.volume.observe(info.volume, now);
         let mute = self.muted.observe(info.muted, now);
         if (volume || mute)
-            && let (Some(v), Some(muted)) = (self.volume.value, self.muted.value)
+            && let Some(v) = self.volume.value
         {
+            // A device may have no mute to report.
             self.events.push(Event::RemoteVolume {
                 volume: f32::from(v) / 100.,
-                muted,
+                muted: self.muted.value.unwrap_or(false),
             });
         }
     }

@@ -789,8 +789,9 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
         })
         .await;
         drop(staged);
-        // The system may refuse on Linux, where a session may have no logind.
-        if !cfg!(target_os = "linux") {
+        // Linux may refuse, where a session has no logind, and Windows has no
+        // way to ask yet.
+        if cfg!(target_os = "macos") {
             let status = client.call_raw("link.status", json!({})).await.unwrap();
             assert_eq!(status["keptAwake"], true, "{status}");
         }
@@ -822,14 +823,36 @@ async fn a_hub_that_dies_keeps_the_listen_and_comes_back_paused_and_silent() {
             speaker.calls("GetInfoEx").len() >= 2
         })
         .await;
-        for action in ["SetAVTransportURI", "Play", "Seek", "Stop", "SetVolume"] {
+        for action in [
+            "SetAVTransportURI",
+            "Play",
+            "Seek",
+            "Stop",
+            "SetVolume",
+            "SetMute",
+        ] {
             assert!(speaker.calls(action).is_empty(), "{action}");
         }
         let status = client.call_raw("link.status", json!({})).await.unwrap();
         assert_eq!(status["keptAwake"], false, "{status}");
-        // Play carries it on.
+        // Play loads it afresh, and carries the listen on.
+        let fetches = speaker.fetched().len();
         call(&client, "playback.resume", json!({ "player": PLAYER })).await;
-        holds("the speaker plays", || speaker.is_playing()).await;
+        holds("the speaker fetches it again", || {
+            speaker.fetched().len() > fetches && speaker.calls("Play").len() == 1
+        })
+        .await;
+        until("it is heard from where it was", || async {
+            let resumed = self::state(&client, PLAYER).await;
+            let on = resumed.status == PlaybackStatus::Playing
+                && resumed.position_ms > state.position_ms;
+            on.then_some(())
+        })
+        .await;
+        call(&client, "playback.stop", json!({ "player": PLAYER })).await;
+        let resumed = listens(&data_dir, 2).await.remove(1);
+        resumed.was_on_the_speaker();
+        assert_eq!(resumed.continues, Some(listen.id));
         drop(hub);
     })
     .await;

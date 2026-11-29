@@ -50,7 +50,7 @@ use crate::playback::listen::{Recorder, Span};
 use crate::playback::queue::{Queue, Random, Repeat};
 use crate::playback::renderer::{
     End, Event, FileFacts, Format, OutputRuntime, Progress, RenderError, Renderer, ReplayGain,
-    TrackMeta, mime_of,
+    TrackMeta, VolumeAsked, mime_of,
 };
 use crate::playback::store::{Change, Entry, Started, Wrote};
 use crate::timekeeping::Timekeeper;
@@ -534,7 +534,7 @@ impl Player {
         let (volume, muted) = (session.volume, session.muted);
         // A device that renders for itself keeps its own volume, and says it.
         if renderer.mode() == OutputMode::Shared {
-            renderer.set_output_volume(volume as f32, muted);
+            renderer.set_output_volume(volume as f32, muted, VolumeAsked::BOTH);
         }
         let queue = Queue::new(server.queue(player_id)?, session.shuffle);
         let listener = match (session.listener, library) {
