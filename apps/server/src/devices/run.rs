@@ -8,6 +8,7 @@
 //! what is on it.
 
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,7 @@ use ritornel_device::{
     Put, Replaces, RootMarker, Token, mounted,
 };
 use ritornel_engine::sync::{
-    Action, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun, Settled,
+    Action, FILE_MS, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun, Settled,
     SyncInputs, WindowResult, check_adopt, delete_first, settle,
 };
 use ritornel_engine::transcode::{
@@ -900,6 +901,7 @@ struct Copying<'r, 'a> {
     /// What Ritornel's files take on the device.
     managed: u64,
     cluster: u64,
+    default_write_bps: u64,
     spent: Duration,
     timed_bytes: u64,
 }
@@ -910,10 +912,52 @@ struct Warming {
     through: u64,
 }
 
+impl Warming {
+    fn needs_refill(&self, next: u64, uncached_remaining: impl Iterator) -> bool {
+        if self.task.is_finished() {
+            uncached_remaining.take(SYNC_WINDOW).count() < SYNC_WINDOW
+        } else {
+            self.through <= next
+        }
+    }
+}
+
 impl Drop for Warming {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Uses the rate of this run once it has timed enough device writes.
+fn current_write_bps(default: u64, saved: Option<u64>, timed_bytes: u64, rate: Option<u64>) -> u64 {
+    rate.filter(|&bps| timed_bytes >= MEASURED_BYTES && bps > 0)
+        .or(saved)
+        .unwrap_or(default)
+        .max(1)
+}
+
+/// Workers needed to encode the upcoming audio while its files are being written.
+/// Each file contributes its output bytes and its duration still to encode.
+fn warm_workers(
+    pool_workers: NonZeroUsize,
+    write_bps: u64,
+    upcoming: impl Iterator<Item = (u64, u64)>,
+) -> NonZeroUsize {
+    let (mut bytes, mut encode_ms, mut files) = (0_u128, 0_u128, 0_u128);
+    for (size, duration) in upcoming.take(pool_workers.get().saturating_mul(2)) {
+        bytes += u128::from(size);
+        encode_ms += u128::from(duration);
+        files += 1;
+    }
+    let transfer_ms = bytes.saturating_mul(1000) / u128::from(write_bps.max(1));
+    let copy_ms = transfer_ms
+        .saturating_add(files * u128::from(FILE_MS))
+        .max(1);
+    let worker_ms = encode_ms as f64 / plan::ENCODE_RATE;
+    let needed = (worker_ms / copy_ms as f64).ceil() as usize;
+    NonZeroUsize::new(needed)
+        .unwrap_or(NonZeroUsize::MIN)
+        .min(pool_workers)
 }
 
 impl<'r, 'a> Copying<'r, 'a> {
@@ -943,6 +987,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             .collect();
         let roots = run.library(|server, _| plan::roots(server))?;
         let runtime = run.core.runtime().ok_or(Ended::CutOff)?;
+        let default_write_bps = plan::description(run.core, &planned.target).write_bps;
         Ok(Self {
             run,
             open,
@@ -961,6 +1006,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             full: false,
             managed: planned.plan.room.now.managed_bytes,
             cluster,
+            default_write_bps,
             spent: Duration::ZERO,
             timed_bytes: 0,
         })
@@ -1172,36 +1218,54 @@ impl<'r, 'a> Copying<'r, 'a> {
         bytes
     }
 
-    /// Makes the encodes of the actions to come while this device is written,
-    /// as many at once as the pool does.
+    /// Warms uncached encodes at the rate this device can use them.
     fn warm(&mut self) {
         let Some(transcodes) = self.transcodes.clone() else {
             return;
         };
-        let next = self.todo.front().map_or(0, |todo| todo.ordinal);
-        if let Some(warming) = &self.warming
-            && !warming.task.is_finished()
-            && warming.through > next
-        {
-            return;
+        let uncached = |todo: &&Todo| {
+            todo.action
+                .file
+                .as_ref()
+                .is_some_and(|file| file.encode_ms > 0)
+        };
+        let mut start = 0;
+        if let Some(warming) = &self.warming {
+            // The queue stays in plan order as copy windows consume it.
+            start = self
+                .todo
+                .partition_point(|todo| todo.ordinal <= warming.through);
+            if !warming.needs_refill(
+                self.todo.front().map_or(0, |todo| todo.ordinal),
+                self.todo.range(..start).filter(uncached),
+            ) {
+                return;
+            }
         }
-        let ahead: Vec<Todo> = self
+        let upcoming = self
             .todo
             .iter()
-            .filter(|todo| {
-                todo.action
-                    .file
-                    .as_ref()
-                    .is_some_and(|file| file.encode_ms > 0)
-            })
-            .take(transcodes.config.workers.get() * 2)
-            .cloned()
+            .filter(|todo| matches!(todo.action.kind, Kind::Add | Kind::Replace))
+            .filter_map(|todo| todo.action.file.as_ref())
+            .map(|file| (file.size.bytes, file.encode_ms));
+        let write_bps = current_write_bps(
+            self.default_write_bps,
+            self.inputs.settings.write_bps,
+            self.timed_bytes,
+            self.rate(),
+        );
+        let limit = warm_workers(transcodes.config.workers, write_bps, upcoming);
+        let ahead: Vec<_> = self
+            .todo
+            .range(start..)
+            .filter(uncached)
+            .take(limit.get().saturating_mul(2).max(SYNC_WINDOW))
             .collect();
         let Some(through) = ahead.last().map(|todo| todo.ordinal) else {
             return;
         };
-        let items: Vec<EncodeItem> = ahead
-            .iter()
+        let items = ahead
+            .into_iter()
             .filter_map(|todo| {
                 let (master, sent, ..) = self.inputs.recipe(todo.action.appearance?)?;
                 let Sent::Encoded(profile) = sent else {
@@ -1224,7 +1288,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             // What fails is said when it is asked for.
             let _ = transcodes
                 .pool
-                .encode_batch(items, &cancel, |_, _| {})
+                .encode_batch_limited(items, limit, &cancel, |_, _| {})
                 .await;
         });
         self.warming = Some(Warming { task, through });
@@ -1669,5 +1733,99 @@ impl DeviceProgress for Telling<'_> {
         self.core
             .synced()
             .changed(self.device, &[SyncDeviceChange::State]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Four minutes at MP3 V0's nominal 245 kbps.
+    const MP3: (u64, u64) = (7_350_000, 240_000);
+    const POOL: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+    #[test]
+    fn warm_workers_follow_device_write_speed() {
+        for (bps, workers) in [
+            (1_000_000, 1),
+            (5_000_000, 4),
+            (80_000_000, 16),
+            (200_000_000, 16),
+        ] {
+            assert_eq!(
+                warm_workers(POOL, bps, std::iter::repeat(MP3)).get(),
+                workers
+            );
+        }
+        let larger_pool = NonZeroUsize::new(32).unwrap();
+        assert_eq!(
+            warm_workers(larger_pool, 200_000_000, std::iter::repeat(MP3)),
+            larger_pool
+        );
+    }
+
+    #[test]
+    fn cached_tracks_still_take_time_to_write() {
+        let mixed = [MP3, (MP3.0, 0)].into_iter().cycle();
+        assert_eq!(warm_workers(POOL, 5_000_000, mixed).get(), 2);
+    }
+
+    #[test]
+    fn larger_files_give_each_worker_more_time_to_encode() {
+        let flac_cd = (30_625_000, MP3.1);
+        assert_eq!(
+            warm_workers(POOL, 5_000_000, std::iter::repeat(flac_cd)).get(),
+            1
+        );
+    }
+
+    #[test]
+    fn warm_workers_stay_in_range_at_the_extremes() {
+        for (bps, files, workers) in [
+            (0, vec![MP3], 1),
+            (u64::MAX, vec![], 1),
+            (u64::MAX, vec![(0, 0)], 1),
+            (1, vec![(u64::MAX, u64::MAX); 32], 1),
+            (u64::MAX, vec![(0, u64::MAX)], 16),
+        ] {
+            assert_eq!(warm_workers(POOL, bps, files.into_iter()).get(), workers);
+        }
+    }
+
+    #[test]
+    fn write_speed_uses_the_device_then_its_history_then_this_run() {
+        let default = 5_000_000;
+        let saved = Some(3_000_000);
+        let live = Some(2_000_000);
+        assert_eq!(current_write_bps(default, None, 0, None), default);
+        assert_eq!(
+            current_write_bps(default, saved, MEASURED_BYTES - 1, live),
+            3_000_000
+        );
+        assert_eq!(
+            current_write_bps(default, saved, MEASURED_BYTES, live),
+            2_000_000
+        );
+        for rate in [None, Some(0)] {
+            assert_eq!(
+                current_write_bps(default, saved, MEASURED_BYTES, rate),
+                3_000_000
+            );
+        }
+        assert_eq!(current_write_bps(0, None, 0, None), 1);
+    }
+
+    #[tokio::test]
+    async fn a_finished_batch_lasts_until_less_than_one_window_remains() {
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut warming = Warming {
+            task: tokio::spawn(async move { wait.await.unwrap() }),
+            through: 10,
+        };
+        assert!(!warming.needs_refill(8, std::iter::empty::<u64>()));
+        finish.send(()).unwrap();
+        (&mut warming.task).await.unwrap();
+        assert!(!warming.needs_refill(4, 0..SYNC_WINDOW));
+        assert!(warming.needs_refill(8, 0..SYNC_WINDOW - 1));
     }
 }

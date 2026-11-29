@@ -104,7 +104,7 @@ pub struct Speed {
 
 /// What each file takes besides its bytes: naming it, checking it and
 /// writing down what became of it.
-const FILE_MS: u64 = 100;
+pub const FILE_MS: u64 = 100;
 
 impl Speed {
     /// How long `bytes` in `files` files take to write, with `encode_ms` of

@@ -29,7 +29,7 @@ pub(crate) const MUSIC_ROOT: &str = "Music";
 
 /// How many times faster than it plays one worker encodes, before anything
 /// says otherwise.
-const ENCODE_RATE: f64 = 40.0;
+pub(super) const ENCODE_RATE: f64 = 40.0;
 
 /// What is kept of a plan beside its rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
