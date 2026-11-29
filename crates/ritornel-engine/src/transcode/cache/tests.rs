@@ -183,6 +183,8 @@ fn an_encode_in_a_codec_this_server_does_not_know_goes_when_the_cache_opens() {
     });
     let newer = unknown.path().with_extension("later");
     fs::rename(unknown.path(), &newer).unwrap();
+    let beside = known.path().with_extension("bak");
+    fs::write(&beside, b"keep").unwrap();
     let key = unknown.key().to_hex();
     db.transact(move |tx, _, _| {
         tx.execute(
@@ -196,7 +198,27 @@ fn an_encode_in_a_codec_this_server_does_not_know_goes_when_the_cache_opens() {
     let cache = TranscodeCache::open(&db, temp.path(), pin(2).id, 100).unwrap();
     assert_eq!(cache.usage(&db).unwrap(), (5, 1));
     assert!(known.path().exists());
+    assert!(beside.exists());
     assert!(!newer.exists());
+}
+
+#[test]
+fn a_case_only_extension_rename_of_a_live_encode_is_not_swept() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = store();
+    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 100).unwrap();
+    let id = encoder();
+    let entry = cache
+        .derivative(&db, spec(&id, 1), pin(1), |p, _| fs::write(p, b"audio"))
+        .unwrap();
+    let upper = entry.path().with_extension("MP3");
+    fs::rename(entry.path(), &upper).unwrap();
+
+    let cache = TranscodeCache::open(&db, temp.path(), pin(2).id, 100).unwrap();
+    assert!(upper.exists());
+    if entry.path().exists() {
+        assert_eq!(cache.usage(&db).unwrap(), (5, 1));
+    }
 }
 
 #[test]

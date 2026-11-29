@@ -153,10 +153,12 @@ impl TranscodeCache {
                 .collect::<Result<Vec<_>, _>>()?)
         })?;
         let mut kept = HashSet::new();
+        let mut unknown = HashSet::new();
         let mut gone = Vec::new();
         for row in rows {
-            // Written by a newer server. Its file is swept below as unindexed.
+            // Written by a newer server. Its file is swept below by key.
             if codec_named(&row.codec).is_err() {
+                unknown.insert(row.key);
                 gone.push(row.id);
                 continue;
             }
@@ -167,13 +169,9 @@ impl TranscodeCache {
                 gone.push(row.id);
             }
         }
-        store.transact(move |tx, _, _| {
-            for id in gone {
-                tx.execute("DELETE FROM transcode_entry WHERE id=?1", [id])?;
-            }
-            Ok(())
-        })?;
         // Only descend into the cache-owned tree, never through a link.
+        // Sweep before deleting rows so an interrupted startup still knows
+        // which unknown-codec keys to remove on retry.
         for bucket in fs::read_dir(root.join(ENCODES)).map_err(Error::Io)? {
             let bucket = bucket.map_err(Error::Io)?;
             if !bucket.file_type().map_err(Error::Io)?.is_dir() {
@@ -181,14 +179,22 @@ impl TranscodeCache {
             }
             for entry in fs::read_dir(bucket.path()).map_err(Error::Io)? {
                 let entry = entry.map_err(Error::Io)?;
+                let path = entry.path();
                 if entry.file_type().map_err(Error::Io)?.is_file()
-                    && is_object_path(&entry.path())
-                    && !kept.contains(&entry.path())
+                    && let Some((key, ext)) = object_parts(&path)
+                    && (matches!(ext, "mp3" | "opus" | "flac") || unknown.contains(key))
+                    && !kept.contains(&path)
                 {
-                    fs::remove_file(entry.path()).map_err(Error::Io)?;
+                    fs::remove_file(path).map_err(Error::Io)?;
                 }
             }
         }
+        store.transact(move |tx, _, _| {
+            for id in gone {
+                tx.execute("DELETE FROM transcode_entry WHERE id=?1", [id])?;
+            }
+            Ok(())
+        })?;
         cache.prune_to(store, budget)?;
         Ok(cache)
     }
@@ -431,17 +437,17 @@ fn ensure_directory(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn is_object_path(path: &Path) -> bool {
-    let Some(key) = path.file_stem().and_then(|key| key.to_str()) else {
-        return false;
-    };
-    blake3::Hash::from_hex(key).is_ok()
+fn object_parts(path: &Path) -> Option<(&str, &str)> {
+    let key = path.file_stem()?.to_str()?;
+    let ext = path.extension()?.to_str()?;
+    (blake3::Hash::from_hex(key).is_ok()
         && path
             .parent()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             == key.get(..2)
-        && path.extension().is_some()
+        && !ext.is_empty())
+    .then_some((key, ext))
 }
 
 fn size_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {

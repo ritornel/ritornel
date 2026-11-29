@@ -120,7 +120,6 @@ Listener ratings and service-reported loves live in `listener_rating`, enforced 
 - **Authoritative schema snapshots in `schema/*.sql`.** Checking the exact `sqlite_schema` output of running all migrations from scratch keeps a readable single-file reference in Git while guaranteeing it never drifts from the migration files.
 - **History and external loves bind to `source_item`, not `recording`.** Binding durable external records to `source_item_id` ensures that fixing a file's identity or re-matching scrobbles rebinds history and loves automatically on rebuild without mutating historical rows.
 - **Triggers guard the record at the database layer.** Enforcing immutability on `source_item_revision`, `assignment`, `identity_decision`, `history_observation`, and `listener_rating` inside SQLite prevents accidental in-place updates from any code path or future migration.
-
 - **Open vocabularies are validated in Rust.** A `CHECK` cannot be changed in place, so a listed vocabulary would make every new value a rebuild of its table. A check for non-empty text takes a new codec or transport with no migration.
 
 ## Later
