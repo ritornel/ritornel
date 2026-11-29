@@ -29,11 +29,12 @@ pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
     super::linux_volumes::Places::default().volumes()
 }
 
-/// Every volume on the disk one is on: they are ejected together.
-pub(crate) fn volumes_ejected_with(
-    volume: &ritornel_device::Volume,
-) -> Vec<ritornel_device::Volume> {
-    super::linux_volumes::Places::default().ejected_with(volume)
+/// What tells the disk a volume is on from every other.
+pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
+    super::linux_volumes::Places::default()
+        .on_disk(volume)
+        .map(|(disk, ..)| disk)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
 }
 
 /// Unmounts a volume and powers its disk off.

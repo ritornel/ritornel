@@ -28,6 +28,7 @@ pub(super) fn look(core: &Arc<Core>) {
         return;
     }
     let devices = core.synced();
+    let ejected = super::lock(&devices.ejecting).over;
     let volumes = devices.volumes();
     super::lock(&devices.forgotten)
         .retain(|gone| volumes.iter().any(|volume| volume.identity == *gone));
@@ -57,7 +58,7 @@ pub(super) fn look(core: &Arc<Core>) {
     };
     for target in targets {
         if let Some(place) = places.remove(&target.id) {
-            settle(core, &target, place);
+            settle(core, &target, place, ejected);
         }
     }
 }
@@ -254,15 +255,27 @@ fn removable_folder(
     path.is_dir().then(|| (path, volume.clone()))
 }
 
-/// Says where a target is, and reads it if it has just come.
-fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place) {
+/// Says where a target is, and reads it if it has just come. `ejected` is how
+/// many ejects were over as it was looked for.
+fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
     let devices = core.synced();
-    let device = devices.known(target.id);
+    // Forgotten as it was looked for.
+    let Some(device) = devices.known_still(target.id) else {
+        return;
+    };
     let now = core.now_ms();
     match place {
         Place::Here(here) => {
             let (came, unread) = {
                 let here = *here;
+                let ejecting = super::lock(&devices.ejecting);
+                // It goes, or may have gone: it is looked for again as the
+                // eject ends.
+                if devices.is_leaving(&ejecting.disks, &here.volume)
+                    || (here.volume.removable && ejecting.over != ejected)
+                {
+                    return;
+                }
                 let mut state = device.state();
                 let same = state.here.as_ref().is_some_and(|there| {
                     there.volume.root == here.volume.root

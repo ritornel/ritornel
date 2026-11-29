@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::MutexGuard;
 
 use ritornel_contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
@@ -27,7 +28,7 @@ use ritornel_contract::{
 };
 use ritornel_device::{Authority, Close, InventoryScope, Marker, ObjectPath, Token};
 use ritornel_engine::sync::{
-    Choice, Ejecting, FolderRefused, NewTarget, Overlaps, PlanRow, Policy, StoredPlan, SyncRun,
+    Choice, Eject, FolderRefused, NewTarget, Overlaps, PlanRow, Policy, StoredPlan, SyncRun,
     SyncTarget, TargetChanges, TargetIdentity, check_adopt, check_folder, folders_overlap,
     purpose_defaults,
 };
@@ -38,7 +39,7 @@ use tracing::warn;
 use super::{Core, Stores, failed, fingerprint, lock, revision, run};
 use crate::Error;
 use crate::backup::Backups;
-use crate::devices::{Device, Here, RunParams, Summary, description, steps};
+use crate::devices::{Device, DiskHeld, Here, Logs, RunParams, Summary, description, steps};
 use crate::session::Session;
 
 /// The longest a device's name may be, in characters.
@@ -548,16 +549,28 @@ impl Shown<'_> {
     }
 
     /// What a target holds of this machine now: a folder that is always
-    /// there, or what is attached. Another card may be where one was.
+    /// there, or what is on a volume that is attached, whether or not it was
+    /// looked for since. Another card may be where one was.
     fn occupied_by(&self, target: &SyncTarget) -> Result<Option<PathBuf>, RpcError> {
-        let known = self.core.synced().get(target.id);
-        let attached =
-            known.and_then(|device| Some(device.state().here.as_ref()?.volume.root.clone()));
-        if attached.is_some() || target.kind == SyncDeviceKind::Player {
+        let devices = self.core.synced();
+        let attached = devices
+            .get(target.id)
+            .and_then(|device| Some(device.state().here.as_ref()?.volume.root.clone()));
+        if attached.is_some() {
             return Ok(attached);
         }
-        Ok(self.folder_of(target)?.filter(|path| {
-            !target.removable || marker_of(path).is_some_and(|one| one.0 == *target.id.as_bytes())
+        if !target.removable {
+            return self.folder_of(target);
+        }
+        let volumes = devices.volumes();
+        Ok(target.identities.iter().find_map(|identity| {
+            let volume = volumes
+                .iter()
+                .find(|volume| volume.identity == identity.volume)?;
+            match identity.relative_path.as_deref() {
+                None | Some("") => Some(volume.root.clone()),
+                Some(relative) => ObjectPath::new(relative)?.under(&volume.root),
+            }
         }))
     }
 
@@ -566,13 +579,8 @@ impl Shown<'_> {
         if !show_paths || target.kind != SyncDeviceKind::Folder {
             return Ok(None);
         }
-        let Some(root) = target.identities.first().and_then(|identity| identity.root) else {
-            return Ok(None);
-        };
         Ok(self
-            .server
-            .sync_root(root)
-            .map_err(stored)?
+            .folder_of(target)?
             .map(|path| crate::platform::plain_path(&path).display().to_string()))
     }
 
@@ -765,8 +773,13 @@ impl Core {
                 self.devices_set(at, session, &p)
             }),
             DevicesAddFolder::NAME => {
+                // Before the library, as `sources.add` takes the two: one
+                // folder is registered at a time, for a device or as a
+                // source, and what it is checked against stays so until it
+                // is recorded.
+                let registering = lock(&stores.registering);
                 self.on_the_hub::<DevicesAddFolder>(stores, params, |at, p| {
-                    self.devices_add_folder(at, stores, session, &p)
+                    self.devices_add_folder(at, &registering, session, &p)
                 })
             }
             DevicesResolve::NAME => self
@@ -1163,13 +1176,10 @@ impl Core {
     fn devices_add_folder(
         &self,
         at: &Shown<'_>,
-        stores: &Stores,
+        _registering: &MutexGuard<'_, ()>,
         session: &Session,
         params: &AddSyncFolderParams,
     ) -> Result<SyncDeviceChanged, RpcError> {
-        // One folder is registered at a time, for a device or as a source:
-        // what it is checked against stays so until it is recorded.
-        let _registering = lock(&stores.registering);
         let command = Command {
             id: params.idempotency_key,
             fingerprint: fingerprint::<DevicesAddFolder>(params)?,
@@ -1238,11 +1248,9 @@ impl Core {
         if on_a_player || known.is_some_and(|known| known.kind == SyncDeviceKind::Player) {
             return Err(refused(FolderRefused::AnotherTarget));
         }
-        let taken = targets.iter().any(|target| {
+        let taken = folders.iter().any(|(target, there)| {
             known.is_none_or(|known| known.id != target.id)
-                && place(target).is_some_and(|there| {
-                    std::fs::canonicalize(there).is_ok_and(|there| there == path)
-                })
+                && std::fs::canonicalize(there).is_ok_and(|there| there == path)
         });
         if taken {
             return Err(
@@ -1252,7 +1260,7 @@ impl Core {
         }
         let held = known.map(|known| self.synced().known(known.id));
         if let Some(held) = &held
-            && !held.claim(SyncDeviceActivity::Reading)
+            && !self.synced().claim(held, SyncDeviceActivity::Reading)
         {
             return Err(busy());
         }
@@ -1496,7 +1504,7 @@ impl Core {
         let device = self.synced().known(target.id);
         let boot = self.synced().boot().ok_or_else(not_attached)?;
         // Held from here on: whatever is checked stays so until it begins.
-        if !device.claim(SyncDeviceActivity::Syncing) {
+        if !self.synced().claim(&device, SyncDeviceActivity::Syncing) {
             return Err(busy());
         }
         let checked = self.may_sync(at, &target, &device, params);
@@ -1554,6 +1562,14 @@ impl Core {
             .map_err(stored)?
             .filter(|plan| plan.revision == params.plan_revision)
             .ok_or_else(plan_stale)?;
+        if target.settings.read_plays && read.logs_read == Logs::TooLong {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "a log of the device is too long to be read, and its plays would be lost: move \
+                 it away, or say that its plays are not read",
+            )
+            .with_detail("reason", "log_too_long"));
+        }
         let set_up = target.setup == SyncDeviceSetup::Ready;
         check_adopt(params.adopt, set_up, read.state)
             .map_err(|bad| invalid("adopt", bad.to_string()))?;
@@ -1579,8 +1595,11 @@ impl Core {
         let done = SyncDeviceDone {
             receipt: receipt(command.id, ReceiptStatus::Done, None),
         };
-        if at.server.device_command_done(&command).map_err(stored)? {
-            return Ok(done);
+        let before = at.server.eject(&command).map_err(stored)?;
+        match &before {
+            Some(Eject::Done) => return Ok(done),
+            Some(Eject::Refused) => return Err(attached_again()),
+            Some(Eject::Begun { .. }) | None => {}
         }
         let target = self.target(at, params.device_id)?;
         let device = self.synced().known(target.id);
@@ -1593,71 +1612,73 @@ impl Core {
         }
         let boot = self.synced().boot().ok_or_else(not_attached)?;
         // Begun before, and cut short before it was known to be over.
-        let begun = at.server.ejecting(target.id).map_err(stored)?;
-        if let Some(begun) = begun.filter(|begun| begun.command == command.id) {
+        if let Some(Eject::Begun {
+            boot: in_boot,
+            arrival: at_arrival,
+        }) = before
+        {
             let (here, looked, arrival) = {
                 let state = device.state();
                 (state.here.is_some(), state.looked, state.arrivals)
             };
             if !here && looked {
                 at.server
-                    .end_eject(target.id, Some((command, DevicesEject::NAME)))
+                    .end_eject(command, Some(Eject::Done))
                     .map_err(stored)?;
                 return Ok(done);
             }
-            // It may have been ejected and have come again, and a command
-            // ejects what it was asked of alone.
-            if here && (begun.boot, begun.arrival) != (boot, arrival) {
-                return Err(RpcError::new(
-                    ErrorCode::Conflict,
-                    "the device may have come again since: eject it as it is now",
-                )
-                .with_detail("reason", "attached_again"));
+            if here && (in_boot, at_arrival) != (boot, arrival) {
+                at.server
+                    .end_eject(command, Some(Eject::Refused))
+                    .map_err(stored)?;
+                return Err(attached_again());
             }
         }
-        // It goes with every other device on its disk, so that nothing is
-        // done with any of them.
-        if !device.claim(SyncDeviceActivity::Ejecting) {
+        if !self.synced().claim(&device, SyncDeviceActivity::Ejecting) {
             return Err(busy());
         }
-        let mut held = vec![std::sync::Arc::clone(&device)];
         let here = device.state().here.clone();
-        let ejected = here.ok_or_else(not_attached).and_then(|here| {
-            for other in self.synced().ejected_with(&device, &here) {
-                if !other.claim(SyncDeviceActivity::Ejecting) {
-                    return Err(busy());
-                }
-                held.push(other);
+        // It goes with every other device on its disk, so that nothing is
+        // done with any of them.
+        let disk = match here.as_ref().map(|here| self.hold_disk(&device, here)) {
+            Some(Ok(disk)) => disk,
+            refused => {
+                self.device_idle(&device);
+                return Err(match refused {
+                    Some(Err(DiskHeld::Unknown(error))) => {
+                        warn!(device = %target.id, %error, "the disk of a device is not known");
+                        RpcError::new(
+                            ErrorCode::Unavailable,
+                            "what else is on the device's disk is not known, and would go with it",
+                        )
+                        .with_detail("reason", "disk_unknown")
+                    }
+                    Some(_) => busy(),
+                    None => not_attached(),
+                });
             }
-            for one in &held {
-                self.synced().changed(one, &[SyncDeviceChange::State]);
-            }
-            let ejecting = Ejecting {
-                command: command.id,
-                boot,
-                arrival: device.state().arrivals,
-            };
-            at.server
-                .begin_eject(target.id, &ejecting)
-                .map_err(stored)?;
-            let ejected = Self::eject_claimed(&device, &here);
-            let carried_out = ejected.is_ok().then_some((command, DevicesEject::NAME));
-            let ended = at.server.end_eject(target.id, carried_out);
-            ejected?;
-            for one in &held {
+        };
+        let here = here.ok_or_else(not_attached)?;
+        let arrival = device.state().arrivals;
+        at.server
+            .begin_eject(command, DevicesEject::NAME, boot, arrival)
+            .map_err(stored)?;
+        let ejected = Self::eject_claimed(&device, &here);
+        let ended = at
+            .server
+            .end_eject(command, ejected.is_ok().then_some(Eject::Done));
+        if ejected.is_ok() {
+            for one in &disk.devices {
                 let mut state = one.state();
                 state.here = None;
                 state.read = None;
                 state.since_ms = Some(self.now_ms());
             }
-            ended.map_err(stored)
-        });
-        for one in &held {
-            self.device_idle(one);
         }
-        // One that is here still is read again.
-        self.look_at_devices();
-        ejected.map(|()| done)
+        drop(disk);
+        ejected?;
+        ended.map_err(stored)?;
+        Ok(done)
     }
 
     fn eject_claimed(device: &Device, here: &Here) -> Result<(), RpcError> {
@@ -1684,9 +1705,12 @@ impl Core {
         }
         let target = self.target(at, params.device_id)?;
         let device = self.synced().known(target.id);
-        if !device.claim(SyncDeviceActivity::Reading) {
+        if !self.synced().claim(&device, SyncDeviceActivity::Reading) {
             return Err(busy());
         }
+        // Said before it is so: a look in between finds no new player.
+        self.synced()
+            .forgetting(&device, target.kind == SyncDeviceKind::Player);
         let _both = self.backups().map(Backups::writing_both);
         let written = at.library.forget_sync_target(
             WriteRequest {
@@ -1699,6 +1723,8 @@ impl Core {
         let written = match written {
             Ok(written) => written,
             Err(error) => {
+                self.synced()
+                    .not_forgotten(&device, target.kind == SyncDeviceKind::Player);
                 self.device_idle(&device);
                 return Err(in_library(error));
             }
@@ -1722,8 +1748,7 @@ impl Core {
         }
         // It is sent now: no event is of a device that is not known.
         let device_revision = device.state().revision() + 1;
-        self.synced()
-            .forget(&device, target.kind == SyncDeviceKind::Player);
+        self.synced().forget(&device);
         self.publish(&Event::Devices(Box::new(SyncDevicesEvent {
             device_id: target.id,
             device_revision,
@@ -1778,6 +1803,15 @@ fn marker_of(path: &std::path::Path) -> Option<Token> {
     let files = ritornel_device::mounted::Files::under(path).ok()?;
     let text = files.text(Marker::Root.path(), 64 * 1024).ok()??;
     Some(ritornel_device::RootMarker::parse(&text).ok()?.target)
+}
+
+/// A command that ejects a device ejects what it was asked of alone.
+fn attached_again() -> RpcError {
+    RpcError::new(
+        ErrorCode::Conflict,
+        "the device may have come again since: eject it as it is now",
+    )
+    .with_detail("reason", "attached_again")
 }
 
 /// Why a device was not ejected.

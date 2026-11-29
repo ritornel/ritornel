@@ -2056,6 +2056,46 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_registered_while_the_library_is_asked_for_to_be_written() {
+        let (core, scratch) = core();
+        let core = Arc::new(core);
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = json!({ "idempotencyKey": Id::from_bytes([9; 16]) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        // Two ways to register one, and what takes the library to itself:
+        // each waits for another, and none for ever.
+        let (done, over) = std::sync::mpsc::channel();
+        let path = scratch.path().join("invented");
+        let path = path.to_str().unwrap().to_owned();
+        for (kind, method) in [
+            (2_u8, "sources.add"),
+            (3, "devices.addFolder"),
+            (1, "library.create"),
+        ] {
+            let (core, session, done) = (Arc::clone(&core), Arc::clone(&session), done.clone());
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for at in 1..=250 {
+                    let mut key = [kind; 16];
+                    key[0] = at;
+                    let key = Id::from_bytes(key);
+                    let params = match kind {
+                        1 => json!({ "idempotencyKey": key }),
+                        _ => json!({ "idempotencyKey": key, "path": path, "name": "invented" }),
+                    };
+                    // There is no such folder, and there is a library.
+                    assert!(call(&core, &session, method, Some(params)).is_err());
+                }
+                done.send(method).unwrap();
+            });
+        }
+        for _ in 0..3 {
+            over.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("each is answered");
+        }
+    }
+
+    #[test]
     fn a_transcode_receipt_replays_after_cancellation_and_rejects_changed_params() {
         use ritornel_engine::transcode::{TranscodeCache, TranscodePool};
         let (core, scratch) = core();

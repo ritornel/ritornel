@@ -39,7 +39,7 @@ use tracing::{error, warn};
 use crate::dispatch::Core;
 
 pub(crate) use plan::{MUSIC_ROOT, NoPlan, Summary, description, format_offers, replan};
-pub(crate) use read::ReadNow;
+pub(crate) use read::{Logs, ReadNow};
 pub(crate) use run::{JOB, RunParams, cancelled_unclaimed, run_of, start_job, start_run, stopping};
 
 /// The volumes of the machine a server runs on.
@@ -50,11 +50,9 @@ pub trait VolumeHost: fmt::Debug + Send + Sync {
     /// Ejects one, and returns once it is safe to unplug.
     fn eject(&self, volume: &Volume) -> std::io::Result<()>;
 
-    /// The volumes that go when this one is ejected, itself among them: those
-    /// of one disk go together.
-    fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
-        vec![volume.clone()]
-    }
+    /// What tells the disk a volume is on from every other: those of one disk
+    /// are ejected together.
+    fn disk(&self, volume: &Volume) -> std::io::Result<String>;
 
     /// Calls `wake` whenever a volume may have come or gone, until what it
     /// returns is dropped. `None` where the system does not say: the volumes
@@ -78,8 +76,8 @@ impl VolumeHost for SystemVolumes {
         crate::platform::eject_volume(volume)
     }
 
-    fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
-        crate::platform::volumes_ejected_with(volume)
+    fn disk(&self, volume: &Volume) -> std::io::Result<String> {
+        crate::platform::disk_of(volume)
     }
 
     fn watch(&self, wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
@@ -90,6 +88,13 @@ impl VolumeHost for SystemVolumes {
 /// Where in a run a test is told it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunPoint {
+    /// After a run's job was queued, before it is its device's.
+    Queued,
+    /// After that job was claimed.
+    Claimed,
+    /// Before the thread it is carried out on begins: `false` is one that
+    /// cannot.
+    Spawning,
     /// After a new epoch was begun in the library, before this machine binds
     /// a folder by its root.
     EpochBegun,
@@ -317,6 +322,9 @@ pub(crate) struct Device {
     state: Mutex<State>,
     /// Held while what a sync of it would do is worked out and kept.
     planning: Mutex<()>,
+    /// Held while a run is asked for: the worker that claims its job waits
+    /// until the run is the device's.
+    starting: Mutex<()>,
 }
 
 impl fmt::Debug for Device {
@@ -338,7 +346,8 @@ impl Device {
     }
 
     /// Claims it for `activity`, unless something is done with it already.
-    pub(crate) fn claim(&self, activity: SyncDeviceActivity) -> bool {
+    /// [`Devices::claim`] asks its disk too.
+    fn claim(&self, activity: SyncDeviceActivity) -> bool {
         let mut state = self.state();
         if state.activity.is_some() {
             return false;
@@ -427,6 +436,15 @@ struct Outbox {
     woken: Condvar,
 }
 
+/// What is being ejected.
+#[derive(Debug, Default)]
+struct Ejecting {
+    disks: BTreeSet<String>,
+    /// How many ejects are over: a look that began before one of them may
+    /// have seen what has gone.
+    over: u64,
+}
+
 /// The devices of a server.
 #[derive(Debug, Default)]
 pub(crate) struct Devices {
@@ -441,6 +459,10 @@ pub(crate) struct Devices {
     /// The volumes of players that were forgotten while they were attached:
     /// each is new again only once it has been away.
     forgotten: Mutex<Vec<VolumeIdentity>>,
+    /// The devices that are forgotten, for a look that began before.
+    gone: Mutex<BTreeSet<Id>>,
+    /// The disks that are being ejected: nothing on one is found or claimed.
+    ejecting: Mutex<Ejecting>,
     first_revision: OnceLock<u64>,
 }
 
@@ -452,6 +474,13 @@ impl Devices {
 
     pub(crate) fn boot(&self) -> Option<Id> {
         self.boot.get().copied()
+    }
+
+    /// What a test does at a point: `false` is told of it.
+    fn at(&self, point: RunPoint) -> bool {
+        self.run()
+            .and_then(|run| run.hook.clone())
+            .is_none_or(|hook| hook(point))
     }
 
     pub(crate) fn run(&self) -> Option<&DevicesRun> {
@@ -474,6 +503,7 @@ impl Devices {
                     ..State::default()
                 }),
                 planning: Mutex::default(),
+                starting: Mutex::default(),
             })
         }))
     }
@@ -482,14 +512,64 @@ impl Devices {
         lock(&self.known).values().cloned().collect()
     }
 
-    /// Lets go of a device that is forgotten: a `player` that is attached is
+    /// The device, unless it is forgotten.
+    fn known_still(&self, id: Id) -> Option<Arc<Device>> {
+        let gone = lock(&self.gone);
+        (!gone.contains(&id)).then(|| self.known(id))
+    }
+
+    /// Says that a device is about to be forgotten, before the library is
+    /// told: no look finds it from then on, and a player that is attached is
     /// new again only once it has been away.
-    pub(crate) fn forget(&self, device: &Device, player: bool) {
-        let here = device.state().here.take();
-        if let Some(here) = here.filter(|_| player) {
-            lock(&self.forgotten).push(here.volume.identity);
+    pub(crate) fn forgetting(&self, device: &Device, player: bool) {
+        lock(&self.gone).insert(device.id);
+        let here = device
+            .state()
+            .here
+            .as_ref()
+            .map(|here| here.volume.identity.clone());
+        if let Some(volume) = here.filter(|_| player) {
+            lock(&self.forgotten).push(volume);
         }
+    }
+
+    /// Takes back what [`Self::forgetting`] said.
+    pub(crate) fn not_forgotten(&self, device: &Device, player: bool) {
+        let here = device
+            .state()
+            .here
+            .as_ref()
+            .map(|here| here.volume.identity.clone());
+        if let Some(volume) = here.filter(|_| player) {
+            lock(&self.forgotten).retain(|one| *one != volume);
+        }
+        lock(&self.gone).remove(&device.id);
+    }
+
+    /// Lets go of a device that is forgotten.
+    pub(crate) fn forget(&self, device: &Device) {
+        device.state().here = None;
         lock(&self.known).remove(&device.id);
+    }
+
+    /// Claims a device for `activity`, unless something is done with it or
+    /// the disk it is on is being ejected.
+    pub(crate) fn claim(&self, device: &Device, activity: SyncDeviceActivity) -> bool {
+        let ejecting = lock(&self.ejecting);
+        let here = device.state().here.as_ref().map(|here| here.volume.clone());
+        !here.is_some_and(|volume| self.is_leaving(&ejecting.disks, &volume))
+            && device.claim(activity)
+    }
+
+    /// Whether a volume is, or may be, on a disk that is being ejected.
+    fn is_leaving(&self, ejecting: &BTreeSet<String>, volume: &Volume) -> bool {
+        if ejecting.is_empty() || !volume.removable {
+            return false;
+        }
+        self.run()
+            .and_then(|run| run.host.as_ref())
+            .and_then(|host| host.disk(&whole(host.as_ref(), volume)).ok())
+            .is_none_or(|disk| ejecting.contains(&disk))
     }
 
     /// Says what changed of a device: its revision moves now, and the event
@@ -538,33 +618,42 @@ impl Devices {
         Some(Arc::new(HostEject(host)))
     }
 
-    /// The other devices that are ejected with the one at `here`.
-    pub(crate) fn ejected_with(&self, device: &Device, here: &Here) -> Vec<Arc<Device>> {
-        let Some(host) = self.run().and_then(|run| run.host.as_ref()) else {
-            return Vec::new();
-        };
-        let own = whole(host.as_ref(), &here.volume);
-        let gone = host.ejected_with(&own);
-        self.all()
-            .into_iter()
-            .filter(|other| other.id != device.id)
-            .filter(|other| {
-                other.state().here.as_ref().is_some_and(|there| {
-                    there.volume.removable
-                        && std::iter::once(&own)
-                            .chain(&gone)
-                            .any(|one| is_on(&there.volume, one))
-                })
-            })
-            .collect()
-    }
-
     /// The volumes there are now.
     pub(crate) fn volumes(&self) -> Vec<Volume> {
         self.run()
             .and_then(|run| run.host.as_ref())
             .map(|host| host.volumes())
             .unwrap_or_default()
+    }
+}
+
+/// Why the disk a device is on cannot be ejected now.
+pub(crate) enum DiskHeld {
+    /// Something is done with a device on it, or it is being ejected.
+    Busy,
+    /// What else is on it is not known.
+    Unknown(std::io::Error),
+}
+
+/// A disk that is being ejected, with every device on it claimed. Nothing on
+/// it is found or claimed until this is let go of.
+pub(crate) struct Disk<'a> {
+    core: &'a Core,
+    name: String,
+    pub(crate) devices: Vec<Arc<Device>>,
+}
+
+impl Drop for Disk<'_> {
+    fn drop(&mut self) {
+        for device in &self.devices {
+            self.core.device_idle(device);
+        }
+        let mut ejecting = lock(&self.core.synced().ejecting);
+        ejecting.disks.remove(&self.name);
+        ejecting.over += 1;
+        drop(ejecting);
+        // What is here still is found and read again.
+        self.core.look_at_devices();
     }
 }
 
@@ -742,6 +831,64 @@ impl Core {
     /// Looks at what is attached again.
     pub(crate) fn look_at_devices(&self) {
         self.synced().lines.look();
+    }
+
+    /// Claims the disk that the device at `here` is on, to eject it, with
+    /// every other device on it. The device itself is the caller's already,
+    /// and is the disk's from then on.
+    pub(crate) fn hold_disk(
+        &self,
+        device: &Arc<Device>,
+        here: &Here,
+    ) -> Result<Disk<'_>, DiskHeld> {
+        let devices = self.synced();
+        let host = devices.run().and_then(|run| run.host.as_ref());
+        let host = host.ok_or_else(|| {
+            DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })?;
+        let name = host
+            .disk(&whole(host.as_ref(), &here.volume))
+            .map_err(DiskHeld::Unknown)?;
+        let mut ejecting = lock(&devices.ejecting);
+        if !ejecting.disks.insert(name.clone()) {
+            return Err(DiskHeld::Busy);
+        }
+        // Listed now that none is found: what is not there has gone.
+        let volumes = host.volumes();
+        // Let go of, with what it holds, if the rest cannot be had.
+        let mut disk = Disk {
+            core: self,
+            name,
+            devices: Vec::new(),
+        };
+        let held = devices
+            .all()
+            .into_iter()
+            .filter(|other| other.id != device.id)
+            .try_for_each(|other| {
+                let there = other.state().here.as_ref().map(|here| here.volume.clone());
+                // One whose volume has gone is on no disk.
+                let Some(volume) = there
+                    .filter(|there| there.removable)
+                    .and_then(|there| volumes.iter().find(|volume| is_on(&there, volume)))
+                else {
+                    return Ok(());
+                };
+                if host.disk(volume).map_err(DiskHeld::Unknown)? == disk.name {
+                    if !other.claim(SyncDeviceActivity::Ejecting) {
+                        return Err(DiskHeld::Busy);
+                    }
+                    disk.devices.push(other);
+                }
+                Ok(())
+            });
+        drop(ejecting);
+        held?;
+        disk.devices.push(Arc::clone(device));
+        for one in &disk.devices {
+            devices.changed(one, &[SyncDeviceChange::State]);
+        }
+        Ok(disk)
     }
 
     /// As [`Self::device_idle`], for a caller that holds no database: what it

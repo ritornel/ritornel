@@ -67,22 +67,15 @@ fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
     (name.next() == Some(':')).then_some(letter)
 }
 
-/// Every volume on the disk one is on: its media is ejected with them all.
-pub(crate) fn volumes_ejected_with(
-    volume: &ritornel_device::Volume,
-) -> Vec<ritornel_device::Volume> {
-    let disk =
-        |volume: &ritornel_device::Volume| ritornel_windows::volume::disk(letter_of(volume)?).ok();
-    let Some(own) = disk(volume) else {
-        return vec![volume.clone()];
-    };
-    volumes()
-        .into_iter()
-        .filter(|one| disk(one) == Some(own))
-        .collect()
+/// What tells the disk a volume is on from every other.
+pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
+    let letter =
+        letter_of(volume).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let (kind, number) = ritornel_windows::volume::disk(letter)?;
+    Ok(format!("{kind}.{number}"))
 }
 
-/// Dismounts a drive and ejects it.
+/// Dismounts every volume of the disk a drive is on and ejects it.
 pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
     let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
     let letter = letter_of(volume).ok_or_else(gone)?;

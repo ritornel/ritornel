@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use super::read::{self, ReadNow};
-use super::{Device, Live, Open, RunPoint, log_failed, plan};
+use super::{Device, Live, Logs, Open, RunPoint, log_failed, plan};
 use crate::dispatch::{Core, Transcodes, track_row};
 use crate::jobs::SAVE_EVERY;
 
@@ -127,6 +127,8 @@ pub(crate) fn start_job(
     params: RunParams,
     session: Option<Id>,
 ) -> Result<(Job, Id), Error> {
+    // The worker that claims the job waits for this.
+    let _starting = super::lock(&device.starting);
     let queued = serde_json::to_string(&params)
         .map_err(Error::Json)
         .and_then(|params_json| {
@@ -158,6 +160,7 @@ pub(crate) fn start_job(
         }
     };
     let run = run_of(job.public_id);
+    core.synced().at(RunPoint::Queued);
     device.state().run = Some(Live::new(run, job.public_id, params.adopt));
     core.synced().changed(
         device,
@@ -176,7 +179,7 @@ pub(crate) fn start_job(
 
 /// Starts a run of a device that nothing keeps from starting by itself.
 pub(super) fn start_unattended(core: &Arc<Core>, device: &Arc<Device>, planned: &plan::Planned) {
-    if core.synced().stopping() || !device.claim(SyncDeviceActivity::Syncing) {
+    if core.synced().stopping() || !core.synced().claim(device, SyncDeviceActivity::Syncing) {
         return;
     }
     let Some(boot) = core.synced().boot() else {
@@ -226,7 +229,12 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
     let device = serde_json::from_str::<RunParams>(&job.params_json)
         .ok()
         .and_then(|params| core.synced().get(params.device_id));
-    let spawned = {
+    core.synced().at(RunPoint::Claimed);
+    if let Some(device) = &device {
+        // Whatever becomes of it here, it is the device's by then.
+        drop(super::lock(&device.starting));
+    }
+    let spawned = if core.synced().at(RunPoint::Spawning) {
         let (core_, device) = (Arc::clone(core), device.clone());
         let shutdown = Arc::clone(shutdown);
         core.synced().spawn("ritornel-device-sync", move || {
@@ -235,6 +243,8 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
                 let_go(&core_, &device, job_id);
             }
         })
+    } else {
+        Err(std::io::Error::other("a test refuses the thread"))
     };
     if let Err(failed) = spawned {
         error!(job_id = %job_id, error = %failed, "a sync could not begin");
@@ -431,9 +441,10 @@ impl<'a> Run<'a> {
     }
 
     fn at(&self, point: RunPoint) -> Result<(), Ended> {
-        match self.core.synced().run().and_then(|run| run.hook.clone()) {
-            Some(hook) if !hook(point) => Err(Ended::Crashed),
-            _ => Ok(()),
+        if self.core.synced().at(point) {
+            Ok(())
+        } else {
+            Err(Ended::Crashed)
         }
     }
 
@@ -612,6 +623,16 @@ impl<'a> Run<'a> {
             })?;
         if planned.revision != self.params.plan_revision {
             return Err(Ended::Failed("plan_stale", None));
+        }
+        // What was played is kept before a file it was played from goes.
+        let logs = self.device.state().read.as_ref().map(|read| read.logs_read);
+        if planned.target.settings.read_plays {
+            match logs {
+                Some(Logs::Read) | None => {}
+                Some(Logs::TooLong) => return Err(Ended::Failed("log_too_long", None)),
+                // Its plays were wanted only once it had been read.
+                Some(Logs::NotAsked) => return Err(Ended::Failed("plan_stale", None)),
+            }
         }
         let set_up = planned.target.setup == SyncDeviceSetup::Ready;
         let Some(state) = planned.state else {

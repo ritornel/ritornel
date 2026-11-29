@@ -24,10 +24,24 @@ use crate::dispatch::Core;
 /// How much of a log is read at a time.
 const LOG_BLOCK: usize = 1 << 20;
 
-/// The longest log that is read: what is beyond it was not written by a
-/// player that logs what it plays. One is read whole or not at all, since
-/// what is kept of it is told by what it begins with.
+/// The longest log that is read: some hundred thousand plays. One is read
+/// whole or not at all, since what is kept of it is told by what it begins
+/// with. A device whose plays are read is not written to while one is longer.
 const LOG_MAX: u64 = 64 << 20;
+
+/// What became of a device's logs as it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Logs {
+    /// Each was read.
+    Read,
+    /// They were not asked for.
+    NotAsked,
+    /// One is too long, and was not read.
+    TooLong,
+}
+
+/// A log's name, and what it holds.
+type NamedLog = (String, Vec<u8>);
 
 /// What was read of a device.
 #[derive(Debug, Clone)]
@@ -46,7 +60,9 @@ pub(crate) struct ReadNow {
     pub(crate) plays_read: u64,
     /// Its logs, of a device that is not set up: none of it is kept until a
     /// person says that it is.
-    pub(crate) logs: Arc<Vec<(String, Vec<u8>)>>,
+    pub(crate) logs: Arc<Vec<NamedLog>>,
+    /// Whether that is all of them.
+    pub(crate) logs_read: Logs,
 }
 
 /// Why a device is read.
@@ -98,7 +114,7 @@ impl From<Error> for ReadFailed {
 /// already, and starts what its settings say comes after.
 pub(crate) fn start(core: &Arc<Core>, device: &Arc<Device>, trigger: Trigger) {
     let devices = core.synced();
-    if devices.stopping() || !device.claim(SyncDeviceActivity::Reading) {
+    if devices.stopping() || !devices.claim(device, SyncDeviceActivity::Reading) {
         return;
     }
     devices.changed(device, &[SyncDeviceChange::State]);
@@ -223,10 +239,12 @@ fn read_session(
     // A player's log is kept once it is set up, and before that is only
     // counted.
     let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
-    let logs = if keeps || target.setup == SyncDeviceSetup::New {
+    let (logs, logs_read) = if !here.driver.description().logs_plays {
+        (Vec::new(), Logs::Read)
+    } else if keeps || target.setup == SyncDeviceSetup::New {
         read_logs(session.as_mut(), stopped)?
     } else {
-        Vec::new()
+        (Vec::new(), Logs::NotAsked)
     };
     let probe = stored(here, &probe, &storage, inventory_at_ms);
 
@@ -279,8 +297,17 @@ fn read_session(
     // A play of a file that was in doubt is of what it was found to be, and
     // is kept before anything on the device is planned for or changed.
     let plays_read = if keeps {
-        core.with_library(|_, library| ingest(core, library, target.id, here, &probe, &logs))
-            .ok_or(ReadFailed::Closed)??
+        core.with_library(|_, library| {
+            // It may have been told to keep none since.
+            let wanted = library.sync_target(target.id)?.is_some_and(|target| {
+                target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
+            });
+            if !wanted {
+                return Ok(0);
+            }
+            ingest(core, library, target.id, here, &probe, &logs)
+        })
+        .ok_or(ReadFailed::Closed)??
     } else {
         0
     };
@@ -326,6 +353,7 @@ fn read_session(
         } else {
             Vec::new()
         }),
+        logs_read,
     })
 }
 
@@ -423,15 +451,17 @@ fn take_inventory(
 }
 
 /// What a device's logs hold, each as long as it was when they were listed:
-/// what is added to one meanwhile is read the next time.
+/// what is added to one meanwhile is read the next time. One that is too long
+/// is left out, and said.
 fn read_logs(
     session: &mut dyn DeviceSession,
     stopped: &dyn Fn() -> bool,
-) -> Result<Vec<(String, Vec<u8>)>, ReadFailed> {
-    let mut logs = Vec::new();
+) -> Result<(Vec<NamedLog>, Logs), ReadFailed> {
+    let (mut logs, mut read) = (Vec::new(), Logs::Read);
     for log in session.play_logs()? {
         if log.bytes > LOG_MAX {
-            warn!(log = %log.name, bytes = log.bytes, "a log is too long to be one of plays");
+            warn!(log = %log.name, bytes = log.bytes, "a log is too long to be read");
+            read = Logs::TooLong;
             continue;
         }
         let mut bytes = Vec::new();
@@ -452,7 +482,7 @@ fn read_logs(
         }
         logs.push((log.name, bytes));
     }
-    Ok(logs)
+    Ok((logs, read))
 }
 
 /// What a first sync of a device that is not set up would bring in: with
@@ -513,7 +543,7 @@ pub(super) fn ingest(
     target: Id,
     here: &Here,
     probe: &StoredProbe,
-    logs: &[(String, Vec<u8>)],
+    logs: &[NamedLog],
 ) -> Result<u64, Error> {
     let zone = SystemTimekeeper.zone();
     let mut lines = 0;
@@ -569,13 +599,13 @@ mod tests {
     use super::*;
 
     /// A device that holds nothing but logs, each `said` long as it is listed.
-    struct Logs {
+    struct Holding {
         said: Vec<(&'static str, u64)>,
         bytes: usize,
         reads: Cell<usize>,
     }
 
-    impl DeviceSession for Logs {
+    impl DeviceSession for Holding {
         fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
             let log = |(name, bytes): &(&str, u64)| PlayLog {
                 name: (*name).to_owned(),
@@ -640,7 +670,7 @@ mod tests {
 
     #[test]
     fn a_log_is_read_as_long_as_it_was_listed_and_not_where_that_is_too_long() {
-        let mut device = Logs {
+        let mut device = Holding {
             said: vec![
                 ("grows", 3),
                 ("shrank", 10 * LOG_BLOCK as u64),
@@ -649,8 +679,9 @@ mod tests {
             bytes: LOG_BLOCK + 7,
             reads: Cell::new(0),
         };
-        let logs: Vec<(String, usize)> = read_logs(&mut device, &|| false)
-            .unwrap()
+        let (logs, read) = read_logs(&mut device, &|| false).unwrap();
+        assert_eq!(read, Logs::TooLong);
+        let logs: Vec<(String, usize)> = logs
             .into_iter()
             .map(|(name, bytes)| (name, bytes.len()))
             .collect();
@@ -667,7 +698,7 @@ mod tests {
 
     #[test]
     fn a_log_is_given_up_between_two_blocks() {
-        let mut device = Logs {
+        let mut device = Holding {
             said: vec![("long", 10 * LOG_BLOCK as u64)],
             bytes: 10 * LOG_BLOCK,
             reads: Cell::new(0),

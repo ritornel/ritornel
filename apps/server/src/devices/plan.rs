@@ -21,7 +21,7 @@ use ritornel_engine::transcode::{Derivative, EncoderId, GainTags, Profile, Targe
 use ritornel_engine::{Error, LibraryStore, ListError, ServerStore};
 use serde::{Deserialize, Serialize};
 
-use super::{Device, Here, ReadNow, log_failed, read};
+use super::{Device, Here, Logs, ReadNow, log_failed, read};
 use crate::dispatch::{Core, Transcodes};
 
 /// The folder Ritornel writes in, under a device's storage root.
@@ -52,6 +52,8 @@ pub(crate) struct Planned {
     pub(crate) revision: u64,
     /// What a device's marker says of it. `None` for one that is away.
     pub(crate) state: Option<MarkerState>,
+    /// Whether it has plays that could not be read.
+    pub(crate) unread: bool,
     pub(crate) target: SyncTarget,
 }
 
@@ -60,6 +62,7 @@ impl Planned {
     pub(crate) fn may_start_itself(&self) -> bool {
         self.target.setup == SyncDeviceSetup::Ready
             && self.state.is_some_and(|state| !state.needs_adopting())
+            && !self.unread
             && breakers(&self.plan, &self.inputs.settings.room).is_empty()
             && (self.plan.to_do(false).next().is_some() || !self.plan.close.is_empty())
     }
@@ -331,7 +334,17 @@ pub(crate) fn make_plan(
         }
         _ => None,
     };
-    let needs_you = needs_you(&plan, &inputs, basis.state, target.setup);
+    let unread = target.settings.read_plays
+        && read
+            .as_ref()
+            .is_some_and(|read| read.logs_read == Logs::TooLong);
+    let mut needs_you = needs_you(&plan, &inputs, basis.state, target.setup);
+    if unread {
+        needs_you.push(SyncDeviceAttentionReason {
+            reason: "log_too_long".to_owned(),
+            since_ms: None,
+        });
+    }
     let summary = Summary {
         plan: SyncDevicePlan {
             plan_revision: 0,
@@ -368,6 +381,7 @@ pub(crate) fn make_plan(
         rows,
         revision,
         state: basis.state,
+        unread,
         target,
     })
 }

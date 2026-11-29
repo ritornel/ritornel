@@ -203,20 +203,21 @@ fn choices_key(target: Id) -> String {
     format!("sync.choices.{target}")
 }
 
-/// An eject that was begun and is not known to be over.
+/// What a command to eject a device came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Ejecting {
-    /// The command that asked for it.
-    pub command: Id,
-    /// The run of the server that began it.
-    pub boot: Id,
-    /// Which of the times that run saw the device come.
-    pub arrival: u64,
-}
-
-fn ejecting_key(target: Id) -> String {
-    format!("sync.ejecting.{target}")
+#[serde(rename_all = "camelCase", tag = "eject")]
+pub enum Eject {
+    /// It was begun, and is not known to be over.
+    Begun {
+        /// The run of the server that began it.
+        boot: Id,
+        /// Which of the times that run saw the device come.
+        arrival: u64,
+    },
+    /// It is ejected.
+    Done,
+    /// It was cut short, and the device may have come again since.
+    Refused,
 }
 
 impl ServerStore {
@@ -362,11 +363,7 @@ impl ServerStore {
                 "DELETE FROM sync_plan WHERE target_pid = ?1",
                 [target.as_bytes()],
             )?;
-            for key in [
-                choices_key(target),
-                ejecting_key(target),
-                super::store::moving_key(target),
-            ] {
+            for key in [choices_key(target), super::store::moving_key(target)] {
                 tx.execute("DELETE FROM server_setting WHERE key = ?1", [key])?;
             }
             Ok(())
@@ -441,54 +438,60 @@ impl ServerStore {
         self.read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
     }
 
+    /// What a command to eject a device came to, where it was asked for
+    /// before. The same ID with another request is refused.
+    pub fn eject(&self, command: &Command) -> Result<Option<Eject>, Error> {
+        let command = *command;
+        let result = self.read(move |db| crate::jobs::receipt(db, &command))?;
+        Ok(result
+            .map(|result| serde_json::from_str(&result))
+            .transpose()?)
+    }
+
     /// Says that a device is about to be ejected, before the system is asked:
-    /// what the command came to is then told after a crash.
-    pub fn begin_eject(&self, target: Id, ejecting: &Ejecting) -> Result<(), Error> {
-        let ejecting = serde_json::to_string(ejecting)?;
-        self.transact(move |tx, _, _| {
-            tx.execute(
-                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
-                (ejecting_key(target), &ejecting),
-            )?;
-            Ok(())
-        })
-    }
-
-    /// The eject of a device that was begun and is not known to be over.
-    pub fn ejecting(&self, target: Id) -> Result<Option<Ejecting>, Error> {
-        let held: Option<String> = self.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT value_json FROM server_setting WHERE key = ?1",
-                    [ejecting_key(target)],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })?;
-        Ok(held.map(|held| serde_json::from_str(&held)).transpose()?)
-    }
-
-    /// Ends the eject of a device: with the receipt of the `command` that it
-    /// carried out, or with none where the device was not ejected.
-    pub fn end_eject(
+    /// the command's receipt is what is known of it after a crash, and no
+    /// other command changes it.
+    pub fn begin_eject(
         &self,
-        target: Id,
-        carried_out: Option<(Command, &'static str)>,
+        command: Command,
+        method: &'static str,
+        boot: Id,
+        arrival: u64,
     ) -> Result<(), Error> {
-        self.transact(move |tx, now, _| {
-            tx.execute(
-                "DELETE FROM server_setting WHERE key = ?1",
-                [ejecting_key(target)],
-            )?;
-            match carried_out {
-                Some((command, method)) if crate::jobs::receipt(tx, &command)?.is_none() => {
-                    crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)
-                }
-                _ => Ok(()),
+        let begun = serde_json::to_string(&Eject::Begun { boot, arrival })?;
+        self.transact(
+            move |tx, now, _| match crate::jobs::receipt(tx, &command)? {
+                Some(_) => put_eject(tx, &command, &begun),
+                None => crate::jobs::record_receipt(tx, &command, method, &begun, now),
+            },
+        )
+    }
+
+    /// Says what an eject that was begun came to: `None` where the device was
+    /// not ejected, and its command may be sent again.
+    pub fn end_eject(&self, command: Command, came_to: Option<Eject>) -> Result<(), Error> {
+        let came_to = came_to
+            .map(|came_to| serde_json::to_string(&came_to))
+            .transpose()?;
+        self.transact(move |tx, _, _| match &came_to {
+            Some(came_to) => put_eject(tx, &command, came_to),
+            None => {
+                tx.execute(
+                    "DELETE FROM command_receipt WHERE command_id = ?1",
+                    [command.id.as_bytes()],
+                )?;
+                Ok(())
             }
         })
     }
+}
+
+fn put_eject(db: &rusqlite::Connection, command: &Command, came_to: &str) -> Result<(), Error> {
+    db.execute(
+        "UPDATE command_receipt SET result_json = ?2 WHERE command_id = ?1",
+        (command.id.as_bytes(), came_to),
+    )?;
+    Ok(())
 }
 
 fn held_choices(db: &rusqlite::Connection, target: Id) -> Result<Vec<KeptChoice>, Error> {

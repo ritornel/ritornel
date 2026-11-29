@@ -181,7 +181,7 @@ impl Places {
 
     /// The disk a volume is on, every partition of it that is mounted, and
     /// whether it is on USB.
-    fn on_disk(&self, volume: &Volume) -> Option<(String, Vec<String>, bool)> {
+    pub(super) fn on_disk(&self, volume: &Volume) -> Option<(String, Vec<String>, bool)> {
         let mounts = mounts(&fs::read_to_string(&self.mounts).ok()?);
         let here = mounts.iter().find(|mount| mount.at == volume.root)?;
         let block = self.block(here)?;
@@ -198,20 +198,6 @@ impl Places {
         parts.sort();
         parts.dedup();
         Some((device(&block.disk)?, parts, self.usb(&block.disk).is_some()))
-    }
-}
-
-impl Places {
-    /// Every volume that is on the disk this one is on.
-    pub(super) fn ejected_with(&self, volume: &Volume) -> Vec<Volume> {
-        let disk = |volume: &Volume| Some(self.on_disk(volume)?.0);
-        let Some(own) = disk(volume) else {
-            return Vec::new();
-        };
-        self.volumes()
-            .into_iter()
-            .filter(|one| disk(one).as_ref() == Some(&own))
-            .collect()
     }
 }
 
@@ -332,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn the_volumes_of_one_disk_are_ejected_together() {
+    fn the_volumes_of_one_disk_are_told_by_it() {
         let (dir, places) = machine();
         let usb = dir.path().join("sys/devices/pci0/usb1/1-2/host1/block/sdb");
         fs::create_dir_all(usb.join("sdb2")).unwrap();
@@ -343,15 +329,16 @@ mod tests {
         fs::write(dir.path().join("mountinfo"), format!("{MOUNTS}{more}")).unwrap();
         let volumes = places.volumes();
         assert_eq!(volumes.len(), 3);
-        for (volume, together) in [(0, vec![0, 2]), (1, vec![1]), (2, vec![0, 2])] {
-            let expected: Vec<_> = together.iter().map(|at| volumes[*at].clone()).collect();
-            assert_eq!(places.ejected_with(&volumes[volume]), expected);
-        }
+        let disk = |volume: &Volume| places.on_disk(volume).map(|(disk, ..)| disk);
+        let disks: Vec<_> = volumes.iter().map(disk).collect();
+        assert_eq!(disks[0].as_deref(), Some("/dev/sdb"));
+        assert_eq!(disks[2], disks[0]);
+        assert_ne!(disks[1], disks[0]);
         let gone = Volume {
             root: PathBuf::from("/media/gone"),
             ..volumes[0].clone()
         };
-        assert!(places.ejected_with(&gone).is_empty());
+        assert_eq!(disk(&gone), None);
     }
 
     #[test]

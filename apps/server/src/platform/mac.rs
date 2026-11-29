@@ -18,7 +18,7 @@ pub(crate) use super::fallback::run_service;
 pub(crate) use super::fallback::wait;
 #[cfg(feature = "media-session")]
 pub(crate) use super::mac_now_playing::{Controls as MediaControls, wait};
-pub(crate) use super::mac_volumes::{eject_volume, volumes, volumes_ejected_with, watch_volumes};
+pub(crate) use super::mac_volumes::{disk_of, eject_volume, volumes, watch_volumes};
 
 /// Now Playing is served from the main thread's run loop. The session's
 /// thread is left to end by itself when the server stops, as souvlaki may

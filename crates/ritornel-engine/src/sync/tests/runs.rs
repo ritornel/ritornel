@@ -599,30 +599,47 @@ fn a_folder_is_found_by_its_new_root_wherever_a_crash_left_it() {
 }
 
 #[test]
-fn an_eject_is_begun_before_it_is_asked_and_ends_with_its_receipt() {
+fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_came_to() {
     let at = rig();
-    let command = Command {
-        id: Id::from_bytes([1; 16]),
-        fingerprint: Fingerprint::of("devices.eject", b"1"),
+    let command = |n: u8| Command {
+        id: Id::from_bytes([n; 16]),
+        fingerprint: Fingerprint::of("devices.eject", &[n]),
     };
-    let ejecting = Ejecting {
-        command: command.id,
-        boot: run_id(9),
-        arrival: 3,
+    let of = |n: u8| at.servers.eject(&command(n)).unwrap();
+    let begin = |n: u8, arrival| {
+        at.servers
+            .begin_eject(command(n), "devices.eject", run_id(9), arrival)
+            .unwrap();
     };
-    let held = || at.servers.ejecting(at.target).unwrap();
-    at.servers.begin_eject(at.target, &ejecting).unwrap();
-    assert_eq!(held(), Some(ejecting.clone()));
-    at.servers.end_eject(at.target, None).unwrap();
-    assert_eq!(held(), None);
-    assert!(!at.servers.device_command_done(&command).unwrap());
-    at.servers.begin_eject(at.target, &ejecting).unwrap();
+    let begun = |arrival| {
+        Some(Eject::Begun {
+            boot: run_id(9),
+            arrival,
+        })
+    };
+    assert_eq!(of(1), None);
+    begin(1, 3);
+    assert_eq!(of(1), begun(3));
+    // One that was not ejected may be asked for again.
+    at.servers.end_eject(command(1), None).unwrap();
+    assert_eq!(of(1), None);
+    begin(1, 4);
+    begin(2, 4);
+    at.servers.end_eject(command(2), Some(Eject::Done)).unwrap();
+    assert_eq!((of(1), of(2)), (begun(4), Some(Eject::Done)));
+    begin(1, 5);
+    assert_eq!(of(1), begun(5));
     at.servers
-        .end_eject(at.target, Some((command, "devices.eject")))
+        .end_eject(command(1), Some(Eject::Refused))
         .unwrap();
-    assert_eq!(held(), None);
-    assert!(at.servers.device_command_done(&command).unwrap());
-    at.servers.begin_eject(at.target, &ejecting).unwrap();
-    at.servers.delete_sync_plan(at.target).unwrap();
-    assert_eq!(held(), None);
+    assert_eq!(of(1), Some(Eject::Refused));
+    // The same ID asks for the same.
+    let other = Command {
+        id: command(1).id,
+        fingerprint: Fingerprint::of("devices.eject", b"another"),
+    };
+    assert!(matches!(
+        at.servers.eject(&other),
+        Err(Error::CommandMismatch { .. })
+    ));
 }

@@ -103,45 +103,23 @@ fn stays_internal(info: &Value) -> bool {
     info.flag("Internal") == Some(true) && info.flag("RemovableMedia") != Some(true)
 }
 
-/// The mounts of every volume on the disk that the one at `mount` is on. An
-/// APFS container is a disk of its own in the list, kept on a partition of a
-/// disk.
-fn together(list: &Value, mount: &Path) -> Vec<PathBuf> {
-    let disk = |entry: &Value| {
-        let store = entry.array("APFSPhysicalStores").next();
-        let name = store.unwrap_or(entry).text("DeviceIdentifier")?.to_owned();
-        // `disk4s2` is a partition of `disk4`.
-        let number = name.strip_prefix("disk")?;
-        let whole = number.split('s').next()?;
-        Some(whole.to_owned())
-    };
-    let disks: Vec<(Option<String>, Vec<PathBuf>)> = list
-        .array("AllDisksAndPartitions")
-        .map(|entry| {
-            let mounts = parts(entry).filter_map(|part| part.text("MountPoint"));
-            (disk(entry), mounts.map(PathBuf::from).collect())
-        })
-        .collect();
-    let own = disks
-        .iter()
-        .find(|(_, mounts)| mounts.iter().any(|one| one == mount))
-        .and_then(|(disk, _)| disk.clone());
-    disks
-        .into_iter()
-        .filter(|(disk, _)| own.is_some() && *disk == own)
-        .flat_map(|(_, mounts)| mounts)
-        .collect()
+/// The disk that the volume at `mount` is on. An APFS container is a disk of
+/// its own in the list, kept on a partition of a disk.
+fn disk_at(list: &Value, mount: &Path) -> Option<String> {
+    let entry = list.array("AllDisksAndPartitions").find(|entry| {
+        parts(entry).any(|part| part.text("MountPoint").map(Path::new) == Some(mount))
+    })?;
+    let store = entry.array("APFSPhysicalStores").next().unwrap_or(entry);
+    // `disk4s2` is a partition of `disk4`.
+    let number = store.text("DeviceIdentifier")?.strip_prefix("disk")?;
+    Some(format!("disk{}", number.split('s').next()?))
 }
 
-/// Every volume on the disk one is on: they are ejected together.
-pub(crate) fn volumes_ejected_with(volume: &Volume) -> Vec<Volume> {
-    let together = plist("/usr/sbin/diskutil", &["list", "-plist"])
-        .map(|list| together(&list, &volume.root))
-        .unwrap_or_default();
-    volumes()
-        .into_iter()
-        .filter(|one| together.contains(&one.root))
-        .collect()
+/// What tells the disk a volume is on from every other.
+pub(crate) fn disk_of(volume: &Volume) -> io::Result<String> {
+    plist("/usr/sbin/diskutil", &["list", "-plist"])
+        .and_then(|list| disk_at(&list, &volume.root))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
 /// A volume as `diskutil info` describes it, if it can be taken away.
@@ -296,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_volumes_of_one_disk_are_ejected_together() {
+    fn the_volumes_of_one_disk_are_told_by_it() {
         let list = read(
             "<dict><key>AllDisksAndPartitions</key><array>
                <dict><key>DeviceIdentifier</key><string>disk4</string>
@@ -316,14 +294,11 @@ mod tests {
                  <key>MountPoint</key><string>/Volumes/OTHER</string></dict>
              </array></dict>",
         );
-        let both = ["/Volumes/ONE", "/Volumes/TWO"].map(PathBuf::from);
-        assert_eq!(together(&list, Path::new("/Volumes/ONE")), both);
-        assert_eq!(together(&list, Path::new("/Volumes/TWO")), both);
-        assert_eq!(
-            together(&list, Path::new("/Volumes/OTHER")),
-            [PathBuf::from("/Volumes/OTHER")]
-        );
-        assert!(together(&list, Path::new("/Volumes/GONE")).is_empty());
+        let disk = |mount: &str| disk_at(&list, Path::new(mount));
+        assert_eq!(disk("/Volumes/ONE").as_deref(), Some("disk4"));
+        assert_eq!(disk("/Volumes/TWO").as_deref(), Some("disk4"));
+        assert_eq!(disk("/Volumes/OTHER").as_deref(), Some("disk41"));
+        assert_eq!(disk("/Volumes/GONE"), None);
     }
 
     #[test]
