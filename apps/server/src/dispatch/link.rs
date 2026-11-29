@@ -188,6 +188,7 @@ pub(super) fn classify_on_satellite(method: &str) -> Option<Route> {
         | "devices.get"
         | "devices.formats"
         | "devices.actions"
+        | "devices.music"
         | "devices.unmanaged"
         | "devices.plays"
         | "devices.set"

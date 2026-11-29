@@ -1318,6 +1318,7 @@ impl Core {
             methods::DevicesGet::NAME => run::<methods::DevicesGet>(params, no_devices),
             methods::DevicesFormats::NAME => run::<methods::DevicesFormats>(params, no_devices),
             methods::DevicesActions::NAME => run::<methods::DevicesActions>(params, no_devices),
+            methods::DevicesMusic::NAME => run::<methods::DevicesMusic>(params, no_devices),
             methods::DevicesUnmanaged::NAME => run::<methods::DevicesUnmanaged>(params, no_devices),
             methods::DevicesPlays::NAME => run::<methods::DevicesPlays>(params, no_devices),
             methods::DevicesSet::NAME => run::<methods::DevicesSet>(params, no_devices),
@@ -3153,6 +3154,10 @@ mod tests {
         for (method, params) in [
             ("devices.list", json!({})),
             ("devices.get", json!({ "deviceId": device })),
+            (
+                "devices.music",
+                json!({ "deviceId": device, "offset": 0, "limit": 50 }),
+            ),
             (
                 "devices.set",
                 json!({ "idempotencyKey": key, "deviceId": device, "coverPx": null }),

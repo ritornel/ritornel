@@ -196,6 +196,7 @@ export const METHODS = {
   "devices.get": { kind: "query", needs: ["library:read"], linkOnly: false },
   "devices.formats": { kind: "query", needs: ["library:read"], linkOnly: false },
   "devices.actions": { kind: "query", needs: ["library:read"], linkOnly: false },
+  "devices.music": { kind: "query", needs: ["library:read"], linkOnly: false },
   "devices.unmanaged": { kind: "query", needs: ["library:read"], linkOnly: false },
   "devices.plays": { kind: "query", needs: ["library:read"], linkOnly: false },
   "devices.set": { kind: "command", needs: ["library:write"], linkOnly: false },
@@ -328,6 +329,7 @@ export type MethodMap = {
   "devices.get": { params: SyncDeviceParams; result: SyncDeviceDetail };
   "devices.formats": { params: SyncDeviceParams; result: SyncDeviceFormats };
   "devices.actions": { params: SyncDeviceActionsParams; result: SyncDeviceActions };
+  "devices.music": { params: SyncDeviceMusicParams; result: SyncDeviceMusic };
   "devices.unmanaged": { params: SyncDevicePageParams; result: SyncDeviceUnmanaged };
   "devices.plays": { params: SyncDevicePageParams; result: SyncDevicePlays };
   "devices.set": { params: SetSyncDeviceParams; result: SyncDeviceChanged };
@@ -9010,6 +9012,16 @@ export type SyncDeviceActionsParams = {
    */
   state?: SyncDeviceActionState,
   /**
+   * Leave out actions whose state is `done`. Combines with `state` by
+   * intersection (`state: "done"` with `excludeDone: true` yields no rows).
+   * Applied to track actions before grouping, so finished groups drop out
+   * and partially finished groups report their remaining tracks, bytes, and
+   * state. Because `total` and offsets move as a run progresses, a window
+   * read earlier no longer lines up with a later one: re-read the visible
+   * window when `actions` changes.
+   */
+  excludeDone?: boolean,
+  /**
    * Only actions for this source.
    */
   sourceId?: string,
@@ -9136,7 +9148,7 @@ export type SyncDeviceCapabilities = {
 /**
  * What of a device changed.
  */
-export type SyncDeviceChange = "state" | "settings" | "plan" | "actions" | "plays";
+export type SyncDeviceChange = "state" | "settings" | "plan" | "actions" | "music" | "plays";
 
 /**
  * The result of a command that changes a device: the receipt, and the
@@ -9252,6 +9264,13 @@ export type SyncDeviceConnection = {
    * Since when it has been attached, or away.
    */
   sinceMs?: number,
+  /**
+   * When it was ejected, where that is how it went away. Left out while
+   * attached, and when it disconnected without being ejected. Persists
+   * across hub restarts until the device is attached again; `sinceMs` may
+   * be absent or later after a restart.
+   */
+  ejectedAtMs?: number,
   /**
    * How it is connected, where known.
    */
@@ -9610,7 +9629,7 @@ export type SyncDeviceFormats = {
 };
 
 /**
- * What the rows of `devices.actions` are grouped by.
+ * What the rows of `devices.actions` and `devices.music` are grouped by.
  */
 export type SyncDeviceGroupBy = "album" | "artist" | "track" | "source";
 
@@ -9711,6 +9730,27 @@ export type SyncDeviceLastSync = {
    * How.
    */
   outcome: SyncDeviceOutcome,
+  /**
+   * How many actions are done.
+   */
+  actionsDone: number,
+  /**
+   * How many actions there are (`actionsDone + actionsFailed` may be less
+   * when actions were skipped or left in doubt).
+   */
+  actionsTotal: number,
+  /**
+   * How many actions failed.
+   */
+  actionsFailed: number,
+  /**
+   * How many bytes were written.
+   */
+  bytesDone: number,
+  /**
+   * How many bytes there were to write.
+   */
+  bytesTotal: number,
 };
 
 /**
@@ -9737,6 +9777,161 @@ export type SyncDeviceLossy = "as_is";
  * How a device is connected, where that changes what it is good for.
  */
 export type SyncDeviceMode = "rockbox_usb" | "disk_mode";
+
+/**
+ * The result of `devices.music`.
+ */
+export type SyncDeviceMusic = {
+  /**
+   * The device's revision when this page was read. A mismatch with another
+   * page or `devices.get` means state moved; re-read on the next `music`
+   * event rather than retrying in a loop until equal.
+   */
+  deviceRevision: number,
+  /**
+   * How many rows there are.
+   */
+  total: number,
+  /**
+   * The index of the first row in `rows`.
+   */
+  offset: number,
+  /**
+   * The rows, in order.
+   */
+  rows: Array<SyncDeviceMusicRow>,
+};
+
+/**
+ * One group of `devices.music`.
+ */
+export type SyncDeviceMusicGroupRow = {
+  /**
+   * The group: the same for as long as what it names is.
+   */
+  groupId: string,
+  /**
+   * The group it is in.
+   */
+  parentId?: string,
+  /**
+   * The title.
+   */
+  title: string | null,
+  /**
+   * The artist.
+   */
+  artist: string | null,
+  /**
+   * The cover.
+   */
+  artId?: string,
+  /**
+   * How many tracks on the device are in it.
+   */
+  tracks: number,
+  /**
+   * How many the album has, for a group that is one.
+   */
+  albumTracks?: number,
+  /**
+   * Its bytes on the device.
+   */
+  bytes: number,
+  /**
+   * What is still to be done to this group, pending adds for tracks of the
+   * same group included, where anything is pending.
+   */
+  pending?: SyncDevicePendingChange,
+};
+
+/**
+ * The params of `devices.music`.
+ */
+export type SyncDeviceMusicParams = {
+  /**
+   * The device.
+   */
+  deviceId: string,
+  /**
+   * What the rows are grouped by. Left out, each row is a track. With
+   * `source`, each track is placed in the first current source that claims
+   * it, or in a group of its own when no current source does.
+   */
+  groupBy?: SyncDeviceGroupBy,
+  /**
+   * The group whose track rows are read. Left out, the outermost rows are.
+   * Expanding a group always returns its tracks.
+   */
+  parentId?: string,
+  /**
+   * The index of the first row.
+   */
+  offset: number,
+  /**
+   * How many rows, at most 500.
+   */
+  limit: number,
+};
+
+/**
+ * One row of `devices.music`.
+ */
+export type SyncDeviceMusicRow = { "row": "group" } & SyncDeviceMusicGroupRow | { "row": "track" } & SyncDeviceMusicTrackRow;
+
+/**
+ * One track of `devices.music`: a track Ritornel wrote that is on the device.
+ *
+ * There is at most one row per canonical appearance (`appearanceId`). If two
+ * files are of one appearance, their bytes are summed and the newest
+ * `writtenAtMs` is reported.
+ */
+export type SyncDeviceMusicTrackRow = {
+  /**
+   * The canonical appearance (unique across rows of a device).
+   */
+  appearanceId: string,
+  /**
+   * The group it is in.
+   */
+  parentId?: string,
+  /**
+   * The title.
+   */
+  title: string | null,
+  /**
+   * The artist.
+   */
+  artist: string | null,
+  /**
+   * The album.
+   */
+  album?: string,
+  /**
+   * The cover.
+   */
+  artId?: string,
+  /**
+   * The disc number.
+   */
+  discNumber?: number,
+  /**
+   * The track number.
+   */
+  trackNumber?: number,
+  /**
+   * Its bytes on the device.
+   */
+  bytes: number,
+  /**
+   * When it was last written to the device.
+   */
+  writtenAtMs: number,
+  /**
+   * What is still to be done to this track, where anything is pending.
+   */
+  pending?: SyncDevicePendingChange,
+};
 
 /**
  * Why a play read from a device is not sent.
@@ -9787,6 +9982,33 @@ export type SyncDeviceParams = {
 };
 
 /**
+ * What is still to be done to a row of `devices.music` by the run under way,
+ * or by the current plan when no run is under way (never an ended run).
+ *
+ * Counts actions of kind `add`, `replace` or `remove`; during a run under way,
+ * counts only those still in `waiting`, `preparing`, `copying` or `verifying`.
+ * Conflicts, blocked actions, cut tracks, and run actions that are `done`,
+ * `failed`, `in_doubt` or `skipped` are excluded. On a group row, pending
+ * `add` actions for tracks belonging to the same group that are not yet on
+ * the device are included, so `tracks` may count tracks not yet in the
+ * group's `tracks` total.
+ */
+export type SyncDevicePendingChange = {
+  /**
+   * What it does, where every pending action in the row does the same.
+   */
+  kind?: SyncDeviceActionKind,
+  /**
+   * Why, where every pending action in the row is for the same reason.
+   */
+  reason?: SyncDeviceActionReason,
+  /**
+   * How many tracks have a pending action.
+   */
+  tracks: number,
+};
+
+/**
  * What the next sync would do.
  */
 export type SyncDevicePlan = {
@@ -9807,6 +10029,11 @@ export type SyncDevicePlan = {
    * Its figures with replaces for tags or a picture alone left out.
    */
   figuresSkippingRetags: SyncDeviceFigures,
+  /**
+   * What all sources want together before any space cut and after
+   * `leave_out` exclusions, each album and track counted once.
+   */
+  wanted: SyncDeviceAmount,
   /**
    * Whether all of it fits.
    */
@@ -10076,9 +10303,14 @@ export type SyncDeviceRun = {
    */
   actionsDone: number,
   /**
-   * How many there are.
+   * How many actions there are (`actionsDone + actionsFailed` may be less
+   * while actions remain or when actions were skipped or left in doubt).
    */
   actionsTotal: number,
+  /**
+   * How many actions failed.
+   */
+  actionsFailed: number,
   /**
    * How many bytes are written.
    */

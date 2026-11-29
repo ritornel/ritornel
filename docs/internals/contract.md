@@ -155,7 +155,7 @@ Sessions opt into server-pushed notifications via `events.subscribe` and `events
 | `playback` | Full `PlaybackState` snapshot | Player | Replace playback state (keep `revision >=` current). |
 | `progress` | `entryId`, `positionMs`, `playing` | Player | Anchor position and extrapolate locally between ~1 s ticks. |
 | `queue` | `queueRevision` | Player | Re-read visible queue windows. |
-| `devices` | `deviceId`, `deviceRevision`, `changed`, and the run under way | `deviceId` | Read `devices.get` again, and the visible rows of `devices.actions` when `actions` changed. |
+| `devices` | `deviceId`, `deviceRevision`, `changed`, and the run under way | `deviceId` | Read `devices.get` again, the visible rows of `devices.actions` when `actions` changed, and the visible rows of `devices.music` when `music` changed. |
 
 For `playback`, `progress` and `queue`, `events.subscribe` and `events.unsubscribe` accept a `player` ID from `players.list`. The reply echoes the requested player and lists the topics held for that player. Without a target the reply lists the local session topics. Remote player subscriptions coexist with local topics. A satellite restores its clients' remote subscriptions when their hub connections return, and drops them when the client disconnects. Delivered player events carry `player` only for another server's player.
 
@@ -172,7 +172,7 @@ Every mutating call (`MethodKind::Command`) carries a client-generated UUID `ide
 
 ## Devices
 
-Portable players and folders the library is synced to have one capability, `devices`, one topic, `devices`, and twelve calls, with wire types in `sync_device.rs` named `SyncDevice…`, since `DeviceKind` names what a listen was played on. Reads need `library:read` and commands `library:write`; `devices.addFolder` takes a path on the server called and needs `folders:manage` as well, so a satellite refuses it rather than forwarding it. A satellite forwards the other eleven calls and the topic to its hub.
+Portable players and folders the library is synced to have one capability, `devices`, one topic, `devices`, and thirteen calls, with wire types in `sync_device.rs` named `SyncDevice…`, since `DeviceKind` names what a listen was played on. Reads need `library:read` and commands `library:write`; `devices.addFolder` takes a path on the server called and needs `folders:manage` as well, so a satellite refuses it rather than forwarding it. A satellite forwards the other twelve calls and the topic to its hub.
 
 - **Two revisions:** `deviceRevision` moves with anything said of a device, a run's progress included. `planRevision` moves only when a plan's inputs do (the library, the settings, the inventory), and a call naming one that is no longer the plan is refused as `plan_stale`.
 - **A source is a saved list query:** `list` (albums or songs) and a `Query` as `list.open` takes it, with a `limit` of rows beside it, since a query has none of its own.
@@ -180,9 +180,11 @@ Portable players and folders the library is synced to have one capability, `devi
 - **Beginning again:** `adopt` in `devices.sync` begins a new epoch of a device's storage, in which everything on it is a file Ritornel did not write. It is how a new device is set up, and the way out for one whose marker is gone or whose record the library is behind (`record_behind`); its settings and sources stay.
 - **A choice is on what was shown:** a conflict carries the device file's `signature`, and `devices.resolve` names it, so a choice reaches that file and no other.
 - **Words, not text:** attention reasons, probe notes and error codes are words the client has text for. A picture's key is a word path, and a client draws the default for one it does not know.
+- **On-device music:** `devices.music` pages the tracks Ritornel wrote that are on the device (one row per canonical appearance, flat or grouped by album, artist, or current claiming source; expanding a group always returns its tracks), stamped with `deviceRevision`, with optional `pending` summaries of remaining `add`/`replace`/`remove` actions from the run under way or current plan. `devices.actions` accepts `excludeDone` to omit completed actions before grouping during a run.
+- **Clean ejects:** `connection.ejectedAtMs` records when a removable device was cleanly ejected and persists across hub restarts until the device attaches again; it is omitted while attached and when a device disconnects without being ejected.
 - **Clearing a setting:** in `devices.set` a field left out is kept and a field that is `null` is cleared.
 
-The `devices` event names the device, its revision, the kinds of change (`state`, `settings`, `plan`, `actions`, `plays`) and, during a run, the run whole. Events are coalesced by device.
+The `devices` event names the device, its revision, the kinds of change (`state`, `settings`, `plan`, `actions`, `music`, `plays`) and, during a run, the run whole. Events are coalesced by device.
 
 ## Media
 
@@ -255,7 +257,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.track`, `history.stream`, `history.rebuild`, `history.zones`, `history.setZones`, `history.export`, `ratings.set` |
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
 | Imports | `imports.stage`, `imports.dryRun`, `imports.apply`, `imports.undo`, `imports.get`, `imports.list` |
-| Devices | `devices.list`, `devices.get`, `devices.formats`, `devices.actions`, `devices.unmanaged`, `devices.plays`, `devices.set`, `devices.addFolder`, `devices.resolve`, `devices.sync`, `devices.eject`, `devices.forget` |
+| Devices | `devices.list`, `devices.get`, `devices.formats`, `devices.actions`, `devices.music`, `devices.unmanaged`, `devices.plays`, `devices.set`, `devices.addFolder`, `devices.resolve`, `devices.sync`, `devices.eject`, `devices.forget` |
 | Inspection | `inspect.db`, `inspect.table`, `inspect.entity`, `inspect.play`, `inspect.conflicts`, `inspect.runtime`, `library.revisions` |
 
 ## Decisions

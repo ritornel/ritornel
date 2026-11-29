@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::transcode::Target;
 use crate::{Format, Id, Job, ListKind, Query, Receipt};
 
-/// The most rows one `devices.actions`, `devices.plays` or
+/// The most rows one `devices.actions`, `devices.music`, `devices.plays` or
 /// `devices.unmanaged` answers.
 pub const MAX_SYNC_DEVICE_ROWS: u64 = 500;
 
@@ -136,6 +136,13 @@ pub struct SyncDeviceConnection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub since_ms: Option<i64>,
+    /// When it was ejected, where that is how it went away. Left out while
+    /// attached, and when it disconnected without being ejected. Persists
+    /// across hub restarts until the device is attached again; `sinceMs` may
+    /// be absent or later after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub ejected_at_ms: Option<i64>,
     /// How it is connected, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -229,6 +236,17 @@ pub struct SyncDeviceLastSync {
     pub at: i64,
     /// How.
     pub outcome: SyncDeviceOutcome,
+    /// How many actions are done.
+    pub actions_done: u64,
+    /// How many actions there are (`actionsDone + actionsFailed` may be less
+    /// when actions were skipped or left in doubt).
+    pub actions_total: u64,
+    /// How many actions failed.
+    pub actions_failed: u64,
+    /// How many bytes were written.
+    pub bytes_done: u64,
+    /// How many bytes there were to write.
+    pub bytes_total: u64,
 }
 
 /// One device, as the list has it.
@@ -743,6 +761,9 @@ pub struct SyncDevicePlan {
     pub figures: SyncDeviceFigures,
     /// Its figures with replaces for tags or a picture alone left out.
     pub figures_skipping_retags: SyncDeviceFigures,
+    /// What all sources want together before any space cut and after
+    /// `leave_out` exclusions, each album and track counted once.
+    pub wanted: SyncDeviceAmount,
     /// Whether all of it fits.
     pub fits: bool,
     /// What does not.
@@ -837,8 +858,11 @@ pub struct SyncDeviceRun {
     pub outcome: Option<SyncDeviceOutcome>,
     /// How many actions are done.
     pub actions_done: u64,
-    /// How many there are.
+    /// How many actions there are (`actionsDone + actionsFailed` may be less
+    /// while actions remain or when actions were skipped or left in doubt).
     pub actions_total: u64,
+    /// How many actions failed.
+    pub actions_failed: u64,
     /// How many bytes are written.
     pub bytes_done: u64,
     /// How many there are to write.
@@ -1264,7 +1288,7 @@ pub enum SyncDeviceRow {
     Track(Box<SyncDeviceTrackRow>),
 }
 
-/// What the rows of `devices.actions` are grouped by.
+/// What the rows of `devices.actions` and `devices.music` are grouped by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -1305,6 +1329,16 @@ pub struct SyncDeviceActionsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub state: Option<SyncDeviceActionState>,
+    /// Leave out actions whose state is `done`. Combines with `state` by
+    /// intersection (`state: "done"` with `excludeDone: true` yields no rows).
+    /// Applied to track actions before grouping, so finished groups drop out
+    /// and partially finished groups report their remaining tracks, bytes, and
+    /// state. Because `total` and offsets move as a run progresses, a window
+    /// read earlier no longer lines up with a later one: re-read the visible
+    /// window when `actions` changes.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub exclude_done: bool,
     /// Only actions for this source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1334,6 +1368,165 @@ pub struct SyncDeviceActions {
     pub offset: u64,
     /// The rows, in order.
     pub rows: Vec<SyncDeviceRow>,
+}
+
+// ---------------------------------------------------------- devices.music
+
+/// What is still to be done to a row of `devices.music` by the run under way,
+/// or by the current plan when no run is under way (never an ended run).
+///
+/// Counts actions of kind `add`, `replace` or `remove`; during a run under way,
+/// counts only those still in `waiting`, `preparing`, `copying` or `verifying`.
+/// Conflicts, blocked actions, cut tracks, and run actions that are `done`,
+/// `failed`, `in_doubt` or `skipped` are excluded. On a group row, pending
+/// `add` actions for tracks belonging to the same group that are not yet on
+/// the device are included, so `tracks` may count tracks not yet in the
+/// group's `tracks` total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDevicePendingChange {
+    /// What it does, where every pending action in the row does the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub kind: Option<SyncDeviceActionKind>,
+    /// Why, where every pending action in the row is for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<SyncDeviceActionReason>,
+    /// How many tracks have a pending action.
+    pub tracks: u64,
+}
+
+/// One track of `devices.music`: a track Ritornel wrote that is on the device.
+///
+/// There is at most one row per canonical appearance (`appearanceId`). If two
+/// files are of one appearance, their bytes are summed and the newest
+/// `writtenAtMs` is reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceMusicTrackRow {
+    /// The canonical appearance (unique across rows of a device).
+    pub appearance_id: Id,
+    /// The group it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub parent_id: Option<String>,
+    /// The title.
+    pub title: Option<String>,
+    /// The artist.
+    pub artist: Option<String>,
+    /// The album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub album: Option<String>,
+    /// The cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub art_id: Option<Id>,
+    /// The disc number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub disc_number: Option<u32>,
+    /// The track number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub track_number: Option<u32>,
+    /// Its bytes on the device.
+    pub bytes: u64,
+    /// When it was last written to the device.
+    pub written_at_ms: i64,
+    /// What is still to be done to this track, where anything is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pending: Option<SyncDevicePendingChange>,
+}
+
+/// One group of `devices.music`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceMusicGroupRow {
+    /// The group: the same for as long as what it names is.
+    pub group_id: String,
+    /// The group it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub parent_id: Option<String>,
+    /// The title.
+    pub title: Option<String>,
+    /// The artist.
+    pub artist: Option<String>,
+    /// The cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub art_id: Option<Id>,
+    /// How many tracks on the device are in it.
+    pub tracks: u64,
+    /// How many the album has, for a group that is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub album_tracks: Option<u64>,
+    /// Its bytes on the device.
+    pub bytes: u64,
+    /// What is still to be done to this group, pending adds for tracks of the
+    /// same group included, where anything is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pending: Option<SyncDevicePendingChange>,
+}
+
+/// One row of `devices.music`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "row", rename_all = "snake_case")]
+pub enum SyncDeviceMusicRow {
+    /// A group of tracks.
+    Group(SyncDeviceMusicGroupRow),
+    /// A track.
+    Track(Box<SyncDeviceMusicTrackRow>),
+}
+
+/// The params of `devices.music`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceMusicParams {
+    /// The device.
+    pub device_id: Id,
+    /// What the rows are grouped by. Left out, each row is a track. With
+    /// `source`, each track is placed in the first current source that claims
+    /// it, or in a group of its own when no current source does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub group_by: Option<SyncDeviceGroupBy>,
+    /// The group whose track rows are read. Left out, the outermost rows are.
+    /// Expanding a group always returns its tracks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub parent_id: Option<String>,
+    /// The index of the first row.
+    pub offset: u64,
+    /// How many rows, at most 500.
+    pub limit: u64,
+}
+
+/// The result of `devices.music`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceMusic {
+    /// The device's revision when this page was read. A mismatch with another
+    /// page or `devices.get` means state moved; re-read on the next `music`
+    /// event rather than retrying in a loop until equal.
+    pub device_revision: u64,
+    /// How many rows there are.
+    pub total: u64,
+    /// The index of the first row in `rows`.
+    pub offset: u64,
+    /// The rows, in order.
+    pub rows: Vec<SyncDeviceMusicRow>,
 }
 
 // -------------------------------------- devices.unmanaged, devices.plays
@@ -1656,6 +1849,8 @@ pub enum SyncDeviceChange {
     Plan,
     /// The rows of `devices.actions`.
     Actions,
+    /// The rows of `devices.music`, or what is pending on them.
+    Music,
     /// The plays read from it.
     Plays,
 }
@@ -1742,6 +1937,118 @@ mod tests {
         assert_eq!(
             serde_json::to_value(delivery).unwrap(),
             json!({ "state": "not_sent", "why": "clock_unchecked" })
+        );
+    }
+
+    #[test]
+    fn devices_music_and_v11_fields_round_trip() {
+        let key = "0190d5a4-1c2b-7000-8000-000000000001";
+        let id: Id = key.parse().unwrap();
+
+        let ejected_wire = json!({ "attached": false, "ejectedAtMs": 1_700_000_000_000_i64 });
+        let connection: SyncDeviceConnection =
+            serde_json::from_value(ejected_wire.clone()).unwrap();
+        assert_eq!(connection.ejected_at_ms, Some(1_700_000_000_000));
+        assert_eq!(serde_json::to_value(&connection).unwrap(), ejected_wire);
+
+        let attached_wire = json!({ "attached": true });
+        let attached: SyncDeviceConnection = serde_json::from_value(attached_wire.clone()).unwrap();
+        assert_eq!(attached.ejected_at_ms, None);
+        assert_eq!(serde_json::to_value(&attached).unwrap(), attached_wire);
+
+        let last_wire = json!({
+            "at": 1_700_000_000_000_i64,
+            "outcome": "failed_in_part",
+            "actionsDone": 10,
+            "actionsTotal": 12,
+            "actionsFailed": 2,
+            "bytesDone": 50_000_000,
+            "bytesTotal": 60_000_000,
+        });
+        let last: SyncDeviceLastSync = serde_json::from_value(last_wire.clone()).unwrap();
+        assert_eq!(last.actions_failed, 2);
+        assert_eq!(last.bytes_total, 60_000_000);
+        assert_eq!(serde_json::to_value(last).unwrap(), last_wire);
+
+        let actions_default: SyncDeviceActionsParams = serde_json::from_value(json!({
+            "deviceId": key,
+            "runId": key,
+            "offset": 0,
+            "limit": 100,
+        }))
+        .unwrap();
+        assert!(!actions_default.exclude_done);
+
+        let actions_wire = json!({
+            "deviceId": key,
+            "runId": key,
+            "excludeDone": true,
+            "offset": 0,
+            "limit": 100,
+        });
+        let actions: SyncDeviceActionsParams =
+            serde_json::from_value(actions_wire.clone()).unwrap();
+        assert!(actions.exclude_done);
+        assert_eq!(serde_json::to_value(&actions).unwrap(), actions_wire);
+
+        let music_params_wire = json!({
+            "deviceId": key,
+            "groupBy": "album",
+            "offset": 0,
+            "limit": 50,
+        });
+        let music_params: SyncDeviceMusicParams =
+            serde_json::from_value(music_params_wire.clone()).unwrap();
+        assert_eq!(music_params.group_by, Some(SyncDeviceGroupBy::Album));
+        assert_eq!(
+            serde_json::to_value(&music_params).unwrap(),
+            music_params_wire
+        );
+
+        let page = SyncDeviceMusic {
+            device_revision: 7,
+            total: 2,
+            offset: 0,
+            rows: vec![
+                SyncDeviceMusicRow::Group(SyncDeviceMusicGroupRow {
+                    group_id: format!("album:{key}"),
+                    parent_id: None,
+                    title: Some("Sample Album".to_owned()),
+                    artist: Some("Sample Artist".to_owned()),
+                    art_id: None,
+                    tracks: 8,
+                    album_tracks: Some(10),
+                    bytes: 120_000_000,
+                    pending: Some(SyncDevicePendingChange {
+                        kind: Some(SyncDeviceActionKind::Add),
+                        reason: Some(SyncDeviceActionReason::Source),
+                        tracks: 2,
+                    }),
+                }),
+                SyncDeviceMusicRow::Track(Box::new(SyncDeviceMusicTrackRow {
+                    appearance_id: id,
+                    parent_id: Some(format!("album:{key}")),
+                    title: Some("Sample Track".to_owned()),
+                    artist: Some("Sample Artist".to_owned()),
+                    album: Some("Sample Album".to_owned()),
+                    art_id: None,
+                    disc_number: Some(1),
+                    track_number: Some(3),
+                    bytes: 15_000_000,
+                    written_at_ms: 1_700_000_000_000,
+                    pending: None,
+                })),
+            ],
+        };
+        let page_wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(page_wire["deviceRevision"], json!(7));
+        assert_eq!(page_wire["rows"][0]["row"], json!("group"));
+        assert_eq!(page_wire["rows"][0]["pending"]["kind"], json!("add"));
+        assert_eq!(page_wire["rows"][1]["row"], json!("track"));
+        assert!(page_wire["rows"][1].get("pending").is_none());
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceMusic>(page_wire).unwrap(),
+            page
         );
     }
 }

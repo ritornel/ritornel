@@ -802,6 +802,12 @@ methods! {
     DevicesActions: "devices.actions", Query, needs: [LibraryRead],
     SyncDeviceActionsParams => SyncDeviceActions;
 
+    /// `devices.music`: a page of the tracks Ritornel wrote that are on a
+    /// device, flat or grouped, with what is still to be done to each by the
+    /// run under way, or by the plan when none is.
+    DevicesMusic: "devices.music", Query, needs: [LibraryRead],
+    SyncDeviceMusicParams => SyncDeviceMusic;
+
     /// `devices.unmanaged`: a page of the files in the music root that
     /// Ritornel did not write.
     DevicesUnmanaged: "devices.unmanaged", Query, needs: [LibraryRead],
@@ -982,6 +988,7 @@ mod tests {
                 "devices.get",
                 "devices.formats",
                 "devices.actions",
+                "devices.music",
                 "devices.unmanaged",
                 "devices.plays",
                 "devices.set",
