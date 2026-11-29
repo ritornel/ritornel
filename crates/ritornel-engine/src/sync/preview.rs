@@ -1,0 +1,447 @@
+//! The preview of a target's next sync, in `server.db`: made again whenever
+//! it is wanted, and the record of nothing. Only a choice made on one of its
+//! conflicts outlives it, until a run has carried that out.
+
+use std::collections::HashMap;
+
+use ritornel_contract::{
+    Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceBasis,
+    SyncDeviceChoice, SyncDeviceHow,
+};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::plan::{Action, Choice, Plan, signature_text};
+use super::records::{SyncLabel, of_word, word};
+use super::store::sql_bytes;
+use crate::{Command, Error, Id, ServerStore};
+
+/// One row of a plan or of a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRow {
+    /// The action.
+    pub id: Id,
+    /// What it does.
+    pub kind: Kind,
+    /// Why.
+    pub reason: Reason,
+    /// The source that wants it.
+    pub source: Option<Id>,
+    /// The track.
+    pub appearance: Option<Id>,
+    /// The record it is on.
+    pub album: Option<Id>,
+    /// Where its file is, or goes, on the device.
+    pub path: Option<String>,
+    /// Its bytes.
+    pub bytes: u64,
+    /// Whether those are known.
+    pub exact: bool,
+    /// Where it is, as a run keeps it. `None` in a plan.
+    pub state: Option<String>,
+    /// Why it was not done: a word, and what the system said.
+    pub error: Option<(String, Option<String>)>,
+    /// Whether its run has ended.
+    pub ended: bool,
+    /// Its place.
+    pub ordinal: u64,
+    /// What its row shows.
+    pub detail: RowDetail,
+}
+
+/// What a row shows besides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RowDetail {
+    /// The title.
+    pub title: Option<String>,
+    /// The artist.
+    pub artist: Option<String>,
+    /// The album.
+    pub album: Option<String>,
+    /// The album's artist.
+    pub album_artist: Option<String>,
+    /// How many tracks the album has.
+    pub album_tracks: Option<u64>,
+    /// The cover.
+    pub art: Option<Id>,
+    /// The master's format.
+    pub from: Option<Format>,
+    /// The file's.
+    pub to: Option<Format>,
+    /// How it is made.
+    pub how: Option<SyncDeviceHow>,
+    /// What conflicts.
+    pub conflict: Option<RowConflict>,
+}
+
+/// Both sides of a conflict, as its row shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowConflict {
+    /// The library's file, where it has one to write.
+    pub library_bytes: Option<u64>,
+    /// The device's.
+    pub device_bytes: u64,
+    /// When the device says it was changed.
+    pub device_ms: Option<i64>,
+    /// What the device's is told by. Empty where it was not read.
+    pub signature: String,
+    /// The choice made.
+    pub choice: Option<SyncDeviceChoice>,
+}
+
+impl PlanRow {
+    /// The row of a plan's action, with what its track is shown by.
+    pub fn of(action: &Action, label: Option<&SyncLabel>) -> Self {
+        let label = label.cloned().unwrap_or_default();
+        Self {
+            id: action.id,
+            kind: action.kind,
+            reason: action.reason,
+            source: action.source,
+            appearance: action.appearance_id,
+            album: action.album,
+            path: action.path.clone(),
+            bytes: action.size.bytes,
+            exact: action.size.exact,
+            state: None,
+            error: None,
+            ended: false,
+            ordinal: 0,
+            detail: RowDetail {
+                title: label.title,
+                artist: label.artist,
+                album: label.album,
+                album_artist: label.album_artist,
+                album_tracks: label.album_tracks,
+                art: label.art,
+                from: action.file.as_ref().map(|file| file.from.clone()),
+                to: action.file.as_ref().map(|file| file.to.clone()),
+                how: action.file.as_ref().map(|file| file.how),
+                conflict: action.conflict.as_ref().map(|conflict| RowConflict {
+                    library_bytes: conflict.library_bytes,
+                    device_bytes: conflict.device_bytes,
+                    device_ms: conflict.device_ms,
+                    signature: conflict
+                        .signature
+                        .as_ref()
+                        .map(signature_text)
+                        .unwrap_or_default(),
+                    choice: conflict.choice,
+                }),
+            },
+        }
+    }
+
+    /// The rows of a plan, in its order.
+    pub fn all(plan: &Plan, labels: &HashMap<i64, SyncLabel>) -> Vec<Self> {
+        plan.actions
+            .iter()
+            .map(|action| {
+                let label = action.appearance.and_then(|track| labels.get(&track));
+                Self::of(action, label)
+            })
+            .collect()
+    }
+}
+
+/// What a group of rows that share a name is told by, short and the same for
+/// the same name.
+pub fn group_key(name: &str) -> String {
+    let hash = blake3::hash(name.as_bytes()).to_hex();
+    hash.get(..16).unwrap_or_default().to_owned()
+}
+
+/// A preview to keep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanPreview {
+    /// What tells this plan from one that does anything else.
+    pub fingerprint: [u8; 32],
+    /// The library's revision it is of.
+    pub library_revision: i64,
+    /// Whether it is from an inventory taken now.
+    pub basis: SyncDeviceBasis,
+    /// Whether all that is wanted fits.
+    pub fits: bool,
+    /// What is said of it.
+    pub summary_json: String,
+    /// Its actions, in order.
+    pub rows: Vec<PlanRow>,
+}
+
+/// A preview that was kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPlan {
+    /// It moves only when what the plan does moves.
+    pub revision: u64,
+    /// Whether it is from an inventory taken then.
+    pub basis: SyncDeviceBasis,
+    /// Whether all that is wanted fits.
+    pub fits: bool,
+    /// What is said of it.
+    pub summary_json: String,
+}
+
+/// A choice on a conflict, as it is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptChoice {
+    action: Id,
+    signature: String,
+    choice: SyncDeviceChoice,
+}
+
+fn choices_key(target: Id) -> String {
+    format!("sync.choices.{target}")
+}
+
+impl ServerStore {
+    /// Keeps the preview of a target's next sync in place of the one before,
+    /// and gives its revision: the one it had, if it does the same.
+    pub fn save_sync_plan(&self, target: Id, preview: PlanPreview) -> Result<u64, Error> {
+        self.transact(move |tx, now, _| {
+            let before: Option<(i64, [u8; 32])> = tx
+                .query_row(
+                    "SELECT plan_revision, inputs_hash FROM sync_plan WHERE target_pid = ?1",
+                    [target.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let revision = match before {
+                Some((revision, hash)) if hash == preview.fingerprint => revision,
+                Some((revision, _)) => revision + 1,
+                None => 1,
+            };
+            tx.execute(
+                "DELETE FROM sync_plan WHERE target_pid = ?1",
+                [target.as_bytes()],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_plan
+                   (target_pid, plan_revision, inputs_hash, library_revision, basis, fits,
+                    summary_json, made_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    target.as_bytes(),
+                    revision,
+                    preview.fingerprint,
+                    preview.library_revision,
+                    word(&preview.basis)?,
+                    preview.fits,
+                    preview.summary_json,
+                    now,
+                ],
+            )?;
+            let plan = tx.last_insert_rowid();
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO sync_plan_action
+                   (plan_id, action_pid, ordinal, kind, reason, source_pid, appearance_pid,
+                    album_pid, object_key, bytes, exact, detail_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for (ordinal, row) in preview.rows.iter().enumerate() {
+                insert.execute(params![
+                    plan,
+                    row.id.as_bytes(),
+                    sql_bytes(ordinal as u64),
+                    word(&row.kind)?,
+                    word(&row.reason)?,
+                    row.source.as_ref().map(Id::as_bytes),
+                    row.appearance.as_ref().map(Id::as_bytes),
+                    row.album.as_ref().map(Id::as_bytes),
+                    row.path,
+                    sql_bytes(row.bytes),
+                    row.exact,
+                    serde_json::to_string(&row.detail)?,
+                ])?;
+            }
+            Ok(u64::try_from(revision).unwrap_or(0))
+        })
+    }
+
+    /// The preview of a target's next sync, where one was made.
+    pub fn sync_plan(&self, target: Id) -> Result<Option<StoredPlan>, Error> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT plan_revision, basis, fits, summary_json FROM sync_plan
+                 WHERE target_pid = ?1",
+                [target.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(revision, basis, fits, summary_json)| {
+                Ok(StoredPlan {
+                    revision: u64::try_from(revision).unwrap_or(0),
+                    basis: of_word(basis)?,
+                    fits,
+                    summary_json,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    /// The actions of the preview at `revision`, in order: `None` where that
+    /// is no longer the preview.
+    pub fn sync_plan_rows(&self, target: Id, revision: u64) -> Result<Option<Vec<PlanRow>>, Error> {
+        self.read(|db| {
+            // One statement, so that what it reads is of one preview.
+            let mut statement = db.prepare_cached(
+                "SELECT a.action_pid, a.kind, a.reason, a.source_pid, a.appearance_pid,
+                        a.album_pid, a.object_key, a.bytes, a.exact, a.detail_json, a.ordinal
+                 FROM sync_plan p LEFT JOIN sync_plan_action a ON a.plan_id = p.id
+                 WHERE p.target_pid = ?1 AND p.plan_revision = ?2 ORDER BY a.ordinal",
+            )?;
+            let mut rows = statement.query((target.as_bytes(), sql_bytes(revision)))?;
+            let (mut found, mut there) = (Vec::new(), false);
+            while let Some(row) = rows.next()? {
+                there = true;
+                let Some(id) = row.get::<_, Option<[u8; 16]>>(0)? else {
+                    continue;
+                };
+                let of = |at: usize| -> Result<Option<Id>, Error> {
+                    Ok(row.get::<_, Option<[u8; 16]>>(at)?.map(Id::from_bytes))
+                };
+                found.push(PlanRow {
+                    id: Id::from_bytes(id),
+                    kind: of_word(row.get(1)?)?,
+                    reason: of_word(row.get(2)?)?,
+                    source: of(3)?,
+                    appearance: of(4)?,
+                    album: of(5)?,
+                    path: row.get(6)?,
+                    bytes: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    exact: row.get(8)?,
+                    state: None,
+                    error: None,
+                    ended: false,
+                    ordinal: u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
+                    detail: serde_json::from_str(&row.get::<_, String>(9)?)?,
+                });
+            }
+            Ok(there.then_some(found))
+        })
+    }
+
+    /// Forgets a target's preview and every choice on it.
+    pub fn delete_sync_plan(&self, target: Id) -> Result<(), Error> {
+        self.transact(move |tx, _, _| {
+            tx.execute(
+                "DELETE FROM sync_plan WHERE target_pid = ?1",
+                [target.as_bytes()],
+            )?;
+            tx.execute(
+                "DELETE FROM server_setting WHERE key = ?1",
+                [choices_key(target)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The choices made on a target's conflicts.
+    pub fn sync_choices(&self, target: Id) -> Result<Vec<Choice>, Error> {
+        self.read(|db| {
+            Ok(held_choices(db, target)?
+                .into_iter()
+                .map(|one| Choice {
+                    action: one.action,
+                    signature: one.signature,
+                    choice: one.choice,
+                })
+                .collect())
+        })
+    }
+
+    /// Carries out the command that makes choices on a target's conflicts,
+    /// once. A later choice on a conflict takes the place of one before.
+    pub fn choose_sync(
+        &self,
+        command: Command,
+        method: &'static str,
+        target: Id,
+        made: Vec<Choice>,
+    ) -> Result<(), Error> {
+        self.transact(move |tx, now, _| {
+            if crate::jobs::receipt(tx, &command)?.is_some() {
+                return Ok(());
+            }
+            let mut kept = held_choices(tx, target)?;
+            for choice in &made {
+                kept.retain(|one| one.action != choice.action);
+                kept.push(KeptChoice {
+                    action: choice.action,
+                    signature: choice.signature.clone(),
+                    choice: choice.choice,
+                });
+            }
+            put_choices(tx, target, &kept)?;
+            crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)
+        })
+    }
+
+    /// Lets go of the choices a run has carried out: those that destroy or
+    /// give up a file. One to skip stays for as long as its conflict does.
+    pub fn choices_carried_out(&self, target: Id) -> Result<(), Error> {
+        self.transact(move |tx, _, _| {
+            let mut kept = held_choices(tx, target)?;
+            let before = kept.len();
+            kept.retain(|one| one.choice == SyncDeviceChoice::Skip);
+            if kept.len() < before {
+                put_choices(tx, target, &kept)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether a command of this server's own was carried out before.
+    pub fn device_command_done(&self, command: &Command) -> Result<bool, Error> {
+        let command = *command;
+        self.read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
+    }
+
+    /// Records that a command that changed nothing here was carried out.
+    pub fn record_device_command(
+        &self,
+        command: Command,
+        method: &'static str,
+        target: Id,
+    ) -> Result<(), Error> {
+        self.transact(move |tx, now, _| {
+            if crate::jobs::receipt(tx, &command)?.is_some() {
+                return Ok(());
+            }
+            crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)
+        })
+    }
+}
+
+fn held_choices(db: &rusqlite::Connection, target: Id) -> Result<Vec<KeptChoice>, Error> {
+    let kept: Option<String> = db
+        .query_row(
+            "SELECT value_json FROM server_setting WHERE key = ?1",
+            [choices_key(target)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match kept {
+        Some(kept) => serde_json::from_str(&kept)?,
+        None => Vec::new(),
+    })
+}
+
+fn put_choices(db: &rusqlite::Connection, target: Id, kept: &[KeptChoice]) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+        params![choices_key(target), serde_json::to_string(kept)?],
+    )?;
+    Ok(())
+}

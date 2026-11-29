@@ -96,6 +96,8 @@ pub struct Server {
     scrobbler: crate::lastfm::Scrobbler,
     /// The thread that watches the hub's folders.
     watcher: crate::watch::Watcher,
+    /// The threads that tend the players and folders synced from here.
+    synced: crate::devices::Tending,
     /// What follows a satellite's hub and tells its clients when the hub
     /// is away, or back.
     hub: Task,
@@ -394,6 +396,10 @@ impl Server {
                  any other client over plain HTTP, which anyone on the same network can read"
             );
         }
+        // Before any job is claimed: a run of a device that an earlier run of
+        // the server left open is closed first.
+        let synced = crate::devices::Tending::start(Arc::clone(&core), run.devices, boot_id)
+            .map_err(Error::Runtime)?;
         let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
         let playback = playback::Workers::start(Arc::clone(&core), run.playback, boot_id)
             .map_err(Error::Runtime)?;
@@ -421,6 +427,7 @@ impl Server {
             playback,
             scrobbler,
             watcher,
+            synced,
             hub,
             devices,
             awake,
@@ -642,6 +649,12 @@ impl Server {
         // making. A job it leaves is taken up again by the next run.
         let worker = self.worker;
         tokio::task::spawn_blocking(move || worker.stop())
+            .await
+            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
+        // A read or a sync of a device ends after the block it is writing,
+        // and no job begins another.
+        let synced = self.synced;
+        tokio::task::spawn_blocking(move || synced.stop())
             .await
             .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
         // The scrobbler ends after the batch it is sending.

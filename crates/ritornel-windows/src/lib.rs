@@ -20,6 +20,8 @@
 //! - `window`: a hidden window, for a process that has none: it hears a
 //!   polite stop (`taskkill /PID`) and the end of the session, and is what
 //!   the system's media controls are tied to.
+//! - `volume`: the drives that can be taken away, what each says of itself,
+//!   and ejecting one.
 //! - `media`, with the `media` feature: the system's media transport
 //!   controls, tied to such a window.
 
@@ -43,6 +45,7 @@ pub mod lock;
 #[cfg(feature = "media")]
 pub mod media;
 pub mod name;
+pub mod volume;
 pub mod window;
 
 /// A path as Win32 takes it: UTF-16, ending in a NUL.

@@ -33,8 +33,9 @@ use crate::transcode::{
 };
 use crate::{Error, Id, LibraryStore, ServerStore, WriteRequest};
 
-/// What a write of a sync's records is called.
-const METHOD: &str = "devices.record";
+/// What a write of a sync's records is called. It changes nothing the library
+/// shows.
+pub const SYNC_METHOD: &str = "devices.record";
 
 /// A source's query, as it is stored: what its list is of, its order, and its
 /// filter with the version it was written in.
@@ -287,21 +288,21 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
 }
 
 /// What a track shows, which its file is named and tagged with.
-struct Shown {
+pub(super) struct Shown {
     id: Id,
-    album: Option<Id>,
-    title: Option<String>,
-    artist: Option<String>,
-    album_title: Option<String>,
-    album_artist: Option<String>,
+    pub(super) album: Option<Id>,
+    pub(super) title: Option<String>,
+    pub(super) artist: Option<String>,
+    pub(super) album_title: Option<String>,
+    pub(super) album_artist: Option<String>,
     disc: Option<u32>,
     several_discs: bool,
     track: Option<u32>,
     year: Option<u16>,
-    art: Option<(Id, blake3::Hash)>,
+    pub(super) art: Option<(Id, blake3::Hash)>,
 }
 
-fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Error> {
+pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Error> {
     let mut statement = connection.prepare(
         "SELECT ta.id, ta.public_id, rel.public_id, coalesce(ta.display_title, rec.display_title),
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
@@ -474,7 +475,22 @@ fn baselines(connection: &Connection, target: i64) -> Result<Vec<Baseline>, Erro
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn epoch(connection: &Connection, target: i64) -> Result<Option<(i64, u64, Token)>, Error> {
+/// The paths of a target that a run found to hold something else than was
+/// recorded, and that nothing has settled since.
+fn doubted(connection: &Connection, target: i64) -> Result<BTreeSet<String>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT coalesce(so.object_key, a.object_key) FROM sync_action a
+         LEFT JOIN sync_object so ON so.id = a.object_id
+         WHERE a.target_id = ?1 AND a.state = 'conflict' AND a.object_key IS NOT NULL",
+    )?;
+    let paths = statement.query_map([target], |row| row.get(0))?;
+    Ok(paths.collect::<Result<_, _>>()?)
+}
+
+pub(super) fn epoch(
+    connection: &Connection,
+    target: i64,
+) -> Result<Option<(i64, u64, Token)>, Error> {
     Ok(connection
         .query_row(
             "SELECT id, number, root_pid FROM sync_target_epoch
@@ -491,7 +507,7 @@ fn epoch(connection: &Connection, target: i64) -> Result<Option<(i64, u64, Token
         .optional()?)
 }
 
-fn target_row(connection: &Connection, target: Id) -> Result<i64, Error> {
+pub(super) fn target_row(connection: &Connection, target: Id) -> Result<i64, Error> {
     connection
         .query_row(
             "SELECT id FROM sync_target WHERE public_id = ?1",
@@ -670,6 +686,20 @@ impl LibraryStore {
         plays: &[&str],
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
+        self.sync_inputs_in(target, server, roots, plays, None, known)
+    }
+
+    /// As [`sync_inputs`](Self::sync_inputs), in another format than the
+    /// target's own where one is given.
+    pub fn sync_inputs_in(
+        &self,
+        target: Id,
+        server: Id,
+        roots: &HashMap<String, PathBuf>,
+        plays: &[&str],
+        format: Option<SyncDeviceFormat>,
+        known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
+    ) -> Result<SyncInputs, ListError> {
         // A figure that came later would change the tags of every file sent.
         if self.replay_gain_unread()? > 0 {
             return Err(ListError::Engine(Error::Invalid(
@@ -684,7 +714,7 @@ impl LibraryStore {
         })?;
         let Read {
             revision,
-            settings,
+            mut settings,
             epoch,
             units,
             baselines,
@@ -692,6 +722,9 @@ impl LibraryStore {
             copies,
             shown,
         } = read?;
+        if let Some(format) = format {
+            settings.format = format;
+        }
         let policy = Policy::of(&settings.format, plays)
             .map_err(|bad| ListError::Invalid(bad.to_string()))?;
         let mut estimates = Estimates {
@@ -944,7 +977,7 @@ impl LibraryStore {
         self.read(move |connection| {
             let row = target_row(connection, target)?;
             let mut paths = BTreeSet::new();
-            for action in issued(connection, row)? {
+            for action in issued(connection, row, None)? {
                 paths.insert(action.path.clone());
                 paths.extend(action.old_path);
             }
@@ -968,7 +1001,7 @@ impl LibraryStore {
         let written = self.write(request(), move |write| {
             let row = target_row(write.connection(), target)?;
             let mut settled = SettledRun::default();
-            for action in issued(write.connection(), row)? {
+            for action in issued(write.connection(), row, None)? {
                 let at = |path: &Option<String>| -> Result<Option<Expected>, Error> {
                     match path {
                         None => Ok(None),
@@ -994,6 +1027,16 @@ impl LibraryStore {
             done,
             not_done,
             conflicts,
+        })
+    }
+
+    /// What was recorded as written to a target, and the paths an earlier run
+    /// found to hold something else: what a read of its device asks for and
+    /// signs.
+    pub fn sync_recorded(&self, target: Id) -> Result<(Vec<Baseline>, BTreeSet<String>), Error> {
+        self.read_snapshot(move |connection| {
+            let row = target_row(connection, target)?;
+            Ok((baselines(connection, row)?, doubted(connection, row)?))
         })
     }
 
@@ -1025,12 +1068,17 @@ pub struct SettledRun {
     pub conflicts: u64,
 }
 
-fn request() -> WriteRequest {
+pub(super) fn request() -> WriteRequest {
     WriteRequest {
-        method: METHOD,
+        method: SYNC_METHOD,
         command: None,
         client: None,
     }
+}
+
+/// A count or a length as SQLite holds it.
+pub(super) fn sql_bytes(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
 /// Ends the record of a file on a device at `at_ms`, or when it began if that
@@ -1056,9 +1104,10 @@ fn end(
         .query_row((object, target), |row| row.get(0))?)
 }
 
-/// An action in doubt, as it was frozen.
-struct InDoubt {
-    row: i64,
+/// An action that was issued, as it was frozen.
+pub(super) struct InDoubt {
+    pub(super) row: i64,
+    pub(super) ordinal: i64,
     run: i64,
     target: i64,
     epoch: Option<i64>,
@@ -1074,15 +1123,22 @@ struct InDoubt {
     issued: Issued,
 }
 
-fn issued(connection: &Connection, target: i64) -> Result<Vec<InDoubt>, Error> {
+/// The issued actions of a target: of its runs that have ended, or of the
+/// one given.
+pub(super) fn issued(
+    connection: &Connection,
+    target: i64,
+    run: Option<i64>,
+) -> Result<Vec<InDoubt>, Error> {
     let mut statement = connection.prepare(
         "SELECT a.id, a.run_id, r.epoch_id, e.id IS NOT NULL AND e.ended_at_ms IS NULL, a.kind,
                 a.appearance_id, a.object_id, a.object_key, so.object_key, a.projection_key,
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
-                a.source_revision_id
+                a.source_revision_id, a.ordinal
          FROM sync_action a
-         JOIN sync_run r ON r.id = a.run_id AND r.ended_at_ms IS NOT NULL
+         JOIN sync_run r ON r.id = a.run_id
+          AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
          LEFT JOIN sync_target_epoch e ON e.id = r.epoch_id
          LEFT JOIN sync_object so ON so.id = a.object_id
          WHERE a.target_id = ?1 AND a.state = 'issued' ORDER BY a.id",
@@ -1094,7 +1150,7 @@ fn issued(connection: &Connection, target: i64) -> Result<Vec<InDoubt>, Error> {
             .zip(sampled)
             .map(|(bytes, sampled)| signature(bytes, sampled)))
     };
-    let rows = statement.query_map([target], |row| {
+    let rows = statement.query_map((target, run), |row| {
         let kind: String = row.get(4)?;
         let path: String = row.get(7)?;
         let old_path: Option<String> = row.get(8)?;
@@ -1107,6 +1163,7 @@ fn issued(connection: &Connection, target: i64) -> Result<Vec<InDoubt>, Error> {
         };
         Ok(InDoubt {
             row: row.get(0)?,
+            ordinal: row.get(18)?,
             run: row.get(1)?,
             target,
             epoch: row.get(2)?,
@@ -1136,7 +1193,7 @@ fn issued(connection: &Connection, target: i64) -> Result<Vec<InDoubt>, Error> {
 }
 
 impl InDoubt {
-    fn record(
+    pub(super) fn record(
         &self,
         write: &Write<'_>,
         settled: Settled,
@@ -1268,21 +1325,13 @@ fn read_inputs(
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
         })?;
-    let mut statement = connection.prepare(
-        "SELECT coalesce(so.object_key, a.object_key) FROM sync_action a
-         LEFT JOIN sync_object so ON so.id = a.object_id
-         WHERE a.target_id = ?1 AND a.state = 'conflict' AND a.object_key IS NOT NULL",
-    )?;
-    let doubted = statement
-        .query_map([row], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
     Ok(Read {
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
         units: claim(&rules(connection, row, now_ms)?),
         baselines: baselines(connection, row)?,
-        doubted,
+        doubted: doubted(connection, row)?,
         copies: copies(connection, server)?,
         shown: shown(connection)?,
     })

@@ -58,6 +58,7 @@ mod backup;
 mod calls;
 mod churn;
 mod corrections;
+mod devices;
 mod export;
 mod external;
 mod handoff;
@@ -85,6 +86,7 @@ pub(crate) use transcode::Transcodes;
 pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
+pub(crate) use devices::track_row;
 pub(crate) use external::{Slot, follow_devices};
 use lists::Fanout;
 pub(crate) use lists::NoCover;
@@ -154,6 +156,8 @@ impl Stores {
 #[derive(Debug)]
 pub(crate) struct Core {
     devices: tokio::sync::watch::Sender<crate::external::discovery::Devices>,
+    /// The players and folders the library is synced to.
+    synced: crate::devices::Devices,
     discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
     pub(crate) stream_tokens: crate::external::StreamTokens,
@@ -329,7 +333,8 @@ impl Core {
         entropy: Arc<dyn Entropy>,
         bounds: Bounds,
     ) -> Result<Self, Error> {
-        let fanout = Arc::new(Fanout::default());
+        let synced = crate::devices::Devices::default();
+        let fanout = Arc::new(Fanout::telling(synced.lines()));
         if let Some(library) = stores
             .library
             .read()
@@ -372,6 +377,7 @@ impl Core {
         })?;
         Ok(Self {
             fanout,
+            synced,
             devices: tokio::sync::watch::channel(Default::default()).0,
             discovery_config: Default::default(),
             discovery: Default::default(),
@@ -440,6 +446,26 @@ impl Core {
 
     pub(crate) fn server_id(&self) -> Id {
         self.server_id
+    }
+
+    /// The players and folders the library is synced to.
+    pub(crate) fn synced(&self) -> &crate::devices::Devices {
+        &self.synced
+    }
+
+    /// A new ID.
+    pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
+        ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
+    }
+
+    /// A new ID, for a device to compare.
+    pub(crate) fn new_token(&self) -> Result<ritornel_device::Token, ritornel_engine::Error> {
+        Ok(ritornel_device::Token(*self.new_id()?.as_bytes()))
+    }
+
+    /// The runtime the server runs on.
+    pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime.clone()
     }
 
     /// This server's public key, as 64 hex digits.
@@ -717,6 +743,7 @@ impl Core {
         // fallback, including before the first connection after startup.
         if matches!(this.role, ServerRole::Hub | ServerRole::Satellite) {
             capabilities.push(capability::PLAYERS.to_owned());
+            capabilities.push(capability::DEVICES.to_owned());
         }
         if self.has_player() {
             capabilities.push(capability::PLAYBACK.to_owned());
@@ -1289,6 +1316,7 @@ impl Core {
             LibraryCreate::NAME => run::<LibraryCreate>(params, |params| {
                 let created = self.create_library(stores, session, &params);
                 self.wake_watch();
+                self.look_at_devices();
                 created
             }),
             SourcesList::NAME => {
@@ -1312,21 +1340,9 @@ impl Core {
                     || Ok("{}".into()),
                 )
             }),
-            // No device is reached by this build, and the descriptor says so
-            // by leaving the capability out.
-            methods::DevicesList::NAME => run::<methods::DevicesList>(params, no_devices),
-            methods::DevicesGet::NAME => run::<methods::DevicesGet>(params, no_devices),
-            methods::DevicesFormats::NAME => run::<methods::DevicesFormats>(params, no_devices),
-            methods::DevicesActions::NAME => run::<methods::DevicesActions>(params, no_devices),
-            methods::DevicesMusic::NAME => run::<methods::DevicesMusic>(params, no_devices),
-            methods::DevicesUnmanaged::NAME => run::<methods::DevicesUnmanaged>(params, no_devices),
-            methods::DevicesPlays::NAME => run::<methods::DevicesPlays>(params, no_devices),
-            methods::DevicesSet::NAME => run::<methods::DevicesSet>(params, no_devices),
-            methods::DevicesAddFolder::NAME => run::<methods::DevicesAddFolder>(params, no_devices),
-            methods::DevicesResolve::NAME => run::<methods::DevicesResolve>(params, no_devices),
-            methods::DevicesSync::NAME => run::<methods::DevicesSync>(params, no_devices),
-            methods::DevicesEject::NAME => run::<methods::DevicesEject>(params, no_devices),
-            methods::DevicesForget::NAME => run::<methods::DevicesForget>(params, no_devices),
+            name if name.starts_with("devices.") => {
+                self.devices_call(stores, session, name, params)
+            }
             ScanStart::NAME => run::<ScanStart>(params, |params| {
                 self.scan_start(stores, session, &params, show_paths)
             }),
@@ -1964,14 +1980,6 @@ fn run<M: Method>(
             format!("the result of {} could not be written: {error}", M::NAME),
         )
     })
-}
-
-/// The answer to every `devices.*` call of a server that syncs no devices.
-fn no_devices<P, R>(_: P) -> Result<R, RpcError> {
-    Err(
-        RpcError::new(ErrorCode::Unsupported, "this server syncs no devices")
-            .with_detail("reason", "no_devices"),
-    )
 }
 
 fn read_params<M: Method>(params: Option<Value>) -> Result<M::Params, RpcError> {

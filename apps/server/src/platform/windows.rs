@@ -33,6 +33,79 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+/// Every drive that can be taken away and holds a volume.
+pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+    use ritornel_windows::volume;
+    volume::letters_of(volume::letters())
+        .filter_map(|letter| {
+            let drive = volume::describe(letter)?;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            Some(ritornel_device::Volume {
+                identity: ritornel_device::VolumeIdentity {
+                    serial: drive.serial,
+                    bytes: disk_space(&root).map(|(_, total)| total),
+                    partition: drive.volume,
+                },
+                root,
+                filesystem: drive.filesystem,
+                removable: true,
+                usb: drive.usb.map(|(vendor, product)| ritornel_device::Usb {
+                    vendor,
+                    product,
+                    ..ritornel_device::Usb::default()
+                }),
+            })
+        })
+        .collect()
+}
+
+/// Dismounts a drive and ejects it.
+pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
+    let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let letter = volume
+        .root
+        .to_str()
+        .and_then(|root| root.chars().next())
+        .ok_or_else(gone)?;
+    // Another card may be in it now.
+    let now = ritornel_windows::volume::describe(letter).ok_or_else(gone)?;
+    if now.serial != volume.identity.serial {
+        return Err(gone());
+    }
+    ritornel_windows::volume::eject(letter)
+}
+
+/// Calls `wake` when a drive's letter comes or goes. Windows tells only a
+/// window of it, so the letters are looked at, which costs next to nothing.
+pub(crate) fn watch_volumes(wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("ritornel-drives".to_owned())
+        .spawn(move || {
+            let mut held = ritornel_windows::volume::letters();
+            while !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = ritornel_windows::volume::letters();
+                if now != held {
+                    held = now;
+                    wake();
+                }
+            }
+        })
+        .ok()?;
+    Some(Box::new(Stop(stop)))
+}
+
 /// The host name Windows answers to by multicast DNS, which it does for its
 /// own name since Windows 10.
 pub(crate) fn mdns_host() -> Option<String> {

@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError, Weak};
 use std::time::Instant;
 
 use ritornel_contract::methods::{
-    ArtistsImportPictures, CorrectionsLookup, HistoryRebuild, LibrarySetSettings, Method,
+    self, ArtistsImportPictures, CorrectionsLookup, HistoryRebuild, LibrarySetSettings, Method,
     RatingsSet, SourcesAdd,
 };
 use ritornel_contract::{
@@ -39,9 +39,19 @@ pub(crate) enum NoCover {
 #[derive(Debug, Default)]
 pub(crate) struct Fanout {
     sessions: std::sync::Mutex<std::collections::HashMap<u64, Weak<Session>>>,
+    /// What works out again what a sync of each device would do.
+    devices: Arc<crate::devices::Lines>,
 }
 
 impl Fanout {
+    /// One that tells `devices` as well.
+    pub(super) fn telling(devices: Arc<crate::devices::Lines>) -> Self {
+        Self {
+            devices,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn add(&self, session: &Arc<Session>) {
         self.lock().insert(session.id(), Arc::downgrade(session));
     }
@@ -78,6 +88,7 @@ impl Fanout {
         if changed.is_empty() {
             return;
         }
+        self.devices.library_changed();
         // Plays and ratings show only on songs, portraits only on artists.
         // A view that says when is chosen or ordered by one of the first two.
         let only = match changed.as_slice() {
@@ -133,6 +144,11 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         ritornel_engine::FACTS_METHOD,
         LibrarySetSettings::NAME,
         CorrectionsLookup::NAME,
+        // What is synced to a device is no part of the library shown.
+        ritornel_engine::sync::SYNC_METHOD,
+        methods::DevicesSet::NAME,
+        methods::DevicesAddFolder::NAME,
+        methods::DevicesForget::NAME,
     ];
     if evidence.contains(&method) {
         Vec::new()

@@ -734,6 +734,7 @@ impl Drop for Process {
 impl Process {
     fn start(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
+            .env("RITORNEL_TEST_NO_VOLUMES", "1")
             .arg("serve")
             .arg("--data-dir")
             .arg(data_dir)

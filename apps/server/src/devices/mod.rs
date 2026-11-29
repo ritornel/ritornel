@@ -1,0 +1,760 @@
+//! The players and folders the library is synced to, on the hub they are
+//! attached to. See "Devices" in docs/internals/server.md.
+//!
+//! One thread ([`tend`]) follows what is attached, and each read and each run
+//! of a device has a thread of its own for as long as it takes. A device does
+//! one thing at a time ([`SyncDeviceActivity`]), which is claimed before the
+//! thread that does it begins: the claim is the lease, held by this boot in
+//! memory, and it is let go only once that thread has stopped writing.
+//!
+//! A session on a device is that thread's own and ends with what it does: a
+//! session holds the device's root open, and a volume held open cannot be
+//! ejected by the person whose it is.
+//!
+//! Locks are taken in one order: the databases, then a device's planning, then
+//! its state.
+
+mod attach;
+mod plan;
+mod read;
+mod run;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ritornel_contract::{
+    Event, Id, SyncDeviceActivity, SyncDeviceChange, SyncDeviceProblemReason, SyncDeviceRun,
+    SyncDeviceRunState, SyncDeviceStep, SyncDeviceStepName, SyncDeviceStepState,
+    SyncDeviceTrackRow, SyncDevicesEvent,
+};
+use ritornel_device::mounted::Eject;
+use ritornel_device::{DeviceDriver, DeviceSession, Token, Volume, VolumeIdentity};
+use ritornel_engine::{Error, SendingTo, ServerStore};
+use tracing::{error, warn};
+
+use crate::dispatch::Core;
+
+pub(crate) use plan::{MUSIC_ROOT, NoPlan, Summary, description, format_offers, replan};
+pub(crate) use read::ReadNow;
+pub(crate) use run::{JOB, RunParams, cancelled_unclaimed, run_of, start_job, start_run, stopping};
+
+/// The volumes of the machine a server runs on.
+pub trait VolumeHost: fmt::Debug + Send + Sync {
+    /// Every mounted volume that can be taken away.
+    fn volumes(&self) -> Vec<Volume>;
+
+    /// Ejects one, and returns once it is safe to unplug.
+    fn eject(&self, volume: &Volume) -> std::io::Result<()>;
+
+    /// Calls `wake` whenever a volume may have come or gone, until what it
+    /// returns is dropped. `None` where the system does not say: the volumes
+    /// are looked at every so often either way.
+    fn watch(&self, wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
+        let _ = wake;
+        None
+    }
+}
+
+/// This machine's own volumes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemVolumes;
+
+impl VolumeHost for SystemVolumes {
+    fn volumes(&self) -> Vec<Volume> {
+        crate::platform::volumes()
+    }
+
+    fn eject(&self, volume: &Volume) -> std::io::Result<()> {
+        crate::platform::eject_volume(volume)
+    }
+
+    fn watch(&self, wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
+        crate::platform::watch_volumes(wake)
+    }
+}
+
+/// Where in a run a test is told it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPoint {
+    /// Before the device is asked for an action, after it was written down.
+    BeforeAction(u64),
+    /// After it carried one out, before that is written down.
+    AfterAction(u64),
+    /// After the marker it is about to write was written down.
+    MarkerExpected,
+    /// After the marker was written, before the run is recorded as finished.
+    MarkerWritten,
+}
+
+/// What a test does at a [`RunPoint`]: `false` ends the run there as a crash
+/// would, with nothing more written.
+pub type RunHook = Arc<dyn Fn(RunPoint) -> bool + Send + Sync>;
+
+/// How a server reaches devices.
+#[derive(Clone, Default)]
+pub struct DevicesRun {
+    /// The machine's volumes. With none, as in most tests, only folders that
+    /// are always there are reached.
+    pub host: Option<Arc<dyn VolumeHost>>,
+    /// The families of players. With none, those this build has.
+    pub families: Option<Vec<Arc<dyn DeviceDriver>>>,
+    /// How long the library must have been still before what a sync would do
+    /// is worked out again. With none, two seconds.
+    pub quiet: Option<Duration>,
+    /// For the tests alone.
+    pub hook: Option<RunHook>,
+}
+
+impl fmt::Debug for DevicesRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DevicesRun")
+            .field("host", &self.host)
+            .field("quiet", &self.quiet)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long the library must have been still before a plan is made again.
+const QUIET: Duration = Duration::from_secs(2);
+/// The longest that waits while the library keeps changing.
+const LONGEST: Duration = Duration::from_secs(30);
+/// How often the volumes are looked at when nothing says they changed.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// The least time between two events of one device.
+const EVENT_EVERY: Duration = Duration::from_millis(250);
+
+/// A family ejects a volume as the host does.
+struct HostEject(Arc<dyn VolumeHost>);
+
+impl Eject for HostEject {
+    fn eject(&self, volume: &Volume) -> std::io::Result<()> {
+        // A folder's root is inside the volume that is ejected with it.
+        let whole = self
+            .0
+            .volumes()
+            .into_iter()
+            .find(|one| one.identity == volume.identity && volume.root.starts_with(&one.root));
+        self.0.eject(whole.as_ref().unwrap_or(volume))
+    }
+}
+
+/// Where a device is attached.
+#[derive(Clone)]
+pub(crate) struct Here {
+    pub(crate) volume: Volume,
+    pub(crate) driver: Arc<dyn DeviceDriver>,
+}
+
+/// A session on a device, for as long as it is read or synced.
+pub(crate) struct Open {
+    pub(crate) session: Box<dyn DeviceSession>,
+    pub(crate) id: Token,
+}
+
+/// A run under way, or asked for.
+#[derive(Debug, Clone)]
+pub(crate) struct Live {
+    pub(crate) run: Id,
+    pub(crate) job: Id,
+    pub(crate) adopt: bool,
+    pub(crate) step: Option<SyncDeviceStepName>,
+    pub(crate) stopping: bool,
+    /// Whether a test ended it as a crash would: nothing lets go of it.
+    pub(crate) crashed: bool,
+    pub(crate) actions_done: u64,
+    pub(crate) actions_total: u64,
+    pub(crate) bytes_done: u64,
+    pub(crate) bytes_total: u64,
+    /// The bytes of the object being written.
+    pub(crate) in_hand: u64,
+    pub(crate) rate: Option<u64>,
+    pub(crate) working: Vec<SyncDeviceTrackRow>,
+}
+
+impl Live {
+    pub(crate) fn new(run: Id, job: Id, adopt: bool) -> Self {
+        Self {
+            run,
+            job,
+            adopt,
+            step: None,
+            stopping: false,
+            crashed: false,
+            actions_done: 0,
+            actions_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            in_hand: 0,
+            rate: None,
+            working: Vec::new(),
+        }
+    }
+
+    /// The run as the contract has it.
+    pub(crate) fn wire(&self) -> SyncDeviceRun {
+        let bytes_done = self.bytes_done.saturating_add(self.in_hand);
+        SyncDeviceRun {
+            run_id: self.run,
+            job_id: self.job,
+            state: if self.stopping {
+                SyncDeviceRunState::Stopping
+            } else {
+                SyncDeviceRunState::Running
+            },
+            steps: steps(self.adopt, self.step, false),
+            outcome: None,
+            actions_done: self.actions_done,
+            actions_total: self.actions_total,
+            bytes_done,
+            bytes_total: self.bytes_total,
+            rate_bytes_per_sec: self.rate,
+            eta_ms: self.rate.filter(|rate| *rate > 0).map(|rate| {
+                self.bytes_total
+                    .saturating_sub(bytes_done)
+                    .saturating_mul(1000)
+                    / rate
+            }),
+            working: self.working.clone(),
+        }
+    }
+}
+
+/// The steps of a run at `at`, or of one that has ended.
+pub(crate) fn steps(
+    adopt: bool,
+    at: Option<SyncDeviceStepName>,
+    ended: bool,
+) -> Vec<SyncDeviceStep> {
+    use SyncDeviceStepName::{Adopt, Copy, Finish, Plan, Read};
+    let order = [Read, Plan, Adopt, Copy, Finish];
+    let place = |step| order.iter().position(|one| *one == step);
+    let now = at.and_then(place);
+    order
+        .into_iter()
+        .filter(|step| adopt || *step != Adopt)
+        .map(|step| SyncDeviceStep {
+            step,
+            state: match (ended, now, place(step)) {
+                (true, ..) => SyncDeviceStepState::Done,
+                (_, Some(now), Some(this)) if this < now => SyncDeviceStepState::Done,
+                (_, Some(now), Some(this)) if this == now => SyncDeviceStepState::Running,
+                _ => SyncDeviceStepState::ToCome,
+            },
+        })
+        .collect()
+}
+
+/// What is known of a device only while the server runs.
+#[derive(Default)]
+pub(crate) struct State {
+    /// Where it is, while it is attached.
+    pub(crate) here: Option<Here>,
+    /// Since when it has been attached, or away, where this run saw that.
+    pub(crate) since_ms: Option<i64>,
+    /// What keeps it from being reached.
+    pub(crate) problem: Option<SyncDeviceProblemReason>,
+    /// What is being done with it.
+    activity: Option<SyncDeviceActivity>,
+    /// What was last read of it since it was attached.
+    pub(crate) read: Option<Arc<ReadNow>>,
+    /// Why it could not be read or planned, as a word, and since when.
+    pub(crate) trouble: Option<(&'static str, i64)>,
+    /// The run under way, or asked for.
+    pub(crate) run: Option<Live>,
+    /// Whether this run has looked for it.
+    pub(crate) looked: bool,
+    /// Whether the library changed while something was being done with it.
+    pub(crate) stale: bool,
+    /// Counts what is said of it.
+    revision: u64,
+    changed: BTreeSet<SyncDeviceChange>,
+    sent: Option<Instant>,
+}
+
+impl State {
+    pub(crate) fn activity(&self) -> SyncDeviceActivity {
+        self.activity.unwrap_or(SyncDeviceActivity::Idle)
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// One device.
+pub(crate) struct Device {
+    pub(crate) id: Id,
+    state: Mutex<State>,
+    /// Held while what a sync of it would do is worked out and kept.
+    planning: Mutex<()>,
+}
+
+impl fmt::Debug for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Device")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing done under these can leave what they guard half changed.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Device {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// Claims it for `activity`, unless something is done with it already.
+    pub(crate) fn claim(&self, activity: SyncDeviceActivity) -> bool {
+        let mut state = self.state();
+        if state.activity.is_some() {
+            return false;
+        }
+        state.activity = Some(activity);
+        true
+    }
+
+    /// Turns a claim into one for another activity, or lets it go.
+    pub(crate) fn turn(&self, activity: Option<SyncDeviceActivity>) {
+        self.state().activity = activity;
+    }
+}
+
+/// What wakes the thread that tends devices.
+#[derive(Debug, Default)]
+pub(crate) struct Lines {
+    heard: Mutex<Heard>,
+    woken: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Heard {
+    look: bool,
+    /// When the library first and last changed since it was acted on.
+    library: Option<(Instant, Instant)>,
+    stop: bool,
+}
+
+impl Lines {
+    /// The volumes may have changed, or something asks to be looked at again.
+    pub(crate) fn look(&self) {
+        lock(&self.heard).look = true;
+        self.woken.notify_all();
+    }
+
+    /// The library changed.
+    pub(crate) fn library_changed(&self) {
+        let now = Instant::now();
+        let mut heard = lock(&self.heard);
+        heard.library = Some((heard.library.map_or(now, |(first, _)| first), now));
+        drop(heard);
+        self.woken.notify_all();
+    }
+
+    fn stop(&self) {
+        lock(&self.heard).stop = true;
+        self.woken.notify_all();
+    }
+
+    /// Waits for something to do: whether to look, and whether the library
+    /// has settled after a change. `None` once the server stops.
+    fn wait(&self, quiet: Duration, look_at: Instant) -> Option<(bool, bool)> {
+        let mut heard = lock(&self.heard);
+        loop {
+            if heard.stop {
+                return None;
+            }
+            let now = Instant::now();
+            let settles = heard
+                .library
+                .map(|(first, last)| (last + quiet).min(first + LONGEST));
+            let settled = settles.is_some_and(|at| at <= now);
+            let look = heard.look || look_at <= now;
+            if look || settled {
+                heard.look = false;
+                if settled {
+                    heard.library = None;
+                }
+                return Some((look, settled));
+            }
+            let until = settles.map_or(look_at, |at| at.min(look_at));
+            heard = self
+                .woken
+                .wait_timeout(heard, until.saturating_duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// What wakes the thread that sends events.
+#[derive(Debug, Default)]
+struct Outbox {
+    pending: Mutex<(BTreeSet<Id>, bool)>,
+    woken: Condvar,
+}
+
+/// The devices of a server.
+#[derive(Debug, Default)]
+pub(crate) struct Devices {
+    run: OnceLock<DevicesRun>,
+    /// What tells a job of this run of the server from one before it.
+    boot: OnceLock<Id>,
+    known: Mutex<BTreeMap<Id, Arc<Device>>>,
+    lines: Arc<Lines>,
+    outbox: Outbox,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    stopping: Arc<AtomicBool>,
+    /// The volumes of players that were forgotten while they were attached:
+    /// each is new again only once it has been away.
+    forgotten: Mutex<Vec<VolumeIdentity>>,
+    first_revision: OnceLock<u64>,
+}
+
+impl Devices {
+    /// What tells the thread that tends devices of a change to the library.
+    pub(crate) fn lines(&self) -> Arc<Lines> {
+        Arc::clone(&self.lines)
+    }
+
+    pub(crate) fn boot(&self) -> Option<Id> {
+        self.boot.get().copied()
+    }
+
+    pub(crate) fn run(&self) -> Option<&DevicesRun> {
+        self.run.get()
+    }
+
+    pub(crate) fn get(&self, id: Id) -> Option<Arc<Device>> {
+        lock(&self.known).get(&id).cloned()
+    }
+
+    /// The device, known from now on if it was not.
+    pub(crate) fn known(&self, id: Id) -> Arc<Device> {
+        let first = self.first_revision.get().copied().unwrap_or(1);
+        let mut known = lock(&self.known);
+        Arc::clone(known.entry(id).or_insert_with(|| {
+            Arc::new(Device {
+                id,
+                state: Mutex::new(State {
+                    revision: first,
+                    ..State::default()
+                }),
+                planning: Mutex::default(),
+            })
+        }))
+    }
+
+    pub(crate) fn all(&self) -> Vec<Arc<Device>> {
+        lock(&self.known).values().cloned().collect()
+    }
+
+    /// Lets go of a device that is forgotten: a `player` that is attached is
+    /// new again only once it has been away.
+    pub(crate) fn forget(&self, device: &Device, player: bool) {
+        let here = device.state().here.take();
+        if let Some(here) = here.filter(|_| player) {
+            lock(&self.forgotten).push(here.volume.identity);
+        }
+        lock(&self.known).remove(&device.id);
+    }
+
+    /// Says what changed of a device: its revision moves now, and the event
+    /// goes as soon as one may.
+    pub(crate) fn changed(&self, device: &Device, changes: &[SyncDeviceChange]) {
+        {
+            let mut state = device.state();
+            state.revision += 1;
+            state.changed.extend(changes.iter().copied());
+        }
+        lock(&self.outbox.pending).0.insert(device.id);
+        self.outbox.woken.notify_all();
+    }
+
+    /// Runs `work` on a thread that a stop waits for.
+    pub(crate) fn spawn(
+        &self,
+        name: &str,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        let mut threads = lock(&self.threads);
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(
+            std::thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(work)?,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn families(&self) -> Vec<Arc<dyn DeviceDriver>> {
+        match self.run().and_then(|run| run.families.clone()) {
+            Some(families) => families,
+            None => vec![Arc::new(ritornel_device_rockbox::RockboxDriver::new(
+                self.eject(),
+            ))],
+        }
+    }
+
+    fn eject(&self) -> Option<Arc<dyn Eject>> {
+        let host = self.run()?.host.clone()?;
+        Some(Arc::new(HostEject(host)))
+    }
+
+    /// The volumes there are now.
+    pub(crate) fn volumes(&self) -> Vec<Volume> {
+        self.run()
+            .and_then(|run| run.host.as_ref())
+            .map(|host| host.volumes())
+            .unwrap_or_default()
+    }
+}
+
+/// The threads that tend the devices of a running server.
+#[derive(Debug)]
+pub(crate) struct Tending {
+    core: Arc<Core>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Tending {
+    /// Starts them, for the run `boot`. Every run of a device an earlier run
+    /// of the server left open is closed first: no session holds it now.
+    pub(crate) fn start(core: Arc<Core>, run: DevicesRun, boot: Id) -> std::io::Result<Self> {
+        let devices = core.synced();
+        let _ = devices.boot.set(boot);
+        let _ = devices
+            .first_revision
+            .set(u64::try_from(core.now_ms()).unwrap_or(1));
+        let closed = core.with_library(|server, library| {
+            library.close_open_sync_runs(|job| {
+                // Asked to stop, whatever became of its job since.
+                matches!(server.job(job), Ok(Some(job)) if job.cancel_requested)
+            })
+        });
+        match closed {
+            Some(Ok(0)) | None => {}
+            Some(Ok(closed)) => {
+                tracing::info!(closed, "runs an earlier server left open are closed");
+            }
+            Some(Err(failed)) => {
+                error!(error = %failed, "runs an earlier server left open could not be closed");
+            }
+        }
+        let _ = devices.run.set(run);
+        let mut threads = Vec::new();
+        for (name, work) in [
+            ("ritornel-devices", tend as fn(&Arc<Core>)),
+            ("ritornel-device-events", send as fn(&Arc<Core>)),
+        ] {
+            let core = Arc::clone(&core);
+            threads.push(
+                std::thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn(move || work(&core))?,
+            );
+        }
+        Ok(Self { core, threads })
+    }
+
+    /// Tells every thread to end, and waits for each: a run stops after the
+    /// block it is writing, and is recorded as cut off.
+    pub(crate) fn stop(mut self) {
+        self.signal();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        loop {
+            let threads = std::mem::take(&mut *lock(&self.core.synced().threads));
+            if threads.is_empty() {
+                break;
+            }
+            for thread in threads {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn signal(&self) {
+        let devices = self.core.synced();
+        devices.stopping.store(true, Ordering::SeqCst);
+        devices.lines.stop();
+        lock(&devices.outbox.pending).1 = true;
+        devices.outbox.woken.notify_all();
+    }
+}
+
+impl Drop for Tending {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+/// Follows what is attached, and works out again what a sync of each device
+/// would do when the library changes.
+fn tend(core: &Arc<Core>) {
+    let devices = core.synced();
+    let lines = devices.lines();
+    let quiet = devices.run().and_then(|run| run.quiet).unwrap_or(QUIET);
+    let _watching = devices
+        .run()
+        .and_then(|run| run.host.clone())
+        .and_then(|host| {
+            let lines = Arc::clone(&lines);
+            host.watch(Box::new(move || lines.look()))
+        });
+    lines.look();
+    let mut look_at = Instant::now();
+    while let Some((look, settled)) = lines.wait(quiet, look_at) {
+        if look {
+            look_at = Instant::now() + LOOK_EVERY;
+            attach::look(core);
+        }
+        if settled {
+            plan::library_changed(core);
+        }
+    }
+}
+
+/// Sends each device's events, at most four a second.
+fn send(core: &Arc<Core>) {
+    let devices = core.synced();
+    let mut pending = lock(&devices.outbox.pending);
+    loop {
+        if pending.1 {
+            return;
+        }
+        let (mut due_next, mut events) = (None::<Instant>, Vec::new());
+        pending.0.retain(|id| {
+            let Some(device) = devices.get(*id) else {
+                return false;
+            };
+            let now = Instant::now();
+            let mut state = device.state();
+            let due = state.sent.map_or(now, |sent| sent + EVENT_EVERY);
+            if due > now {
+                due_next = Some(due_next.map_or(due, |next| next.min(due)));
+                return true;
+            }
+            state.sent = Some(now);
+            events.push(SyncDevicesEvent {
+                device_id: *id,
+                device_revision: state.revision,
+                changed: std::mem::take(&mut state.changed).into_iter().collect(),
+                run: state.run.as_ref().map(Live::wire),
+            });
+            false
+        });
+        if !events.is_empty() {
+            drop(pending);
+            for event in events {
+                core.publish(&Event::Devices(Box::new(event)));
+            }
+            pending = lock(&devices.outbox.pending);
+            continue;
+        }
+        pending = match due_next {
+            Some(due) => {
+                let wait = due.saturating_duration_since(Instant::now());
+                let waited = devices.outbox.woken.wait_timeout(pending, wait);
+                waited.unwrap_or_else(PoisonError::into_inner).0
+            }
+            None => devices
+                .outbox
+                .woken
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+    }
+}
+
+impl Core {
+    /// Looks at what is attached again.
+    pub(crate) fn look_at_devices(&self) {
+        self.synced().lines.look();
+    }
+
+    /// Lets a device go that something was done with. What the library
+    /// changed meanwhile is planned for now.
+    fn device_idle(&self, device: &Device) {
+        let stale = {
+            let mut state = device.state();
+            state.activity = None;
+            std::mem::take(&mut state.stale)
+        };
+        self.synced().changed(device, &[SyncDeviceChange::State]);
+        if stale {
+            self.synced().lines.library_changed();
+        }
+    }
+}
+
+/// The account plays are sent to, where its scrobbling is on.
+pub(crate) fn sending(server: &ServerStore) -> Result<Option<SendingTo>, Error> {
+    let session = server.service_session("lastfm")?;
+    Ok(session.and_then(|session| {
+        Some(SendingTo {
+            from_ms: session
+                .scrobble_from_ms
+                .filter(|_| !session.sign_in_again)?,
+            account: session.account,
+        })
+    }))
+}
+
+/// Says what went wrong with a device, where nothing else does.
+fn log_failed(device: Id, what: &str, failed: &dyn fmt::Display) {
+    warn!(device = %device, error = %failed, "{what}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_steps_of_a_run_are_done_in_order_and_only_a_first_one_adopts() {
+        use SyncDeviceStepName::{Adopt, Copy, Plan, Read};
+        use SyncDeviceStepState::{Done, Running, ToCome};
+        let states = |adopt, at, ended| -> Vec<_> {
+            steps(adopt, at, ended)
+                .into_iter()
+                .map(|step| (step.step, step.state))
+                .collect()
+        };
+        let first = states(true, Some(Copy), false);
+        assert_eq!(first.len(), 5);
+        assert_eq!(first[2], (Adopt, Done));
+        assert_eq!(first[3], (Copy, Running));
+        assert_eq!(first[4].1, ToCome);
+        let later = states(false, Some(Plan), false);
+        assert_eq!(later.len(), 4);
+        assert_eq!(later[0], (Read, Done));
+        assert!(states(false, None, true).iter().all(|(_, s)| *s == Done));
+    }
+
+    #[test]
+    fn a_library_that_keeps_changing_is_acted_on_once_it_is_still_or_after_a_while() {
+        let lines = Lines::default();
+        let far = Instant::now() + Duration::from_secs(600);
+        lines.library_changed();
+        assert_eq!(lines.wait(Duration::ZERO, far), Some((false, true)));
+        lines.look();
+        assert_eq!(
+            lines.wait(Duration::from_secs(600), far),
+            Some((true, false))
+        );
+        lines.stop();
+        assert_eq!(lines.wait(Duration::ZERO, far), None);
+    }
+}

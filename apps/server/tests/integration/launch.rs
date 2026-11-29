@@ -34,7 +34,10 @@ fn program() -> Program {
     program.args = ["--listen", "127.0.0.1:0", "--output", "null"]
         .map(OsString::from)
         .to_vec();
-    program.env = vec![("RITORNEL_TEST_NO_MEDIA_SESSION".into(), "1".into())];
+    program.env = vec![
+        ("RITORNEL_TEST_NO_MEDIA_SESSION".into(), "1".into()),
+        ("RITORNEL_TEST_NO_VOLUMES".into(), "1".into()),
+    ];
     program
 }
 
@@ -138,6 +141,7 @@ async fn a_server_started_by_hand_is_used_and_never_stopped() {
     let scratch = scratch();
     let data_dir = scratch.data_dir();
     let by_hand = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
+        .env("RITORNEL_TEST_NO_VOLUMES", "1")
         .arg("serve")
         .arg("--data-dir")
         .arg(&data_dir)

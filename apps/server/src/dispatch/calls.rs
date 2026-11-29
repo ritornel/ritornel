@@ -55,25 +55,30 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
     Job {
         job_id: job.public_id,
         kind: job.kind.clone(),
-        target: job.target.map(|id| {
-            if job.target_kind.as_deref() == Some("account") || job.kind == crate::lastfm::SYNC_JOB
-            {
-                JobTarget::Account { id }
-            } else if job.target_kind.as_deref() == Some("server") {
-                JobTarget::Server { id }
-            } else if job.target_kind.as_deref() == Some("import_run")
-                || [
-                    crate::imports::DRY_RUN_JOB,
-                    crate::imports::APPLY_JOB,
-                    crate::imports::UNDO_JOB,
-                ]
-                .contains(&job.kind.as_str())
-            {
-                JobTarget::ImportRun { id }
-            } else {
-                JobTarget::Source { id }
-            }
-        }),
+        // A device's job names no source or server it changes.
+        target: job
+            .target
+            .filter(|_| job.kind != crate::devices::JOB)
+            .map(|id| {
+                if job.target_kind.as_deref() == Some("account")
+                    || job.kind == crate::lastfm::SYNC_JOB
+                {
+                    JobTarget::Account { id }
+                } else if job.target_kind.as_deref() == Some("server") {
+                    JobTarget::Server { id }
+                } else if job.target_kind.as_deref() == Some("import_run")
+                    || [
+                        crate::imports::DRY_RUN_JOB,
+                        crate::imports::APPLY_JOB,
+                        crate::imports::UNDO_JOB,
+                    ]
+                    .contains(&job.kind.as_str())
+                {
+                    JobTarget::ImportRun { id }
+                } else {
+                    JobTarget::Source { id }
+                }
+            }),
         state: job_state(job.state),
         done: unsigned(job.done),
         total: job.total.map(unsigned),
@@ -237,7 +242,7 @@ impl Core {
         .flatten()
     }
 
-    pub(super) fn publish(&self, event: &Event) {
+    pub(crate) fn publish(&self, event: &Event) {
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
         }
@@ -248,7 +253,7 @@ impl Core {
         self.with_stores(|stores| self.publish_stored_job(stores, changed));
     }
 
-    pub(super) fn publish_stored_job(&self, stores: &Stores, changed: &ritornel_engine::Job) {
+    pub(crate) fn publish_stored_job(&self, stores: &Stores, changed: &ritornel_engine::Job) {
         let _sending = lock(&self.job_events);
         // Finished jobs cannot change again. For an earlier snapshot the
         // durable row tells us whether another publisher has overtaken it.
@@ -662,6 +667,13 @@ impl Core {
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         self.publish_stored_job(stores, &asked);
+        if found.kind == crate::devices::JOB {
+            if asked.state == ritornel_engine::JobState::Cancelled {
+                crate::devices::cancelled_unclaimed(self, &asked);
+            } else if !asked.state.ended() {
+                crate::devices::stopping(self, &asked);
+            }
+        }
         Ok(JobCancelled {
             receipt: Receipt {
                 command_id: params.idempotency_key,

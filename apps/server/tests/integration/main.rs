@@ -14,6 +14,7 @@ mod support;
 
 mod attribution;
 mod contract;
+mod devices;
 mod external_players;
 mod launch;
 mod link;

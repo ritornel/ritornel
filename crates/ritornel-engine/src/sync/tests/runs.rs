@@ -1,0 +1,517 @@
+//! The records of runs: what is written down before a device is asked for
+//! anything, and what after.
+
+use std::sync::Arc;
+
+use ritornel_contract::{
+    SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceBasis,
+    SyncDeviceChoice, SyncDeviceFormat, SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogging,
+    SyncDeviceLossless, SyncDeviceLossy, SyncDeviceOutcome, SyncDeviceSetup,
+};
+use ritornel_device::{Digest, Expected, RootMarker, Signature, Token, VolumeIdentity};
+
+use crate::playback::tests::{ALBUM, catalog};
+use crate::sync::*;
+use crate::testing::{CountingEntropy, FixedClock};
+use crate::transcode::ProjectionKey;
+use crate::{Command, Error, Fingerprint, Id, LibraryStore, ServerStore, WriteRequest};
+
+const T0: i64 = 1_794_776_400_000;
+const ROOT: Token = Token([0xe1; 16]);
+
+struct Rig {
+    clock: Arc<FixedClock>,
+    library: LibraryStore,
+    servers: ServerStore,
+    server: Id,
+    target: Id,
+}
+
+fn request() -> WriteRequest {
+    WriteRequest {
+        method: "test.sync",
+        command: None,
+        client: None,
+    }
+}
+
+fn rig() -> Rig {
+    let clock = Arc::new(FixedClock::at(T0));
+    let entropy = Arc::new(CountingEntropy::default());
+    let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let (server, _) = servers.ensure_identity("desk").unwrap();
+    let (library, _) = LibraryStore::create_in_memory(
+        &server,
+        request(),
+        |_| String::new(),
+        clock.clone(),
+        entropy,
+    )
+    .unwrap();
+    catalog(&library, server.server_id, &ALBUM);
+    let added = library
+        .add_sync_target(
+            request(),
+            NewTarget {
+                kind: SyncDeviceKind::Folder,
+                family: "folder".to_owned(),
+                removable: false,
+                name: "Invented folder".to_owned(),
+                format: SyncDeviceFormat {
+                    lossless: SyncDeviceLossless::AsIs,
+                    hi_res: SyncDeviceHiRes::AsIs,
+                    lossy: SyncDeviceLossy::AsIs,
+                },
+                purpose: None,
+                cover_px: Some(500),
+                music_root: "Music".to_owned(),
+                identity: TargetIdentity {
+                    volume: VolumeIdentity::default(),
+                    host: Some(server.server_id),
+                    root: Some(ROOT),
+                    relative_path: None,
+                },
+            },
+        )
+        .unwrap();
+    Rig {
+        clock,
+        library,
+        servers,
+        server: server.server_id,
+        target: added.result_json.parse().unwrap(),
+    }
+}
+
+fn run_id(n: u8) -> Id {
+    Id::from_bytes([n; 16])
+}
+
+fn expected(n: u8) -> Expected {
+    Expected {
+        signature: Signature {
+            bytes: u64::from(n),
+            sampled: Digest([n; 32]),
+        },
+        digest: Digest([n; 32]),
+    }
+}
+
+fn probe() -> StoredProbe {
+    StoredProbe {
+        read_at_ms: T0,
+        model: None,
+        firmware: None,
+        mode: None,
+        logging: SyncDeviceLogging::Unknown,
+        device_ms: None,
+        host_ms: None,
+        notes: Vec::new(),
+        filesystem: None,
+        speed: None,
+        cluster_bytes: 1,
+        raw: Vec::new(),
+    }
+}
+
+fn row(n: u8, kind: Kind, reason: Reason) -> PlanRow {
+    PlanRow {
+        id: Id::from_bytes([0xa0 | n; 16]),
+        kind,
+        reason,
+        source: None,
+        appearance: None,
+        album: None,
+        path: Some(format!("Music/{n}.flac")),
+        bytes: u64::from(n),
+        exact: true,
+        state: None,
+        error: None,
+        ended: false,
+        ordinal: u64::from(n),
+        detail: RowDetail::default(),
+    }
+}
+
+impl Rig {
+    fn open(&self, n: u8, adopt: bool) -> Result<(), Error> {
+        self.library.open_sync_run(OpenRun {
+            run: run_id(n),
+            command: run_id(0x80 | n),
+            job: run_id(0x40 | n),
+            target: self.target,
+            host: self.server,
+            plan_revision: 1,
+            adopt,
+            accept_cut: false,
+            skip_retags: false,
+        })
+    }
+
+    /// A run of `count` adds, frozen and not begun.
+    fn frozen(&self, n: u8, count: u8, adopt: bool) {
+        self.frozen_to(n, count, adopt, None);
+    }
+
+    /// As [`Self::frozen`], each action replacing `old` where one is given.
+    fn frozen_to(&self, n: u8, count: u8, adopt: bool, old: Option<(i64, Signature)>) {
+        self.open(n, adopt).unwrap();
+        let (appearance, item, revision) = self
+            .library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT (SELECT min(id) FROM track_appearance), si.id, si.current_revision_id
+                     FROM source_item si ORDER BY si.id LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        let actions = (0..count)
+            .map(|at| FrozenAction {
+                row: match old {
+                    Some(_) => row(at, Kind::Replace, Reason::Tags),
+                    None => row(at, Kind::Add, Reason::Source),
+                },
+                appearance: Some(appearance),
+                source: Some((item, revision)),
+                object: old.map(|(object, _)| object),
+                key: Some(ProjectionKey::from_bytes([7; 32])),
+                expect_old: old.map(|(_, signature)| signature),
+                left_out: None,
+            })
+            .collect();
+        self.library
+            .freeze_sync_run(
+                run_id(n),
+                FrozenRun {
+                    session: Token([1; 16]),
+                    inventory: Token([2; 16]),
+                    inventory_at_ms: T0,
+                    library_revision: 1,
+                    probe: probe(),
+                    plays_read: 0,
+                    actions,
+                },
+            )
+            .unwrap();
+        if adopt {
+            self.library.begin_sync_epoch(run_id(n), 1, ROOT).unwrap();
+            self.library.sync_set_up(run_id(n)).unwrap();
+        }
+    }
+
+    fn issue(&self, n: u8, results: Vec<WindowResult>, ordinals: &[u64]) -> Result<(), Error> {
+        self.library.sync_window(
+            run_id(n),
+            results,
+            ordinals
+                .iter()
+                .map(|ordinal| Issue {
+                    ordinal: *ordinal,
+                    expect_new: Some(expected(u8::try_from(*ordinal).unwrap() + 1)),
+                })
+                .collect(),
+        )
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        let sql = sql.to_owned();
+        self.library
+            .read(move |connection| Ok(connection.query_row(&sql, [], |row| row.get(0))?))
+            .unwrap()
+    }
+}
+
+fn done(ordinal: u64) -> WindowResult {
+    WindowResult {
+        ordinal,
+        settled: Some(Settled::Done { old_remains: false }),
+        failed: None,
+    }
+}
+
+#[test]
+fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
+    let at = rig();
+    at.frozen(1, 3, true);
+    assert_eq!(
+        at.library.sync_target(at.target).unwrap().unwrap().setup,
+        SyncDeviceSetup::Ready
+    );
+    at.issue(1, Vec::new(), &[0, 1]).unwrap();
+    // One that was never issued is no result, and then nothing of it holds.
+    assert!(at.issue(1, vec![done(0), done(2)], &[]).is_err());
+    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+    let failed = WindowResult {
+        ordinal: 1,
+        settled: Some(Settled::NotDone),
+        failed: Some(("failed", "no_space", None)),
+    };
+    at.issue(1, vec![done(0), failed], &[2]).unwrap();
+    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 1);
+    assert_eq!(at.count("SELECT actions_failed FROM sync_run"), 1);
+    // Issued once alone.
+    assert!(at.issue(1, Vec::new(), &[2]).is_err());
+    at.issue(1, vec![done(2)], &[]).unwrap();
+    at.library
+        .close_sync_run(
+            run_id(1),
+            SyncDeviceOutcome::FailedInPart,
+            None,
+            Some(5),
+            true,
+        )
+        .unwrap();
+    let target = at.library.sync_target(at.target).unwrap().unwrap();
+    assert_eq!((target.tracks, target.write_bps), (2, Some(5)));
+    let run = target.last_run.unwrap();
+    assert_eq!((run.actions_done, run.actions_failed), (2, 1));
+    let rows = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
+    let states: Vec<_> = rows
+        .iter()
+        .map(|row| row.state.as_deref().unwrap())
+        .collect();
+    assert_eq!(states, ["done", "failed", "done"]);
+    assert_eq!(rows[1].error.as_ref().unwrap().0, "no_space");
+    // Nothing is recorded of a run that has ended.
+    assert!(at.issue(1, vec![done(2)], &[]).is_err());
+}
+
+#[test]
+fn a_replacement_begins_at_the_moment_what_it_replaced_ends_whatever_the_clock_does() {
+    let at = rig();
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    at.library
+        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None, true)
+        .unwrap();
+    // It was asked for at one time and recorded at another, and once the
+    // clock was set back between two runs.
+    for (n, asked, recorded, began) in [
+        (2, T0 + 1000, T0 + 9000, T0 + 1000),
+        (3, T0 - 5000, T0 - 4000, T0 + 1000),
+    ] {
+        at.clock.set(asked);
+        let object = at.count("SELECT id FROM sync_object WHERE ended_at_ms IS NULL");
+        at.frozen_to(n, 1, false, Some((object, expected(1).signature)));
+        at.issue(n, Vec::new(), &[0]).unwrap();
+        at.clock.set(recorded);
+        at.issue(n, vec![done(0)], &[]).unwrap();
+        at.library
+            .close_sync_run(run_id(n), SyncDeviceOutcome::Complete, None, None, true)
+            .unwrap();
+        let ended = format!("SELECT ended_at_ms FROM sync_object WHERE id = {object}");
+        assert_eq!(at.count(&ended), began);
+        assert_eq!(
+            at.count("SELECT written_at_ms FROM sync_object WHERE ended_at_ms IS NULL"),
+            began
+        );
+    }
+    // Nor is a lifetime ever ended before it began.
+    at.clock.set(T0 - 9000);
+    at.library.forget_sync_target(request(), at.target).unwrap();
+    assert_eq!(
+        at.count("SELECT count(*) FROM sync_object WHERE ended_at_ms < written_at_ms"),
+        0
+    );
+}
+
+#[test]
+fn a_target_has_one_run_at_a_time_and_a_command_opens_one() {
+    let at = rig();
+    at.open(1, true).unwrap();
+    at.open(1, true).unwrap();
+    assert!(matches!(at.open(2, false), Err(Error::Invalid(_))));
+    let closed = at.library.close_open_sync_runs(|_| false).unwrap();
+    assert_eq!(closed, 1);
+    assert_eq!(
+        at.library.last_sync(at.target).unwrap(),
+        Some((T0, SyncDeviceOutcome::CutOff))
+    );
+    // Sent again after it has ended, it opens nothing.
+    assert!(at.open(1, true).is_err());
+    at.open(2, true).unwrap();
+    let asked = run_id(0x42);
+    at.library.close_open_sync_runs(|job| job == asked).unwrap();
+    assert_eq!(
+        at.library.last_sync(at.target).unwrap().unwrap().1,
+        SyncDeviceOutcome::Stopped
+    );
+    assert_eq!(at.library.close_open_sync_runs(|_| true).unwrap(), 0);
+}
+
+#[test]
+fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt() {
+    let at = rig();
+    at.frozen(1, 2, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.library.close_open_sync_runs(|_| false).unwrap();
+    let rows = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
+    assert_eq!(rows[0].state.as_deref(), Some("issued"));
+    assert!(rows[0].ended);
+    assert_eq!(rows[1].error.as_ref().unwrap().0, "cut_off");
+    // One that never froze its actions leaves the rows there are.
+    at.open(2, false).unwrap();
+    at.library
+        .close_sync_run(run_id(2), SyncDeviceOutcome::Failed, None, None, false)
+        .unwrap();
+    assert!(at.library.sync_run_rows(run_id(1)).unwrap().is_some());
+    // The same actions again are rows of their own.
+    at.frozen(3, 2, false);
+    at.library
+        .close_sync_run(run_id(3), SyncDeviceOutcome::Complete, None, None, true)
+        .unwrap();
+    let left = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(at.library.sync_in_doubt(at.target).unwrap().len(), 1);
+    at.library
+        .sync_settle(
+            at.target,
+            [("Music/0.flac".to_owned(), None)].into_iter().collect(),
+        )
+        .unwrap();
+    at.frozen(4, 0, false);
+    at.library
+        .close_sync_run(run_id(4), SyncDeviceOutcome::Complete, None, None, true)
+        .unwrap();
+    for gone in [1, 3] {
+        assert_eq!(at.library.sync_run_rows(run_id(gone)).unwrap(), None);
+    }
+    assert_eq!(
+        at.library.sync_run_rows(run_id(4)).unwrap(),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
+    let at = rig();
+    at.frozen(1, 1, true);
+    let marker = RootMarker {
+        target: Token(*at.target.as_bytes()),
+        root: ROOT,
+        epoch: 1,
+        run: Some(Token(*run_id(1).as_bytes())),
+    }
+    .to_text();
+    at.library.expect_sync_marker(run_id(1), &marker).unwrap();
+    at.library
+        .close_sync_run(run_id(1), SyncDeviceOutcome::FailedInPart, None, None, true)
+        .unwrap();
+    let state = || at.library.sync_marker(at.target, Some(&marker)).unwrap();
+    assert_eq!(state(), MarkerState::Current);
+    assert_eq!(
+        at.library.last_sync(at.target).unwrap().unwrap().1,
+        SyncDeviceOutcome::FailedInPart
+    );
+    // One that crashed as it finished is what its actions say it was.
+    at.frozen(2, 1, false);
+    let failed = WindowResult {
+        ordinal: 0,
+        settled: None,
+        failed: Some(("failed", "prepare_failed", None)),
+    };
+    at.issue(2, vec![failed], &[]).unwrap();
+    let marker = marker.replace(
+        &Token(*run_id(1).as_bytes()).to_hex(),
+        &Token(*run_id(2).as_bytes()).to_hex(),
+    );
+    at.library.expect_sync_marker(run_id(2), &marker).unwrap();
+    at.library.close_open_sync_runs(|_| false).unwrap();
+    assert!(matches!(
+        at.library.sync_marker(at.target, Some(&marker)).unwrap(),
+        MarkerState::Finished(_)
+    ));
+    assert_eq!(
+        at.library.last_sync(at.target).unwrap().unwrap().1,
+        SyncDeviceOutcome::FailedInPart
+    );
+}
+
+#[test]
+fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all() {
+    let at = rig();
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    at.library
+        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None, true)
+        .unwrap();
+    assert!(at.library.sync_root_used(ROOT).unwrap());
+    let root = Token([0xe2; 16]);
+    at.open(2, true).unwrap();
+    // A marker of an epoch the library has forgotten is outdone.
+    assert_eq!(at.library.begin_sync_epoch(run_id(2), 9, root).unwrap(), 9);
+    let target = at.library.sync_target(at.target).unwrap().unwrap();
+    assert_eq!((target.epoch, target.tracks), (Some((9, root)), 0));
+    assert_eq!(target.identities[0].root, Some(root));
+    assert_eq!(
+        at.count("SELECT count(*) FROM sync_object WHERE end_reason = 'epoch_ended'"),
+        1
+    );
+    at.library.close_open_sync_runs(|_| false).unwrap();
+    at.library.forget_sync_target(request(), at.target).unwrap();
+    assert!(at.library.sync_targets().unwrap().is_empty());
+    assert!(matches!(
+        at.library.forget_sync_target(request(), at.target),
+        Err(Error::NotFound(_))
+    ));
+    // Its runs are history.
+    assert_eq!(at.count("SELECT count(*) FROM sync_run"), 2);
+}
+
+#[test]
+fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
+    let at = rig();
+    let preview = |fingerprint: u8, rows: Vec<PlanRow>| PlanPreview {
+        fingerprint: [fingerprint; 32],
+        library_revision: 1,
+        basis: SyncDeviceBasis::Live,
+        fits: true,
+        summary_json: "{}".to_owned(),
+        rows,
+    };
+    let save = |preview| at.servers.save_sync_plan(at.target, preview).unwrap();
+    let conflict = row(1, Kind::Conflict, Reason::ChangedOnDevice);
+    assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
+    assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
+    let rows = at.servers.sync_plan_rows(at.target, 1).unwrap().unwrap();
+    assert_eq!((rows.len(), &rows[0].path), (1, &conflict.path));
+    let command = |n: u8| Command {
+        id: Id::from_bytes([n; 16]),
+        fingerprint: Fingerprint::of("devices.resolve", &[n]),
+    };
+    let choose = |n: u8, choice| {
+        let made = vec![Choice {
+            action: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice,
+        }];
+        at.servers
+            .choose_sync(command(n), "devices.resolve", at.target, made)
+            .unwrap();
+    };
+    choose(1, SyncDeviceChoice::Skip);
+    choose(2, SyncDeviceChoice::KeepDevice);
+    // Sent again, a command changes nothing.
+    choose(1, SyncDeviceChoice::Skip);
+    assert_eq!(save(preview(2, Vec::new())), 2);
+    assert_eq!(at.servers.sync_plan_rows(at.target, 1).unwrap(), None);
+    assert_eq!(
+        at.servers.sync_plan_rows(at.target, 2).unwrap(),
+        Some(Vec::new())
+    );
+    let held = at.servers.sync_choices(at.target).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].choice, SyncDeviceChoice::KeepDevice);
+    at.servers.choices_carried_out(at.target).unwrap();
+    assert!(at.servers.sync_choices(at.target).unwrap().is_empty());
+    choose(3, SyncDeviceChoice::Skip);
+    at.servers.choices_carried_out(at.target).unwrap();
+    assert_eq!(at.servers.sync_choices(at.target).unwrap().len(), 1);
+    at.servers.delete_sync_plan(at.target).unwrap();
+    assert!(at.servers.sync_choices(at.target).unwrap().is_empty());
+    assert_eq!(at.servers.sync_plan(at.target).unwrap(), None);
+}

@@ -122,6 +122,55 @@ For a renderer beyond multicast reach, add a `[[external_players]]` table to `co
 
 A companion app can request `cover.jpg` with the same grant from any address the listener admits. This serves the release's 768-pixel JPEG through the existing cover pipeline. Releasing a track revokes its audio and artwork together and cuts off an outstanding audio transfer. Shutdown revokes every grant.
 
+## Devices
+
+The hub syncs the players and folders attached to it (`apps/server/src/devices/`). The engine plans ([`docs/internals/playback.md`](playback.md), "Portable sync"), a device family reaches the hardware ([`docs/internals/plugins.md`](plugins.md), "Devices"), the machine's volumes come from the `platform` module ([`docs/internals/platforms.md`](platforms.md), "Everywhere"), and the calls are in [`docs/internals/contract.md`](contract.md), "Devices". A satellite tends no device of its own.
+
+### Threads and claims
+
+`Tending` starts two threads. `ritornel-devices` looks at what is attached when the host says a volume came or went and every 30 seconds, and plans again once the library has been still for 2 seconds, or after 30 seconds of changes. `ritornel-device-events` sends each device's `devices` event, at most one every 250 ms, with every change since the last. Each read and each run of a device has a thread of its own, which a stop waits for, so a sync of hours holds up neither a scan nor another device.
+
+A device does one thing at a time. A thread claims it (`Device::claim`) for `reading`, `syncing` or `ejecting`, and lets it go only when it has stopped writing, so `devices.sync`, `devices.eject` and `devices.forget` are refused as `busy` until then. The claim is held in memory by this boot: there is no lease in either database. Locks are taken in the order databases, planning, state. A session is its thread's own and ends with the read, the run or the eject it was opened for: a session holds its device's root open, and a volume held open cannot be ejected by the person whose it is.
+
+### Attaching
+
+`attach::look` matches every volume and folder to the targets the library knows. A player is known by its family and its volume's serial, size and partition, and one never seen gets a `sync_target` row whose `setup` is `new`. A volume without a serial is not kept. A removable folder is found by `find_folder`, or by its volume and path where its marker is gone, and its place in `sync_root` follows the mount. An always-present folder is where `sync_root` has it; where that is nothing, or the folder is another server's, the device has the problem `root_unbound` until `devices.addFolder` is given a folder whose marker names it. A forgotten player that is still attached is not new again until it has been away.
+
+A device that comes is read (`read::read`), and nothing on it is written:
+
+1. Its probe, its storage, its marker, its inventory and its logs.
+2. What was found is kept, and each log is ingested where the target is set up and its plays are read. One that is not set up keeps its row and its probe alone: what is on it is served from memory, and `preview_device_log` says what its log would bring in (`firstPlays`).
+3. `sync_marker` says what the marker is to the record. Where the record is of this storage, every path of `sync_in_doubt` is read whole and `sync_settle` settles what the last run left.
+4. What `reads_needed` names is asked for and signed, and the next sync is planned.
+
+The preview is kept in `server.db` (`sync_plan`, `sync_plan_action`), and its revision moves only with `Plan::fingerprint`. A device that is away is planned from its records (`Seen::as_recorded`). Choices on conflicts are kept beside it under the `server_setting` key `sync.choices.<device>`: they outlive a plan until a run has carried them out, and each counts only while the file it was made on is the one there.
+
+A read starts a sync by itself where the settings ask for one (`onConnect` as a removable device is attached, `onLibraryChange` as the library changes), the target is set up, its marker needs no adopting, and `breakers` finds nothing. A folder synced on a library change is read again first, since others write to it.
+
+### Sync runs
+
+`devices.sync` checks the plan's revision, `check_adopt` and the cut, queues a `devices.sync` job and answers with the run, whose ID is made from the job's (`step_command`). The job worker claims it and hands it to a thread of its own (`run::start_run`). The run checks all of it again on what it reads.
+
+| Step | What is done |
+|---|---|
+| Open | `open_sync_run`, under a command ID made from the job's. A second open run of a target is refused. |
+| Read | A read as above, in the session the run writes in. |
+| Plan | The plan is made again. Another revision than was asked for ends the run as `plan_stale`. A target that is new is set up now that its plan stands, and its log ingested, before anything on it changes. The actions are frozen into `sync_action`. |
+| Adopt | With `adopt`: the old epoch ends with every record in it and a new one begins in the library, then the marker is written. |
+| Copy | `clear_partial`, then `sync_close` for what the plan ends, then each window. |
+| Finish | `flush`, `clear_sidecars`, the marker's text recorded as `expected_marker`, the marker, the outcome. |
+
+A window is at most `SYNC_WINDOW` transfers, made by `TranscodePool::prepare_window`, or 32 removes. `sync_window` records what became of the window before and marks this one `issued`, with what each action may destroy and what it must leave, in one transaction; the device is asked only then. Just before a remove, `sync_master` looks for its master: one that cannot be reached is kept, and one that is gone is a conflict unless a person chose. What the next actions are encoded from is warmed in the cache meanwhile (`encode_batch`), as many at once as the pool has workers.
+
+A verb that fails is not taken at its word: the paths it was about are looked at and `settle` says what became of the action. A file is read whole there only where its signature is the one that was meant. `Detached`, or a path that cannot be read, leaves the window issued and ends the run as `cut_off`. An add that finds no room leaves the adds after it, so that the last of what is wanted goes without. Five failed writes in a row end the run. A run that came to its end with anything not done is `failed_in_part`; its job succeeds and its marker names it, which `sync_marker` takes for a run that finished.
+
+- **Stop** (`jobs.cancel`): the put under way is given up and its `.part` deleted, what was not asked for is recorded as not done, and the run closes as `stopped`.
+- **Server stop:** the same, as `cut_off`, with the job failed.
+- **Server start:** before any job is claimed, `close_open_sync_runs` closes every open run, `stopped` if its job was asked to stop and `cut_off` otherwise. A job that is put back belongs to another boot and fails.
+- **Eject** closes the session with `Close::Eject` and answers once the host has. **Forget** removes the marker of a device that is attached, then ends its epoch and its records.
+
+`DevicesRun` is how a server reaches devices. `serve` gives it the machine's volumes (`SystemVolumes`), unless `RITORNEL_TEST_NO_VOLUMES` is set, as the tests that start the program set it. Integration tests give it volumes of their own and a `RunHook`, which holds a run at a `RunPoint` or ends it there as a crash would.
+
 ## Transcode cache
 
 See [Transcoding](transcoding.md) for profile configuration, verification commands and download routes.
@@ -186,6 +235,7 @@ Ritornel uses ordinary SQLite tables with idempotent command receipts, an outbox
 
 - **Outbox (`outbox` in `server.db`):** Side effects run after commit from an outbox keyed by `(kind, dedupe_key)`. When playback finishes a track, one `server.db` transaction saves the listen and queues a `history.ingest` outbox row. The delivery worker ingests it into `library.db` (unique on endpoint + source key, so retries are harmless) and retries with bounded exponential backoff up to `MAX_BACKOFF_MS` (5 minutes). On a satellite the same worker delivers to the hub with `link.listen` over the satellite's own hub connection with the same 5-minute backoff ceiling, reschedules transient rows off async worker threads when the hub transitions from unreachable back to answering (`Core::reschedule_deliveries`), quarantines permanently rejected listens (`QUARANTINED_AT_MS`, stopping retries while keeping record health visible), and removes rows only once the hub has answered; a full pass of 100 makes the next pass due at once. `ritornel-server outbox` (`list`, `export`, `retry`, `discard`, taking the data directory lock while the server is stopped) provides a local escape hatch to inspect, export as JSONL, retry, or discard stuck or quarantined outbox listens. Once a stop's grace for the hub has run out, a pass ends before its next listen and leaves the rest staged and due for the next run; one whose answer was cut short is sent again then, and the hub, keyed on the listen's ID, takes it once.
 - **Jobs (`job` in `server.db`):** Long-running work (such as library scans and Last.fm syncs) runs on a dedicated worker thread (`apps/server/src/jobs.rs`) independent of any connected client. Active jobs are deduplicated by `(kind, dedupe_key)`, claimed under the server's `boot_id`, and save progress counters about once per second (`SAVE_EVERY = 1s`). A command that asks more of an active job than it does (`ServerStore::start_job_upgrading`, as a full Last.fm sync asked for during an incremental one) rewrites the job's params: a queued job is claimed with them, and a running one that would succeed under the params it ran with is left running and runs again under the new ones (`ServerStore::finish_succeeded_job`), the check and the end in one transaction. One asked of a job being cancelled is refused (`Error::JobEnding`) before any receipt is kept.
+- **A sync of a device is the one job that does not run on the worker's thread:** it is claimed there and carried out on its own ("Sync runs" above), and it is never resumed.
 - **No transactions across I/O:** The worker reads files or talks to external services without holding a database transaction, then commits each batch with a deterministic command ID derived from the job ID and step number.
 - **Crash recovery and cancellation:** On startup, any job still claimed under a previous `boot_id` is requeued and resumes from its checkpoint; an already-committed batch is skipped via its command receipt, and a scan reads that step's counters back from the receipt, which its commit wrote, so none are lost when the crash came before the checkpoint was saved (`docs/internals/identity.md`, "Scanning and audio hashing"). Cancellation sets `cancel_requested_at_ms` and updates the server's active-cancel set after `cancel_job` commits and before it returns; each job write checks its `JobCancel` handle inside `BEGIN IMMEDIATE` before mutating the library (and a dry run checks it under the staging lock before writing `report.json`), so a cancel acknowledged before a write begins rolls back with nothing written. Once a transaction passes that check it commits atomically; committed steps remain, and `ServerStore::finish_job` never turns a cancelling job into `succeeded`.
 
@@ -271,6 +321,7 @@ The GitHub Actions workflows that run these checks are described in the comments
 
 - **Single server binary owns all storage and I/O.** Keeping `ritornel-engine` and `rusqlite` out of every client enforces the server boundary at compile time and prevents competing writers.
 - **`ritornelctl` never opens SQLite directly.** All ordinary commands go through the running server's contract so locking, receipts, revisions, and live events stay consistent.
+- **A run of a device is closed at every start and never resumed.** What it stood on, an inventory of a session, is gone with the process. What it left is one window, which the device itself settles.
 - **Two SQLite files rather than one.** Separating `library.db` from `server.db` lets a library move cleanly between machines without carrying machine-local keys, paths, or queues, while keeping every atomic transaction inside one file.
 - **Ordinary tables with receipts and revision stamps, not event sourcing.** Durable domain facts are already stored as append-only evidence with tested rebuilds; a parallel generic event log would duplicate existing append-only evidence.
 - **`synchronous = FULL` on both WAL databases.** Pays one sync per committed batch so acknowledged writes and staged listens survive power loss.

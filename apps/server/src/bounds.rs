@@ -57,6 +57,10 @@ pub(crate) const PLAYER_CALL_WAIT: Duration = Duration::from_secs(4);
 /// lookup can take far longer than any other call.
 pub(crate) const HUB_LOOKUP_WAIT: Duration = Duration::from_secs(600);
 
+/// The longest a satellite waits for its hub to eject or forget a device: a
+/// system writes out what is waiting first, and a slow card takes a while.
+pub(crate) const HUB_DEVICE_WAIT: Duration = Duration::from_secs(90);
+
 /// The bounds one server runs with. [`Default`] is what a server uses. A
 /// test makes them small, so that it reaches one without opening a hundred
 /// connections or waiting ten seconds.
