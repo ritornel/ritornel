@@ -7,12 +7,13 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
-type Http = Client<HttpConnector, Body>;
 use ritornel_contract::Id;
 use ritornel_engine::playback::TrackMeta;
 use roxmltree::{Document, Node};
 use sha1::{Digest, Sha1};
 use url::Url;
+
+type Http = Client<HttpConnector, Body>;
 
 const AV: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
@@ -21,7 +22,7 @@ pub(crate) const FEATURES: &str =
     "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
+pub(crate) enum Error {
     Unreachable,
     Fault,
     Invalid,
@@ -39,7 +40,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Description {
+pub(crate) struct Description {
     pub friendly_name: String,
     pub manufacturer: String,
     pub model_name: String,
@@ -53,7 +54,7 @@ pub struct Description {
 }
 
 impl Description {
-    pub fn is_wiim_or_linkplay(&self) -> bool {
+    pub(crate) fn is_wiim_or_linkplay(&self) -> bool {
         [
             &self.manufacturer,
             &self.model_name,
@@ -67,7 +68,7 @@ impl Description {
     }
 }
 
-pub fn external_player_id(udn: &str) -> Id {
+pub(crate) fn external_player_id(udn: &str) -> Id {
     // A stable namespace shared by all hubs, independent of the device's address or name.
     const NAMESPACE: [u8; 16] = 0x94bfb380_6ed7_4973_8398_683371db63e5u128.to_be_bytes();
     let udn = udn.trim().to_ascii_lowercase();
@@ -172,7 +173,7 @@ async fn read(http: &Http, request: Request<Body>) -> Result<String, Error> {
 }
 
 /// Resolve a manual host once, then use the same LAN address for control and audio admission.
-pub async fn fetch_description(url: Url) -> Result<Description, Error> {
+pub(crate) async fn fetch_description(url: Url) -> Result<Description, Error> {
     if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
         return Err(Error::Invalid);
     }
@@ -239,7 +240,7 @@ fn milliseconds(s: &str) -> Option<u64> {
         .checked_add(minutes * 60000 + seconds * 1000 + millis)
 }
 
-pub fn didl(meta: &TrackMeta, audio: &str, cover: Option<&str>) -> String {
+pub(crate) fn didl(meta: &TrackMeta, audio: &str, cover: Option<&str>) -> String {
     use std::fmt::Write;
     let mut xml = String::from(
         r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1">"#,
@@ -286,7 +287,7 @@ pub fn didl(meta: &TrackMeta, audio: &str, cover: Option<&str>) -> String {
 type Fields = BTreeMap<String, String>;
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Info {
+pub(crate) struct Info {
     pub state: String,
     pub duration_ms: Option<u64>,
     pub uri: String,
@@ -345,22 +346,13 @@ impl Info {
             slave_list: take("SlaveList"),
         }
     }
-    pub fn external_source(&self) -> Option<String> {
+    pub(crate) fn external_source(&self) -> Option<String> {
         if self.spotify_active {
             return Some("Spotify".into());
         }
-        let medium = self.medium.trim();
-        match medium.to_ascii_lowercase().as_str() {
-            "" | "dlna" | "network" | "none" | "unknown" | "upnp" => {
-                input_name(&self.track_source).map(str::to_owned)
-            }
-            _ => Some(
-                input_name(medium)
-                    .or_else(|| source_label(medium))
-                    .unwrap_or("External input")
-                    .to_owned(),
-            ),
-        }
+        input_name(&self.medium)
+            .or_else(|| input_name(&self.track_source))
+            .map(str::to_owned)
     }
 }
 
@@ -387,12 +379,17 @@ fn input_name(value: &str) -> Option<&'static str> {
         "coax" | "coaxial" => Some("Coax"),
         "hdmi" | "hdmiarc" => Some("HDMI"),
         "spotify" => Some("Spotify"),
+        "radio" | "internetradio" => Some("Radio"),
+        "tunein" => Some("TuneIn"),
+        "tidal" | "tidalconnect" => Some("Tidal"),
+        "qobuz" | "qobuzconnect" => Some("Qobuz"),
+        "amazon" | "amazonmusic" => Some("Amazon Music"),
         _ => None,
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceInfo {
+pub(crate) struct DeviceInfo {
     pub firmware: Option<String>,
     pub project: Option<String>,
     pub device_name: Option<String>,
@@ -402,16 +399,34 @@ pub struct DeviceInfo {
 }
 
 #[derive(Clone, Debug)]
-pub struct Upnp {
+pub(crate) struct Upnp {
     pub device: Description,
     http: Http,
+    standard: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+// A registry update is observable when the endpoint changes. Connection pools
+// and the learned SOAP dialect are shared implementation details.
+impl PartialEq for Upnp {
+    fn eq(&self, other: &Self) -> bool {
+        self.device == other.device
+    }
+}
+impl Eq for Upnp {}
+
 impl Upnp {
-    pub fn new(device: Description) -> Self {
+    pub(crate) fn new(device: Description) -> Self {
         Self {
             device,
             http: client(),
+            standard: Default::default(),
+        }
+    }
+
+    pub(super) fn at(&self, device: Description) -> Self {
+        Self {
+            device,
+            ..self.clone()
         }
     }
 
@@ -468,7 +483,7 @@ impl Upnp {
             })
             .collect())
     }
-    pub async fn set_uri(&self, next: bool, uri: &str, metadata: &str) -> Result<(), Error> {
+    pub(crate) async fn set_uri(&self, next: bool, uri: &str, metadata: &str) -> Result<(), Error> {
         let (action, url, meta) = if next {
             ("SetNextAVTransportURI", "NextURI", "NextURIMetaData")
         } else {
@@ -478,58 +493,60 @@ impl Upnp {
             .await
             .map(drop)
     }
-    pub async fn play(&self) -> Result<(), Error> {
+    pub(crate) async fn play(&self) -> Result<(), Error> {
         self.action(AV, "Play", &[("Speed", "1")]).await.map(drop)
     }
-    pub async fn pause(&self) -> Result<(), Error> {
+    pub(crate) async fn pause(&self) -> Result<(), Error> {
         self.action(AV, "Pause", &[]).await.map(drop)
     }
-    pub async fn stop(&self) -> Result<(), Error> {
+    pub(crate) async fn stop(&self) -> Result<(), Error> {
         self.action(AV, "Stop", &[]).await.map(drop)
     }
-    pub async fn seek(&self, ms: u64) -> Result<(), Error> {
+    pub(crate) async fn seek(&self, ms: u64) -> Result<(), Error> {
         self.action(AV, "Seek", &[("Unit", "REL_TIME"), ("Target", &time(ms))])
             .await
             .map(drop)
     }
-    pub async fn info(&self) -> Result<Info, Error> {
-        match self.action(AV, "GetInfoEx", &[]).await {
-            Ok(fields) => Ok(Info::from_fields(fields)),
-            Err(Error::Fault) => {
-                let mut fields = self.action(AV, "GetTransportInfo", &[]).await?;
-                fields.extend(self.action(AV, "GetPositionInfo", &[]).await?);
-                let mut info = Info::from_fields(fields);
-                if info.uri.is_empty() || info.uri == "NOT_IMPLEMENTED" {
-                    info.uri = self.media_uri().await?.unwrap_or_default();
-                }
-                info.volume = self.volume().await.ok();
-                info.muted = self.muted().await.ok();
-                Ok(info)
+    pub(crate) async fn info(&self) -> Result<Info, Error> {
+        use std::sync::atomic::Ordering;
+        if !self.standard.load(Ordering::Relaxed) {
+            match self.action(AV, "GetInfoEx", &[]).await {
+                Ok(fields) => return Ok(Info::from_fields(fields)),
+                Err(Error::Fault) => self.standard.store(true, Ordering::Relaxed),
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
+        let mut fields = self.action(AV, "GetTransportInfo", &[]).await?;
+        fields.extend(self.action(AV, "GetPositionInfo", &[]).await?);
+        let mut info = Info::from_fields(fields);
+        if info.uri.is_empty() || info.uri == "NOT_IMPLEMENTED" {
+            info.uri = self.media_uri().await?.unwrap_or_default();
+        }
+        info.volume = self.volume().await.ok();
+        info.muted = self.muted().await.ok();
+        Ok(info)
     }
-    pub async fn media_uri(&self) -> Result<Option<String>, Error> {
+    pub(crate) async fn media_uri(&self) -> Result<Option<String>, Error> {
         Ok(self
             .action(AV, "GetMediaInfo", &[])
             .await?
             .remove("CurrentURI"))
     }
-    pub async fn volume(&self) -> Result<u8, Error> {
+    pub(crate) async fn volume(&self) -> Result<u8, Error> {
         self.action(RC, "GetVolume", &[("Channel", "Master")])
             .await?
             .get("CurrentVolume")
             .and_then(|s| volume(s))
             .ok_or(Error::Invalid)
     }
-    pub async fn muted(&self) -> Result<bool, Error> {
+    pub(crate) async fn muted(&self) -> Result<bool, Error> {
         self.action(RC, "GetMute", &[("Channel", "Master")])
             .await?
             .get("CurrentMute")
             .and_then(|s| boolean(s))
             .ok_or(Error::Invalid)
     }
-    pub async fn set_volume(&self, value: u8) -> Result<(), Error> {
+    pub(crate) async fn set_volume(&self, value: u8) -> Result<(), Error> {
         self.action(
             RC,
             "SetVolume",
@@ -541,7 +558,7 @@ impl Upnp {
         .await
         .map(drop)
     }
-    pub async fn set_mute(&self, value: bool) -> Result<(), Error> {
+    pub(crate) async fn set_mute(&self, value: bool) -> Result<(), Error> {
         self.action(
             RC,
             "SetMute",
@@ -553,7 +570,7 @@ impl Upnp {
         .await
         .map(drop)
     }
-    pub async fn device_info(&self) -> Result<DeviceInfo, Error> {
+    pub(crate) async fn device_info(&self) -> Result<DeviceInfo, Error> {
         let data = self.action(RC, "GetControlDeviceInfo", &[]).await?;
         let status: serde_json::Value =
             serde_json::from_str(data.get("Status").ok_or(Error::Invalid)?)

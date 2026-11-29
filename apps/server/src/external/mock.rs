@@ -30,6 +30,8 @@ pub(super) struct Firmware {
     pub(super) calls: Vec<(String, BTreeMap<String, String>)>,
     pub(super) next: String,
     pub(super) standard: bool,
+    pub(super) faults: std::collections::HashSet<String>,
+    pub(super) bad_info: bool,
     pub(super) generic: bool,
     pub(super) play_gate: Option<Arc<PlayGate>>,
 }
@@ -71,7 +73,7 @@ impl Mock {
                 ("RelTime", "00:01:00"),
                 ("TrackDuration", "00:01:00"),
                 ("CurrentTransportState", "STOPPED"),
-                ("PlayMedium", "DLNA"),
+                ("PlayMedium", "THIRD-DLNA"),
                 ("CurrentVolume", "30"),
                 ("CurrentMute", "0"),
             ] {
@@ -108,7 +110,7 @@ impl Mock {
         let description = self.description().await;
         Device {
             player_id: super::upnp::external_player_id(&description.udn),
-            description,
+            control: super::upnp::Upnp::new(description),
             fixed_volume: false,
             external_source: None,
             reachable: true,
@@ -153,12 +155,20 @@ async fn soap(
         .collect();
     assert_eq!(args["InstanceID"], "0");
     let mut f = f.lock().unwrap();
+    f.calls.push((name.into(), args.clone()));
+    if f.faults.contains(name) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+    }
+    if name == "GetInfoEx" && f.bad_info {
+        return (StatusCode::OK, "invalid XML".into());
+    }
     let mut fields = String::new();
     match name {
         "SetAVTransportURI" => f.set("TrackURI", &args["CurrentURI"]),
         "SetNextAVTransportURI" => f.next = args["NextURI"].clone(),
         "GetInfoEx" if f.standard => return (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
-        "GetInfoEx" | "GetPositionInfo" | "GetTransportInfo" | "GetVolume" | "GetMute" => {
+        "GetInfoEx" | "GetPositionInfo" | "GetTransportInfo" | "GetMediaInfo" | "GetVolume"
+        | "GetMute" => {
             for (k, v) in &f.info {
                 let include = match name {
                     "GetInfoEx" => true,
@@ -167,6 +177,7 @@ async fn soap(
                         "RelTime" | "TrackDuration" | "TrackURI" | "TrackMetaData"
                     ),
                     "GetTransportInfo" => k == "CurrentTransportState",
+                    "GetMediaInfo" => k == "CurrentURI",
                     "GetVolume" => k == "CurrentVolume",
                     _ => k == "CurrentMute",
                 };
@@ -192,7 +203,6 @@ async fn soap(
         "Pause" => (),
         _ => panic!("unexpected action {name}"),
     }
-    f.calls.push((name.into(), args));
     (
         StatusCode::OK,
         format!(

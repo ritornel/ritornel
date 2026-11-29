@@ -1427,11 +1427,7 @@ mod tests {
                 .starts_with("config.toml:")
         );
     }
-}
 
-#[cfg(test)]
-mod external_player_tests {
-    use super::*;
     #[test]
     fn manual_players_accept_one_lan_location_per_entry() {
         let read = |entry: &str| {

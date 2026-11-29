@@ -151,6 +151,7 @@ impl Stores {
 /// What every session of a running server shares.
 #[derive(Debug)]
 pub(crate) struct Core {
+    devices: tokio::sync::watch::Sender<crate::external::discovery::Devices>,
     discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
     pub(crate) stream_tokens: crate::external::StreamTokens,
@@ -368,6 +369,7 @@ impl Core {
         })?;
         Ok(Self {
             fanout,
+            devices: tokio::sync::watch::channel(Default::default()).0,
             discovery_config: Default::default(),
             discovery: Default::default(),
             stream_tokens: Default::default(),
@@ -445,6 +447,36 @@ impl Core {
         lock(&self.this).name.clone()
     }
 
+    pub(crate) fn external_devices(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::external::discovery::Devices> {
+        self.devices.subscribe()
+    }
+
+    /// Construct a restored network output before its first discovery result.
+    #[allow(dead_code, reason = "used by the external player dispatch layer")]
+    pub(crate) fn external_renderer(
+        &self,
+        id: Id,
+        listener: std::net::SocketAddr,
+    ) -> Result<crate::external::renderer::UpnpRenderer, ritornel_engine::playback::RenderError>
+    {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            ritornel_engine::playback::RenderError::output(
+                ritornel_contract::OutputProblemReason::Unreachable,
+                None,
+                "the hub runtime is unavailable",
+            )
+        })?;
+        crate::external::renderer::UpnpRenderer::new(
+            runtime,
+            id,
+            self.external_devices(),
+            listener,
+            self.stream_tokens.clone(),
+            Default::default(),
+        )
+    }
     pub(crate) fn configure_discovery(&self, listen: crate::Listen, manual: Vec<url::Url>) {
         *lock(&self.discovery_config) = Some((listen, manual));
         if self.is_hub() {
@@ -461,6 +493,7 @@ impl Core {
                 listen,
                 manual,
                 self.clock.clone(),
+                self.devices.clone(),
             );
         }
     }

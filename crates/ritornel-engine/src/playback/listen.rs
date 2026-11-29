@@ -139,6 +139,8 @@ pub(crate) struct Listen {
     pause_count: i64,
     /// The span playing it now.
     live: Option<u64>,
+    /// Frames already folded at a remote seek within the live span.
+    folded_frames: u64,
     pub(crate) ended: Option<Ended>,
 }
 
@@ -158,6 +160,7 @@ impl Listen {
             seek_count: 0,
             pause_count: 0,
             live: None,
+            folded_frames: 0,
             ended: None,
         }
     }
@@ -291,12 +294,12 @@ impl Recorder {
 
     /// The frames of `progress` that the open listen has not been told of.
     pub(crate) fn live(&self, progress: Progress) -> u64 {
-        let playing = self.open.as_ref().and_then(|listen| listen.live);
-        if playing == Some(progress.span) {
-            progress.frames
-        } else {
-            0
-        }
+        self.open
+            .as_ref()
+            .filter(|listen| listen.live == Some(progress.span))
+            .map_or(0, |listen| {
+                progress.frames.saturating_sub(listen.folded_frames)
+            })
     }
 
     /// The output is closed under the open listen, paused: it stays open
@@ -353,6 +356,18 @@ impl Recorder {
                 at,
                 ref end,
             } => self.ended(span, frames, end, time(at)),
+            Event::RemoteSeek {
+                span,
+                frames,
+                position_ms,
+            } => {
+                if let Some(open) = self.open.as_mut().filter(|l| l.live == Some(span)) {
+                    open.heard(frames.saturating_sub(open.folded_frames));
+                    open.folded_frames = frames;
+                    open.seek(i64::try_from(position_ms).unwrap_or(i64::MAX));
+                    self.changed = true;
+                }
+            }
             // Not of a span. The player says when it paused.
             Event::RemotePaused | Event::RemoteResumed | Event::RemoteVolume { .. } => {}
         }
@@ -366,6 +381,7 @@ impl Recorder {
             if open.live.is_none() && spec.continues == Some(open.started.listen_id) {
                 open.counted_at(spec.rate);
                 open.live = Some(span);
+                open.folded_frames = 0;
                 self.held = None;
                 return;
             }
@@ -394,7 +410,8 @@ impl Recorder {
         };
         let id = open.started.listen_id;
         if open.live == Some(span) {
-            open.heard(frames);
+            open.heard(frames.saturating_sub(open.folded_frames));
+            open.folded_frames = 0;
             open.live = None;
         } else if open.live.is_some() || spec.continues != Some(id) {
             // Not its listen's: a span that was never heard.

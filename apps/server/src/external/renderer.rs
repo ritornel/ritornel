@@ -1,7 +1,7 @@
 //! A synchronous Renderer handle. Only its actor waits for HTTP or the polling clock.
 
 use super::{
-    discovery::Device,
+    discovery::{Device, Devices},
     stream::{Lease, StreamFile, StreamTokens, hub_lan_ip_for},
     upnp::{self, Upnp},
 };
@@ -18,23 +18,32 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::mpsc,
-    time::{Instant, MissedTickBehavior},
+    sync::{mpsc, watch},
+    time::Instant,
 };
 
+mod actor;
 mod state;
 use state::{State, Track};
 
 #[derive(Clone, Copy, Debug)]
-pub struct Timing {
+pub(crate) struct Timing {
     pub poll: Duration,
     pub startup: Duration,
     pub seek_settle: Duration,
+    pub buffering: Duration,
+    pub poll_grace: Duration,
+    pub control_settle: Duration,
+    pub carry_settle: Duration,
 }
 impl Default for Timing {
     fn default() -> Self {
         Self {
             poll: Duration::from_secs(1),
+            buffering: Duration::from_secs(30),
+            poll_grace: Duration::from_secs(18),
+            control_settle: Duration::from_secs(4),
+            carry_settle: Duration::from_millis(2500),
             startup: Duration::from_secs(5),
             seek_settle: Duration::from_millis(1500),
         }
@@ -54,38 +63,8 @@ enum Action {
         ms: u64,
         clear_next: bool,
     },
-    Volume {
-        volume: Option<u8>,
-        muted: bool,
-    },
+    Volume,
 }
-impl Action {
-    async fn send(&self, upnp: &Upnp) -> Result<(), upnp::Error> {
-        match self {
-            Self::Uri {
-                next,
-                uri,
-                metadata,
-            } => upnp.set_uri(*next, uri, metadata).await,
-            Self::Play => upnp.play().await,
-            Self::Pause => upnp.pause().await,
-            Self::Stop => upnp.stop().await,
-            Self::Seek { ms, clear_next } => {
-                if *clear_next {
-                    upnp.set_uri(true, "", "").await?;
-                }
-                upnp.seek(*ms).await
-            }
-            Self::Volume { volume, muted } => {
-                if let Some(v) = volume {
-                    upnp.set_volume(*v).await?;
-                }
-                upnp.set_mute(*muted).await
-            }
-        }
-    }
-}
-
 struct Command {
     epoch: u64,
     serial: u64,
@@ -96,11 +75,10 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub struct UpnpRenderer {
-    name: String,
-    fixed_volume: bool,
-    endpoint: SocketAddr,
-    device_ip: std::net::IpAddr,
+pub(crate) struct UpnpRenderer {
+    id: ritornel_contract::Id,
+    devices: watch::Receiver<Devices>,
+    listener: SocketAddr,
     tokens: StreamTokens,
     shared: Shared,
     commands: mpsc::UnboundedSender<Command>,
@@ -108,62 +86,51 @@ pub struct UpnpRenderer {
 impl fmt::Debug for UpnpRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpnpRenderer")
-            .field("name", &self.name)
+            .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
 impl UpnpRenderer {
     /// The bound listener supplies its actual port. Routing selects the address
     /// reachable on the device's interface even on a multihomed hub.
-    pub fn new(
+    pub(crate) fn new(
         runtime: &Handle,
-        device: &Device,
+        id: ritornel_contract::Id,
+        devices: watch::Receiver<Devices>,
         listener: SocketAddr,
         tokens: StreamTokens,
         timing: Timing,
     ) -> Result<Self, RenderError> {
-        let (renderer, actor) = Self::prepare_actor(device, listener, tokens, timing)?;
+        let (renderer, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
         runtime.spawn(actor.run(timing.poll));
         Ok(renderer)
     }
-
     fn prepare_actor(
-        device: &Device,
+        id: ritornel_contract::Id,
+        devices: watch::Receiver<Devices>,
         listener: SocketAddr,
         tokens: StreamTokens,
         timing: Timing,
     ) -> Result<(Self, Actor), RenderError> {
-        let ip = device.description.renderer_ip;
-        if listener.ip().is_loopback() && !ip.is_loopback() {
-            return Err(unreachable(
-                "the hub listens on loopback; enable a private-network listener for this player",
-            ));
-        }
-        if listener.is_ipv4() != ip.is_ipv4() {
-            return Err(unreachable(format!(
-                "the hub listener and renderer {ip} need a common address family"
-            )));
-        }
-        let hub = hub_lan_ip_for(ip)
-            .map_err(|_| unreachable(format!("no LAN route from the hub to {ip}")))?;
         if timing.poll.is_zero() {
             return Err(unreachable("the renderer poll interval must be positive"));
         }
-        let endpoint = SocketAddr::new(hub, listener.port());
-        let shared = Arc::new(Mutex::new(State::new(endpoint, timing)));
+        let shared = Arc::new(Mutex::new(State::new(listener, timing)));
         let (commands, rx) = mpsc::unbounded_channel();
         let actor = Actor {
-            upnp: Upnp::new(device.description.clone()),
+            id,
+            devices: devices.clone(),
+            listener,
+            tokens: tokens.clone(),
             shared: shared.clone(),
             commands: rx,
             serial: 0,
         };
         Ok((
             Self {
-                name: device.description.friendly_name.clone(),
-                fixed_volume: device.fixed_volume,
-                endpoint,
-                device_ip: ip,
+                id,
+                devices,
+                listener,
                 tokens,
                 shared,
                 commands,
@@ -171,7 +138,14 @@ impl UpnpRenderer {
             actor,
         ))
     }
-
+    fn device(&self) -> Result<Device, RenderError> {
+        self.devices
+            .borrow()
+            .get(&self.id)
+            .filter(|d| d.reachable)
+            .cloned()
+            .ok_or_else(|| unreachable("the external player is offline"))
+    }
     fn send(&self, s: &mut State, action: Action) {
         s.serial = s.serial.wrapping_add(1);
         if self
@@ -196,6 +170,9 @@ impl UpnpRenderer {
         start: u64,
         next: bool,
     ) -> Result<(Track, Format, Action), RenderError> {
+        let device = self.device()?;
+        let ip = device.control.device.renderer_ip;
+        let endpoint = stream_endpoint(self.listener, ip)?;
         verify(path, facts)?;
         let mime = meta
             .mime
@@ -210,7 +187,7 @@ impl UpnpRenderer {
             path: path.into(),
             facts,
             mime,
-            allowed_audio_ip: self.device_ip,
+            allowed_audio_ip: ip,
             art_id: meta.art_id,
             audio_hits: Arc::new(AtomicU64::new(0)),
         });
@@ -218,9 +195,7 @@ impl UpnpRenderer {
             .tokens
             .reserve()
             .map_err(|e| unreachable(e.to_string()))?;
-        let uri = lease.url(self.endpoint, &format!("track.{ext}"));
-        let cover = meta.art_id.map(|_| lease.url(self.endpoint, "cover.jpg"));
-        let metadata = upnp::didl(meta, &uri, cover.as_deref());
+        let uri = lease.url(endpoint, &format!("track.{ext}"));
         let format = Format {
             codec: ext.to_owned(),
             sample_rate_hz: meta.sample_rate_hz.unwrap_or_default(),
@@ -228,25 +203,39 @@ impl UpnpRenderer {
             bits: meta.bit_depth,
             duration_ms: meta.duration_ms,
         };
-        Ok((
-            Track {
-                lease,
-                file,
-                uri: uri.clone(),
-                span,
-                start,
-                position: start,
-                meta: meta.clone(),
-                began: false,
-            },
-            format,
-            Action::Uri {
-                next,
-                uri,
-                metadata,
-            },
-        ))
+        let track = Track {
+            lease,
+            endpoint,
+            file,
+            uri,
+            span,
+            start,
+            position: start,
+            meta: meta.clone(),
+            began: false,
+            frames: 0,
+            sampled: None,
+        };
+        let action = track.set_uri(next);
+        Ok((track, format, action))
     }
+}
+fn stream_endpoint(listener: SocketAddr, ip: std::net::IpAddr) -> Result<SocketAddr, RenderError> {
+    if listener.ip().is_loopback() && !ip.is_loopback() {
+        return Err(unreachable(
+            "the hub listens on loopback; enable a private-network listener for this player",
+        ));
+    }
+    if ip.is_ipv4() != listener.is_ipv4() {
+        return Err(unreachable(
+            "the hub listener and renderer need a common address family",
+        ));
+    }
+    Ok(SocketAddr::new(
+        hub_lan_ip_for(ip)
+            .map_err(|_| unreachable(format!("no LAN route from the hub to {ip}")))?,
+        listener.port(),
+    ))
 }
 fn verify(path: &Path, facts: FileFacts) -> Result<(), RenderError> {
     let metadata = path.metadata().map_err(|e| RenderError {
@@ -285,7 +274,10 @@ impl Renderer for UpnpRenderer {
         1000
     }
     fn name(&self) -> String {
-        self.name.clone()
+        self.devices.borrow().get(&self.id).map_or_else(
+            || self.id.to_string(),
+            |d| d.control.device.friendly_name.clone(),
+        )
     }
     fn mode(&self) -> OutputMode {
         OutputMode::Direct
@@ -304,6 +296,7 @@ impl Renderer for UpnpRenderer {
         let (track, format, action) = self.prepare(path, facts, meta, span, start_ms, false)?;
         let mut s = lock(&self.shared);
         s.reset();
+        s.endpoint = track.endpoint;
         s.current = Some(track);
         self.send(&mut s, action);
         Ok(format)
@@ -315,46 +308,77 @@ impl Renderer for UpnpRenderer {
         meta: &TrackMeta,
         span: u64,
     ) -> Result<Option<Format>, RenderError> {
-        let mut s = lock(&self.shared);
-        if s.current.is_none() || s.next.is_some() || s.lost.is_some() {
+        let can_queue = |s: &State| s.current.is_some() && s.next.is_none() && s.lost.is_none();
+        if !can_queue(&lock(&self.shared)) {
             return Ok(None);
         }
         let (track, format, action) = self.prepare(path, facts, meta, span, 0, true)?;
+        let mut s = lock(&self.shared);
+        if !can_queue(&s) {
+            return Ok(None);
+        }
         s.next = Some(track);
-        self.send(&mut s, action);
+        if s.playing {
+            self.send(&mut s, action);
+        } else {
+            s.deferred_next = Some(action);
+        }
         Ok(Some(format))
     }
     fn play(&mut self) {
         let mut s = lock(&self.shared);
         if s.current.is_some() {
-            s.expect_playing = Some(true);
+            let until = Instant::now() + s.timing.control_settle;
+            s.transport.command(true, until);
             self.send(&mut s, Action::Play);
         }
     }
     fn pause(&mut self) {
         let mut s = lock(&self.shared);
         if s.current.is_some() {
-            s.expect_playing = Some(false);
+            let until = Instant::now() + s.timing.control_settle;
+            s.transport.command(false, until);
+            // An intentional pause can leave a buffering device at STOPPED.
+            // Keep observing its URI while the startup deadline is suspended.
             s.loading = None;
             self.send(&mut s, Action::Pause);
         }
     }
     fn seek(&mut self, of: u64, ms: u64, span: u64) -> Result<(), RenderError> {
+        // A poll may promote next while metadata is read. Resolve the named span
+        // again under the lock before committing the verified seek.
+        let (file, meta) = {
+            let s = lock(&self.shared);
+            if let Some(t) = s.current.as_ref().filter(|t| t.span == of) {
+                (t.file.clone(), t.meta.clone())
+            } else if let Some((_, f, m)) = s.previous.as_ref().filter(|(n, _, _)| *n == of) {
+                (f.clone(), m.clone())
+            } else {
+                return Err(unreachable("the requested span is no longer loaded"));
+            }
+        };
+        verify(&file.path, file.facts)?;
         let mut s = lock(&self.shared);
-        if let Some((_, file, meta)) = s.previous.as_ref().filter(|(old, _, _)| *old == of) {
-            // The device joined between the player's last drain and its seek.
-            // Reopen the requested file with a fresh capability.
-            let (track, _, load) = self.prepare(&file.path, file.facts, meta, span, ms, false)?;
-            let play = s.expect_playing.unwrap_or(s.playing);
+        if s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
+            drop(s);
+            let (track, _, load) = self.prepare(&file.path, file.facts, &meta, span, ms, false)?;
+            s = lock(&self.shared);
+            if !s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
+                return Err(unreachable("the requested span is no longer loaded"));
+            }
+            let play = s.transport.value.unwrap_or(s.playing);
             s.reset();
+            s.endpoint = track.endpoint;
             s.current = Some(track);
             self.send(&mut s, load);
             if play {
-                s.expect_playing = Some(true);
+                let until = Instant::now() + s.timing.control_settle;
+                s.transport.command(true, until);
                 self.send(&mut s, Action::Play);
             }
             return Ok(());
         }
+        let restarting = s.restart_at.is_some();
         let seek_in_flight = s.seek_sent;
         let at = s.now();
         let track = s.current.as_mut().filter(|t| t.span == of).ok_or_else(|| {
@@ -364,15 +388,20 @@ impl Renderer for UpnpRenderer {
                 "the renderer has already left this span",
             )
         })?;
-        verify(&track.file.path, track.file.facts)?;
+
         let ended = track.end(at, End::Replaced);
         track.span = span;
         track.start = ms;
         track.position = ms;
-        let seek_now = track.began || seek_in_flight;
+        track.frames = 0;
+        track.sampled = None;
+        let seek_now = !restarting && (track.began || seek_in_flight);
         track.began = false;
+        if restarting {
+            s.restart_at = Some(ms);
+        }
         s.events.push(ended);
-        let clear_next = s.next.take().is_some();
+        let clear_next = s.discard_next();
         s.carry = None;
         if seek_now {
             s.seek_sent = true;
@@ -384,8 +413,10 @@ impl Renderer for UpnpRenderer {
     }
     fn cancel_next(&mut self) -> bool {
         let mut s = lock(&self.shared);
-        if s.next.take().is_some() {
-            self.send(&mut s, clear_uri());
+        if s.next.is_some() {
+            if s.discard_next() {
+                self.send(&mut s, clear_uri());
+            }
             true
         } else {
             !s.events.iter().any(|e| {
@@ -424,20 +455,32 @@ impl Renderer for UpnpRenderer {
         lock(&self.shared).now()
     }
     fn set_output_volume(&mut self, volume: f32, muted: bool) {
+        let Ok(device) = self.device() else {
+            return;
+        };
         let mut s = lock(&self.shared);
-        let volume = (!self.fixed_volume).then(|| (volume.clamp(0., 1.) * 100.).round() as u8);
+        let volume = (!device.fixed_volume).then(|| (volume.clamp(0., 1.) * 100.).round() as u8);
+        let until = Instant::now() + s.timing.control_settle;
         if let Some(v) = volume {
-            s.volume.command(v);
+            s.volume.command(v, until);
         }
-        s.muted.command(muted);
-        self.send(&mut s, Action::Volume { volume, muted });
+        s.muted.command(muted, until);
+        if s.pending_volume.replace((volume, muted)).is_none() {
+            let _ = self.commands.send(Command {
+                epoch: s.epoch,
+                serial: s.serial,
+                action: Action::Volume,
+            });
+        }
     }
     fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
         let s = lock(&self.shared);
         let Some(t) = s.current.as_ref().filter(|t| t.span == of) else {
             return Err(unreachable("the track is no longer loaded"));
         };
-        verify(&t.file.path, t.file.facts)
+        let file = t.file.clone();
+        drop(s);
+        verify(&file.path, file.facts)
     }
 }
 impl Drop for UpnpRenderer {
@@ -455,109 +498,13 @@ fn clear_uri() -> Action {
 }
 
 struct Actor {
-    upnp: Upnp,
+    id: ritornel_contract::Id,
+    devices: watch::Receiver<Devices>,
+    listener: SocketAddr,
+    tokens: StreamTokens,
     shared: Shared,
     commands: mpsc::UnboundedReceiver<Command>,
     serial: u64,
-}
-
-impl Actor {
-    async fn run(mut self, interval: Duration) {
-        let mut poll = tokio::time::interval(interval);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                command = self.commands.recv() => match command {
-                    Some(command) => self.control(command).await,
-                    None => break,
-                },
-                _ = poll.tick() => self.poll(Instant::now).await,
-            }
-        }
-    }
-    async fn control(&mut self, command: Command) {
-        self.serial = command.serial;
-        let independent = matches!(command.action, Action::Stop | Action::Volume { .. });
-        {
-            let mut s = lock(&self.shared);
-            if !independent && s.epoch != command.epoch {
-                return;
-            }
-            if let Action::Uri { next, uri, .. } = &command.action
-                && !uri.is_empty()
-            {
-                let track = if *next { &s.next } else { &s.current };
-                let Some(track) = track.as_ref().filter(|t| &t.uri == uri) else {
-                    return;
-                };
-                if let Err(e) = track.lease.publish(track.file.clone()) {
-                    s.fail(unreachable(e.to_string()));
-                    return;
-                }
-            }
-        }
-        let result = command.action.send(&self.upnp).await;
-        let mut s = lock(&self.shared);
-        if s.epoch != command.epoch || matches!(command.action, Action::Stop) {
-            return;
-        }
-        match result {
-            Err(upnp::Error::Fault) if matches!(&command.action,Action::Uri{next:true,uri,..} if !uri.is_empty()) => {
-                if let Action::Uri { uri, .. } = &command.action
-                    && s.next.as_ref().is_some_and(|t| t.uri == *uri)
-                {
-                    s.next = None;
-                }
-            }
-            Err(error) => s.fail(control_error(error)),
-            Ok(())
-                if matches!(command.action, Action::Play)
-                    && s.current.as_ref().is_some_and(|t| !t.began)
-                    && s.expect_playing == Some(true) =>
-            {
-                s.loading = Some(Instant::now());
-            }
-            Ok(()) if matches!(command.action, Action::Seek { .. }) => {
-                s.settling = Some(Instant::now() + s.timing.seek_settle)
-            }
-            _ => {}
-        }
-    }
-    async fn poll(&self, now: impl Fn() -> Instant) {
-        {
-            let s = lock(&self.shared);
-            if s.current.is_none() || s.serial != self.serial {
-                return;
-            }
-        }
-        let observed = self.upnp.info().await;
-        let seek = {
-            let mut s = lock(&self.shared);
-            if s.serial != self.serial {
-                return;
-            }
-            match observed {
-                Ok(info) => s.observe(&info, now()),
-                Err(e) => {
-                    if !s.startup_failed(now()) && s.loading.is_none() {
-                        s.fail(control_error(e));
-                    }
-                    None
-                }
-            }
-        };
-        if let Some(ms) = seek {
-            let result = self.upnp.seek(ms).await;
-            let mut s = lock(&self.shared);
-            if s.serial == self.serial {
-                match result {
-                    Ok(()) => s.settling = Some(now() + s.timing.seek_settle),
-                    Err(e) => s.fail(control_error(e)),
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

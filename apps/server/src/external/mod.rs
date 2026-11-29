@@ -1,10 +1,13 @@
 //! Hub-side discovery, control and media delivery for external network players.
+
+pub(crate) mod discovery;
+pub(crate) mod renderer;
 mod stream;
-pub mod upnp;
-pub use stream::{StreamTokens, hub_lan_ip_for};
-pub mod discovery;
+pub(crate) mod upnp;
+
+pub(crate) use stream::StreamTokens;
+
 #[cfg(test)]
 mod mock;
-pub mod renderer;
 #[cfg(test)]
 mod stream_tests;

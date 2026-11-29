@@ -11,7 +11,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct StreamFile {
     pub path: PathBuf,
     pub facts: FileFacts,
@@ -33,7 +33,7 @@ struct Table {
     closed: bool,
 }
 #[derive(Clone, Default)]
-pub struct StreamTokens(Arc<Mutex<Table>>);
+pub(crate) struct StreamTokens(Arc<Mutex<Table>>);
 
 impl fmt::Debug for StreamTokens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -117,7 +117,7 @@ impl StreamTokens {
     }
 }
 
-pub fn hub_lan_ip_for(renderer_ip: IpAddr) -> io::Result<IpAddr> {
+pub(crate) fn hub_lan_ip_for(renderer_ip: IpAddr) -> io::Result<IpAddr> {
     let socket = UdpSocket::bind(if renderer_ip.is_ipv4() {
         "0.0.0.0:0"
     } else {

@@ -34,7 +34,7 @@ mod credential;
 mod data_dir;
 mod dispatch;
 mod error;
-pub mod external;
+pub(crate) mod external;
 mod hub_catalog;
 mod imports;
 mod invent;

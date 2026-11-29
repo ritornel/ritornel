@@ -1,6 +1,6 @@
 //! Discovery sources supply description URLs. Only a successful UPnP probe identifies a player.
 
-use super::upnp::{Description, Error, Upnp, external_player_id, fetch_description};
+use super::upnp::{Error, Upnp, external_player_id, fetch_description};
 use crate::Listen;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use ritornel_contract::Id;
@@ -25,21 +25,20 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Device {
+pub(crate) struct Device {
     pub player_id: Id,
-    pub description: Description,
+    pub control: Upnp,
     pub fixed_volume: bool,
     pub external_source: Option<String>,
     pub reachable: bool,
     /// When the current reachability began, in Unix milliseconds.
     pub since_ms: i64,
 }
-pub type Devices = BTreeMap<Id, Device>;
+pub(crate) type Devices = BTreeMap<Id, Device>;
 
 /// Dropping the registry stops the browsers, probes and timers it owns.
 #[derive(Debug)]
-pub struct ExternalDiscovery {
-    devices: watch::Receiver<Devices>,
+pub(crate) struct ExternalDiscovery {
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for ExternalDiscovery {
@@ -49,16 +48,17 @@ impl Drop for ExternalDiscovery {
 }
 
 impl ExternalDiscovery {
-    pub fn start_for_hub(listen: Listen, manual: Vec<Url>, clock: Arc<dyn Clock>) -> Option<Self> {
+    pub(crate) fn start_for_hub(
+        listen: Listen,
+        manual: Vec<Url>,
+        clock: Arc<dyn Clock>,
+        updates: watch::Sender<Devices>,
+    ) -> Option<Self> {
         if !listen.is_private() {
             return None;
         }
-        let (updates, devices) = watch::channel(Devices::new());
         let task = tokio::spawn(discover(manual, clock, updates));
-        Some(Self { devices, task })
-    }
-    pub fn subscribe(&self) -> watch::Receiver<Devices> {
-        self.devices.clone()
+        Some(Self { task })
     }
 }
 
@@ -74,7 +74,7 @@ enum Observation {
     Hidden(Id),
 }
 
-async fn probe(c: &Candidate) -> Result<Observation, Error> {
+async fn probe(c: &Candidate, known: &watch::Sender<Devices>) -> Result<Observation, Error> {
     let desc = match fetch_description(c.url.clone()).await {
         Err(Error::Unreachable) if c.fallback.is_some() => {
             fetch_description(c.fallback.clone().ok_or(Error::Invalid)?).await?
@@ -85,7 +85,10 @@ async fn probe(c: &Candidate) -> Result<Observation, Error> {
     if !c.manual && !desc.is_wiim_or_linkplay() {
         return Err(Error::Invalid);
     }
-    let upnp = Upnp::new(desc);
+    let upnp = match known.borrow().get(&id) {
+        Some(previous) => previous.control.at(desc),
+        None => Upnp::new(desc),
+    };
     let info = upnp.info().await?;
     if info.slave {
         return Ok(Observation::Hidden(id));
@@ -98,7 +101,7 @@ async fn probe(c: &Candidate) -> Result<Observation, Error> {
         .is_some_and(|v| v != "0");
     Ok(Observation::Visible(Box::new(Device {
         player_id: id,
-        description: upnp.device,
+        control: upnp,
         fixed_volume,
         external_source: info.external_source(),
         reachable: true,
@@ -111,11 +114,21 @@ struct Registry {
     devices: Devices,
     offline: BTreeMap<Id, Instant>,
     origins: BTreeMap<Id, Url>,
+    manual: HashSet<Url>,
 }
 impl Registry {
     fn observe(&mut self, url: &Url, result: Result<Observation, Error>, now: Instant, ms: i64) {
         match result {
             Ok(Observation::Visible(mut device)) => {
+                // Keep the manual URL while it answers. Equal priority aliases
+                // have a deterministic order independent of probe completion.
+                let priority = |url: &Url| !self.manual.contains(url);
+                if let Some(old) = self.origins.get(&device.player_id)
+                    && !self.offline.contains_key(&device.player_id)
+                    && (priority(old), old) < (priority(url), url)
+                {
+                    return;
+                }
                 self.offline.remove(&device.player_id);
                 self.origins.insert(device.player_id, url.clone());
                 device.since_ms = self
@@ -163,10 +176,12 @@ async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sende
     browsers.spawn(ssdp(source));
     let mut refresh = tokio::time::interval(PROBE_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut registry = Registry::default();
+    let mut registry = Registry {
+        manual: manual.into_iter().collect(),
+        ..Default::default()
+    };
     let mut pending = HashSet::new();
     let mut probes = JoinSet::new();
-    let manual: HashSet<_> = manual.into_iter().collect();
     let mut work = std::collections::VecDeque::<Candidate>::new();
     loop {
         while probes.len() < 8
@@ -175,12 +190,13 @@ async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sende
             if !pending.insert(c.url.clone()) {
                 continue;
             }
-            c.manual = manual.contains(&c.url);
+            c.manual = registry.manual.contains(&c.url);
+            let known = updates.clone();
             probes.spawn(async move {
-                let result = probe(&c).await;
+                let result = probe(&c, &known).await;
                 let url = match &result {
                     Ok(Observation::Visible(d)) if !c.manual => {
-                        d.description.description_url.clone()
+                        d.control.device.description_url.clone()
                     }
                     _ => c.url.clone(),
                 };
@@ -189,9 +205,9 @@ async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sende
         }
         tokio::select! {
             _ = refresh.tick() => {
-                for url in manual.iter().chain(registry.origins.values()) {
+                for url in registry.manual.iter().chain(registry.origins.values()) {
                     if !pending.contains(url) && !work.iter().any(|c| &c.url == url) {
-                        work.push_back(Candidate { url: url.clone(), manual: manual.contains(url), fallback: None });
+                        work.push_back(Candidate { url: url.clone(), manual: registry.manual.contains(url), fallback: None });
                     }
                 }
             }
@@ -203,6 +219,9 @@ async fn discover(manual: Vec<Url>, clock: Arc<dyn Clock>, updates: watch::Sende
             }
             Some(Ok((candidate, url, result))) = probes.join_next(), if !probes.is_empty() => {
                 pending.remove(&candidate);
+                if let Err(error) = &result {
+                    tracing::debug!(%error, "renderer discovery probe failed");
+                }
                 registry.observe(&url, result, Instant::now(), clock.now_ms());
             }
             _ = async { if let Some(since)=registry.offline.values().min(){
@@ -230,39 +249,72 @@ async fn mdns(source: mpsc::Sender<Candidate>) {
             let _ = self.0.shutdown();
         }
     }
-    let Ok(daemon) = ServiceDaemon::new() else {
-        return;
+    let daemon = match ServiceDaemon::new() {
+        Ok(d) => Browser(d),
+        Err(error) => {
+            tracing::warn!(%error, "could not start mDNS discovery");
+            return;
+        }
     };
-    let daemon = Browser(daemon);
-    let Ok(events) = daemon.0.browse("_linkplay._tcp.local.") else {
-        return;
+    let events = match daemon.0.browse("_linkplay._tcp.local.") {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::warn!(%error, "could not browse LinkPlay services");
+            return;
+        }
     };
-    while let Ok(event) = events.recv_async().await {
-        if let ServiceEvent::ServiceResolved(s) = event {
-            for ip in s.get_addresses_v4() {
-                if ip.is_loopback() || !Listen::private_on_port(0).admits(ip.into()) {
+    let mut resolved = MdnsServices::default();
+    let mut refresh = tokio::time::interval(PROBE_INTERVAL);
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        let candidates = tokio::select! {
+            _ = refresh.tick() => resolved.candidates(),
+            event = events.recv_async() => match event {
+                Ok(ServiceEvent::ServiceResolved(service)) => {
+                    let port = service.get_port();
+                    let candidates = service.get_addresses_v4().into_iter()
+                        .filter(|ip| !ip.is_loopback() && Listen::private_on_port(0).admits((*ip).into()))
+                        .filter_map(|ip| Some(Candidate {
+                            url: location(ip, port)?,
+                            fallback: if port == 49152 { None } else { location(ip, 49152) },
+                            manual: false,
+                        }))
+                        .collect::<Vec<_>>();
+                    resolved.update(service.get_fullname(), candidates.clone());
+                    candidates
+                }
+                Ok(ServiceEvent::ServiceRemoved(_, name)) => {
+                    resolved.update(&name, Vec::new());
                     continue;
                 }
-                if let Some(url) = location(ip, s.get_port()) {
-                    let fallback = if s.get_port() == 49152 {
-                        None
-                    } else {
-                        location(ip, 49152)
-                    };
-                    if source
-                        .send(Candidate {
-                            url,
-                            fallback,
-                            manual: false,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "mDNS discovery stopped");
+                    return;
                 }
             }
+        };
+        for c in candidates {
+            if source.send(c).await.is_err() {
+                return;
+            }
         }
+    }
+}
+
+/// An mDNS record lives until removal, independently of HTTP probe failures.
+#[derive(Default)]
+struct MdnsServices(BTreeMap<String, Vec<Candidate>>);
+impl MdnsServices {
+    fn update(&mut self, name: &str, candidates: Vec<Candidate>) {
+        if candidates.is_empty() {
+            self.0.remove(name);
+        } else {
+            self.0.insert(name.into(), candidates);
+        }
+    }
+    fn candidates(&self) -> Vec<Candidate> {
+        self.0.values().flatten().cloned().collect()
     }
 }
 
@@ -272,8 +324,12 @@ async fn ssdp(source: mpsc::Sender<Candidate>) {
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let Ok(Ok(interfaces)) = tokio::task::spawn_blocking(if_addrs::get_if_addrs).await else {
-            continue;
+        let interfaces = match tokio::task::spawn_blocking(if_addrs::get_if_addrs).await {
+            Ok(Ok(interfaces)) => interfaces,
+            result => {
+                tracing::warn!(?result, "could not enumerate SSDP interfaces");
+                continue;
+            }
         };
         let mut searches = JoinSet::new();
         for i in interfaces {
@@ -284,7 +340,11 @@ async fn ssdp(source: mpsc::Sender<Candidate>) {
                 searches.spawn(search(ip, source.clone()));
             }
         }
-        while searches.join_next().await.is_some() {}
+        while let Some(result) = searches.join_next().await {
+            if let Ok(Err(error)) = result {
+                tracing::debug!(%error, "SSDP interface search failed");
+            }
+        }
     }
 }
 
@@ -363,12 +423,13 @@ mod tests {
             manual: false,
         };
         let mut reg = Registry::default();
+        let known = watch::channel(Devices::new()).0;
         let now = Instant::now();
         mock.set("SpotifyActive", "1");
-        reg.observe(&mock.url, probe(&candidate).await, now, 25);
+        reg.observe(&mock.url, probe(&candidate, &known).await, now, 25);
         assert!(reg.devices[&id].fixed_volume);
         assert_eq!(reg.devices[&id].external_source.as_deref(), Some("Spotify"));
-        reg.observe(&mock.url, probe(&candidate).await, now, 50);
+        reg.observe(&mock.url, probe(&candidate, &known).await, now, 50);
         assert_eq!(reg.devices[&id].since_ms, 25);
         reg.observe(&mock.url, Err(Error::Unreachable), now, 75);
         assert!(!reg.devices[&id].reachable);
@@ -376,9 +437,9 @@ mod tests {
         assert_eq!(reg.devices[&id].since_ms, 75);
         reg.expire(now + GRACE, GRACE);
         assert!(reg.devices.is_empty());
-        reg.observe(&mock.url, probe(&candidate).await, now, 100);
+        reg.observe(&mock.url, probe(&candidate, &known).await, now, 100);
         mock.set("SlaveFlag", "1");
-        reg.observe(&mock.url, probe(&candidate).await, now, 125);
+        reg.observe(&mock.url, probe(&candidate, &known).await, now, 125);
         assert!(reg.devices.is_empty());
     }
 
@@ -386,15 +447,19 @@ mod tests {
     async fn only_a_manual_entry_accepts_an_unbranded_device() {
         let mock = Mock::new().await;
         mock.firmware.lock().unwrap().generic = true;
+        let known = watch::channel(Devices::new()).0;
         let mut candidate = Candidate {
             url: mock.url.clone(),
             fallback: None,
             manual: false,
         };
-        assert!(matches!(probe(&candidate).await, Err(Error::Invalid)));
+        assert!(matches!(
+            probe(&candidate, &known).await,
+            Err(Error::Invalid)
+        ));
         candidate.manual = true;
         assert!(matches!(
-            probe(&candidate).await,
+            probe(&candidate, &known).await,
             Ok(Observation::Visible(_))
         ));
     }
@@ -417,13 +482,92 @@ mod tests {
         assert_eq!(device.max_volume.as_deref(), Some("100"));
     }
 
+    #[tokio::test]
+    async fn mdns_candidates_survive_failed_probes_and_expiry_until_service_removal() {
+        let mock = Mock::new().await;
+        let name = "speaker._linkplay._tcp.local.";
+        let mut resolved = MdnsServices::default();
+        resolved.update(
+            name,
+            vec![Candidate {
+                url: mock.url.clone(),
+                fallback: None,
+                manual: false,
+            }],
+        );
+        let mut registry = Registry::default();
+        let known = watch::channel(Devices::new()).0;
+        let now = Instant::now();
+        for ms in [0, 100, 200, 30300] {
+            let candidates = resolved.candidates();
+            let [candidate] = candidates.as_slice() else {
+                panic!("lost mDNS candidate")
+            };
+            let result = if ms == 0 || ms == 200 {
+                Err(Error::Unreachable)
+            } else {
+                probe(candidate, &known).await
+            };
+            registry.observe(
+                &candidate.url,
+                result,
+                now + Duration::from_millis(ms),
+                ms as i64,
+            );
+            if ms == 200 {
+                assert!(!registry.devices.values().next().unwrap().reachable);
+                registry.expire(now + Duration::from_millis(ms) + GRACE, GRACE);
+                assert!(registry.devices.is_empty());
+            }
+        }
+        assert!(registry.devices.values().next().unwrap().reachable);
+        resolved.update(name, Vec::new());
+        assert!(resolved.candidates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_alias_is_stable_and_discovery_shares_the_learned_transport_dialect() {
+        let manual = Mock::new().await;
+        let automatic = Mock::new().await;
+        manual.firmware.lock().unwrap().standard = true;
+        let mut registry = Registry {
+            manual: HashSet::from([manual.url.clone()]),
+            ..Default::default()
+        };
+        let known = watch::channel(Devices::new()).0;
+        for mock in [&manual, &automatic, &manual, &automatic] {
+            let candidate = Candidate {
+                url: mock.url.clone(),
+                fallback: None,
+                manual: mock.url == manual.url,
+            };
+            let observed = probe(&candidate, &known).await;
+            registry.observe(&mock.url, observed, Instant::now(), 0);
+            known.send_replace(registry.devices.clone());
+            let device = registry.devices.values().next().unwrap();
+            assert_eq!(device.control.device.description_url, manual.url);
+            assert_eq!(device.external_source, None);
+            device.control.info().await.unwrap();
+        }
+        let count = manual
+            .firmware
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(n, _)| n == "GetInfoEx")
+            .count();
+        assert_eq!(count, 1);
+    }
+
     #[test]
     fn loopback_does_not_start_browsers_and_ssdp_locations_belong_to_the_responder() {
         assert!(
             ExternalDiscovery::start_for_hub(
                 Listen::on_port(0),
                 vec![],
-                Arc::new(ritornel_engine::SystemClock)
+                Arc::new(ritornel_engine::SystemClock),
+                watch::channel(Devices::default()).0
             )
             .is_none()
         );

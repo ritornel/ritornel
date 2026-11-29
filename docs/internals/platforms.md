@@ -22,6 +22,8 @@ Ritornel was built on macOS first. Linux and Windows came early, while the code 
 
 The headless hub is the server built for Linux with `--no-default-features --features musicbrainz`: no sound, no media session, no Last.fm, and no system library beyond libc. MusicBrainz is reached over rustls.
 
+A private-network hub discovers external renderers with mDNS and SSDP multicast. The browser and SOAP client use Rust networking code on all platforms, including headless Linux. A loopback-only listener leaves multicast discovery off.
+
 The headless player is the server built for Linux with `--no-default-features --features audio-output`: sound through ALSA's `default` device, and no media session or Last.fm. It links `libasound` and libc. It is meant for a small board such as a Raspberry Pi, with `--name` saying what the speakers are called. `scripts/player-footprint.sh` reports its size and its memory at idle on the machine it runs on.
 
 Sound goes through `cpal` everywhere, and media keys go through `souvlaki` on macOS, `zbus` on Linux, and the `windows` crate's WinRT bindings in `ritornel-windows` on Windows.

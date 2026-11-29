@@ -147,6 +147,13 @@ pub enum Event {
         /// How.
         end: End,
     },
+    /// A control point moved the playhead during this span. Frames count only
+    /// audio heard through the old position; playback continues from position_ms.
+    RemoteSeek {
+        span: u64,
+        frames: u64,
+        position_ms: u64,
+    },
     /// The device was paused at the device.
     RemotePaused,
     /// The device was played on at the device, from where it was paused.

@@ -98,6 +98,7 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
         b"abcdefghij"
     );
     for (range, expected, content_range) in [
+        ("bytes=0-", "abcdefghij", "bytes 0-9/10"),
         ("bytes=2-5", "cdef", "bytes 2-5/10"),
         ("bytes=-2", "ij", "bytes 8-9/10"),
         ("bytes=7-", "hij", "bytes 7-9/10"),
@@ -113,6 +114,7 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
             expected.as_bytes()
         );
     }
+    assert_eq!(hits.load(Ordering::Relaxed), 5);
     let head = request(&http, Method::HEAD, audio.clone(), None).await;
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers()["content-length"], "10");
@@ -171,10 +173,75 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
             .status(),
         StatusCode::CONFLICT
     );
+    assert_eq!(
+        request(&http, Method::GET, audio.clone(), None)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 5);
     drop(own);
     assert_eq!(
         request(&http, Method::GET, audio, None).await.status(),
         StatusCode::NOT_FOUND
     );
     server.stop().await;
+}
+
+#[tokio::test]
+async fn revocation_and_shutdown_cut_off_an_open_response_between_chunks() {
+    use axum::{
+        Extension,
+        extract::{Path, State},
+    };
+    use futures_util::StreamExt;
+    let (core, scratch) = core();
+    let core = Arc::new(core);
+    let path = scratch.path().join("audio.flac");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(4 * 1024 * 1024).unwrap();
+    let peer: SocketAddr = "127.0.0.1:3333".parse().unwrap();
+    let grant = Arc::new(StreamFile {
+        path,
+        facts: FileFacts::of(&file.metadata().unwrap()),
+        mime: "audio/flac".into(),
+        allowed_audio_ip: peer.ip(),
+        art_id: None,
+        audio_hits: Default::default(),
+    });
+    for shutdown in [false, true] {
+        let lease = core.stream_tokens.reserve().unwrap();
+        lease.publish(grant.clone()).unwrap();
+        let url = lease.url(peer, "track.flac");
+        let token = url.rsplit('/').nth(1).unwrap();
+        let get = || {
+            listener::stream_file(
+                State(core.clone()),
+                Extension(peer),
+                Path((token.into(), "track.flac".into())),
+                Method::GET,
+                Default::default(),
+            )
+        };
+        let response = get().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let chunk = body.next().await.unwrap().unwrap();
+        assert!(!chunk.is_empty() && (chunk.len() as u64) < grant.facts.size_bytes);
+        if shutdown {
+            core.close_sessions();
+        } else {
+            drop(lease);
+        }
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        assert_eq!(get().await.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(
+        core.stream_tokens
+            .reserve()
+            .unwrap()
+            .publish(grant)
+            .is_err()
+    );
 }

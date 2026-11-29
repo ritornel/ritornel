@@ -556,6 +556,36 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
 }
 
 #[test]
+fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
+    use crate::playback::Event;
+    let mut rig = Rig::new();
+    let mut device = Device::restore(&rig);
+    device.play(&mut rig, 0);
+    device.pass(&mut rig, 5000);
+    let listen = device.player.open_listen().unwrap();
+    for (position_ms, interval) in [(50000, 2000), (1000, 3000)] {
+        let progress = device.fake.renderer().progress();
+        device.fake.remote(Event::RemoteSeek {
+            span: progress.span,
+            frames: progress.frames,
+            position_ms,
+        });
+        device.tick(&rig);
+        assert_eq!(device.player.state().position_ms, position_ms as i64);
+        device.pass(&mut rig, interval);
+        assert_eq!(
+            device.player.state().position_ms,
+            position_ms as i64 + interval
+        );
+    }
+    let request = rig.request("playback.stop");
+    device.player.stop(request, &rig.server).unwrap();
+    let heard = rig.server.staged_listen(listen).unwrap().unwrap().heard;
+    assert_eq!((heard.ms_played, heard.seek_count), (10000, 2));
+    assert_eq!(heard.ranges_json, "[[0,5000],[50000,52000]]");
+}
+
+#[test]
 fn a_device_played_on_after_its_queue_was_taken_keeps_its_queue() {
     use super::super::Event;
     let mut rig = Rig::new();

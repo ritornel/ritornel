@@ -892,7 +892,7 @@ const STREAM_ROUTE: &str = "/v1/stream/{token}/{name}";
 
 /// The accept loop already checked the TCP peer against Listen::admits. Only the
 /// renderer may fetch audio. A companion on the same LAN may display the cover.
-async fn stream_file(
+pub(crate) async fn stream_file(
     State(core): State<Arc<Core>>,
     Extension(peer): Extension<SocketAddr>,
     Path((token, name)): Path<(String, String)>,
@@ -935,6 +935,7 @@ async fn stream_file(
             .header(header::CACHE_CONTROL, "no-store")
             .header("transferMode.dlna.org", "Streaming")
             .header("contentFeatures.dlna.org", crate::external::upnp::FEATURES);
+        let fetching = method == Method::GET;
         let response = cache::ranged(
             response,
             entry.facts.size_bytes,
@@ -944,7 +945,7 @@ async fn stream_file(
             async { Ok((file, ())) },
         )
         .await;
-        if response.status().is_success() {
+        if fetching && response.status().is_success() {
             entry
                 .audio_hits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
