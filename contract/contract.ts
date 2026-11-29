@@ -5801,7 +5801,8 @@ export type Play = {
    */
   playId: string,
   /**
-   * When it began. Left out for a play with no date.
+   * When it was: when it began for a listen or stream, or when it ended
+   * for a player's log. Left out for a play with no date.
    */
   at?: number,
   /**
@@ -5822,7 +5823,8 @@ export type Play = {
   utcOffsetMinutes?: number,
   /**
    * Which clock its time rests on: `hub_age` or `server_wall` for a
-   * listen, `source_utc` for a play another service reported.
+   * listen, `source_utc` for a play another service reported, `device_wall`
+   * or `device_offset` for a player's log, or `none` for an undated play.
    */
   clockBasis: string,
   /**
@@ -5830,8 +5832,8 @@ export type Play = {
    */
   track: PlayedTrack,
   /**
-   * Audio rendered, over every listen of it. Left out for a play
-   * another service reported, whose played time is not known.
+   * Audio rendered, over every listen of it. Left out where played time is
+   * not known, such as a scrobble or a player's log.
    */
   msPlayed?: number,
   /**
