@@ -22,6 +22,7 @@ use gpui::{
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
 use crate::bar::PlayerBar;
+use crate::devices::{Devices, DevicesPage};
 use crate::frame::{self, Back};
 use crate::frost;
 use crate::history::HistoryPage;
@@ -116,6 +117,8 @@ pub(crate) enum Page {
     },
     /// History: the picture of your listening life.
     History(Entity<HistoryPage>),
+    /// The devices, and the page of the one chosen.
+    Devices(Entity<DevicesPage>),
     /// A tab whose page is not built yet.
     NotBuilt(Tab),
 }
@@ -125,6 +128,7 @@ impl Place for Page {
         match self {
             Self::Library | Self::Album { .. } | Self::Artist { .. } => Tab::Library,
             Self::History(_) => Tab::History,
+            Self::Devices(_) => Tab::Devices,
             Self::NotBuilt(tab) => *tab,
         }
     }
@@ -134,7 +138,7 @@ impl Place for Page {
             (Self::Library, Self::Library) => true,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
-            (Self::History(_), Self::History(_)) => true,
+            (Self::History(_), Self::History(_)) | (Self::Devices(_), Self::Devices(_)) => true,
             (Self::NotBuilt(tab), Self::NotBuilt(other)) => tab == other,
             _ => false,
         }
@@ -148,6 +152,7 @@ enum Shown {
     Album(Entity<Album>),
     Artist(Entity<Artist>),
     History(Entity<HistoryPage>),
+    Devices(Entity<DevicesPage>),
     NotBuilt(Tab),
 }
 
@@ -158,6 +163,7 @@ impl Shown {
             Page::Album { album, .. } => Self::Album(album.clone()),
             Page::Artist { artist, .. } => Self::Artist(artist.clone()),
             Page::History(history) => Self::History(history.clone()),
+            Page::Devices(devices) => Self::Devices(devices.clone()),
             Page::NotBuilt(tab) => Self::NotBuilt(*tab),
         }
     }
@@ -173,6 +179,7 @@ impl Shown {
             Self::Album(album) => album.read(cx).top,
             Self::Artist(artist) => artist.read(cx).top,
             Self::History(history) => history.read(cx).top,
+            Self::Devices(devices) => devices.read(cx).top,
             _ => 0.,
         }
     }
@@ -183,6 +190,7 @@ impl Shown {
             Self::Album(album) => album.read(cx).ready(),
             Self::Artist(artist) => artist.read(cx).ready(),
             Self::History(history) => history.read(cx).ready(),
+            Self::Devices(devices) => devices.read(cx).ready(cx),
             Self::Wall | Self::NotBuilt(_) => true,
         }
     }
@@ -209,6 +217,7 @@ impl Shown {
             Self::Album(album) => album.update(cx, |album, cx| album.seen(seen, cx)),
             Self::Artist(artist) => artist.update(cx, |artist, cx| artist.seen(seen, cx)),
             Self::History(history) => history.update(cx, |history, cx| history.seen(seen, cx)),
+            Self::Devices(devices) => devices.update(cx, |devices, cx| devices.seen(seen, cx)),
             _ => {}
         }
     }
@@ -228,6 +237,7 @@ impl Shown {
             Self::Album(album) => album.clone().into_any_element(),
             Self::Artist(artist) => artist.clone().into_any_element(),
             Self::History(history) => history.clone().into_any_element(),
+            Self::Devices(devices) => devices.clone().into_any_element(),
             Self::NotBuilt(tab) => crate::blank::not_built(*tab, height - TITLE_BAR - PLAYER_BAR),
         }
     }
@@ -256,6 +266,8 @@ pub(crate) struct Shell {
     notices: Entity<Notices>,
     /// Where the music plays, and the bar's picker of places.
     places: Entity<crate::places::Places>,
+    /// The devices music is synced to, followed whatever page is open.
+    devices: Entity<Devices>,
     bar: Entity<PlayerBar>,
     search: Entity<SearchBox>,
     pages: History<Page>,
@@ -286,6 +298,7 @@ pub(crate) struct Shell {
     _link: Subscription,
     _player: Subscription,
     _notices: Subscription,
+    _devices: Subscription,
 }
 
 impl Shell {
@@ -311,6 +324,9 @@ impl Shell {
         let noticed = cx.observe(&notices, |_, _, cx| cx.notify());
         let places =
             cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
+        let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
+        // The tab's badge says what they ask for.
+        let badged = cx.observe(&devices, |_, _, cx| cx.notify());
         let bar = cx.new(|cx| PlayerBar::new(link.clone(), player.clone(), places.clone(), cx));
         // The bar's cover, or its album's name, opens the album.
         let from_bar = cx.subscribe_in(
@@ -355,6 +371,7 @@ impl Shell {
             player,
             notices,
             places,
+            devices,
             bar,
             search,
             pages: History::new(Page::Library),
@@ -376,6 +393,7 @@ impl Shell {
             _link: followed,
             _player: heard,
             _notices: noticed,
+            _devices: badged,
         }
     }
 
@@ -542,7 +560,9 @@ impl Shell {
     /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing.
     pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let open = match (tab, self.pages.current()) {
-            (Tab::Library, Page::Library) | (Tab::History, Page::History(_)) => true,
+            (Tab::Library, Page::Library)
+            | (Tab::History, Page::History(_))
+            | (Tab::Devices, Page::Devices(_)) => true,
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
         };
@@ -554,6 +574,11 @@ impl Shell {
             Tab::History => {
                 let link = self.link.clone();
                 Page::History(cx.new(|cx| HistoryPage::new(&link, cx)))
+            }
+            Tab::Devices => {
+                let devices = self.devices.clone();
+                let home = self.focus.clone();
+                Page::Devices(cx.new(|cx| DevicesPage::new(devices, home, cx)))
             }
             _ => Page::NotBuilt(tab),
         };
@@ -1052,7 +1077,7 @@ impl Shell {
                     Target::Nowhere
                 }
             }
-            Page::History(_) | Page::NotBuilt(_) => Target::Nowhere,
+            Page::History(_) | Page::Devices(_) | Page::NotBuilt(_) => Target::Nowhere,
         };
         self.carry = Some(carry);
     }
@@ -1153,6 +1178,7 @@ impl Shell {
             Page::Album { album, .. } => format!("album “{}”", album.read(cx).row.title),
             Page::Artist { artist, .. } => format!("artist {}", artist.read(cx).artist_id),
             Page::History(_) => "History".to_owned(),
+            Page::Devices(_) => "Devices".to_owned(),
             Page::NotBuilt(tab) => format!("{} (not built)", tab.label()),
         };
         crate::debug(format_args!(
@@ -2007,6 +2033,12 @@ impl Render for Shell {
                     if shell.search.read(cx).focused(window, cx) {
                         return;
                     }
+                    // As is typing in a field of a device's page.
+                    if let Page::Devices(devices) = shell.pages.current()
+                        && devices.read(cx).typing(window, cx)
+                    {
+                        return;
+                    }
                     // The picker's keys while it is open, and ⌥↑ and ⌥↓
                     // while a volume slider is shown.
                     if shell
@@ -2112,6 +2144,10 @@ impl Render for Shell {
                         server,
                         unconnected,
                         self.search.clone().into_any_element(),
+                        frame::DevicesTab {
+                            offered: self.devices.read(cx).offered(),
+                            badge: self.devices.read(cx).badge(),
+                        },
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         on_tab,
                     ))

@@ -387,6 +387,24 @@ pub(crate) const DISABLED: f32 = 0.35;
 const _: () = assert!(DISABLED < PRESSED);
 // A press shows past a hover.
 const _: () = assert!(SOLID_HOVER > PRESSED);
+
+/// How much of the accent, and of `faint`, a device's bar of room keeps for
+/// what a sync would add and for what is left alone. Each still shows at
+/// 3:1 on the page, and what is added apart from what is on it.
+const ROOM_ADDING: f32 = 0.79;
+const ROOM_LEFT: f32 = 0.75;
+
+/// What a sync would add, on a device's bar of room: the accent, part way
+/// to the page, beside what is on it in the accent itself.
+pub(crate) fn room_adding() -> Rgba {
+    mix(bg(), acc(), ROOM_ADDING)
+}
+
+/// What is left alone there, neither Ritornel's nor free: quieter than what
+/// is Ritornel's, since on a shared disk it is most of the bar.
+pub(crate) fn room_left() -> Rgba {
+    mix(bg(), faint(), ROOM_LEFT)
+}
 /// How far a cover rises under the pointer, in points.
 const LIFT: f32 = 2.;
 
@@ -779,6 +797,23 @@ mod tests {
                     assert!(ratio >= 3., "dark {dark}: {words:08x?} pressed: {ratio:.2}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_device_s_bar_of_room_shows_each_stretch_on_the_page_and_apart_from_the_next() {
+        for dark in [true, false] {
+            let bg = side(BG, dark);
+            let acc = side(ACC, dark);
+            let adding = mix(bg, acc, ROOM_ADDING);
+            let left = mix(bg, side(FAINT, dark), ROOM_LEFT);
+            for color in [acc, adding, left] {
+                let ratio = accent::contrast(color, bg);
+                assert!(ratio >= 3., "dark {dark}: {ratio:.2}");
+            }
+            // Beside one another, they are told apart without the hue.
+            let ratio = accent::contrast(acc, adding);
+            assert!(ratio >= 1.4, "dark {dark}: {ratio:.2}");
         }
     }
 

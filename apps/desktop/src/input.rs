@@ -171,6 +171,20 @@ impl Field {
         cx.notify();
     }
 
+    /// Puts `text` in it, as it is before anyone types.
+    pub(crate) fn fill(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.content = text.into();
+        let end = self.content.len();
+        self.selected = end..end;
+        self.reversed = false;
+        self.marked = None;
+        cx.notify();
+    }
+
+    pub(crate) fn text(&self) -> &SharedString {
+        &self.content
+    }
+
     /// Empties it, and says so.
     pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.content.is_empty() {

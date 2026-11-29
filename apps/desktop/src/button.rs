@@ -1,14 +1,13 @@
 //! The app's buttons, by what each is for ("Buttons" in
 //! docs/internals/desktop.md): a capsule 36 points tall, its label at 14
-//! points and 600, or a compact one, 28 and 13. Play's ink is kept for starting music and nothing else,
-//! so what a page is for wears the accent instead, and a button is never
-//! drawn in a status's colour but to take something away.
+//! points and 600, or a compact one, 28 and 13. Play's ink is kept for
+//! starting music and nothing else, so what a page is for wears the accent
+//! instead, and a button is never drawn in a status's colour but to take
+//! something away.
 //!
-//! A blank page's button and a notice box's are the ones drawn with it so
-//! far, as `Secondary`; the other roles are here for the pages that need
-//! them. An icon alone is an `icon_button`. The Settings
-//! window's push buttons are AppKit's (`settings/controls.rs`), and the
-//! banner's Play and Shuffle are drawn over its picture (`banner.rs`).
+//! An icon alone is an `icon_button`. The Settings window's push buttons are
+//! AppKit's (`settings/controls.rs`), and the banner's Play and Shuffle are
+//! drawn over its picture (`banner.rs`).
 
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -22,9 +21,9 @@ use crate::theme::{self, Status};
 
 /// What a button is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "only `Secondary` has a caller yet")]
 pub(crate) enum Role {
     /// Starts music on a record, an artist or a playlist: the ink.
+    #[allow(dead_code, reason = "the banner draws its own over its picture")]
     Play,
     /// What the page is for, at most one in view: the accent.
     Primary,
@@ -120,7 +119,6 @@ impl Button {
     }
 
     /// The icon before its label, by name (`icons.rs`).
-    #[allow(dead_code, reason = "no button has an icon yet")]
     pub(crate) fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
         self
@@ -135,7 +133,6 @@ impl Button {
     }
 
     /// Whether it cannot be used now.
-    #[allow(dead_code, reason = "no button is disabled yet")]
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -246,7 +243,6 @@ impl RenderOnce for Button {
 
 /// A button that is an icon alone, by name (`icons.rs`): its icon turns to
 /// the ink under the pointer, and to the accent on its tint while lit.
-#[allow(dead_code, reason = "the player bar's own are drawn in `bar.rs`")]
 pub(crate) fn icon_button(id: impl Into<ElementId>, name: &'static str) -> IconButton {
     IconButton {
         id: id.into(),
@@ -268,7 +264,6 @@ pub(crate) struct IconButton {
     on_click: Option<OnClick>,
 }
 
-#[allow(dead_code, reason = "the player bar's own are drawn in `bar.rs`")]
 impl IconButton {
     /// How big it is, in points square: 28 unless said. Its icon is half that.
     pub(crate) fn size(mut self, size: f32) -> Self {
@@ -277,6 +272,7 @@ impl IconButton {
     }
 
     /// Whether what it turns on is on.
+    #[allow(dead_code, reason = "the player bar's own are drawn in `bar.rs`")]
     pub(crate) fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
         self

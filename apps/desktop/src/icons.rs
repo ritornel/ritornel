@@ -57,6 +57,11 @@ const ICONS: &[(&str, &str, bool)] = &[
         "M2 2h5v1.6H4.7l3 3-1.1 1.1-3-3V7H2zm12 12H9v-1.6h2.3l-3-3 1.1-1.1 3 3V9H14z",
         false,
     ),
+    // Moves a row up or down its list.
+    ("up", "M4 9.8 8 5.8l4 4", true),
+    ("down", "M4 6.2 8 10.2l4-4", true),
+    // A closed group of rows, which turns down as it opens.
+    ("right", "M6.2 4 10.2 8l-4 4", true),
     // The sort menu's chevron.
     ("chevron", "M4 6.2 8 10.2l4-4", true),
     ("chevronRight", "M6.2 4l4 4-4 4", true),
@@ -122,6 +127,9 @@ impl AssetSource for Icons {
         if let Some((_, svg)) = PICTURES.iter().find(|(picture, _)| Some(*picture) == name) {
             return Ok(Some(Cow::Borrowed(svg.as_bytes())));
         }
+        if let Some(svg) = name.and_then(crate::devices::drawings::picture) {
+            return Ok(Some(Cow::Owned(svg.into_bytes())));
+        }
         let Some((_, d, stroke)) = ICONS.iter().find(|(icon, _, _)| Some(*icon) == name) else {
             return Ok(None);
         };
@@ -141,6 +149,8 @@ impl AssetSource for Icons {
             .iter()
             .map(|(name, _, _)| *name)
             .chain(PICTURES.iter().map(|(name, _)| *name))
+            .map(str::to_owned)
+            .chain(crate::devices::drawings::pictures())
             .map(|name| SharedString::from(format!("icons/{name}.svg")))
             .collect())
     }
