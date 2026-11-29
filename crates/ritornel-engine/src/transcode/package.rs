@@ -19,10 +19,10 @@ use crate::playback::FileFacts;
 
 use super::{AudioAsset, CacheEntry, GainTag, GainTags, Profile};
 
-/// The version of the tag writer, the JPEG settings and the metadata
-/// projection, together: what a tagged copy of given inputs looks like. A
-/// change to any of them raises it, and every copy already sent is then one
-/// with other tags.
+/// The version of the tag writer, the picture formats read, the JPEG settings
+/// and the metadata projection, together: what a tagged copy of given inputs
+/// looks like. A change to any of them raises it, and every copy already sent
+/// is then one with other tags.
 pub const TAGGING_VERSION: u32 = 1;
 
 /// The longest sides a device is offered embedded pictures at, in pixels.
@@ -160,10 +160,18 @@ pub struct Artwork<'a> {
     pub max_side: u32,
 }
 
+impl Artwork<'_> {
+    /// The picture as it is embedded.
+    fn jpeg(self) -> io::Result<Vec<u8>> {
+        let decoded = image::load_from_memory(self.bytes).map_err(io::Error::other)?;
+        crate::covers::scale(&decoded, self.max_side).map_err(io::Error::other)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Package<'a> {
     pub tags: &'a Tags,
-    /// A supplied cover must decode successfully for this package to be published.
+    /// A cover that cannot be decoded or scaled is left out.
     pub artwork: Option<Artwork<'a>>,
     /// Also write an ID3v1 trailer for older MP3 players.
     pub id3v1: bool,
@@ -253,14 +261,17 @@ impl Package<'_> {
         output.rewind()?;
         let mut tag = self.tags.tag(expected.primary_tag_type());
         if let Some(art) = self.artwork {
-            let decoded = image::load_from_memory(art.bytes).map_err(io::Error::other)?;
-            let jpeg = crate::covers::scale(&decoded, art.max_side).map_err(io::Error::other)?;
-            tag.push_picture(
-                Picture::unchecked(jpeg)
-                    .pic_type(PictureType::CoverFront)
-                    .mime_type(MimeType::Jpeg)
-                    .build(),
-            );
+            match art.jpeg() {
+                Ok(jpeg) => tag.push_picture(
+                    Picture::unchecked(jpeg)
+                        .pic_type(PictureType::CoverFront)
+                        .mime_type(MimeType::Jpeg)
+                        .build(),
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "a cover could not be embedded, so a copy goes without");
+                }
+            }
         }
         super::check_cancel(cancel)?;
         let options = WriteOptions::new()

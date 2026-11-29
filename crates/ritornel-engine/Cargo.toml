@@ -53,14 +53,16 @@ sha2 = "0.11.1"
 # a fixture test fails if an upgrade moves any hash. The decoders it brings
 # are what the player needs.
 symphonia = { version = "=0.6.1", features = ["all"] }
-# Covers: decodes the JPEG or PNG a picture is stored as, scales it to a
-# served size and writes it as a JPEG. Only the two formats covers come in.
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Covers: decodes a picture in any format covers come in, scales it to a
+# served size and writes it as a JPEG.
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 # Decomposes text so that a list can be ordered and searched ignoring accents.
 # The version the domain's normaliser pins.
 unicode-normalization = "=0.1.25"
 # Writes projected tags and pictures into a staged audio copy.
 lofty = "=0.25.5"
+# What log lines are written through: the server collects them.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 # The monotonic clock that keeps counting while the machine sleeps, which
 # every listen is stamped with: the standard library's does not on macOS.

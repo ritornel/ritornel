@@ -26,9 +26,13 @@ fn audio_hash(path: &Path) -> String {
 }
 
 fn picture(color: u8) -> Vec<u8> {
+    picture_in(color, image::ImageFormat::Png)
+}
+
+fn picture_in(color: u8, format: image::ImageFormat) -> Vec<u8> {
     let img = image::RgbImage::from_pixel(20, 10, image::Rgb([color, 10, 90]));
     let mut image = io::Cursor::new(Vec::new());
-    img.write_to(&mut image, image::ImageFormat::Png).unwrap();
+    img.write_to(&mut image, format).unwrap();
     image.into_inner()
 }
 
@@ -151,20 +155,6 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
         assert_eq!(audio_hash(&path), audio_hash(&master));
         assert_eq!(hash, blake3::hash(&std::fs::read(&master).unwrap()));
 
-        let bad_art = Package {
-            artwork: Some(Artwork {
-                bytes: b"invalid",
-                max_side: 10,
-            }),
-            ..package
-        };
-        let failed = dir.path().join("failed");
-        assert!(
-            bad_art
-                .write(source(codec, &master), &failed, &not)
-                .is_err()
-        );
-        std::fs::remove_file(failed).unwrap();
         let removed = Package {
             tags: &Tags::default(),
             artwork: None,
@@ -178,6 +168,79 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
                 && t.pictures().is_empty()
                 && t.get_string(ItemKey::ReplayGainTrackGain).is_none()
         }));
+    }
+}
+
+#[test]
+fn a_cover_of_any_format_read_is_embedded_as_a_jpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    for format in [
+        image::ImageFormat::Gif,
+        image::ImageFormat::WebP,
+        image::ImageFormat::Bmp,
+    ] {
+        let cover = picture_in(221, format);
+        for codec in ALL {
+            let path = dir.path().join(format!("{format:?}.{}", codec.extension()));
+            Package {
+                tags: &tags(),
+                artwork: Some(Artwork {
+                    bytes: &cover,
+                    max_side: 10,
+                }),
+                id3v1: false,
+            }
+            .write(
+                source(codec, &fixture(codec)),
+                &path,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let parsed = lofty::read_from_path(&path).unwrap();
+            let [embedded] = parsed.primary_tag().unwrap().pictures() else {
+                panic!("{format:?} {codec:?}: not one picture");
+            };
+            assert_eq!(embedded.mime_type(), Some(&MimeType::Jpeg));
+            let jpeg =
+                image::load_from_memory_with_format(embedded.data(), image::ImageFormat::Jpeg)
+                    .unwrap();
+            assert_eq!(jpeg.dimensions(), (10, 5), "{format:?} {codec:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = picture(9);
+    let tags = tags();
+    for codec in ALL {
+        let master = fixture(codec);
+        let copy = |name: &str, bytes: Option<&[u8]>| {
+            let path = dir.path().join(format!("{name}.{}", codec.extension()));
+            Package {
+                tags: &tags,
+                artwork: bytes.map(|bytes| Artwork {
+                    bytes,
+                    max_side: 10,
+                }),
+                id3v1: codec == Codec::Mp3,
+            }
+            .write(source(codec, &master), &path, &AtomicBool::new(false))
+            .unwrap();
+            assert_eq!(audio_hash(&path), audio_hash(&master));
+            std::fs::read(path).unwrap()
+        };
+        let without = copy("without", None);
+        assert_ne!(copy("whole", Some(&whole)), without, "{codec:?}");
+        for (name, bytes) in [
+            ("empty", &b""[..]),
+            ("not-a-picture", b"invalid"),
+            ("cut-short", &whole[..whole.len() / 2]),
+        ] {
+            // The same copy as one that was given no cover, byte for byte.
+            assert!(copy(name, Some(bytes)) == without, "{codec:?} {name}");
+        }
     }
 }
 

@@ -67,7 +67,7 @@ A device is sent a tagged copy, which `TranscodePool::prepare` makes for one tra
 
 ## Tags and artwork
 
-`Package` writes tags onto a separate copy of the audio and never touches the master or the encode. MP3 takes ID3v2.3, with an ID3v1 trailer where asked, and never APEv2. FLAC and Opus take Vorbis comments. All carry the title, artist, album, album artist, year, disc and track numbers, the ReplayGain track and album gain and peak, and `RITORNEL_ID`. A cover is embedded as a baseline JPEG, never progressive, no longer on its longest side than the size asked for (`COVER_SIZES` offers 300 and 500 pixels), or left out.
+`Package` writes tags onto a separate copy of the audio and never touches the master or the encode. MP3 takes ID3v2.3, with an ID3v1 trailer where asked, and never APEv2. FLAC and Opus take Vorbis comments. All carry the title, artist, album, album artist, year, disc and track numbers, the ReplayGain track and album gain and peak, and `RITORNEL_ID`. A cover is embedded as a baseline JPEG, never progressive, no longer on its longest side than the size asked for (`COVER_SIZES` offers 300 and 500 pixels), or left out. It is read from a JPEG, PNG, GIF, WebP or BMP, and one that cannot be decoded is logged and left out, so its track is sent without a cover.
 
 - **The same bytes every time.** ID3v2 frames are ordered by frame ID and then by description, since ReplayGain and Ritornel's ID are several `TXXX` frames.
 - **`RITORNEL_ID`** names the library, the source item and the appearance, under a version of its own. It is a hint for recovering a file that has nothing else with it. No plan, check or readback uses it.
