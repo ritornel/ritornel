@@ -219,6 +219,10 @@ pub struct Progress {
     pub span: u64,
     /// Frames of it handed over so far.
     pub frames: u64,
+    /// Whether the output is waiting to begin or settle (for example, an
+    /// external player loading a stream or completing a seek) so the playhead
+    /// is not yet advancing.
+    pub waiting: bool,
     /// Why the output can play no more, where it cannot: a device
     /// unplugged or taken by the system, or one that stopped taking sound
     /// while playing. Nothing more is heard through it, and the next load
@@ -551,6 +555,8 @@ pub(crate) mod fake {
         /// What is done at the device after so many drains more.
         later: Option<(usize, Event)>,
         output_volume: Option<(f32, bool)>,
+        /// Whether the device is waiting to start or settle.
+        waiting: bool,
     }
 
     impl std::fmt::Debug for State {
@@ -774,6 +780,11 @@ pub(crate) mod fake {
         /// The device does not answer: no track can be loaded on it.
         pub(crate) fn unreachable(&self, unreachable: bool) {
             self.state().unreachable = unreachable;
+        }
+
+        /// Whether the device is waiting to start or settle.
+        pub(crate) fn set_waiting(&self, waiting: bool) {
+            self.state().waiting = waiting;
         }
 
         /// What each track loaded or queued was said to be, in order.
@@ -1103,6 +1114,7 @@ pub(crate) mod fake {
             Progress {
                 span,
                 frames,
+                waiting: span != 0 && state.waiting,
                 lost: if state.lost && state.taken_over.is_some() {
                     Some("something else plays on the device")
                 } else if state.lost {

@@ -711,3 +711,134 @@ fn a_renderer_is_told_what_each_track_is_as_it_is_loaded_and_queued() {
         ]
     );
 }
+
+#[test]
+fn progress_holds_while_renderer_waits_and_skips_stale_coarse_ticks() {
+    let mut rig = Rig::new();
+    let mut device = Device::restore(&rig);
+    device.fake.set_waiting(true);
+
+    let request = rig.request("playback.play");
+    let done = device
+        .player
+        .play(
+            request,
+            PlayTracks {
+                tracks: rig.tracks.clone(),
+                start: Some(0),
+                context: (ContextKind::Album, None),
+                actor: None,
+                shuffle: None,
+                known: false,
+            },
+            &rig.server,
+            Some(&rig.library),
+        )
+        .unwrap();
+    let entry = device.player.state().current.unwrap().entry_id;
+    assert_eq!(device.player.status(), Status::Playing);
+    assert!(done.events.contains(&PlayerEvent::Progress {
+        entry,
+        position_ms: 0,
+        playing: false,
+    }));
+
+    // While still waiting, periodic progress ticks stay paused at 0.
+    rig.wait(1_000);
+    let events = device.tick(&rig);
+    assert!(events.contains(&PlayerEvent::Progress {
+        entry,
+        position_ms: 0,
+        playing: false,
+    }));
+
+    // Once the device actually starts advancing, progress wakes immediately.
+    device.fake.advance(1_000);
+    device.fake.set_waiting(false);
+    rig.wait(200);
+    let events = device.tick(&rig);
+    assert!(events.contains(&PlayerEvent::Progress {
+        entry,
+        position_ms: 1_000,
+        playing: true,
+    }));
+
+    // If the 1 s tick fires slightly before the device's next poll arrives,
+    // the unchanged position is skipped instead of snapping clients back.
+    rig.wait(1_000);
+    let events = device.tick(&rig);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Progress { .. }))
+    );
+
+    // As soon as the next poll advances frames, the very next tick emits it.
+    device.fake.advance(1_000);
+    rig.wait(200);
+    let events = device.tick(&rig);
+    assert!(events.contains(&PlayerEvent::Progress {
+        entry,
+        position_ms: 2_000,
+        playing: true,
+    }));
+
+    // If a device genuinely stalls past 2 s, the position is emitted again.
+    rig.wait(2_000);
+    let events = device.tick(&rig);
+    assert!(events.contains(&PlayerEvent::Progress {
+        entry,
+        position_ms: 2_000,
+        playing: true,
+    }));
+}
+
+#[test]
+fn unload_and_output_loss_while_waiting_never_emit_playing_true() {
+    let mut rig = Rig::new();
+    let mut device = Device::restore(&rig);
+    device.fake.set_waiting(true);
+    device.play(&mut rig, 0);
+    let first = device.player.state().current.unwrap().entry_id;
+
+    // Skipping while waiting unloads the first span (span -> 0) and loads the
+    // second; neither transition may emit playing: true for the old entry.
+    let request = rig.request("playback.skip");
+    let skipped = device
+        .player
+        .skip(
+            request,
+            first,
+            Direction::Next,
+            &rig.server,
+            Some(&rig.library),
+        )
+        .unwrap();
+    assert!(
+        !skipped
+            .events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Progress { playing: true, .. }))
+    );
+
+    // Losing the output while waiting (with waiting cleared on failure) must
+    // not emit playing: true before the player handles the loss.
+    device.fake.set_waiting(false);
+    device.fake.lose_output();
+    let events = device.tick(&rig);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Progress { playing: true, .. }))
+    );
+
+    // Shutdown while waiting must not leave a trailing playing: true progress.
+    device.fake.set_waiting(true);
+    device.play(&mut rig, 0);
+    let stopped = device.player.shutdown(&rig.server).unwrap();
+    assert!(
+        !stopped
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Progress { playing: true, .. }))
+    );
+}

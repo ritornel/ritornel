@@ -449,6 +449,7 @@ pub struct Player {
     seeks: u64,
     failures_in_a_row: u32,
     last_progress_mono: i64,
+    last_progress_sent: Option<(Id, i64, bool)>,
     volume: f64,
     muted: bool,
 }
@@ -594,6 +595,7 @@ impl Player {
             seeks: 0,
             failures_in_a_row: 0,
             last_progress_mono: mono,
+            last_progress_sent: None,
             volume,
             muted,
         };
@@ -753,18 +755,40 @@ impl Player {
         }
     }
 
+    /// Whether the player's playhead is advancing: playing, not lost, and not
+    /// waiting for its renderer to prime or settle.
+    pub fn progress_playing(&self) -> bool {
+        self.status == Status::Playing
+            && self.progress.lost.is_none()
+            && !self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| self.progress.span == loaded.span && self.progress.waiting)
+    }
+
+    fn push_progress(&mut self, entry: Id, mono: i64, events: &mut Vec<PlayerEvent>) {
+        let position_ms = self.position();
+        let playing = self.progress_playing();
+        self.last_progress_mono = mono;
+        self.last_progress_sent = Some((entry, position_ms, playing));
+        events.push(PlayerEvent::Progress {
+            entry,
+            position_ms,
+            playing,
+        });
+    }
+
     fn changed(&mut self, events: &mut Vec<PlayerEvent>) {
         self.note_quiet();
         self.revision += 1;
         if !events.contains(&PlayerEvent::State) {
             events.push(PlayerEvent::State);
         }
-        if let Some(entry) = self.entry() {
-            events.push(PlayerEvent::Progress {
-                entry: entry.entry_id,
-                position_ms: self.position(),
-                playing: self.status == Status::Playing,
-            });
+        if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
+            let mono = self.setup.timekeeper.mono_ms();
+            self.push_progress(entry, mono, events);
+        } else {
+            self.last_progress_sent = None;
         }
     }
 
@@ -783,8 +807,14 @@ impl Player {
     /// makes that the current entry, and one whose audio ran out is moved
     /// on from by the tick.
     fn take_in(&mut self, events: &mut Vec<PlayerEvent>) {
+        let waiting_span = self
+            .loaded
+            .as_ref()
+            .filter(|loaded| self.progress.span == loaded.span && self.progress.waiting)
+            .map(|loaded| loaded.span);
         let progress = self.renderer.progress();
         let said = self.renderer.drain();
+        self.progress = progress;
         // One reading of each clock dates all that was said. A stamp can
         // be later than now: the output stamps a buffer as it will play.
         let now = i128::from(self.renderer.now());
@@ -811,7 +841,19 @@ impl Player {
                 events.push(began);
             }
         }
-        self.progress = progress;
+        if let Some(span) = waiting_span
+            && self.progress.span == span
+            && !self.progress.waiting
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.span == span && loaded.ended.is_none())
+            && self.progress_playing()
+            && let Some(entry) = self.entry().map(|entry| entry.entry_id)
+            && self.last_progress_sent != Some((entry, self.position(), true))
+        {
+            self.push_progress(entry, mono, events);
+        }
     }
 
     /// What the open listen is heard as, to say it began.
@@ -1127,6 +1169,7 @@ impl Player {
                     }
                     self.forget_fetched_appearance(entry.appearance);
                     self.renderer.play();
+                    self.progress = self.renderer.progress();
                     self.status = Status::Playing;
                     self.failures_in_a_row = 0;
                     self.last_progress_mono = self.setup.timekeeper.mono_ms();
@@ -1530,6 +1573,7 @@ impl Player {
                     return self.receipt(server, request, events);
                 }
                 self.renderer.play();
+                self.progress = self.renderer.progress();
                 // Through an output opened again, it is said to begin once
                 // it is heard, should that output never play: so too where
                 // a pause came before it was.
@@ -1847,12 +1891,16 @@ impl Player {
             && mono - self.last_progress_mono >= PROGRESS_EVERY_MS
             && let Some(entry) = self.entry().map(|entry| entry.entry_id)
         {
-            self.last_progress_mono = mono;
-            events.push(PlayerEvent::Progress {
-                entry,
-                position_ms: self.position(),
-                playing: true,
-            });
+            let position_ms = self.position();
+            let playing = self.progress_playing();
+            // Do not snap a client's carried playhead backward when a
+            // coarse-clocked renderer simply has not polled its next step yet.
+            let stale = playing
+                && self.last_progress_sent == Some((entry, position_ms, true))
+                && mono - self.last_progress_mono < 2 * PROGRESS_EVERY_MS;
+            if !stale {
+                self.push_progress(entry, mono, &mut events);
+            }
         }
         Ok(events)
     }

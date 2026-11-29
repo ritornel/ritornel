@@ -343,6 +343,7 @@ fn a_seek_ends_the_span_with_its_count_and_the_next_plays_the_rest() {
         Progress {
             span: 3,
             frames: 0,
+            waiting: false,
             lost: None
         }
     );

@@ -1064,6 +1064,7 @@ impl Renderer for AudioRenderer {
         Progress {
             span,
             frames,
+            waiting: false,
             lost: self.lost(),
         }
     }
