@@ -14,14 +14,15 @@ use std::time::Instant;
 use gpui::{
     AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
-    Window, canvas, div, img, prelude::FluentBuilder, px,
+    RenderImage, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
+    canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
 
 use crate::icons::icon;
 use crate::link::{Link, LinkEvent};
 use crate::net::NoArt;
+use crate::notices::Notice;
 use crate::places::Places;
 use crate::player::{Player, stars_of};
 use crate::settings::words::{Clock, Style, when};
@@ -981,28 +982,46 @@ fn now_ms() -> i64 {
         .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
 }
 
-/// The notice over the player bar: a pill in the page's ink, centred, that
-/// comes up a short hop and fades out by itself.
+/// How long a notice takes to come up, in seconds, and how far it comes, in
+/// points.
+const RISE: f32 = 0.22;
+const HOP: f32 = 8.;
+/// How far above the window's foot it rests, in points.
+const TOAST: f32 = 92.;
+
+/// How far a notice still has to come up, and how much of it shows, `shown`
+/// seconds after it was said. With motion reduced (`still`) it only fades in.
+fn risen(shown: f32, still: bool) -> (f32, f32) {
+    let eased = crate::shell::bezier(0.2, 0.7, 0.2, 1., (shown / RISE).min(1.));
+    (if still { 0. } else { HOP * (1. - eased) }, eased)
+}
+
+/// A notice over the player bar (`notices.rs`): a pill in the page's ink,
+/// centred, after its mark if it has one, that comes up a short hop.
 pub(crate) fn toast(
-    text: SharedString,
-    since: Instant,
+    notice: &Notice,
     width: f32,
+    still: bool,
     window: &mut Window,
-) -> impl IntoElement {
-    let t = (since.elapsed().as_secs_f32() / 0.22).min(1.);
-    if t < 1. {
+) -> impl IntoElement + use<> {
+    let shown = notice.since.elapsed().as_secs_f32();
+    if shown < RISE {
         window.request_animation_frame();
     }
-    let eased = crate::shell::bezier(0.2, 0.7, 0.2, 1., t);
+    let (hop, opacity) = risen(shown, still);
+    let pill = match notice.mark {
+        Some(mark) => crate::marks::said_on_ink(mark, notice.text.clone()),
+        None => div().truncate().child(notice.text.clone()),
+    };
     div()
         .absolute()
         .left_0()
         .w(px(width))
-        .bottom(px(92. - 8. * (1. - eased)))
+        .bottom(px(TOAST - hop))
         .flex()
         .justify_center()
         .child(
-            div()
+            pill.debug_selector(|| "toast".into())
                 .max_w(px(width * 0.7))
                 .px(px(16.))
                 .py(px(10.))
@@ -1011,10 +1030,8 @@ pub(crate) fn toast(
                 .text_color(theme::bg())
                 .text_size(px(13.5))
                 .font_weight(FontWeight(500.))
-                .truncate()
-                .opacity(eased)
-                .shadow(vec![theme::css_shadow(10., 30., gpui::rgba(0x00000059))])
-                .child(text),
+                .opacity(opacity)
+                .shadow(vec![theme::css_shadow(10., 30., gpui::rgba(0x00000059))]),
         )
 }
 
@@ -1036,8 +1053,9 @@ mod tests {
 
         let link = cx.update(crate::link::unlinked);
         let (_host, cx) = cx.add_window_view(|_, cx| {
-            let player = cx.new(|cx| Player::new(&link, cx));
-            let places = cx.new(|cx| Places::new(&link, player.clone(), cx));
+            let notices = cx.new(|_| crate::notices::Notices::default());
+            let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+            let places = cx.new(|cx| Places::new(&link, player.clone(), notices, cx));
             Host(cx.new(|cx| PlayerBar::new(link.clone(), player, places, cx)))
         });
         // The narrowest window, one where the transport just has its width,
@@ -1133,5 +1151,55 @@ mod tests {
         problem.detail = " ".to_owned();
         let (wrong, _) = output_trouble("", &problem, true, &clock);
         assert_eq!(wrong, "Sound output isn’t working since today at 9:00 PM");
+    }
+
+    #[test]
+    fn a_notice_hops_up_and_with_motion_reduced_only_fades_in() {
+        let (hop, opacity) = risen(0., false);
+        assert!((hop - HOP).abs() < 1e-3 && opacity < 1e-3);
+        let (hop, opacity) = risen(RISE / 4., false);
+        assert!(hop > 0. && hop < HOP && opacity > 0. && opacity < 1.);
+        let (hop, opacity) = risen(RISE, false);
+        assert!(hop.abs() < 1e-3 && (opacity - 1.).abs() < 1e-3);
+        for shown in [0., RISE / 4., RISE, 10.] {
+            let (hop, opacity) = risen(shown, true);
+            assert_eq!(hop, 0.);
+            assert_eq!(opacity, risen(shown, false).1);
+        }
+    }
+
+    #[gpui::test]
+    fn a_notice_rests_over_the_bar_after_its_mark(cx: &mut gpui::TestAppContext) {
+        struct Toast(Notice);
+        impl Render for Toast {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let width = f32::from(window.viewport_size().width);
+                div()
+                    .size_full()
+                    .relative()
+                    .child(toast(&self.0, width, true, window))
+            }
+        }
+        let mut drawn = |mark: Option<crate::marks::Mark>| {
+            let (_, cx) = cx.add_window_view(|_, _| {
+                Toast(Notice {
+                    text: "That did not work".into(),
+                    mark,
+                    since: Instant::now(),
+                })
+            });
+            assert!(cx.refresh().is_ok());
+            let bounds = cx.debug_bounds("toast");
+            assert!(bounds.is_some(), "the notice is drawn");
+            let bounds = bounds.unwrap_or_default();
+            // With motion reduced it is where it rests from the start.
+            let height = cx.update(|window, _| window.viewport_size().height);
+            assert_eq!(height - bounds.bottom(), px(TOAST));
+            bounds.size
+        };
+        let plain = drawn(None);
+        let marked = drawn(Some(Status::Fail.into()));
+        assert_eq!(plain.height, marked.height);
+        assert!(marked.width > plain.width + px(crate::marks::SAID));
     }
 }

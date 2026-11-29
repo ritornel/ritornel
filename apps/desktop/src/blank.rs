@@ -4,11 +4,10 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, FontWeight, HighlightStyle, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div,
-    prelude::FluentBuilder, px,
+    SharedString, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
 
-use crate::button::Role;
+use crate::button::{Button, Role};
 use crate::theme;
 
 /// What a button on a blank page does.
@@ -85,12 +84,9 @@ impl Blank {
                             .child(StyledText::new(self.text).with_highlights(highlights)),
                     )
                     .when_some(self.button, |blank, (label, on_click)| {
-                        blank.child(
-                            div().mt(px(22.)).flex().justify_center().child(
-                                crate::button::button("blank-button", label, Role::Secondary)
-                                    .on_click(on_click),
-                            ),
-                        )
+                        blank.child(div().mt(px(22.)).flex().justify_center().child(
+                            Button::new("blank-button", label, Role::Secondary).on_click(on_click),
+                        ))
                     })
                     .when_some(self.facts, |blank, facts| {
                         blank.child(

@@ -42,6 +42,7 @@ use crate::banner::{self, Actions, Banner};
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, NoArt};
 use crate::player::{Doing, Many, Player};
+use crate::problem::Problem;
 use crate::record::{self, Words};
 use crate::theme;
 use crate::tracks::Tracks;
@@ -234,7 +235,7 @@ pub(crate) struct Artist {
     /// does not stand in for it.
     whole_wanted: bool,
     reading: Option<Task<()>>,
-    problem: bool,
+    problem: Option<Problem>,
     face: Option<Arc<RenderImage>>,
     /// Their portrait as it came, at its own shape.
     portrait: Option<Arc<image::RgbaImage>>,
@@ -383,7 +384,7 @@ impl Artist {
             freshness: crate::stage::Freshness::default(),
             whole_wanted: false,
             reading: None,
-            problem: false,
+            problem: None,
             face: None,
             portrait: None,
             melted: None,
@@ -492,6 +493,10 @@ impl Artist {
     fn read(&mut self, plays_only: bool, cx: &mut Context<Self>) {
         let plays_only = plays_only && !self.whole_wanted;
         self.whole_wanted = !plays_only;
+        if let Some(problem) = &mut self.problem {
+            problem.retrying = true;
+            cx.notify();
+        }
         let client = Arc::clone(&self.net.client);
         let artist_id = self.artist_id;
         let read = self.net.rt().spawn(async move {
@@ -561,12 +566,21 @@ impl Artist {
                         }
                         page.took(read, cx);
                     }
-                    _ => page.problem = page.page.is_none(),
+                    Ok(Err(error)) => page.unreadable(error.to_string()),
+                    Err(error) => page.unreadable(error.to_string()),
                 }
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// A read failed. A page already read stays as it was.
+    fn unreadable(&mut self, detail: String) {
+        if self.page.is_none() {
+            let now = crate::away::now_ms();
+            self.problem = Some(Problem::after(self.problem.as_ref(), detail, now));
+        }
     }
 
     fn took(&mut self, read: Read, cx: &mut Context<Self>) {
@@ -595,7 +609,7 @@ impl Artist {
         self.tracks.update(cx, |tracks, cx| {
             tracks.set(read.songs, read.songs_revision, None, context, cx)
         });
-        self.problem = false;
+        self.problem = None;
     }
 
     /// Reads a cover at `px` pixels, once, and keeps it. One that could not
@@ -1166,7 +1180,7 @@ impl Artist {
         self.page.as_ref().is_some_and(|page| {
             (page.artist.art_id.is_none() || self.blur.is_some())
                 && (page.artist.art_id.is_none() || self.melted.is_some() || self.picture_failed)
-        }) || self.problem
+        }) || self.problem.is_some()
     }
 
     /// Whether the artist has a picture to stand at the banner's right end:
@@ -1630,14 +1644,11 @@ impl Render for Artist {
             .flex()
             .flex_col();
         let history = self.history.clone();
-        if self.problem {
-            body = body.child(
-                div()
-                    .my(px(8.))
-                    .text_size(px(13.5))
-                    .text_color(theme::fail_text())
-                    .child("This artist could not be read."),
-            );
+        if let Some(problem) = &self.problem {
+            body = body.child(div().my(px(8.)).child(problem.notice(
+                "This artist could not be read.",
+                cx.listener(|page, _, _, cx| page.read(false, cx)),
+            )));
         } else if self.page.is_some() {
             let counts: Vec<usize> = self
                 .shelves
@@ -2038,7 +2049,7 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let followed = link.clone();
         let (page, cx) = cx.add_window_view(move |_, cx| {
-            let player = cx.new(|cx| Player::new(&followed, cx));
+            let player = cx.new(|cx| Player::unheard(&followed, cx));
             Artist::new(
                 Arc::new(net),
                 &followed,
@@ -2383,5 +2394,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn an_artist_that_could_not_be_read_says_so_and_tries_again(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub};
+
+        // Every answer is a receipt, which is no artist.
+        let (net, asked) = hub(Vec::new(), Answers::default());
+        let (page, _link, cx) = open(net, cx);
+        let failed = |page: &Artist| {
+            page.problem
+                .as_ref()
+                .is_some_and(|problem| !problem.retrying)
+        };
+        until(&page, cx, "said it could not be read", failed);
+        assert!(page.read_with(cx, |page, _| page.ready()));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let button = cx.debug_bounds("try-again");
+        assert!(button.is_some() && cx.debug_bounds("notice").is_some());
+        cx.simulate_click(button.unwrap_or_default().center(), gpui::Modifiers::none());
+        until(&page, cx, "read it again and failed", |page| {
+            asked.of("artist.get").len() == 2 && failed(page)
+        });
+        let during = page.update(cx, |page, cx| {
+            page.read(false, cx);
+            page.problem.as_ref().map(|problem| problem.retrying)
+        });
+        assert_eq!(during, Some(true));
+
+        // Read at last, the notice goes.
+        page.update(cx, |page, cx| {
+            page.reading = None;
+            page.took(
+                Read {
+                    artist: None,
+                    shelves: None,
+                    revision: 1,
+                    songs: Vec::new(),
+                    songs_revision: 1,
+                    history: None,
+                },
+                cx,
+            );
+            assert!(page.problem.is_none());
+        });
     }
 }

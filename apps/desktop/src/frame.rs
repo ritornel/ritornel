@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::icons::icon;
-use crate::marks::Mark;
+use crate::marks::{Mark, said};
 use crate::platform;
 use crate::stage::Tab;
 use crate::theme::{self, Status};
@@ -310,9 +310,6 @@ pub(crate) fn title_bar(
         })
 }
 
-/// How big the connection's mark is, in points.
-const CONNECTION_MARK: f32 = 8.;
-
 /// The connection's mark: green while connected, an amber ring while the
 /// hub does not answer, and otherwise what is said while there is none.
 fn connection_mark(away: Option<bool>, unconnected: Status) -> Mark {
@@ -326,8 +323,7 @@ fn connection_mark(away: Option<bool>, unconnected: Status) -> Mark {
 /// The connection's mark and name, and what hovering them says.
 fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> impl IntoElement {
     let (unconnected, status) = unconnected;
-    let dot =
-        connection_mark(server.as_ref().map(|server| server.away), status).draw(CONNECTION_MARK);
+    let mark = connection_mark(server.as_ref().map(|server| server.away), status);
     let Some(Server {
         name,
         card,
@@ -335,25 +331,15 @@ fn connection(server: Option<Server>, unconnected: (&'static str, Status)) -> im
         ..
     }) = server
     else {
-        return div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .min_w_0()
-            .child(dot)
-            .child(div().min_w_0().truncate().child(unconnected))
+        return said(mark, unconnected)
+            .text_color(theme::dim())
             .into_any_element();
     };
-    div()
+    said(mark, name)
+        .text_color(theme::dim())
         .id("connection")
         .relative()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .min_w_0()
         .on_hover(move |over, window, cx| on_hover(*over, window, cx))
-        .child(dot)
-        .child(div().min_w_0().truncate().child(name))
         .children(card.map(|(first, then)| {
             // Over the page, as the search's results are, under the name
             // and ending where it ends.

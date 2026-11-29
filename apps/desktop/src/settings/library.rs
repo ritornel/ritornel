@@ -23,12 +23,9 @@ use super::words::{
     Clock, is_ended, last_auto, pictures_found, scan_ended, scan_progress, unbroken_paths,
     watch_state, when,
 };
-use crate::marks::Mark;
+use crate::marks::{Mark, said};
 use crate::theme::{self, Status};
 use crate::words::thousands;
-
-/// How big the ring beside a folder that is offline is.
-const OFFLINE_RING: f32 = 8.;
 
 /// How the server watches a folder, at the right of its row, while it watches.
 fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<impl IntoElement> {
@@ -38,20 +35,12 @@ fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<i
             .flex_none()
             .text_color(theme::dim())
             .text_right()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.))
-                    .when(folder.state == WatchState::Offline, |state| {
-                        // A disk that comes and goes: a ring while it is gone.
-                        state
-                            .text_color(theme::need_text())
-                            .child(Mark::away(Status::Need).draw(OFFLINE_RING))
-                    })
-                    .child(watch_state(folder)),
-            )
+            .child(if folder.state == WatchState::Offline {
+                // A disk that comes and goes: a ring while it is gone.
+                said(Mark::away(Status::Need), watch_state(folder)).justify_end()
+            } else {
+                div().child(watch_state(folder))
+            })
             .children(last_auto(folder, clock).map(|said| {
                 let failed = folder
                     .last_auto
