@@ -135,7 +135,7 @@ impl DevicesPage {
     /// with no session to read it through.
     pub(crate) fn ready(&self, cx: &App) -> bool {
         let devices = self.devices.read(cx);
-        if devices.net().is_none() || devices.list_problem.is_some() {
+        if !devices.offered() || devices.net().is_none() || devices.list_problem.is_some() {
             return true;
         }
         match (&devices.list, &devices.open) {
@@ -146,9 +146,21 @@ impl DevicesPage {
         }
     }
 
+    /// Whether the page's field is what has the keys, typed into or put away.
+    pub(crate) fn holds_keys(&self, window: &Window, cx: &App) -> bool {
+        self.field.read(cx).focused(window)
+    }
+
+    /// The page's field, typed into, for tests.
+    #[cfg(test)]
+    pub(crate) fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.field
+            .update(cx, |field, cx| field.focus_all(window, cx));
+    }
+
     /// Whether a field of the page has the keys.
     pub(crate) fn typing(&self, window: &Window, cx: &App) -> bool {
-        self.typing.is_some() && self.field.read(cx).focused(window)
+        self.typing.is_some() && self.holds_keys(window, cx)
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -194,13 +206,14 @@ impl DevicesPage {
         let Some((id, typing)) = self.typing else {
             return;
         };
+        if !self.is_open(id, cx) {
+            return self.stop_typing(cx);
+        }
         let text = self.field.read(cx).text().to_string();
         match typing {
-            Typing::Name => self.devices.update(cx, |devices, cx| {
-                if devices.open.as_ref().is_some_and(|open| open.id == id) {
-                    devices.rename(&text, cx);
-                }
-            }),
+            Typing::Name => self
+                .devices
+                .update(cx, |devices, cx| devices.rename(&text, cx)),
             Typing::Reserve | Typing::Limit => {
                 let Some(bytes) = music::gigabytes(&text) else {
                     return;
@@ -218,9 +231,18 @@ impl DevicesPage {
         self.stop_typing(cx);
     }
 
+    /// Whether `id` is the device chosen.
+    fn is_open(&self, id: Id, cx: &App) -> bool {
+        let open = self.devices.read(cx).open.as_ref();
+        open.is_some_and(|open| open.id == id)
+    }
+
     /// The field, where it is being typed into for `typing`.
     fn field_for(&self, typing: Typing, width: f32, cx: &Context<Self>) -> Option<Div> {
-        (self.typing.map(|(_, now)| now) == Some(typing)).then(|| {
+        let here = self
+            .typing
+            .is_some_and(|(id, now)| now == typing && self.is_open(id, cx));
+        here.then(|| {
             div()
                 .debug_selector(|| "device-field".into())
                 .w(px(width))
@@ -311,11 +333,7 @@ impl DevicesPage {
         let Some(detail) = devices.open.as_ref().and_then(|open| open.detail.as_ref()) else {
             return self.add_entries(cx);
         };
-        let idle = devices.doing().is_none()
-            && detail
-                .run
-                .as_ref()
-                .is_none_or(|run| run.state == ritornel_contract::SyncDeviceRunState::Ended);
+        let idle = model::may_let_go(detail, devices.doing());
         let change = devices.may_change();
         let alone = devices.list.as_ref().is_some_and(|list| list.len() == 1);
         let page = cx.entity().downgrade();
@@ -332,7 +350,7 @@ impl DevicesPage {
                 })
             };
         let ignored = detail.device.setup == SyncDeviceSetup::Ignored;
-        let now = drawings::key(&detail.device.icon, detail.device.kind);
+        let now = drawings::key(&devices.icon(&detail.device), detail.device.kind);
         let icons = drawings::choices()
             .map(|(key, name)| {
                 let devices = self.devices.clone();
@@ -386,7 +404,7 @@ impl DevicesPage {
             .open
             .as_ref()
             .and_then(|open| open.detail.as_ref())
-            .map(|detail| detail.device.name.clone());
+            .map(|detail| self.devices.read(cx).name(&detail.device));
         if let Some(name) = name {
             self.type_into(Typing::Name, name, window, cx);
         }
@@ -467,7 +485,11 @@ impl DevicesPage {
             None => words::state(device, clock),
         };
         let id = device.device_id;
-        let selector = format!("device-{}", device.name);
+        let (name, icon) = {
+            let devices = self.devices.read(cx);
+            (devices.name(device), devices.icon(device))
+        };
+        let selector = format!("device-{name}");
         div()
             .id(SharedString::from(format!("device-{id}")))
             .debug_selector(move || selector.clone())
@@ -490,7 +512,7 @@ impl DevicesPage {
                 tab.text_color(theme::dim())
             })
             .on_click(cx.listener(move |page, _, _, cx| page.open(id, cx)))
-            .child(drawings::draw(&device.icon, device.kind, 26.))
+            .child(drawings::draw(&icon, device.kind, 26.))
             .child(
                 div()
                     .flex_1()
@@ -500,7 +522,7 @@ impl DevicesPage {
                             .text_size(px(13.5))
                             .line_height(px(18.))
                             .font_weight(FontWeight(600.))
-                            .child(device.name.clone()),
+                            .child(name),
                     )
                     .child(
                         div()
@@ -560,7 +582,7 @@ impl DevicesPage {
                     .text_size(px(27.))
                     .line_height(px(34.))
                     .font_weight(FontWeight::BOLD)
-                    .child(device.name.clone())
+                    .child(devices.name(device))
             },
             |field| div().py(px(2.)).child(field),
         );
@@ -610,7 +632,7 @@ impl DevicesPage {
                     .flex()
                     .items_center()
                     .gap(px(16.))
-                    .child(drawings::draw(&device.icon, device.kind, 64.))
+                    .child(drawings::draw(&devices.icon(device), device.kind, 64.))
                     .child(
                         div()
                             .flex_1()
@@ -691,7 +713,7 @@ impl DevicesPage {
             boxes.push(
                 controls::notice_with(
                     Status::Need,
-                    format!("Forget {}?", detail.device.name),
+                    format!("Forget {}?", devices.name(&detail.device)),
                     "What was played on it stays in your history, and the music on it stays on it. Ritornel no longer knows its settings or the files it wrote.",
                     [
                         Button::new("forget-cancel", "Cancel", Role::Secondary).on_click(
@@ -702,7 +724,7 @@ impl DevicesPage {
                         ),
                         Button::new("forget-do", "Forget", Role::Destructive)
                             .busy(doing == Some(Doing::Forgetting))
-                            .disabled(!may_change)
+                            .disabled(!may_change || !model::may_let_go(detail, doing))
                             .on_click(cx.listener(|page, _, _, cx| {
                                 page.forgetting = None;
                                 page.devices.update(cx, |devices, cx| devices.forget(cx));
@@ -714,7 +736,7 @@ impl DevicesPage {
         }
         if let Some(problem) = &open.problem {
             boxes.push(problem.notice(
-                format!("{} could not be read.", detail.device.name),
+                format!("{} could not be read.", devices.name(&detail.device)),
                 cx.listener(|page, _, _, cx| {
                     page.devices
                         .update(cx, |devices, cx| devices.read_detail(cx));
@@ -842,8 +864,10 @@ impl DevicesPage {
 
     /// The button that does what a reason asks, where one can.
     fn way_out(&self, reason: &str, open: &Open, cx: &Context<Self>) -> Option<Button> {
+        // Several reasons may have one at once.
+        let id = SharedString::from(format!("way-out-{reason}"));
         let show = |label: &'static str, shown: Shown, cx: &Context<Self>| {
-            Button::new("way-out", label, Role::Secondary).on_click(cx.listener(
+            Button::new(id.clone(), label, Role::Secondary).on_click(cx.listener(
                 move |page, _, _, cx| {
                     page.devices
                         .update(cx, |devices, cx| devices.filter(shown, cx));
@@ -865,7 +889,7 @@ impl DevicesPage {
                 ))
             }
             "bad_source" => Some(
-                Button::new("way-out", "Open Music", Role::Secondary).on_click(cx.listener(
+                Button::new(id.clone(), "Open Music", Role::Secondary).on_click(cx.listener(
                     |page, _, _, cx| {
                         page.devices
                             .update(cx, |devices, cx| devices.show(View::Music, cx));
@@ -873,7 +897,7 @@ impl DevicesPage {
                 )),
             ),
             "root_unbound" if self.devices.read(cx).may_add() => Some(
-                Button::new("way-out", "Choose Folder…", Role::Secondary).on_click(
+                Button::new(id.clone(), "Choose Folder…", Role::Secondary).on_click(
                     cx.listener(|page, _, window, cx| page.choose_folder(None, window, cx)),
                 ),
             ),
@@ -993,7 +1017,8 @@ fn figures(open: &Open, detail: &SyncDeviceDetail) -> Div {
         }
     });
     let about = figures.is_some_and(|figures| !figures.exact && figures.to_copy_bytes > 0);
-    let limited = detail.settings.limit_bytes.is_some();
+    let left = figures.map(|figures| room::left_after(detail, figures.free_after_bytes));
+    let limited = left.is_some_and(|(_, limited)| limited);
     let dash = || "—".to_owned();
     let how = match (
         detail.device.connection.attached,
@@ -1034,9 +1059,7 @@ fn figures(open: &Open, detail: &SyncDeviceDetail) -> Div {
         ))
         .child(one(
             "free",
-            figures.map_or_else(dash, |figures| {
-                words::size(room::left_after(detail, figures.free_after_bytes))
-            }),
+            left.map_or_else(dash, |(left, _)| words::size(left)),
             if limited {
                 "left of its limit"
             } else {
@@ -1053,15 +1076,22 @@ fn figures(open: &Open, detail: &SyncDeviceDetail) -> Div {
 
 impl Render for DevicesPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.refocus) && self.field.read(cx).focused(window) {
-            window.focus(&self.home, cx);
-        }
         let devices = self.devices.clone();
         let chosen = devices.read(cx).open.as_ref().map(|open| open.id);
         if self.drawn != chosen {
             self.drawn = chosen;
             self.top = 0.;
             self.elastic.reset();
+            // What was being typed or asked was of the last one.
+            if self.typing.is_some_and(|(id, _)| Some(id) != chosen) {
+                self.stop_typing(cx);
+            }
+            if self.forgetting != chosen {
+                self.forgetting = None;
+            }
+        }
+        if std::mem::take(&mut self.refocus) && self.holds_keys(window, cx) {
+            window.focus(&self.home, cx);
         }
         let (window_width, viewport) = viewport_of(window);
         let width = window_width - crate::upnext::rail(cx);
@@ -1158,6 +1188,12 @@ impl Render for DevicesPage {
 impl DevicesPage {
     /// What the page says with no device to show.
     fn blank(&self, model: &Devices, cx: &Context<Self>) -> Option<Blank> {
+        if !model.offered() {
+            return Some(Blank::new(
+                "No devices here.",
+                "This server doesn’t sync music to players or folders.",
+            ));
+        }
         let Some(list) = &model.list else {
             if model.net().is_some() {
                 // Being read, or said above that it could not be.
@@ -1176,12 +1212,6 @@ impl DevicesPage {
                 _ => None,
             };
         };
-        if !model.offered() {
-            return Some(Blank::new(
-                "No devices here.",
-                "This server doesn’t sync music to players or folders.",
-            ));
-        }
         if !list.is_empty() {
             return None;
         }

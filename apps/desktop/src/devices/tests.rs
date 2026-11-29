@@ -3,7 +3,9 @@
     reason = "a JSON value's index answers null for what is not there"
 )]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,8 +23,8 @@ use ritornel_contract::{
     SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceHiRes,
     SyncDeviceKind, SyncDeviceLossless, SyncDeviceLossy, SyncDeviceNotSent, SyncDeviceOutcome,
     SyncDeviceProblem, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow,
-    SyncDeviceRun, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceTrackRow, SyncDeviceUnit,
-    SyncDeviceWhenFull, SyncDevicesEvent,
+    SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceTrackRow,
+    SyncDeviceUnit, SyncDeviceWhenFull, SyncDevicesEvent,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -248,8 +250,11 @@ struct There {
     calls: Vec<(String, Value)>,
     /// What each method is refused with, until it is taken away.
     refused: HashMap<String, RpcError>,
-    /// The methods whose answers are held, and those held.
+    /// The methods whose calls are held before they are answered.
     held: Vec<String>,
+    /// Those whose answers are held once they are made, and how many are.
+    answered: Vec<String>,
+    holding: usize,
 }
 
 fn refusal(code: ErrorCode, reason: &str) -> RpcError {
@@ -298,6 +303,19 @@ impl Fake {
         }
     }
 
+    fn hold_answered(&self, method: &str, held: bool) {
+        let mut there = self.there();
+        there.answered.retain(|one| one != method);
+        if held {
+            there.answered.push(method.to_owned());
+        }
+    }
+
+    /// How many answers are made and not sent.
+    fn holding(&self) -> usize {
+        self.there().holding
+    }
+
     /// The params of each call of `method` so far.
     fn asked(&self, method: &str) -> Vec<Value> {
         self.there()
@@ -335,6 +353,12 @@ impl Fake {
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                     let outcome = fake.answer(&request);
+                    fake.there().holding += 1;
+                    while fake.there().answered.contains(&request.method) {
+                        // sleep: the answer is held until the test lets it go.
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    fake.there().holding -= 1;
                     let frame = Frame::Response(Response {
                         id: Some(request.id),
                         outcome,
@@ -459,9 +483,11 @@ struct Open<'a> {
     link: Entity<Link>,
     devices: Entity<Devices>,
     page: Entity<DevicesPage>,
-    notices: Entity<Notices>,
+    /// What the window has said, in order: what it says now goes after a
+    /// moment of the test's clock, which waiting for an answer may pass.
+    said: Rc<RefCell<Vec<String>>>,
     /// The session's events, kept so that it lasts.
-    _events: mpsc::UnboundedSender<Event>,
+    events: mpsc::UnboundedSender<Event>,
     cx: &'a mut VisualTestContext,
 }
 
@@ -477,6 +503,16 @@ fn open<'a>(fake: Fake, net: Net, cx: &'a mut TestAppContext) -> Open<'a> {
     let (send, events) = mpsc::unbounded_channel();
     let link = cx.update(crate::link::unlinked);
     let notices = cx.new(|_| Notices::default());
+    let said = Rc::new(RefCell::new(Vec::<String>::new()));
+    let keep = Rc::clone(&said);
+    cx.update(|cx| {
+        cx.observe(&notices, move |notices, cx| {
+            let notices = notices.read(cx);
+            keep.borrow_mut()
+                .extend(notices.shown().map(|notice| notice.text.to_string()));
+        })
+        .detach();
+    });
     let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
     let (page, cx) = cx.add_window_view(|_, cx| {
         let home = cx.focus_handle();
@@ -489,8 +525,8 @@ fn open<'a>(fake: Fake, net: Net, cx: &'a mut TestAppContext) -> Open<'a> {
         link,
         devices,
         page,
-        notices,
-        _events: send,
+        said,
+        events: send,
         cx,
     };
     open.settle();
@@ -513,7 +549,10 @@ impl Open<'_> {
                 .executor()
                 .advance_clock(super::model::PAGE_SPACING_FOR_TESTS);
             self.cx.run_until_parked();
-            let held = !self.fake.there().held.is_empty();
+            let held = {
+                let there = self.fake.there();
+                !there.held.is_empty() || !there.answered.is_empty()
+            };
             let waits = self.fake.unanswered.load(Ordering::SeqCst) > 0 && !held;
             let reading = self
                 .devices
@@ -555,6 +594,76 @@ impl Open<'_> {
         });
     }
 
+    /// Lets the answer of `devices.get` that is held be taken in, and stops
+    /// before the read made after it is answered.
+    fn take_held_read(&mut self) {
+        let before = self.fake.asked("devices.get").len();
+        self.fake.hold("devices.get", true);
+        self.fake.hold_answered("devices.get", false);
+        let began = Instant::now();
+        while self.fake.asked("devices.get").len() == before {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the device was never read again"
+            );
+            self.cx.run_until_parked();
+            self.cx
+                .executor()
+                .advance_clock(super::model::PAGE_SPACING_FOR_TESTS);
+            std::thread::yield_now();
+        }
+        self.cx.run_until_parked();
+    }
+
+    /// Chooses a device and waits until it is read, though answers of others
+    /// are held.
+    fn choose(&mut self, n: u8) {
+        self.devices
+            .update(self.cx, |devices, cx| devices.choose(id(n), cx));
+        let began = Instant::now();
+        while self.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .is_none_or(|open| open.detail.is_none())
+        }) {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the device was never read"
+            );
+            self.cx.run_until_parked();
+            std::thread::yield_now();
+        }
+    }
+
+    /// The same, as it was said at `revision`.
+    fn heard_at(&mut self, n: u8, revision: u64, run: Option<SyncDeviceRun>) {
+        let event = SyncDevicesEvent {
+            device_id: id(n),
+            device_revision: revision,
+            changed: vec![SyncDeviceChange::State],
+            run,
+        };
+        self.devices
+            .update(self.cx, |devices, cx| devices.heard(&event, cx));
+    }
+
+    /// The session ends, and another begins with the same server.
+    fn reconnect(&mut self) {
+        let (send, events) = mpsc::unbounded_channel();
+        let net = Arc::new(hub(&self.fake));
+        self.link.update(self.cx, |_, cx| {
+            cx.emit(crate::link::LinkEvent::Away);
+        });
+        self.link
+            .update(self.cx, |link, cx| link.connect(net, events, cx));
+        self.events = send;
+    }
+
+    fn run(&self) -> Option<SyncDeviceRun> {
+        self.look(|devices| devices.open.as_ref()?.detail.as_ref()?.run.clone())
+    }
+
     fn act<R>(&mut self, act: impl FnOnce(&mut Devices, &mut gpui::Context<Devices>) -> R) -> R {
         let did = self.devices.update(self.cx, act);
         self.settle();
@@ -579,10 +688,9 @@ impl Open<'_> {
         self.settle();
     }
 
+    /// The last thing the window said.
     fn said(&self) -> Option<String> {
-        self.notices.read_with(&*self.cx, |notices, _| {
-            notices.shown().map(|notice| notice.text.to_string())
-        })
+        self.said.borrow().last().cloned()
     }
 
     fn chosen(&self) -> Option<Id> {
@@ -948,7 +1056,7 @@ fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut Test
     assert!(open.drawn("attention-sync_failed_in_part"));
     assert!(open.drawn("filter-Failed") && !open.drawn("filter-To be checked"));
 
-    open.click("way-out");
+    open.click("way-out-sync_failed_in_part");
     assert!(open.drawn("row-error"));
     let rows = open.look(|devices| {
         let open = devices.open.as_ref()?;
@@ -999,7 +1107,7 @@ fn formats_are_read_only_as_their_menu_opens(cx: &mut TestAppContext) {
         devices
             .open
             .as_ref()
-            .is_some_and(|open| open.formats_reading)
+            .is_some_and(super::model::Open::formats_reading)
     }));
     // A second click, while they are read, asks for nothing more.
     open.click("device-format");
@@ -1010,7 +1118,7 @@ fn formats_are_read_only_as_their_menu_opens(cx: &mut TestAppContext) {
         devices
             .open
             .as_ref()
-            .is_some_and(|open| open.formats_reading)
+            .is_some_and(super::model::Open::formats_reading)
     }));
 
     // They are read afresh each time, and one that fails says so.
@@ -1022,12 +1130,12 @@ fn formats_are_read_only_as_their_menu_opens(cx: &mut TestAppContext) {
 }
 
 fn offer(lossless: SyncDeviceLossless, fits: bool) -> SyncDeviceFormatOffer {
+    offer_of(format(lossless, SyncDeviceHiRes::Cd), fits)
+}
+
+fn offer_of(format: SyncDeviceFormat, fits: bool) -> SyncDeviceFormatOffer {
     SyncDeviceFormatOffer {
-        format: SyncDeviceFormat {
-            lossless,
-            hi_res: SyncDeviceHiRes::Cd,
-            lossy: SyncDeviceLossy::AsIs,
-        },
+        format,
         encoder: None,
         estimated_bytes: 40_000_000_000,
         fits,
@@ -1036,24 +1144,76 @@ fn offer(lossless: SyncDeviceLossless, fits: bool) -> SyncDeviceFormatOffer {
     }
 }
 
+fn format(lossless: SyncDeviceLossless, hi_res: SyncDeviceHiRes) -> SyncDeviceFormat {
+    SyncDeviceFormat {
+        lossless,
+        hi_res,
+        lossy: SyncDeviceLossy::AsIs,
+    }
+}
+
+const V0: SyncDeviceLossless = SyncDeviceLossless::Encode {
+    target: Target::Mp3 { mode: Mp3::V0 },
+};
+
 #[test]
 fn a_format_that_does_not_fit_is_listed_and_cannot_be_chosen_unless_none_does() {
-    let v0 = SyncDeviceLossless::Encode {
-        target: Target::Mp3 { mode: Mp3::V0 },
-    };
-    let some = super::music::offered(&[offer(SyncDeviceLossless::AsIs, false), offer(v0, true)]);
+    let some = super::music::offered(
+        &[offer(SyncDeviceLossless::AsIs, false), offer(V0, true)],
+        None,
+    );
     assert_eq!(
         some,
         [
             (
-                "Lossless, as it is · 40 GB, 8 GB too much".to_owned(),
+                "Lossless, up to 16-bit 44.1 kHz · 40 GB, 8 GB too much".to_owned(),
+                false,
                 false
             ),
-            ("MP3 V0 · 40 GB".to_owned(), true),
+            ("MP3 V0 · 40 GB".to_owned(), true, false),
         ]
     );
-    let none = super::music::offered(&[offer(SyncDeviceLossless::AsIs, false), offer(v0, false)]);
-    assert!(none.iter().all(|(_, enabled)| *enabled));
+    let none = super::music::offered(
+        &[offer(SyncDeviceLossless::AsIs, false), offer(V0, false)],
+        None,
+    );
+    assert!(none.iter().all(|(_, enabled, _)| *enabled));
+}
+
+#[test]
+fn both_ways_of_sending_lossless_as_it_is_are_told_apart_and_one_of_them_is_checked() {
+    use SyncDeviceHiRes::{AsIs, Cd};
+    let mut offers =
+        [AsIs, Cd].map(|hi_res| offer_of(format(SyncDeviceLossless::AsIs, hi_res), true));
+    let names = |offers: &[SyncDeviceFormatOffer], now| {
+        super::music::offered(offers, Some(&now))
+            .into_iter()
+            .map(|(text, _, checked)| (text, checked))
+            .collect::<Vec<_>>()
+    };
+    for (now, checked) in [(AsIs, [true, false]), (Cd, [false, true])] {
+        let listed = names(&offers, format(SyncDeviceLossless::AsIs, now));
+        assert_eq!(
+            listed,
+            [
+                ("Lossless, as it is · 40 GB".to_owned(), checked[0]),
+                (
+                    "Lossless, up to 16-bit 44.1 kHz · 40 GB".to_owned(),
+                    checked[1]
+                ),
+            ]
+        );
+    }
+    // What is done above a CD's quality is no part of an encode.
+    offers[0] = offer_of(format(V0, AsIs), true);
+    let listed = names(&offers, format(V0, Cd));
+    assert_eq!(
+        listed
+            .iter()
+            .map(|(_, checked)| *checked)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
 }
 
 #[gpui::test]
@@ -1073,7 +1233,7 @@ fn a_choice_on_a_conflict_names_the_file_that_was_shown_and_one_for_all_names_no
     fake.there().rows = vec![conflict(1), conflict(2)];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.click("way-out");
+    open.click("way-out-conflict");
     let name: &'static str = Box::leak(format!("choose-device-{}", id(2)).into_boxed_str());
     open.click(name);
     let asked = open.fake.last("devices.resolve");
@@ -1335,6 +1495,27 @@ fn a_server_that_syncs_no_devices_is_asked_nothing_and_offers_no_tab(cx: &mut Te
         open.look(|devices| (devices.offered(), devices.badge())),
         (false, None)
     );
+    // The page, if it is open, says so, and is ready to.
+    let page = open.page.clone();
+    let says = page.update(open.cx, |page, cx| {
+        let devices = page.devices.clone();
+        let devices = devices.read(cx);
+        (
+            page.ready(cx),
+            page.blank(devices, cx).map(|blank| blank.title),
+        )
+    });
+    assert_eq!(says, (true, Some("No devices here.".into())));
+    // With no session, that is what is known of it still.
+    open.link
+        .update(open.cx, |_, cx| cx.emit(crate::link::LinkEvent::Away));
+    open.settle();
+    assert!(!open.look(Devices::offered));
+    let client = open.fake.client();
+    let again = Arc::new(Net::test_session(client, ServerRole::Unassigned));
+    open.link.update(open.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Connected(again));
+    });
 
     // It becomes a hub: it is followed and read from then on.
     let client = open.fake.client();
@@ -1506,9 +1687,7 @@ fn settings_are_shown_as_changed_and_sent_in_order_one_at_a_time(cx: &mut TestAp
     let shown = |open: &Open| {
         open.look(|devices| {
             devices
-                .open
-                .as_ref()
-                .and_then(super::model::Open::settings)
+                .settings()
                 .map(|settings| (settings.read_plays, settings.scrobble_plays))
         })
     };
@@ -1778,6 +1957,530 @@ fn the_page_keeps_to_a_narrow_window_and_draws_its_bar_of_room(cx: &mut TestAppC
         );
     }
     assert!(open.drawn("room-kept") && open.drawn("room-adding") && open.drawn("room-left"));
+}
+
+#[gpui::test]
+fn a_late_event_does_not_bring_back_a_run_that_has_ended(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    device.device.device_revision = 11;
+    let fake = Fake::with(vec![device]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let state = |open: &Open| open.run().map(|run| (run.run_id, run.state));
+    let ended = Some((id(3), SyncDeviceRunState::Ended));
+    assert_eq!(state(&open), ended);
+    // Of another run, and said before what was read.
+    open.heard_at(1, 10, Some(running(4, true)));
+    assert_eq!(state(&open), ended);
+    // Of the run that ended, whatever it was said at.
+    open.heard_at(1, 12, Some(running(3, true)));
+    assert_eq!(state(&open), ended);
+    // One that is newer is taken.
+    open.heard_at(1, 12, Some(running(4, true)));
+    assert_eq!(state(&open), Some((id(4), SyncDeviceRunState::Running)));
+    // Not while the page is behind another, where nothing would end it.
+    open.settle();
+    let page = open.page.clone();
+    page.update(open.cx, |page, cx| page.seen(false, cx));
+    open.heard_at(1, 13, Some(running(5, true)));
+    assert_ne!(open.run().map(|run| run.run_id), Some(id(5)));
+}
+
+#[gpui::test]
+fn a_read_answered_before_an_event_does_not_take_its_run_back(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    device.run = Some(running(4, true));
+    device.device.activity = SyncDeviceActivity::Syncing;
+    device.device.device_revision = 10;
+    let fake = Fake::with(vec![device]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let mut further = running(4, true);
+    further.actions_done = 40;
+    // The server answers with what it had, and then says more.
+    open.fake.hold_answered("devices.get", true);
+    open.devices
+        .update(open.cx, |devices, cx| devices.read_detail(cx));
+    open.until(|fake| fake.holding() == 1);
+    open.fake.change(1, |device| {
+        device.device.device_revision = 12;
+        device.run = Some(further.clone());
+    });
+    open.heard_at(1, 12, Some(further.clone()));
+    let done = |open: &Open| open.run().map(|run| run.actions_done);
+    assert_eq!(done(&open), Some(40));
+    open.take_held_read();
+    assert_eq!(done(&open), Some(40));
+    open.fake.hold("devices.get", false);
+    open.settle();
+    assert_eq!(done(&open), Some(40));
+    // A server that still says less once it is asked again is believed,
+    // rather than asked for ever.
+    open.heard_at(1, 99, Some(running(4, true)));
+    let gets = open.fake.asked("devices.get").len();
+    open.act(|devices, cx| devices.read_detail(cx));
+    assert!(open.fake.asked("devices.get").len() <= gets + 2);
+    assert_eq!(done(&open), Some(40));
+
+    // A new session counts from wherever its server does.
+    open.fake.change(1, |device| {
+        device.device.device_revision = 1;
+        device.run = Some(running(5, true));
+    });
+    open.reconnect();
+    open.settle();
+    assert_eq!(open.run().map(|run| run.run_id), Some(id(5)));
+    open.heard_at(1, 2, Some(running(6, true)));
+    assert_eq!(open.run().map(|run| run.run_id), Some(id(6)));
+}
+
+#[gpui::test]
+fn progress_alone_is_taken_from_its_events_and_nothing_is_read(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    device.run = Some(running(4, true));
+    device.device.activity = SyncDeviceActivity::Syncing;
+    let fake = Fake::with(vec![device]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let calls = open.fake.there().calls.len();
+    let mut run = running(4, true);
+    for done in 4..9 {
+        run.actions_done = done;
+        open.heard_at(1, 2 + done, Some(run.clone()));
+        open.settle();
+    }
+    assert_eq!(open.run().map(|run| run.actions_done), Some(8));
+    assert_eq!(open.fake.there().calls.len(), calls);
+    // Another step, or its end, is read.
+    run.state = SyncDeviceRunState::Stopping;
+    open.fake.change(1, |device| {
+        device.device.device_revision = 20;
+        device.run = Some(run.clone());
+    });
+    open.heard_at(1, 20, Some(run.clone()));
+    open.settle();
+    assert_eq!(open.fake.asked("devices.get").len(), 2);
+    open.heard_at(1, 21, None);
+    open.settle();
+    assert!(open.fake.asked("devices.get").len() >= 3);
+    assert!(open.fake.asked("devices.list").len() >= 2);
+}
+
+#[gpui::test]
+fn what_a_session_that_ended_was_asked_changes_nothing_of_the_next(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.fake.hold("devices.eject", true);
+    open.click("device-eject");
+    open.until(|fake| !fake.asked("devices.eject").is_empty());
+    let old = open.look(|devices| devices.net().cloned());
+    open.reconnect();
+    open.settle();
+    // The same is being asked through the new one as the old one's answers.
+    open.click("device-eject");
+    open.until(|fake| fake.asked("devices.eject").len() == 2);
+    assert_eq!(open.look(Devices::doing), Some(Doing::Ejecting));
+    open.devices.update(open.cx, |devices, cx| {
+        assert!(
+            old.as_ref()
+                .is_some_and(|old| { devices.net().is_some_and(|now| !now.same_session(old)) })
+        );
+        cx.notify();
+    });
+    open.fake.hold("devices.eject", false);
+    open.settle();
+    assert_eq!(open.look(Devices::doing), None);
+    // One answer was this session's, and is the one that was said.
+    assert_eq!(open.said().as_deref(), Some("Player is safe to unplug"));
+
+    // With nothing asked through it, the old one's answer is not heard.
+    let fake = open.fake.clone();
+    fake.refuse(
+        "devices.eject",
+        Some(refusal(ErrorCode::Unavailable, "eject_failed")),
+    );
+    fake.hold("devices.eject", true);
+    open.click("device-eject");
+    open.until(|fake| fake.asked("devices.eject").len() == 3);
+    open.reconnect();
+    open.said.borrow_mut().clear();
+    fake.hold("devices.eject", false);
+    open.settle();
+    assert_eq!((open.said(), open.look(Devices::doing)), (None, None));
+}
+
+#[gpui::test]
+fn each_devices_changes_go_on_in_order_whichever_is_chosen(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "First"), player(2, "Second")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let read = |on| {
+        move |devices: &mut Devices, cx: &mut gpui::Context<Devices>| {
+            devices.set(
+                cx,
+                |settings| settings.read_plays = on,
+                |params| params.read_plays = Some(on),
+            );
+        }
+    };
+    open.fake.hold("devices.set", true);
+    open.devices.update(open.cx, read(false));
+    open.devices.update(open.cx, read(true));
+    open.devices.update(open.cx, read(false));
+    open.until(|fake| fake.asked("devices.set").len() == 1);
+    // Away and back while the first is on its way: one is still sent at a
+    // time, and those queued are not lost.
+    open.choose(2);
+    open.devices.update(open.cx, read(true));
+    open.until(|fake| fake.asked("devices.set").len() == 2);
+    open.choose(1);
+    assert_eq!(
+        open.look(|devices| devices.settings().map(|settings| settings.read_plays)),
+        Some(false),
+        "still shown as changed"
+    );
+    open.act(|devices, cx| devices.choose(id(2), cx));
+    open.fake.hold("devices.set", false);
+    open.settle();
+    let sent: Vec<_> = open
+        .fake
+        .asked("devices.set")
+        .into_iter()
+        .map(|set| (set["deviceId"].clone(), set["readPlays"].clone()))
+        .collect();
+    let of = |n| {
+        sent.iter()
+            .filter(|(device, _)| *device == json!(id(n)))
+            .map(|(_, on)| on.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(1), [json!(false), json!(true), json!(false)]);
+    assert_eq!(of(2), [json!(true)]);
+}
+
+#[gpui::test]
+fn a_read_begun_before_a_change_is_not_taken_for_what_came_of_it(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let shown = |open: &Open| {
+        open.look(|devices| {
+            let name = devices.open.as_ref()?.detail.as_ref()?;
+            Some((
+                devices.settings()?.scrobble_plays,
+                devices.name(&name.device),
+            ))
+        })
+    };
+    // A read goes out, with what was there before.
+    open.fake.hold_answered("devices.get", true);
+    open.devices
+        .update(open.cx, |devices, cx| devices.read_detail(cx));
+    open.until(|fake| fake.holding() == 1);
+    // A change is made and answered while it is on its way.
+    open.devices.update(open.cx, |devices, cx| {
+        devices.set(
+            cx,
+            |settings| settings.scrobble_plays = false,
+            |params| params.scrobble_plays = Some(false),
+        );
+        devices.rename("Pocket", cx);
+    });
+    open.until(|fake| fake.asked("devices.set").len() == 2);
+    open.fake.change(1, |device| {
+        device.settings.scrobble_plays = false;
+        device.device.name = "Pocket".to_owned();
+    });
+    let changed = Some((false, "Pocket".to_owned()));
+    while open.look(Devices::changing) {
+        open.cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(shown(&open), changed);
+    open.take_held_read();
+    assert_eq!(shown(&open), changed, "as it was never shown again");
+    open.fake.hold("devices.get", false);
+    open.settle();
+    assert_eq!(shown(&open), changed);
+    assert_eq!(
+        open.look(|devices| {
+            let detail = devices.open.as_ref()?.detail.as_ref()?;
+            Some((detail.settings.scrobble_plays, detail.device.name.clone()))
+        }),
+        changed
+    );
+}
+
+#[gpui::test]
+fn what_failed_can_be_looked_through_with_no_plan_to_show(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    device.plan = None;
+    device.device.connection.attached = false;
+    device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "cut_off" })));
+    device.run = Some(read!(ended(4, "cut_off", 3, 47)));
+    asks(
+        &mut device,
+        SyncDeviceAttentionLevel::Failed,
+        &["sync_cut_off"],
+    );
+    let fake = Fake::with(vec![device]);
+    fake.there().run_rows = vec![failed(2, "cut_off")];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert!(open.drawn("no-plan") && open.drawn("filter-Failed"));
+    assert!(!open.drawn("filter-Add") && !open.drawn("skip-retags"));
+    open.click("way-out-sync_cut_off");
+    assert!(open.drawn("row-error"));
+    // Back to all, there is no plan to list.
+    open.click("filter-All");
+    assert!(open.drawn("no-plan") && !open.drawn("row-error"));
+}
+
+#[gpui::test]
+fn a_sync_that_begins_lists_everything_and_not_what_was_filtered(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().rows = vec![
+        track(1, SyncDeviceActionKind::Add),
+        track(2, SyncDeviceActionKind::Remove),
+    ];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.click("filter-Remove");
+    open.act(|devices, cx| devices.group(SyncDeviceGroupBy::Track, cx));
+    let total =
+        |open: &Open| open.look(|devices| Some(devices.open.as_ref()?.rows.as_ref()?.total));
+    assert_eq!(total(&open), Some(1));
+    // It is still the plan's rows that are there as it reads the device.
+    open.fake.hold("devices.get", true);
+    open.devices.update(open.cx, Devices::press);
+    open.until(|fake| fake.last("devices.actions")["kind"].is_null());
+    open.fake.hold("devices.get", false);
+    open.settle();
+    assert_eq!(total(&open), Some(2));
+    assert_eq!(
+        open.look(|devices| devices.open.as_ref().map(|open| open.shown)),
+        Some(Shown::All)
+    );
+}
+
+#[gpui::test]
+fn a_device_is_let_go_only_while_nothing_is_done_with_it_and_by_one_who_may(
+    cx: &mut TestAppContext,
+) {
+    let mut device = player(1, "Player");
+    for activity in [
+        SyncDeviceActivity::Reading,
+        SyncDeviceActivity::Syncing,
+        SyncDeviceActivity::Ejecting,
+    ] {
+        device.device.activity = activity;
+        assert!(!super::model::may_let_go(&device, None), "{activity:?}");
+    }
+    let fake = Fake::with(vec![device]);
+    let net = hub(&fake);
+    let mut busy = open(fake, net, cx);
+    busy.act(Devices::forget);
+    busy.act(|devices, cx| devices.ignore(true, cx));
+    assert!(busy.fake.asked("devices.forget").is_empty());
+    assert!(busy.fake.asked("devices.set").is_empty());
+    assert!(
+        entries(&mut busy)
+            .iter()
+            .filter(|(text, _)| ["Ignore", "Forget…"].contains(&text.as_str()))
+            .all(|(_, enabled)| !enabled)
+    );
+
+    // One who may change nothing sees nothing change either.
+    let mut device = player(1, "Player");
+    device.run = Some(running(4, true));
+    let fake = Fake::with(vec![device]);
+    let mut net = hub(&fake);
+    net.changes_library = false;
+    let mut reading = open(fake, net, cx);
+    reading.act(|devices, cx| {
+        devices.rename("Mine", cx);
+        devices.set_icon(Some("phone"), cx);
+        devices.press(cx);
+        devices.eject(cx);
+        devices.forget(cx);
+    });
+    for method in [
+        "devices.set",
+        "jobs.cancel",
+        "devices.eject",
+        "devices.forget",
+    ] {
+        assert!(reading.fake.asked(method).is_empty(), "{method}");
+    }
+    let shown = reading.look(|devices| {
+        let detail = devices.open.as_ref()?.detail.as_ref()?;
+        Some((
+            devices.name(&detail.device),
+            devices.icon(&detail.device).key,
+        ))
+    });
+    assert_eq!(shown, Some(("Player".to_owned(), None)));
+}
+
+#[gpui::test]
+fn a_name_that_is_refused_goes_back_though_the_device_cannot_be_read(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    for method in ["devices.set", "devices.get", "devices.list"] {
+        open.fake
+            .refuse(method, Some(refusal(ErrorCode::Internal, "")));
+    }
+    open.act(|devices, cx| devices.rename("Pocket", cx));
+    let name = open.look(|devices| {
+        let detail = devices.open.as_ref()?.detail.as_ref()?;
+        Some(devices.name(&detail.device))
+    });
+    assert_eq!(name.as_deref(), Some("Player"));
+}
+
+#[gpui::test]
+fn what_is_typed_for_one_device_is_not_taken_for_another(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![folder(1, "First"), folder(2, "Second")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let page = open.page.clone();
+    open.cx.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.type_into(super::Typing::Limit, "5", window, cx);
+            page.ask_to_forget(cx);
+        });
+    });
+    // The other is chosen by the list, as when the first goes.
+    open.devices
+        .update(open.cx, |devices, cx| devices.choose(id(2), cx));
+    page.update(open.cx, DevicesPage::entered);
+    open.settle();
+    assert!(open.fake.asked("devices.set").is_empty());
+    assert!(!open.drawn("device-field") && !open.drawn("forget"));
+}
+
+#[gpui::test]
+fn a_question_that_failed_is_asked_again_with_the_next_read(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "failed_in_part" })));
+    device.run = Some(read!(ended(4, "failed_in_part", 45, 47)));
+    device.sources = vec![ritornel_contract::SyncDeviceSource {
+        spec: spec(
+            11,
+            SyncDeviceRole::Rule,
+            Some(Predicate::Artists {
+                artist_ids: vec![id(20)],
+            }),
+        ),
+        amount: SyncDeviceAmount::default(),
+        cut: SyncDeviceAmount::default(),
+    }];
+    let fake = Fake::with(vec![device]);
+    fake.there().run_rows = vec![failed(2, "no_space")];
+    for method in ["devices.actions", "list.open"] {
+        fake.refuse(method, Some(refusal(ErrorCode::Unavailable, "")));
+    }
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.until(|fake| !fake.asked("list.open").is_empty());
+    for method in ["devices.actions", "list.open"] {
+        open.fake.refuse(method, None);
+    }
+    open.heard(1, &[SyncDeviceChange::State], None);
+    open.settle();
+    assert!(open.drawn("filter-Failed"), "counted again");
+    assert!(!open.drawn("notice"), "listed again");
+    open.heard(1, &[SyncDeviceChange::State], None);
+    open.settle();
+    open.until(|fake| fake.asked("list.open").len() >= 2);
+
+    // So is more of a list that is there already.
+    open.fake
+        .refuse("devices.actions", Some(refusal(ErrorCode::Unavailable, "")));
+    open.act(Devices::more_rows);
+    assert!(open.drawn("notice"));
+    open.fake.refuse("devices.actions", None);
+    open.heard(1, &[SyncDeviceChange::State], None);
+    open.settle();
+    assert!(!open.drawn("notice"));
+}
+
+#[gpui::test]
+fn a_menu_of_formats_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Music, cx));
+    let opened = Rc::new(std::cell::Cell::new(0));
+    for (leaves, expected) in [(false, 1), (true, 1)] {
+        open.fake.hold("devices.formats", true);
+        let count = Rc::clone(&opened);
+        open.devices.update(open.cx, |devices, cx| {
+            devices.read_formats(cx, move |_, _| count.set(count.get() + 1));
+            if leaves {
+                devices.show(View::Sync, cx);
+            }
+        });
+        open.fake.hold("devices.formats", false);
+        open.settle();
+        assert_eq!(opened.get(), expected, "leaves {leaves}");
+    }
+}
+
+#[gpui::test]
+fn a_group_that_is_gone_is_not_asked_for_again(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().rows = vec![track(1, SyncDeviceActionKind::Add)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.toggle_group("album:one", cx));
+    open.act(|devices, cx| devices.toggle_group("album:gone", cx));
+    let expanded = open.look(|devices| {
+        let open = devices.open.as_ref()?;
+        Some(open.expanded.iter().cloned().collect::<Vec<_>>())
+    });
+    assert_eq!(expanded, Some(vec!["album:one".to_owned()]));
+}
+
+#[gpui::test]
+fn a_plan_that_had_changed_is_not_said_to_have_once_it_is_acted_on(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    if let Some(plan) = &mut device.plan {
+        plan.counts.conflict.tracks = 1;
+    }
+    let fake = Fake::with(vec![device]);
+    fake.there().rows = vec![conflict(1)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.click("filter-Conflicts");
+    let acts: [fn(&mut Devices, &mut gpui::Context<Devices>); 2] = [
+        |devices, cx| devices.resolve(None, SyncDeviceChoice::Skip, cx),
+        |devices, cx| {
+            devices.set(
+                cx,
+                |settings| settings.id3v1 = true,
+                |params| params.id3v1 = Some(true),
+            );
+        },
+    ];
+    for act in acts {
+        open.fake
+            .refuse("devices.sync", Some(refusal(ErrorCode::PlanStale, "")));
+        open.click("device-main");
+        assert!(open.drawn("plan-changed"));
+        open.fake.refuse("devices.sync", None);
+        open.act(act);
+        assert!(!open.drawn("plan-changed"));
+    }
+}
+
+#[test]
+fn a_reminder_set_to_other_days_is_among_those_offered() {
+    let offered = super::plays::reminders(Some(21));
+    assert!(offered.contains(&Some(21)) && offered.contains(&None));
+    assert_eq!(super::plays::reminders(Some(7)).len(), offered.len() - 1);
 }
 
 // --------------------------------------------------------- pure decisions

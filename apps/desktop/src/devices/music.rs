@@ -12,9 +12,9 @@ use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, RecordType, SearchParams,
-    SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormatOffer, SyncDeviceHiRes,
-    SyncDeviceKind, SyncDeviceLossless, SyncDeviceRole, SyncDeviceSource, SyncDeviceSourceSpec,
-    SyncDeviceUnit, SyncDeviceWhenFull,
+    SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer,
+    SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLossless, SyncDeviceRole, SyncDeviceSource,
+    SyncDeviceSourceSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use super::model::{Devices, Open};
@@ -219,10 +219,20 @@ pub(super) fn moved(sources: &mut [SyncDeviceSourceSpec], id: Id, up: bool) {
     }
 }
 
-/// A format in its menu: its name, what it would come to, and whether it
-/// fits. One that does not fit cannot be chosen, unless none does: a person
-/// may then still make what is cut the smaller.
-pub(super) fn offered(offers: &[SyncDeviceFormatOffer]) -> Vec<(String, bool)> {
+/// Whether two formats make the same files. What is done above a CD's
+/// quality is part of sending lossless music as it is, and of nothing else.
+fn same_format(a: &SyncDeviceFormat, b: &SyncDeviceFormat) -> bool {
+    a.lossless == b.lossless && (a.lossless != SyncDeviceLossless::AsIs || a.hi_res == b.hi_res)
+}
+
+/// A format in its menu: its name and what it would come to, whether it can
+/// be chosen, and whether it is the one now. One that does not fit cannot
+/// be, unless none does: a person may then still make what is cut the
+/// smaller.
+pub(super) fn offered(
+    offers: &[SyncDeviceFormatOffer],
+    now: Option<&SyncDeviceFormat>,
+) -> Vec<(String, bool, bool)> {
     let any = offers.iter().any(|offer| offer.fits);
     offers
         .iter()
@@ -237,7 +247,8 @@ pub(super) fn offered(offers: &[SyncDeviceFormatOffer]) -> Vec<(String, bool)> {
                     None => format!("{name} · {size}, doesn’t fit"),
                 }
             };
-            (text, offer.fits || !any)
+            let checked = now.is_some_and(|now| same_format(now, &offer.format));
+            (text, offer.fits || !any, checked)
         })
         .collect()
 }
@@ -255,9 +266,9 @@ impl DevicesPage {
         let may_change = model.may_change();
         let mut view = div().flex().flex_col().gap(px(14.));
         if detail.device.kind == SyncDeviceKind::Folder {
-            view = view.child(self.made_for(open, may_change, cx));
+            view = view.child(self.made_for(model, may_change, cx));
         }
-        let sources = open.sources();
+        let sources = model.sources();
         let of = |role| {
             sources
                 .iter()
@@ -333,11 +344,13 @@ impl DevicesPage {
             view = view.child(section);
         }
         view = view.child(self.already(open, detail, clock, cx));
-        view.child(self.form(open, detail, may_change, cx))
+        view.child(self.form(model, open, detail, may_change, cx))
     }
 
-    fn made_for(&self, open: &Open, may_change: bool, cx: &Context<Self>) -> Div {
-        let now = open.settings().and_then(|settings| settings.folder_purpose);
+    fn made_for(&self, model: &Devices, may_change: bool, cx: &Context<Self>) -> Div {
+        let now = model
+            .settings()
+            .and_then(|settings| settings.folder_purpose);
         div()
             .flex()
             .items_center()
@@ -711,6 +724,12 @@ impl DevicesPage {
     }
 
     fn add_hit(&mut self, hit: &Hit, role: SyncDeviceRole, cx: &mut Context<Self>) {
+        let Some((id, _)) = self.typing else {
+            return;
+        };
+        if !self.is_open(id, cx) {
+            return self.stop_typing(cx);
+        }
         let spec = spec(role, hit.list, query(Some(hit.is.clone()), None), None);
         self.devices.update(cx, |devices, cx| {
             if let Some(spec) = &spec {
@@ -918,12 +937,13 @@ impl DevicesPage {
 
     fn form(
         &self,
+        model: &Devices,
         open: &Open,
         detail: &SyncDeviceDetail,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let Some(settings) = open.settings() else {
+        let Some(settings) = model.settings() else {
             return div();
         };
         let format = settings.format;
@@ -948,12 +968,12 @@ impl DevicesPage {
         };
         let formats = controls::pop_up(
             "device-format",
-            if open.formats_reading {
+            if open.formats_reading() {
                 "Working out sizes…".to_owned()
             } else {
                 words::format(&format)
             },
-            176.,
+            244.,
             cx.listener(move |page, event: &ClickEvent, window, cx| {
                 if may_change {
                     page.open_formats(event.position(), window, cx);
@@ -1215,22 +1235,17 @@ impl DevicesPage {
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {
-            let now = model
-                .open
-                .as_ref()
-                .and_then(Open::settings)
-                .map(|settings| settings.format);
+            let now = model.settings().map(|settings| settings.format);
             model.read_formats(cx, move |offers, cx: &mut AsyncApp| {
-                let entries: Vec<Option<Entry>> = offered(&offers)
+                let entries: Vec<Option<Entry>> = offered(&offers, now.as_ref())
                     .into_iter()
                     .zip(&offers)
-                    .map(|((text, enabled), offer)| {
+                    .map(|((text, enabled, checked), offer)| {
                         let (devices, format) = (devices.clone(), offer.format);
                         Some(Entry::Action {
                             text,
                             enabled,
-                            // The ceiling is a choice of its own.
-                            checked: now.is_some_and(|now| now.lossless == format.lossless),
+                            checked,
                             run: Box::new(move |_, cx| {
                                 devices.update(cx, |devices, cx| set_format(devices, format, cx));
                             }),

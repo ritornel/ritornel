@@ -21,11 +21,16 @@ pub(crate) struct Stretches {
     pub(crate) line: f32,
 }
 
+/// The limit of a folder, where it is one its disk is larger than.
+fn limit(room: &SyncDeviceRoom) -> Option<u64> {
+    room.limit_bytes
+        .filter(|limit| *limit < room.capacity_bytes)
+}
+
 /// What the bar is as long as: a folder's limit, where it has one, and
 /// otherwise the device's size.
 fn whole(room: &SyncDeviceRoom) -> u64 {
-    room.limit_bytes
-        .map_or(room.capacity_bytes, |limit| limit.min(room.capacity_bytes))
+    limit(room).unwrap_or(room.capacity_bytes)
 }
 
 /// What a sync leaves on a device, and what of it is new.
@@ -42,7 +47,7 @@ fn kept_and_adding(room: &SyncDeviceRoom) -> (u64, u64) {
 /// whatever else is on the disk. A folder's limit is on Ritornel's own
 /// files, so the rest of its disk is not in it.
 fn left_alone(room: &SyncDeviceRoom) -> u64 {
-    if room.limit_bytes.is_some() {
+    if limit(room).is_some() {
         return 0;
     }
     room.capacity_bytes
@@ -66,11 +71,17 @@ pub(crate) fn stretches(room: &SyncDeviceRoom) -> Stretches {
     let kept = share(kept).min(1.);
     let adding = share(adding).min(1. - kept);
     let left = share(left_alone(room)).min(1. - kept - adding);
-    let line = if room.limit_bytes.is_some() {
-        1.
-    } else {
-        share(whole.saturating_sub(room.reserve_bytes))
+    let most = match limit(room) {
+        // A disk with less free than the limit allows stops it sooner.
+        Some(limit) => room
+            .now
+            .managed_bytes
+            .saturating_add(room.now.free_bytes)
+            .saturating_sub(room.reserve_bytes)
+            .min(limit),
+        None => whole.saturating_sub(room.reserve_bytes),
     };
+    let line = share(most);
     Stretches {
         kept,
         adding,
@@ -79,14 +90,17 @@ pub(crate) fn stretches(room: &SyncDeviceRoom) -> Stretches {
     }
 }
 
-/// What is left after a sync: free on the device, and no more than is left
-/// of a folder's limit.
-pub(crate) fn left_after(detail: &SyncDeviceDetail, free_after: u64) -> u64 {
-    let limited = detail.room.as_ref().and_then(|room| {
+/// What is left after a sync, and whether a folder's limit is what keeps it
+/// from being more: free on the device, or what is left of the limit.
+pub(crate) fn left_after(detail: &SyncDeviceDetail, free_after: u64) -> (u64, bool) {
+    let of_limit = detail.room.as_ref().and_then(|room| {
         let held = room.after.unwrap_or(room.now).managed_bytes;
-        Some(room.limit_bytes?.saturating_sub(held))
+        Some(limit(room)?.saturating_sub(held))
     });
-    limited.map_or(free_after, |left| left.min(free_after))
+    match of_limit.filter(|left| *left < free_after) {
+        Some(left) => (left, true),
+        None => (free_after, false),
+    }
 }
 
 /// What the bar says under it: each stretch that is there, and its size.
@@ -137,7 +151,7 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
         })
     };
     let over = room.over_bytes.is_some_and(|over| over > 0);
-    let end = match room.limit_bytes {
+    let end = match limit(room) {
         Some(limit) => format!("Limit {}", size(limit)),
         None => size(room.capacity_bytes),
     };
@@ -153,7 +167,8 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
                         .flex()
                         .rounded_full()
                         .overflow_hidden()
-                        .bg(theme::fill2())
+                        .gap(px(1.))
+                        .bg(theme::fill())
                         .children(stretch(0, "kept", kept, theme::acc()))
                         .children(stretch(1, "adding", adding, theme::room_adding()))
                         .children(stretch(2, "left", left, theme::room_left())),
@@ -170,7 +185,11 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
                         .rounded(px(1.))
                         .left(relative(line.clamp(0., 1.)))
                         .ml(px(-2.))
-                        .bg(if over { theme::need() } else { theme::ink() })
+                        .bg(if over {
+                            theme::need_text()
+                        } else {
+                            theme::ink()
+                        })
                 })),
         )
         .child(
@@ -280,7 +299,21 @@ mod tests {
 
         // What is left of it is what it has room for, not the whole disk's.
         let detail = super::super::tests::folder_with(limited);
-        assert_eq!(left_after(&detail, 500), 100);
+        assert_eq!(left_after(&detail, 500), (100, true));
+        // Unless the disk has less.
+        assert_eq!(left_after(&detail, 60), (60, false));
+        let mut tight = limited;
+        tight.now.free_bytes = 150;
+        tight.limit_bytes = Some(500);
+        let bar = stretches(&tight);
+        assert!((bar.line - 0.3).abs() < 1e-6, "{bar:?}");
+        // One larger than its disk is no limit.
+        let mut loose = room(space(100, 0, 500), None);
+        loose.limit_bytes = Some(5_000);
+        assert_eq!(
+            stretches(&loose),
+            stretches(&room(space(100, 0, 500), None))
+        );
 
         let none = SyncDeviceRoom {
             capacity_bytes: 0,

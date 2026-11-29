@@ -290,6 +290,9 @@ pub(crate) struct Shell {
     lean: Option<(Entity<crate::lean::LeanBack>, Subscription)>,
     /// The window's width as last drawn.
     width: f32,
+    /// A devices page just left, whose field may have the keys still: it is
+    /// not drawn any more where motion is reduced, and cannot give them back.
+    left_devices: Option<Entity<DevicesPage>>,
     focus: FocusHandle,
     _open: Subscription,
     _to_artist: Subscription,
@@ -385,6 +388,7 @@ impl Shell {
             move_frames: Vec::new(),
             lean: None,
             width: 0.,
+            left_devices: None,
             focus,
             _open: open,
             _to_artist: to_artist,
@@ -520,6 +524,9 @@ impl Shell {
         let now = self.shown();
         left.seen(false, cx);
         now.seen(true, cx);
+        if let Shown::Devices(devices) = &left {
+            self.left_devices = Some(devices.clone());
+        }
         // Keep the nearest pages in back history warm for instant Back; drop
         // cached pictures on deeper pages so deep navigation chains do not pin VRAM.
         const BEHIND_KEEP: usize = 2;
@@ -1632,6 +1639,11 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::script::frame();
         crate::carry::settle(cx);
+        if let Some(devices) = self.left_devices.take()
+            && devices.read(cx).holds_keys(window, cx)
+        {
+            window.focus(&self.focus, cx);
+        }
         theme::flush_soft(window, cx);
         crate::covers::flush_dropped(window, cx);
         let now = Instant::now();
@@ -2398,6 +2410,46 @@ mod fade_tests {
 #[cfg(test)]
 mod notice_tests {
     use super::*;
+
+    #[gpui::test]
+    fn leaving_a_field_of_the_devices_page_gives_the_window_its_keys_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for still in [false, true] {
+            let (shell, cx) = cx.add_window_view(|window, cx| {
+                let link = crate::link::unlinked(cx);
+                let notices = cx.new(|_| Notices::default());
+                let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+                let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
+                Shell::new(link, wall, player, notices, window, cx)
+            });
+            shell.update(cx, |shell, cx| shell.go(Tab::Devices, cx));
+            cx.run_until_parked();
+            let devices = shell.read_with(cx, |shell, _| match shell.pages.current() {
+                Page::Devices(devices) => Some(devices.clone()),
+                _ => None,
+            });
+            let Some(devices) = devices else {
+                unreachable!("the Devices page is open");
+            };
+            cx.update(|window, cx| {
+                devices.update(cx, |devices, cx| devices.focus_field(window, cx));
+            });
+            let holds = cx.update(|window, cx| devices.read(cx).holds_keys(window, cx));
+            assert!(holds);
+            // Where motion is reduced the page left is not drawn again.
+            shell.update(cx, |shell, cx| {
+                shell.go(Tab::History, cx);
+                if still {
+                    shell.leaving = None;
+                }
+            });
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            let focused = cx.update(|window, cx| shell.read(cx).focus.is_focused(window));
+            assert!(focused, "still {still}");
+        }
+    }
 
     #[gpui::test]
     fn the_window_says_what_the_player_could_not_do(cx: &mut gpui::TestAppContext) {

@@ -1,6 +1,7 @@
 //! The Plays view of a player's page: what was played on it, when, and what
 //! became of sending each to Last.fm.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, px,
 };
@@ -18,6 +19,15 @@ use crate::words::plural;
 const REMIND: [Option<u32>; 5] = [None, Some(7), Some(10), Some(13), Some(30)];
 /// A clock this far from its host's is said to be wrong.
 const CLOCK_OFF_MS: i64 = 5 * 60 * 1000;
+
+/// Those, and one that was set otherwise.
+pub(super) fn reminders(now: Option<u32>) -> Vec<Option<u32>> {
+    let mut days = REMIND.to_vec();
+    if !days.contains(&now) {
+        days.push(now);
+    }
+    days
+}
 
 pub(super) fn remind(days: Option<u32>) -> String {
     days.map_or_else(
@@ -83,7 +93,7 @@ impl DevicesPage {
             );
         }
         let may_change = model.may_change();
-        let Some(settings) = open.settings() else {
+        let Some(settings) = model.settings() else {
             return view;
         };
         let (read_plays, scrobble, remind_after) = (
@@ -136,37 +146,50 @@ impl DevicesPage {
                         .items_center()
                         .gap(px(10.))
                         .child(label("Remind me to connect it"))
-                        .child(controls::pop_up(
-                            "device-remind",
-                            remind(remind_after),
-                            138.,
-                            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                                if !may_change {
-                                    return;
-                                }
-                                let entries = REMIND
-                                    .map(|days| {
-                                        let devices = page.devices.clone();
-                                        choice(remind(days), days == remind_after, move |_, cx| {
-                                            devices.update(cx, |devices, cx| {
-                                                devices.set(
-                                                    cx,
-                                                    |settings| settings.remind_after_days = days,
-                                                    |params| params.remind_after_days = Some(days),
-                                                );
-                                            });
+                        .child(
+                            controls::pop_up(
+                                "device-remind",
+                                remind(remind_after),
+                                138.,
+                                cx.listener(move |page, event: &ClickEvent, window, cx| {
+                                    if !may_change {
+                                        return;
+                                    }
+                                    let entries = reminders(remind_after)
+                                        .into_iter()
+                                        .map(|days| {
+                                            let devices = page.devices.clone();
+                                            choice(
+                                                remind(days),
+                                                days == remind_after,
+                                                move |_, cx| {
+                                                    devices.update(cx, |devices, cx| {
+                                                        devices.set(
+                                                            cx,
+                                                            |settings| {
+                                                                settings.remind_after_days = days
+                                                            },
+                                                            |params| {
+                                                                params.remind_after_days =
+                                                                    Some(days)
+                                                            },
+                                                        );
+                                                    });
+                                                },
+                                            )
                                         })
-                                    })
-                                    .into();
-                                crate::menu::popup(
-                                    "device-remind".to_owned(),
-                                    entries,
-                                    event.position(),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )),
+                                        .collect();
+                                    crate::menu::popup(
+                                        "device-remind".to_owned(),
+                                        entries,
+                                        event.position(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .when(!may_change, |control| control.opacity(theme::DISABLED)),
+                        ),
                 ),
         );
         view = view.child(

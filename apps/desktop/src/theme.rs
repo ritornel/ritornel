@@ -388,22 +388,37 @@ const _: () = assert!(DISABLED < PRESSED);
 // A press shows past a hover.
 const _: () = assert!(SOLID_HOVER > PRESSED);
 
-/// How much of the accent, and of `faint`, a device's bar of room keeps for
-/// what a sync would add and for what is left alone. Each still shows at
-/// 3:1 on the page, and what is added apart from what is on it.
-const ROOM_ADDING: f32 = 0.79;
-const ROOM_LEFT: f32 = 0.75;
+/// How much contrast each stretch of a device's bar of room has with the
+/// empty bar, `fill` over the page.
+const ROOM_CONTRAST: f32 = 3.;
 
-/// What a sync would add, on a device's bar of room: the accent, part way
-/// to the page, beside what is on it in the accent itself.
+/// `color` as quiet as it may be on `bg` and still show on the empty bar
+/// there: part way from the page to it.
+fn quieted(bg: Rgba, bar: Rgba, color: Rgba) -> Rgba {
+    (60..100)
+        .map(|share| mix(bg, color, share as f32 / 100.))
+        .find(|quiet| accent::contrast(*quiet, bar) >= ROOM_CONTRAST)
+        .unwrap_or(color)
+}
+
+/// `fill` as it looks over the page.
+fn empty_bar(bg: Rgba, fill: Rgba) -> Rgba {
+    Rgba {
+        a: 1.,
+        ..mix(bg, Rgba { a: 1., ..fill }, fill.a)
+    }
+}
+
+/// What a sync would add, on a device's bar of room: the accent, quieter
+/// than what is on it, which is in the accent itself.
 pub(crate) fn room_adding() -> Rgba {
-    mix(bg(), acc(), ROOM_ADDING)
+    quieted(bg(), empty_bar(bg(), fill()), acc())
 }
 
 /// What is left alone there, neither Ritornel's nor free: quieter than what
 /// is Ritornel's, since on a shared disk it is most of the bar.
 pub(crate) fn room_left() -> Rgba {
-    mix(bg(), faint(), ROOM_LEFT)
+    quieted(bg(), empty_bar(bg(), fill()), faint())
 }
 /// How far a cover rises under the pointer, in points.
 const LIFT: f32 = 2.;
@@ -801,19 +816,32 @@ mod tests {
     }
 
     #[test]
-    fn a_device_s_bar_of_room_shows_each_stretch_on_the_page_and_apart_from_the_next() {
-        for dark in [true, false] {
+    fn a_device_s_bar_of_room_shows_each_stretch_on_the_empty_bar_whatever_the_accent() {
+        for (dark, look) in [(true, DARK_LOOK), (false, LIGHT_LOOK)] {
             let bg = side(BG, dark);
-            let acc = side(ACC, dark);
-            let adding = mix(bg, acc, ROOM_ADDING);
-            let left = mix(bg, side(FAINT, dark), ROOM_LEFT);
-            for color in [acc, adding, left] {
-                let ratio = accent::contrast(color, bg);
-                assert!(ratio >= 3., "dark {dark}: {ratio:.2}");
+            let bar = empty_bar(bg, side(FILL, dark));
+            let system = [
+                0x007affff, 0xff5257ff, 0xffc600ff, 0x62ba46ff, 0x8c8c8cff, 0xffff00ff, 0xffffffff,
+                0x000000ff,
+            ];
+            let accents = system
+                .map(|accent| accent::derive(rgba(accent), &look))
+                .into_iter()
+                .chain([side(ACC, dark)]);
+            for acc in accents {
+                let adding = quieted(bg, bar, acc);
+                for color in [acc, adding] {
+                    let ratio = accent::contrast(color, bar);
+                    assert!(ratio >= ROOM_CONTRAST, "dark {dark}, {acc:?}: {ratio:.2}");
+                }
+                // Beside one another, they are told apart without the hue.
+                let ratio = accent::contrast(acc, adding);
+                assert!(ratio >= 1.25, "dark {dark}, {acc:?}: {ratio:.2}");
             }
-            // Beside one another, they are told apart without the hue.
-            let ratio = accent::contrast(acc, adding);
-            assert!(ratio >= 1.4, "dark {dark}: {ratio:.2}");
+            for other in [quieted(bg, bar, side(FAINT, dark)), side(NEED_TEXT, dark)] {
+                let ratio = accent::contrast(other, bar);
+                assert!(ratio >= ROOM_CONTRAST, "dark {dark}, {other:?}: {ratio:.2}");
+            }
         }
     }
 

@@ -132,6 +132,7 @@ pub(crate) fn notice_with(
     actions: impl IntoIterator<Item = Button>,
 ) -> gpui::Div {
     debug_assert!(status.tint().is_some(), "{status:?} has no box");
+    let actions: Vec<Button> = actions.into_iter().map(Button::compact).collect();
     div()
         .debug_selector(|| "notice".into())
         .max_w(px(NOTICE))
@@ -144,6 +145,7 @@ pub(crate) fn notice_with(
         .when_some(status.tint(), |notice, tint| notice.bg(tint))
         .child(
             div()
+                .debug_selector(|| "notice-words".into())
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -171,13 +173,9 @@ pub(crate) fn notice_with(
                         ),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap(px(8.))
-                .children(actions.into_iter().map(Button::compact)),
-        )
+        .when(!actions.is_empty(), |notice| {
+            notice.child(div().flex().flex_none().gap(px(8.)).children(actions))
+        })
 }
 
 /// A switch, with its label before it: a capsule 34 points by 20, in the
@@ -350,6 +348,18 @@ mod tests {
                 let tint = status.tint().map(gpui::Hsla::from);
                 assert!(tint.is_some_and(|tint| quads.contains(&tint)), "{status:?}");
                 assert!(quads.contains(&status.text().into()), "{status:?}");
+
+                // With no button its words run to its own edge, and no gap
+                // is kept for one.
+                let words = cx.debug_bounds("notice-words");
+                let (Some(notice), Some(words)) = (bounds, words) else {
+                    unreachable!("the box and its words are drawn");
+                };
+                assert_eq!(
+                    words.right() == notice.right() - px(14.),
+                    !action,
+                    "{notice:?} {words:?}"
+                );
 
                 let button = cx.debug_bounds("again");
                 assert_eq!(button.is_some(), action, "{status:?}");

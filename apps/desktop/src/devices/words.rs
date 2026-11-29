@@ -9,11 +9,11 @@ use ritornel_contract::{
     Filter, Format, ListKind, Predicate, Query, RecordType, SortKey, SyncDevice,
     SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActivity,
     SyncDeviceAmount, SyncDeviceAttentionLevel, SyncDeviceDelivery, SyncDeviceDetail,
-    SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHow, SyncDeviceKind, SyncDeviceLossless,
-    SyncDeviceMode, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
-    SyncDeviceOutcome, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRun,
-    SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSpeed, SyncDeviceStepName,
-    SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceKind,
+    SyncDeviceLossless, SyncDeviceMode, SyncDeviceNotSent, SyncDeviceOnConnect,
+    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDeviceProblemReason, SyncDevicePurpose,
+    SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSpeed,
+    SyncDeviceStepName, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
@@ -578,7 +578,11 @@ pub(crate) fn group_by(by: SyncDeviceGroupBy) -> &'static str {
 /// A device's format, as its menu has it.
 pub(crate) fn format(format: &SyncDeviceFormat) -> String {
     match format.lossless {
-        SyncDeviceLossless::AsIs => "Lossless, as it is".to_owned(),
+        SyncDeviceLossless::AsIs => match format.hi_res {
+            SyncDeviceHiRes::AsIs => "Lossless, as it is",
+            SyncDeviceHiRes::Cd => "Lossless, up to 16-bit 44.1 kHz",
+        }
+        .to_owned(),
         SyncDeviceLossless::Encode { target } => target_name(&target),
     }
 }

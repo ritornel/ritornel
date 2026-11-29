@@ -66,7 +66,10 @@ pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'s
         SyncDeviceActionKind::Conflict,
         SyncDeviceActionKind::Blocked,
     ];
-    let all = kinds.iter().map(|kind| counted(&counts, *kind)).sum();
+    let all = match (&detail.plan, open.running()) {
+        (None, Some(run)) => run.actions_total,
+        _ => kinds.iter().map(|kind| counted(&counts, *kind)).sum(),
+    };
     let only_retags = counts.replace.audio.tracks + counts.replace.format.tracks == 0;
     let mut filters = vec![(Shown::All, "All", all)];
     for kind in kinds {
@@ -144,8 +147,8 @@ impl DevicesPage {
         if let Some(run) = open.running() {
             view = view.child(progress(run, width));
         }
-        let Some(plan) = &detail.plan else {
-            return view.child(
+        if detail.plan.is_none() && open.running().is_none() {
+            view = view.child(
                 div()
                     .debug_selector(|| "no-plan".into())
                     .text_size(px(13.))
@@ -156,8 +159,18 @@ impl DevicesPage {
                         "What a sync would do is worked out when it’s connected."
                     }),
             );
-        };
-        let (tracks, bytes) = retags(&plan.counts);
+        }
+        // With no plan, what the last run left can be looked through still.
+        let left = open
+            .left
+            .is_some_and(|left| left.failed + left.in_doubt > 0);
+        if detail.plan.is_none() && open.whose().is_none() && !left {
+            return view;
+        }
+        let (tracks, bytes) = detail
+            .plan
+            .as_ref()
+            .map_or((0, 0), |plan| retags(&plan.counts));
         let may_change = model.may_change();
         let filters = filters(open, detail);
         let chips = div()
@@ -230,7 +243,10 @@ impl DevicesPage {
         );
         if let Some(problem) = &open.rows_problem {
             view = view.child(problem.notice(
-                "What a sync would do could not be listed.",
+                match open.whose() {
+                    Some(Whose::Run(_)) => "What the sync did could not be listed.",
+                    _ => "What a sync would do could not be listed.",
+                },
                 cx.listener(|page, _, _, cx| {
                     page.devices.update(cx, |devices, cx| devices.read_rows(cx));
                 }),
@@ -268,7 +284,7 @@ impl DevicesPage {
     ) -> Div {
         let failed = open.left.map(|left| left.failed);
         let may_change = model.may_change();
-        let settings = open.settings();
+        let settings = model.settings();
         let connect = settings.and_then(|settings| settings.on_connect);
         let change = settings.and_then(|settings| settings.on_library_change);
         let control = match (connect, change) {
