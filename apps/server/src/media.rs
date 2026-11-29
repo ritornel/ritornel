@@ -82,7 +82,7 @@ impl MediaTokens {
 }
 
 /// The 32 bytes written as `text`, if it is 64 hex digits.
-fn secret_of(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn secret_of(text: &str) -> Option<[u8; 32]> {
     let text = text.as_bytes();
     if text.len() != 64 {
         return None;

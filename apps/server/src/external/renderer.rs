@@ -1,0 +1,522 @@
+//! A synchronous Renderer handle. Only its actor waits for HTTP or the polling clock.
+
+use super::{
+    discovery::{Device, Devices},
+    stream::{Lease, StreamFile, StreamTokens, hub_lan_ip_for},
+    upnp::{self, Upnp},
+};
+use ritornel_contract::{OutputMode, OutputProblemReason};
+use ritornel_engine::playback::{
+    End, Event, FileFacts, Format, Progress, RenderError, Renderer, TrackMeta,
+};
+use std::{
+    fmt,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicU64},
+    time::Duration,
+};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+mod actor;
+mod state;
+use state::{State, Track};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    pub poll: Duration,
+    pub startup: Duration,
+    pub seek_settle: Duration,
+    pub buffering: Duration,
+    pub poll_grace: Duration,
+    pub control_settle: Duration,
+    pub carry_settle: Duration,
+}
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(1),
+            buffering: Duration::from_secs(30),
+            poll_grace: Duration::from_secs(18),
+            control_settle: Duration::from_secs(4),
+            carry_settle: Duration::from_millis(2500),
+            startup: Duration::from_secs(5),
+            seek_settle: Duration::from_secs(3),
+        }
+    }
+}
+
+enum Action {
+    Uri {
+        next: bool,
+        uri: String,
+        metadata: String,
+    },
+    Play,
+    Pause,
+    Stop,
+    Seek {
+        ms: u64,
+        clear_next: bool,
+    },
+    Volume,
+}
+struct Command {
+    epoch: u64,
+    serial: u64,
+    action: Action,
+}
+type Shared = Arc<Mutex<State>>;
+fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct UpnpRenderer {
+    id: ritornel_contract::Id,
+    devices: watch::Receiver<Devices>,
+    listener: SocketAddr,
+    tokens: StreamTokens,
+    shared: Shared,
+    commands: mpsc::UnboundedSender<Command>,
+}
+impl fmt::Debug for UpnpRenderer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpnpRenderer")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+impl UpnpRenderer {
+    /// The bound listener supplies its actual port. Routing selects the address
+    /// reachable on the device's interface even on a multihomed hub.
+    pub(crate) fn new(
+        runtime: &Handle,
+        id: ritornel_contract::Id,
+        devices: watch::Receiver<Devices>,
+        listener: SocketAddr,
+        tokens: StreamTokens,
+        timing: Timing,
+    ) -> Result<Self, RenderError> {
+        let (renderer, actor) = Self::prepare_actor(id, devices, listener, tokens, timing)?;
+        runtime.spawn(actor.run());
+        Ok(renderer)
+    }
+    fn prepare_actor(
+        id: ritornel_contract::Id,
+        devices: watch::Receiver<Devices>,
+        listener: SocketAddr,
+        tokens: StreamTokens,
+        timing: Timing,
+    ) -> Result<(Self, Actor), RenderError> {
+        if timing.poll.is_zero() {
+            return Err(unreachable("the renderer poll interval must be positive"));
+        }
+        let shared = Arc::new(Mutex::new(State::new(listener, timing)));
+        let (commands, rx) = mpsc::unbounded_channel();
+        let actor = Actor {
+            id,
+            devices: devices.clone(),
+            listener,
+            tokens: tokens.clone(),
+            shared: shared.clone(),
+            commands: rx,
+            serial: 0,
+        };
+        Ok((
+            Self {
+                id,
+                devices,
+                listener,
+                tokens,
+                shared,
+                commands,
+            },
+            actor,
+        ))
+    }
+    fn device(&self) -> Result<Device, RenderError> {
+        self.devices
+            .borrow()
+            .get(&self.id)
+            .cloned()
+            .ok_or_else(|| unreachable("the external player is offline"))
+    }
+    fn send(&self, s: &mut State, action: Action) {
+        s.serial = s.serial.wrapping_add(1);
+        if self
+            .commands
+            .send(Command {
+                epoch: s.epoch,
+                serial: s.serial,
+                action,
+            })
+            .is_err()
+        {
+            s.fail(unreachable("the renderer control task has stopped"));
+        }
+    }
+
+    fn prepare(
+        &self,
+        path: &Path,
+        facts: FileFacts,
+        meta: &TrackMeta,
+        span: u64,
+        start: u64,
+        next: bool,
+    ) -> Result<(Track, Format, Action), RenderError> {
+        let device = self.device()?;
+        let ip = device.control.device.renderer_ip;
+        let endpoint = stream_endpoint(self.listener, ip)?;
+        verify(path, facts)?;
+        let mime = meta
+            .mime
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("audio");
+        let file = Arc::new(StreamFile {
+            path: path.into(),
+            facts,
+            mime,
+            allowed_audio_ip: ip,
+            art_id: meta.art_id,
+            audio_hits: Arc::new(AtomicU64::new(0)),
+        });
+        let lease = self
+            .tokens
+            .reserve()
+            .map_err(|e| unreachable(e.to_string()))?;
+        let uri = lease.url(endpoint, &format!("track.{ext}"));
+        let format = Format {
+            codec: ext.to_owned(),
+            sample_rate_hz: meta.sample_rate_hz.unwrap_or_default(),
+            channels: meta.channels.unwrap_or(2),
+            bits: meta.bit_depth,
+            duration_ms: meta.duration_ms,
+        };
+        let track = Track {
+            lease,
+            endpoint,
+            file,
+            uri,
+            span,
+            start,
+            position: start,
+            meta: meta.clone(),
+            began: false,
+            priming: !next,
+            frames: 0,
+            sampled: None,
+        };
+        let action = track.set_uri(next);
+        Ok((track, format, action))
+    }
+}
+fn stream_endpoint(listener: SocketAddr, ip: std::net::IpAddr) -> Result<SocketAddr, RenderError> {
+    if listener.ip().is_loopback() && !ip.is_loopback() {
+        return Err(unreachable(
+            "the hub listens on loopback; enable a private-network listener for this player",
+        ));
+    }
+    if ip.is_ipv4() != listener.is_ipv4() {
+        return Err(unreachable(
+            "the hub listener and renderer need a common address family",
+        ));
+    }
+    Ok(SocketAddr::new(
+        hub_lan_ip_for(ip)
+            .map_err(|_| unreachable(format!("no LAN route from the hub to {ip}")))?,
+        listener.port(),
+    ))
+}
+fn verify(path: &Path, facts: FileFacts) -> Result<(), RenderError> {
+    let metadata = path.metadata().map_err(|e| RenderError {
+        reason: if e.kind() == std::io::ErrorKind::NotFound {
+            "missing"
+        } else {
+            "unreadable"
+        },
+        message: e.to_string(),
+        fault: None,
+    })?;
+    if FileFacts::of(&metadata) != facts {
+        return Err(RenderError {
+            reason: "file_changed",
+            message: "the audio file has changed since the scan".into(),
+            fault: None,
+        });
+    }
+    Ok(())
+}
+fn unreachable(message: impl Into<String>) -> RenderError {
+    RenderError::output(OutputProblemReason::Unreachable, None, message)
+}
+
+fn control_error(error: upnp::Error) -> RenderError {
+    let reason = if error == upnp::Error::Unreachable {
+        OutputProblemReason::Unreachable
+    } else {
+        OutputProblemReason::Lost
+    };
+    RenderError::output(reason, None, error.to_string())
+}
+
+impl Renderer for UpnpRenderer {
+    fn rate(&self) -> u32 {
+        1000
+    }
+    fn name(&self) -> String {
+        self.devices.borrow().get(&self.id).map_or_else(
+            || self.id.to_string(),
+            |d| d.control.device.friendly_name.clone(),
+        )
+    }
+    fn mode(&self) -> OutputMode {
+        OutputMode::Direct
+    }
+    fn channels(&self) -> u32 {
+        2
+    }
+    fn load(
+        &mut self,
+        path: &Path,
+        facts: FileFacts,
+        meta: &TrackMeta,
+        start_ms: u64,
+        span: u64,
+    ) -> Result<Format, RenderError> {
+        let external_active = self.device()?.external_source.is_some();
+        let (track, format, action) = self.prepare(path, facts, meta, span, start_ms, false)?;
+        let mut s = lock(&self.shared);
+        // Stop an active external source (such as Spotify Connect) before
+        // loading our URI so firmware does not mix both audio streams at once.
+        let taken = std::mem::take(&mut s.was_taken_over);
+        let stop_first = external_active || taken;
+        s.reset();
+        s.endpoint = track.endpoint;
+        s.current = Some(track);
+        if stop_first {
+            self.send(&mut s, Action::Stop);
+        }
+        self.send(&mut s, action);
+        Ok(format)
+    }
+    fn queue_next(
+        &mut self,
+        path: &Path,
+        facts: FileFacts,
+        meta: &TrackMeta,
+        span: u64,
+    ) -> Result<Option<Format>, RenderError> {
+        let can_queue = |s: &State| s.current.is_some() && s.next.is_none() && s.lost.is_none();
+        if !can_queue(&lock(&self.shared)) {
+            return Ok(None);
+        }
+        let (track, format, action) = self.prepare(path, facts, meta, span, 0, true)?;
+        let mut s = lock(&self.shared);
+        if !can_queue(&s) {
+            return Ok(None);
+        }
+        s.next = Some(track);
+        if s.playing {
+            self.send(&mut s, action);
+        } else {
+            s.deferred_next = Some(action);
+        }
+        Ok(Some(format))
+    }
+    fn play(&mut self) {
+        let mut s = lock(&self.shared);
+        if s.current.is_some() {
+            let until = Instant::now() + s.timing.control_settle;
+            s.transport.command(true, until);
+            self.send(&mut s, Action::Play);
+        }
+    }
+    fn pause(&mut self) {
+        let mut s = lock(&self.shared);
+        if s.current.is_some() {
+            let until = Instant::now() + s.timing.control_settle;
+            s.transport.command(false, until);
+            // An intentional pause can leave a buffering device at STOPPED.
+            // Keep observing its URI while the startup deadline is suspended.
+            s.loading = None;
+            self.send(&mut s, Action::Pause);
+        }
+    }
+    fn seek(&mut self, of: u64, ms: u64, span: u64) -> Result<(), RenderError> {
+        // A poll may promote next while metadata is read. Resolve the named span
+        // again under the lock before committing the verified seek.
+        let (file, meta) = {
+            let s = lock(&self.shared);
+            if let Some(t) = s.current.as_ref().filter(|t| t.span == of) {
+                (t.file.clone(), t.meta.clone())
+            } else if let Some((_, f, m)) = s.previous.as_ref().filter(|(n, _, _)| *n == of) {
+                (f.clone(), m.clone())
+            } else {
+                return Err(unreachable("the requested span is no longer loaded"));
+            }
+        };
+        verify(&file.path, file.facts)?;
+        let mut s = lock(&self.shared);
+        if s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
+            drop(s);
+            let (track, _, load) = self.prepare(&file.path, file.facts, &meta, span, ms, false)?;
+            s = lock(&self.shared);
+            if !s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
+                return Err(unreachable("the requested span is no longer loaded"));
+            }
+            let play = s.transport.value.unwrap_or(s.playing);
+            s.reset();
+            s.endpoint = track.endpoint;
+            s.current = Some(track);
+            self.send(&mut s, load);
+            if play {
+                let until = Instant::now() + s.timing.control_settle;
+                s.transport.command(true, until);
+                self.send(&mut s, Action::Play);
+            }
+            return Ok(());
+        }
+        let restarting = s.restart_at.is_some();
+        let seek_in_flight = s.seek_sent;
+        let at = s.now();
+        let track = s.current.as_mut().filter(|t| t.span == of).ok_or_else(|| {
+            RenderError::output(
+                OutputProblemReason::Lost,
+                None,
+                "the renderer has already left this span",
+            )
+        })?;
+
+        let ended = track.end(at, End::Replaced);
+        track.span = span;
+        track.start = ms;
+        track.position = ms;
+        track.frames = 0;
+        track.sampled = None;
+        let seek_now = !restarting && (track.began || seek_in_flight);
+        track.began = false;
+        track.priming = true;
+        if restarting {
+            s.restart_at = Some(ms);
+        }
+        s.events.push(ended);
+        let clear_next = s.discard_next();
+        s.carry = None;
+        if seek_now {
+            s.seek_sent = true;
+            s.seek_from_rel = s.last_rel;
+            self.send(&mut s, Action::Seek { ms, clear_next });
+        } else if clear_next {
+            self.send(&mut s, clear_uri());
+        }
+        Ok(())
+    }
+    fn cancel_next(&mut self) -> bool {
+        let mut s = lock(&self.shared);
+        if s.next.is_some() {
+            if s.discard_next() {
+                self.send(&mut s, clear_uri());
+            }
+            true
+        } else {
+            !s.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Ended {
+                        end: End::Joined { .. } | End::Skipped { .. },
+                        ..
+                    }
+                )
+            })
+        }
+    }
+    fn unload(&mut self) {
+        let mut s = lock(&self.shared);
+        let stop = s.current.is_some();
+        s.reset();
+        if stop {
+            self.send(&mut s, Action::Stop);
+        }
+    }
+    fn close(&mut self) -> bool {
+        self.unload();
+        true
+    }
+    fn drain(&mut self) -> Vec<Event> {
+        std::mem::take(&mut lock(&self.shared).events)
+    }
+    fn progress(&self) -> Progress {
+        lock(&self.shared).progress()
+    }
+    fn lost(&self) -> Option<RenderError> {
+        lock(&self.shared).lost.clone()
+    }
+    fn now(&self) -> u64 {
+        lock(&self.shared).now()
+    }
+    fn set_output_volume(&mut self, volume: f32, muted: bool) {
+        let Ok(device) = self.device() else {
+            lock(&self.shared).forget_volume();
+            return;
+        };
+        let mut s = lock(&self.shared);
+        let volume = (!device.fixed_volume).then(|| (volume.clamp(0., 1.) * 100.).round() as u8);
+        let until = Instant::now() + s.timing.control_settle;
+        if let Some(v) = volume {
+            s.volume.command(v, until);
+        }
+        s.muted.command(muted, until);
+        if s.pending_volume.replace((volume, muted)).is_none() {
+            let _ = self.commands.send(Command {
+                epoch: s.epoch,
+                serial: s.serial,
+                action: Action::Volume,
+            });
+        }
+    }
+    fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
+        let s = lock(&self.shared);
+        let Some(t) = s.current.as_ref().filter(|t| t.span == of) else {
+            return Err(unreachable("the track is no longer loaded"));
+        };
+        let file = t.file.clone();
+        drop(s);
+        verify(&file.path, file.facts)
+    }
+}
+impl Drop for UpnpRenderer {
+    fn drop(&mut self) {
+        self.unload();
+    }
+}
+
+fn clear_uri() -> Action {
+    Action::Uri {
+        next: true,
+        uri: String::new(),
+        metadata: String::new(),
+    }
+}
+
+struct Actor {
+    id: ritornel_contract::Id,
+    devices: watch::Receiver<Devices>,
+    listener: SocketAddr,
+    tokens: StreamTokens,
+    shared: Shared,
+    commands: mpsc::UnboundedReceiver<Command>,
+    serial: u64,
+}
+
+#[cfg(test)]
+mod tests;

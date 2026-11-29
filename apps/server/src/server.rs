@@ -369,6 +369,9 @@ impl Server {
         info!(endpoint = %listening.endpoint(), "listening");
         if listen.is_private() {
             core.set_private_port(listening.endpoint().port());
+            if let Some(manual) = run.external_players {
+                core.configure_discovery(listen, manual);
+            }
         }
         if listen.is_private() {
             warn!(

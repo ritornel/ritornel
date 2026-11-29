@@ -56,6 +56,8 @@ impl Wake {
 /// How this run does its jobs.
 #[derive(Debug, Clone, Default)]
 pub struct Run {
+    /// Enable discovery when this server is a private-network hub, with these manual descriptions.
+    pub external_players: Option<Vec<url::Url>>,
     pub transcode: crate::TranscodeConfig,
     /// What names this run of the server on every job it claims. A job
     /// claimed under another is one a dead run left.
