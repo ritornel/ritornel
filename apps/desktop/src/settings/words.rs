@@ -139,7 +139,7 @@ pub(crate) fn when_capital(ms: i64, clock: &Clock) -> String {
     capital(&when(ms, clock))
 }
 
-fn capital(said: &str) -> String {
+pub(crate) fn capital(said: &str) -> String {
     let mut chars = said.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),

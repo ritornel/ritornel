@@ -46,6 +46,7 @@ What differs between systems sits in a `platform` module in each crate that need
 ### macOS
 
 - **Multicolor leaves the app its own accent.** Apple's guidance is that Multicolor lets each app use its own accent. The system writes no `AppleAccentColor` default then, and `controlAccentColor` would report blue, so `platform/mac.rs` reads the colour only when that default is present. Changes arrive as AppKit's `NSSystemColorsDidChangeNotification` on the main queue; the observer is removed when `Accents` is dropped.
+- **Local network discovery is declared in `Info.plist`.** macOS gates local network traffic from an app bundle and the server it starts behind Local Network privacy. `apps/desktop/bundle/Info.plist` sets `NSLocalNetworkUsageDescription` so the system prompt explains why Ritornel asks, and lists `_linkplay._tcp` under `NSBonjourServices`.
 
 ### Linux
 

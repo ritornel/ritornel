@@ -1199,6 +1199,24 @@ impl Core {
         Self::answer_of::<M>(&done)
     }
 
+    /// Refuses a volume for an external player that takes none, before the
+    /// call makes that player. A set answered before is answered again.
+    pub(super) fn fixed_volume_answer(
+        &self,
+        stores: &Stores,
+        external: Option<Id>,
+        params: &PlaybackSetParams,
+    ) -> Result<Option<PlaybackChanged>, RpcError> {
+        if params.volume.is_none() || !external.is_some_and(|id| self.has_fixed_volume(id)) {
+            return Ok(None);
+        }
+        let answer = Self::answered_before::<PlaybackSet>(stores, params.idempotency_key, params)?;
+        answer.map(Some).ok_or_else(|| {
+            RpcError::new(ErrorCode::Invalid, "this player has fixed volume output")
+                .with_detail("reason", "fixed_volume")
+        })
+    }
+
     pub(super) fn playback_set(
         &self,
         stores: &Stores,

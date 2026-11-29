@@ -825,6 +825,22 @@ mod tests {
     }
 
     #[test]
+    fn a_place_taken_over_reads_in_the_picker_at_rest_and_lit() {
+        for dark in [true, false] {
+            let ground = side(RAISED, dark);
+            let fill = side(FILL, dark);
+            let lit = mix(ground, Rgba { a: 1., ..fill }, fill.a);
+            // Lit, its words stand beside its mark and say it whole.
+            let mark = accent::contrast(side(NEED, dark), ground);
+            assert!(mark >= 3., "dark {dark}: mark {mark:.2}");
+            for (state, under) in [("rest", ground), ("lit", lit)] {
+                let words = accent::contrast(side(NEED_TEXT, dark), under);
+                assert!(words >= 4.5, "dark {dark}, {state}: words {words:.2}");
+            }
+        }
+    }
+
+    #[test]
     fn a_primary_button_s_words_read_on_the_accent_at_rest_and_under_the_pointer() {
         let mut both = vec![ACC];
         for system in [0x007affff, 0xffc600ff, 0xff3b30ff, 0x28cd41ff, 0x8c8c8cff] {

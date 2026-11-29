@@ -13,10 +13,10 @@ use ritornel_client::contract::methods::{
     PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesTracks,
 };
 use ritornel_client::contract::{
-    ContextKind, Id, OutputMode, PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams,
-    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
-    PlaybackStatus, QueueWindow, QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams,
-    TrackSummary,
+    ContextKind, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason, PlayContext,
+    PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSeekParams,
+    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerInfo, QueueWindow,
+    QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams, TrackSummary,
 };
 use ritornel_client::local;
 
@@ -84,40 +84,9 @@ fn render(state: &PlaybackState) -> String {
             ),
         ));
     }
-    let output = &state.output;
-    lines.push((
-        "Output",
-        match &output.problem {
-            Some(problem) => format!(
-                "{} isn’t working, since {}: {}",
-                output.name,
-                crate::lastfm::utc(problem.since),
-                problem.detail
-            ),
-            None if output.sample_rate_hz == 0 => format!("{} (not opened yet)", output.name),
-            None => format!(
-                "{}, {}, {} Hz, {} channels",
-                output.name,
-                match output.mode {
-                    OutputMode::Shared => "shared",
-                    OutputMode::Direct => "direct",
-                },
-                output.sample_rate_hz,
-                output.channels
-            ),
-        },
-    ));
-    if output.problem.is_some() {
-        lines.push((
-            "",
-            if state.status == PlaybackStatus::Paused {
-                "Playback is paused where it was. Check that the sound device is connected and \
-                 on, then `ritornelctl resume`."
-            } else {
-                "Check that the sound device is connected and on, then play again."
-            }
-            .to_owned(),
-        ));
+    lines.push(("Output", render_output(&state.output)));
+    if let Some(problem) = &state.output.problem {
+        lines.push(("", what_to_do(problem, state.status)));
     }
     lines.push((
         "Volume",
@@ -146,6 +115,71 @@ fn render(state: &PlaybackState) -> String {
     };
     lines.push(("Order", format!("{shuffle}, {repeat}")));
     server::facts(&lines)
+}
+
+/// The output, or what is wrong with it.
+fn render_output(output: &OutputInfo) -> String {
+    let name = server::safe_text(&output.name);
+    if let Some(problem) = &output.problem {
+        let since = crate::lastfm::utc(problem.since);
+        let detail = server::safe_text(problem.detail.trim());
+        let what = match problem.reason {
+            Some(OutputProblemReason::TakenOver) => {
+                return format!("{name}, {}, since {since}", taken_over(problem));
+            }
+            Some(OutputProblemReason::Unreachable) => format!("{name}, unreachable, since {since}"),
+            Some(OutputProblemReason::Lost) | None => {
+                format!("{name} isn’t working, since {since}")
+            }
+        };
+        return if detail.is_empty() {
+            what
+        } else {
+            format!("{what}: {detail}")
+        };
+    }
+    match (output.mode, output.sample_rate_hz) {
+        (OutputMode::Shared, 0) => format!("{name} (not opened yet)"),
+        // A device that renders files itself has no rate until it has one.
+        (OutputMode::Direct, 0) => format!("{name}, direct"),
+        (mode, rate) => format!(
+            "{name}, {}, {rate} Hz, {} channels",
+            match mode {
+                OutputMode::Shared => "shared",
+                OutputMode::Direct => "direct",
+            },
+            output.channels
+        ),
+    }
+}
+
+/// That a device was taken over, and by what where that is named.
+pub(crate) fn taken_over(problem: &OutputProblem) -> String {
+    match problem.source.as_deref().map(str::trim) {
+        None | Some("") => "taken over".to_owned(),
+        Some(source) => format!("taken over by {}", server::safe_text(source)),
+    }
+}
+
+/// What to do about a problem with the output.
+fn what_to_do(problem: &OutputProblem, status: PlaybackStatus) -> String {
+    let check = match problem.reason {
+        Some(OutputProblemReason::TakenOver) => None,
+        Some(OutputProblemReason::Unreachable) => Some("the device is on and can reach the hub"),
+        Some(OutputProblemReason::Lost) | None => Some("the sound device is connected and on"),
+    };
+    let paused = status == PlaybackStatus::Paused;
+    let then = match (paused, check) {
+        (true, Some(check)) => format!("Check that {check}, then `ritornelctl resume`."),
+        (true, None) => "`ritornelctl resume` takes it back.".to_owned(),
+        (false, Some(check)) => format!("Check that {check}, then play again."),
+        (false, None) => "Play again to take it back.".to_owned(),
+    };
+    if paused {
+        format!("Playback is paused where it was. {then}")
+    } else {
+        then
+    }
 }
 
 /// The queue, one entry a line, the current one marked.
@@ -179,6 +213,18 @@ fn render_queue(window: &QueueWindow) -> String {
         .collect()
 }
 
+/// The player that alone has `name`, whatever drives it, if it can be
+/// reached.
+fn named(players: &[PlayerInfo], name: &str) -> Result<Id, &'static str> {
+    let mut matches = players.iter().filter(|player| player.name == name);
+    match (matches.next(), matches.next()) {
+        (None, _) => Err("no player has that name"),
+        (Some(_), Some(_)) => Err("more than one player has that name"),
+        (Some(player), None) if !player.reachable => Err("the named player is away"),
+        (Some(player), None) => Ok(player.player_id),
+    }
+}
+
 /// Resolves the name once on the connection that will send the command.
 fn ask_player<T>(
     args: &ServerArgs,
@@ -192,17 +238,10 @@ fn ask_player<T>(
             let list = client
                 .call::<PlayersListCall>(&ritornel_client::contract::NoParams {})
                 .await?;
-            let mut matches = list.players.iter().filter(|p| p.name == name);
-            let Some(place) = matches.next() else {
-                return Ok(Err(Error::Nothing("no player has that name")));
-            };
-            if matches.next().is_some() {
-                return Ok(Err(Error::Nothing("more than one player has that name")));
+            match named(&list.players, name) {
+                Ok(player) => Some(player),
+                Err(why) => return Ok(Err(Error::Nothing(why))),
             }
-            if !place.reachable {
-                return Ok(Err(Error::Nothing("the named player is away")));
-            }
-            Some(place.player_id)
         } else {
             None
         };
@@ -672,6 +711,116 @@ mod tests {
         assert!(shown.contains("then play again"), "{shown}");
         state.output.problem = None;
         assert!(render(&state).contains("default (not opened yet)"));
+    }
+
+    /// An external player's state, stopped, with `output` over its own.
+    fn external(output: serde_json::Value) -> PlaybackState {
+        let mut whole = serde_json::json!({
+            "name": "Living Room", "mode": "direct", "sampleRateHz": 0, "channels": 2,
+        });
+        whole
+            .as_object_mut()
+            .unwrap()
+            .extend(output.as_object().unwrap().clone());
+        serde_json::from_value(serde_json::json!({
+            "revision": 3, "status": "stopped", "positionMs": 0, "volume": 1.0, "muted": false,
+            "shuffle": false, "repeat": "off", "output": whole,
+            "queueRevision": 1, "queueLength": 2,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_direct_output_has_a_rate_only_while_something_is_loaded() {
+        let shown = render(&external(serde_json::json!({})));
+        assert!(
+            shown.contains("Output            Living Room, direct\n"),
+            "{shown}"
+        );
+        let shown = render(&external(serde_json::json!({ "sampleRateHz": 96_000 })));
+        assert!(
+            shown.contains("Living Room, direct, 96000 Hz, 2 channels\n"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn an_external_output_s_problem_says_which_it_is_and_what_to_do() {
+        let shown = |status, reason, source: Option<&str>| {
+            let mut state = external(serde_json::json!({ "problem": {
+                "since": 1_794_776_400_000_i64, "detail": "nothing was fetched\u{1b}[2J",
+                "reason": reason, "source": source,
+            }}));
+            state.status = status;
+            let shown = render(&state);
+            assert!(
+                !shown.contains('\x1b') && !shown.contains("0 Hz"),
+                "{shown}"
+            );
+            let mut lines = shown.lines().skip_while(|line| !line.starts_with("Output"));
+            let value = |line: &str| line.trim_start_matches("Output").trim().to_owned();
+            (value(lines.next().unwrap()), value(lines.next().unwrap()))
+        };
+        use PlaybackStatus::{Paused, Stopped};
+        assert_eq!(
+            shown(Paused, "taken_over", Some(" AirPlay\u{202e} ")),
+            (
+                "Living Room, taken over by AirPlay\\u{202e}, since 2026-11-15 21:00 UTC"
+                    .to_owned(),
+                "Playback is paused where it was. `ritornelctl resume` takes it back.".to_owned()
+            )
+        );
+        for source in [None, Some(" ")] {
+            assert_eq!(
+                shown(Stopped, "taken_over", source),
+                (
+                    "Living Room, taken over, since 2026-11-15 21:00 UTC".to_owned(),
+                    "Play again to take it back.".to_owned()
+                )
+            );
+        }
+        assert_eq!(
+            shown(Paused, "unreachable", None),
+            (
+                "Living Room, unreachable, since 2026-11-15 21:00 UTC: nothing was \
+                 fetched\\u{1b}[2J"
+                    .to_owned(),
+                "Playback is paused where it was. Check that the device is on and can reach the \
+                 hub, then `ritornelctl resume`."
+                    .to_owned()
+            )
+        );
+        let (lost, _) = shown(Stopped, "lost", None);
+        assert!(
+            lost.starts_with("Living Room isn’t working, since 2026-11-15 21:00 UTC: nothing"),
+            "{lost}"
+        );
+    }
+
+    #[test]
+    fn a_name_is_the_one_reachable_player_s_that_has_it_external_or_not() {
+        let player = |byte: u8, name: &str, kind: &str, reachable: bool| -> PlayerInfo {
+            let id = Id::from_bytes([byte; 16]);
+            serde_json::from_value(serde_json::json!({
+                "playerId": id, "name": name, "kind": kind, "serverId": id, "isLocal": false,
+                "reachable": reachable, "sinceMs": 0,
+            }))
+            .unwrap()
+        };
+        let players = [
+            player(1, "Desk", "server", true),
+            player(2, "Living Room", "external", true),
+            player(3, "Porch", "external", false),
+            player(4, "Shelf", "server", true),
+            player(5, "Shelf", "external", true),
+        ];
+        assert_eq!(named(&players, "Living Room"), Ok(Id::from_bytes([2; 16])));
+        assert_eq!(named(&players, "Porch"), Err("the named player is away"));
+        assert_eq!(
+            named(&players, "Shelf"),
+            Err("more than one player has that name")
+        );
+        assert_eq!(named(&players, "Attic"), Err("no player has that name"));
     }
 
     #[test]

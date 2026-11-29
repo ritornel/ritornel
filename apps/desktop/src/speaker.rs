@@ -6,9 +6,10 @@
 //! On this computer it is the icon alone, or under `always` a slider led
 //! by a volume icon. Playing elsewhere it lights up: an accent tint from
 //! end to end, the place's name, faded at its end rather than cut short,
-//! and that place's volume under it. A place in trouble wears its
-//! trouble's colour, amber out of reach and red when its output failed, and
-//! its slider dims and stops answering.
+//! and that place's volume under it, unless that cannot be set. A place in
+//! trouble wears its trouble's colour, amber out of reach or taken over and
+//! red when its output failed or cannot be reached, and its slider dims and
+//! stops answering.
 //!
 //! The slider sends about ten times a second while it is dragged and once
 //! more when let go, and holds its own level against the place's reports
@@ -636,7 +637,8 @@ impl Speaker {
                 let choosable = row.reachable;
                 let trouble = crate::places::trouble(row, None);
                 // A place whose output failed is lit in red, on which its
-                // red line still reads; one out of reach is never lit.
+                // red line still reads. Amber reads on the plain ground, and
+                // one out of reach is never lit.
                 let lit = match trouble.as_ref().map(|trouble| trouble.status()) {
                     Some(Status::Fail) => theme::fail_hover(),
                     _ => theme::fill(),
@@ -849,6 +851,7 @@ impl Render for Speaker {
         let unread = lit
             && slider.is_none()
             && player.state.is_none()
+            && !self.places.read(cx).fixed_volume(cx)
             && crate::remember::looks(cx).volume != crate::places::VolumeControl::Never;
         let slider = slider.or(self.last_level.filter(|_| unread));
         let answers = answers && !moving && !unread && !player.stale();
@@ -1360,6 +1363,42 @@ mod tests {
         assert_eq!(sets[1]["volume"].as_f64(), Some(0.35));
         assert_eq!(sets[2]["muted"], serde_json::json!(true));
         assert!(sets[2].get("volume").is_none());
+    }
+
+    #[gpui::test]
+    fn a_place_whose_volume_cannot_be_set_draws_no_slider_even_before_it_is_read(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, speaker, _, cx) = widget(cx);
+        cx.update(|_, cx| {
+            crate::remember::set_volume_control(crate::places::VolumeControl::Always, cx);
+        });
+        // Whether the widget, with its state not read yet, draws a slider
+        // at the last level.
+        let draws = |fixed: bool, cx: &mut VisualTestContext| {
+            let list: Vec<_> = places()
+                .into_iter()
+                .map(|row| ritornel_contract::PlayerInfo {
+                    fixed_volume: fixed && row.player_id == LIVING_ROOM,
+                    ..row
+                })
+                .collect();
+            rig.places.update(cx, |places, cx| places.took(list, cx));
+            rig.player.update(cx, |player, cx| {
+                player.retarget(Some(LIVING_ROOM), cx);
+                player.state = None;
+            });
+            speaker.read_with(cx, |speaker, _| speaker.slider.set(None));
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            speaker.read_with(cx, |speaker, _| speaker.slider.get().is_some())
+        };
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(draws(false, cx));
+        assert!(!draws(true, cx));
     }
 
     #[gpui::test]

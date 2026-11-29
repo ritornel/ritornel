@@ -28,6 +28,7 @@
 //! ritornelctl corrections answer <answer> [--data-dir <dir>] [--json]
 //! ritornelctl play <folder | track>... [--album <release>] [--start <n>] [--follow]
 //! ritornelctl pause | resume | stop | next | previous | now | queue
+//! ritornelctl players
 //! ritornelctl seek <position>
 //! ritornelctl volume [<level> | mute | unmute]
 //! ritornelctl history [--limit <n>]
@@ -74,7 +75,7 @@ use ritornel_client::contract::local::Env;
 
 use crate::{
     artists, backup, corrections, export, history, identity, inspect, jobs, lastfm, library, link,
-    logs, playback, scan, settings, spotify, status,
+    logs, playback, players, scan, settings, spotify, status,
 };
 
 const USAGE: &str = "\
@@ -126,6 +127,7 @@ Usage:
   ritornelctl seek <position> [--data-dir <dir>] [--json]
   ritornelctl volume [<level> | mute | unmute] [--data-dir <dir>] [--json]
   ritornelctl now | queue [--data-dir <dir>] [--json]
+  ritornelctl players [--data-dir <dir>] [--json]
   ritornelctl history [--limit <n>] [--data-dir <dir>] [--json]
   ritornelctl history artist | album <name or ID> [--data-dir <dir>] [--json]
   ritornelctl history artists | albums [--by <plays | first | last>] [--limit <n>]
@@ -302,6 +304,10 @@ Commands:
                    or mute or unmute it. It is not the system's volume
   now              Show what is playing, where, from which copy and output
   queue            Show the queue, the current entry marked
+  players          List the players, for --on: each one's name, whether it
+                   is this server, another or external, what it plays,
+                   what is wrong with it, what else it is in use by and
+                   whether its volume is fixed
   history          Show recent listening, newest first: each play, what
                    became of it, and whether it counts
   history artist <artist>, history album <album>
@@ -622,6 +628,7 @@ enum Command {
     Volume(VolumeArgs),
     Now(ServerArgs),
     Queue(ServerArgs),
+    Players(ServerArgs),
     History(HistoryArgs),
     Show(ShowArgs),
     #[command(subcommand)]
@@ -1351,6 +1358,7 @@ fn try_run(
         _ if on.is_some() => Err(Error::Usage(
             "--on needs a playback, queue, inspect, or logs command",
         )),
+        Command::Players(args) => players::players(&args, env, out),
         Command::Status(args) => status::status(&args, env, out),
         Command::Server(ServerCommand::Stop(args)) => crate::server::stop(&args, env, out),
         Command::Transcode(command) => crate::transcode::run(command, env, out),
