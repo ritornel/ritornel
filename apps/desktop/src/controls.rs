@@ -143,6 +143,7 @@ pub(crate) fn notice(
                 .child(
                     // In the middle of the first line.
                     div()
+                        .flex_none()
                         .mt(px((19. - SAID) / 2.))
                         .child(Mark::here(status).draw_in(SAID, status.text())),
                 )

@@ -97,9 +97,8 @@ const SAID_GAP: f32 = 6.;
 /// do not fit. What waits on you or went wrong is said in its colour, and
 /// anything else plainly, in the caller's.
 pub(crate) fn said(mark: Mark, words: impl Into<SharedString>) -> Div {
-    said_after(mark.draw(SAID), words).when(mark.status.tint().is_some(), |line| {
-        line.text_color(mark.status.text())
-    })
+    let colored = matches!(mark.status, Status::Need | Status::Fail);
+    said_after(mark.draw(SAID), words).when(colored, |line| line.text_color(mark.status.text()))
 }
 
 /// The same on the ink, where the words keep the caller's colour.

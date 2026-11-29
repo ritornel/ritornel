@@ -789,10 +789,11 @@ impl Album {
     }
 
     /// Whether it is ready to be seen: what it shows read, and its picture
-    /// there (`stage.ready`).
+    /// there (`stage.ready`), or known not to be readable.
     pub(crate) fn ready(&self) -> bool {
-        self.page.is_some()
-            && (self.row.art.is_none() || self.small.is_some() || self.blur.is_some())
+        (self.page.is_some()
+            && (self.row.art.is_none() || self.small.is_some() || self.blur.is_some()))
+            || self.problem.is_some()
     }
 
     /// What its colour is borrowed from: the same again changes nothing.
@@ -1589,6 +1590,7 @@ mod tests {
         until(cx, "said it could not be read", |cx| {
             page.read_with(cx, |page, _| failed(page))
         });
+        assert!(page.read_with(cx, |page, _| page.ready()));
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         let button = cx.debug_bounds("try-again");
