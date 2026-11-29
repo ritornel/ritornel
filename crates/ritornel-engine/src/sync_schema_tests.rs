@@ -232,6 +232,137 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
     }
 }
 
+/// An empty server database with the preview of one device's next sync.
+fn server() -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::migrate::run(&mut db, crate::migrate::SERVER, &FixedClock::at(0)).unwrap();
+    db.execute_batch(
+        "INSERT INTO sync_plan
+           (id, target_pid, plan_revision, inputs_hash, library_revision, basis, fits,
+            summary_json, made_at_ms)
+         VALUES (1, randomblob(16), 1, zeroblob(32), 8, 'live', 1, '{}', 1);",
+    )
+    .unwrap();
+    db
+}
+
+/// Writes `sql` with each value in place of `?`: the known ones and one that
+/// is yet to come are taken, and an empty one is not.
+fn open_vocabulary(db: &Connection, sql: &str, known: &[&str]) {
+    for value in known.iter().chain(&["yet_to_come"]) {
+        db.execute(sql, [value])
+            .unwrap_or_else(|error| panic!("{error}: {value}: {sql}"));
+    }
+    match db.execute(sql, [""]) {
+        Err(Error::SqliteFailure(failure, _)) => assert_eq!(
+            failure.extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+            "{sql}"
+        ),
+        other => panic!("{other:?}: {sql}"),
+    }
+}
+
+const ACTION_KINDS: [&str; 5] = ["add", "replace", "remove", "conflict", "blocked"];
+
+#[test]
+fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
+    let db = server();
+    open_vocabulary(
+        &db,
+        "INSERT INTO transcode_entry
+           (cache_key, codec, size_bytes, file_hash, sampled_hash, created_at_ms, last_used_at_ms)
+         VALUES (lower(hex(randomblob(32))), ?, 9, zeroblob(32), zeroblob(32), 1, 1)",
+        &["mp3", "opus", "flac"],
+    );
+    open_vocabulary(
+        &db,
+        "INSERT INTO sync_plan_action
+           (plan_id, action_pid, ordinal, kind, reason, bytes, exact, detail_json)
+         SELECT 1, randomblob(16), count(*), ?, 'source', 9, 1, '{}' FROM sync_plan_action",
+        &ACTION_KINDS,
+    );
+
+    let db = library();
+    open_vocabulary(
+        &db,
+        "INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, bytes, state, detail_json, rev)
+         SELECT randomblob(16), 1, 1, count(*), ?, 'source', 9, 'planned', '{}', 8
+         FROM sync_action",
+        &ACTION_KINDS,
+    );
+    open_vocabulary(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, volume_serial, volume_bytes, relative_path, root_pid,
+            first_seen_at_ms, last_seen_at_ms, rev)
+         SELECT 1, transport, 'serial', 5, iif(transport = 'folder', 'Music', NULL),
+                iif(transport = 'folder', randomblob(16), NULL), 1, 1, 8
+         FROM (SELECT ? AS transport)",
+        &["folder", "mass_storage", "mtp"],
+    );
+    open_vocabulary(
+        &db,
+        "UPDATE sync_target SET kind = ? WHERE id = 1",
+        &["player", "folder"],
+    );
+    // The target is of a kind that may have a purpose now, or none.
+    open_vocabulary(
+        &db,
+        "UPDATE sync_target SET folder_purpose = ? WHERE id = 1",
+        &["car_stereo", "phone", "other_player", "plain_copy"],
+    );
+    db.execute_batch("UPDATE sync_target SET folder_purpose = NULL")
+        .unwrap();
+}
+
+#[test]
+fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
+    let db = library();
+    let later = "UPDATE sync_target SET kind = 'later', removable = 0, on_connect = NULL,
+                        on_library_change = 'sync', folder_purpose = 'phone', limit_bytes = 1000";
+    db.execute_batch(later).unwrap();
+    for sql in [
+        // Whatever its kind.
+        "UPDATE sync_target SET on_connect = 'ask'",
+        "UPDATE sync_target SET on_library_change = NULL",
+        "UPDATE sync_target SET removable = 1, on_connect = 'ask', on_library_change = NULL",
+        // A player is removable, and has no purpose.
+        "UPDATE sync_target SET kind = 'player'",
+        "UPDATE sync_target SET kind = 'player', folder_purpose = NULL",
+        "UPDATE sync_target SET kind = 'player', removable = 1, limit_bytes = NULL,
+                on_connect = 'ask', on_library_change = NULL",
+    ] {
+        refused(&db, sql);
+    }
+
+    let identity = |columns: &str, values: &str| {
+        format!(
+            "INSERT INTO sync_target_identity
+               (target_id, transport, {columns}, first_seen_at_ms, last_seen_at_ms, rev)
+             VALUES (1, {values}, 1, 1, 8)"
+        )
+    };
+    refused(&db, &identity("root_pid", "'later', randomblob(16)"));
+    refused(&db, &identity("volume_serial", "'later', 'serial'"));
+    refused(&db, &identity("volume_serial", "'mass_storage', NULL"));
+    db.execute_batch(&identity("partition_id", "'later', 'partition'"))
+        .unwrap();
+
+    let action = |issued_at: &str, key: &str| {
+        format!(
+            "INSERT INTO sync_action
+               (public_id, run_id, target_id, ordinal, kind, reason, object_key, bytes, state,
+                detail_json, issued_at_ms, rev)
+             VALUES (randomblob(16), 1, 1, 0, 'later', 'source', {key}, 9, 'issued', '{{}}',
+                     {issued_at}, 8)"
+        )
+    };
+    refused(&db, &action("NULL", "'Music/a.mp3'"));
+    refused(&db, &action("4", "NULL"));
+}
+
 #[test]
 fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
     let db = library();

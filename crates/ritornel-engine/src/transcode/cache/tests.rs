@@ -171,6 +171,35 @@ fn failed_production_and_restart_clear_partials_orphans_missing_rows_and_old_pin
 }
 
 #[test]
+fn an_encode_in_a_codec_this_server_does_not_know_goes_when_the_cache_opens() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = store();
+    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 100).unwrap();
+    let id = encoder();
+    let [known, unknown] = [1, 2].map(|n| {
+        cache
+            .derivative(&db, spec(&id, n), pin(1), |p, _| fs::write(p, b"audio"))
+            .unwrap()
+    });
+    let newer = unknown.path().with_extension("later");
+    fs::rename(unknown.path(), &newer).unwrap();
+    let key = unknown.key().to_hex();
+    db.transact(move |tx, _, _| {
+        tx.execute(
+            "UPDATE transcode_entry SET codec = 'later' WHERE cache_key = ?1",
+            [key.as_str()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let cache = TranscodeCache::open(&db, temp.path(), pin(2).id, 100).unwrap();
+    assert_eq!(cache.usage(&db).unwrap(), (5, 1));
+    assert!(known.path().exists());
+    assert!(!newer.exists());
+}
+
+#[test]
 fn sampled_hash_uses_each_end_once() {
     let size = 3 << 20;
     let mut bytes = vec![0u8; size];

@@ -153,17 +153,22 @@ impl TranscodeCache {
                 .collect::<Result<Vec<_>, _>>()?)
         })?;
         let mut kept = HashSet::new();
-        let mut missing = Vec::new();
+        let mut gone = Vec::new();
         for row in rows {
+            // Written by a newer server. Its file is swept below as unindexed.
+            if codec_named(&row.codec).is_err() {
+                gone.push(row.id);
+                continue;
+            }
             let path = row.path(root)?;
             if is_present(&path, row.size)? {
                 kept.insert(path);
             } else {
-                missing.push(row.id);
+                gone.push(row.id);
             }
         }
         store.transact(move |tx, _, _| {
-            for id in missing {
+            for id in gone {
                 tx.execute("DELETE FROM transcode_entry WHERE id=?1", [id])?;
             }
             Ok(())
@@ -436,10 +441,7 @@ fn is_object_path(path: &Path) -> bool {
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             == key.get(..2)
-        && matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("mp3" | "opus" | "flac")
-        )
+        && path.extension().is_some()
 }
 
 fn size_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {

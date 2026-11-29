@@ -24,7 +24,7 @@ CREATE TABLE revision_replay_gain (
 CREATE TABLE sync_target (
   id                 INTEGER PRIMARY KEY,
   public_id          BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),   -- the contract's deviceId
-  kind               TEXT NOT NULL CHECK (kind IN ('player', 'folder')),
+  kind               TEXT NOT NULL CHECK (length(kind) > 0),
   family             TEXT NOT NULL CHECK (length(family) > 0),              -- 'folder', 'rockbox'
   removable          INTEGER NOT NULL CHECK (removable IN (0, 1)),          -- a player or a folder on a removable volume, not an always-present folder
   name               TEXT NOT NULL CHECK (length(name) > 0),
@@ -35,7 +35,7 @@ CREATE TABLE sync_target (
 
   -- Policy, by value, so that it means the same wherever the library goes.
   format_json        TEXT NOT NULL CHECK (json_valid(format_json)),         -- the encoder's settings themselves, never a profile's name
-  folder_purpose     TEXT CHECK (folder_purpose IN ('car_stereo', 'phone', 'other_player', 'plain_copy')),
+  folder_purpose     TEXT CHECK (folder_purpose IS NULL OR length(folder_purpose) > 0),
   cover_px           INTEGER CHECK (cover_px > 0),                          -- NULL: no picture
   id3v1              INTEGER NOT NULL CHECK (id3v1 IN (0, 1)),
   layout             TEXT NOT NULL CHECK (length(layout) > 0),
@@ -58,7 +58,7 @@ CREATE TABLE sync_target (
   created_at_ms      INTEGER NOT NULL,
   forgotten_at_ms    INTEGER,
   rev                INTEGER NOT NULL,
-  CHECK (kind = 'folder' OR (removable = 1 AND folder_purpose IS NULL)),
+  CHECK (kind <> 'player' OR (removable = 1 AND folder_purpose IS NULL)),
   CHECK (removable = 0 OR limit_bytes IS NULL),
   CHECK ((removable = 1) = (on_connect IS NOT NULL)),
   CHECK ((removable = 0) = (on_library_change IS NOT NULL)),
@@ -73,7 +73,7 @@ CREATE UNIQUE INDEX sync_target_endpoint ON sync_target (endpoint_id)
 CREATE TABLE sync_target_identity (
   id               INTEGER PRIMARY KEY,
   target_id        INTEGER NOT NULL REFERENCES sync_target(id),
-  transport        TEXT NOT NULL CHECK (transport IN ('folder', 'mass_storage', 'mtp')),
+  transport        TEXT NOT NULL CHECK (length(transport) > 0),
   volume_serial    TEXT,                                              -- the filesystem's own
   volume_bytes     INTEGER CHECK (volume_bytes > 0),
   partition_id     TEXT,
@@ -234,7 +234,7 @@ CREATE TABLE sync_action (
   run_id                INTEGER NOT NULL,
   target_id             INTEGER NOT NULL,
   ordinal               INTEGER NOT NULL CHECK (ordinal >= 0),
-  kind                  TEXT NOT NULL CHECK (kind IN ('add', 'replace', 'remove', 'conflict', 'blocked')),
+  kind                  TEXT NOT NULL CHECK (length(kind) > 0),
   reason                TEXT NOT NULL CHECK (length(reason) > 0),
   source_pid            BLOB CHECK (length(source_pid) = 16),                  -- the sync_source that claimed it, which may since be gone
   appearance_id         INTEGER REFERENCES track_appearance(id),

@@ -9,7 +9,7 @@
 --   0003_transcode_cache  6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab
 --   0004_session_permissions  932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523
 --   0005_multi_player  5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5
---   0006_portable_sync  84bd5a0a2d0688e0d4086233f0fab7446514e2976e9e2870c857b0d45ebac1c3
+--   0006_portable_sync  ad5cc5b8236bc65d80a8e34a8841a987bda4689907ee1c451235c4957d437291
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -243,7 +243,7 @@ CREATE UNIQUE INDEX listen_staging_open ON listen_staging (player_pid)
 CREATE TABLE transcode_entry (
   id              INTEGER PRIMARY KEY,
   cache_key       TEXT NOT NULL UNIQUE CHECK (length(cache_key) = 64 AND cache_key NOT GLOB '*[^0-9a-f]*'),
-  codec           TEXT NOT NULL CHECK (codec IN ('mp3', 'opus', 'flac')),
+  codec           TEXT NOT NULL CHECK (length(codec) > 0),
   size_bytes      INTEGER NOT NULL CHECK (size_bytes > 0),
   file_hash       BLOB NOT NULL CHECK (length(file_hash) = 32),
   sampled_hash    BLOB NOT NULL CHECK (length(sampled_hash) = 32),
@@ -270,7 +270,7 @@ CREATE TABLE sync_plan_action (
   plan_id          INTEGER NOT NULL REFERENCES sync_plan(id) ON DELETE CASCADE,
   action_pid       BLOB NOT NULL CHECK (length(action_pid) = 16),
   ordinal          INTEGER NOT NULL CHECK (ordinal >= 0),
-  kind             TEXT NOT NULL CHECK (kind IN ('add', 'replace', 'remove', 'conflict', 'blocked')),
+  kind             TEXT NOT NULL CHECK (length(kind) > 0),
   reason           TEXT NOT NULL CHECK (length(reason) > 0),
   source_pid       BLOB CHECK (length(source_pid) = 16),                    -- the sync source that claimed it
   appearance_pid   BLOB CHECK (length(appearance_pid) = 16),

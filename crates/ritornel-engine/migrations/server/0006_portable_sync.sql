@@ -36,7 +36,7 @@ DROP TABLE transcode_entry;
 CREATE TABLE transcode_entry (
   id              INTEGER PRIMARY KEY,
   cache_key       TEXT NOT NULL UNIQUE CHECK (length(cache_key) = 64 AND cache_key NOT GLOB '*[^0-9a-f]*'),
-  codec           TEXT NOT NULL CHECK (codec IN ('mp3', 'opus', 'flac')),
+  codec           TEXT NOT NULL CHECK (length(codec) > 0),
   size_bytes      INTEGER NOT NULL CHECK (size_bytes > 0),
   file_hash       BLOB NOT NULL CHECK (length(file_hash) = 32),
   sampled_hash    BLOB NOT NULL CHECK (length(sampled_hash) = 32),
@@ -73,7 +73,7 @@ CREATE TABLE sync_plan_action (
   plan_id          INTEGER NOT NULL REFERENCES sync_plan(id) ON DELETE CASCADE,
   action_pid       BLOB NOT NULL CHECK (length(action_pid) = 16),
   ordinal          INTEGER NOT NULL CHECK (ordinal >= 0),
-  kind             TEXT NOT NULL CHECK (kind IN ('add', 'replace', 'remove', 'conflict', 'blocked')),
+  kind             TEXT NOT NULL CHECK (length(kind) > 0),
   reason           TEXT NOT NULL CHECK (length(reason) > 0),
   source_pid       BLOB CHECK (length(source_pid) = 16),                    -- the sync source that claimed it
   appearance_pid   BLOB CHECK (length(appearance_pid) = 16),
