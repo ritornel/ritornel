@@ -165,8 +165,9 @@ fn main() {
         frame::menus(cx);
         input::bind_keys(cx);
         // Whatever the system needs set up: on a Mac, reading what a
-        // touchpad's scroll says that GPUI does not pass on.
-        platform::start();
+        // touchpad's scroll says that GPUI does not pass on; on Linux,
+        // following the desktop portal's reduced-motion preference.
+        platform::start(cx);
         // The accent follows the system's: its first reading before the
         // first frame where the system gives one at once (and an accent
         // held for testing even where it gives none), and each change as it

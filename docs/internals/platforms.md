@@ -16,6 +16,8 @@ Ritornel was built on macOS first. Linux and Windows came early, while the code 
 | Installed app (`mise run install`) | `/Applications/Ritornel.app` | `~/.local/lib/ritornel`, with a launcher entry and an icon | Not yet | None |
 | Light and dark | AppKit's appearance, via GPUI | The desktop portal's `color-scheme`, via GPUI | `UISettings`, via GPUI | None |
 | Accent colour | `NSColor.controlAccentColor`, unless Multicolor | The desktop portal's `accent-color` | `UISettings`' accent | None |
+| Reduced motion | AppKit's accessibility setting | The desktop portal's `reduced-motion` | `UISettings.AnimationsEnabled` | None |
+| Desktop locale | First preferred language from `NSLocale` | `LC_ALL`, then `LANG` | `GetUserDefaultLocaleName` | None |
 | App menus | The menu bar | A button in the title bar | A button in the title bar | None |
 | Touchpad scrolling that coasts | AppKit's momentum | On Wayland, GTK 4's coast in patched GPUI; not on X11 | Direct Manipulation's inertia | None |
 | Data directory | `~/Library/Application Support/Ritornel` | `$XDG_DATA_HOME/ritornel` | `%LOCALAPPDATA%\Ritornel` | As Linux |
@@ -36,6 +38,8 @@ What differs between systems sits in a `platform` module in each crate that need
 
 ### Everywhere
 
+- **Folder lookup uses canonical paths.** `ritornelctl scan` resolves stored roots before comparing them with the requested folder. For playback, `sources.tracks` resolves both the requested path and the local roots, then takes the deepest containing root. This keeps symlinked roots and Windows verbatim paths usable with their original source names.
+- **Reduced motion follows the desktop preference.** The app samples the macOS and Windows settings at most once every two seconds. On Linux it reads the portal asynchronously and watches for changes, so drawing a frame never waits for the session bus. Without a preference, animations stay enabled.
 - **Closing the window never stops the music.** Only Quit stops a server the app started, and a server it found running is never stopped. That holds even on Windows and Linux, where closing the last window usually quits an app.
 - **One set of menus.** The menus are defined once. macOS shows them in its menu bar. On Linux and Windows they open from a button in the title bar, and the app draws its context menus itself.
 - **Shortcuts follow the system.** A shortcut that means the same thing everywhere is written once with GPUI's `secondary-` modifier: `⌘` on macOS and `Ctrl` elsewhere. Quit, Back, and moving through text differ by system, so each system's file sets them.

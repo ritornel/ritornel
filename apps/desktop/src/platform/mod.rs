@@ -285,7 +285,7 @@ mod fallback {
     pub(crate) const FEEL: Feel = Feel { rubber_band: false };
 
     /// Whatever the system needs set up once the app has started.
-    pub(crate) fn start() {}
+    pub(crate) fn start(_cx: &mut gpui::App) {}
 
     pub(crate) fn scroll_details() -> Option<ScrollDetails> {
         None
@@ -460,6 +460,27 @@ mod fallback {
             );
         }
     }
+}
+
+/// Render code reads this on every frame. Sample the OS at most once
+/// every two seconds on systems that query the preference synchronously.
+#[allow(dead_code, reason = "used where a system needs it")]
+fn cached_motion(read: impl FnOnce() -> bool) -> bool {
+    thread_local! {
+        static CACHED: std::cell::Cell<Option<(std::time::Instant, bool)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    CACHED.with(|cached| {
+        if let Some((at, value)) = cached.get()
+            && now.duration_since(at) < std::time::Duration::from_secs(2)
+        {
+            return value;
+        }
+        let value = read();
+        cached.set(Some((now, value)));
+        value
+    })
 }
 
 /// Whether the system asks for motion to be reduced: then pages simply

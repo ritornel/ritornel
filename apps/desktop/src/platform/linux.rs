@@ -1,5 +1,5 @@
 //! Linux: everything is the fallback's but the server the app starts and
-//! the accent, which the desktop portal names.
+//! the accent and motion preferences, which the desktop portal names.
 //!
 //! Closing the window ends the app here, as it does on Linux, and must not
 //! stop what is playing. So the server is not held by a pipe, as the
@@ -24,8 +24,78 @@ pub(crate) use super::fallback::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, SHOW_FOLDER, THIS_COMPUTER,
     bring_forward_quietly, choose_folder, dismiss_menu, fit_window, footprint, forget_main_window,
     give_back, hold_appearance, keep_out_of_the_dock, key_text, locale, main_window, memory_line,
-    pop_up_menu, reduce_motion, screenshot, scroll_details, settings_dir, start, swiped_back,
+    pop_up_menu, screenshot, scroll_details, settings_dir, swiped_back,
 };
+
+thread_local! {
+    static REDUCE_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn reduce_motion() -> bool {
+    REDUCE_MOTION.get()
+}
+
+/// Read the portal asynchronously on the background executor, then follow
+/// changes for the app's lifetime. Drawing a frame only reads the last
+/// preference received on the UI thread.
+pub(crate) fn start(cx: &mut gpui::App) {
+    use futures::StreamExt;
+
+    let (sender, mut readings) = futures::channel::mpsc::unbounded();
+    let executor = cx.background_executor().clone();
+    cx.background_executor()
+        .spawn(async move {
+            let _ = listen_reduced_motion(sender, executor).await;
+        })
+        .detach();
+    cx.spawn(async move |cx| {
+        while let Some(reduced) = readings.next().await {
+            if REDUCE_MOTION.replace(reduced) != reduced {
+                cx.update(|cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
+}
+
+async fn listen_reduced_motion(
+    sender: futures::channel::mpsc::UnboundedSender<bool>,
+    executor: gpui::BackgroundExecutor,
+) -> ashpd::Result<()> {
+    use ashpd::desktop::settings::{ReducedMotion, Settings};
+    use futures::StreamExt;
+    use gpui::FutureExt;
+
+    let wait = Duration::from_secs(2);
+    let Ok(settings) = Settings::new().with_timeout(wait, &executor).await else {
+        return Ok(());
+    };
+    let settings = settings?;
+    // Read once listening, so no change is missed between the two.
+    let changes = settings
+        .receive_reduced_motion_changed()
+        .with_timeout(wait, &executor)
+        .await;
+    if let Ok(Ok(value)) = settings
+        .reduced_motion()
+        .with_timeout(wait, &executor)
+        .await
+    {
+        let _ = sender.unbounded_send(value == ReducedMotion::ReducedMotion);
+    }
+    if let Ok(Ok(changes)) = changes {
+        let mut changes = std::pin::pin!(changes);
+        while let Some(value) = changes.next().await {
+            if sender
+                .unbounded_send(value == ReducedMotion::ReducedMotion)
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The server outlives the app.
 pub(crate) const SERVER_APART: bool = true;

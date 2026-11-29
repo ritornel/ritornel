@@ -26,11 +26,11 @@
 //! ritornelctl corrections apart <release> <release> [--data-dir <dir>] [--json]
 //! ritornelctl corrections answers [--before <answer>] [--limit <n>] [--data-dir <dir>] [--json]
 //! ritornelctl corrections answer <answer> [--data-dir <dir>] [--json]
-//! ritornelctl play <folder | track>... [--album <release>] [--start <n>] [--follow]
-//! ritornelctl pause | resume | stop | next | previous | now | queue
+//! ritornelctl play <folder | track>... [--album <release>] [--start <n>] [--follow] [--on <player>]
+//! ritornelctl pause | resume | stop | next | previous | now | queue [--on <player>]
 //! ritornelctl players
-//! ritornelctl seek <position>
-//! ritornelctl volume [<level> | mute | unmute]
+//! ritornelctl seek <position> [--on <player>]
+//! ritornelctl volume [<level> | mute | unmute] [--on <player>]
 //! ritornelctl history [--limit <n>]
 //! ritornelctl history artist | album <name or ID>
 //! ritornelctl history artists | albums [--by <plays | first | last>] [--limit <n>]
@@ -122,11 +122,11 @@ Usage:
                                   [--data-dir <dir>] [--json]
   ritornelctl corrections answer <answer> [--data-dir <dir>] [--json]
   ritornelctl play <folder | track>... [--album <release>] [--start <n>]
-                   [--follow] [--data-dir <dir>] [--json]
-  ritornelctl pause | resume | stop | next | previous [--data-dir <dir>] [--json]
-  ritornelctl seek <position> [--data-dir <dir>] [--json]
-  ritornelctl volume [<level> | mute | unmute] [--data-dir <dir>] [--json]
-  ritornelctl now | queue [--data-dir <dir>] [--json]
+                   [--follow] [--on <player>] [--data-dir <dir>] [--json]
+  ritornelctl pause | resume | stop | next | previous [--on <player>] [--data-dir <dir>] [--json]
+  ritornelctl seek <position> [--on <player>] [--data-dir <dir>] [--json]
+  ritornelctl volume [<level> | mute | unmute] [--on <player>] [--data-dir <dir>] [--json]
+  ritornelctl now | queue [--on <player>] [--data-dir <dir>] [--json]
   ritornelctl players [--data-dir <dir>] [--json]
   ritornelctl history [--limit <n>] [--data-dir <dir>] [--json]
   ritornelctl history artist | album <name or ID> [--data-dir <dir>] [--json]
@@ -537,6 +537,8 @@ pub(crate) enum Error {
     Output(std::io::Error),
     /// The folder to scan could not be found.
     Folder(std::io::Error),
+    /// The folder of artist pictures could not be read.
+    PictureFolder(std::io::Error),
     /// Spotify's history could not be read.
     Archive(spotify::ArchiveError),
     /// What `play` was given is no folder there is.
@@ -571,6 +573,9 @@ impl fmt::Display for Error {
             Self::Runtime(error) => write!(f, "cannot start: {error}"),
             Self::Output(error) => write!(f, "cannot write to standard output: {error}"),
             Self::Folder(error) => write!(f, "cannot scan that folder: {error}"),
+            Self::PictureFolder(error) => {
+                write!(f, "cannot read the artist picture folder: {error}")
+            }
             Self::Archive(error) => write!(f, "{error}"),
             Self::PlayFolder(error) => write!(f, "cannot play that folder: {error}"),
             Self::Job(state) => write!(f, "the job {state}"),
@@ -1561,6 +1566,12 @@ mod tests {
         assert_eq!(code, EXIT_FAILED);
         assert!(
             err.starts_with("ritornelctl: cannot scan that folder: "),
+            "{err}"
+        );
+        let (code, _, err) = program(&["artists", "pictures", "/there/is/no/such/folder"]);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(
+            err.starts_with("ritornelctl: cannot read the artist picture folder: "),
             "{err}"
         );
     }

@@ -27,30 +27,27 @@
 //! without Ritornel, which plays there are, which observations make each,
 //! and whether each counts: a play Ritornel scrobbled comes back in an
 //! import as its echo, which joins the play rather than making another.
-//! The names `plays.csv` shows are what the library calls each track now,
-//! and are not derived from the record.
+//! In `plays.csv`, `endpoint` and `source_key` identify the primary
+//! observation. `corroborated_by` lists the others as space-separated
+//! `endpoint:source_key` pairs. Display names come from the play's track
+//! appearance, or the queued appearance for an unbound listen. The title
+//! and artist can fall back to the recording. Missing names are taken
+//! from the primary import when available.
 //!
-//! An import is the echo of a listen's delivery when all of these hold:
+//! An import can echo a listen's delivery when all of these hold:
 //! - the delivery went to the import's own endpoint, and may have arrived:
 //!   its state is `sending`, `accepted` or `unknown`;
 //! - the import was played at a whole second, and that second is the
 //!   delivery's `sentTimestamp`;
 //! - the import names the same track as the delivery was sent under, or as
 //!   the service took it: the artist and the title each equal once made a
-//!   key, as `same_track` and `words_key` in `ritornel-domain` make it. In
-//!   short, a key is the text in Unicode NFKC and lower case, with "&" read
-//!   as "and", punctuation that parts words (a hyphen, a slash) made a
-//!   space, other punctuation and symbols removed, and each run of white
-//!   space made one space; a name with no letter or digit keeps its
-//!   punctuation.
+//!   key. `same_track` in `ritornel-domain` removes emoji presentation
+//!   selectors and compares the `words_key` of each name.
 //!
-//! Of several deliveries an import could echo, it echoes the one whose
-//! listen comes first in observations.jsonl. A listen has one echo: of two
-//! imports that echo it, which only a scrobble repeated at the service
-//! makes, the first in observations.jsonl joins its play and the other
-//! stands as a play of its own. What the library calls a track now (its title, artist and album)
-//! is given beside each line for a reader's convenience, and is not part
-//! of the record.
+//! Within each import endpoint, `pair_echoes` pairs as many eligible
+//! imports and delivered listens as possible, one to one. Active imports
+//! take precedence over excluded duplicates. A paired import corroborates
+//! the listen's play. An excess echo remains a separate play.
 //!
 //! Every file is read in one read transaction on a connection of its own,
 //! so the export is of one moment and holds up neither the writer nor the

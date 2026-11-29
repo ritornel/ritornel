@@ -5,7 +5,7 @@
 //! A server with no output has no player, and answers the player's calls
 //! with `unsupported` ("Audio pipeline" in docs/internals/playback.md).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -20,7 +20,7 @@ use ritornel_contract::{
     PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent, QueueAddParams,
     QueueClearParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
     QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, ReceiptStatus, Repeat, RpcError,
-    SkipDirection, SourceTracks, SourcesTracksParams, TrackSummary,
+    SkipDirection, Source, SourceTracks, SourcesTracksParams, TrackSummary,
 };
 use ritornel_engine::playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
@@ -1428,22 +1428,10 @@ impl Core {
                 .with_detail("field", "path"));
         }
         let sources = self.sources_list(stores, true)?;
-        let found = sources
-            .sources
-            .iter()
-            .filter_map(|source| {
-                let root = Path::new(source.path.as_ref()?);
-                Some((
-                    root.components().count(),
-                    &source.name,
-                    path.strip_prefix(root).ok()?,
-                ))
-            })
-            .max_by_key(|(depth, _, _)| *depth);
-        let Some((_, root, relative)) = found else {
+        let Some((root, relative)) = containing_root(path, &sources.sources) else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
-                "This path is outside the music folders. Choose a file or folder inside one.",
+                "Cannot find this path in the music folders. Choose a file or folder inside one.",
             ));
         };
         let rel = relative
@@ -1463,9 +1451,72 @@ impl Core {
     }
 }
 
+/// Resolve both sides before choosing the deepest root. Source paths can
+/// retain a symlink or the ordinary Windows spelling of a verbatim path.
+fn containing_root<'a>(path: &Path, sources: &'a [Source]) -> Option<(&'a str, PathBuf)> {
+    let path = path.canonicalize().ok()?;
+    sources
+        .iter()
+        .filter_map(|source| {
+            let root = Path::new(source.path.as_ref()?).canonicalize().ok()?;
+            let relative = path.strip_prefix(&root).ok()?;
+            Some((root.components().count(), source.name.as_str(), relative))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .map(|(_, name, relative)| (name, relative.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(name: &str, path: &Path) -> Source {
+        Source {
+            source_id: Id::from_bytes([1; 16]),
+            name: name.to_owned(),
+            kind: ritornel_contract::SourceKind::Folder,
+            path: Some(path.to_str().unwrap().to_owned()),
+        }
+    }
+
+    #[test]
+    fn paths_resolve_to_the_deepest_available_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let album = temp.path().join("album");
+        std::fs::create_dir(&album).unwrap();
+        let track = album.join("track.flac");
+        std::fs::write(&track, []).unwrap();
+        let sources = [
+            source("missing", &temp.path().join("gone")),
+            source("album", &album.join("..").join("album")),
+            source("all", temp.path()),
+        ];
+        assert_eq!(
+            containing_root(&track.canonicalize().unwrap(), &sources),
+            Some(("album", PathBuf::from("track.flac")))
+        );
+        assert_eq!(
+            containing_root(&album.join(".."), &sources),
+            Some(("all", PathBuf::new()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_matches_its_target_but_not_a_link_leading_outside() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("music");
+        std::fs::create_dir(&root).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let sources = [source("music", &link)];
+        assert_eq!(
+            containing_root(&root, &sources),
+            Some(("music", PathBuf::new()))
+        );
+        std::os::unix::fs::symlink(temp.path(), root.join("outside")).unwrap();
+        assert_eq!(containing_root(&link.join("outside"), &sources), None);
+    }
 
     #[test]
     fn every_context_kind_is_one_the_engine_has() {

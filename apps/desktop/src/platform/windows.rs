@@ -45,8 +45,16 @@ use super::{Chrome, Feel};
 pub(crate) use super::fallback::{
     FITTING_SHOWS, KEYS, THIS_COMPUTER, bring_forward_quietly, choose_folder, dismiss_menu,
     fit_window, forget_main_window, give_back, hold_appearance, keep_out_of_the_dock, key_text,
-    locale, main_window, pop_up_menu, reduce_motion, scroll_details, start, swiped_back,
+    main_window, pop_up_menu, scroll_details, start, swiped_back,
 };
+
+pub(crate) use ritornel_windows::locale::user_locale as locale;
+
+pub(crate) fn reduce_motion() -> bool {
+    super::cached_motion(|| {
+        UISettings::new().and_then(|settings| settings.AnimationsEnabled()) == Ok(false)
+    })
+}
 
 /// The bar is the caption, by the system's hit test, and the app draws the
 /// window's buttons at its right for the system to treat as its own.
