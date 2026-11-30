@@ -262,6 +262,7 @@ impl<'a> Recorder<'a> {
                 revision
             }
         };
+        crate::replay_gain::keep(self.write, revision, &payload.tags)?;
         connection
             .prepare_cached(
                 "UPDATE source_item

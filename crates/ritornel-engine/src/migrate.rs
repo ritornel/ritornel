@@ -65,6 +65,11 @@ pub(crate) const SERVER: &[Migration] = &[
         name: "0005_multi_player",
         sql: include_str!("../migrations/server/0005_multi_player.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_portable_sync",
+        sql: include_str!("../migrations/server/0006_portable_sync.sql"),
+    },
 ];
 
 /// The migrations of `library.db`.
@@ -123,6 +128,11 @@ pub(crate) const LIBRARY: &[Migration] = &[
         version: 11,
         name: "0011_external_players",
         sql: include_str!("../migrations/library/0011_external_players.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "0012_portable_sync",
+        sql: include_str!("../migrations/library/0012_portable_sync.sql"),
     },
 ];
 

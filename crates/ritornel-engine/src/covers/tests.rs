@@ -154,6 +154,100 @@ fn a_changed_image_is_a_new_art_id_and_the_old_one_is_kept() {
     assert_eq!(covers.cached(before[0], 64), Some(first.bytes));
 }
 
+/// The ID at the start of a row, which comes back as hex.
+fn row_id(row: &str) -> Id {
+    let hex = row.split('|').next().unwrap();
+    let mut bytes = [0; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    Id::from_bytes(bytes)
+}
+
+fn picture(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let mut written = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]))
+        .write_to(&mut written, format)
+        .unwrap();
+    written.into_inner()
+}
+
+/// The only cover of a scanned folder whose image is `name`, rendered.
+fn rendered(rig: &mut Rig, name: &str, image: &[u8]) -> Result<super::Rendered, CoverError> {
+    rig.put("Other/01.flac", "b.flac");
+    let root = std::path::PathBuf::from(&rig.server.roots().unwrap()[0].1);
+    std::fs::write(root.join("Other").join(name), image).unwrap();
+    rig.scan();
+    let rows = rig.rows("SELECT public_id, content_hash FROM picture");
+    let [row] = &rows[..] else {
+        panic!("{name}: {rows:?}");
+    };
+    Covers::new(&root.join("../cache"))
+        .unwrap()
+        .render(&rig.library, &rig.server, row_id(row), 64)
+}
+
+#[test]
+fn a_picture_of_any_format_read_is_served_as_a_jpeg() {
+    use image::ImageFormat;
+    for format in [ImageFormat::Gif, ImageFormat::WebP, ImageFormat::Bmp] {
+        let extension = format.extensions_str()[0];
+        // A folder's image is found by its name, and then known by its bytes,
+        // whatever the name says.
+        for name in [format!("cover.{extension}"), "cover.jpg".to_owned()] {
+            let mut rig = Rig::new();
+            let rendered = rendered(&mut rig, &name, &picture(80, 40, format)).unwrap();
+            let decoded =
+                image::load_from_memory_with_format(&rendered.bytes, ImageFormat::Jpeg).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (64, 32), "{name}");
+            assert_eq!(
+                rig.rows("SELECT mime_type, width, height FROM picture"),
+                [format!("{}|80|40", format.to_mime_type())],
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_picture_too_large_to_be_a_cover_is_refused() {
+    use image::ImageFormat;
+    for (format, width, height) in [(ImageFormat::Png, 8_193, 1), (ImageFormat::Gif, 1, 8_193)] {
+        let bytes = picture(width, height, format);
+        let mut rig = Rig::new();
+        let name = format!("cover.{}", format.extensions_str()[0]);
+        let refused = rendered(&mut rig, &name, &bytes);
+        assert!(matches!(refused, Err(CoverError::Failed(_))), "{refused:?}");
+        assert!(matches!(
+            super::decode(&bytes),
+            Err(image::ImageError::Limits(_))
+        ));
+    }
+    // The largest sides are decoded.
+    assert!(super::decode(&picture(8_192, 1, ImageFormat::Png)).is_ok());
+    // Both at once are more than is held in memory, and a header that claims
+    // them is refused with no pixel read.
+    let mut claims = picture(1, 1, ImageFormat::Bmp);
+    for at in [18, 22] {
+        claims[at..at + 4].copy_from_slice(&8_192_u32.to_le_bytes());
+    }
+    assert!(matches!(
+        super::decode(&claims),
+        Err(image::ImageError::Limits(_))
+    ));
+    // A lossless WebP within the side cap but over the decoded buffer cap is
+    // refused from its header too, before the decoder allocates working pixels.
+    let mut webp = picture(1, 1, ImageFormat::WebP);
+    assert_eq!(&webp[12..16], b"VP8L");
+    let head = u32::from_le_bytes(webp[21..25].try_into().unwrap());
+    let wide = (head & !0x0fff_ffff) | 4_999 | (4_999 << 14);
+    webp[21..25].copy_from_slice(&wide.to_le_bytes());
+    assert!(matches!(
+        super::decode(&webp),
+        Err(image::ImageError::Limits(_))
+    ));
+}
+
 #[test]
 fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
     let mut rig = Rig::new();
@@ -171,15 +265,6 @@ fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
         "SELECT p.public_id, rp.source_kind FROM picture p
          JOIN revision_picture rp ON rp.picture_id = p.id ORDER BY rp.source_kind",
     );
-    // The rows come back as hex.
-    let art = |row: &str| -> Id {
-        let hex = row.split('|').next().unwrap();
-        let mut bytes = [0; 16];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
-        }
-        Id::from_bytes(bytes)
-    };
     let [embedded, folder] = &pictures[..] else {
         panic!("{pictures:?}");
     };
@@ -190,14 +275,14 @@ fn a_scanned_picture_is_read_from_its_file_while_it_is_the_same_picture() {
         let decoded = image::load_from_memory(&rendered.bytes).unwrap();
         (decoded.width(), decoded.height())
     };
-    assert_eq!(size(art(embedded)), (8, 8));
-    assert_eq!(size(art(folder)), (40, 30));
+    assert_eq!(size(row_id(embedded)), (8, 8));
+    assert_eq!(size(row_id(folder)), (40, 30));
     // A folder image replaced since the scan is another picture: the one
     // recorded is not there any more.
     std::fs::write(root.join("Other/cover.jpg"), folder_image(60, 20)).unwrap();
-    std::fs::remove_file(cache.path(art(folder), 64)).unwrap();
+    std::fs::remove_file(cache.path(row_id(folder), 64)).unwrap();
     assert!(matches!(
-        cache.render(&rig.library, &rig.server, art(folder), 64),
+        cache.render(&rig.library, &rig.server, row_id(folder), 64),
         Err(CoverError::NotFound)
     ));
 }

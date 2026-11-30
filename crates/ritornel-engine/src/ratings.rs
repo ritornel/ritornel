@@ -26,10 +26,28 @@ pub(crate) fn said(
     recordings: &[i64],
 ) -> Result<HashMap<i64, Said>, Error> {
     let wanted: HashSet<i64> = recordings.iter().copied().collect();
-    let mut found: HashMap<i64, Said> = HashMap::new();
     if wanted.is_empty() {
-        return Ok(found);
+        return Ok(HashMap::new());
     }
+    said_where(connection, |recording| wanted.contains(&recording))
+}
+
+/// The recordings, by their canonical keys, whose stars are at least
+/// `rating`.
+pub(crate) fn rated_at_least(connection: &Connection, rating: i64) -> Result<Vec<i64>, Error> {
+    Ok(said_where(connection, |_| true)?
+        .into_iter()
+        .filter(|(_, said)| said.rating.is_some_and(|stars| stars >= rating))
+        .map(|(recording, _)| recording)
+        .collect())
+}
+
+/// What stands for each recording that is wanted.
+fn said_where(
+    connection: &Connection,
+    wanted: impl Fn(i64) -> bool,
+) -> Result<HashMap<i64, Said>, Error> {
+    let mut found: HashMap<i64, Said> = HashMap::new();
     // Every row of the listener's that reaches a recording, in the order
     // they were said, so that the last seen of each source and subject is
     // its answer. The table is small: one row for each thing said.
@@ -50,7 +68,7 @@ pub(crate) fn said(
         let Some(recording) = row.get::<_, Option<i64>>(1)? else {
             continue;
         };
-        if !wanted.contains(&recording) {
+        if !wanted(recording) {
             continue;
         }
         let kind: String = row.get(0)?;

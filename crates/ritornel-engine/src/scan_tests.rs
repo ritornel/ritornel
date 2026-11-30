@@ -2696,3 +2696,83 @@ fn a_scan_cut_off_after_its_resolve_judges_the_imported_tracks_when_it_is_taken_
     rig.resume(ScanSettings::default()).unwrap();
     assert_eq!(rig.one(bound), "1");
 }
+
+#[test]
+fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
+    let mut rig = Rig::new();
+    rig.put("tagged.flac", "rg.flac");
+    rig.put("plain.flac", "b.no-artist.flac");
+    rig.scan();
+    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+    let gains = |rig: &Rig, path: &'static str| {
+        let (item, revision): ([u8; 16], i64) = rig
+            .library
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT si.public_id, sr.revision_no FROM source_item si
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     WHERE si.provider_key = ?1",
+                    [path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        rig.library
+            .replay_gain(Id::from_bytes(item), revision)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(gains(&rig, "tagged.flac").track.gain_db.is_some());
+    let none = crate::transcode::GainTags::default();
+    assert_eq!(gains(&rig, "plain.flac"), none);
+
+    // Its tags go, and the revision that had them keeps what it had.
+    rig.put("tagged.flac", "a.flac");
+    rig.scan();
+    assert_eq!(gains(&rig, "tagged.flac"), none);
+    // They come back: the file is the revision it was, with its gain.
+    rig.put("tagged.flac", "rg.flac");
+    rig.scan();
+    assert!(gains(&rig, "tagged.flac").track.gain_db.is_some());
+    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+}
+
+#[test]
+fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
+    use crate::transcode::{Dsp, MasterChoice, Mp3, Profile, Target};
+    let mut rig = Rig::new();
+    rig.put("speech.wav", "a.wav");
+    rig.scan();
+    let (appearance, root): ([u8; 16], PathBuf) = (
+        rig.library
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT public_id FROM track_appearance", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap(),
+        rig.root(),
+    );
+    let appearance = Id::from_bytes(appearance);
+    let choose = |rig: &Rig| {
+        let roots = [("main".to_owned(), root.clone())].into();
+        let mp3 = Profile {
+            target: Target::Mp3 { mode: Mp3::V2 },
+            dsp: Dsp::default(),
+        };
+        rig.library
+            .transcode_master(appearance, id(0x11), &roots, mp3, |_| true)
+            .unwrap()
+    };
+    assert!(matches!(choose(&rig), MasterChoice::Encode(_)));
+    crate::invent::testing::tamper(
+        &rig.library,
+        "UPDATE audio_asset SET codec = 'pcm_mulaw', lossless = 1",
+    );
+    assert!(matches!(choose(&rig), MasterChoice::Blocked(_)));
+    let ranked = rig.library.ranked_copies(appearance, id(0x11)).unwrap();
+    assert!(ranked.iter().all(|(candidate, _)| !candidate.lossless));
+    assert_eq!(ranked.len(), 1);
+}

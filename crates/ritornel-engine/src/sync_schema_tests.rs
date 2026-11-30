@@ -1,0 +1,523 @@
+//! What the tables of portable sync hold to, whoever writes them.
+
+use rusqlite::{Connection, Error};
+
+use crate::testing::FixedClock;
+
+/// A library with a ready player in its first epoch, an open run of it and
+/// one file on it.
+fn library() -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::testing::library_at_schema_eleven(&mut db);
+    let applied = crate::migrate::run(
+        &mut db,
+        crate::migrate::LIBRARY,
+        &FixedClock::at(1_794_790_000_000),
+    )
+    .unwrap();
+    assert_eq!(applied.applied, crate::migrate::LIBRARY.len() - 11);
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute_batch(
+        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+         VALUES (90, zeroblob(16), 'device_log', 'playback.log', 8);
+         INSERT INTO sync_target
+           (id, public_id, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
+            layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
+            created_at_ms, rev)
+         VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'Invented player', 'ready', 90, '{}', 0,
+                 'artist_album', 'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8);
+         INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
+         VALUES (1, 1, 1, randomblob(16), 1, 8);
+         INSERT INTO sync_run
+           (id, public_id, target_id, command_id, job_pid, host_server_id, epoch_id, plan_revision,
+            library_revision, begin_again, accept_cut, skip_retags, opened_at_ms, rev)
+         VALUES (1, randomblob(16), 1, randomblob(16), randomblob(16), 1, 1, 1, 8, 1, 0, 0, 2, 8);
+         INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+            projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         VALUES (1, 1, 1, 1, 1, 1, 'Music/a.mp3', zeroblob(32), 9, zeroblob(32), zeroblob(32), 3, 8);",
+    )
+    .unwrap();
+    db
+}
+
+fn refused(db: &Connection, sql: &str) {
+    match db.execute_batch(sql) {
+        Err(Error::SqliteFailure(failure, _)) => {
+            assert_eq!(
+                failure.code,
+                rusqlite::ErrorCode::ConstraintViolation,
+                "{sql}"
+            );
+        }
+        other => panic!("{other:?}: {sql}"),
+    }
+}
+
+#[test]
+fn a_target_has_one_open_epoch_and_one_open_run() {
+    let db = library();
+    refused(
+        &db,
+        "INSERT INTO sync_target_epoch (target_id, number, root_pid, started_at_ms, rev)
+         VALUES (1, 2, randomblob(16), 5, 8)",
+    );
+    let second = "INSERT INTO sync_run
+           (public_id, target_id, command_id, job_pid, host_server_id, plan_revision,
+            library_revision, begin_again, accept_cut, skip_retags, opened_at_ms, rev)
+         VALUES (randomblob(16), 1, randomblob(16), randomblob(16), 1, 2, 8, 0, 0, 0, 6, 8)";
+    refused(&db, second);
+    // An outcome and when it ended go together; last_step is closed.
+    refused(&db, "UPDATE sync_run SET outcome = 'complete' WHERE id = 1");
+    refused(&db, "UPDATE sync_run SET last_step = 'bogus' WHERE id = 1");
+    db.execute_batch(
+        "UPDATE sync_run SET last_step = 'copy', outcome = 'cut_off', ended_at_ms = 5 WHERE id = 1",
+    )
+    .unwrap();
+    db.execute_batch(second).unwrap();
+    db.execute_batch(
+        "UPDATE sync_run SET last_step = 'plan', outcome = 'not_started', ended_at_ms = 7 WHERE id = 2",
+    )
+    .unwrap();
+}
+
+#[test]
+fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_written() {
+    let db = library();
+    // The file it makes: the track, its master and what it is told by.
+    const MADE: &str = "1, 1, 1, zeroblob(32)";
+    let action = |kind: &str, state: &str, old: bool, new: bool, made: &str| {
+        let old = if old { "9, zeroblob(32)" } else { "NULL, NULL" };
+        let new = if new {
+            "9, zeroblob(32), zeroblob(32)"
+        } else {
+            "NULL, NULL, NULL"
+        };
+        format!(
+            "DELETE FROM sync_action;
+             INSERT INTO sync_action
+               (public_id, run_id, target_id, ordinal, kind, reason, object_key, expect_old_bytes,
+                expect_old_sampled, expect_new_bytes, expect_new_hash, expect_new_sampled,
+                appearance_id, source_item_id, source_revision_id, projection_key, bytes, state,
+                detail_json, issued_at_ms, rev)
+             VALUES (randomblob(16), 1, 1, 0, '{kind}', 'rule', 'Music/new.mp3', {old}, {new},
+                     {made}, 9, '{state}', '{{}}', 4, 8)"
+        )
+    };
+    const NOTHING: &str = "NULL, NULL, NULL, NULL";
+    for state in ["issued", "done"] {
+        refused(&db, &action("add", state, false, false, MADE));
+        refused(&db, &action("replace", state, true, false, MADE));
+        refused(&db, &action("replace", state, false, true, MADE));
+        refused(&db, &action("remove", state, false, false, NOTHING));
+        for (kind, old) in [("add", false), ("replace", true)] {
+            for unmade in [
+                NOTHING,
+                "NULL, 1, 1, zeroblob(32)",
+                "1, NULL, NULL, zeroblob(32)",
+                "1, 1, 1, NULL",
+            ] {
+                refused(&db, &action(kind, state, old, true, unmade));
+            }
+        }
+        db.execute_batch(&action("replace", state, true, true, MADE))
+            .unwrap();
+        db.execute_batch(&action("remove", state, true, false, NOTHING))
+            .unwrap();
+    }
+    // A revision is named with its item, and is that item's.
+    refused(
+        &db,
+        &action("add", "planned", false, false, "1, 1, NULL, NULL"),
+    );
+    refused(
+        &db,
+        &action("add", "planned", false, false, "1, 1, 2, NULL"),
+    );
+    // A plan need not know them yet.
+    db.execute_batch(&action("replace", "planned", false, false, NOTHING))
+        .unwrap();
+
+    // What an issued action holds is all a file left in doubt is recorded by.
+    db.execute_batch(&action("add", "issued", false, true, MADE))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO sync_object
+           (target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+            projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT a.target_id, r.epoch_id, a.appearance_id, a.source_item_id, a.source_revision_id,
+                a.object_key, a.projection_key, a.expect_new_bytes, a.expect_new_sampled,
+                a.expect_new_hash, 7, 9
+         FROM sync_action a JOIN sync_run r ON r.id = a.run_id WHERE a.state = 'issued'",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_file_on_a_device_is_kept_and_changes_only_by_ending_once() {
+    let db = library();
+    for sql in [
+        "DELETE FROM sync_object",
+        "UPDATE sync_object SET size_bytes = 10",
+        "UPDATE sync_object SET object_key = 'Music/b.mp3', ended_at_ms = 5, end_reason = 'removed'",
+        // Another lifetime of a path waits for the one before to end.
+        "INSERT INTO sync_object
+           (target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+            projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+                projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev
+         FROM sync_object",
+    ] {
+        refused(&db, sql);
+    }
+    db.execute_batch(
+        "UPDATE sync_object SET ended_at_ms = 5, end_reason = 'replaced', rev = 9;
+         INSERT INTO sync_object
+           (target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+            projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
+                projection_key, size_bytes, sampled_hash, file_hash, 6, 9
+         FROM sync_object",
+    )
+    .unwrap();
+    refused(
+        &db,
+        "UPDATE sync_object SET end_reason = 'missing' WHERE id = 1",
+    );
+}
+
+#[test]
+fn a_policy_fits_the_kind_of_target_it_is_of() {
+    let db = library();
+    for sql in [
+        // A player is removable, and has no purpose and no cap.
+        "UPDATE sync_target SET removable = 0, on_connect = NULL, on_library_change = 'sync'",
+        "UPDATE sync_target SET folder_purpose = 'phone'",
+        "UPDATE sync_target SET limit_bytes = 1000",
+        "UPDATE sync_target SET on_library_change = 'sync'",
+        "UPDATE sync_target SET setup = 'forgotten'",
+        "UPDATE sync_target SET log_clock = 'bogus'",
+        "UPDATE sync_target SET log_clock = NULL",
+    ] {
+        refused(&db, sql);
+    }
+    for log_clock in ["'local'", "'utc'"] {
+        db.execute_batch(&format!("UPDATE sync_target SET log_clock = {log_clock}"))
+            .unwrap();
+    }
+    // Endpoint 1 is a player's.
+    refused(&db, "UPDATE sync_target SET endpoint_id = 1");
+    refused(
+        &db,
+        "INSERT INTO sync_target
+           (public_id, kind, family, removable, name, setup, endpoint_id, format_json, id3v1, layout,
+            music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock, created_at_ms, rev)
+         VALUES (randomblob(16), 'player', 'rockbox', 1, 'Another', 'new', 1, '{}', 0, 'artist_album',
+                 'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8)",
+    );
+    db.execute_batch("UPDATE sync_target SET endpoint_id = NULL, log_clock = NULL")
+        .unwrap();
+    db.execute_batch(
+        "UPDATE sync_target
+         SET kind = 'folder', family = 'folder', removable = 0, on_connect = NULL,
+             on_library_change = 'sync', folder_purpose = 'plain_copy', limit_bytes = 1000",
+    )
+    .unwrap();
+    let identity = |columns: &str, values: &str| {
+        format!(
+            "INSERT INTO sync_target_identity
+               (target_id, transport, {columns}, first_seen_at_ms, last_seen_at_ms, rev)
+             VALUES (1, {values}, 1, 1, 8)"
+        )
+    };
+    // A folder is on one server, or at a path on a volume.
+    let folder = "root_pid, host_server_id, volume_serial, volume_bytes, relative_path";
+    refused(&db, &identity("root_pid", "'folder', randomblob(16)"));
+    refused(
+        &db,
+        &identity(folder, "'folder', randomblob(16), NULL, 'serial', 5, NULL"),
+    );
+    refused(&db, &identity("root_pid", "'mass_storage', randomblob(16)"));
+    for values in [
+        "'folder', randomblob(16), 1, NULL, NULL, NULL",
+        "'folder', randomblob(16), NULL, 'serial', 5, 'Music'",
+    ] {
+        db.execute_batch(&identity(folder, values)).unwrap();
+    }
+}
+
+/// An empty server database with the preview of one device's next sync.
+fn server() -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::migrate::run(&mut db, crate::migrate::SERVER, &FixedClock::at(0)).unwrap();
+    db.execute_batch(
+        "INSERT INTO sync_plan
+           (id, target_pid, inputs_hash, library_revision, basis, fits, summary_json, made_at_ms)
+         VALUES (1, randomblob(16), zeroblob(32), 8, 'live', 1, '{}', 1);",
+    )
+    .unwrap();
+    db
+}
+
+/// Writes `sql` with each value in place of `?`: the known ones and one that
+/// is yet to come are taken, and an empty one is not.
+fn open_vocabulary(db: &Connection, sql: &str, known: &[&str]) {
+    for value in known.iter().chain(&["yet_to_come"]) {
+        db.execute(sql, [value])
+            .unwrap_or_else(|error| panic!("{error}: {value}: {sql}"));
+    }
+    match db.execute(sql, [""]) {
+        Err(Error::SqliteFailure(failure, _)) => assert_eq!(
+            failure.extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+            "{sql}"
+        ),
+        other => panic!("{other:?}: {sql}"),
+    }
+}
+
+const ACTION_KINDS: [&str; 5] = ["add", "replace", "remove", "conflict", "blocked"];
+
+#[test]
+fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
+    let db = server();
+    open_vocabulary(
+        &db,
+        "INSERT INTO transcode_entry
+           (cache_key, codec, size_bytes, file_hash, sampled_hash, created_at_ms, last_used_at_ms)
+         VALUES (lower(hex(randomblob(32))), ?, 9, zeroblob(32), zeroblob(32), 1, 1)",
+        &["mp3", "opus", "flac"],
+    );
+    open_vocabulary(
+        &db,
+        "INSERT INTO sync_plan_action
+           (plan_id, action_pid, ordinal, kind, reason, bytes, exact, detail_json)
+         SELECT 1, randomblob(16), count(*), ?, 'rule', 9, 1, '{}' FROM sync_plan_action",
+        &ACTION_KINDS,
+    );
+
+    let db = library();
+    open_vocabulary(
+        &db,
+        "INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, bytes, state, detail_json, rev)
+         SELECT randomblob(16), 1, 1, count(*), ?, 'rule', 9, 'planned', '{}', 8
+         FROM sync_action",
+        &ACTION_KINDS,
+    );
+    open_vocabulary(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, volume_serial, volume_bytes, relative_path, root_pid,
+            first_seen_at_ms, last_seen_at_ms, rev)
+         SELECT 1, transport, 'serial', 5, iif(transport = 'folder', 'Music', NULL),
+                iif(transport = 'folder', randomblob(16), NULL), 1, 1, 8
+         FROM (SELECT ? AS transport)",
+        &["folder", "mass_storage", "mtp"],
+    );
+    open_vocabulary(
+        &db,
+        "UPDATE sync_target SET kind = ? WHERE id = 1",
+        &["player", "folder"],
+    );
+    // The target is of a kind that may have a purpose now, or none.
+    open_vocabulary(
+        &db,
+        "UPDATE sync_target SET folder_purpose = ? WHERE id = 1",
+        &["car_stereo", "phone", "other_player", "plain_copy"],
+    );
+    db.execute_batch("UPDATE sync_target SET folder_purpose = NULL")
+        .unwrap();
+}
+
+#[test]
+fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
+    let db = library();
+    let later = "UPDATE sync_target SET kind = 'later', removable = 0, on_connect = NULL,
+                        on_library_change = 'sync', folder_purpose = 'phone', limit_bytes = 1000";
+    db.execute_batch(later).unwrap();
+    for sql in [
+        // Whatever its kind.
+        "UPDATE sync_target SET on_connect = 'ask'",
+        "UPDATE sync_target SET on_library_change = NULL",
+        "UPDATE sync_target SET removable = 1, on_connect = 'ask', on_library_change = NULL",
+        // A player is removable, and has no purpose.
+        "UPDATE sync_target SET kind = 'player'",
+        "UPDATE sync_target SET kind = 'player', folder_purpose = NULL",
+        "UPDATE sync_target SET kind = 'player', removable = 1, limit_bytes = NULL,
+                on_connect = 'ask', on_library_change = NULL",
+    ] {
+        refused(&db, sql);
+    }
+
+    let identity = |columns: &str, values: &str| {
+        format!(
+            "INSERT INTO sync_target_identity
+               (target_id, transport, {columns}, first_seen_at_ms, last_seen_at_ms, rev)
+             VALUES (1, {values}, 1, 1, 8)"
+        )
+    };
+    refused(&db, &identity("root_pid", "'later', randomblob(16)"));
+    refused(&db, &identity("volume_serial", "'later', 'serial'"));
+    refused(&db, &identity("volume_serial", "'mass_storage', NULL"));
+    db.execute_batch(&identity("partition_id", "'later', 'partition'"))
+        .unwrap();
+
+    let action = |issued_at: &str, key: &str| {
+        format!(
+            "INSERT INTO sync_action
+               (public_id, run_id, target_id, ordinal, kind, reason, object_key, bytes, state,
+                detail_json, issued_at_ms, rev)
+             VALUES (randomblob(16), 1, 1, 0, 'later', 'rule', {key}, 9, 'issued', '{{}}',
+                     {issued_at}, 8)"
+        )
+    };
+    refused(&db, &action("NULL", "'Music/a.mp3'"));
+    refused(&db, &action("4", "NULL"));
+}
+
+#[test]
+fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
+    let db = library();
+    let change = "UPDATE history_endpoint SET kind = 'service' WHERE id = 90";
+    // A target names it.
+    refused(&db, change);
+    db.execute_batch(
+        "INSERT INTO device_log_read
+           (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
+            host_server_id, rev)
+         VALUES (1, 90, 'playback.log', 1, zeroblob(32), 20, 5, 1, 8);
+         UPDATE sync_target SET endpoint_id = NULL;",
+    )
+    .unwrap();
+    // A read of it does, when no target does any more.
+    refused(&db, change);
+    // Its name is its own to change, and one nothing names may change kind.
+    db.execute_batch(
+        "UPDATE history_endpoint SET name = 'renamed', kind = 'device_log' WHERE id = 90;
+         INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+         VALUES (91, randomblob(16), 'device_log', 'another', 8);
+         UPDATE history_endpoint SET kind = 'service' WHERE id = 91;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind() {
+    let db = library();
+    let read = |endpoint: i64, clock: &str| {
+        format!(
+            "INSERT INTO device_log_read
+               (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
+                host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
+             VALUES (1, {endpoint}, 'playback.log', 1, zeroblob(32), 20, 5, 1, {clock}, 8)"
+        )
+    };
+    // Endpoint 1 is a player's.
+    refused(&db, &read(1, "NULL, NULL, NULL"));
+    refused(&db, &read(90, "4, NULL, NULL"));
+    refused(&db, &read(90, "NULL, 5, NULL"));
+    refused(&db, &read(90, "NULL, NULL, ''"));
+    db.execute_batch(&read(90, "4, 5, 'America/New_York'"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO device_log_read
+           (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
+            host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
+         VALUES (2, 90, 'playback.log', 2, zeroblob(32), 20, 6, 1, NULL, NULL, 'America/New_York', 8)",
+    )
+    .unwrap();
+    let segment = "INSERT INTO device_log_segment
+           (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
+         VALUES (1, 90, 'playback.log', 1, 0, X'6162', 8)";
+    db.execute_batch(segment).unwrap();
+    refused(&db, segment);
+    for sql in [
+        "UPDATE device_log_read SET host_zone = 'UTC'",
+        "DELETE FROM device_log_segment",
+        "UPDATE device_log_segment SET bytes = X'00'",
+    ] {
+        refused(&db, sql);
+    }
+    db.execute_batch(
+        "INSERT INTO history_observation
+           (id, endpoint_id, source_key, kind, listener_id, captured_at_utc_ms, received_at_utc_ms,
+            zone_basis, payload_json, rev)
+         VALUES (900, 90, X'01', 'device_log', 1, 5, 5, 'none', '{}', 8);",
+    )
+    .unwrap();
+    let line = |observation: i64, log: &str, generation: i64| {
+        format!(
+            "INSERT INTO observation_device_log
+               (observation_id, read_id, log_name, generation, byte_offset, line_order, device_path,
+                sync_object_id, possible_repeat, rev)
+             VALUES ({observation}, 1, '{log}', {generation}, 0, 0, '/Music/a.mp3', 1, 0, 8)"
+        )
+    };
+    // Observation 4 is a listen.
+    refused(&db, &line(4, "playback.log", 1));
+    // A line is of the log, the generation and the endpoint its read was of.
+    refused(&db, &line(900, "other.log", 1));
+    refused(&db, &line(900, "playback.log", 2));
+    db.execute_batch(
+        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+         VALUES (91, randomblob(16), 'device_log', 'another', 8);
+         INSERT INTO history_observation
+           (id, endpoint_id, source_key, kind, listener_id, captured_at_utc_ms, received_at_utc_ms,
+            zone_basis, payload_json, rev)
+         VALUES (901, 91, X'01', 'device_log', 1, 5, 5, 'none', '{}', 8);",
+    )
+    .unwrap();
+    refused(&db, &line(901, "playback.log", 1));
+    db.execute_batch(&line(900, "playback.log", 1)).unwrap();
+    refused(
+        &db,
+        "UPDATE observation_device_log SET device_path = '/Music/b.mp3'",
+    );
+    refused(&db, "DELETE FROM observation_device_log");
+    // Run error_detail requires an error_code.
+    refused(
+        &db,
+        "UPDATE sync_run SET error_detail = 'orphan detail' WHERE id = 1",
+    );
+}
+
+#[test]
+fn server_sync_tables_enforce_choice_eject_and_cache_invariants() {
+    let db = server();
+    refused(
+        &db,
+        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
+         VALUES (X'01', '{}', '[]', 1)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
+         VALUES (zeroblob(16), 'not-json', '[]', 1)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
+         VALUES (zeroblob(16), '{}', '[]', 1);
+         DELETE FROM sync_plan WHERE id = 1;
+         INSERT INTO sync_plan (target_pid, inputs_hash, library_revision, basis, fits, summary_json, made_at_ms)
+         VALUES (zeroblob(16), zeroblob(32), 8, 'live', 1, '{}', 2);",
+    )
+    .unwrap();
+    // AUTOINCREMENT id strictly increases past the deleted plan's id.
+    let next_id: i64 = db
+        .query_row("SELECT id FROM sync_plan", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(next_id, 2);
+    refused(
+        &db,
+        "INSERT INTO sync_choice (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
+         VALUES (randomblob(16), randomblob(16), 1, 'sig', 'bogus', 1)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_choice (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
+         VALUES (zeroblob(16), zeroblob(16), 1, 'sig', 'keep_library', 1);
+         INSERT INTO sync_eject (target_pid, ejected_at_ms) VALUES (zeroblob(16), 10);
+         INSERT INTO sync_eject_open (command_id, target_pid) VALUES (randomblob(16), zeroblob(16));",
+    )
+    .unwrap();
+}

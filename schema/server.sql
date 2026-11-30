@@ -9,6 +9,7 @@
 --   0003_transcode_cache  6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab
 --   0004_session_permissions  932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523
 --   0005_multi_player  5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5
+--   0006_portable_sync  2bda51e08b29521a249794dc486f4e057ad7bade0b392540e16d855ee258b1d1
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -139,23 +140,6 @@ CREATE TABLE hub_link (
   linked_at_ms       INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE transcode_entry (
-  id INTEGER PRIMARY KEY,
-  cache_key TEXT NOT NULL UNIQUE CHECK (length(cache_key) = 64 AND cache_key NOT GLOB '*[^0-9a-f]*'),
-  layer TEXT NOT NULL CHECK (layer IN ('derivative', 'packaged')),
-  codec TEXT NOT NULL CHECK (codec IN ('mp3', 'opus', 'flac')),
-  master_scheme INTEGER CHECK (master_scheme IS NULL OR (source_key IS NOT NULL AND master_scheme >= 0)),
-  source_key TEXT CHECK (source_key IS NULL OR (length(source_key) = 64 AND source_key NOT GLOB '*[^0-9a-f]*')), -- derivative key or master audio hash used to package the file
-  size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
-  file_hash BLOB NOT NULL CHECK (length(file_hash) = 32),
-  sampled_hash BLOB NOT NULL CHECK (length(sampled_hash) = 32),
-  created_at_ms INTEGER NOT NULL,
-  last_used_at_ms INTEGER NOT NULL,
-  CHECK ((source_key IS NULL) = (layer = 'derivative'))
-) STRICT;
-
-CREATE INDEX transcode_lru ON transcode_entry(layer DESC, last_used_at_ms, id);
-
 CREATE TABLE transcode_pin (
   id INTEGER PRIMARY KEY,
   entry_id INTEGER NOT NULL REFERENCES transcode_entry(id) ON DELETE CASCADE,
@@ -255,3 +239,88 @@ CREATE TABLE listen_staging (
 
 CREATE UNIQUE INDEX listen_staging_open ON listen_staging (player_pid)
   WHERE ended_at_utc_ms IS NULL;
+
+CREATE TABLE transcode_entry (
+  id              INTEGER PRIMARY KEY,
+  cache_key       TEXT NOT NULL UNIQUE CHECK (length(cache_key) = 64 AND cache_key NOT GLOB '*[^0-9a-f]*'),
+  codec           TEXT NOT NULL CHECK (length(codec) > 0),
+  size_bytes      INTEGER NOT NULL CHECK (size_bytes > 0),
+  file_hash       BLOB NOT NULL CHECK (length(file_hash) = 32),
+  sampled_hash    BLOB NOT NULL CHECK (length(sampled_hash) = 32),
+  created_at_ms   INTEGER NOT NULL,
+  last_used_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX transcode_lru ON transcode_entry (last_used_at_ms, id);
+
+CREATE TABLE sync_plan (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_pid        BLOB NOT NULL UNIQUE CHECK (length(target_pid) = 16),   -- public ID of the library's sync_target
+  inputs_hash       BLOB NOT NULL CHECK (length(inputs_hash) = 32),         -- what it was worked out from, to tell whether it still holds
+  library_revision  INTEGER NOT NULL,
+  basis             TEXT NOT NULL CHECK (basis IN ('live', 'last_seen')),   -- from an inventory of this session, or the last one taken
+  fits              INTEGER NOT NULL CHECK (fits IN (0, 1)),
+  summary_json      TEXT NOT NULL CHECK (json_valid(summary_json)),
+  made_at_ms        INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE sqlite_sequence(name,seq);
+
+CREATE TABLE sync_target_cache (
+  target_pid      BLOB PRIMARY KEY CHECK (length(target_pid) = 16),
+  room_json       TEXT NOT NULL CHECK (json_valid(room_json)),
+  wanted_json     TEXT NOT NULL CHECK (json_valid(wanted_json)),
+  updated_at_ms   INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE sync_plan_action (
+  id               INTEGER PRIMARY KEY,
+  plan_id          INTEGER NOT NULL REFERENCES sync_plan(id) ON DELETE CASCADE,
+  action_pid       BLOB NOT NULL CHECK (length(action_pid) = 16),
+  ordinal          INTEGER NOT NULL CHECK (ordinal >= 0),
+  kind             TEXT NOT NULL CHECK (length(kind) > 0),
+  reason           TEXT NOT NULL CHECK (length(reason) > 0),
+  rule_pid         BLOB CHECK (length(rule_pid) = 16),                      -- the sync rule that claimed it
+  appearance_pid   BLOB CHECK (length(appearance_pid) = 16),
+  album_pid        BLOB CHECK (length(album_pid) = 16),                     -- what it is grouped under
+  object_key       TEXT,                                                    -- its identity for the device's transport
+  projection_key   BLOB CHECK (length(projection_key) = 32),
+  bytes            INTEGER NOT NULL CHECK (bytes >= 0),
+  exact            INTEGER NOT NULL CHECK (exact IN (0, 1)),                -- whether the bytes are known or an estimate
+  detail_json      TEXT NOT NULL CHECK (json_valid(detail_json)),           -- what its row shows
+  UNIQUE (plan_id, ordinal),
+  UNIQUE (plan_id, action_pid)
+) STRICT;
+
+CREATE INDEX sync_plan_action_kind ON sync_plan_action (plan_id, kind, ordinal);
+
+CREATE TABLE sync_choice (
+  target_pid      BLOB NOT NULL CHECK (length(target_pid) = 16),
+  action_pid      BLOB NOT NULL CHECK (length(action_pid) = 16),
+  sync_object_id  INTEGER NOT NULL,
+  signature       TEXT NOT NULL,
+  choice          TEXT NOT NULL CHECK (choice IN ('keep_library', 'keep_device', 'skip')),
+  updated_at_ms   INTEGER NOT NULL,
+  PRIMARY KEY (target_pid, action_pid)
+) STRICT;
+
+CREATE TABLE sync_eject (
+  target_pid     BLOB PRIMARY KEY CHECK (length(target_pid) = 16),
+  ejected_at_ms  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE sync_eject_open (
+  command_id  BLOB NOT NULL CHECK (length(command_id) = 16),
+  target_pid  BLOB NOT NULL CHECK (length(target_pid) = 16),
+  PRIMARY KEY (command_id, target_pid)
+) STRICT;
+
+CREATE INDEX sync_eject_open_target ON sync_eject_open (target_pid);
+
+CREATE TABLE sync_root (
+  id             INTEGER PRIMARY KEY,
+  root_pid       BLOB NOT NULL UNIQUE CHECK (length(root_pid) = 16),
+  path           TEXT NOT NULL UNIQUE CHECK (length(path) > 0),   -- absolute
+  created_at_ms  INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL
+) STRICT;

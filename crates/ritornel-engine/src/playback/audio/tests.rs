@@ -542,6 +542,7 @@ fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
             let dsp = Dsp {
                 replay_gain: gain,
                 max_rate_hz: Some(rate),
+                max_bits: None,
             };
             let pcm = Pcm::open(&fixture("rg.flac"), None).unwrap();
             pcm.stream(dsp, &AtomicBool::new(false), &mut |block| {

@@ -174,7 +174,7 @@ pub struct TranscodeConfig {
 impl Default for TranscodeConfig {
     fn default() -> Self {
         use ritornel_engine::transcode::{
-            Mp3, Profile, Target, TranscodeCache, TranscodePool, Vbr,
+            Dsp, Mp3, Profile, Target, TranscodeCache, TranscodePool, Vbr,
         };
         let opus = |bitrate_kbps| Target::Opus {
             bitrate_kbps,
@@ -194,10 +194,21 @@ impl Default for TranscodeConfig {
                 name.to_owned(),
                 Profile {
                     target,
-                    dsp: Default::default(),
+                    dsp: Dsp::default(),
                 },
             )
         })
+        .chain([(
+            "flac-cd".to_owned(),
+            Profile {
+                target: Target::Flac {},
+                dsp: Dsp {
+                    max_rate_hz: Some(44_100),
+                    max_bits: Some(16),
+                    ..Dsp::default()
+                },
+            },
+        )])
         .collect();
         Self {
             workers: TranscodePool::default_workers(),

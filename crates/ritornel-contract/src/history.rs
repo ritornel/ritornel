@@ -106,7 +106,8 @@ pub struct Play {
     /// The play. Its ID is computed, and a client that meets one it does
     /// not know reads again.
     pub play_id: Id,
-    /// When it began. Left out for a play with no date.
+    /// When it was: when it began for a listen or stream, or when it ended
+    /// for a player's log. Left out for a play with no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub at: Option<i64>,
@@ -127,12 +128,13 @@ pub struct Play {
     #[cfg_attr(test, ts(optional))]
     pub utc_offset_minutes: Option<i32>,
     /// Which clock its time rests on: `hub_age` or `server_wall` for a
-    /// listen, `source_utc` for a play another service reported.
+    /// listen, `source_utc` for a play another service reported, `device_wall`
+    /// or `device_offset` for a player's log, or `none` for an undated play.
     pub clock_basis: String,
     /// What it was of.
     pub track: PlayedTrack,
-    /// Audio rendered, over every listen of it. Left out for a play
-    /// another service reported, whose played time is not known.
+    /// Audio rendered, over every listen of it. Left out where played time is
+    /// not known, such as a scrobble or a player's log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub ms_played: Option<u64>,

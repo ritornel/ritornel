@@ -73,7 +73,17 @@ pub struct Audio {
 impl Audio {
     /// Whether the codec loses nothing.
     pub fn lossless(&self) -> bool {
-        self.codec == "flac" || self.codec == "alac" || self.codec.starts_with("pcm_")
+        lossless(&self.codec)
+    }
+}
+
+/// Whether a codec, by our own name for it, loses nothing. Companded PCM
+/// does: it keeps eight bits of each sample, by a curve.
+pub fn lossless(codec: &str) -> bool {
+    match codec {
+        "flac" | "alac" => true,
+        "pcm_alaw" | "pcm_mulaw" => false,
+        other => other.starts_with("pcm_"),
     }
 }
 
@@ -137,4 +147,26 @@ pub struct ReadError {
     pub kind: String,
     /// What the reader said.
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_pcm_loses_nothing_and_companded_pcm_does() {
+        for codec in [
+            "flac",
+            "alac",
+            "pcm_s16le",
+            "pcm_s24be",
+            "pcm_f32le",
+            "pcm_u8",
+        ] {
+            assert!(lossless(codec), "{codec}");
+        }
+        for codec in ["pcm_alaw", "pcm_mulaw", "mp3", "aac", "opus", "vorbis"] {
+            assert!(!lossless(codec), "{codec}");
+        }
+    }
 }

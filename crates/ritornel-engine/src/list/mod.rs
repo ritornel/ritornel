@@ -64,6 +64,7 @@ pub(crate) const REACHED_RELEASE_R: &str = reached_release!("r");
 
 mod discography;
 pub(crate) mod fold;
+mod narrow;
 mod open;
 mod pages;
 mod rows;
@@ -85,6 +86,10 @@ pub struct View {
     pub kind: ListKind,
     /// The order they are in.
     pub sort: SortKey,
+    /// Whether plays decide which rows there are, or their order.
+    pub by_plays: bool,
+    /// Whether ratings decide which rows there are.
+    pub by_ratings: bool,
     /// The library revision the query was resolved at.
     pub revision: i64,
     /// The rows, in order, by their keys in `library.db`.
@@ -95,8 +100,7 @@ pub struct View {
 
 impl View {
     /// Whether its rows show plays: a song's play count and when it was
-    /// last played, which a play taken in changes. No view is sorted or
-    /// filtered by plays.
+    /// last played, which a play taken in changes.
     pub fn shows_plays(&self) -> bool {
         matches!(self.kind, ListKind::Songs)
     }
@@ -182,7 +186,10 @@ impl LibraryStore {
     /// `prefix`, or of the first one after where it would be. `None` for an
     /// order by when or by kind of record, or a view with no rows.
     pub fn list_locate_prefix(&self, resolved: &View, prefix: &str) -> Result<Option<u64>, Error> {
-        if matches!(resolved.sort, SortKey::Added | SortKey::Discography) || resolved.ids.is_empty()
+        if matches!(
+            resolved.sort,
+            SortKey::Added | SortKey::Discography | SortKey::Plays
+        ) || resolved.ids.is_empty()
         {
             return Ok(None);
         }
