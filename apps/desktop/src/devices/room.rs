@@ -112,17 +112,16 @@ pub(crate) fn left_after(detail: &SyncDeviceDetail, free_after: u64) -> (u64, bo
     }
 }
 
-/// What the bar says under it: each stretch that is there, and its size.
-pub(crate) fn legend(
-    room: &SyncDeviceRoom,
-    figures: Option<&SyncDeviceFigures>,
-) -> Vec<(&'static str, String, Rgba)> {
+/// What the bar says under it: each stretch that is drawn on the bar, and its
+/// size, plus any overflow beyond what fits.
+pub(crate) fn legend(room: &SyncDeviceRoom) -> Vec<(&'static str, String, Rgba)> {
+    let (kept, adding) = kept_and_adding(room);
     let mut said = Vec::new();
-    if room.now.managed_bytes > 0 {
-        said.push(("Music", size(room.now.managed_bytes), theme::acc()));
+    if kept > 0 {
+        said.push(("Music", size(kept), theme::acc()));
     }
-    if let Some(figures) = figures.filter(|figures| figures.to_copy_bytes > 0) {
-        said.push(("To copy", size(figures.to_copy_bytes), theme::room_adding()));
+    if adding > 0 {
+        said.push(("Adding", size(adding), theme::room_adding()));
     }
     let left = left_alone(room);
     if left > 0 {
@@ -217,23 +216,21 @@ pub(crate) fn bar(
     };
     let over = room.over_bytes.is_some_and(|over| over > 0);
     let (free, of) = free(detail, room, figures);
-    let keys = legend(room, figures)
-        .into_iter()
-        .map(|(label, said, color)| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .child(div().size(px(8.)).rounded(px(2.)).bg(color))
-                .child(label)
-                .child(
-                    div()
-                        .font_weight(FontWeight(600.))
-                        .text_color(theme::ink())
-                        .child(said),
-                )
-        });
+    let keys = legend(room).into_iter().map(|(label, said, color)| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .child(div().size(px(8.)).rounded(px(2.)).bg(color))
+            .child(label)
+            .child(
+                div()
+                    .font_weight(FontWeight(600.))
+                    .text_color(theme::ink())
+                    .child(said),
+            )
+    });
     div()
         .debug_selector(|| "room".into())
         .child(
@@ -432,9 +429,20 @@ mod tests {
         let bar = stretches(&over);
         assert!(bar.kept + bar.adding + bar.left <= 1.0001, "{bar:?}");
         assert!(
-            legend(&over, None)
+            legend(&over)
                 .iter()
                 .any(|(label, said, _)| *label == "Doesn’t fit" && said == "800 bytes")
+        );
+        // The legend matches the bar's stretches rather than showing a phantom
+        // adding swatch when a sync only shrinks or replaces in place.
+        let shrink = room(space(400, 0, 600), Some(space(250, 0, 750)));
+        let shrink_legend = legend(&shrink);
+        assert_eq!(shrink_legend.len(), 1);
+        assert_eq!(
+            shrink_legend
+                .first()
+                .map(|(label, said, _)| (*label, said.as_str())),
+            Some(("Music", "250 bytes"))
         );
     }
 
@@ -445,7 +453,7 @@ mod tests {
         let bar = stretches(&limited);
         assert_eq!((bar.kept, bar.left, bar.line), (0.5, 0., 1.));
         assert!(
-            legend(&limited, None)
+            legend(&limited)
                 .iter()
                 .all(|(label, ..)| *label != "Other files")
         );

@@ -8,9 +8,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
-    Id, SyncDeviceActionError, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceChoice,
-    SyncDeviceConflict, SyncDeviceConflictSide, SyncDeviceCounts, SyncDeviceDetail,
-    SyncDeviceGroupBy, SyncDeviceGroupRow, SyncDeviceMode, SyncDeviceRow, SyncDeviceTrackRow,
+    Id, SyncDeviceActionError, SyncDeviceActionErrorCode, SyncDeviceActionKind,
+    SyncDeviceActionState, SyncDeviceChoice, SyncDeviceConflict, SyncDeviceConflictSide,
+    SyncDeviceCounts, SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceGroupRow, SyncDeviceMode,
+    SyncDeviceRow, SyncDeviceTrackRow,
 };
 
 use super::model::{Devices, Open, Rows, Shown, Whose};
@@ -63,6 +64,12 @@ const KINDS: [SyncDeviceActionKind; 5] = [
 pub(super) fn retags(counts: &SyncDeviceCounts) -> (u64, u64) {
     let (tags, cover) = (&counts.replace.tags, &counts.replace.cover);
     (tags.tracks + cover.tracks, tags.bytes + cover.bytes)
+}
+
+/// Whether a plan has changes and every single one is a tag or cover retag.
+pub(super) fn only_retags(counts: &SyncDeviceCounts) -> bool {
+    let total = all(counts);
+    total > 0 && total.saturating_sub(retags(counts).0) == 0
 }
 
 /// The filters there are, with how many each lists. All and one that is
@@ -242,27 +249,9 @@ impl DevicesPage {
                 })
                 .child(div().text_color(theme::dim()).child(words::size(bytes)))
         });
-        // How long the copy would take, beside what the tile says of it.
-        let time = detail
-            .plan
-            .as_ref()
-            .filter(|_| !running)
-            .map(|plan| {
-                if open.skips_retags() {
-                    plan.figures_skipping_retags
-                } else {
-                    plan.figures
-                }
-            })
-            .and_then(|figures| words::copy_time(&figures))
-            .map(|time| {
-                label(crate::settings::words::capital(&format!("{time} to copy")))
-                    .debug_selector(|| "changes-time".into())
-                    .mr(px(8.))
-            });
         let rows = open.rows.as_ref();
         let none = rows.is_none_or(|rows| rows.rows.is_empty());
-        if !none || chips.is_some() || skip.is_some() || time.is_some() {
+        if !none || chips.is_some() || skip.is_some() {
             // One kind of change is counted, with nothing to choose between.
             let count = chips.is_none().then(|| {
                 let left = if running { " left" } else { "" };
@@ -275,7 +264,6 @@ impl DevicesPage {
                     .children(chips)
                     .children(count)
                     .child(div().flex_1())
-                    .children(time)
                     .children(skip)
                     .children(groups.filter(|_| !none)),
             );
@@ -295,11 +283,11 @@ impl DevicesPage {
             return view;
         };
         if rows.rows.is_empty() {
-            let sources = model.sources().is_empty();
+            let empty_rules = model.rules().is_empty();
             return view.child(
                 rows::line(match open.shown {
                     Shown::All if running => "All changes are done.",
-                    Shown::All if sources => "No changes. Add a rule to choose music.",
+                    Shown::All if empty_rules => "No changes. Add a rule to choose music.",
                     Shown::All => "No changes.",
                     _ => "None.",
                 })
@@ -415,7 +403,7 @@ impl DevicesPage {
     ) -> AnyElement {
         let by = open.grouped();
         let title = match by {
-            SyncDeviceGroupBy::Source => source_of(open, detail, &group.group_id),
+            SyncDeviceGroupBy::Rule => rule_of(open, detail, &group.group_id),
             _ => group.title.clone(),
         }
         .unwrap_or_else(|| no_group(by).to_owned());
@@ -492,7 +480,7 @@ impl DevicesPage {
         let mut whole = div().flex().flex_col().child(row.draw());
         // Why it was not done, in full, under it.
         if let Some(error) = &track.error {
-            let why = words::error(&error.code);
+            let why = words::error(error.code);
             let status = words::action_status(track.state);
             whole = whole.child(
                 rows::under()
@@ -527,12 +515,40 @@ impl DevicesPage {
     }
 }
 
+/// The wire name of an action error code, to detect details that merely repeat
+/// the code without allocating per draw.
+fn error_code_id(code: SyncDeviceActionErrorCode) -> &'static str {
+    use SyncDeviceActionErrorCode as Code;
+    match code {
+        Code::Undecided => "undecided",
+        Code::Blocked => "blocked",
+        Code::SkipRetags => "skip_retags",
+        Code::NoSpace => "no_space",
+        Code::PathTaken => "path_taken",
+        Code::ChangedOnDevice => "changed_on_device",
+        Code::MasterGone => "master_gone",
+        Code::MasterUnavailable => "master_unavailable",
+        Code::NoEncoder => "no_encoder",
+        Code::CoverUnavailable => "cover_unavailable",
+        Code::PrepareFailed => "prepare_failed",
+        Code::WriteFailed => "write_failed",
+        Code::DigestMismatch => "digest_mismatch",
+        Code::Stopped => "stopped",
+        Code::CutOff => "cut_off",
+        Code::NotAuthorised => "not_authorised",
+        Code::NoTrack => "no_track",
+        Code::EpochEnded => "epoch_ended",
+    }
+}
+
 /// What the server said of why an action was not done, where that says more
-/// than its word does. Of a file that changed on the device it is the file's
+/// than its code does. Of a file that changed on the device it is the file's
 /// signature, which says nothing to a person.
 pub(super) fn error_detail(error: &SyncDeviceActionError) -> Option<&str> {
     let detail = error.detail.trim();
-    let said = !detail.is_empty() && detail != error.code && error.code != "changed_on_device";
+    let said = !detail.is_empty()
+        && detail != error_code_id(error.code)
+        && error.code != SyncDeviceActionErrorCode::ChangedOnDevice;
     said.then_some(detail)
 }
 
@@ -541,7 +557,7 @@ pub(super) const GROUPS: [SyncDeviceGroupBy; 4] = [
     SyncDeviceGroupBy::Album,
     SyncDeviceGroupBy::Artist,
     SyncDeviceGroupBy::Track,
-    SyncDeviceGroupBy::Source,
+    SyncDeviceGroupBy::Rule,
 ];
 
 /// The pop-up that says what a list is grouped by.
@@ -558,7 +574,7 @@ pub(super) fn group_noun(by: SyncDeviceGroupBy) -> &'static str {
     match by {
         SyncDeviceGroupBy::Album => "album",
         SyncDeviceGroupBy::Artist => "artist",
-        SyncDeviceGroupBy::Source => "rule",
+        SyncDeviceGroupBy::Rule => "rule",
         SyncDeviceGroupBy::Track => "track",
     }
 }
@@ -623,14 +639,14 @@ fn stated(state: SyncDeviceActionState, words: String) -> Div {
     said(words::action_status(state).into(), words).debug_selector(|| "row-state".into())
 }
 
-/// The source a group of rows is of. Its ID ends in the source's.
-pub(super) fn source_of(open: &Open, detail: &SyncDeviceDetail, group: &str) -> Option<String> {
-    let source = detail
-        .sources
+/// The rule a group of rows is of. Its ID ends in the rule's.
+pub(super) fn rule_of(open: &Open, detail: &SyncDeviceDetail, group: &str) -> Option<String> {
+    let rule = detail
+        .rules
         .iter()
-        .find(|source| group.ends_with(&source.spec.source_id.to_string()))?;
-    let name = open.names.get(&source.spec.source_id).map(String::as_str);
-    Some(words::source(&source.spec, name))
+        .find(|rule| group.ends_with(&rule.spec.rule_id.to_string()))?;
+    let name = open.names.get(&rule.spec.rule_id).map(String::as_str);
+    Some(words::rule(&rule.spec, name))
 }
 
 /// Anything the device said of itself that is worth knowing.
@@ -639,7 +655,8 @@ pub(super) fn notes(detail: &SyncDeviceDetail) -> Vec<String> {
         .probe
         .iter()
         .flat_map(|probe| &probe.notes)
-        .filter_map(|note| words::note(note))
+        .copied()
+        .map(words::note)
         .map(str::to_owned)
         .collect();
     let large = detail

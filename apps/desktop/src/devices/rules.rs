@@ -14,8 +14,8 @@ use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, RecordType, SearchParams,
     SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer,
-    SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLossless, SyncDeviceOnLibraryChange, SyncDevicePlan,
-    SyncDeviceRole, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan, SyncDeviceRole, SyncDeviceRule,
+    SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use super::model::{Devices, Open, View};
@@ -32,7 +32,9 @@ const SETTLE: Duration = Duration::from_millis(80);
 /// How many of each kind are found.
 const EACH: u32 = 4;
 
+const MB: u64 = 1_000_000;
 const GB: u64 = 1_000_000_000;
+const TB: u64 = 1_000_000_000_000;
 
 /// What was found of what is typed, to be added.
 #[derive(Default)]
@@ -52,12 +54,20 @@ struct Hit {
     is: Predicate,
 }
 
-/// A size in gigabytes, as it is typed.
-pub(super) fn gigabytes(text: &str) -> Option<u64> {
+/// A size as typed: accepts `MB`, `GB`, `TB`, or a bare number in gigabytes.
+pub(super) fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim().to_lowercase();
-    let text = text.strip_suffix("gb").unwrap_or(&text).trim();
-    let value: f64 = text.replace(',', ".").parse().ok()?;
-    let bytes = value * GB as f64;
+    let (number, unit) = if let Some(rest) = text.strip_suffix("tb") {
+        (rest.trim(), TB as f64)
+    } else if let Some(rest) = text.strip_suffix("gb") {
+        (rest.trim(), GB as f64)
+    } else if let Some(rest) = text.strip_suffix("mb") {
+        (rest.trim(), MB as f64)
+    } else {
+        (text.as_str(), GB as f64)
+    };
+    let value: f64 = number.replace(',', ".").parse().ok()?;
+    let bytes = value * unit;
     (1. ..1e15).contains(&bytes).then_some(bytes as u64)
 }
 
@@ -135,8 +145,8 @@ fn rules() -> Vec<(Option<&'static str>, Vec<Rule>)> {
             Some("Rated"),
             vec![
                 rated("★★★★★", 100),
-                rated("★★★★ or higher", 80),
-                rated("★★★ or higher", 60),
+                rated("★★★★ or Higher", 80),
+                rated("★★★ or Higher", 60),
             ],
         ),
         (
@@ -176,15 +186,15 @@ fn rules() -> Vec<(Option<&'static str>, Vec<Rule>)> {
     ]
 }
 
-/// A new source, at the end of those of its role.
+/// A new rule, at the end of those of its role.
 fn spec(
     role: SyncDeviceRole,
     list: ListKind,
     query: Query,
     limit: Option<u32>,
-) -> Option<SyncDeviceSourceSpec> {
-    Some(SyncDeviceSourceSpec {
-        source_id: idempotency_key().ok()?,
+) -> Option<SyncDeviceRuleSpec> {
+    Some(SyncDeviceRuleSpec {
+        rule_id: idempotency_key().ok()?,
         role,
         list,
         query,
@@ -196,34 +206,28 @@ fn spec(
     })
 }
 
-/// Moves a source up or down among those of its role.
-pub(super) fn moved(sources: &mut [SyncDeviceSourceSpec], id: Id, up: bool) {
-    let Some(at) = sources.iter().position(|one| one.source_id == id) else {
+/// Moves a rule up or down among those of its role.
+pub(super) fn moved(rules: &mut [SyncDeviceRuleSpec], id: Id, up: bool) {
+    let Some(at) = rules.iter().position(|one| one.rule_id == id) else {
         return;
     };
-    let Some(role) = sources.get(at).map(|one| one.role) else {
+    let Some(role) = rules.get(at).map(|one| one.role) else {
         return;
     };
-    let same = |one: &SyncDeviceSourceSpec| one.role == role;
+    let same = |one: &SyncDeviceRuleSpec| one.role == role;
     let other = if up {
-        sources
+        rules
             .get(..at)
             .and_then(|before| before.iter().rposition(same))
     } else {
-        sources
+        rules
             .get(at + 1..)
             .and_then(|after| after.iter().position(same))
             .map(|by| at + 1 + by)
     };
     if let Some(other) = other {
-        sources.swap(at, other);
+        rules.swap(at, other);
     }
-}
-
-/// Whether two formats make the same files. What is done above a CD's
-/// quality is part of sending lossless music as it is, and of nothing else.
-fn same_format(a: &SyncDeviceFormat, b: &SyncDeviceFormat) -> bool {
-    a.lossless == b.lossless && (a.lossless != SyncDeviceLossless::AsIs || a.hi_res == b.hi_res)
 }
 
 fn offer_label(name: impl std::fmt::Display, offer: &SyncDeviceFormatOffer) -> String {
@@ -251,26 +255,8 @@ pub(super) fn offered(
         .iter()
         .map(|offer| {
             let text = offer_label(words::format(&offer.format), offer);
-            let checked = now.is_some_and(|now| same_format(now, &offer.format));
+            let checked = now == Some(&offer.format);
             (text, offer.fits || !any, checked)
-        })
-        .collect()
-}
-
-/// The lossless choices for music above CD quality, from the server's format
-/// offers: only what the hub can make, with the same fit check as `offered`.
-pub(super) fn offered_hi_res(
-    offers: &[SyncDeviceFormatOffer],
-    now: Option<&SyncDeviceFormat>,
-) -> Vec<(SyncDeviceFormat, String, bool, bool)> {
-    let any = offers.iter().any(|offer| offer.fits);
-    offers
-        .iter()
-        .filter(|offer| offer.format.lossless == SyncDeviceLossless::AsIs)
-        .map(|offer| {
-            let text = offer_label(hi_res_words(offer.format.hi_res), offer);
-            let checked = now.is_some_and(|now| same_format(now, &offer.format));
-            (offer.format, text, offer.fits || !any, checked)
         })
         .collect()
 }
@@ -286,16 +272,16 @@ impl DevicesPage {
     ) -> Div {
         let may_change = model.may_change();
         let mut view = div().flex().flex_col();
-        let sources = model.sources();
+        let all_rules = model.rules();
         let of = |role| {
-            sources
+            all_rules
                 .iter()
                 .filter(move |(spec, _)| spec.role == role)
                 .collect::<Vec<_>>()
         };
-        let rules = of(SyncDeviceRole::Rule);
+        let in_order = of(SyncDeviceRole::InOrder);
         let always = of(SyncDeviceRole::Always);
-        let said = if !rules.is_empty() {
+        let said = if !in_order.is_empty() {
             "In order, until the device is full"
         } else if !always.is_empty() {
             "No rules. Only what is always included goes on."
@@ -307,20 +293,20 @@ impl DevicesPage {
                 .child(label(said).debug_selector(|| "rules-said".into()))
                 .child(div().flex_1())
                 .child(self.add_button(
-                    SyncDeviceRole::Rule,
+                    SyncDeviceRole::InOrder,
                     "Add",
                     Role::Secondary,
                     may_change,
                     cx,
                 )),
         );
-        view = view.children(self.finder(SyncDeviceRole::Rule, width, cx));
-        for (at, (spec, read)) in rules.iter().enumerate() {
-            view = view.child(self.source_row(
+        view = view.children(self.finder(SyncDeviceRole::InOrder, width, cx));
+        for (at, (spec, read)) in in_order.iter().enumerate() {
+            view = view.child(self.rule_row(
                 open,
                 spec,
                 *read,
-                Some((at, rules.len())),
+                Some((at, in_order.len())),
                 may_change,
                 cx,
             ));
@@ -333,7 +319,7 @@ impl DevicesPage {
                 "Always include",
                 "first, whatever else fits",
             ),
-            (SyncDeviceRole::LeaveOut, "Exclude", "never on it"),
+            (SyncDeviceRole::Exclude, "Exclude", "never on it"),
         ] {
             let rows = of(role);
             let typing = self.finder(role, width, cx);
@@ -360,10 +346,10 @@ impl DevicesPage {
             );
             view = view.children(typing);
             for (spec, read) in rows {
-                view = view.child(self.source_row(open, spec, *read, None, may_change, cx));
+                view = view.child(self.rule_row(open, spec, *read, None, may_change, cx));
             }
         }
-        if !empty.is_empty() && !sources.is_empty() {
+        if !empty.is_empty() && !all_rules.is_empty() {
             view = view.child(
                 div()
                     .mt(px(8.))
@@ -373,7 +359,7 @@ impl DevicesPage {
                     .children(empty),
             );
         }
-        if let Some(plan) = detail.plan.as_ref().filter(|_| !sources.is_empty()) {
+        if let Some(plan) = detail.plan.as_ref().filter(|_| !all_rules.is_empty()) {
             // What the rules now come to is listed on Changes, one click
             // from here. While a sync runs it is the run's to say.
             let changes = super::changes::all(&plan.counts);
@@ -391,7 +377,7 @@ impl DevicesPage {
         view.child(self.form(model, open, detail, may_change, cx))
     }
 
-    /// The button that adds a source of a role, from a menu.
+    /// The button that adds a rule of a role, from a menu.
     fn add_button(
         &self,
         role: SyncDeviceRole,
@@ -401,22 +387,22 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> Button {
         let id = match role {
-            SyncDeviceRole::Rule => "add-rule",
+            SyncDeviceRole::InOrder => "add-rule",
             SyncDeviceRole::Always => "add-always",
-            SyncDeviceRole::LeaveOut => "add-leave-out",
+            SyncDeviceRole::Exclude => "add-exclude",
         };
         Button::new(id, text, look)
             .icon("plus")
             .compact()
             .disabled(!may_change)
             .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
-                let entries = page.source_entries(role, cx);
+                let entries = page.rule_entries(role, cx);
                 crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
             }))
     }
 
-    /// What can be added as a source: something found by its name, or a rule.
-    pub(super) fn source_entries(
+    /// What can be added as a rule: something found by its name, or a built-in rule.
+    pub(super) fn rule_entries(
         &self,
         role: SyncDeviceRole,
         cx: &Context<Self>,
@@ -446,8 +432,8 @@ impl DevicesPage {
                 })
                 .collect::<Vec<_>>();
             match group {
-                // Everything is never left out.
-                None if role == SyncDeviceRole::LeaveOut => {}
+                // Everything is never excluded.
+                None if role == SyncDeviceRole::Exclude => {}
                 None => entries.extend(items),
                 Some(text) => entries.push(Some(Entry::Sub {
                     text: text.to_owned(),
@@ -458,18 +444,18 @@ impl DevicesPage {
         entries
     }
 
-    /// One source: its place, what it is, what it comes to, and what can be
+    /// One rule: its place, what it is, what it comes to, and what can be
     /// done with it.
-    fn source_row(
+    fn rule_row(
         &self,
         open: &Open,
-        spec: &SyncDeviceSourceSpec,
-        read: Option<&SyncDeviceSource>,
+        spec: &SyncDeviceRuleSpec,
+        read: Option<&SyncDeviceRule>,
         place: Option<(usize, usize)>,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let id = spec.source_id;
+        let id = spec.rule_id;
         let name = open.names.get(&id).map(String::as_str);
         let amount = read.map(|read| words::amount(&read.amount, spec.unit));
         let bytes = read
@@ -478,7 +464,7 @@ impl DevicesPage {
         let cut = read
             .map(|read| read.cut)
             .filter(|cut| cut.tracks > 0)
-            .map(|cut| format!("{} don’t fit", words::amount(&cut, spec.unit)));
+            .map(|cut| words::doesnt_fit(&cut, spec.unit));
         let step = |up: bool| {
             let (name, can) = match place {
                 // One rule alone has no order to change.
@@ -491,7 +477,7 @@ impl DevicesPage {
                     .enabled(may_change && can)
                     .on_click(cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
-                            devices.set_sources(cx, |sources| moved(sources, id, up));
+                            devices.set_rules(cx, |rules| moved(rules, id, up));
                         });
                     })),
             )
@@ -501,15 +487,9 @@ impl DevicesPage {
             .enabled(may_change)
             .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
                 let entries = page.row_entries(&kept);
-                crate::menu::popup(
-                    format!("source-{id}"),
-                    entries,
-                    event.position(),
-                    window,
-                    cx,
-                );
+                crate::menu::popup(format!("rule-{id}"), entries, event.position(), window, cx);
             }));
-        let row = Row::new(words::source(spec, name))
+        let row = Row::new(words::rule(spec, name))
             .sub(amount)
             .in_pill_column(div().flex().children(step(true)).children(step(false)))
             .size(bytes.unwrap_or_default())
@@ -534,18 +514,18 @@ impl DevicesPage {
             None => row,
         }
         .draw()
-        .debug_selector(|| "source-row".into())
+        .debug_selector(|| "rule-row".into())
     }
 
-    /// What a source's dots offer.
-    pub(super) fn row_entries(&self, spec: &SyncDeviceSourceSpec) -> Vec<Option<Entry>> {
-        let id = spec.source_id;
-        let change = |text: String, checked: bool, to: fn(&mut SyncDeviceSourceSpec)| {
+    /// What a rule's dots offer.
+    pub(super) fn row_entries(&self, spec: &SyncDeviceRuleSpec) -> Vec<Option<Entry>> {
+        let id = spec.rule_id;
+        let change = |text: String, checked: bool, to: fn(&mut SyncDeviceRuleSpec)| {
             let devices = self.devices.clone();
             choice(text, checked, move |_, cx| {
                 devices.update(cx, |devices, cx| {
-                    devices.set_sources(cx, |sources| {
-                        if let Some(one) = sources.iter_mut().find(|one| one.source_id == id) {
+                    devices.set_rules(cx, |rules| {
+                        if let Some(one) = rules.iter_mut().find(|one| one.rule_id == id) {
                             to(one);
                         }
                     });
@@ -560,8 +540,8 @@ impl DevicesPage {
             );
             choice(text, spec.limit == limit, move |_, cx| {
                 devices.update(cx, |devices, cx| {
-                    devices.set_sources(cx, |sources| {
-                        if let Some(one) = sources.iter_mut().find(|one| one.source_id == id) {
+                    devices.set_rules(cx, |rules| {
+                        if let Some(one) = rules.iter_mut().find(|one| one.rule_id == id) {
                             one.limit = limit;
                         }
                     });
@@ -581,8 +561,12 @@ impl DevicesPage {
         if !limits.contains(&spec.limit) {
             limits.push(spec.limit);
         }
-        vec![
-            Some(Entry::Sub {
+        let mut entries = Vec::new();
+        // Exclude rules omit Take (whole albums vs tracks), while keeping
+        // Limit so limited rules (such as Most Played → 50 Albums) stay
+        // bounded and editable when moved to Exclude.
+        if spec.role != SyncDeviceRole::Exclude {
+            entries.push(Some(Entry::Sub {
                 text: "Take".to_owned(),
                 items: vec![
                     change(
@@ -596,16 +580,18 @@ impl DevicesPage {
                         |one| one.unit = SyncDeviceUnit::Tracks,
                     ),
                 ],
-            }),
-            Some(Entry::Sub {
-                text: "Limit".to_owned(),
-                items: limits.into_iter().map(limit).collect(),
-            }),
-            Some(Entry::Separator),
+            }));
+        }
+        entries.push(Some(Entry::Sub {
+            text: "Limit".to_owned(),
+            items: limits.into_iter().map(limit).collect(),
+        }));
+        entries.push(Some(Entry::Separator));
+        entries.extend([
             change(
                 "Include in Order".to_owned(),
-                spec.role == SyncDeviceRole::Rule,
-                |one| one.role = SyncDeviceRole::Rule,
+                spec.role == SyncDeviceRole::InOrder,
+                |one| one.role = SyncDeviceRole::InOrder,
             ),
             change(
                 "Always Include".to_owned(),
@@ -614,21 +600,22 @@ impl DevicesPage {
             ),
             change(
                 "Exclude".to_owned(),
-                spec.role == SyncDeviceRole::LeaveOut,
-                |one| one.role = SyncDeviceRole::LeaveOut,
+                spec.role == SyncDeviceRole::Exclude,
+                |one| one.role = SyncDeviceRole::Exclude,
             ),
             Some(Entry::Separator),
             choice("Remove", false, {
                 let devices = self.devices.clone();
                 move |_, cx| {
                     devices.update(cx, |devices, cx| {
-                        devices.set_sources(cx, |sources| {
-                            sources.retain(|one| one.source_id != id);
+                        devices.set_rules(cx, |rules| {
+                            rules.retain(|one| one.rule_id != id);
                         });
                     });
                 }
             }),
-        ]
+        ]);
+        entries
     }
 
     // ------------------------------------------------------------- finding
@@ -693,7 +680,7 @@ impl DevicesPage {
         let spec = spec(role, hit.list, query(Some(hit.is.clone()), None), None);
         self.devices.update(cx, |devices, cx| {
             if let Some(spec) = &spec {
-                devices.named(spec.source_id, hit.name.clone());
+                devices.named(spec.rule_id, hit.name.clone());
             }
             add(devices, spec, cx);
         });
@@ -793,7 +780,6 @@ impl DevicesPage {
             return div();
         };
         let format = settings.format;
-        let as_is = format.lossless == SyncDeviceLossless::AsIs;
         let (cover, reserve, limit, full, id3v1, purpose, on_change) = (
             settings.cover_px,
             settings.reserve_bytes,
@@ -829,17 +815,6 @@ impl DevicesPage {
             }),
         )
         .debug_selector(|| "device-format".into());
-        let hi_res = controls::pop_up(
-            "device-hi-res",
-            hi_res_words(format.hi_res),
-            178.,
-            cx.listener(move |page, event: &ClickEvent, window, cx| {
-                if !may_change || !as_is {
-                    return;
-                }
-                page.open_hi_res(event.position(), window, cx);
-            }),
-        );
         let mut sizes: Vec<Option<u32>> = vec![None];
         sizes.extend(detail.capabilities.cover_sizes.iter().copied().map(Some));
         if !sizes.contains(&cover) {
@@ -975,22 +950,29 @@ impl DevicesPage {
                     if !may_change {
                         return;
                     }
-                    let entries = PURPOSES
-                        .map(|(one, _)| {
-                            let devices = page.devices.clone();
-                            choice(words::purpose(one), purpose == Some(one), move |_, cx| {
-                                devices.update(cx, |devices, cx| {
-                                    // It brings a format and a cover size,
-                                    // which are then read.
-                                    devices.set(
-                                        cx,
-                                        |settings| settings.folder_purpose = Some(one),
-                                        |params| params.folder_purpose = Some(one),
-                                    );
-                                });
-                            })
+                    let mut entries: Vec<Option<Entry>> = vec![
+                        Some(Entry::Action {
+                            text: "Also sets format and album art".to_owned(),
+                            enabled: false,
+                            checked: false,
+                            run: Box::new(|_, _| {}),
+                        }),
+                        Some(Entry::Separator),
+                    ];
+                    entries.extend(PURPOSES.map(|(one, _)| {
+                        let devices = page.devices.clone();
+                        choice(words::purpose(one), purpose == Some(one), move |_, cx| {
+                            devices.update(cx, |devices, cx| {
+                                // It brings a format and a cover size,
+                                // which are then read.
+                                devices.set(
+                                    cx,
+                                    |settings| settings.folder_purpose = Some(one),
+                                    |params| params.folder_purpose = Some(one),
+                                );
+                            });
                         })
-                        .into();
+                    }));
                     crate::menu::popup(
                         "device-purpose".to_owned(),
                         entries,
@@ -1048,10 +1030,6 @@ impl DevicesPage {
                         made_for.map(|made_for| field("Made for", faded(made_for, may_change))),
                     )
                     .child(field("Format", faded(formats, may_change)))
-                    .child(field(
-                        "Above CD quality",
-                        faded(hi_res, may_change && as_is),
-                    ))
                     .child(field("Album art", faded(covers, may_change)))
                     .children(
                         id3.map(|toggle| div().h(px(30.)).flex().items_center().child(toggle)),
@@ -1172,57 +1150,28 @@ impl DevicesPage {
             });
         });
     }
-
-    /// Opens the menu of lossless choices above CD quality, using the same
-    /// server format offers and fit check as the format menu.
-    pub(super) fn open_hi_res(&self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let handle = window.window_handle();
-        let devices = self.devices.clone();
-        self.devices.update(cx, |model, cx| {
-            model.with_formats(cx, move |offers, cx| {
-                let now = devices.read_with(cx, |model, _| {
-                    model.settings().map(|settings| settings.format)
-                });
-                let entries: Vec<Option<Entry>> = offered_hi_res(&offers, now.as_ref())
-                    .into_iter()
-                    .map(|(format, text, enabled, checked)| {
-                        let devices = devices.clone();
-                        Some(Entry::Action {
-                            text,
-                            enabled,
-                            checked,
-                            run: Box::new(move |_, cx| {
-                                devices.update(cx, |devices, cx| set_format(devices, format, cx));
-                            }),
-                        })
-                    })
-                    .collect();
-                if entries.is_empty() {
-                    return;
-                }
-                let _ = handle.update(cx, |_, window, cx| {
-                    crate::menu::popup("device-hi-res".to_owned(), entries, at, window, cx);
-                });
-            });
-        });
-    }
 }
 
-/// How wide a source's dots are, at its row's end.
+/// How wide a rule's dots are, at its row's end.
 const DOTS: f32 = 28.;
 
-/// What all the sources want together, under them: each album and track
+/// What all the rules want together, under them: each album and track
 /// counted once, before anything is cut for room, in line with their sizes.
 /// Beside it, what does not fit, and `review`, the way to what a sync would
 /// now do.
 fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
     let wanted = &plan.wanted;
-    let row = Row::new("Together")
-        .sub(Some(format!(
+    let sub = if wanted.albums > 0 || wanted.tracks == 0 {
+        format!(
             "{} · {}",
             plural(wanted.albums, "album"),
             plural(wanted.tracks, "track")
-        )))
+        )
+    } else {
+        plural(wanted.tracks, "track")
+    };
+    let row = Row::new("Together")
+        .sub(Some(sub))
         .size(words::size(wanted.bytes))
         .end_width(DOTS);
     let cut = (!plan.fits).then(|| {
@@ -1231,8 +1180,8 @@ fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
             .truncate()
             .text_color(theme::need_text())
             .child(format!(
-                "{} don’t fit, {}",
-                plural(plan.cut.albums, "album"),
+                "{}, {}",
+                words::doesnt_fit(&plan.cut, SyncDeviceUnit::Albums),
                 words::size(plan.cut.bytes)
             ))
     });
@@ -1269,17 +1218,10 @@ fn set_format(
     );
 }
 
-fn hi_res_words(hi_res: SyncDeviceHiRes) -> &'static str {
-    match hi_res {
-        SyncDeviceHiRes::AsIs => "As it is",
-        SyncDeviceHiRes::Cd => "16-bit 44.1 kHz",
-    }
-}
-
-/// Adds a source after those of its role.
-fn add(devices: &mut Devices, spec: Option<SyncDeviceSourceSpec>, cx: &mut Context<Devices>) {
+/// Adds a rule after those of its role.
+fn add(devices: &mut Devices, spec: Option<SyncDeviceRuleSpec>, cx: &mut Context<Devices>) {
     if let Some(spec) = spec {
-        devices.set_sources(cx, |sources| sources.push(spec));
+        devices.set_rules(cx, |rules| rules.push(spec));
     }
 }
 

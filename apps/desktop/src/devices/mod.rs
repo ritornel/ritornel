@@ -36,8 +36,8 @@ use gpui::{
 };
 use ritornel_contract::{
     Id, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceActivity,
-    SyncDeviceDetail, SyncDeviceKind, SyncDeviceOnConnect, SyncDeviceProblemReason,
-    SyncDevicePurpose, SyncDeviceRole, SyncDeviceSetup, SyncDeviceUnit,
+    SyncDeviceAttentionCode, SyncDeviceDetail, SyncDeviceKind, SyncDeviceOnConnect,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceSetup, SyncDeviceUnit,
 };
 
 pub(crate) use model::Devices;
@@ -179,7 +179,7 @@ impl DevicesPage {
     pub(crate) fn seen(&mut self, seen: bool, cx: &mut Context<Self>) {
         if !seen {
             self.stop_typing(cx);
-            self.card = None;
+            self.close_card();
         }
         self.devices
             .update(cx, |devices, cx| devices.watch(seen, cx));
@@ -279,7 +279,7 @@ impl DevicesPage {
                 .devices
                 .update(cx, |devices, cx| devices.rename(&text, cx)),
             Typing::Reserve | Typing::Limit => {
-                let Some(bytes) = rules::gigabytes(&text) else {
+                let Some(bytes) = rules::parse_size(&text) else {
                     return;
                 };
                 self.devices.update(cx, |devices, cx| {
@@ -360,25 +360,30 @@ impl DevicesPage {
         .detach();
     }
 
+    /// The folder purposes offered when adding a folder directly.
+    fn folder_purpose_entries(&self, cx: &Context<Self>) -> Vec<Option<Entry>> {
+        let page = cx.entity().downgrade();
+        PURPOSES
+            .iter()
+            .map(|(purpose, text)| {
+                let (page, purpose) = (page.clone(), *purpose);
+                item(text, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.choose_folder(Some(purpose), window, cx);
+                    });
+                })
+            })
+            .collect()
+    }
+
     /// The menu of what can be added. A player is found when it is plugged
     /// in, so it has nothing to choose.
     fn add_entries(&self, cx: &Context<Self>) -> Vec<Option<Entry>> {
         let mut entries = Vec::new();
         if self.devices.read(cx).may_add() {
-            let page = cx.entity().downgrade();
             entries.push(Some(Entry::Sub {
                 text: "Add Folder".to_owned(),
-                items: PURPOSES
-                    .iter()
-                    .map(|(purpose, text)| {
-                        let (page, purpose) = (page.clone(), *purpose);
-                        item(text, move |window, cx| {
-                            let _ = page.update(cx, |page, cx| {
-                                page.choose_folder(Some(purpose), window, cx);
-                            });
-                        })
-                    })
-                    .collect(),
+                items: self.folder_purpose_entries(cx),
             }));
             entries.push(Some(Entry::Separator));
         }
@@ -397,6 +402,7 @@ impl DevicesPage {
         let Some(detail) = devices.open.as_ref().and_then(|open| open.detail.as_ref()) else {
             return self.add_entries(cx);
         };
+        let id = detail.device.device_id;
         let idle = model::may_let_go(detail, devices.doing());
         let change = devices.may_change();
         let alone = devices.list.as_ref().is_some_and(|list| list.len() == 1);
@@ -433,7 +439,8 @@ impl DevicesPage {
                         checked: one == now,
                         run: Box::new(move |_, cx| {
                             devices.update(cx, |devices, cx| {
-                                devices.set(
+                                devices.set_on(
+                                    id,
                                     cx,
                                     |settings| settings.on_connect = Some(one),
                                     |params| params.on_connect = Some(one),
@@ -448,6 +455,37 @@ impl DevicesPage {
                     items,
                 }
             });
+        // The clock a player writes its play log in: rarely changed, tucked
+        // into the device menu so History stays focused on plays.
+        let log_clock = devices
+            .settings()
+            .and_then(|settings| settings.log_clock)
+            .map(|now| {
+                let items = history::LOG_CLOCKS
+                    .map(|one| {
+                        let devices = self.devices.clone();
+                        Some(Entry::Action {
+                            text: words::log_clock(one).to_owned(),
+                            enabled: change,
+                            checked: one == now,
+                            run: Box::new(move |_, cx| {
+                                devices.update(cx, |devices, cx| {
+                                    devices.set_on(
+                                        id,
+                                        cx,
+                                        |settings| settings.log_clock = Some(one),
+                                        |params| params.log_clock = Some(one),
+                                    );
+                                });
+                            }),
+                        })
+                    })
+                    .into();
+                Entry::Sub {
+                    text: "Play Log Clock".to_owned(),
+                    items,
+                }
+            });
         let mut entries = vec![
             act("Rename", change, |page, window, cx| page.rename(window, cx)),
             // There are too many drawings for a menu, and they are told by
@@ -456,6 +494,7 @@ impl DevicesPage {
                 page.toggle_card(Card::Icon, cx)
             }),
             connected,
+            log_clock,
             Some(Entry::Separator),
             act(
                 if ignored { "Stop Ignoring" } else { "Ignore" },
@@ -498,7 +537,7 @@ impl DevicesPage {
 
     fn ask_to_forget(&mut self, cx: &mut Context<Self>) {
         self.forgetting = self.devices.read(cx).open.as_ref().map(|open| open.id);
-        self.card = None;
+        self.close_card();
         cx.notify();
     }
 
@@ -535,11 +574,10 @@ impl DevicesPage {
             let here = chosen == Some(device.device_id);
             column = column.child(self.tab(device, here, clock, cx));
         }
-        column.child(
-            div()
-                .mt(px(8.))
-                .pl(px(6.))
-                .child(icon_button("add-device", "plus").on_click(cx.listener(
+        let may_add = self.devices.read(cx).may_add();
+        column.when(may_add, |column| {
+            column.child(div().mt(px(8.)).pl(px(6.)).child(
+                icon_button("add-device", "plus").on_click(cx.listener(
                     |page, event: &ClickEvent, window, cx| {
                         let entries = page.add_entries(cx);
                         crate::menu::popup(
@@ -550,8 +588,9 @@ impl DevicesPage {
                             cx,
                         );
                     },
-                ))),
-        )
+                )),
+            ))
+        })
     }
 
     /// One device's tab: its drawing, its name and its state. A long name
@@ -633,12 +672,10 @@ impl DevicesPage {
     fn open(&mut self, id: Id, cx: &mut Context<Self>) {
         self.stop_typing(cx);
         self.forgetting = None;
-        self.card = None;
+        self.close_card();
         self.devices
             .update(cx, |devices, cx| devices.choose(id, cx));
     }
-
-    // -------------------------------------------------------------- the page
 
     // -------------------------------------------------------------- the page
 
@@ -646,7 +683,7 @@ impl DevicesPage {
     /// state and when it last synced, with its buttons at the right; then
     /// its room, and the tiles.
     fn header(
-        &self,
+        &mut self,
         open: &Open,
         detail: &SyncDeviceDetail,
         tiles: Vec<tiles::Tile>,
@@ -655,10 +692,10 @@ impl DevicesPage {
     ) -> Div {
         let devices = self.devices.read(cx);
         let device = &detail.device;
-        let state = words::state_read(detail, clock);
+        let state = words::state_read(detail, open.skips_retags(), clock);
         let doing = devices.doing();
         let may_change = devices.may_change();
-        let main = MainButton::of(detail, doing);
+        let main = MainButton::of(detail, doing, open.skips_retags());
         let eject = model::may_eject(detail, doing);
         let gone = away(device, &state);
         let quiet = gone || device.setup == SyncDeviceSetup::Ignored;
@@ -678,7 +715,7 @@ impl DevicesPage {
             "device-main",
             main.label(),
             match main.does {
-                Primary::SetUp | Primary::Sync => Role::Primary,
+                Primary::SetUp | Primary::StartFresh | Primary::Sync => Role::Primary,
                 Primary::Stop | Primary::Use => Role::Secondary,
             },
         )
@@ -708,11 +745,20 @@ impl DevicesPage {
                     cx,
                 );
             }));
-        let card = self
+        let asked = self.asked(open, detail, clock, cx);
+        let card = match self
             .card
             .filter(|(id, _)| *id == open.id)
-            .map(|(_, card)| card);
-        let asked = self.asked(open, detail, clock, cx);
+            .map(|(_, card)| card)
+        {
+            Some(Card::State) if asked.is_empty() => {
+                // Once nothing remains in the state card, dismiss it so Escape
+                // and later state updates do not see a ghost open card.
+                self.close_card();
+                None
+            }
+            other => other,
+        };
         let aside = words::away(device, &state, clock);
         let about = icon_button("device-about", "info")
             .size(24.)
@@ -813,16 +859,25 @@ impl DevicesPage {
                                                     .text_color(theme::dim())
                                                     .child(aside)
                                             }))
-                                            .children((card == Some(Card::State)).then(|| {
-                                                self.card(
-                                                    "state-card",
-                                                    STATE_CARD,
-                                                    div().flex().flex_col().gap(px(14.)).children(
-                                                        asked.into_iter().map(Asked::draw),
-                                                    ),
-                                                    cx,
-                                                )
-                                            }))
+                                            .children(
+                                                (card == Some(Card::State) && !asked.is_empty())
+                                                    .then(|| {
+                                                        self.card(
+                                                            "state-card",
+                                                            STATE_CARD,
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(14.))
+                                                                .children(
+                                                                    asked
+                                                                        .into_iter()
+                                                                        .map(Asked::draw),
+                                                                ),
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
                                             .children((card == Some(Card::Icon)).then(|| {
                                                 self.card(
                                                     "icon-card",
@@ -923,15 +978,23 @@ impl DevicesPage {
             .when(open, |pill| pill.child(bounds_of(opener)))
     }
 
+    /// Puts away whichever header card is open and resets its transient pointer
+    /// and keyboard state.
+    fn close_card(&mut self) {
+        self.card = None;
+        self.opener.set(None);
+        self.pointed = None;
+        self.marked = None;
+    }
+
     /// Opens a card of the header, or puts it away.
     fn toggle_card(&mut self, card: Card, cx: &mut Context<Self>) {
         let Some(id) = self.devices.read(cx).open.as_ref().map(|open| open.id) else {
             return;
         };
-        self.card = (self.card != Some((id, card))).then_some((id, card));
-        self.opener.set(None);
-        self.pointed = None;
-        self.marked = None;
+        let next = (self.card != Some((id, card))).then_some((id, card));
+        self.close_card();
+        self.card = next;
         cx.notify();
     }
 
@@ -947,19 +1010,23 @@ impl DevicesPage {
         Some(drawings::key(&devices.icon(device), device.kind))
     }
 
-    /// Takes a key for the card of drawings while it is open, as a menu
-    /// takes them: the arrows go among the drawings from the one the device
-    /// has, Return and Space choose the one they are on, and Esc puts the
-    /// card away. Returns whether the key was the card's, which is then no
-    /// shortcut of the window's.
+    /// Takes a key for an open header card: Esc closes any open card, and while
+    /// the card of drawings is open arrows move among the drawings and Return or
+    /// Space chooses the marked one. Returns whether the key was consumed so it
+    /// does not trigger a window shortcut.
     pub(crate) fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
-        let Some(now) = self.drawing(cx) else {
-            return false;
-        };
         let mods = keystroke.modifiers;
         if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
             return false;
         }
+        if self.card.is_some() && keystroke.key == "escape" {
+            self.close_card();
+            cx.notify();
+            return true;
+        }
+        let Some(now) = self.drawing(cx) else {
+            return false;
+        };
         let step = match keystroke.key.as_str() {
             "left" => drawings::Step::Left,
             "right" => drawings::Step::Right,
@@ -971,10 +1038,6 @@ impl DevicesPage {
                     Some(marked) => self.choose_drawing(marked, cx),
                     None => self.toggle_card(Card::Icon, cx),
                 }
-                return true;
-            }
-            "escape" => {
-                self.toggle_card(Card::Icon, cx);
                 return true;
             }
             _ => return false,
@@ -989,9 +1052,7 @@ impl DevicesPage {
     /// puts the card away.
     fn choose_drawing(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let chosen = self.drawing(cx).is_some();
-        self.card = None;
-        self.pointed = None;
-        self.marked = None;
+        self.close_card();
         if chosen {
             self.devices
                 .update(cx, |devices, cx| devices.set_icon(Some(key), cx));
@@ -1129,7 +1190,7 @@ impl DevicesPage {
                             .get()
                             .is_some_and(|bounds| bounds.contains(&event.position));
                         if !on_opener {
-                            page.card = None;
+                            page.close_card();
                             cx.notify();
                         }
                     }),
@@ -1169,36 +1230,39 @@ impl DevicesPage {
                 actions: find.into_iter().collect(),
             });
         }
-        let level = detail.device.attention.level;
         for one in &detail.device.attention.reasons {
             // Said above, as a problem of the connection.
-            if one.reason == "root_unbound" && problem.is_some() {
+            if one.reason == SyncDeviceAttentionCode::RootUnbound && problem.is_some() {
                 continue;
             }
-            let (what, then) = words::attention(&one.reason, level);
+            let (what, then) = words::attention(one.reason);
             let then = match one.since_ms {
-                Some(since) if one.reason != "connect" => {
+                Some(since) if one.reason != SyncDeviceAttentionCode::Connect => {
                     format!(
                         "{then} Since {}.",
                         crate::settings::words::when(since, clock)
                     )
                 }
-                _ => then,
+                _ => then.to_owned(),
             };
             let made = Asked {
-                name: format!("attention-{}", one.reason),
-                status: words::reason_status(&one.reason, level),
-                what,
+                name: format!("attention-{}", words::attention_id(one.reason)),
+                status: words::attention_status(one.level),
+                what: what.to_owned(),
                 then,
-                actions: self.way_out(&one.reason, open, cx).into_iter().collect(),
+                actions: self.way_out(one.reason, open, cx).into_iter().collect(),
             };
             asked.push(match self.cut(detail, doing, cx) {
-                Some((what, then, actions)) if one.reason == "does_not_fit" => Asked {
-                    what,
-                    then,
-                    actions,
-                    ..made
-                },
+                Some((what, then, actions))
+                    if one.reason == SyncDeviceAttentionCode::DoesNotFit =>
+                {
+                    Asked {
+                        what,
+                        then,
+                        actions,
+                        ..made
+                    }
+                }
                 _ => made,
             });
         }
@@ -1228,7 +1292,7 @@ impl DevicesPage {
         Button::new(id.into(), "Choose Folder…", Role::Secondary)
             .compact()
             .on_click(cx.listener(|page, _, window, cx| {
-                page.card = None;
+                page.close_card();
                 page.choose_folder(None, window, cx);
             }))
     }
@@ -1257,7 +1321,7 @@ impl DevicesPage {
             what,
             then,
             vec![
-                Button::new("cut-rules", "Change Rules", Role::Secondary)
+                Button::new("cut-rules", "Change rules", Role::Secondary)
                     .compact()
                     .on_click(cx.listener(|page, _, _, cx| page.show(View::Rules, cx))),
                 Button::new("cut-accept", "Sync what fits", Role::Secondary)
@@ -1265,7 +1329,7 @@ impl DevicesPage {
                     .busy(doing == Some(Doing::Starting))
                     .disabled(!may_change || doing.is_some() || !model::may_sync(detail))
                     .on_click(cx.listener(|page, _, _, cx| {
-                        page.card = None;
+                        page.close_card();
                         page.devices
                             .update(cx, |devices, cx| devices.sync(true, cx));
                     })),
@@ -1274,14 +1338,20 @@ impl DevicesPage {
     }
 
     /// The button that does what a reason asks, where one can.
-    fn way_out(&self, reason: &str, open: &Open, cx: &Context<Self>) -> Option<Button> {
+    fn way_out(
+        &self,
+        reason: SyncDeviceAttentionCode,
+        open: &Open,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        use SyncDeviceAttentionCode as Code;
         // Several reasons may have one at once.
-        let id = SharedString::from(format!("way-out-{reason}"));
+        let id = SharedString::from(format!("way-out-{}", words::attention_id(reason)));
         let list = |label: &'static str, shown: Shown, cx: &Context<Self>| {
             Button::new(id.clone(), label, Role::Secondary)
                 .compact()
                 .on_click(cx.listener(move |page, _, _, cx| {
-                    page.card = None;
+                    page.close_card();
                     page.top = 0.;
                     page.devices
                         .update(cx, |devices, cx| devices.filter(shown, cx));
@@ -1293,12 +1363,17 @@ impl DevicesPage {
                 .on_click(cx.listener(move |page, _, _, cx| page.show(view, cx)))
         };
         match reason {
-            "conflict" => Some(list(
+            Code::Conflict => Some(list(
                 "Review",
                 Shown::Kind(SyncDeviceActionKind::Conflict),
                 cx,
             )),
-            "sync_failed_in_part" | "sync_failed" | "sync_cut_off" => {
+            Code::PathsBlocked => Some(list(
+                "Show blocked",
+                Shown::Kind(SyncDeviceActionKind::Blocked),
+                cx,
+            )),
+            Code::SyncFailedInPart | Code::SyncFailed | Code::SyncCutOff => {
                 open.left.filter(|left| left.failed > 0)?;
                 Some(list(
                     "Show failed",
@@ -1306,14 +1381,16 @@ impl DevicesPage {
                     cx,
                 ))
             }
-            "many_changes" | "ask_to_sync" if open.view() != View::Changes => {
+            Code::ManyChanges | Code::AskToSync if open.view() != View::Changes => {
                 Some(show("Show changes", View::Changes, cx))
             }
-            "bad_source" if open.view() != View::Rules => Some(show("Show rules", View::Rules, cx)),
-            "log_too_long" if open.view() != View::History => {
+            Code::BadRule if open.view() != View::Rules => {
+                Some(show("Show rules", View::Rules, cx))
+            }
+            Code::LogTooLong if open.view() != View::History => {
                 Some(show("Show history", View::History, cx))
             }
-            "root_unbound" if self.devices.read(cx).may_add() => Some(self.choose_again(id, cx)),
+            Code::RootUnbound if self.devices.read(cx).may_add() => Some(self.choose_again(id, cx)),
             _ => None,
         }
     }
@@ -1321,7 +1398,7 @@ impl DevicesPage {
     /// Shows a part of the page from its top, as its tile does.
     fn show(&mut self, view: View, cx: &mut Context<Self>) {
         self.stop_typing(cx);
-        self.card = None;
+        self.close_card();
         self.top = 0.;
         self.devices
             .update(cx, |devices, cx| devices.show(view, cx));
@@ -1360,7 +1437,7 @@ impl DevicesPage {
                     "album" => By::Album,
                     "artist" => By::Artist,
                     "track" => By::Track,
-                    "rule" => By::Source,
+                    "rule" => By::Rule,
                     _ => return,
                 };
                 self.top = 0.;
@@ -1383,10 +1460,10 @@ impl DevicesPage {
 
     /// The tiles, side by side and as wide as one another: the page's tabs.
     /// Each takes the pointer as a link does. The one whose part is shown is
-    /// lit, as the title bar's tab is, within an edge of the accent and over
-    /// a bar of it along its foot; the others rest on `fill`, and under the
-    /// pointer take `fill2` and an edge. A part with something waiting to
-    /// be done has an amber dot beside its name, whichever is shown.
+    /// lit, as the title bar's tab is, within an edge of the accent; the others
+    /// rest on `fill`, and under the pointer take `fill2` and an edge. A part
+    /// with something waiting to be done has an amber dot beside its name,
+    /// whichever is shown.
     fn tiles(&self, tiles: Vec<tiles::Tile>, shown: View, cx: &Context<Self>) -> Div {
         div()
             .debug_selector(|| "tiles".into())
@@ -1423,21 +1500,7 @@ impl DevicesPage {
                     .rounded(px(10.))
                     .border_1()
                     .cursor_pointer()
-                    .when(on, |tile| {
-                        tile.bg(theme::lit()).border_color(lit_edge()).child(
-                            div()
-                                .debug_selector(move || format!("tile-{label}-on"))
-                                .absolute()
-                                .bottom_0()
-                                // Clear of the corners, which a clip would
-                                // leave square.
-                                .left(px(12.))
-                                .right(px(12.))
-                                .h(px(TAB_BAR))
-                                .rounded_t(px(TAB_BAR))
-                                .bg(theme::acc()),
-                        )
-                    })
+                    .when(on, |tile| tile.bg(theme::lit()).border_color(lit_edge()))
                     .when(!on, |tile| {
                         tile.bg(theme::fill())
                             .border_color(gpui::transparent_black())
@@ -1452,13 +1515,14 @@ impl DevicesPage {
                             .gap(px(6.))
                             .text_size(px(12.5))
                             .line_height(px(17.))
-                            .when(on, |label| {
-                                label
+                            .when(on, |title| {
+                                title
+                                    .debug_selector(move || format!("tile-{label}-on"))
                                     .text_color(theme::lit_words())
                                     .font_weight(FontWeight(600.))
                             })
-                            .when(!on, |label| {
-                                label.text_color(theme::dim()).font_weight(FontWeight(500.))
+                            .when(!on, |title| {
+                                title.text_color(theme::dim()).font_weight(FontWeight(500.))
                             })
                             .child(label)
                             .children(waits),
@@ -1506,8 +1570,8 @@ impl DevicesPage {
             });
             return (div().children(problem), None);
         };
-        let sources: Vec<_> = model.sources().into_iter().map(|(spec, _)| spec).collect();
-        let tiles = tiles::of(open, detail, settings, &sources, clock);
+        let rules: Vec<_> = model.rules().into_iter().map(|(spec, _)| spec).collect();
+        let tiles = tiles::of(open, detail, settings, &rules, clock);
         let shown = match open.view() {
             View::Changes => self.changes_view(model, open, detail, clock, cx),
             View::OnDevice => self.on_device_view(open, detail, clock, cx),
@@ -1524,14 +1588,12 @@ const AWAY: f32 = 0.4;
 const STALE: f32 = 0.5;
 /// The most a card of the header is tall, before it scrolls.
 const CARD_MOST: f32 = 420.;
-/// How thick the bar along the foot of the tile shown is.
-const TAB_BAR: f32 = 2.5;
 
 /// The edge of what is lit on the page, a tile or a drawing chosen: the
-/// accent, as faint as still tells it from what is beside it.
+/// accent, distinct without competing with the tile's content.
 fn lit_edge() -> gpui::Rgba {
     gpui::Rgba {
-        a: 0.38,
+        a: 0.50,
         ..theme::acc()
     }
 }
@@ -1701,7 +1763,7 @@ impl Render for DevicesPage {
                 self.stop_typing(cx);
             }
             if was != now {
-                self.card = None;
+                self.close_card();
             }
             if self.forgetting != now {
                 self.forgetting = None;
@@ -1932,7 +1994,7 @@ impl DevicesPage {
                 "Add Folder…".into(),
                 Box::new(move |event: &ClickEvent, window, cx| {
                     let _ = page.update(cx, |page, cx| {
-                        let entries = page.add_entries(cx);
+                        let entries = page.folder_purpose_entries(cx);
                         crate::menu::popup(
                             "add-device".to_owned(),
                             entries,

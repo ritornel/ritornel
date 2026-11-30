@@ -12,7 +12,7 @@ use ritornel_contract::{
     SyncDeviceMusicTrackRow, SyncDevicePendingChange,
 };
 
-use super::changes::{GROUPS, group_noun, group_pop_up, no_group, source_of, tracks_of};
+use super::changes::{GROUPS, group_noun, group_pop_up, no_group, rule_of, tracks_of};
 use super::model::{Music, Open};
 use super::rows::{self, Row};
 use super::{DevicesPage, choice, label, more, words};
@@ -153,7 +153,7 @@ impl DevicesPage {
     ) -> AnyElement {
         let by = open.music_by;
         let title = match by {
-            SyncDeviceGroupBy::Source => source_of(open, detail, &group.group_id),
+            SyncDeviceGroupBy::Rule => rule_of(open, detail, &group.group_id),
             _ => group.title.clone(),
         }
         .unwrap_or_else(|| no_group(by).to_owned());

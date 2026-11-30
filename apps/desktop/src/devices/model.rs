@@ -25,14 +25,14 @@ use ritornel_contract::{
     AddSyncFolderParams, ErrorCode, Event, Id, JobCancelParams, ListOpenParams, NoParams,
     Predicate, ResolveSyncDeviceParams, Row, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
-    SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDetail,
+    SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDetail,
     SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceIcon, SyncDeviceKind,
     SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceMusicTrackRow, SyncDeviceOutcome,
     SyncDevicePageParams, SyncDeviceParams, SyncDevicePlay, SyncDevicePurpose,
-    SyncDeviceResolution, SyncDeviceRow, SyncDeviceRun, SyncDeviceRunState, SyncDeviceSettings,
-    SyncDeviceSetup, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceStepName,
+    SyncDeviceResolution, SyncDeviceRow, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceRun,
+    SyncDeviceRunState, SyncDeviceSettings, SyncDeviceSetup, SyncDeviceStepName,
     SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnmanagedFile,
-    SyncDeviceWhenFull, SyncDevicesEvent, Topic, ViewParams, Window as ListRows,
+    SyncDevicesEvent, Topic, ViewParams, Window as ListRows,
 };
 
 use super::words;
@@ -293,8 +293,12 @@ struct Sets {
     /// Moves with every change made, so that a read begun before one, and
     /// landing after it was answered, is not taken for what came of it.
     made: u64,
+    /// Expected `rules_revision` for the next rule edit queued on top of this
+    /// local overlay, pinned when the first rule edit is created so an
+    /// intermediate refresh cannot silently overwrite concurrent server edits.
+    rules_revision: Option<u64>,
     settings: Option<SyncDeviceSettings>,
-    sources: Option<Vec<SyncDeviceSourceSpec>>,
+    rules: Option<Vec<SyncDeviceRuleSpec>>,
     name: Option<String>,
     icon: Option<Option<String>>,
 }
@@ -308,8 +312,9 @@ impl Sets {
 
     /// Nothing is shown as changed any more.
     fn shown(&mut self) {
+        self.rules_revision = None;
         self.settings = None;
-        self.sources = None;
+        self.rules = None;
         self.name = None;
         self.icon = None;
     }
@@ -576,10 +581,12 @@ fn opens_on(detail: &SyncDeviceDetail) -> View {
         .is_some_and(|plan| super::changes::all(&plan.counts) > 0);
     let asks = detail.device.attention.level != SyncDeviceAttentionLevel::None;
     let unfinished = detail.plan.is_none()
-        && detail
-            .run
-            .as_ref()
-            .is_some_and(|run| run.outcome != Some(SyncDeviceOutcome::Complete));
+        && detail.run.as_ref().is_some_and(|run| {
+            !matches!(
+                run.outcome,
+                Some(SyncDeviceOutcome::Complete | SyncDeviceOutcome::NotStarted)
+            )
+        });
     if pending || asks || unfinished {
         View::Changes
     } else {
@@ -590,8 +597,11 @@ fn opens_on(detail: &SyncDeviceDetail) -> View {
 /// What the page's main button does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Primary {
-    /// Set up and sync, or set up again.
+    /// First-time setup and sync of a new device.
     SetUp,
+    /// Re-initialise storage on an existing device whose marker is behind,
+    /// replaced, or foreign.
+    StartFresh,
     Sync,
     Stop,
     /// Stop ignoring it.
@@ -610,6 +620,7 @@ impl MainButton {
     pub(crate) fn label(self) -> &'static str {
         match self.does {
             Primary::SetUp => "Set up and sync",
+            Primary::StartFresh => "Start fresh",
             Primary::Sync => "Sync",
             Primary::Stop => "Stop",
             Primary::Use => "Stop ignoring",
@@ -619,7 +630,7 @@ impl MainButton {
     /// The button of a device being asked to do `doing`. A sync is only
     /// asked for on a plan made from the device as it is now, while nothing
     /// else is done with it.
-    pub(crate) fn of(detail: &SyncDeviceDetail, doing: Option<Doing>) -> Self {
+    pub(crate) fn of(detail: &SyncDeviceDetail, doing: Option<Doing>, skip_retags: bool) -> Self {
         let run = detail
             .run
             .as_ref()
@@ -640,14 +651,25 @@ impl MainButton {
                 busy: false,
             };
         }
-        let does = if words::needs_adopting(detail) {
+        let does = if detail.device.setup == SyncDeviceSetup::New {
             Primary::SetUp
+        } else if detail.start.requires_begin_again {
+            Primary::StartFresh
         } else {
             Primary::Sync
         };
+        let nothing_left = skip_retags
+            && !detail.start.requires_begin_again
+            && detail
+                .plan
+                .as_ref()
+                .is_some_and(|plan| super::changes::only_retags(&plan.counts));
         Self {
             does,
-            enabled: doing.is_none() && may_sync(detail) && !asks_about_cut(detail),
+            enabled: doing.is_none()
+                && may_sync(detail)
+                && !asks_about_cut(detail)
+                && !nothing_left,
             busy: doing == Some(Doing::Starting),
         }
     }
@@ -655,21 +677,13 @@ impl MainButton {
 
 /// Whether a sync of the plan shown may be asked for.
 pub(crate) fn may_sync(detail: &SyncDeviceDetail) -> bool {
-    detail.device.connection.attached
-        && detail.device.connection.problem.is_none()
-        && detail.device.activity == SyncDeviceActivity::Idle
-        && detail.plan.as_ref().is_some_and(|plan| {
-            plan.basis == SyncDeviceBasis::Live
-                    // Refused until the log is moved, or is not read.
-                    && plan.needs_you.iter().all(|one| one.reason != "log_too_long")
-        })
+    detail.start.can_sync && detail.device.connection.problem.is_none()
 }
 
 /// Whether what is wanted does not fit, and the person is asked before only
 /// what fits is synced.
 pub(crate) fn asks_about_cut(detail: &SyncDeviceDetail) -> bool {
-    detail.settings.when_full == SyncDeviceWhenFull::Ask
-        && detail.plan.as_ref().is_some_and(|plan| !plan.fits)
+    detail.start.requires_accept_cut
 }
 
 /// Whether a device can be ejected now. `None` where it never is.
@@ -930,9 +944,9 @@ impl Devices {
             .or(open.detail.as_ref().map(|detail| &detail.settings))
     }
 
-    /// Its sources as they are shown, with what each comes to where that is
+    /// Its rules as they are shown, with what each comes to where that is
     /// known.
-    pub(crate) fn sources(&self) -> Vec<(SyncDeviceSourceSpec, Option<&SyncDeviceSource>)> {
+    pub(crate) fn rules(&self) -> Vec<(SyncDeviceRuleSpec, Option<&SyncDeviceRule>)> {
         let Some((id, detail)) = self
             .open
             .as_ref()
@@ -940,19 +954,19 @@ impl Devices {
         else {
             return Vec::new();
         };
-        let changed = self.sets.get(&id).and_then(|sets| sets.sources.as_ref());
+        let changed = self.sets.get(&id).and_then(|sets| sets.rules.as_ref());
         let Some(specs) = changed else {
             return detail
-                .sources
+                .rules
                 .iter()
-                .map(|source| (source.spec.clone(), Some(source)))
+                .map(|rule| (rule.spec.clone(), Some(rule)))
                 .collect();
         };
-        // What a source came to is not what it comes to once it is changed.
+        // What a rule came to is not what it comes to once it is changed.
         specs
             .iter()
             .map(|spec| {
-                let read = detail.sources.iter().find(|source| source.spec == *spec);
+                let read = detail.rules.iter().find(|rule| rule.spec == *spec);
                 (spec.clone(), read)
             })
             .collect()
@@ -1401,11 +1415,11 @@ impl Devices {
             }
         }
         if open.detail.as_ref().is_some_and(|prev| {
-            prev.sources.len() != detail.sources.len()
+            prev.rules.len() != detail.rules.len()
                 || prev
-                    .sources
+                    .rules
                     .iter()
-                    .zip(&detail.sources)
+                    .zip(&detail.rules)
                     .any(|(a, b)| a.spec != b.spec)
         }) {
             open.formats_epoch = open.formats_epoch.wrapping_add(1);
@@ -1966,15 +1980,18 @@ impl Devices {
 
     /// Does what the main button says.
     pub(crate) fn press(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = self.open.as_ref().and_then(|open| open.detail.as_ref()) else {
+        let Some(open) = self.open.as_ref() else {
             return;
         };
-        let button = MainButton::of(detail, self.doing());
+        let Some(detail) = open.detail.as_ref() else {
+            return;
+        };
+        let button = MainButton::of(detail, self.doing(), open.skips_retags());
         if !button.enabled {
             return;
         }
         match button.does {
-            Primary::SetUp | Primary::Sync => self.sync(false, cx),
+            Primary::SetUp | Primary::StartFresh | Primary::Sync => self.sync(false, cx),
             Primary::Stop => self.stop(cx),
             Primary::Use => self.ignore(false, cx),
         }
@@ -1996,7 +2013,7 @@ impl Devices {
             return;
         };
         let id = open.id;
-        let (adopt, skip_retags) = (words::needs_adopting(detail), open.skips_retags());
+        let (begin_again, skip_retags) = (detail.start.requires_begin_again, open.skips_retags());
         open.plan_changed = false;
         open.formats_then = None;
         self.doing.insert(id, Doing::Starting);
@@ -2006,7 +2023,7 @@ impl Devices {
                 idempotency_key,
                 device_id: id,
                 plan_revision: revision,
-                adopt,
+                begin_again,
                 accept_cut,
                 skip_retags,
             },
@@ -2252,27 +2269,45 @@ impl Devices {
     }
 
     /// Changes what goes on the device chosen.
-    pub(crate) fn set_sources(
+    pub(crate) fn set_rules(
         &mut self,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Vec<SyncDeviceSourceSpec>),
+        change: impl FnOnce(&mut Vec<SyncDeviceRuleSpec>),
     ) {
         let read = self.open.as_ref().is_some_and(|open| open.detail.is_some());
         let Some(id) = self.changeable().filter(|_| read) else {
             return;
         };
-        let before: Vec<SyncDeviceSourceSpec> =
-            self.sources().into_iter().map(|(spec, _)| spec).collect();
-        let mut sources = before.clone();
-        change(&mut sources);
-        if sources == before {
+        let before: Vec<SyncDeviceRuleSpec> =
+            self.rules().into_iter().map(|(spec, _)| spec).collect();
+        let mut rules = before.clone();
+        change(&mut rules);
+        if rules == before {
             return;
         }
+        let base_rev = self
+            .open
+            .as_ref()
+            .filter(|open| open.id == id)
+            .and_then(|open| open.detail.as_ref())
+            .map(|detail| detail.rules_revision);
         if let Some(open) = self.opened(id) {
             open.formats_epoch = open.formats_epoch.wrapping_add(1);
         }
-        self.sets.entry(id).or_default().sources = Some(sources.clone());
-        self.queue(id, |params| params.sources = Some(sources), cx);
+        let sets = self.sets.entry(id).or_default();
+        let expected_rev = sets.rules_revision.or(base_rev);
+        sets.rules = Some(rules.clone());
+        if let Some(rev) = expected_rev {
+            sets.rules_revision = Some(rev.saturating_add(1));
+        }
+        self.queue(
+            id,
+            |params| {
+                params.rules = Some(rules);
+                params.expected_rules_revision = expected_rev;
+            },
+            cx,
+        );
         self.read_names(cx);
     }
 
@@ -2421,12 +2456,12 @@ impl Devices {
 
     // -------------------------------------------------------------- formats
 
-    /// Whether local settings or source edits that affect format offers have
+    /// Whether local settings or rule edits that affect format offers have
     /// settled on the server and been read back.
     fn formats_settled(&self, id: Id) -> bool {
         self.sets
             .get(&id)
-            .is_none_or(|sets| sets.settings.is_none() && sets.sources.is_none())
+            .is_none_or(|sets| sets.settings.is_none() && sets.rules.is_none())
     }
 
     /// Reads what the device's sources come to in each format ahead of their
@@ -2575,29 +2610,29 @@ impl Devices {
 
     // ---------------------------------------------------------------- names
 
-    /// Reads what the things sources name are called: a query holds only
+    /// Reads what the things rules name are called: a query holds only
     /// their IDs.
     fn read_names(&mut self, cx: &mut Context<Self>) {
         let Some(net) = self.net.clone().filter(|net| net.devices) else {
             return;
         };
-        let sources = self.sources();
+        let rules = self.rules();
         let Some(open) = &self.open else {
             return;
         };
         let id = open.id;
-        let unnamed: Vec<SyncDeviceSourceSpec> = sources
+        let unnamed: Vec<SyncDeviceRuleSpec> = rules
             .into_iter()
             .map(|(spec, _)| spec)
             .filter(|spec| {
                 names_things(spec)
-                    && !open.names.contains_key(&spec.source_id)
-                    && !open.naming.contains_key(&spec.source_id)
+                    && !open.names.contains_key(&spec.rule_id)
+                    && !open.naming.contains_key(&spec.rule_id)
             })
             .collect();
         for spec in unnamed {
             let client = Arc::clone(&net.client);
-            let source = spec.source_id;
+            let rule_id = spec.rule_id;
             let read = net.rt().spawn(async move { name_of(&client, spec).await });
             let task = cx.spawn(async move |this, cx| {
                 let answer = read.await;
@@ -2607,27 +2642,27 @@ impl Devices {
                     };
                     match answer {
                         Ok(Ok(Some(name))) => {
-                            open.names.insert(source, name);
+                            open.names.insert(rule_id, name);
                             cx.notify();
                         }
                         // It has none, and is not asked for again.
                         Ok(Ok(None)) => {}
                         // It is, with the device.
-                        _ => drop(open.naming.remove(&source)),
+                        _ => drop(open.naming.remove(&rule_id)),
                     }
                 })
                 .ok();
             });
             if let Some(open) = self.opened(id) {
-                open.naming.insert(source, task);
+                open.naming.insert(rule_id, task);
             }
         }
     }
 
-    /// What a source just made names, which was chosen by its name.
-    pub(crate) fn named(&mut self, source: Id, name: String) {
+    /// What a rule just made names, which was chosen by its name.
+    pub(crate) fn named(&mut self, rule_id: Id, name: String) {
         if let Some(open) = &mut self.open {
-            open.names.insert(source, name);
+            open.names.insert(rule_id, name);
         }
     }
 }
@@ -2643,7 +2678,8 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
         name: None,
         icon_key: None,
         ignored: None,
-        sources: None,
+        rules: None,
+        expected_rules_revision: None,
         format: None,
         folder_purpose: None,
         cover_px: None,
@@ -2774,7 +2810,7 @@ impl Ask {
             kind,
             state,
             exclude_done: self.exclude_done,
-            source_id: None,
+            rule_id: None,
             group_by: Some(self.by),
             parent_id: parent_id.map(str::to_owned),
             offset,
@@ -2886,7 +2922,10 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
         .run
         .as_ref()
         .filter(|run| run.state == SyncDeviceRunState::Ended)?;
-    if matches!(run.outcome, None | Some(SyncDeviceOutcome::Complete)) {
+    if matches!(
+        run.outcome,
+        None | Some(SyncDeviceOutcome::Complete | SyncDeviceOutcome::NotStarted)
+    ) {
         return None;
     }
     let before = before.filter(|before| before.run == run.run_id);
@@ -2920,8 +2959,8 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
     })
 }
 
-/// Whether a source is of things named one by one.
-fn names_things(spec: &SyncDeviceSourceSpec) -> bool {
+/// Whether a rule is of things named one by one.
+fn names_things(spec: &SyncDeviceRuleSpec) -> bool {
     spec.query.filter.as_ref().is_some_and(|filter| {
         matches!(
             filter.predicate,
@@ -2934,8 +2973,8 @@ fn names_things(spec: &SyncDeviceSourceSpec) -> bool {
     })
 }
 
-/// What the first thing a source names is called.
-async fn name_of(client: &Client, spec: SyncDeviceSourceSpec) -> Result<Option<String>, Error> {
+/// What the first thing a rule names is called.
+async fn name_of(client: &Client, spec: SyncDeviceRuleSpec) -> Result<Option<String>, Error> {
     let artist = spec.query.filter.as_ref().is_some_and(|filter| {
         matches!(
             filter.predicate,

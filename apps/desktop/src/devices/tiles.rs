@@ -7,7 +7,7 @@
 //! bytes and room the bar's.
 
 use ritornel_contract::{
-    SyncDeviceDetail, SyncDeviceOutcome, SyncDeviceRole, SyncDeviceSettings, SyncDeviceSourceSpec,
+    SyncDeviceDetail, SyncDeviceOutcome, SyncDeviceRole, SyncDeviceRuleSpec, SyncDeviceSettings,
     SyncDeviceStepName,
 };
 
@@ -67,7 +67,7 @@ pub(super) fn of(
     open: &Open,
     detail: &SyncDeviceDetail,
     settings: &SyncDeviceSettings,
-    sources: &[SyncDeviceSourceSpec],
+    specs: &[SyncDeviceRuleSpec],
     clock: &Clock,
 ) -> Vec<Tile> {
     // What was last seen of a device that is away is said, and said quietly.
@@ -77,7 +77,7 @@ pub(super) fn of(
             stale,
             ..changes(open, detail)
         },
-        rules(detail, sources),
+        rules(detail, specs),
     ];
     if detail.capabilities.plays {
         tiles.push(history(detail, settings, clock));
@@ -162,7 +162,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         let sub = match (&time, figures.exact) {
             (Some(time), _) => format!("to copy · {time}"),
             (None, true) => "to copy".to_owned(),
-            (None, false) => "to copy, about".to_owned(),
+            (None, false) => "to copy, estimated".to_owned(),
         };
         let made = tile(size(figures.to_copy_bytes), sub);
         return waiting(after_failure(made, time.as_deref()));
@@ -218,17 +218,17 @@ fn on_device(detail: &SyncDeviceDetail) -> Tile {
             View::OnDevice,
             "On device",
             plural(facts.tracks, "track"),
-            "0 albums",
+            "",
         )
     } else {
         Tile::new(View::OnDevice, "On device", "None", "0 tracks")
     }
 }
 
-fn rules(detail: &SyncDeviceDetail, sources: &[SyncDeviceSourceSpec]) -> Tile {
-    let rules = sources
+fn rules(detail: &SyncDeviceDetail, specs: &[SyncDeviceRuleSpec]) -> Tile {
+    let rules = specs
         .iter()
-        .filter(|spec| spec.role != SyncDeviceRole::LeaveOut)
+        .filter(|spec| spec.role != SyncDeviceRole::Exclude)
         .count() as u64;
     let value = if rules > 0 {
         plural(rules, "rule")
@@ -256,11 +256,12 @@ fn rules(detail: &SyncDeviceDetail, sources: &[SyncDeviceSourceSpec]) -> Tile {
     if plan.wanted.tracks == 0 {
         return tile("nothing chosen".to_owned());
     }
-    tile(format!(
-        "{} · {}",
-        plural(plan.wanted.albums, "album"),
-        size(plan.wanted.bytes)
-    ))
+    let count = if plan.wanted.albums > 0 {
+        plural(plan.wanted.albums, "album")
+    } else {
+        plural(plan.wanted.tracks, "track")
+    };
+    tile(format!("{count} · {}", size(plan.wanted.bytes)))
 }
 
 fn history(detail: &SyncDeviceDetail, settings: &SyncDeviceSettings, clock: &Clock) -> Tile {
