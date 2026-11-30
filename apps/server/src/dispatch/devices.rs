@@ -597,6 +597,7 @@ fn is_icon_key(key: &str) -> bool {
 struct Now {
     attached: bool,
     read: bool,
+    plan_spent: bool,
     since_ms: Option<i64>,
     problem: Option<SyncDeviceProblemReason>,
     speed: Option<SyncDeviceSpeed>,
@@ -616,6 +617,7 @@ impl Now {
         Self {
             attached: state.here.is_some(),
             read: state.here.is_some() && state.read.is_some(),
+            plan_spent: state.plan_spent,
             since_ms: state.since_ms,
             problem: state.problem,
             speed: match speed {
@@ -675,7 +677,10 @@ impl Shown<'_> {
 
     fn device(&self, id: Id) -> Result<SyncDevice, RpcError> {
         let (now, target) = self.target(id)?;
-        let plan = self.plan(id)?;
+        let plan = (!now.plan_spent)
+            .then(|| self.plan(id))
+            .transpose()?
+            .flatten();
         self.with_plan(&now, &target, plan.as_ref())
     }
 
@@ -949,8 +954,40 @@ impl Shown<'_> {
         };
         let mut settings = target.settings.clone();
         settings.log_clock = effective_log_clock;
+        // While a spent pre-run plan waits for a fresh post-run replan, keep
+        // `room.now` (as `LastSeen`, without stale `after`/`over_bytes`) and
+        // `sources[].amount` so the header bar and rules counts do not jump,
+        // while hiding `plan`, `sources[].cut`, `to_copy_bytes`, and plan
+        // attention reasons.
+        let room = plan.as_ref().map(|(stored, summary)| {
+            if now.plan_spent {
+                SyncDeviceRoom {
+                    basis: SyncDeviceBasis::LastSeen,
+                    after: None,
+                    over_bytes: None,
+                    ..summary.room
+                }
+            } else {
+                SyncDeviceRoom {
+                    basis: basis(stored),
+                    ..summary.room
+                }
+            }
+        });
+        let sources = target
+            .sources
+            .iter()
+            .map(|spec| {
+                source(
+                    spec,
+                    plan.as_ref().map(|(_, summary)| summary),
+                    now.plan_spent,
+                )
+            })
+            .collect();
+        let active_plan = plan.filter(|_| !now.plan_spent);
         Ok(SyncDeviceDetail {
-            device: self.with_plan(&now, target, plan.as_ref())?,
+            device: self.with_plan(&now, target, active_plan.as_ref())?,
             facts: SyncDeviceFacts {
                 model: target.probe.as_ref().and_then(|probe| probe.model.clone()),
                 firmware: target
@@ -975,17 +1012,10 @@ impl Shown<'_> {
                 cover_sizes: description.cover_px,
             },
             probe,
-            room: plan.as_ref().map(|(plan, summary)| SyncDeviceRoom {
-                basis: basis(plan),
-                ..summary.room
-            }),
+            room,
             settings,
-            sources: target
-                .sources
-                .iter()
-                .map(|spec| source(spec, plan.as_ref().map(|(_, summary)| summary)))
-                .collect(),
-            plan: plan.map(|(stored, summary)| {
+            sources,
+            plan: active_plan.map(|(stored, summary)| {
                 let basis = basis(&stored);
                 SyncDevicePlan {
                     plan_revision: stored.revision,
@@ -999,7 +1029,11 @@ impl Shown<'_> {
     }
 }
 
-fn source(spec: &SyncDeviceSourceSpec, summary: Option<&Summary>) -> SyncDeviceSource {
+fn source(
+    spec: &SyncDeviceSourceSpec,
+    summary: Option<&Summary>,
+    plan_spent: bool,
+) -> SyncDeviceSource {
     let of = |amounts: Option<SyncDeviceAmount>| amounts.unwrap_or_default();
     SyncDeviceSource {
         spec: spec.clone(),
@@ -1010,14 +1044,18 @@ fn source(spec: &SyncDeviceSourceSpec, summary: Option<&Summary>) -> SyncDeviceS
                 .find(|(id, _)| *id == spec.source_id)
                 .map(|(_, amount)| *amount)
         })),
-        cut: of(summary.and_then(|summary| {
-            summary
-                .plan
-                .by_source
-                .iter()
-                .find(|one| one.source_id == spec.source_id)
-                .map(|one| one.cut)
-        })),
+        cut: if plan_spent {
+            SyncDeviceAmount::default()
+        } else {
+            of(summary.and_then(|summary| {
+                summary
+                    .plan
+                    .by_source
+                    .iter()
+                    .find(|one| one.source_id == spec.source_id)
+                    .map(|one| one.cut)
+            }))
+        },
     }
 }
 
@@ -1185,11 +1223,15 @@ impl Core {
         let target = self.target(at, params.device_id)?;
         let mut overlay = None;
         let rows = match (params.plan_revision, params.run_id) {
-            (Some(plan), None) => at
-                .server
-                .sync_plan_rows(target.id, plan)
-                .map_err(stored)?
-                .ok_or_else(plan_stale)?,
+            (Some(plan), None) => {
+                if self.synced().known(target.id).state().plan_spent {
+                    return Err(plan_stale());
+                }
+                at.server
+                    .sync_plan_rows(target.id, plan)
+                    .map_err(stored)?
+                    .ok_or_else(plan_stale)?
+            }
             (None, Some(run)) => {
                 let expired = || {
                     RpcError::new(
@@ -1891,8 +1933,14 @@ impl Core {
         }
         let target = self.target(at, params.device_id)?;
         let device = self.synced().known(target.id);
-        if device.state().run.is_some() {
-            return Err(busy());
+        {
+            let state = device.state();
+            if state.run.is_some() {
+                return Err(busy());
+            }
+            if state.plan_spent {
+                return Err(plan_stale());
+            }
         }
         if params.choices.is_empty() == params.all.is_none() {
             return Err(invalid("choices", "give either choices or all"));
@@ -2032,17 +2080,20 @@ impl Core {
         device: &Device,
         params: SyncDeviceSyncParams,
     ) -> Result<(), RpcError> {
-        let read = {
+        let (read, plan_spent) = {
             let state = device.state();
             if state.here.is_none() {
                 return Err(not_attached());
             }
-            state.read.clone()
+            (state.read.clone(), state.plan_spent)
         };
         let read = read.ok_or_else(|| {
             RpcError::new(ErrorCode::Unavailable, "the device has not been read")
                 .with_detail("reason", "not_read")
         })?;
+        if plan_spent {
+            return Err(plan_stale());
+        }
         let plan = at
             .server
             .sync_plan(target.id)

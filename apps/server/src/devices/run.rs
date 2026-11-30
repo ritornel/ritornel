@@ -276,7 +276,14 @@ fn let_go(core: &Core, device: &Device, job: Id) {
         library.close_sync_run(run_of(job), SyncDeviceOutcome::CutOff, None, None)
     });
     if was_frozen {
-        core.synced().changed(device, &[SyncDeviceChange::Music]);
+        core.synced().changed(
+            device,
+            &[
+                SyncDeviceChange::Plan,
+                SyncDeviceChange::Actions,
+                SyncDeviceChange::Music,
+            ],
+        );
     }
     core.device_idle(device);
     core.look_at_devices();
@@ -364,24 +371,24 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     };
     // What is on the device now is read before the device is let go, so that
     // what the next sync would do is said as soon as this one has ended.
-    let here = {
+    let (here, was_frozen) = {
         let mut state = device.state();
-        if state.run.as_ref().is_some_and(|live| live.frozen) {
+        let frozen = state.run.as_ref().is_some_and(|live| live.frozen);
+        if frozen {
             state.plan_spent = true;
         }
         state.run = None;
-        state.here.is_some()
+        (state.here.is_some(), frozen)
     };
     if here && !core.synced().stopping() {
         device.turn(Some(SyncDeviceActivity::Reading));
-        core.synced().changed(
-            &device,
-            &[
-                SyncDeviceChange::State,
-                SyncDeviceChange::Actions,
-                SyncDeviceChange::Music,
-            ],
-        );
+        let mut changed = vec![SyncDeviceChange::State];
+        if was_frozen {
+            changed.push(SyncDeviceChange::Plan);
+        }
+        changed.extend([SyncDeviceChange::Actions, SyncDeviceChange::Music]);
+        core.synced().changed(&device, &changed);
+        core.synced().at(RunPoint::AfterRun);
         read::read_and_plan(core, &device);
     } else {
         let _ = core.with_library(|server, library| {

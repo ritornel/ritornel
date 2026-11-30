@@ -119,6 +119,9 @@ pub enum RunPoint {
     MarkerExpected,
     /// After the marker was written, before the run is recorded as finished.
     MarkerWritten,
+    /// After a run ends and turns to reading, before the post-run read and
+    /// replan runs.
+    AfterRun,
 }
 
 /// What a test does at a [`RunPoint`]: `false` ends the run there as a crash
@@ -335,8 +338,9 @@ pub(crate) struct State {
     /// The run under way, or asked for.
     pub(crate) run: Option<Live>,
     /// Set when a frozen run ends until a fresh plan preview replaces the
-    /// spent pre-run plan, so `devices.music` does not flash stale pending
-    /// changes during the post-run read (or after a failed post-run read).
+    /// spent pre-run plan, so `devices.list`, `devices.get`, `devices.actions`,
+    /// `devices.music`, `devices.sync`, and `devices.resolve` do not expose or
+    /// act on stale pre-run changes during (or after a failed) post-run read.
     pub(crate) plan_spent: bool,
     /// Whether this run has looked for it.
     pub(crate) looked: bool,

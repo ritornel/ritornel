@@ -19,14 +19,14 @@ use ritornel_client::contract::{
     AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, JobState,
     LibraryChange, ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
     SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
-    SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceBasis,
-    SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery,
-    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceMusicParams,
-    SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
-    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup,
-    SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow,
-    SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
+    SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAmount,
+    SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
+    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock,
+    SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect,
+    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams,
+    SyncDevicePendingChange, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole,
+    SyncDeviceRow, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams,
+    SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -1341,6 +1341,7 @@ async fn a_device_pulled_in_the_middle_is_cut_off_and_the_next_sync_does_the_res
             .until(device, "away", |found| {
                 !found.device.connection.attached
                     && found.device.activity == SyncDeviceActivity::Idle
+                    && found.plan.is_some()
             })
             .await;
         assert_eq!(found.run.unwrap().outcome, Some(SyncDeviceOutcome::CutOff));
@@ -4338,8 +4339,12 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
     bounded(async {
         let pause = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let gone = Arc::new(AtomicBool::new(false));
-        let (p, pd, g) = (Arc::clone(&pause), Arc::clone(&paused), Arc::clone(&gone));
+        let fail_read = Arc::new(AtomicBool::new(false));
+        let (p, pd, f) = (
+            Arc::clone(&pause),
+            Arc::clone(&paused),
+            Arc::clone(&fail_read),
+        );
         // Hold the post-run inventory right after the run finishes writing its marker.
         let hook = once_at(
             |point| point == RunPoint::MarkerWritten,
@@ -4353,7 +4358,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
                 families: Some(vec![Arc::new(held::Held {
                     pause: Arc::clone(&pause),
                     paused: Arc::clone(&paused),
-                    gone: Arc::clone(&gone),
+                    fail_read: Arc::clone(&fail_read),
                     ..held::Held::default()
                 })]),
                 ..DevicesRun::default()
@@ -4364,6 +4369,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         let (device, _root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
+        let pre_rev = rig.ready(device).await.plan.unwrap().plan_revision;
         let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
         set_soon(&pd).await;
 
@@ -4388,11 +4394,16 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         assert_eq!(album.tracks, 3);
         assert_eq!(album.pending, None);
 
-        // Fail the post-run read (detached / I/O error before replan) and verify
+        // Fail the post-run read with an I/O error before replan and verify
         // the spent plan still does not leak stale pending badges.
-        g.store(true, Ordering::SeqCst);
+        f.store(true, Ordering::SeqCst);
         pause.store(false, Ordering::SeqCst);
         assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+        let detail_after = rig
+            .until(device, "idle after failed read", |found| {
+                found.device.activity == SyncDeviceActivity::Idle
+            })
+            .await;
         let after_failed_read = rig
             .client
             .call::<DevicesMusic>(&SyncDeviceMusicParams {
@@ -4409,6 +4420,54 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         };
         assert_eq!(album.tracks, 3);
         assert_eq!(album.pending, None);
+
+        // After the failed post-run read, the spent plan stays hidden across
+        // devices.get, devices.list, and devices.actions, and devices.sync
+        // reports `not_read` (not `plan_stale`) since the device has no read.
+        assert!(detail_after.plan.is_none());
+        assert_eq!(detail_after.device.to_copy_bytes, None);
+        assert_eq!(detail_after.sources[0].cut, SyncDeviceAmount::default());
+        let listed_after = rig
+            .list()
+            .await
+            .into_iter()
+            .find(|one| one.device_id == device)
+            .unwrap();
+        assert_eq!(listed_after.to_copy_bytes, None);
+        let actions_err = rig
+            .client
+            .call::<DevicesActions>(&SyncDeviceActionsParams {
+                device_id: device,
+                plan_revision: Some(pre_rev),
+                run_id: None,
+                kind: None,
+                state: None,
+                exclude_done: false,
+                source_id: None,
+                group_by: None,
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(actions_err).0, ErrorCode::PlanStale);
+        let sync_err = rig
+            .client
+            .call::<DevicesSync>(&SyncDeviceSyncParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision: pre_rev,
+                adopt: false,
+                accept_cut: false,
+                skip_retags: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(sync_err),
+            (ErrorCode::Unavailable, Some("not_read".to_owned()))
+        );
     })
     .await;
 }
@@ -4442,6 +4501,8 @@ mod held {
         /// waited for.
         pub(super) pause: Arc<AtomicBool>,
         pub(super) paused: Arc<AtomicBool>,
+        /// Whether listing fails with an I/O error (keeping the volume attached).
+        pub(super) fail_read: Arc<AtomicBool>,
     }
 
     struct Session {
@@ -4454,6 +4515,7 @@ mod held {
         logs: Arc<AtomicU64>,
         pause: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
+        fail_read: Arc<AtomicBool>,
     }
 
     impl Drop for Session {
@@ -4497,6 +4559,7 @@ mod held {
                 logs: Arc::clone(&self.logs),
                 pause: Arc::clone(&self.pause),
                 paused: Arc::clone(&self.paused),
+                fail_read: Arc::clone(&self.fail_read),
             }))
         }
         fn play_lines(&self, name: &str, bytes: &[u8]) -> Vec<PlayLine> {
@@ -4530,6 +4593,9 @@ mod held {
                 self.paused.store(true, Ordering::SeqCst);
                 // sleep: the test says when it goes on.
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(DeviceError::Io(std::io::Error::other("read failed")));
             }
             self.there()?.inventory(scope, cursor)
         }
@@ -5093,6 +5159,106 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             .collect();
         assert_eq!(music_art.get("Moss Arcade"), Some(&Some(portrait_id)));
         assert_eq!(music_art.get("Cinder Loop"), Some(&Some(cinder_cover_id)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spent_plan_is_hidden_during_post_run_read() {
+    bounded(async {
+        let (hook, reached, go) = held_at(|point| point == RunPoint::AfterRun);
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, _) = rig.folder("spent").await;
+        rig.want_everything(device).await;
+        let pre_rev = rig.ready(device).await.plan.unwrap().plan_revision;
+
+        let mut listener = owner(rig.server()).await;
+        listener.subscribe(&[Topic::Devices]).await.unwrap();
+        let mut events = listener.take_events();
+        while events.try_recv().is_ok() {}
+
+        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&reached).await;
+
+        // Marking the pre-run plan spent emits `SyncDeviceChange::Plan` so
+        // clients watching `Plan` drop the stale preview even if the read fails.
+        let mut saw_spent_plan_event = false;
+        while !saw_spent_plan_event {
+            let Some(event) = events.recv().await else {
+                panic!("event stream closed before post-run Plan event");
+            };
+            if let Event::Devices(ev) = event
+                && ev.device_id == device
+                && ev.run.is_none()
+                && ev.changed.contains(&SyncDeviceChange::Plan)
+            {
+                saw_spent_plan_event = true;
+            }
+        }
+
+        // Between run end and the fresh post-run replan, the spent pre-run plan
+        // must not resurface through devices.get, devices.list, devices.actions,
+        // or devices.resolve.
+        let during_read = rig.get(device).await;
+        assert_eq!(during_read.device.activity, SyncDeviceActivity::Reading);
+        assert_eq!(during_read.device.to_copy_bytes, None);
+        assert!(during_read.plan.is_none());
+        assert_eq!(during_read.sources[0].cut, SyncDeviceAmount::default());
+        let room = during_read
+            .room
+            .expect("room stays present without jumping");
+        assert_eq!(room.basis, SyncDeviceBasis::LastSeen);
+        assert!(room.after.is_none());
+        assert!(room.over_bytes.is_none());
+
+        let listed = rig
+            .list()
+            .await
+            .into_iter()
+            .find(|one| one.device_id == device)
+            .unwrap();
+        assert_eq!(listed.to_copy_bytes, None);
+
+        let err = rig
+            .client
+            .call::<DevicesActions>(&SyncDeviceActionsParams {
+                device_id: device,
+                plan_revision: Some(pre_rev),
+                run_id: None,
+                kind: None,
+                state: None,
+                exclude_done: false,
+                source_id: None,
+                group_by: Some(SyncDeviceGroupBy::Album),
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(err).0, ErrorCode::PlanStale);
+
+        let resolve_err = rig
+            .client
+            .call::<DevicesResolve>(&ResolveSyncDeviceParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision: pre_rev,
+                choices: Vec::new(),
+                all: Some(SyncDeviceChoice::Skip),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(resolve_err).0, ErrorCode::PlanStale);
+
+        // Release post-run read & replan -> fresh empty plan lands cleanly.
+        go.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+        let after = rig.ready(device).await;
+        let plan = after.plan.expect("fresh post-run plan");
+        assert!(plan.plan_revision > pre_rev);
+        assert_eq!(plan.counts.add.tracks, 0);
+        assert_eq!(after.device.to_copy_bytes, Some(0));
     })
     .await;
 }
