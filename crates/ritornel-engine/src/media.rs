@@ -52,12 +52,29 @@ const FOLDER_IMAGE_STEMS: [&str; 3] = ["cover", "folder", "front"];
 /// The extensions of a folder's own image.
 const FOLDER_IMAGE_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 
+/// More extensions of a folder's own image. One of these comes after every
+/// image with one of the others, so it never takes the place of a cover a
+/// folder has in them.
+const LATER_IMAGE_EXTENSIONS: [&str; 3] = ["gif", "webp", "bmp"];
+
 /// Whether a file of this name is a folder's own image.
 pub(crate) fn is_folder_image(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.rsplit_once('.').is_some_and(|(stem, extension)| {
-        FOLDER_IMAGE_STEMS.contains(&stem) && FOLDER_IMAGE_EXTENSIONS.contains(&extension)
+        FOLDER_IMAGE_STEMS.contains(&stem)
+            && (FOLDER_IMAGE_EXTENSIONS.contains(&extension)
+                || LATER_IMAGE_EXTENSIONS.contains(&extension))
     })
+}
+
+/// What a folder's images are ordered by. The first is the folder's cover.
+pub(crate) fn folder_image_order(path: &str) -> (bool, &str) {
+    let later = path.rsplit_once('.').is_some_and(|(_, extension)| {
+        LATER_IMAGE_EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    (later, path)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -265,7 +282,8 @@ fn failed(kind: &str, message: impl Into<String>) -> ReadError {
     }
 }
 
-/// The size of an image, from the header of a PNG, a JPEG or a GIF.
+/// The size of an image, from the header of a PNG, a JPEG, a GIF, a WebP or
+/// a BMP.
 pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let be16 = |at: usize| {
         bytes
@@ -282,13 +300,14 @@ pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
         };
         return Some((be32(16)?, be32(20)?));
     }
+    let le16 = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .and_then(|pair| <[u8; 2]>::try_from(pair).ok())
+            .map(|pair| u32::from(u16::from_le_bytes(pair)))
+    };
+    let le32 = |at: usize| Some(le16(at)? | le16(at + 2)? << 16);
     if bytes.starts_with(b"GIF8") {
-        let le16 = |at: usize| {
-            bytes
-                .get(at..at + 2)
-                .and_then(|pair| <[u8; 2]>::try_from(pair).ok())
-                .map(|pair| u32::from(u16::from_le_bytes(pair)))
-        };
         return Some((le16(6)?, le16(8)?));
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
@@ -314,7 +333,34 @@ pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
             at += 2 + usize::try_from(be16(at + 2)?).ok()?;
         }
     }
+    if is_webp(bytes) {
+        return match bytes.get(12..16)? {
+            // Lossy: the first frame's own header, in 14 bits a side.
+            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
+            // Lossless: after the signature, 14 bits a side, less one.
+            b"VP8L" => {
+                let sides = le32(21)?;
+                Some(((sides & 0x3fff) + 1, (sides >> 14 & 0x3fff) + 1))
+            }
+            // Extended: the canvas, 24 bits a side, less one.
+            b"VP8X" => Some(((le32(24)? & 0xff_ffff) + 1, (le32(26)? >> 8) + 1)),
+            _ => None,
+        };
+    }
+    if bytes.starts_with(b"BM") {
+        // The oldest header has sides of 16 bits. The others have signed
+        // ones of 32, and a height below zero has its top row first.
+        return if le32(14)? == 12 {
+            Some((le16(18)?, le16(20)?))
+        } else {
+            Some((le32(18)?, le32(22)?.cast_signed().unsigned_abs()))
+        };
+    }
     None
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
 }
 
 pub(crate) fn mime_of(bytes: &[u8]) -> &'static str {
@@ -324,6 +370,10 @@ pub(crate) fn mime_of(bytes: &[u8]) -> &'static str {
         "image/jpeg"
     } else if bytes.starts_with(b"GIF8") {
         "image/gif"
+    } else if is_webp(bytes) {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
     } else {
         "application/octet-stream"
     }
@@ -767,8 +817,57 @@ mod tests {
         ];
         assert_eq!(image_size(&jpeg), Some((128, 64)));
         assert_eq!(image_size(b"GIF89a\x10\0\x08\0"), Some((16, 8)));
+        // Lossy WebP, whose sides have a scale in their top two bits, and
+        // extended WebP, whose sides are of 24 bits.
+        let lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\x10\0\0\x9d\x01\x2a\x2c\x41\xc8\x80";
+        assert_eq!(image_size(lossy), Some((300, 200)));
+        let extended = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x2b\x01\0\xc7\0\x01";
+        assert_eq!(image_size(extended), Some((300, 65_736)));
+        assert_eq!(image_size(b"RIFF\0\0\0\0WEBPOTHER"), None);
+        // BMP: its oldest header, and one whose top row is first.
+        let mut oldest = b"BM".to_vec();
+        oldest.resize(14, 0);
+        oldest.extend([12, 0, 0, 0, 0x2c, 1, 0xc8, 0]);
+        assert_eq!(image_size(&oldest), Some((300, 200)));
+        let mut top_first = b"BM".to_vec();
+        top_first.resize(14, 0);
+        for word in [40_i32, 300, -200] {
+            top_first.extend(word.to_le_bytes());
+        }
+        assert_eq!(image_size(&top_first), Some((300, 200)));
         assert_eq!(image_size(b"not an image"), None);
         assert_eq!(image_size(&[0xff, 0xd8, 0xff]), None);
+        for cut in [
+            &lossy[..28],
+            &extended[..29],
+            &oldest[..20],
+            &top_first[..24],
+        ] {
+            assert_eq!(image_size(cut), None);
+        }
+    }
+
+    #[test]
+    fn an_image_is_told_by_its_bytes_as_its_decoder_tells_it() {
+        use image::ImageFormat;
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::WebP,
+            ImageFormat::Bmp,
+        ] {
+            let mut written = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(30, 20)
+                .write_to(&mut written, format)
+                .unwrap();
+            let bytes = written.into_inner();
+            assert_eq!(mime_of(&bytes), format.to_mime_type());
+            assert_eq!(image_size(&bytes), Some((30, 20)), "{format:?}");
+        }
+        for other in [&b"not an image"[..], b"RIFF\0\0\0\0WAVE", b""] {
+            assert_eq!(mime_of(other), "application/octet-stream");
+        }
     }
 
     #[test]
@@ -847,7 +946,15 @@ mod tests {
 
     #[test]
     fn a_folders_own_image_is_known_by_its_name() {
-        for name in ["cover.jpg", "Folder.JPG", "front.png", "COVER.jpeg"] {
+        for name in [
+            "cover.jpg",
+            "Folder.JPG",
+            "front.png",
+            "COVER.jpeg",
+            "cover.gif",
+            "Folder.WebP",
+            "front.BMP",
+        ] {
             assert!(is_folder_image(name), "{name}");
         }
         for name in [
@@ -855,6 +962,8 @@ mod tests {
             "cover.txt",
             "cover",
             "discover.jpg",
+            "back.webp",
+            "cover.tiff",
             "cover.jpg.bak",
         ] {
             assert!(!is_folder_image(name), "{name}");

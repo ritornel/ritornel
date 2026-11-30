@@ -4,7 +4,7 @@ use super::support::{Scratch, Server, json, ok, ritornelctl};
 use std::path::Path;
 
 #[test]
-fn transcode_inspects_the_hub_packages_lossless_tracks_and_prunes() {
+fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     use ritornel_client::contract::{
         CONTRACT_VERSION, ClientKind, HelloParams, ListKind, ListOpenParams, Row,
     };
@@ -13,7 +13,9 @@ fn transcode_inspects_the_hub_packages_lossless_tracks_and_prunes() {
     let dir = scratch.data_dir();
     let music = scratch.0.join("masters");
     std::fs::create_dir_all(&music).unwrap();
-    for name in ["a.flac", "b.no-artist.flac"] {
+    // Three songs: one lossless, one lossy that is sent as it is, and one
+    // lossy in a container no tag is written to.
+    for name in ["b.no-artist.flac", "a.retagged.mp3", "a.ogg"] {
         std::fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fixtures/audio")
@@ -67,12 +69,20 @@ fn transcode_inspects_the_hub_packages_lossless_tracks_and_prunes() {
                 .rows
                 .into_iter()
                 .filter_map(|row| match row {
-                    Row::Song(s) => Some(s.appearance_id.to_string()),
+                    Row::Song(s) => {
+                        let codec = s.copies.first().map(|copy| copy.format.codec.clone());
+                        Some((codec.unwrap(), s.appearance_id.to_string()))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         });
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 3);
+    let of = |codec: &str| -> &str {
+        let (_, id) = ids.iter().find(|(found, _)| found == codec).unwrap();
+        id
+    };
+    let (flac, mp3, ogg) = (of("flac"), of("mp3"), of("vorbis"));
     let stats = json(&dir, &["transcode", "stats"]);
     let encoders = json(&dir, &["transcode", "encoders"]);
     assert_eq!(encoders, stats["encoders"]);
@@ -96,71 +106,69 @@ fn transcode_inspects_the_hub_packages_lossless_tracks_and_prunes() {
         stats["profiles"]["value"]["opus-160"]["dsp"]["replayGain"],
         "off"
     );
-    let (code, _, error) = ritornelctl(
+    // Nothing is encoded for what is sent as it is.
+    let sent = json(
         &dir,
         &[
             "transcode",
             "run",
             "--profile",
             "passthrough-flac",
-            "--derivative",
-            &ids[0],
+            mp3,
+            flac,
+        ],
+    );
+    assert_eq!(sent["job"]["state"], "succeeded");
+    let items = sent["transcodes"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for (item, id) in items.iter().zip([mp3, flac]) {
+        assert_eq!(item["appearanceId"], id);
+        assert_eq!(item["outcome"], "passed_through");
+    }
+    // One that cannot be sent says nothing of the others, and the command
+    // fails.
+    let (code, out, error) = ritornelctl(
+        &dir,
+        &[
+            "transcode",
+            "run",
+            "--profile",
+            "passthrough-flac",
+            "--json",
+            ogg,
+            flac,
         ],
     );
     assert_eq!(code, Some(1));
-    assert!(
-        error.contains("FLAC pass-through needs the packaged layer"),
-        "{error}"
-    );
-    let single = json(
-        &dir,
-        &["transcode", "run", "--profile", "passthrough-flac", &ids[0]],
-    );
-    assert_eq!(single["job"]["state"], "succeeded");
-    let batch = json(
-        &dir,
-        &[
-            "transcode",
-            "run",
-            "--profile",
-            "passthrough-flac",
-            &ids[0],
-            &ids[1],
-        ],
-    );
-    let artifacts = batch["artifacts"].as_array().unwrap();
-    assert_eq!(artifacts.len(), 2);
-    assert_eq!(artifacts[0], single["artifacts"][0]);
-    for (a, id) in artifacts.iter().zip(ids.iter()) {
-        assert_eq!(&a["appearanceId"], id.as_str());
-        assert_eq!(a["layer"], "packaged");
-        assert!(a["sizeBytes"].as_u64().unwrap() > 0);
-        assert_eq!(a["key"].as_str().unwrap().len(), 64);
-        assert_eq!(a["fileHash"], a["sampledHash"]);
-    }
-    assert_eq!(json(&dir, &["transcode", "stats"])["packages"], 2);
+    assert!(error.contains("1 track was blocked or failed"), "{error}");
+    let blocked: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(blocked["job"]["state"], "succeeded");
+    assert_eq!(blocked["job"]["failed"], 1);
+    assert_eq!(blocked["transcodes"][0]["outcome"], "blocked");
+    assert_eq!(blocked["transcodes"][0]["reason"], "no_format");
+    assert_eq!(blocked["transcodes"][1]["outcome"], "passed_through");
+    assert_eq!(json(&dir, &["transcode", "stats"])["derivatives"], 0);
+    let mut made = 0;
     for encoder in encoders.as_array().unwrap() {
         let profile = match encoder["family"].as_str().unwrap() {
             "lame" => "mp3-v2",
             "opusenc" => "opus-160",
+            // Every master here is within what it would be brought down to.
+            "flac" => continue,
             family => panic!("unknown encoder {family}"),
         };
-        let result = json(
-            &dir,
-            &[
-                "transcode",
-                "run",
-                "--profile",
-                profile,
-                "--derivative",
-                &ids[0],
-            ],
-        );
-        assert_eq!(result["artifacts"][0]["layer"], "derivative");
-        assert!(result["artifacts"][0]["sizeBytes"].as_u64().unwrap() > 0);
+        made += 1;
+        let result = json(&dir, &["transcode", "run", "--profile", profile, flac, mp3]);
+        let encoded = &result["transcodes"][0];
+        assert_eq!(encoded["outcome"], "encoded");
+        assert!(encoded["sizeBytes"].as_u64().unwrap() > 0);
+        assert_eq!(encoded["key"].as_str().unwrap().len(), 64);
+        assert_eq!(encoded["fileHash"], encoded["sampledHash"]);
+        // Lossy audio is never encoded again.
+        assert_eq!(result["transcodes"][1]["outcome"], "passed_through");
     }
-    let (code, _, stderr) =
-        ritornelctl(&dir, &["transcode", "run", "--profile", "missing", &ids[0]]);
+    assert_eq!(json(&dir, &["transcode", "stats"])["derivatives"], made);
+    let (code, _, stderr) = ritornelctl(&dir, &["transcode", "run", "--profile", "missing", flac]);
     assert_eq!(code, Some(1));
     assert!(stderr.contains("unknown transcode profile"), "{stderr}");
     assert_eq!(

@@ -16,7 +16,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 struct Setup {
-    pool: TranscodePool,
+    pool: Arc<TranscodePool>,
     store: Arc<ServerStore>,
     dir: tempfile::TempDir,
 }
@@ -35,7 +35,11 @@ impl Setup {
             TranscodeCache::open(&store, dir.path(), Id::from_bytes([1; 16]), budget).unwrap();
         let pool =
             TranscodePool::new(store.clone(), cache, NonZeroUsize::new(workers).unwrap()).unwrap();
-        Self { pool, store, dir }
+        Self {
+            pool: Arc::new(pool),
+            store,
+            dir,
+        }
     }
 
     fn job(&self, id: i64) -> JobCancel {
@@ -52,6 +56,7 @@ fn master(n: u8) -> Master {
         },
         facts: FileFacts::of(&path.metadata().unwrap()),
         path,
+        gain: Some(GainTags::default()),
     }
 }
 
@@ -59,16 +64,28 @@ fn encoding(backend: Arc<dyn Encoder>) -> Encoding {
     Encoding {
         id: backend.probe().unwrap().unwrap(),
         profile: mp3(),
-        gain_tags: GainTags::default(),
         backend,
     }
 }
 
-fn item(n: u8, backend: &Arc<dyn Encoder>) -> BatchItem {
-    BatchItem::Derivative {
+fn item(n: u8, backend: &Arc<dyn Encoder>) -> EncodeItem {
+    EncodeItem {
         master: master(n),
         encoding: encoding(backend.clone()),
     }
+}
+
+/// Every item's encode, in order, or the first that failed.
+async fn batch<'pool>(
+    pool: &'pool TranscodePool,
+    items: Vec<EncodeItem>,
+    job: &JobCancel,
+) -> Result<Vec<Encoded<'pool>>, Arc<Error>> {
+    let mut results = Vec::new();
+    pool.encode_batch(items, job, |index, result| results.push((index, result)))
+        .await?;
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 struct Started {
@@ -143,12 +160,11 @@ async fn two_workers_encode_together_and_a_third_item_waits() {
     let setup = Setup::new(2, u64::MAX);
     let (encoder, mut started) = held();
     let job = setup.job(1);
-    let mut events = Vec::new();
-    let run = setup
-        .pool
-        .ensure_batch((0..3).map(|n| item(n, &encoder)).collect(), &job, |event| {
-            events.push(event)
-        });
+    let run = batch(
+        &setup.pool,
+        (0..3).map(|n| item(n, &encoder)).collect(),
+        &job,
+    );
     let control = async {
         let a = started.recv().await.unwrap();
         let b = started.recv().await.unwrap();
@@ -166,20 +182,47 @@ async fn two_workers_encode_together_and_a_third_item_waits() {
         .await
         .unwrap();
     let batch = batch.unwrap();
-    assert_eq!(batch.entries().len(), 3);
-    for (n, entry) in batch.entries().enumerate() {
+    assert_eq!(batch.len(), 3);
+    for (n, encoded) in batch.iter().enumerate() {
         let e = encoding(encoder.clone());
         assert_eq!(
-            entry.key(),
-            e.id.derivative_key(master(n as u8).asset, e.profile, e.gain_tags)
+            encoded.entry().key(),
+            e.id.derivative_key(master(n as u8).asset, e.profile, GainTags::default())
                 .unwrap()
         );
     }
-    assert_eq!(
-        events.iter().map(|e| e.completed).collect::<Vec<_>>(),
-        [1, 2, 3]
+}
+
+#[tokio::test]
+async fn a_limited_batch_leaves_the_other_workers_to_others() {
+    let setup = Setup::new(2, u64::MAX);
+    let (encoder, mut started) = held();
+    let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
+    let (job, other) = (setup.job(1), setup.job(2));
+    let mut done = Vec::new();
+    let run = setup.pool.encode_batch_limited(
+        vec![item(0, &encoder), item(1, &encoder)],
+        NonZeroUsize::MIN,
+        &job,
+        |_, result| done.push(result.unwrap().entry().key()),
     );
-    assert!(events.iter().all(|e| e.total == 3 && e.size_bytes > 0));
+    let control = async {
+        let first = started.recv().await.unwrap();
+        // The second worker takes another's encode from start to finish. A
+        // second item of the batch would have been ahead of it, and held.
+        batch(&setup.pool, vec![item(2, &fast)], &other)
+            .await
+            .unwrap();
+        assert!(started.try_recv().is_err());
+        first.finish.send(Ok(())).unwrap();
+        let second = started.recv().await.unwrap();
+        second.finish.send(Ok(())).unwrap();
+    };
+    let (run, ()) = tokio::time::timeout(WAIT, async { tokio::join!(run, control) })
+        .await
+        .unwrap();
+    run.unwrap();
+    assert_eq!(done.len(), 2);
 }
 
 #[tokio::test]
@@ -188,8 +231,8 @@ async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() 
     let (encoder, mut started) = held();
     let a = setup.job(1);
     let b = setup.job(2);
-    let mut first = Box::pin(setup.pool.ensure_batch(vec![item(0, &encoder)], &a, |_| {}));
-    let mut second = Box::pin(setup.pool.ensure_batch(vec![item(0, &encoder)], &b, |_| {}));
+    let mut first = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &a));
+    let mut second = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &b));
     let only = wait_for_encoder(&mut first, &mut started).await;
     assert!(second.as_mut().now_or_never().is_none());
     setup.store.cancels.lock().unwrap().insert(1);
@@ -200,24 +243,22 @@ async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() 
     assert!(matches!(&*e, Error::JobStopped(JobStop::Cancelled)));
     only.finish.send(Ok(())).unwrap();
     let survivor = tokio::time::timeout(WAIT, second).await.unwrap().unwrap();
-    let path = survivor.entries().next().unwrap().path().to_owned();
+    let path = survivor[0].entry().path().to_owned();
     assert!(path.exists());
     assert!(started.try_recv().is_err());
     // The second batch independently pins a hit, even under a zero-byte budget.
-    let another = setup
-        .pool
-        .ensure_batch(vec![item(0, &encoder)], &b, |_| {})
+    let another = batch(&setup.pool, vec![item(0, &encoder)], &b)
         .await
         .unwrap();
     drop(survivor);
     assert!(path.exists());
-    let pressure = setup.pool.ensure_batch(vec![item(1, &encoder)], &b, |_| {});
+    let pressure = batch(&setup.pool, vec![item(1, &encoder)], &b);
     let complete = async { started.recv().await.unwrap().finish.send(Ok(())).unwrap() };
     let (pressure, ()) = tokio::time::timeout(WAIT, async { tokio::join!(pressure, complete) })
         .await
         .unwrap();
     let pressure = pressure.unwrap();
-    let other_path = pressure.entries().next().unwrap().path().to_owned();
+    let other_path = pressure[0].entry().path().to_owned();
     drop(pressure);
     tokio::time::timeout(WAIT, async {
         while other_path.exists() {
@@ -239,16 +280,8 @@ async fn a_shared_error_reaches_both_callers_and_the_next_attempt_can_retry() {
     let setup = Setup::new(1, 0);
     let (encoder, mut started) = held();
     let job = setup.job(1);
-    let mut a = Box::pin(
-        setup
-            .pool
-            .ensure_batch(vec![item(0, &encoder)], &job, |_| {}),
-    );
-    let mut b = Box::pin(
-        setup
-            .pool
-            .ensure_batch(vec![item(0, &encoder)], &job, |_| {}),
-    );
+    let mut a = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &job));
+    let mut b = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &job));
     let run = async {
         let once = wait_for_encoder(&mut a, &mut started).await;
         assert!(b.as_mut().now_or_never().is_none());
@@ -257,9 +290,7 @@ async fn a_shared_error_reaches_both_callers_and_the_next_attempt_can_retry() {
             .unwrap();
         let a = a.await.unwrap_err();
         assert!(a.to_string().contains("codec failure"));
-        let retry = setup
-            .pool
-            .ensure_batch(vec![item(0, &encoder)], &job, |_| {});
+        let retry = batch(&setup.pool, vec![item(0, &encoder)], &job);
         let control = async {
             started.recv().await.unwrap().finish.send(Ok(())).unwrap();
         };
@@ -270,59 +301,415 @@ async fn a_shared_error_reaches_both_callers_and_the_next_attempt_can_retry() {
     tokio::time::timeout(WAIT, run).await.unwrap();
 }
 
+fn transfer(n: u8, audio: TransferAudio, packaging: Packaging) -> TransferItem {
+    TransferItem {
+        master: master(n),
+        audio,
+        packaging: Arc::new(packaging),
+    }
+}
+
+fn titled(title: &str) -> Packaging {
+    Packaging {
+        tags: Tags {
+            title: Some(title.into()),
+            replay_gain: GainTags {
+                track: crate::transcode::GainTag {
+                    gain_db: Some(-3.0),
+                    peak: Some(0.5),
+                },
+                ..GainTags::default()
+            },
+            ..Tags::default()
+        },
+        cover: None,
+        id3v1: false,
+    }
+}
+
+async fn bytes_of(transfer: &PreparedTransfer) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    transfer
+        .reader()
+        .await
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+fn scratch_files(setup: &Setup) -> usize {
+    setup.dir.path().join("tmp").read_dir().unwrap().count()
+}
+
+fn encodes(setup: &Setup) -> i64 {
+    setup
+        .store
+        .read(|db| Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))?))
+        .unwrap()
+}
+
 #[tokio::test]
-async fn concurrent_packages_share_a_pin_and_edits_reuse_the_derivative() {
+async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
     let setup = Setup::new(2, u64::MAX);
     let (encoder, mut started) = held();
-    let job = setup.job(1);
-    let make = |title: &str, cover: Option<Cover>| BatchItem::Package {
-        master: master(0),
-        audio: PackageAudio::Encode(encoding(encoder.clone())),
-        packaging: Arc::new(Packaging {
-            tags: Tags {
-                title: Some(title.into()),
-                ..Tags::default()
-            },
-            cover,
-            id3v1: true,
-        }),
-    };
-    let png = |color| {
-        let pixels = image::RgbImage::from_pixel(8, 4, image::Rgb([color, 2, 3]));
-        let mut bytes = io::Cursor::new(Vec::new());
-        pixels
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-        Cover::new(bytes.into_inner().into(), 4)
-    };
+    let encode = || TransferAudio::Encode(encoding(encoder.clone()));
     let work = async {
-        let first = setup
-            .pool
-            .ensure_batch(vec![make("One", None)], &job, |_| {});
-        let other =
-            setup
-                .pool
-                .ensure_batch(vec![make("One", None), make("Two", None)], &job, |_| {});
+        let one = setup.pool.prepare(transfer(0, encode(), titled("One")));
+        let two = setup.pool.prepare(transfer(0, encode(), titled("Two")));
         let control = async {
             started.recv().await.unwrap().finish.send(Ok(())).unwrap();
         };
-        let (a, b, ()) = tokio::join!(first, other, control);
-        let (a, b) = (a.unwrap(), b.unwrap());
-        assert!(Arc::ptr_eq(&a.entries[0], &b.entries[0]));
-        assert_ne!(b.entries[0].entry.key(), b.entries[1].entry.key());
-        let edits = setup
+        let (one, two, ()) = tokio::join!(one, two, control);
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_ne!(one.expected().digest, two.expected().digest);
+        assert_ne!(one.id(), two.id());
+        assert!(started.try_recv().is_err());
+        for copy in [&one, &two] {
+            let bytes = bytes_of(copy).await;
+            let expected = copy.expected();
+            assert_eq!(expected.signature.bytes, bytes.len() as u64);
+            assert_eq!(expected.digest.0, *blake3::hash(&bytes).as_bytes());
+            assert_eq!(copy.codec(), Codec::Mp3);
+            // A short file's sample is all of it.
+            assert_eq!(expected.signature.sampled, expected.digest);
+        }
+        // Made again later, the copy is the same bytes.
+        let again = setup
             .pool
-            .ensure_batch(
-                vec![make("Two", Some(png(9))), make("Two", Some(png(10)))],
-                &job,
-                |_| {},
-            )
+            .prepare(transfer(0, encode(), titled("One")))
             .await
             .unwrap();
-        assert_ne!(edits.entries[0].entry.key(), edits.entries[1].entry.key());
-        assert!(started.try_recv().is_err());
+        assert_eq!(again.expected(), one.expected());
     };
     tokio::time::timeout(WAIT, work).await.unwrap();
+}
+
+#[tokio::test]
+async fn gain_in_the_audio_is_not_tagged_as_well() {
+    let setup = Setup::new(1, u64::MAX);
+    let (encoder, mut started) = held();
+    let mut baked = encoding(encoder.clone());
+    baked.profile.dsp.replay_gain = ReplayGain::Track;
+    let tagged = encoding(encoder);
+    let mut copies = Vec::new();
+    for encoding in [baked.clone(), tagged] {
+        let run = setup
+            .pool
+            .prepare(transfer(0, TransferAudio::Encode(encoding), titled("One")));
+        let control = async { started.recv().await.unwrap().finish.send(Ok(())).unwrap() };
+        let (copy, ()) = tokio::time::timeout(WAIT, async { tokio::join!(run, control) })
+            .await
+            .unwrap();
+        copies.push(bytes_of(&copy.unwrap()).await);
+    }
+    let says = |bytes: &[u8]| {
+        bytes
+            .windows(21)
+            .any(|part| part == b"REPLAYGAIN_TRACK_GAIN")
+    };
+    assert_eq!((says(&copies[0]), says(&copies[1])), (false, true));
+
+    // A gain that has not been read is not taken for none.
+    let mut unread = transfer(0, TransferAudio::Encode(baked), titled("One"));
+    unread.master.gain = None;
+    assert!(setup.pool.prepare(unread).await.is_err());
+}
+
+#[tokio::test]
+async fn a_transfer_owns_its_file_and_a_reader_holds_it() {
+    let setup = Setup::new(1, 0);
+    let flac = || transfer(0, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let copy = setup.pool.prepare(flac()).await.unwrap();
+    assert_eq!(scratch_files(&setup), 1);
+    let first = bytes_of(&copy).await;
+    // A reader that has ended leaves the file to the next.
+    assert_eq!(scratch_files(&setup), 1);
+    assert_eq!(bytes_of(&copy).await, first);
+    let mut reader = copy.reader().await.unwrap();
+    drop(copy);
+    assert_eq!(scratch_files(&setup), 1);
+    let mut held = Vec::new();
+    reader.seek(SeekFrom::Start(100)).unwrap();
+    reader.read_to_end(&mut held).unwrap();
+    assert_eq!(held, first[100..]);
+    drop(reader);
+    assert_eq!(scratch_files(&setup), 0);
+}
+
+#[tokio::test]
+async fn a_copy_whose_file_has_gone_is_made_again_only_if_it_is_the_same() {
+    let setup = Setup::new(1, 0);
+    let path = setup.dir.path().join("master.flac");
+    fs::copy(fixture("a.flac"), &path).unwrap();
+    let mut item = transfer(0, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    item.master.facts = FileFacts::of(&path.metadata().unwrap());
+    item.master.path = path.clone();
+    let copy = setup.pool.prepare(item).await.unwrap();
+    let first = bytes_of(&copy).await;
+    let lose = || {
+        for entry in setup.dir.path().join("tmp").read_dir().unwrap() {
+            fs::remove_file(entry.unwrap().path().join("audio.part")).unwrap();
+        }
+    };
+    lose();
+    assert_eq!(bytes_of(&copy).await, first);
+    lose();
+    fs::copy(fixture("b.flac"), &path).unwrap();
+    assert!(matches!(
+        copy.reader().await.unwrap_err(),
+        TransferError::Changed
+    ));
+}
+
+#[tokio::test]
+async fn a_copy_a_reader_holds_still_counts_among_those_that_stand() {
+    let setup = Setup::new(1, 0);
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let mut standing = Vec::new();
+    for n in 0..PREPARED {
+        standing.push(setup.pool.prepare(flac(n as u8)).await.unwrap());
+    }
+    let last = standing.pop().unwrap();
+    let reader = last.reader().await.unwrap();
+    drop(last);
+    // Its transfer has ended, and its file is still on the disk.
+    assert_eq!(scratch_files(&setup), PREPARED);
+    let mut more = Box::pin(setup.pool.prepare(flac(90)));
+    assert!(more.as_mut().now_or_never().is_none());
+    assert_eq!(scratch_files(&setup), PREPARED);
+    drop(reader);
+    let _more = tokio::time::timeout(WAIT, more).await.unwrap().unwrap();
+    assert_eq!(scratch_files(&setup), PREPARED);
+}
+
+#[tokio::test]
+async fn readers_of_a_lost_copy_share_the_one_that_is_made_again() {
+    let setup = Setup::new(2, 0);
+    let flac = transfer(0, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let copy = setup.pool.prepare(flac).await.unwrap();
+    let first = bytes_of(&copy).await;
+    for entry in setup.dir.path().join("tmp").read_dir().unwrap() {
+        fs::remove_file(entry.unwrap().path().join("audio.part")).unwrap();
+    }
+    let (one, two, three) = tokio::time::timeout(WAIT, async {
+        tokio::join!(copy.reader(), copy.reader(), copy.reader())
+    })
+    .await
+    .unwrap();
+    let mut readers = [one.unwrap(), two.unwrap(), three.unwrap()];
+    for pair in readers.windows(2) {
+        assert!(Arc::ptr_eq(&pair[0].scratch, &pair[1].scratch));
+    }
+    for reader in &mut readers {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, first);
+    }
+    assert_eq!(scratch_files(&setup), 1);
+    // It stands in the place of the one that was lost: no other is taken.
+    assert_eq!(
+        setup.pool.context.prepared.available_permits(),
+        PREPARED - 1
+    );
+    drop(readers);
+    drop(copy);
+    assert_eq!(setup.pool.context.prepared.available_permits(), PREPARED);
+}
+
+#[tokio::test]
+async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done() {
+    let setup = Setup::new(2, 0);
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let context = setup.pool.context.clone();
+    let free = || context.prepared.available_permits();
+    let copy = setup.pool.prepare(flac(0)).await.unwrap();
+    let first = bytes_of(&copy).await;
+    let lost = copy.scratch.lock().unwrap().as_ref().unwrap().file();
+    let mut others = Vec::new();
+    for n in 1..PREPARED {
+        others.push(setup.pool.prepare(flac(n as u8)).await.unwrap());
+    }
+    fs::remove_file(lost).unwrap();
+
+    let (begin, mut begun) = tokio::sync::mpsc::unbounded_channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    *context.before_copy.lock().unwrap() = Some(Box::new(move || {
+        begin.send(()).unwrap();
+        let _ = finished.recv_timeout(WAIT);
+    }));
+    let mut abandoned = Box::pin(copy.reader());
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            _ = &mut abandoned => panic!("the copy was made while its worker was held"),
+            begun = begun.recv() => begun.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    drop(abandoned);
+
+    // The worker has the place, so one who asks again makes nothing yet: a
+    // task given to the other worker after it comes first.
+    let again = Arc::new(AtomicBool::new(false));
+    let saw = again.clone();
+    *context.before_copy.lock().unwrap() =
+        Some(Box::new(move || saw.store(true, Ordering::Release)));
+    let mut retry = Box::pin(copy.reader());
+    assert!(retry.as_mut().now_or_never().is_none());
+    tokio::time::timeout(WAIT, context.workers.run(None, |_| Ok(())))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again.load(Ordering::Acquire));
+    assert_eq!(free(), 0);
+    assert!(scratch_files(&setup) <= PREPARED);
+
+    finish.send(()).unwrap();
+    let mut reader = tokio::time::timeout(WAIT, retry).await.unwrap().unwrap();
+    assert!(again.load(Ordering::Acquire));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, first);
+    assert_eq!((free(), scratch_files(&setup)), (0, PREPARED));
+}
+
+// What is open can be unlinked, and stays on the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_copy_a_reader_has_open_counts_beside_the_one_made_again() {
+    let setup = Setup::new(1, 0);
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let free = || setup.pool.context.prepared.available_permits();
+    let lose = || {
+        for entry in setup.dir.path().join("tmp").read_dir().unwrap() {
+            let file = entry.unwrap().path().join("audio.part");
+            fs::remove_file(file).unwrap();
+        }
+    };
+    let copy = setup.pool.prepare(flac(0)).await.unwrap();
+    let mut old = copy.reader().await.unwrap();
+    assert_eq!(free(), PREPARED - 1);
+    lose();
+    let mut new = copy.reader().await.unwrap();
+    assert!(!Arc::ptr_eq(&old.scratch, &new.scratch));
+    assert_eq!(free(), PREPARED - 2);
+    let (mut lost, mut made) = (Vec::new(), Vec::new());
+    old.read_to_end(&mut lost).unwrap();
+    new.read_to_end(&mut made).unwrap();
+    assert_eq!(lost, made);
+    drop(old);
+    assert_eq!(free(), PREPARED - 1);
+    drop(new);
+
+    // With every other place taken it waits only for its own reader.
+    let others: Vec<_> = futures_util::future::try_join_all(
+        (1..PREPARED).map(|n| setup.pool.prepare(flac(n as u8))),
+    )
+    .await
+    .unwrap();
+    let held = copy.reader().await.unwrap();
+    lose();
+    let mut again = Box::pin(copy.reader());
+    assert!(again.as_mut().now_or_never().is_none());
+    drop(held);
+    let reader = tokio::time::timeout(WAIT, again).await.unwrap().unwrap();
+    drop(reader);
+    // With none open it takes its own place, at capacity too.
+    let copy_file = copy.scratch.lock().unwrap().as_ref().unwrap().file();
+    fs::remove_file(copy_file).unwrap();
+    assert_eq!(free(), 0);
+    let _reader = tokio::time::timeout(WAIT, copy.reader())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(free(), 0);
+    drop(others);
+}
+
+#[tokio::test]
+async fn an_encode_is_held_until_its_own_transfer_ends_and_only_a_few_stand_at_once() {
+    let setup = Setup::new(1, 0);
+    let fast: Arc<dyn Encoder> = Arc::new(Copies);
+    let encode = |n| {
+        transfer(
+            n,
+            TransferAudio::Encode(encoding(fast.clone())),
+            titled("One"),
+        )
+    };
+    let mut standing = Vec::new();
+    for n in 0..PREPARED {
+        standing.push(setup.pool.prepare(encode(n as u8)).await.unwrap());
+    }
+    assert_eq!(encodes(&setup), PREPARED as i64);
+    assert_eq!(scratch_files(&setup), PREPARED);
+    let mut more = Box::pin(setup.pool.prepare(encode(90)));
+    assert!(more.as_mut().now_or_never().is_none());
+    assert_eq!(scratch_files(&setup), PREPARED);
+    drop(standing.pop());
+    standing.push(tokio::time::timeout(WAIT, more).await.unwrap().unwrap());
+    tokio::time::timeout(WAIT, async {
+        while encodes(&setup) != PREPARED as i64 {
+            // sleep: the hold is let go, and the encode evicted, on a worker.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(standing);
+    assert_eq!(scratch_files(&setup), 0);
+    let Setup { pool, store, .. } = setup;
+    drop(pool);
+    let left: i64 = store
+        .read(|db| Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// An encoder whose encode is a file that can be tagged.
+struct Copies;
+impl Encoder for Copies {
+    fn probe(&self) -> io::Result<Option<EncoderId>> {
+        FakeEncoder.probe()
+    }
+    fn supports(&self, profile: Profile) -> bool {
+        FakeEncoder.supports(profile)
+    }
+    fn encode(
+        &self,
+        _: Pcm,
+        _: Profile,
+        _: blake3::Hash,
+        output: &Path,
+        _: &AtomicBool,
+    ) -> io::Result<()> {
+        fs::copy(fixture("a.mp3"), output).map(|_| ())
+    }
+}
+
+#[tokio::test]
+async fn one_failed_track_says_nothing_of_the_others() {
+    let setup = Setup::new(1, u64::MAX);
+    let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
+    let job = setup.job(1);
+    let mut absent = item(1, &fast);
+    absent.master.path = setup.dir.path().join("offline.flac");
+    let mut results = [None, None, None];
+    setup
+        .pool
+        .encode_batch(
+            vec![item(0, &fast), absent, item(2, &fast)],
+            &job,
+            |index, result| results[index] = Some(result.map(|e| e.entry().key())),
+        )
+        .await
+        .unwrap();
+    let ok: Vec<bool> = results
+        .iter()
+        .map(|result| result.as_ref().unwrap().is_ok())
+        .collect();
+    assert_eq!(ok, [true, false, true]);
 }
 
 #[cfg(unix)]
@@ -346,12 +733,17 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
             out: &Path,
             cancel: &AtomicBool,
         ) -> io::Result<()> {
-            super::super::cli::encode(
+            use super::super::cli::{Feed, encode, from_stdin};
+            encode(
                 Command::new("sh")
                     .args(["-c", r#"echo $$ > "$0"; exec sleep 300"#])
                     .arg(&self.0),
-                pcm,
-                p,
+                from_stdin,
+                Feed {
+                    pcm,
+                    profile: p,
+                    samples: super::super::quantise::Quantiser::wide(),
+                },
                 out,
                 cancel,
             )
@@ -361,11 +753,8 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
     let marker = setup.dir.path().join("pid");
     let encoder: Arc<dyn Encoder> = Arc::new(SleepingCli(marker.clone()));
     let job = setup.job(10);
-    let mut run = Box::pin(setup.pool.ensure_batch(
-        vec![item(0, &encoder), item(1, &encoder)],
-        &job,
-        |_| {},
-    ));
+    let items = vec![item(0, &encoder), item(1, &encoder)];
+    let mut run = Box::pin(batch(&setup.pool, items, &job));
     let read_pid = async {
         loop {
             if let Ok(pid) = fs::read_to_string(&marker)
@@ -418,10 +807,14 @@ async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_las
     let (held, mut started) = held();
     let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
     let mut progress = Vec::new();
-    let mut run = Box::pin(setup.pool.ensure_batch(
+    let mut held_results = Vec::new();
+    let mut run = Box::pin(setup.pool.encode_batch(
         vec![item(0, &fast), item(1, &held)],
         &job,
-        |p| progress.push(p.index),
+        |index, result| {
+            progress.push(index);
+            held_results.push(result);
+        },
     ));
     let _hold = tokio::time::timeout(WAIT, async {
         tokio::select! {
@@ -433,6 +826,7 @@ async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_las
     .unwrap();
     drop(run);
     assert_eq!(progress, [0]);
+    drop(held_results);
     tokio::time::timeout(WAIT, async {
         loop {
             let count: i64 = setup
@@ -453,80 +847,21 @@ async fn dropping_an_incomplete_batch_releases_earlier_results_and_stops_the_las
 }
 
 #[tokio::test]
-async fn pinned_package_hits_survive_derivative_eviction_and_an_offline_master() {
-    let setup = Setup::new(1, 0);
-    let (backend, mut started) = held();
-    let job = setup.job(1);
-    let package = |master, audio| BatchItem::Package {
-        master,
-        audio,
-        packaging: Arc::default(),
-    };
-    let mut absent = master(0);
-    absent.path = setup.dir.path().join("offline.flac");
-    let encode = || PackageAudio::Encode(encoding(backend.clone()));
-    let run = setup.pool.ensure_batch(
-        vec![
-            package(master(0), encode()),
-            package(master(1), PackageAudio::PassThrough(Codec::Flac)),
-        ],
-        &job,
-        |_| {},
-    );
-    let control = async { started.recv().await.unwrap().finish.send(Ok(())).unwrap() };
-    let (run, ()) = tokio::time::timeout(WAIT, async { tokio::join!(run, control) })
-        .await
-        .unwrap();
-    let pinned = run.unwrap();
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let count: i64 = setup
-                .store
-                .read(|db| {
-                    Ok(db.query_row(
-                        "SELECT count(*) FROM transcode_entry WHERE layer='derivative'",
-                        [],
-                        |r| r.get(0),
-                    )?)
-                })
-                .unwrap();
-            if count == 0 {
-                break;
-            }
-            // sleep: wait until the worker has released and evicted the package's input.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let hit = setup
-        .pool
-        .ensure_batch(vec![package(absent, encode())], &job, |_| {})
-        .await
-        .unwrap();
-    assert_eq!(
-        hit.entries().next().unwrap().key(),
-        pinned.entries().next().unwrap().key()
-    );
-    assert!(pinned.entries().all(|entry| entry.path().is_file()));
-    assert!(started.try_recv().is_err());
-}
-
-#[tokio::test]
 async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     let setup = Setup::new(1, 0);
     let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
     let job = setup.job(1);
-    let batch = setup
-        .pool
-        .ensure_batch(vec![item(0, &fast)], &job, |_| {})
+    let made = batch(&setup.pool, vec![item(0, &fast)], &job)
         .await
         .unwrap();
-    let path = batch.entries().next().unwrap().path().to_owned();
+    let path = made[0].entry().path().to_owned();
     fs::remove_file(&path).unwrap();
     fs::create_dir(path).unwrap();
-    drop(batch);
-    assert!(matches!(setup.pool.close(), Err(Error::Io(_))));
+    drop(made);
+    assert!(matches!(
+        Arc::into_inner(setup.pool).unwrap().close(),
+        Err(Error::Io(_))
+    ));
     let indexed: i64 = setup
         .store
         .read(|db| Ok(db.query_row("SELECT count(*) FROM transcode_entry", [], |row| row.get(0))?))
@@ -534,47 +869,27 @@ async fn closing_the_pool_reports_a_failed_deferred_eviction() {
     assert_eq!(indexed, 1, "an unsuccessful unlink must be retryable");
 }
 
-fn flac(n: u8) -> BatchItem {
-    BatchItem::Package {
-        master: master(n),
-        audio: PackageAudio::PassThrough(Codec::Flac),
-        packaging: Arc::default(),
-    }
-}
-
 #[tokio::test]
-async fn cached_audio_and_packages_are_available_with_every_encoder_busy() {
+async fn cached_audio_is_available_with_every_encoder_busy() {
     let setup = Setup::new(1, u64::MAX);
     let job = setup.job(1);
     let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
-    let cached = vec![item(0, &fast), flac(1)];
-    let first = setup
-        .pool
-        .ensure_batch(cached.clone(), &job, |_| {})
-        .await
-        .unwrap();
+    let cached = vec![item(0, &fast)];
+    let first = batch(&setup.pool, cached.clone(), &job).await.unwrap();
     let (encoder, mut started) = held();
-    let mut busy = Box::pin(
-        setup
-            .pool
-            .ensure_batch(vec![item(2, &encoder)], &job, |_| {}),
-    );
+    let mut busy = Box::pin(batch(&setup.pool, vec![item(2, &encoder)], &job));
     let active = wait_for_encoder(&mut busy, &mut started).await;
-    let hit = tokio::time::timeout(WAIT, setup.pool.ensure_batch(cached, &job, |_| {}))
+    let hit = tokio::time::timeout(WAIT, batch(&setup.pool, cached, &job))
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        hit.entries()
-            .map(CacheEntry::key)
-            .eq(first.entries().map(CacheEntry::key))
-    );
+    assert_eq!(hit[0].entry().key(), first[0].entry().key());
     active.finish.send(Ok(())).unwrap();
     busy.await.unwrap();
 }
 
 #[tokio::test]
-async fn a_retry_waits_for_cleanup_while_another_track_can_package() {
+async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
     struct Unwind {
         encoder: Held,
         unwinding: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
@@ -611,30 +926,23 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_package() {
         encoder: Held(start),
         unwinding,
     });
-    let mut old = Box::pin(
-        setup
-            .pool
-            .ensure_batch(vec![item(0, &encoder)], &job, |_| {}),
-    );
+    let mut old = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &job));
     let _old = wait_for_encoder(&mut old, &mut started).await;
     drop(old);
     let release = tokio::time::timeout(WAIT, stopped.recv())
         .await
         .unwrap()
         .unwrap();
-    let mut retry = Box::pin(
-        setup
-            .pool
-            .ensure_batch(vec![item(0, &encoder)], &job, |_| {}),
-    );
+    let mut retry = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &job));
     assert!(retry.as_mut().now_or_never().is_none());
-    let other = setup.pool.ensure_batch(vec![flac(1)], &job, |_| {});
+    let flac = |n| transfer(n, TransferAudio::PassThrough(Codec::Flac), titled("One"));
+    let other = setup.pool.prepare(flac(1));
     tokio::time::timeout(WAIT, other).await.unwrap().unwrap();
     assert!(started.try_recv().is_err());
     release.send(()).unwrap();
     let active = wait_for_encoder(&mut retry, &mut started).await;
-    // Package a cache miss while the second encode is still consuming its worker.
-    tokio::time::timeout(WAIT, setup.pool.ensure_batch(vec![flac(2)], &job, |_| {}))
+    // Tag a copy while the second encode is still consuming its worker.
+    tokio::time::timeout(WAIT, setup.pool.prepare(flac(2)))
         .await
         .unwrap()
         .unwrap();

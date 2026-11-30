@@ -10,9 +10,24 @@ pub use crate::playback::renderer::ReplayGain;
 pub struct Dsp {
     pub replay_gain: ReplayGain,
     pub max_rate_hz: Option<u32>,
+    /// FLAC only: a lossy format has no bits a sample. It is left out of
+    /// the canonical form where there is none, so that the keys of the
+    /// encodes made before it are still theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bits: Option<u16>,
 }
 
 impl Dsp {
+    /// Whether a master of this rate and depth is above a ceiling. A depth
+    /// that is not known is not.
+    pub fn lowers(self, rate_hz: i64, bits: Option<i64>) -> bool {
+        self.max_rate_hz.is_some_and(|max| rate_hz > i64::from(max))
+            || self
+                .max_bits
+                .zip(bits)
+                .is_some_and(|(max, bits)| bits > i64::from(max))
+    }
+
     pub(super) fn validate(self) -> io::Result<()> {
         if self.max_rate_hz.is_some_and(|hz| {
             !matches!(
@@ -32,6 +47,9 @@ impl Dsp {
             )
         }) {
             return Err(io::Error::other("unsupported sample-rate ceiling"));
+        }
+        if self.max_bits.is_some_and(|bits| !matches!(bits, 16 | 24)) {
+            return Err(io::Error::other("a bit-depth ceiling is 16 or 24"));
         }
         Ok(())
     }
@@ -95,9 +113,12 @@ impl Profile {
             } if !(6..=256).contains(&bitrate_kbps) || complexity > 10 => Err(io::Error::other(
                 "Opus requires 6–256 kbps and complexity 0–10",
             )),
-            Target::Flac {} if self.dsp != Dsp::default() => Err(io::Error::other(
-                "FLAC pass-through requires unchanged audio",
-            )),
+            Target::Flac {} if self.dsp.replay_gain != ReplayGain::Off => {
+                Err(io::Error::other("FLAC keeps its gain in tags"))
+            }
+            Target::Mp3 { .. } | Target::Opus { .. } if self.dsp.max_bits.is_some() => {
+                Err(io::Error::other("a bit-depth ceiling requires FLAC"))
+            }
             _ => Ok(()),
         }
     }
@@ -141,6 +162,7 @@ impl From<Profile> for ritornel_contract::transcode::Profile {
             target,
             dsp: wire::Dsp {
                 max_rate_hz: profile.dsp.max_rate_hz,
+                max_bits: profile.dsp.max_bits,
                 replay_gain: match profile.dsp.replay_gain {
                     ReplayGain::Off => wire::ReplayGain::Off,
                     ReplayGain::Album => wire::ReplayGain::Album,

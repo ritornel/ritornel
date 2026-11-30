@@ -4,16 +4,22 @@ mod cache;
 mod cli;
 mod package;
 pub use cache::{CacheEntry, Derivative, Pin, PinOwner, TranscodeCache};
-pub use package::{Artwork, Codec, Package, PackageSource, Tags};
+pub use package::{
+    Artwork, COVER_SIZES, Codec, Package, PackageSource, RitornelId, Sent, TAGGING_VERSION, Tags,
+    projection_key,
+};
 mod pool;
 pub use pool::{
-    Batch, BatchItem, BatchProgress, Cover, Encoding, Master, PackageAudio, Packaging,
-    TranscodePool, Transfer,
+    Cover, EncodeItem, Encoded, Encoding, Master, Packaging, PreparedTransfer, TranscodePool,
+    Transfer, TransferAudio, TransferError, TransferItem, TransferReader,
 };
+mod quantise;
 
 mod profile;
 mod selection;
 
+use ritornel_contract::transcode::TranscodeBlocked;
+use ritornel_domain::selection::Candidate;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +29,18 @@ use crate::playback::{
     FileFacts,
     audio::decode::{self, Opened, Source},
 };
-pub use cli::{LameEncoder, OpusEncoder};
+pub use cli::{FlacEncoder, LameEncoder, OpusEncoder};
 pub use profile::{Dsp, Mp3, Profile, ReplayGain, Target, Vbr};
-pub use selection::{SourceChoice, choose_source};
+pub use selection::{SourceChoice, SourceCopy, choose_source};
+
+/// The most bits a sample a FLAC encode holds: what the decoder's samples do.
+pub(crate) const DEEPEST_FLAC: u16 = 24;
+
+/// Whether audio, by its codec and the bits a sample where those are known,
+/// holds more than a FLAC encode does. Floating point always does.
+fn deeper_than_flac(codec: &str, bits: Option<i64>) -> bool {
+    codec.starts_with("pcm_f") || bits.is_some_and(|bits| bits > i64::from(DEEPEST_FLAC))
+}
 
 /// One master held open read-only, ready to stream once. Sample blocks are
 /// interleaved in source channel order.
@@ -33,6 +48,7 @@ pub use selection::{SourceChoice, choose_source};
 pub struct Pcm {
     source: Source,
     opened: Opened,
+    seed: blake3::Hash,
 }
 
 impl Pcm {
@@ -40,7 +56,48 @@ impl Pcm {
         let opened = Opened::open(path, facts).map_err(decode_error)?;
         let mut source = Source::of(&opened, 0).map_err(decode_error)?;
         source.discover_channels().map_err(decode_error)?;
-        Ok(Self { source, opened })
+        Ok(Self {
+            source,
+            opened,
+            seed: blake3::Hash::from_bytes([0; 32]),
+        })
+    }
+
+    /// What the library holds of this master: the audio, which dither is
+    /// seeded from, and the gain its tags give, which a key was made with
+    /// and so is the gain applied.
+    pub fn known_as(mut self, asset: AudioAsset, gain: GainTags) -> Self {
+        self.seed = asset.hash;
+        self.source.tags = gain;
+        self
+    }
+
+    /// The bits a sample an encode of FLAC is written with: the master's,
+    /// or the ceiling where that is lower.
+    pub(super) fn width(&self, dsp: Dsp) -> u16 {
+        let master = match self.source.info.bits {
+            Some(bits) if bits <= 16 => 16,
+            _ => DEEPEST_FLAC,
+        };
+        dsp.max_bits.map_or(master, |max| max.min(master))
+    }
+
+    /// Whether the master holds more than a FLAC encode does, and no ceiling
+    /// says it may be written with less.
+    pub(super) fn too_deep(&self, dsp: Dsp) -> bool {
+        let info = &self.source.info;
+        dsp.max_bits.is_none() && deeper_than_flac(&info.codec, info.bits.map(i64::from))
+    }
+
+    /// Whether writing `width` bits a sample loses what the samples hold,
+    /// so that dither stands in for it.
+    pub(super) fn loses(&self, dsp: Dsp, width: u16) -> bool {
+        let (rate, _) = self.source.spec();
+        self.source
+            .info
+            .bits
+            .is_none_or(|bits| bits > u32::from(width))
+            || dsp.max_rate_hz.is_some_and(|max| max < rate)
     }
 
     pub fn spec(&self, dsp: Dsp) -> io::Result<PcmSpec> {
@@ -187,7 +244,7 @@ impl Encoder for FakeEncoder {
     }
 
     fn supports(&self, profile: Profile) -> bool {
-        profile.validate().is_ok() && !matches!(profile.target, Target::Flac {})
+        profile.validate().is_ok()
     }
 
     fn encode(
@@ -233,48 +290,96 @@ fn publish(stage: tempfile::NamedTempFile, output: &Path, cancel: &AtomicBool) -
     Ok(())
 }
 
+/// The master chosen for one appearance, and how it is sent.
+#[derive(Debug, Clone)]
+pub enum MasterChoice {
+    PassThrough(Master, Codec),
+    Encode(Master),
+    Blocked(TranscodeBlocked),
+}
+
 impl crate::LibraryStore {
-    /// The highest-ranked local lossless copy, restricted to FLAC for pass-through.
+    /// The copy of an appearance on `server` to send in `profile`, by
+    /// [`choose_source`], with what the scan recorded of it. A copy whose
+    /// file is not there now is passed over, and no file is opened.
     pub fn transcode_master(
         &self,
         appearance: crate::Id,
         server: crate::Id,
         roots: &std::collections::HashMap<String, std::path::PathBuf>,
-        flac_only: bool,
-    ) -> Result<Option<Master>, crate::Error> {
-        use crate::playback::Catalog;
-        use rusqlite::OptionalExtension;
-        for copy in Catalog::copies(self, appearance, server)? {
-            let Some(path) = copy.path(roots) else {
+        profile: Profile,
+        accepts: impl Fn(Codec) -> bool,
+    ) -> Result<MasterChoice, crate::Error> {
+        let copies = self.ranked_copies(appearance, server)?;
+        let mut found = Vec::new();
+        for (candidate, copy) in copies {
+            let Some(path) = copy.path(roots).filter(|path| path.is_file()) else {
                 continue;
             };
-            let asset = self.read(|db| {
-                let sql = "SELECT hash_scheme, audio_hash FROM audio_asset
-                           WHERE public_id = ?1 AND lossless = 1 AND (?2 = 0 OR codec = 'flac')";
-                Ok(db
-                    .query_row(
-                        sql,
-                        rusqlite::params![copy.asset().as_bytes(), flac_only],
-                        |row| {
-                            Ok(AudioAsset {
+            let asset = copy.asset();
+            let item = copy.source_item();
+            let revision = copy.revision_no();
+            let (audio, codec, container, gain) = self.read(|db| {
+                let (audio, codec) = db.query_row(
+                    "SELECT hash_scheme, audio_hash, codec FROM audio_asset WHERE public_id = ?1",
+                    [asset.as_bytes()],
+                    |row| {
+                        Ok((
+                            AudioAsset {
                                 scheme: row.get(0)?,
                                 hash: row.get::<_, [u8; 32]>(1)?.into(),
-                            })
-                        },
-                    )
-                    .optional()?)
+                            },
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )?;
+                let (row, container): (i64, Option<String>) = db.query_row(
+                    "SELECT si.id, json_extract(sr.payload_json, '$.container')
+                     FROM source_item si
+                     JOIN source_item_revision sr ON sr.source_item_id = si.id
+                     WHERE si.public_id = ?1 AND sr.revision_no = ?2",
+                    (item.as_bytes(), revision),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let gain = crate::replay_gain::of_revision(db, row, revision)?;
+                Ok((audio, codec, container, gain))
             })?;
-            if let Some(asset) = asset
-                && path.is_file()
-            {
-                return Ok(Some(Master {
-                    asset,
+            found.push((
+                candidate,
+                codec,
+                container,
+                Master {
                     path,
+                    asset: audio,
                     facts: copy.facts(),
-                }));
-            }
+                    gain,
+                },
+            ));
         }
-        Ok(None)
+        let copies: Vec<_> = found
+            .iter()
+            .map(|(candidate, codec, container, _)| SourceCopy {
+                candidate,
+                codec,
+                container: container.as_deref(),
+            })
+            .collect();
+        let master = |chosen: &Candidate| {
+            found
+                .iter()
+                .find(|(candidate, ..)| candidate == chosen)
+                .map(|(.., master)| master.clone())
+                .ok_or(crate::Error::Corrupt("a master was chosen from no copy"))
+        };
+        Ok(
+            match choose_source(&copies, profile, accepts).map_err(crate::Error::Io)? {
+                SourceChoice::PassThrough(chosen, codec) => {
+                    MasterChoice::PassThrough(master(chosen)?, codec)
+                }
+                SourceChoice::Encode(chosen) => MasterChoice::Encode(master(chosen)?),
+                SourceChoice::Blocked(reason) => MasterChoice::Blocked(reason),
+            },
+        )
     }
 }
 

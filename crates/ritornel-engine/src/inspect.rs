@@ -35,6 +35,13 @@ pub(crate) const SERVER_ALLOWLIST: &[&str] = &[
     "transcode_entry",
     "transcode_pin",
     "transcode_size_hint",
+    "sync_plan",
+    "sync_plan_action",
+    "sync_target_cache",
+    "sync_choice",
+    "sync_eject",
+    "sync_eject_open",
+    "sync_root",
 ];
 
 /// Tables in `server.db` that hold private keys, session hashes, or service
@@ -119,6 +126,18 @@ pub(crate) const LIBRARY_ALLOWLIST: &[&str] = &[
     "answer_dependency",
     "answer_rule",
     "answer_rule_item",
+    "revision_replay_gain",
+    "sync_target",
+    "sync_target_identity",
+    "sync_target_epoch",
+    "sync_rule",
+    "sync_object",
+    "sync_unmanaged",
+    "sync_run",
+    "sync_action",
+    "device_log_read",
+    "device_log_segment",
+    "observation_device_log",
 ];
 
 /// Virtual tables in `library.db` excluded from `inspect.table` (FTS5 index and its
@@ -290,7 +309,13 @@ fn library_table_layer(name: &str) -> TableLayer {
         | "import_run_stream"
         | "stream_device"
         | "alias_observation"
-        | "history_ingest_conflict" => TableLayer::Evidence,
+        | "history_ingest_conflict"
+        | "device_log_read"
+        | "device_log_segment"
+        | "observation_device_log"
+        | "sync_object"
+        | "sync_run"
+        | "sync_action" => TableLayer::Evidence,
         "metadata_edit"
         | "identity_decision"
         | "assignment"
@@ -314,11 +339,25 @@ fn library_table_layer(name: &str) -> TableLayer {
         | "release_group"
         | "release"
         | "track_appearance"
-        | "picture_folder" => TableLayer::Decision,
-        "schema_migration" | "server" | "library_meta" | "library_revision" | "library_command"
-        | "library_setting" | "metadata_source" | "library_root" | "source_instance"
-        | "listener" | "history_endpoint" | "service_account" | "history_cursor"
-        | "history_delivery" => TableLayer::Bookkeeping,
+        | "picture_folder"
+        | "sync_target"
+        | "sync_rule" => TableLayer::Decision,
+        "schema_migration"
+        | "server"
+        | "library_meta"
+        | "library_revision"
+        | "library_command"
+        | "library_setting"
+        | "metadata_source"
+        | "library_root"
+        | "source_instance"
+        | "listener"
+        | "history_endpoint"
+        | "service_account"
+        | "history_cursor"
+        | "history_delivery"
+        | "sync_target_identity"
+        | "sync_target_epoch" => TableLayer::Bookkeeping,
         _ => TableLayer::Rebuildable,
     }
 }
@@ -326,7 +365,12 @@ fn library_table_layer(name: &str) -> TableLayer {
 fn server_table_layer(name: &str) -> TableLayer {
     match name {
         "listen_staging" => TableLayer::Evidence,
-        "transcode_entry" | "transcode_pin" | "transcode_size_hint" => TableLayer::Rebuildable,
+        "transcode_entry"
+        | "transcode_pin"
+        | "transcode_size_hint"
+        | "sync_plan"
+        | "sync_plan_action"
+        | "sync_target_cache" => TableLayer::Rebuildable,
         _ => TableLayer::Bookkeeping,
     }
 }
@@ -361,6 +405,7 @@ fn is_redacted_server_column(table: &str, column: &str) -> bool {
     matches!(
         (table, column),
         ("root", "abs_path")
+            | ("sync_root", "path")
             | ("server_setting", "value_json")
             | ("command_receipt", "result_json")
             | (
@@ -778,6 +823,7 @@ fn inspect_table_connection(
             for (idx, col) in columns.iter().enumerate() {
                 let redact = match (table, col.name.as_str()) {
                     ("root", "abs_path")
+                    | ("sync_root", "path")
                     | ("job", "params_json" | "current_label" | "error_json" | "checkpoint_json")
                     | ("job_item", "item_ref" | "detail_json")
                     | ("outbox", "last_error") => true,

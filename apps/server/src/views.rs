@@ -104,6 +104,8 @@ mod tests {
         Arc::new(View {
             kind: ListKind::Artists,
             sort: SortKey::Name,
+            by_plays: false,
+            by_ratings: false,
             revision: 1,
             ids: (0..rows).collect(),
             sections: Vec::new(),

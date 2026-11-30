@@ -17,6 +17,8 @@ ritornel-contract.workspace = true
 ritornel-domain.workspace = true
 # What a history source hands over: import records, a cursor and loves.
 ritornel-source.workspace = true
+# What a device family hands over, and what a file on a device must be.
+ritornel-device.workspace = true
 # The audio hash, and the hash a payload and a picture are known by. Pinned
 # exactly because the hash is a stored key.
 blake3 = "=1.8.7"
@@ -51,21 +53,24 @@ sha2 = "0.11.1"
 # a fixture test fails if an upgrade moves any hash. The decoders it brings
 # are what the player needs.
 symphonia = { version = "=0.6.1", features = ["all"] }
-# Covers: decodes the JPEG or PNG a picture is stored as, scales it to a
-# served size and writes it as a JPEG. Only the two formats covers come in.
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Covers: decodes a picture in any format covers come in, scales it to a
+# served size and writes it as a JPEG.
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 # Decomposes text so that a list can be ordered and searched ignoring accents.
 # The version the domain's normaliser pins.
 unicode-normalization = "=0.1.25"
 # Writes projected tags and pictures into a staged audio copy.
 lofty = "=0.25.5"
+# What log lines are written through: the server collects them.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 # The monotonic clock that keeps counting while the machine sleeps, which
 # every listen is stamped with: the standard library's does not on macOS.
 # The server builds it already. `fs` opens a picture folder's files one
-# component at a time, following no link and waiting on no pipe.
+# component at a time, following no link and waiting on no pipe. `process`
+# lowers an encoder's priority.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "time"] }
+rustix = { version = "1.1.6", features = ["fs", "process", "time"] }
 
 # The same on Windows, where the standard library cannot ask: the time
 # since boot, a folder's volume and file index, and where an open file
@@ -95,10 +100,6 @@ default = ["audio-output"]
 # (macOS, Linux and Windows). Without it, a server can still play into the null
 # output, which discards what it is given.
 audio-output = ["dep:cpal"]
-
-[target.'cfg(unix)'.dev-dependencies]
-# Verify that a cancelled encoder has been reaped by its parent.
-rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt"] }

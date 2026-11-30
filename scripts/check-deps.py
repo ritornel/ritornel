@@ -60,8 +60,7 @@ def only(package: str, *allowed: str) -> None:
     forbid(package, *(member for member in members if member != package and member not in allowed))
 
 
-# No client links the engine or SQLite. ritornel-device gets a line here
-# when it arrives.
+# No client links the engine or SQLite.
 forbid("ritornelctl", "ritornel-engine", "rusqlite")
 forbid("ritornel-client", "ritornel-engine", "rusqlite")
 forbid("ritornel-desktop-gpui", "ritornel-engine", "rusqlite", manifest="apps/desktop/Cargo.toml")
@@ -80,6 +79,9 @@ forbid("ritornel-engine", "ritornel-lastfm", "scrobl")
 only("ritornel-musicbrainz", "ritornel-source")
 forbid("ritornel-musicbrainz", "rusqlite")
 forbid("ritornel-engine", "ritornel-musicbrainz", "reqwest")
+
+# A device family builds on these traits and on nothing of the core's.
+only("ritornel-device")
 
 # What Windows asks for that takes unsafe code stands beside the core: it
 # builds on no crate of the workspace, and the engine, the server and the

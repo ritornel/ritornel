@@ -41,8 +41,13 @@ use crate::session::Session;
 
 /// The topics whose events come from the hub. The rest are this server's
 /// own: its player, its queue, and its status.
-pub(crate) const HUB_TOPICS: [Topic; 4] =
-    [Topic::Library, Topic::List, Topic::Jobs, Topic::Players];
+pub(crate) const HUB_TOPICS: [Topic; 5] = [
+    Topic::Library,
+    Topic::List,
+    Topic::Jobs,
+    Topic::Players,
+    Topic::Devices,
+];
 
 /// Whether the hub answers, as the satellite last found.
 #[derive(Debug, Clone, Default)]
@@ -907,7 +912,7 @@ impl Cut {
     }
 }
 
-/// Of `topics`, those the hub is asked for: its library, job and player events. A
+/// Of `topics`, those the hub is asked for: its library, job, player and device events. A
 /// view's list events come on the connection that holds it, unasked.
 fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
     let mut groups = session.subscriptions();

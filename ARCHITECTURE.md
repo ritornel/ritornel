@@ -19,7 +19,7 @@ The server can also be built without its default features but MusicBrainz (`--no
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds nine library crates and two binaries. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
+The main Cargo workspace (`Cargo.toml`) holds ten library crates and two binaries. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
 
 | Path | Role |
 |---|---|
@@ -29,6 +29,7 @@ The main Cargo workspace (`Cargo.toml`) holds nine library crates and two binari
 | `crates/ritornel-engine` | SQLite stores, migrations, library scanning, cover art, audio pipeline, backups, record health, and export. No networking. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch and typed contract calls. |
 | `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
+| `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`). |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
 | `crates/ritornel-windows` | Safe wrappers around the few Win32 calls the standard library cannot make (byte-range locks, file identity, interrupt clock, hidden shutdown window, and, with its `media` feature, the system media transport controls). Empty on non-Windows. |
@@ -42,6 +43,7 @@ Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 ritornel-contract ◄── ritornel-domain ◄── ritornel-engine ◄── ritornel-server
 ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-engine
+ritornel-device   ◄── ritornel-engine
 ritornel-source   ◄── ritornel-lastfm ◄── ritornel-server (optional feature)
 ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (optional feature)
 ```
@@ -95,6 +97,6 @@ Detailed guides for shipped subsystems live under `docs/internals/`:
 - [`docs/internals/history.md`](docs/internals/history.md) — immutable observations, play derivation, monotonic timekeeping, indexed queries, Last.fm sync/scrobbling, and portable export.
 - [`docs/internals/corrections.md`](docs/internals/corrections.md) — sidecars kept with the audio, CD layouts and disc IDs read from them, MusicBrainz lookups behind the library's switch, the album and edition proposals worked out from them, and the answers that say yes or no to one, keep two albums apart, or undo another.
 - [`docs/internals/identity.md`](docs/internals/identity.md) — read-only scanning, audio-only hashing, folder watching, normalization, recording resolution, catalog projection, and scrobble matching.
-- [`docs/internals/transcoding.md`](docs/internals/transcoding.md) — encoder profiles, cached derivatives and packages, verification commands and link-session downloads.
+- [`docs/internals/transcoding.md`](docs/internals/transcoding.md) — encoder profiles, cached encodes, tagged copies made for one transfer, scanned ReplayGain, verification commands and link-session downloads.
 - [`docs/internals/linking.md`](docs/internals/linking.md) — server identity, hub write guard, local owner credentials, sessions, tickets, media tokens, and listener transport bounds.
 - [`docs/internals/desktop.md`](docs/internals/desktop.md) — GPUI desktop workspace, server discovery, frame and whole-page navigation, virtualized walls and cover loading, History/Lean back views, queue, Settings, and offscreen testing.

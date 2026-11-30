@@ -206,11 +206,12 @@ methods! {
     ScanStart: "scan.start", Command, needs: [LibraryWrite],
     ScanStartParams => ScanStarted;
 
-    /// Materialize local lossless tracks with a named profile on the hub.
+    /// Encodes tracks into the hub's cache with a named profile. `jobs.get`
+    /// says what came of each.
     TranscodeStart: "transcode.start", Command, needs: [ServerManage],
     TranscodeParams => JobStarted;
 
-    /// Remove unpinned audio derivatives and packages on the hub.
+    /// Remove unpinned encodes on the hub.
     TranscodePrune: "transcode.prune", Command, needs: [ServerManage],
     TranscodePruneParams => JobStarted;
 
@@ -777,6 +778,82 @@ methods! {
     /// host paths.
     ServerLogsCall: "server.logs", Query, needs: [StatusRead, ServerManage, FoldersManage],
     ServerLogsParams => ServerLogs;
+
+    /// `devices.list`: every portable player and synced folder that is not
+    /// forgotten. A satellite answers with its hub's, as it does every
+    /// `devices.*` call but `devices.addFolder`.
+    DevicesList: "devices.list", Query, needs: [LibraryRead],
+    NoParams => SyncDevicesList;
+
+    /// `devices.get`: one device whole: what is known of it, its room, its
+    /// settings and rules, what the next sync would do, and the run under
+    /// way or the last.
+    DevicesGet: "devices.get", Query, needs: [LibraryRead],
+    SyncDeviceParams => SyncDeviceDetail;
+
+    /// `devices.formats`: each format the hub can make and the device
+    /// plays, with what the device's rules come to in it.
+    DevicesFormats: "devices.formats", Query, needs: [LibraryRead],
+    SyncDeviceParams => SyncDeviceFormats;
+
+    /// `devices.actions`: a page of what a plan would do, or of what a run
+    /// did, flat or grouped. A plan that is no longer the device's is
+    /// refused as `plan_stale`.
+    DevicesActions: "devices.actions", Query, needs: [LibraryRead],
+    SyncDeviceActionsParams => SyncDeviceActions;
+
+    /// `devices.music`: a page of the tracks Ritornel wrote that are on a
+    /// device, flat or grouped, with what is still to be done to each by the
+    /// run under way, or by the plan when none is.
+    DevicesMusic: "devices.music", Query, needs: [LibraryRead],
+    SyncDeviceMusicParams => SyncDeviceMusic;
+
+    /// `devices.unmanaged`: a page of the files in the music root that
+    /// Ritornel did not write.
+    DevicesUnmanaged: "devices.unmanaged", Query, needs: [LibraryRead],
+    SyncDevicePageParams => SyncDeviceUnmanaged;
+
+    /// `devices.plays`: a page of the plays read from a device, newest
+    /// first, with what became of sending each.
+    DevicesPlays: "devices.plays", Query, needs: [LibraryRead],
+    SyncDevicePageParams => SyncDevicePlays;
+
+    /// `devices.set`: a device's name, picture, rules, format and every
+    /// other setting. A device that is new takes them before it is set up.
+    DevicesSet: "devices.set", Command, needs: [LibraryWrite],
+    SetSyncDeviceParams => SyncDeviceUpdated;
+
+    /// `devices.addFolder`: makes a folder on the server called a device.
+    /// It takes a path, so it needs `folders:manage`, and no satellite
+    /// forwards it. A folder that is, holds or is inside one of the
+    /// library's, the data directory or another device's is refused.
+    DevicesAddFolder: "devices.addFolder", Command, needs: [LibraryWrite, FoldersManage],
+    AddSyncFolderParams => SyncDeviceUpdated;
+
+    /// `devices.resolve`: a choice on one conflict or on every one of a
+    /// plan. A choice is on the file the person was shown, by its
+    /// signature, and on no other.
+    DevicesResolve: "devices.resolve", Command, needs: [LibraryWrite],
+    ResolveSyncDeviceParams => SyncDeviceUpdated;
+
+    /// `devices.sync`: starts a run of the plan that was shown, as a job
+    /// that `jobs.cancel` stops. With `beginAgain` it sets up a device that
+    /// is new, or begins a fresh epoch with one whose record was lost. A
+    /// second run of a device is refused as `conflict` with the reason
+    /// `busy`.
+    DevicesSync: "devices.sync", Command, needs: [LibraryWrite],
+    SyncDeviceSyncParams => SyncDeviceStarted;
+
+    /// `devices.eject`: answers once the device is safe to unplug. It is
+    /// refused as `conflict` with the reason `busy` while a run is open.
+    DevicesEject: "devices.eject", Command, needs: [LibraryWrite],
+    SyncDeviceCommandParams => SyncDeviceDone;
+
+    /// `devices.forget`: ends a device. What it played, and the record of
+    /// what was synced to it, stay. It is refused as `conflict` with the
+    /// reason `busy` while a run is open.
+    DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
+    SyncDeviceCommandParams => SyncDeviceDone;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -907,7 +984,20 @@ mod tests {
                 "inspect.conflicts",
                 "library.revisions",
                 "inspect.runtime",
-                "server.logs"
+                "server.logs",
+                "devices.list",
+                "devices.get",
+                "devices.formats",
+                "devices.actions",
+                "devices.music",
+                "devices.unmanaged",
+                "devices.plays",
+                "devices.set",
+                "devices.addFolder",
+                "devices.resolve",
+                "devices.sync",
+                "devices.eject",
+                "devices.forget"
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

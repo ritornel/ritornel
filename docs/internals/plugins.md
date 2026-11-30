@@ -2,7 +2,7 @@
 
 Optional integrations in Ritornel are compiled-in Rust crates behind narrow traits, toggled by Cargo features on `ritornel-server`. The core server owns the library, identity resolution, listening history, audio playback, and the wire contract (`ARCHITECTURE.md`); plugins extend that core without forcing every build to carry every dependency.
 
-This guide covers the plugin crate boundary (`crates/ritornel-source`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
+This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
 
 ## Plugin model
 
@@ -16,7 +16,7 @@ ritornel-source ◄── ritornel-musicbrainz ◄── ritornel-server (featur
 
 This boundary is checked in CI by `scripts/check-deps.py`:
 
-- `ritornel-source` depends on no other workspace crate.
+- `ritornel-source` and `ritornel-device` depend on no other workspace crate.
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
@@ -34,13 +34,29 @@ Plugins do no database storage of their own. A history source parses its externa
 
 Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind` (`Source` or `Sink`) and a single-line log-safe message that never contains credentials.
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins implement them.
+Traits in `ritornel-source` are treated as unstable until at least two plugins implement them, and those in `ritornel-device` until a family reached over MTP has used them.
+
+## Devices
+
+`crates/ritornel-device` defines what a device family implements and the transport-independent types it shares with the engine, as `ritornel-source` does for a source. No family implements it yet.
+
+- **`DeviceDriver`** is one family: what it can do and what its devices play (`Description`), whether a mounted `Volume` is one of its devices (`recognises`), and a session on one (`open`). It never mounts anything.
+- **`DeviceSession`** is one device held open. It reads a probe, an inventory in pages, named objects (`stat`), a range of a file, its play logs, its storage and its marker. It writes an object from a reader (`put`), deletes one, and writes or removes the marker. It closes with or without ejecting. It keeps nothing. On `Probe`, `log_clock` (`LogClock::Local` or `LogClock::Utc`) reports which clock the device writes its play log in where it keeps one (seeded from the first probe that reports one without overwriting a stored choice), and `clock` (`ClockPair`) reports the host's Unix ms alongside the device's raw clock face value encoded as though UTC, interpreted by the hub using the target's stored `log_clock`.
+
+Three things hold for every write:
+
+- **An `Authority`** names the inventory it stands on, the root, the epoch and the bytes to keep free. A session refuses one whose inventory it did not complete itself.
+- **What may be destroyed is shown first.** `delete`, and a `put` that replaces, take the `Signature` (length and sampled digest) of the object that may go. Anything else found there is `DeviceError::Conflict`, and nothing changes.
+- **What is published is whole.** A `put` declares the length and digest of what must be there (`Expected`), and publishes nothing when what arrived is not that. One that replaces nothing publishes only where nothing is.
+
+An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or the persistent ID a device gives it. An `ObjectPath` cannot lead up or be absolute, and `ObjectPath::under` is the only way to make it a path on the host: it refuses a name that some host reads as another place, such as a Windows drive, stream or device, or as another file, so no such file is ever opened, written or deleted. No verb exposes how a device is reached.
 
 ## Shipped crates and Cargo features
 
 | Crate or feature | Role |
 |---|---|
 | `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Question`, `Reply`, `Error`). Zero workspace dependencies. |
+| `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, and data types (`Description`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `Marker`, `DeviceError`). Zero workspace dependencies. |
 | `crates/ritornel-lastfm` | Last.fm plugin built on `scrobl`. Implements `HistorySource` (`LastfmSource`) for chunked, page-checked history import and loved tracks, plus sign-in (`SignIn`, `Account`), Now Playing, and scrobbling (`scrobble` module). Exposes a `fake` feature providing a loopback mock server for integration tests. |
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue`, on `reqwest` with rustls and a runtime of its own: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, at most one request a second. Exposes a `fake` feature providing a loopback mock server for tests. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `corrections.lookup`. The hub is built with it. Without it, `corrections.lookup` answers `unavailable` with the reason `no_catalogue`. |

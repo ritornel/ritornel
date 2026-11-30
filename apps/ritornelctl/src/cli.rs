@@ -89,7 +89,7 @@ Usage:
                    [--data-dir <dir>] [--json]
   ritornelctl server stop [--data-dir <dir>] [--json]
   ritornelctl transcode encoders | stats | prune [--data-dir <dir>] [--json]
-  ritornelctl transcode run --profile <name> [--derivative] <appearance>... [--data-dir <dir>] [--json]
+  ritornelctl transcode run --profile <name> <appearance>... [--data-dir <dir>] [--json]
   ritornelctl backup [--data-dir <dir>] [--json]
   ritornelctl export <folder> [--data-dir <dir>] [--json]
   ritornelctl library create [--data-dir <dir>] [--json]
@@ -206,9 +206,10 @@ Commands:
                    no longer chooses is dropped
   transcode encoders, transcode stats
                    Show detected encoders or cache usage, workers and profiles
-  transcode run    Build a package for each appearance ID with --profile.
-                   Use --derivative for encoded audio without tags or a cover
-  transcode prune  Remove unpinned derivatives and packages
+  transcode run    Encode each appearance ID into the hub's cache with --profile,
+                   and print what came of each. It fails if any was blocked
+                   or could not be encoded
+  transcode prune  Remove unpinned derivatives
   jobs [<job>]     List the server's jobs, newest first, or show one with
                    what its scan found and what could not be read
   identity re-resolve --dry-run
@@ -547,6 +548,8 @@ pub(crate) enum Error {
     PlayFolder(std::io::Error),
     /// The job that was waited for did not succeed. The text is its state.
     Job(&'static str),
+    /// So many tracks of a batch have nothing to send.
+    Transcodes(usize),
     /// There was nothing to do it to.
     Nothing(&'static str),
     /// The file a link is in could not be read.
@@ -581,6 +584,8 @@ impl fmt::Display for Error {
             Self::Archive(error) => write!(f, "{error}"),
             Self::PlayFolder(error) => write!(f, "cannot play that folder: {error}"),
             Self::Job(state) => write!(f, "the job {state}"),
+            Self::Transcodes(1) => f.write_str("1 track was blocked or failed"),
+            Self::Transcodes(count) => write!(f, "{count} tracks were blocked or failed"),
             Self::Nothing(what) => f.write_str(what),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
             Self::StillStopping => f.write_str("the server was asked to stop and has not yet"),

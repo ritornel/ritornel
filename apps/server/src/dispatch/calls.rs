@@ -93,13 +93,41 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
     }
 }
 
+/// What came of each appearance of an encode batch that has ended. Why one
+/// failed can name a path.
+fn transcodes(
+    job: &ritornel_engine::Job,
+    show_paths: bool,
+) -> Result<Vec<ritornel_contract::TranscodeItem>, RpcError> {
+    use ritornel_contract::{TranscodeItem, TranscodeOutcome};
+    if job.kind != "transcode.start" || job.state != ritornel_engine::JobState::Succeeded {
+        return Ok(Vec::new());
+    }
+    let mut items: Vec<TranscodeItem> = job
+        .checkpoint_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| RpcError::new(ErrorCode::Internal, "invalid transcode job result"))?
+        .unwrap_or_default();
+    if !show_paths {
+        for item in &mut items {
+            if let TranscodeOutcome::Failed { reason } = &mut item.outcome {
+                *reason = "the track could not be encoded".to_owned();
+            }
+        }
+    }
+    Ok(items)
+}
+
 /// What a session needs to cancel a job of `kind`: what starting one needs,
 /// so a transcode needs `server:manage` to cancel as it does to start. A
 /// kind no call here starts is cancelled only by a session that holds every
 /// permission.
 fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
     use ritornel_contract::methods::{
-        ImportsApply, ImportsDryRun, ImportsUndo, LastfmSync, TranscodePrune, TranscodeStart,
+        DevicesSync, ImportsApply, ImportsDryRun, ImportsUndo, LastfmSync, TranscodePrune,
+        TranscodeStart,
     };
     match kind {
         // Scans the watcher starts are the same kind as those a call does.
@@ -110,6 +138,7 @@ fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
         crate::lastfm::SYNC_JOB => LastfmSync::NEEDS,
         TranscodeStart::NAME => TranscodeStart::NEEDS,
         TranscodePrune::NAME => TranscodePrune::NEEDS,
+        DevicesSync::NAME => DevicesSync::NEEDS,
         _ => ritornel_contract::Permission::ALL,
     }
 }
@@ -584,21 +613,7 @@ impl Core {
             .failed_job_items(found.id, LISTED)
             .map_err(stored)?;
         Ok(JobDetail {
-            artifacts: if found.kind == "transcode.start"
-                && found.state == ritornel_engine::JobState::Succeeded
-            {
-                found
-                    .checkpoint_json
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()
-                    .map_err(|_| {
-                        RpcError::new(ErrorCode::Internal, "invalid transcode job result")
-                    })?
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            },
+            transcodes: transcodes(&found, show_paths)?,
             job: job_for(&found, show_paths),
             failed_items: if show_paths {
                 items

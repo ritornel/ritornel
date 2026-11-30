@@ -1111,6 +1111,67 @@ mod tests {
     }
 
     #[test]
+    fn migrating_schema_five_keeps_the_encodes_and_ends_the_packaged_jobs() {
+        use crate::JobState;
+        let scratch = Scratch::new();
+        let path = scratch.path().join("server.db");
+        let mut db = Connection::open(&path).unwrap();
+        migrate::run(&mut db, &migrate::SERVER[..5], &FixedClock::at(T0)).unwrap();
+        db.execute_batch(include_str!("../saved/server/0005.sql"))
+            .unwrap();
+        drop(db);
+
+        let store = on_disk(&path).unwrap();
+        assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 5);
+        let (entries, pins, hints) = store
+            .read(|db| {
+                let entries: Vec<(i64, String, i64, i64)> = db
+                    .prepare(
+                        "SELECT id, cache_key, size_bytes, last_used_at_ms FROM transcode_entry",
+                    )?
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let count = |table: &str| {
+                    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                };
+                Ok((
+                    entries,
+                    count("transcode_pin")?,
+                    count("transcode_size_hint")?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(entries, [(3, "1".repeat(64), 1000, 1_794_776_500_000)]);
+        assert_eq!((pins, hints), (0, 1));
+
+        let job = |n: u8| store.job(Id::from_bytes([n; 16])).unwrap().unwrap();
+        // Queued and running, for a layer that is gone.
+        for n in [0xc1, 0xc2] {
+            let job = job(n);
+            assert_eq!(job.state, JobState::Cancelled);
+            assert!(job.finished_at_ms.is_some());
+        }
+        // An encode to warm the cache with is still to do.
+        assert_eq!(job(0xc3).state, JobState::Queued);
+        // A finished one keeps its row and has no result to read.
+        let finished = job(0xc4);
+        assert_eq!(finished.state, JobState::Succeeded);
+        assert_eq!(
+            (finished.finished_at_ms, finished.checkpoint_json),
+            (Some(1_794_776_420_000), None)
+        );
+        // Another kind of job is not touched.
+        assert_eq!(
+            job(0xc5).checkpoint_json.as_deref(),
+            Some(r#"{"kept":true}"#)
+        );
+    }
+
+    #[test]
     fn migrating_schema_four_gives_everything_played_to_the_servers_own_player() {
         use crate::playback::Repeat;
         let scratch = Scratch::new();

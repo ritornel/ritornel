@@ -779,7 +779,7 @@ async fn what_names_the_hubs_folders_is_done_on_the_hub() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, _hub_client, _desk, desk_client) = linked(&scratch).await;
-        for method in ["transcode.start", "transcode.prune"] {
+        for method in ["transcode.start", "transcode.prune", "devices.addFolder"] {
             assert_eq!(
                 code(
                     &desk_client
@@ -2282,7 +2282,7 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
             (status, headers, bytes[end + 4..].to_vec())
         };
 
-        // Seed both cache layers with the production pool, independent of PATH.
+        // Seed the cache with the production pool, independent of PATH.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
         let master = Master {
             asset: AudioAsset {
@@ -2291,6 +2291,7 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
             },
             facts: FileFacts::of(&path.metadata().unwrap()),
             path,
+            gain: Some(GainTags::default()),
         };
         let jobs = ritornel_engine::ServerStore::open_in_memory(
             Arc::new(SystemClock),
@@ -2298,39 +2299,31 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
         )
         .unwrap();
         let cancel = jobs.job_cancel(1, Arc::default()).unwrap();
-        let items = vec![
-            BatchItem::Derivative {
-                master: master.clone(),
-                encoding: Encoding {
-                    backend: Arc::new(FakeEncoder),
-                    id: FakeEncoder.probe().unwrap().unwrap(),
-                    profile: Profile {
-                        target: Target::Mp3 { mode: Mp3::V2 },
-                        dsp: Dsp::default(),
-                    },
-                    gain_tags: GainTags::default(),
+        let item = |target| EncodeItem {
+            master: master.clone(),
+            encoding: Encoding {
+                backend: Arc::new(FakeEncoder),
+                id: FakeEncoder.probe().unwrap().unwrap(),
+                profile: Profile {
+                    target,
+                    dsp: Dsp::default(),
                 },
             },
-            BatchItem::Package {
-                master,
-                audio: PackageAudio::PassThrough(Codec::Flac),
-                packaging: Arc::new(Packaging {
-                    tags: Tags::default(),
-                    cover: None,
-                    id3v1: false,
-                }),
-            },
-        ];
-        let batch = hub
-            .transcode_pool()
-            .ensure_batch(items, &cancel, |_| {})
+        };
+        let items = vec![item(Target::Mp3 { mode: Mp3::V2 }), item(Target::Flac {})];
+        let mut batch = Vec::new();
+        hub.transcode_pool()
+            .encode_batch(items, &cancel, |_, result| batch.push(result.unwrap()))
             .await
             .unwrap();
-        for (entry, (layer, mime)) in batch
-            .entries()
-            .zip([("derivative", "audio/mpeg"), ("packaged", "audio/flac")])
-        {
-            let path = format!("/v1/cache/{layer}/{}", entry.key());
+        for encoded in &batch {
+            let entry = encoded.entry();
+            let mime = match entry.codec() {
+                Codec::Mp3 => "audio/mpeg",
+                Codec::Opus => "audio/ogg",
+                Codec::Flac => "audio/flac",
+            };
+            let path = format!("/v1/cache/derivative/{}", entry.key());
             let content = std::fs::read(entry.path()).unwrap();
             let size = content.len();
             assert_eq!(fetch("GET", &path, None, None, None).await.0, 401);
@@ -2393,11 +2386,14 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
             assert_eq!(status, 416);
             assert!(headers.contains(&format!("content-range: bytes */{size}")));
             for bad in ["abc", "%2E%2E%2Fsecret", &"g".repeat(64)] {
-                let path = format!("/v1/cache/{layer}/{bad}");
+                let path = format!("/v1/cache/derivative/{bad}");
                 assert_eq!(fetch("GET", &path, Some(&link), None, None).await.0, 400);
             }
-            let missing = format!("/v1/cache/{layer}/{}", "0".repeat(64));
+            let missing = format!("/v1/cache/derivative/{}", "0".repeat(64));
             assert_eq!(fetch("GET", &missing, Some(&link), None, None).await.0, 404);
+            // A tagged copy is never served from the cache.
+            let tagged = format!("/v1/cache/packaged/{}", entry.key());
+            assert_eq!(fetch("GET", &tagged, Some(&link), None, None).await.0, 404);
         }
         drop(batch);
         drop((hub_client, desk_client));

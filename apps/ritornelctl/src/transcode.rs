@@ -3,8 +3,9 @@ use crate::cli::{Error, ServerArgs};
 use crate::server;
 use clap::Subcommand;
 use ritornel_client::contract::methods::{TranscodePrune, TranscodeStart};
-use ritornel_client::contract::transcode::ArtifactLayer;
-use ritornel_client::contract::{Id, JobState, TranscodeParams, TranscodePruneParams};
+use ritornel_client::contract::{
+    Id, JobState, TranscodeOutcome, TranscodeParams, TranscodePruneParams,
+};
 use ritornel_client::local;
 use std::io::Write;
 
@@ -16,8 +17,6 @@ pub(crate) enum TranscodeCommand {
     Run {
         #[arg(long)]
         profile: String,
-        #[arg(long)]
-        derivative: bool,
         #[arg(required = true)]
         appearances: Vec<Id>,
         #[command(flatten)]
@@ -55,11 +54,10 @@ pub(crate) fn run(
             }
             return server::print(args, out, &status, serde_json::to_string_pretty, |s| {
                 format!(
-                    "{} of {} used, {} derivatives, {} packages\n{} workers\nProfiles: {}\n",
+                    "{} of {} used, {} derivatives\n{} workers\nProfiles: {}\n",
                     crate::status::size(s.used_bytes),
                     crate::status::size(s.budget_bytes.value),
                     s.derivatives,
-                    s.packages,
                     s.workers.value,
                     s.profiles
                         .value
@@ -74,7 +72,6 @@ pub(crate) fn run(
         TranscodeCommand::Run {
             server,
             profile,
-            derivative,
             appearances,
         } => (
             server,
@@ -82,11 +79,6 @@ pub(crate) fn run(
                 idempotency_key: ritornel_client::idempotency_key()?,
                 profile,
                 appearances,
-                layer: if derivative {
-                    ArtifactLayer::Derivative
-                } else {
-                    ArtifactLayer::Packaged
-                },
             }),
         ),
     };
@@ -115,16 +107,34 @@ pub(crate) fn run(
             text.push_str(e);
             text.push('\n')
         }
-        for a in &d.artifacts {
-            text.push_str(&format!(
-                "{}  {}  {} bytes\n",
-                a.appearance_id, a.key, a.size_bytes
-            ));
+        for item in &d.transcodes {
+            let outcome = match &item.outcome {
+                TranscodeOutcome::Encoded {
+                    key, size_bytes, ..
+                } => format!("encoded  {key}  {size_bytes} bytes"),
+                TranscodeOutcome::PassedThrough => "passed through".to_owned(),
+                TranscodeOutcome::Blocked { reason } => format!("blocked: {}", reason.as_str()),
+                TranscodeOutcome::Failed { reason } => format!("failed: {reason}"),
+            };
+            text.push_str(&format!("{}  {outcome}\n", item.appearance_id));
         }
         text
     })?;
     if detail.job.state != JobState::Succeeded {
         return Err(Error::Job(detail.job.state.as_str()));
+    }
+    let unsent = detail
+        .transcodes
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.outcome,
+                TranscodeOutcome::Blocked { .. } | TranscodeOutcome::Failed { .. }
+            )
+        })
+        .count();
+    if unsent > 0 {
+        return Err(Error::Transcodes(unsent));
     }
     Ok(())
 }

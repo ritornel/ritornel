@@ -1,7 +1,9 @@
 //! Views over an invented library: membership, order, sections, rows,
 //! search, locating and rows that have gone.
 
-use ritornel_contract::{FILTER_VERSION, Filter, ListKind, Predicate, Query, Row, Sort, SortKey};
+use ritornel_contract::{
+    AlbumRef, FILTER_VERSION, Filter, ListKind, Predicate, Query, Row, Sort, SortKey,
+};
 
 use super::fold;
 use crate::invent::testing::{Library, library};
@@ -1055,5 +1057,371 @@ fn loose_songs_after_the_last_album_do_not_hide_it_from_type_to_find() {
     assert_eq!(
         rig.library.list_locate_prefix(&view, "Moss").unwrap(),
         Some(0)
+    );
+}
+
+/// A library with plays, some of its songs rated, and the plays of each
+/// song's recording.
+fn played_and_rated() -> Library {
+    let library = crate::invent::testing::library_drawing(40);
+    let plan = crate::invent::PlaysPlan {
+        plays: 2_000,
+        seed: 5,
+        now_ms: crate::invent::testing::NOW,
+        years: 4,
+        zone: "Europe/London".to_owned(),
+    };
+    crate::invent::invent_plays(&library.store, &plan, |_, _| {}).unwrap();
+    let songs = open(&library, ListKind::Songs, &Query::default());
+    for (at, row) in rows(&library, &songs).into_iter().enumerate().take(30) {
+        let Row::Song(song) = row else { panic!() };
+        let request = WriteRequest {
+            method: "ratings.set",
+            command: None,
+            client: None,
+        };
+        let stars = u32::try_from(at % 10).unwrap() * 10 + 10;
+        library
+            .store
+            .set_rating(request, song.recording_id, Some(stars), |_, _| {
+                String::new()
+            })
+            .unwrap();
+    }
+    library
+}
+
+fn narrowed(predicate: Predicate) -> Query {
+    Query {
+        filter: Some(Filter {
+            version: FILTER_VERSION,
+            predicate,
+        }),
+        ..Query::default()
+    }
+}
+
+fn song_rows(library: &Library, query: &Query) -> Vec<ritornel_contract::SongRow> {
+    rows(library, &open(library, ListKind::Songs, query))
+        .into_iter()
+        .map(|row| match row {
+            Row::Song(song) => song,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn album_rows(library: &Library, query: &Query) -> Vec<ritornel_contract::AlbumTile> {
+    rows(library, &open(library, ListKind::Albums, query))
+        .into_iter()
+        .map(|row| match row {
+            Row::Album(album) => album,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn songs_are_narrowed_by_what_is_said_of_them_and_when_they_came_and_were_played() {
+    let library = played_and_rated();
+    let all = song_rows(&library, &Query::default());
+    let now = library.store.clock().now_ms();
+    let day = 86_400_000;
+    // The middle of when songs came, so that each half has some.
+    let mut added: Vec<i64> = all.iter().filter_map(|song| song.added_at).collect();
+    added.sort_unstable();
+    let days = u32::try_from((now - added[added.len() / 2]) / day + 1).unwrap();
+    type Holds<'a> = Box<dyn Fn(&ritornel_contract::SongRow) -> bool + 'a>;
+    let cases: Vec<(Predicate, Holds<'_>)> = vec![
+        (
+            Predicate::RatedAtLeast { rating: 70 },
+            Box::new(|song| song.rating.is_some_and(|stars| stars >= 70)),
+        ),
+        (
+            Predicate::AddedWithin { days },
+            Box::new(|song| {
+                song.added_at
+                    .is_some_and(|at| at >= now - i64::from(days) * day)
+            }),
+        ),
+        (
+            Predicate::PlayedWithin { days: 200 },
+            Box::new(|song| song.last_played_at.is_some_and(|at| at >= now - 200 * day)),
+        ),
+    ];
+    let mut matched = Vec::new();
+    for (predicate, holds) in &cases {
+        let found = song_rows(&library, &narrowed(predicate.clone()));
+        let by_hand: Vec<_> = all.iter().filter(|song| holds(song)).cloned().collect();
+        assert!(!found.is_empty(), "{predicate:?}");
+        assert!(found.len() <= all.len());
+        assert_eq!(found, by_hand, "{predicate:?}");
+        matched.push(found);
+    }
+    // Every condition of an `all` holds.
+    let of = cases
+        .iter()
+        .map(|(predicate, _)| predicate.clone())
+        .collect();
+    let both = song_rows(&library, &narrowed(Predicate::All { of }));
+    let by_hand: Vec<_> = all
+        .iter()
+        .filter(|song| cases.iter().all(|(_, holds)| holds(song)))
+        .cloned()
+        .collect();
+    assert_eq!(both, by_hand);
+
+    // A record is in where any song of it is.
+    for (at, predicate) in [
+        (0, Predicate::RatedAtLeast { rating: 70 }),
+        (2, Predicate::PlayedWithin { days: 200 }),
+    ] {
+        let on: std::collections::BTreeSet<_> = matched[at]
+            .iter()
+            .filter_map(|song| song.album_title.clone())
+            .collect();
+        let albums = album_rows(&library, &narrowed(predicate));
+        let titles: std::collections::BTreeSet<_> = albums
+            .iter()
+            .filter_map(|album| album.title.clone())
+            .collect();
+        assert!(titles.is_superset(&on) && !titles.is_empty());
+        assert!(titles.len() < library.invented.groups);
+    }
+}
+
+#[test]
+fn a_song_no_file_reaches_any_more_keeps_its_record_in_no_list() {
+    use crate::invent::testing::tamper;
+    let library = played_and_rated();
+    let rated = narrowed(Predicate::RatedAtLeast { rating: 1 });
+    let played = narrowed(Predicate::PlayedWithin { days: 200 });
+    let on = |query: &Query, album: AlbumRef| -> Vec<crate::Id> {
+        let of = vec![
+            query.filter.clone().unwrap().predicate,
+            Predicate::Albums {
+                albums: vec![album],
+            },
+        ];
+        song_rows(&library, &narrowed(Predicate::All { of }))
+            .iter()
+            .map(|song| song.appearance_id)
+            .collect()
+    };
+    let versions = |album: AlbumRef| -> i64 {
+        let group = album.id();
+        library
+            .store
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM release r JOIN release_group rg ON rg.id = r.release_group_id
+                     WHERE rg.public_id = ?1",
+                    [group.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    // Its files are another song's now, or it is merged into another.
+    let retired = "UPDATE source_item SET retired_at_ms = 1 WHERE id IN (
+         SELECT asg.source_item_id FROM assignment asg
+         JOIN track_appearance ta ON ta.id = asg.appearance_id
+         WHERE asg.superseded_at_ms IS NULL AND ta.public_id = ";
+    let merged = "UPDATE track_appearance
+         SET (redirect_to_id, canonical_id) =
+           (SELECT o.id, o.id FROM track_appearance o WHERE o.id <> track_appearance.id LIMIT 1)
+         WHERE id IN (SELECT id FROM track_appearance WHERE public_id = ";
+    for (query, gone) in [
+        (&rated, retired),
+        (&played, retired),
+        (&rated, merged),
+        (&played, merged),
+    ] {
+        let before = album_rows(&library, query);
+        // A record of one version that other songs keep in the library.
+        let (album, songs) = before
+            .iter()
+            .filter(|tile| versions(tile.album) == 1)
+            .map(|tile| (tile, on(query, tile.album)))
+            .find(|(tile, songs)| (songs.len() as u64) < tile.track_count)
+            .expect("a record only some songs of which are in the list");
+        assert!(!songs.is_empty());
+        for song in &songs {
+            let id = song.to_string().replace('-', "");
+            tamper(&library.store, &format!("{gone} X'{id}')"));
+        }
+        let after = album_rows(&library, query);
+        assert_eq!(after.len(), before.len() - 1, "{gone}");
+        assert!(after.iter().all(|tile| tile.album != album.album));
+        let all = album_rows(&library, &Query::default());
+        assert!(all.iter().any(|tile| tile.album == album.album));
+    }
+}
+
+#[test]
+fn a_set_of_artists_records_or_songs_is_those_and_no_others() {
+    let library = library(60);
+    let songs = song_rows(&library, &Query::default());
+    let albums = album_rows(&library, &Query::default());
+    let chosen: Vec<_> = songs
+        .iter()
+        .take(3)
+        .map(|song| song.appearance_id)
+        .collect();
+    let mut found: Vec<_> = song_rows(
+        &library,
+        &narrowed(Predicate::Tracks {
+            appearance_ids: chosen.clone(),
+        }),
+    )
+    .iter()
+    .map(|song| song.appearance_id)
+    .collect();
+    let mut wanted = chosen;
+    found.sort();
+    wanted.sort();
+    assert_eq!(found, wanted);
+
+    let two: Vec<_> = albums.iter().take(2).map(|album| album.album).collect();
+    let set = narrowed(Predicate::Albums {
+        albums: two.clone(),
+    });
+    let found: Vec<_> = album_rows(&library, &set)
+        .iter()
+        .map(|album| album.album)
+        .collect();
+    assert_eq!(found, two);
+    let on = song_rows(&library, &set);
+    assert!(!on.is_empty());
+    assert!(on.iter().all(|song| {
+        albums[..2]
+            .iter()
+            .any(|album| album.title == song.album_title)
+    }));
+
+    let artists: Vec<_> = albums[0].artist_credit.clone().unwrap().artist_ids;
+    let set = narrowed(Predicate::Artists {
+        artist_ids: artists.clone(),
+    });
+    for album in album_rows(&library, &set) {
+        let credited = album.artist_credit.unwrap().artist_ids;
+        assert!(credited.iter().any(|id| artists.contains(id)));
+    }
+    let one = narrowed(Predicate::ByArtist {
+        artist_id: artists[0],
+    });
+    assert!(song_rows(&library, &set).len() >= song_rows(&library, &one).len());
+    // No one is named, so nothing is.
+    for none in [
+        Predicate::Artists { artist_ids: vec![] },
+        Predicate::Albums { albums: vec![] },
+        Predicate::Tracks {
+            appearance_ids: vec![],
+        },
+    ] {
+        assert!(song_rows(&library, &narrowed(none)).is_empty());
+    }
+}
+
+#[test]
+fn records_of_a_kind_are_with_the_songs_on_them() {
+    let library = library(60);
+    let all = album_rows(&library, &Query::default()).len();
+    let kinds = [
+        ritornel_contract::RecordType::Album,
+        ritornel_contract::RecordType::Ep,
+        ritornel_contract::RecordType::Single,
+        ritornel_contract::RecordType::Broadcast,
+        ritornel_contract::RecordType::Other,
+    ];
+    let (mut counted, mut seen) = (0, std::collections::HashSet::new());
+    for kind in kinds {
+        let filter = narrowed(Predicate::OfKind { kind });
+        let albums = album_rows(&library, &filter);
+        let songs = song_rows(&library, &filter);
+        assert_eq!(albums.is_empty(), songs.is_empty(), "{kind:?}");
+        // A record is of one kind, and so is each song on it.
+        for song in &songs {
+            assert!(song.release_id.is_some(), "{kind:?}");
+            assert!(seen.insert(song.appearance_id), "{kind:?}");
+        }
+        for album in &albums {
+            assert!(
+                songs.iter().any(|song| song.album_title == album.title),
+                "{kind:?} {album:?}"
+            );
+        }
+        counted += albums.len();
+    }
+    assert!((1..=all).contains(&counted), "{counted} of {all}");
+}
+
+#[test]
+fn the_most_played_come_first_and_every_order_by_plays_is_total() {
+    let library = played_and_rated();
+    let songs = song_rows(&library, &query(SortKey::Plays));
+    assert!(songs[0].play_count > 0);
+    assert!(
+        songs
+            .windows(2)
+            .all(|pair| pair[0].play_count >= pair[1].play_count)
+    );
+    for kind in [ListKind::Songs, ListKind::Albums] {
+        let view = open(&library, kind, &query(SortKey::Plays));
+        assert_eq!(
+            view.ids,
+            open(&library, kind, &query(SortKey::Plays)).ids,
+            "{kind:?}"
+        );
+        assert!(view.by_plays && !view.by_ratings && view.sections.is_empty());
+        assert_eq!(library.store.list_locate_prefix(&view, "a").unwrap(), None);
+        let mut all = open(&library, kind, &Query::default()).ids;
+        let mut ordered = view.ids;
+        all.sort_unstable();
+        ordered.sort_unstable();
+        assert_eq!(all, ordered, "{kind:?}");
+    }
+    let rated = open(
+        &library,
+        ListKind::Songs,
+        &narrowed(Predicate::RatedAtLeast { rating: 1 }),
+    );
+    assert!(rated.by_ratings && !rated.by_plays);
+}
+
+#[test]
+fn a_figure_or_a_set_no_list_takes_is_refused() {
+    let library = library(3);
+    let id = crate::Id::from_bytes([1; 16]);
+    for (kind, predicate) in [
+        (ListKind::Songs, Predicate::RatedAtLeast { rating: 0 }),
+        (ListKind::Songs, Predicate::RatedAtLeast { rating: 101 }),
+        (ListKind::Albums, Predicate::AddedWithin { days: 0 }),
+        (ListKind::Albums, Predicate::PlayedWithin { days: 0 }),
+        (
+            ListKind::Songs,
+            Predicate::Tracks {
+                appearance_ids: vec![id; ritornel_contract::MAX_FILTER_IDS + 1],
+            },
+        ),
+        (
+            ListKind::Albums,
+            Predicate::Tracks {
+                appearance_ids: vec![id],
+            },
+        ),
+        (ListKind::Artists, Predicate::AddedWithin { days: 1 }),
+    ] {
+        let refused = library.store.list_open(kind, &narrowed(predicate.clone()));
+        assert!(
+            matches!(refused, Err(super::ListError::Invalid(_))),
+            "{predicate:?}"
+        );
+    }
+    // An age past the clock's start is every song there is.
+    let ever = narrowed(Predicate::AddedWithin { days: u32::MAX });
+    assert_eq!(
+        song_rows(&library, &ever).len(),
+        song_rows(&library, &Query::default()).len()
     );
 }

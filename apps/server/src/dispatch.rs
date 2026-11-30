@@ -1312,6 +1312,21 @@ impl Core {
                     || Ok("{}".into()),
                 )
             }),
+            // No device is reached by this build, and the descriptor says so
+            // by leaving the capability out.
+            methods::DevicesList::NAME => run::<methods::DevicesList>(params, no_devices),
+            methods::DevicesGet::NAME => run::<methods::DevicesGet>(params, no_devices),
+            methods::DevicesFormats::NAME => run::<methods::DevicesFormats>(params, no_devices),
+            methods::DevicesActions::NAME => run::<methods::DevicesActions>(params, no_devices),
+            methods::DevicesMusic::NAME => run::<methods::DevicesMusic>(params, no_devices),
+            methods::DevicesUnmanaged::NAME => run::<methods::DevicesUnmanaged>(params, no_devices),
+            methods::DevicesPlays::NAME => run::<methods::DevicesPlays>(params, no_devices),
+            methods::DevicesSet::NAME => run::<methods::DevicesSet>(params, no_devices),
+            methods::DevicesAddFolder::NAME => run::<methods::DevicesAddFolder>(params, no_devices),
+            methods::DevicesResolve::NAME => run::<methods::DevicesResolve>(params, no_devices),
+            methods::DevicesSync::NAME => run::<methods::DevicesSync>(params, no_devices),
+            methods::DevicesEject::NAME => run::<methods::DevicesEject>(params, no_devices),
+            methods::DevicesForget::NAME => run::<methods::DevicesForget>(params, no_devices),
             ScanStart::NAME => run::<ScanStart>(params, |params| {
                 self.scan_start(stores, session, &params, show_paths)
             }),
@@ -1951,6 +1966,14 @@ fn run<M: Method>(
     })
 }
 
+/// The answer to every `devices.*` call of a server that syncs no devices.
+fn no_devices<P, R>(_: P) -> Result<R, RpcError> {
+    Err(
+        RpcError::new(ErrorCode::Unsupported, "this server syncs no devices")
+            .with_detail("reason", "no_devices"),
+    )
+}
+
 fn read_params<M: Method>(params: Option<Value>) -> Result<M::Params, RpcError> {
     // Params are by name. A frame may leave out an empty object.
     let params = match params {
@@ -2051,7 +2074,7 @@ mod tests {
             Some(json!({"idempotencyKey": Id::from_bytes([9;16])})),
         )
         .unwrap();
-        let mut params = json!({"idempotencyKey": Id::from_bytes([8;16]), "profile":"passthrough-flac","appearances":[Id::from_bytes([7;16])],"layer":"packaged"});
+        let mut params = json!({"idempotencyKey": Id::from_bytes([8;16]), "profile":"passthrough-flac","appearances":[Id::from_bytes([7;16])]});
         let started = call(&core, &session, "transcode.start", Some(params.clone())).unwrap();
         let id = &started["job"]["jobId"];
         call(
@@ -3104,6 +3127,13 @@ mod tests {
         let session = greeted(&core, SessionGrant::OWNER);
         for method in METHODS {
             let outcome = call(&core, &session, method.name, None);
+            // Answered, with the reason there is nothing to answer with.
+            if method.name.starts_with("devices.")
+                && matches!(&outcome, Err((ErrorCode::Unsupported, details))
+                    if details["reason"] == "no_devices")
+            {
+                continue;
+            }
             assert!(
                 !matches!(
                     outcome,
@@ -3113,6 +3143,48 @@ mod tests {
                 method.name
             );
         }
+    }
+
+    #[test]
+    fn a_server_that_syncs_no_devices_says_so_to_calls_it_can_read() {
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let (device, key) = (Id::from_bytes([7; 16]), Id::from_bytes([8; 16]));
+        let no_devices = Err((ErrorCode::Unsupported, json!({ "reason": "no_devices" })));
+        for (method, params) in [
+            ("devices.list", json!({})),
+            ("devices.get", json!({ "deviceId": device })),
+            (
+                "devices.music",
+                json!({ "deviceId": device, "offset": 0, "limit": 50 }),
+            ),
+            (
+                "devices.set",
+                json!({ "idempotencyKey": key, "deviceId": device, "coverPx": null }),
+            ),
+            (
+                "devices.addFolder",
+                json!({ "idempotencyKey": key, "path": "/music", "name": "Car" }),
+            ),
+            (
+                "devices.sync",
+                json!({ "idempotencyKey": key, "deviceId": device, "planRevision": 3 }),
+            ),
+        ] {
+            let answer = call(&core, &session, method, Some(params));
+            assert_eq!(answer, no_devices, "{method}");
+        }
+        // One it cannot read is told so.
+        let wrong = call(&core, &session, "devices.get", Some(json!({})));
+        assert!(matches!(wrong, Err((ErrorCode::Invalid, _))), "{wrong:?}");
+        // A client asks the descriptor first, and it says there are none.
+        let hello = call(&core, &session, "server.hello", Some(hello())).unwrap();
+        assert!(
+            !hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability::DEVICES))
+        );
     }
 
     #[test]

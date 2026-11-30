@@ -158,6 +158,7 @@ fn key(event: &Event) -> String {
         | Event::Progress(_)
         | Event::Queue(_) => String::new(),
         Event::List(event) => event.view.clone(),
+        Event::Devices(event) => event.device_id.to_string(),
     }
 }
 
@@ -190,6 +191,17 @@ fn merge(unsent: &mut Event, newer: Event) {
             held.changed.extend(new.changed);
             held.changed.sort_unstable();
             held.changed.dedup();
+        }
+        // Each says every kind of change the ones before it did.
+        (Event::Devices(held), Event::Devices(mut new)) => {
+            new.changed.append(&mut held.changed);
+            new.changed.sort_unstable();
+            new.changed.dedup();
+            if new.device_revision >= held.device_revision {
+                *held = new;
+            } else {
+                held.changed = new.changed;
+            }
         }
         (Event::List(held), Event::List(new)) => {
             held.library_revision = held.library_revision.max(new.library_revision);
@@ -823,6 +835,36 @@ mod tests {
         assert_eq!(params(&sent[0]), library(5, &[Membership, Metadata, Stats]));
     }
 
+    fn device(id: u8, revision: u64, changed: &[ritornel_contract::SyncDeviceChange]) -> Event {
+        Event::Devices(Box::new(ritornel_contract::SyncDevicesEvent {
+            device_id: Id::from_bytes([id; 16]),
+            device_revision: revision,
+            changed: changed.to_vec(),
+            run: None,
+        }))
+    }
+
+    #[test]
+    fn device_events_merge_by_device_and_keep_every_kind_of_change() {
+        use ritornel_contract::SyncDeviceChange::{Actions, Plan, State};
+        let session = Session::new(1, SessionGrant::OWNER);
+        session.publish(device(1, 1, &[State]));
+        assert_eq!(drain(&session), []);
+        session.subscribe(&[Topic::Devices]);
+        session.publish(device(1, 4, &[Plan]));
+        session.publish(device(2, 9, &[State]));
+        session.publish(device(1, 6, &[Actions]));
+        session.publish(device(1, 5, &[State]));
+        let sent: Vec<Event> = drain(&session).iter().map(params).collect();
+        assert_eq!(
+            sent,
+            [
+                device(1, 6, &[State, Plan, Actions]),
+                device(2, 9, &[State])
+            ]
+        );
+    }
+
     #[test]
     fn a_list_event_needs_no_subscription_and_a_reorder_is_never_lost_in_a_merge() {
         let session = Session::new(1, SessionGrant::OWNER);
@@ -839,6 +881,8 @@ mod tests {
         let resolved = std::sync::Arc::new(ritornel_engine::View {
             kind: ritornel_contract::ListKind::Artists,
             sort: ritornel_contract::SortKey::Name,
+            by_plays: false,
+            by_ratings: false,
             revision: 1,
             ids: vec![1, 2, 3],
             sections: Vec::new(),
