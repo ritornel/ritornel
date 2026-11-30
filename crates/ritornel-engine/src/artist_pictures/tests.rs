@@ -603,3 +603,57 @@ fn a_picture_disk_that_goes_away_mid_import_drops_no_portrait() {
     assert_eq!(import(&rig, folder.path(), 0xa4).unwrap().dropped, 1);
     assert!(rig.rows(rows).is_empty());
 }
+
+#[test]
+fn artist_portraits_by_name_returns_unique_portraits_and_drops_collisions() {
+    let (rig, folder) = rig();
+    portrait(
+        folder.path(),
+        MOSS_ARCADE,
+        "face.jpg",
+        &jpeg(16, 16, [10, 20, 30]),
+    );
+    assert_eq!(import(&rig, folder.path(), 0xb1).unwrap().by_mbid, 1);
+    let moss = artists(&rig)
+        .into_iter()
+        .find(|artist| artist.name.as_deref() == Some("Moss Arcade"))
+        .expect("Moss Arcade artist row");
+    assert!(moss.portrait);
+    let expected = moss.art_id.expect("Moss Arcade portrait imported");
+
+    let portraits = rig.library.artist_portraits_by_name().unwrap();
+    assert_eq!(
+        portraits.get("Moss Arcade"),
+        Some(&expected),
+        "unique artist gets its exact portrait ID"
+    );
+    assert!(
+        !portraits.contains_key("Various Artists"),
+        "artist without portrait is omitted"
+    );
+
+    // Adding a second canonical artist with the exact same display name drops
+    // the portrait rather than picking the wrong face.
+    rig.library
+        .write(
+            WriteRequest {
+                method: "test",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write.connection().execute(
+                    "INSERT INTO artist (id, public_id, display_name, canonical_id, rev)
+                     VALUES (999, X'99999999999999999999999999999999', 'Moss Arcade', 999, ?1)",
+                    [write.rev()],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let after = rig.library.artist_portraits_by_name().unwrap();
+    assert!(
+        !after.contains_key("Moss Arcade"),
+        "ambiguous display name is omitted so callers fall back to album art"
+    );
+}

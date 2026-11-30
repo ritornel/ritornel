@@ -14,6 +14,8 @@ mod folder;
 mod names;
 mod plan;
 mod policy;
+mod preview;
+mod records;
 mod recover;
 mod store;
 mod subset;
@@ -21,7 +23,7 @@ mod subset;
 pub use estimate::{FileSize, MasterFacts, NominalRatio, Speed, nominal_bytes};
 pub use folder::{
     BoundRoot, FolderDriver, FolderRefused, KnownFolder, Overlaps, check_folder, find_folder,
-    root_here,
+    folders_overlap, root_here,
 };
 pub use names::{Names, Naming, clean};
 pub use plan::{
@@ -29,11 +31,22 @@ pub use plan::{
     Plan, Seen, Settings, Track, Unmade, breakers, delete_first, reads_needed, signature_text,
 };
 pub use policy::{BadFormat, Policy, PurposeDefaults, purpose_defaults};
+pub use preview::{
+    ChooseSyncError, Eject, PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, TargetCache,
+    group_key,
+};
+pub use records::{
+    FrozenAction, FrozenRun, Issue, NewIdentity, NewTarget, OpenRun, ReadRecord, StoredProbe,
+    SyncLabel, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity, WindowResult,
+    run_row_id,
+};
 pub use recover::{
     BadAdopt, Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, check_adopt, marker_state,
     settle,
 };
-pub use store::{KnownEncode, SavedQuery, SettledRun, SyncInputs, SyncSettings};
+pub use store::{
+    KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs, SyncSettings, SyncSnapshot,
+};
 pub use subset::{Rule, Unit, claim};
 
 #[cfg(test)]

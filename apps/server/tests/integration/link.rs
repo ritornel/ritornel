@@ -5097,3 +5097,130 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_a_folder() {
+    use ritornel_client::contract::SyncDeviceActivity;
+    use ritornel_client::contract::methods::{
+        DevicesAddFolder, DevicesForget, DevicesGet, DevicesList, DevicesSet, DevicesSync,
+    };
+    use ritornel_client::contract::{
+        AddSyncFolderParams, NoParams, SyncDeviceParams, SyncDeviceSyncParams,
+    };
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut hub_client, desk, mut desk_client) = two(&scratch).await;
+        scan(&scratch, &mut hub_client).await;
+        let invite = invite_with_role(&hub, &hub_client, Some(TokenRole::Personal)).await;
+        join(&desk_client, &invite).await.unwrap();
+        let folder = scratch.data_dir("car");
+        std::fs::create_dir_all(&folder).unwrap();
+        let add = AddSyncFolderParams {
+            idempotency_key: key(),
+            path: folder.to_str().unwrap().to_owned(),
+            name: "The car".to_owned(),
+            purpose: None,
+        };
+        // It is the one call that names a path on the server called.
+        let refused = desk_client
+            .call::<DevicesAddFolder>(&add)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Unsupported));
+        desk_client.subscribe(&[Topic::Devices]).await.unwrap();
+        let device_id = hub_client
+            .call::<DevicesAddFolder>(&add)
+            .await
+            .unwrap()
+            .device
+            .device_id;
+        let list = desk_client.call::<DevicesList>(&NoParams {}).await.unwrap();
+        assert_eq!(list.devices.len(), 1);
+        assert_eq!(
+            list.devices[0].connection.host_server_id,
+            Some(hub.server_id())
+        );
+        let get = async |client: &Client| {
+            client
+                .call::<DevicesGet>(&SyncDeviceParams { device_id })
+                .await
+                .unwrap()
+        };
+        let read = async |client: &Client| loop {
+            let found = get(client).await;
+            if found.device.activity == SyncDeviceActivity::Idle
+                && found.device.connection.attached
+                && found.plan.is_some()
+            {
+                return found;
+            }
+            // sleep: the hub reads the folder, which says nothing here.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // Where it is on the hub is shown on the hub alone.
+        let found = read(&desk_client).await;
+        assert_eq!(found.facts.path, None);
+        let shown = get(&hub_client).await.facts.path.unwrap();
+        assert_eq!(
+            Path::new(&shown).canonicalize().unwrap(),
+            folder.canonicalize().unwrap()
+        );
+        let set = serde_json::from_value(serde_json::json!({
+            "idempotencyKey": key(), "deviceId": device_id,
+            "rules": [{
+                "ruleId": key(), "role": "in_order", "list": "songs", "query": {},
+                "unit": "tracks",
+            }],
+        }))
+        .unwrap();
+        desk_client.call::<DevicesSet>(&set).await.unwrap();
+        let plan = read(&desk_client).await.plan.unwrap();
+        let started = desk_client
+            .call::<DevicesSync>(&SyncDeviceSyncParams {
+                idempotency_key: key(),
+                device_id,
+                plan_revision: plan.plan_revision,
+                begin_again: true,
+                accept_cut: false,
+                skip_retags: false,
+            })
+            .await
+            .unwrap();
+        // Its job and its events are the hub's, and reach the satellite.
+        loop {
+            let job = desk_client.job(started.job.job_id).await.unwrap().job;
+            if job.state.ended() {
+                break;
+            }
+            // sleep: between looks at the job.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            if let Event::Devices(event) = desk_client.next_event().await.unwrap() {
+                assert_eq!(event.device_id, device_id);
+                break;
+            }
+        }
+        let run = read(&desk_client).await.run.unwrap();
+        assert_eq!(run.run_id, started.run_id);
+        assert!(run.outcome.is_some());
+        assert!(folder.join(".ritornel/root.json").exists());
+        let forget = serde_json::from_value(serde_json::json!({
+            "idempotencyKey": key(), "deviceId": device_id,
+        }))
+        .unwrap();
+        desk_client.call::<DevicesForget>(&forget).await.unwrap();
+        assert!(
+            hub_client
+                .call::<DevicesList>(&NoParams {})
+                .await
+                .unwrap()
+                .devices
+                .is_empty()
+        );
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}

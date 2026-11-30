@@ -77,12 +77,15 @@ const RETRY_AFTER_MS: i64 = 2_000;
 
 /// How long a call waits for the hub's answer: a lookup of an album's
 /// discs as long as it can take
-/// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), any other `call_wait`.
+/// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), a device ejected or
+/// forgotten as long as its system can
+/// ([`HUB_DEVICE_WAIT`](crate::bounds::HUB_DEVICE_WAIT)), any other
+/// `call_wait`.
 fn wait_for(method: &str, call_wait: std::time::Duration) -> std::time::Duration {
-    if method == "corrections.lookup" {
-        call_wait.max(crate::bounds::HUB_LOOKUP_WAIT)
-    } else {
-        call_wait
+    match method {
+        "corrections.lookup" => call_wait.max(crate::bounds::HUB_LOOKUP_WAIT),
+        "devices.eject" | "devices.forget" => call_wait.max(crate::bounds::HUB_DEVICE_WAIT),
+        _ => call_wait,
     }
 }
 

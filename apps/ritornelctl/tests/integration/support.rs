@@ -269,6 +269,8 @@ pub(crate) fn server_command(data_dir: &Path) -> Command {
         .env_remove("RITORNEL_VOLUME_CURVE")
         .env_remove("SCROBL_API_KEY")
         .env_remove("SCROBL_API_SECRET")
+        // The machine's own players and cards are no test's.
+        .env("RITORNEL_TEST_NO_VOLUMES", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         // The server logs to a file and says on stderr only what went wrong,

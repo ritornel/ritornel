@@ -57,6 +57,10 @@ impl Fingerprint {
     }
 
     /// The fingerprint as it is stored.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
     }

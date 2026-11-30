@@ -21,7 +21,10 @@
 //!   on Windows (`windows_media.rs`);
 //! - the computer's own name, which a server takes by default, and keeping
 //!   the machine from sleeping while satellites are linked to it
-//!   ([`Awake`]).
+//!   ([`Awake`]);
+//! - the volumes that can be taken away, told when one comes or goes, and
+//!   ejecting one (`mac_volumes.rs`, `linux_volumes.rs` and, on Windows,
+//!   `ritornel-windows`).
 //!
 //! A Mac and Linux are Unix, and take what they share from `unix.rs`. What
 //! a system has no code of its own for, it takes from `fallback`: no
@@ -37,6 +40,13 @@ mod launchd;
 mod service;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod systemd;
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod linux_volumes;
+#[cfg(target_os = "macos")]
+mod mac_volumes;
+#[cfg(target_os = "macos")]
+mod plist;
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -68,9 +78,10 @@ use other_unix as system;
 pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER};
 pub(crate) use system::{
     check_secret, check_secret_files, close_to_others, create_new_private_dir, create_owner_only,
-    create_private_dir, create_private_file, disk_space, install_service, lock_shareable,
-    no_hard_links, plain_path, rename_dir, rename_new_file, run_service, service_status,
-    stay_awake, sync_dir, take_lock, uninstall_service, wait, watch_signals,
+    create_private_dir, create_private_file, disk_of, disk_space, eject_volume, install_service,
+    is_hidden_removable, lock_shareable, no_hard_links, plain_path, rename_dir, rename_new_file,
+    run_service, service_status, stay_awake, sync_dir, take_lock, uninstall_service, volumes, wait,
+    watch_signals, watch_volumes,
 };
 
 /// The computer's name, as the person who set it up named it: what a server
@@ -145,8 +156,9 @@ mod other_unix {
         HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER,
     };
     pub(crate) use super::fallback::{
-        computer_name, install_service, legacy_computer_name, mdns_host, run_service,
-        service_status, stay_awake, uninstall_service, wait,
+        computer_name, disk_of, eject_volume, install_service, is_hidden_removable,
+        legacy_computer_name, mdns_host, run_service, service_status, stay_awake,
+        uninstall_service, volumes, wait, watch_volumes,
     };
     pub(crate) use super::unix::*;
 }
@@ -216,6 +228,30 @@ mod fallback {
             std::io::ErrorKind::Unsupported,
             "keeping the machine awake is built for macOS and Linux only so far",
         ))
+    }
+
+    pub(crate) fn is_hidden_removable(_: &std::path::Path) -> bool {
+        false
+    }
+
+    /// No volume is looked for here.
+    pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+        Vec::new()
+    }
+
+    pub(crate) fn disk_of(_: &ritornel_device::Volume) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    pub(crate) fn eject_volume(_: &ritornel_device::Volume) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "ejecting a volume is built for macOS, Linux and Windows only so far",
+        ))
+    }
+
+    pub(crate) fn watch_volumes(_: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
+        None
     }
 
     /// There is no media session: no Now Playing and no media keys.

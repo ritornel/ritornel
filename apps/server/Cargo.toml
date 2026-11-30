@@ -37,6 +37,10 @@ ritornel-build.workspace = true
 # socket and the routes, through the same client.
 ritornel-client.workspace = true
 ritornel-contract.workspace = true
+# The players and folders the library is synced to. A mounted volume needs no
+# system library, so the hub links none for it.
+ritornel-device.workspace = true
+ritornel-device-rockbox.workspace = true
 ritornel-engine = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
@@ -117,6 +121,8 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 # session bus, served from the server's own async runtime. zbus is pure
 # Rust, so it needs no libdbus. Pinned exactly: it is the whole adapter.
 [target.'cfg(target_os = "linux")'.dependencies]
+# The kernel's word that something was mounted or unmounted.
+rustix = { version = "1.1.6", features = ["event"] }
 zbus = { version = "=6.3.0", default-features = false, features = ["tokio", "service"], optional = true }
 
 [dev-dependencies]

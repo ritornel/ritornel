@@ -33,6 +33,95 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+pub(crate) fn is_hidden_removable(_: &Path) -> bool {
+    false
+}
+
+/// Every drive that can be taken away and holds a volume.
+pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+    use ritornel_windows::volume;
+    volume::letters_of(volume::letters())
+        .filter_map(|letter| {
+            let drive = volume::describe(letter)?;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            Some(ritornel_device::Volume {
+                identity: ritornel_device::VolumeIdentity {
+                    serial: drive.serial,
+                    bytes: disk_space(&root).map(|(_, total)| total),
+                    partition: drive.volume,
+                },
+                root,
+                filesystem: drive.filesystem,
+                removable: true,
+                usb: drive.usb.map(|(vendor, product)| ritornel_device::Usb {
+                    vendor,
+                    product,
+                    ..ritornel_device::Usb::default()
+                }),
+            })
+        })
+        .collect()
+}
+
+/// The letter a volume is at.
+fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
+    let root = plain_path(&volume.root);
+    let mut name = root.to_str()?.chars();
+    let letter = name.next().filter(char::is_ascii_alphabetic)?;
+    (name.next() == Some(':')).then_some(letter)
+}
+
+/// What tells the disk a volume is on from every other.
+pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
+    let letter =
+        letter_of(volume).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let (kind, number) = ritornel_windows::volume::disk(letter)?;
+    Ok(format!("{kind}.{number}"))
+}
+
+/// Dismounts every volume of the disk a drive is on and ejects it.
+pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
+    let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let letter = letter_of(volume).ok_or_else(gone)?;
+    // Another card may be in it now.
+    let now = ritornel_windows::volume::describe(letter).ok_or_else(gone)?;
+    if now.serial != volume.identity.serial {
+        return Err(gone());
+    }
+    ritornel_windows::volume::eject(letter)
+}
+
+/// Calls `wake` when a drive's letter comes or goes. Windows tells only a
+/// window of it, so the letters are looked at, which costs next to nothing.
+pub(crate) fn watch_volumes(wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("ritornel-drives".to_owned())
+        .spawn(move || {
+            let mut held = ritornel_windows::volume::letters();
+            while !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = ritornel_windows::volume::letters();
+                if now != held {
+                    held = now;
+                    wake();
+                }
+            }
+        })
+        .ok()?;
+    Some(Box::new(Stop(stop)))
+}
+
 /// The host name Windows answers to by multicast DNS, which it does for its
 /// own name since Windows 10.
 pub(crate) fn mdns_host() -> Option<String> {
@@ -235,4 +324,26 @@ pub(crate) fn set_shared_mode(_path: &Path) {}
 #[cfg(test)]
 pub(crate) fn assert_private_mode(path: &Path) {
     assert!(path.exists(), "{}", path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_is_at_its_letter_however_its_root_is_written() {
+        let at = |root: &str| {
+            letter_of(&ritornel_device::Volume {
+                root: PathBuf::from(root),
+                identity: ritornel_device::VolumeIdentity::default(),
+                filesystem: None,
+                removable: true,
+                usb: None,
+            })
+        };
+        assert_eq!(at(r"E:\"), Some('E'));
+        assert_eq!(at(r"\\?\E:\Sync"), Some('E'));
+        assert_eq!(at(r"\\server\share"), None);
+        assert_eq!(at(""), None);
+    }
 }

@@ -140,6 +140,12 @@ pub enum Error {
         /// The zones' revision now.
         current: i64,
     },
+    /// A sync device's rules were replaced on a revision of them they have
+    /// moved past, so nothing was written.
+    StaleSyncRules {
+        /// The rules' revision now.
+        current: u64,
+    },
     /// The hub cannot take a listen: what it names does not hold together.
     BadListen(&'static str),
     /// A remote hub permanently rejected a listen (for example after a
@@ -159,6 +165,9 @@ pub enum Error {
     /// cancelled, which will not do it. Asked again once it has ended, it
     /// starts a job of its own.
     JobEnding,
+    /// A job of the same kind and key has not ended, and is not what is asked
+    /// for. The command is kept for none.
+    JobUnderWay,
 }
 
 impl fmt::Display for Error {
@@ -258,6 +267,11 @@ impl fmt::Display for Error {
                 f,
                 "the zones have changed since that set was decided: they are at revision {current}"
             ),
+            Self::StaleSyncRules { current } => write!(
+                f,
+                "the device's rules have changed since that edit was decided: they are at \
+                 revision {current}"
+            ),
             Self::BadListen(what) => write!(f, "a listen the hub cannot take: {what}"),
             Self::RejectedListen(what) => write!(f, "the hub rejected the listen: {what}"),
             Self::RolledBack(..) => f.write_str("a dry run, rolled back"),
@@ -267,6 +281,7 @@ impl fmt::Display for Error {
             Self::JobEnding => {
                 f.write_str("a job like this one is being cancelled: ask again once it has ended")
             }
+            Self::JobUnderWay => f.write_str("a job like this one has not ended"),
         }
     }
 }

@@ -27,6 +27,7 @@ fn scratch() -> Scratch {
 /// nothing in its environment that this test did not put there.
 fn serve(data_dir: &Path, extra: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
+    command.env("RITORNEL_TEST_NO_VOLUMES", "1");
     command
         .arg("serve")
         .arg("--data-dir")
@@ -182,6 +183,7 @@ impl Drop for Server {
 /// environment and `config.toml` decide where it listens.
 fn without_listen_flag(data_dir: &Path, variables: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
+    command.env("RITORNEL_TEST_NO_VOLUMES", "1");
     command
         .arg("serve")
         .arg("--data-dir")
@@ -606,6 +608,7 @@ fn the_data_directory_can_come_from_the_environment() {
     let scratch = scratch();
     let data_dir = scratch.data_dir();
     let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
+    command.env("RITORNEL_TEST_NO_VOLUMES", "1");
     command
         .arg("serve")
         .env("RITORNEL_DATA_DIR", &data_dir)

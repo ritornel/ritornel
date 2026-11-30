@@ -98,8 +98,11 @@ struct Target {
     read: bool,
     /// Whether it has been forgotten.
     forgotten: bool,
-    /// Which clock its play log is written in, if recorded on this target yet.
+    /// Which clock its play log is written in, if explicitly set or locked on
+    /// this target yet.
     log_clock: Option<derive::LogClock>,
+    /// Which clock the first probe that reported one saw on this target.
+    probe_log_clock: Option<derive::LogClock>,
 }
 
 fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
@@ -109,11 +112,12 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
                     setup = 'ready' AND read_plays = 1,
                     setup = 'forgotten',
-                    log_clock
+                    log_clock, json_extract(probe_json, '$.logClock')
              FROM sync_target WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
                 let log_clock: Option<String> = row.get(6)?;
+                let probe_log_clock: Option<String> = row.get(7)?;
                 Ok(Target {
                     row: row.get(0)?,
                     name: row.get(1)?,
@@ -122,6 +126,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     read: row.get(4)?,
                     forgotten: row.get(5)?,
                     log_clock: log_clock.as_deref().and_then(derive::LogClock::parse),
+                    probe_log_clock: probe_log_clock.as_deref().and_then(derive::LogClock::parse),
                 })
             },
         )
@@ -135,7 +140,10 @@ fn ensure_endpoint(write: &Write<'_>, target: &mut Target) -> Result<i64, Error>
         return Ok(endpoint);
     }
     let connection = write.connection();
-    let effective = target.log_clock.unwrap_or(derive::LogClock::Local);
+    let effective = target
+        .log_clock
+        .or(target.probe_log_clock)
+        .unwrap_or(derive::LogClock::Local);
     connection.execute(
         "INSERT INTO history_endpoint (public_id, kind, name, rev)
          VALUES (?1, 'device_log', ?2, ?3)",

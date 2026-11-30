@@ -303,7 +303,7 @@ fn unsent(outcome: &TranscodeOutcome) -> bool {
 
 impl Transcodes {
     /// The encoder a profile is encoded with, if this server has it.
-    fn encoder(&self, target: Target) -> Option<(Arc<dyn Encoder>, &EncoderId)> {
+    pub(crate) fn encoder(&self, target: Target) -> Option<(Arc<dyn Encoder>, &EncoderId)> {
         let (backend, family): (Arc<dyn Encoder>, &str) = match target {
             Target::Mp3 { .. } => (Arc::new(LameEncoder), "lame"),
             Target::Opus { .. } => (Arc::new(OpusEncoder), "opusenc"),

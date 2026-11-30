@@ -32,6 +32,7 @@ mod cli;
 mod config;
 mod credential;
 mod data_dir;
+pub(crate) mod devices;
 mod dispatch;
 mod error;
 pub(crate) mod external;
@@ -73,6 +74,7 @@ pub use bounds::{
 pub use cli::run;
 pub use config::{ConfigError, Listen, Origin, Origins, TranscodeConfig};
 pub use data_dir::HeldDir;
+pub use devices::{DevicesRun, RunHook, RunPoint, SystemVolumes, VolumeHost};
 pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;
 pub use lastfm::LastfmRun;

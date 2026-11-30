@@ -615,6 +615,11 @@ impl ServerStore {
         })
     }
 
+    /// A new ID, for what this server makes.
+    pub fn fresh_id(&self) -> Result<Id, Error> {
+        self.new_id()
+    }
+
     pub(crate) fn new_id(&self) -> Result<Id, Error> {
         new_id(self.clock.now_ms(), &*self.entropy)
     }

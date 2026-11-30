@@ -109,6 +109,8 @@ pub struct Run {
     /// a helper process, which holds a copy of every open file for an
     /// instant, another server's lock among them.
     pub keep_awake: bool,
+    /// How this run reaches the players and folders the library is synced to.
+    pub devices: crate::devices::DevicesRun,
 }
 
 /// The running worker.
@@ -162,7 +164,7 @@ impl Drop for Worker {
     }
 }
 
-fn work(core: &Core, boot: Id, scan: ScanSettings, stop: &Arc<AtomicBool>) {
+fn work(core: &Arc<Core>, boot: Id, scan: ScanSettings, stop: &Arc<AtomicBool>) {
     loop {
         core.jobs().wait();
         while !stop.load(Ordering::SeqCst) {
@@ -238,7 +240,16 @@ pub(crate) fn caught(
 }
 
 /// Carries one claimed job to its end, or until the server stops.
-fn run(core: &Core, job: ritornel_engine::Job, settings: ScanSettings, shutdown: &Arc<AtomicBool>) {
+fn run(
+    core: &Arc<Core>,
+    job: ritornel_engine::Job,
+    settings: ScanSettings,
+    shutdown: &Arc<AtomicBool>,
+) {
+    if job.kind == crate::devices::JOB {
+        // It goes on on a thread of its own, and this one takes the next.
+        return crate::devices::start_run(core, job, shutdown);
+    }
     if matches!(job.kind.as_str(), "transcode.start" | "transcode.prune") {
         return core.run_transcode(job, shutdown);
     }

@@ -29,6 +29,13 @@
 //! ritornelctl play <folder | track>... [--album <release>] [--start <n>] [--follow] [--on <player>]
 //! ritornelctl pause | resume | stop | next | previous | now | queue [--on <player>]
 //! ritornelctl players
+//! ritornelctl devices list
+//! ritornelctl devices get | formats | actions | plays | unmanaged <device>
+//! ritornelctl devices add-folder <folder> [--name <name>] [--purpose <purpose>]
+//! ritornelctl devices set <device> [<settings>]
+//! ritornelctl devices resolve <device> <choice> <conflict>... | --all
+//! ritornelctl devices sync <device> [--begin-again] [--accept-cut] [--skip-retags] [--no-wait]
+//! ritornelctl devices eject | forget <device>
 //! ritornelctl seek <position> [--on <player>]
 //! ritornelctl volume [<level> | mute | unmute] [--on <player>]
 //! ritornelctl history [--limit <n>]
@@ -130,6 +137,31 @@ Usage:
                      [--data-dir <dir>] [--json]
   ritornelctl now | queue [--on <player>] [--data-dir <dir>] [--json]
   ritornelctl players [--data-dir <dir>] [--json]
+  ritornelctl devices list [--data-dir <dir>] [--json]
+  ritornelctl devices get | formats <device> [--data-dir <dir>] [--json]
+  ritornelctl devices actions <device> [--run] [--group-by <what> [--parent <group>]]
+                              [--kind <kind>] [--state <state>] [--offset <n>]
+                              [--limit <n>] [--data-dir <dir>] [--json]
+  ritornelctl devices plays | unmanaged <device> [--offset <n>] [--limit <n>]
+                              [--data-dir <dir>] [--json]
+  ritornelctl devices add-folder <folder> [--name <name>] [--purpose <purpose>]
+                              [--data-dir <dir>] [--json]
+  ritornelctl devices set <device> [--name <name>] [--icon <key | default>]
+                              [--ignored <on | off>] [--rules <file | ->]
+                              [--format <format>] [--purpose <purpose>]
+                              [--cover <pixels | none>] [--id3v1 <on | off>]
+                              [--reserve <bytes | default>] [--limit <bytes | none>]
+                              [--when-full <ask | fill>]
+                              [--on-connect <nothing | ask | sync>]
+                              [--on-library-change <nothing | sync>]
+                              [--read-plays <on | off>] [--scrobble-plays <on | off>]
+                              [--log-clock <local | utc>]
+                              [--remind <days | never>] [--data-dir <dir>] [--json]
+  ritornelctl devices resolve <device> <keep-library | keep-device | skip>
+                              <conflict>... | --all [--data-dir <dir>] [--json]
+  ritornelctl devices sync <device> [--plan <n>] [--begin-again] [--accept-cut]
+                              [--skip-retags] [--no-wait] [--data-dir <dir>] [--json]
+  ritornelctl devices eject | forget <device> [--data-dir <dir>] [--json]
   ritornelctl history [--limit <n>] [--data-dir <dir>] [--json]
   ritornelctl history artist | album <name or ID> [--data-dir <dir>] [--json]
   ritornelctl history artists | albums [--by <plays | first | last>] [--limit <n>]
@@ -311,6 +343,40 @@ Commands:
                    is this server, another or external, what it plays,
                    what is wrong with it, what else it is in use by and
                    whether its volume is fixed
+  devices list     List the players and folders the library is synced to,
+                   each with its ID, what it does and what it asks for
+  devices get <device>
+                   Show one, by its name or ID: what it holds and has room
+                   for, what the next sync would do, and the last one
+  devices formats <device>
+                   List the formats it can be given, and what it would hold
+                   comes to in each
+  devices actions <device>
+                   List what the next sync would do, or with --run what the
+                   last did, flat or with --group-by album, artist or rule
+  devices plays <device>, devices unmanaged <device>
+                   List the plays read from it and what became of sending
+                   each, or the files on it that are not Ritornel's
+  devices add-folder <folder>
+                   Make a folder of the server's machine a device. One that
+                   was a device before and moved is the same one again
+  devices set <device>
+                   Change its settings. --rules takes a JSON list of what
+                   it holds, as `devices get --json` prints it
+  devices resolve <device> <choice>
+                   Choose what is done about conflicts, by their IDs, or
+                   with --all about every one: keep-library, keep-device or
+                   skip. A choice is on the file as it is now
+  devices sync <device>
+                   Sync it, and show the sync until it ends. --begin-again is
+                   needed the first time (or to start a new epoch), and
+                   --accept-cut where not all of it fits. The sync is the
+                   server's: it carries on if this program stops, and
+                   `jobs --cancel` stops it
+  devices eject <device>
+                   Eject it, and say when it is safe to unplug
+  devices forget <device>
+                   Forget it. Its files and the plays read from it stay
   history          Show recent listening, newest first: each play, what
                    became of it, and whether it counts
   history artist <artist>, history album <album>
@@ -479,6 +545,9 @@ when given alone:
                         last, last heard most recently first
   --limit <n>           history artists, albums: how many. The default is
                         100
+  --run                 devices actions: the last sync's rows
+  --skip-retags         devices sync: leave files whose tags or picture
+                        alone changed for another day
   --dry-run             history rebuild: say what would change, and change
                         nothing
   --from <YYYY-MM-DD>   history zone add: the first day
@@ -550,6 +619,12 @@ pub(crate) enum Error {
     Job(&'static str),
     /// So many tracks of a batch have nothing to send.
     Transcodes(usize),
+    /// The folder to sync to could not be found.
+    DeviceFolder(std::io::Error),
+    /// The file a device's rules are in could not be read.
+    RulesFile(std::io::Error),
+    /// A sync ended with some of it not done.
+    SyncInPart,
     /// There was nothing to do it to.
     Nothing(&'static str),
     /// The file a link is in could not be read.
@@ -586,6 +661,9 @@ impl fmt::Display for Error {
             Self::Job(state) => write!(f, "the job {state}"),
             Self::Transcodes(1) => f.write_str("1 track was blocked or failed"),
             Self::Transcodes(count) => write!(f, "{count} tracks were blocked or failed"),
+            Self::DeviceFolder(error) => write!(f, "cannot sync to that folder: {error}"),
+            Self::RulesFile(error) => write!(f, "cannot read the rules: {error}"),
+            Self::SyncInPart => f.write_str("some of it was not done"),
             Self::Nothing(what) => f.write_str(what),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
             Self::StillStopping => f.write_str("the server was asked to stop and has not yet"),
@@ -641,6 +719,8 @@ enum Command {
     Now(ServerArgs),
     Queue(ServerArgs),
     Players(ServerArgs),
+    #[command(subcommand)]
+    Devices(crate::devices::DevicesCommand),
     History(HistoryArgs),
     Show(ShowArgs),
     #[command(subcommand)]
@@ -1371,6 +1451,7 @@ fn try_run(
             "--on needs a playback, queue, inspect, or logs command",
         )),
         Command::Players(args) => players::players(&args, env, out),
+        Command::Devices(command) => crate::devices::run(command, env, out),
         Command::Status(args) => status::status(&args, env, out),
         Command::Server(ServerCommand::Stop(args)) => crate::server::stop(&args, env, out),
         Command::Transcode(command) => crate::transcode::run(command, env, out),

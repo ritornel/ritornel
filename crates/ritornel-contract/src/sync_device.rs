@@ -1462,7 +1462,8 @@ pub struct SyncDeviceGroupRow {
     pub title: Option<String>,
     /// The artist.
     pub artist: Option<String>,
-    /// The cover.
+    /// The cover for album groups, or the artist's portrait (falling back to a
+    /// track's cover) for artist groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub art_id: Option<Id>,
@@ -1661,7 +1662,8 @@ pub struct SyncDeviceMusicGroupRow {
     pub title: Option<String>,
     /// The artist.
     pub artist: Option<String>,
-    /// The cover.
+    /// The cover for album groups, or the artist's portrait (falling back to a
+    /// track's cover) for artist groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub art_id: Option<Id>,

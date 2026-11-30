@@ -89,7 +89,7 @@ pub struct Overlaps<'a> {
     pub library_roots: &'a [PathBuf],
     /// The server's data directory.
     pub data_dir: &'a Path,
-    /// The other folder targets'.
+    /// The other folder targets', and the players that are attached.
     pub targets: &'a [PathBuf],
 }
 
@@ -145,7 +145,7 @@ fn resolved(path: &Path) -> PathBuf {
 /// Whether one of two folders is, holds or lies inside the other, by their
 /// names and by what the system says they are: a folder mounted twice, or
 /// reached by a name that differs by case, is one folder.
-fn overlap(a: &Path, b: &Path) -> bool {
+pub fn folders_overlap(a: &Path, b: &Path) -> bool {
     let (a, b) = (resolved(a), resolved(b));
     let inside = |inner: &Path, outer: &Path| {
         inner.starts_with(outer)
@@ -173,13 +173,13 @@ pub fn check_folder(
         DeviceError::Io(error) => FolderRefused::NotAFolder(error),
         other => FolderRefused::NotAFolder(io::Error::other(other.to_string())),
     })?;
-    if overlap(&real, overlaps.data_dir) {
+    if folders_overlap(&real, overlaps.data_dir) {
         return Err(FolderRefused::DataDir);
     }
     if overlaps
         .library_roots
         .iter()
-        .any(|root| overlap(&real, root))
+        .any(|root| folders_overlap(&real, root))
     {
         return Err(FolderRefused::Library);
     }
@@ -196,7 +196,7 @@ pub fn check_folder(
     if overlaps
         .targets
         .iter()
-        .any(|target| resolved(target) != real && overlap(&real, target))
+        .any(|target| resolved(target) != real && folders_overlap(&real, target))
     {
         return Err(FolderRefused::AnotherTarget);
     }

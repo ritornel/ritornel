@@ -1128,9 +1128,9 @@ pub(crate) fn rederive_delivery_by(
 
 /// Derives again every `device_log` observation of `endpoint` (and any play
 /// sharing an observation or repeat with it), used when a target's `log_clock`
-/// setting is updated.
-#[cfg(test)]
-pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<(), Error> {
+/// setting is updated. Returns `true` when at least one observation was
+/// re-derived.
+pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool, Error> {
     let observations: BTreeSet<i64> = write
         .connection()
         .prepare_cached(
@@ -1140,9 +1140,10 @@ pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Resul
         .query_map([endpoint], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     if observations.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    rederive(write, &observations, PlayRule::CURRENT)
+    rederive(write, &observations, PlayRule::CURRENT)?;
+    Ok(true)
 }
 
 /// Derives again the plays of these observations, and of everything chained

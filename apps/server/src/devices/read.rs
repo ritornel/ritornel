@@ -1,0 +1,707 @@
+//! Reading a device: what it says it is, what is on it, its logs, and what
+//! the last run left on it. Nothing is written to it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use ritornel_contract::{
+    SyncDeviceActivity, SyncDeviceAttentionCode, SyncDeviceChange, SyncDeviceLogClock,
+    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceSetup,
+};
+use ritornel_device::{
+    DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object, ObjectKey,
+    ObjectPath, Probe, Signature, Storage, Token,
+};
+use ritornel_engine::sync::{MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget, reads_needed};
+use ritornel_engine::{DeviceLogRead, Error, Id, LibraryStore, SystemTimekeeper, Timekeeper};
+use tracing::{info, warn};
+
+use super::{Device, Here, Open, log_failed, plan, run};
+use crate::dispatch::Core;
+
+/// How much of a log is read at a time.
+const LOG_BLOCK: usize = 1 << 20;
+
+/// The longest log that is read: some hundred thousand plays. One is read
+/// whole or not at all, since what is kept of it is told by what it begins
+/// with. A device whose plays are read is not written to while one is longer.
+const LOG_MAX: u64 = 64 << 20;
+
+/// What became of a device's logs as it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Logs {
+    /// Each was read.
+    Read,
+    /// They were not asked for.
+    NotAsked,
+    /// One is too long, and was not read.
+    TooLong,
+}
+
+/// A log's name, and what it holds.
+type NamedLog = (String, Vec<u8>);
+
+/// What was read of a device.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadNow {
+    pub(crate) session: Token,
+    pub(crate) inventory: Token,
+    pub(crate) inventory_at_ms: i64,
+    pub(crate) seen: Seen,
+    pub(crate) storage: Storage,
+    pub(crate) probe: StoredProbe,
+    /// The marker's text.
+    pub(crate) marker: Option<String>,
+    /// What it says of what is recorded.
+    pub(crate) state: MarkerState,
+    /// How many plays the read brought in.
+    pub(crate) plays_read: u64,
+    /// Its logs, of a device that is not set up: none of it is kept until a
+    /// person says that it is.
+    pub(crate) logs: Arc<Vec<NamedLog>>,
+    /// Whether that is all of them.
+    pub(crate) logs_read: Logs,
+}
+
+/// Why a device is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// It was attached.
+    Attached,
+    /// The library changed.
+    Library,
+    /// What was read of it was let go of, and it is here still.
+    Again,
+}
+
+/// Why a read came to nothing.
+#[derive(Debug)]
+pub(crate) enum ReadFailed {
+    Device(DeviceError),
+    Engine(Error),
+    /// It was given up as it went on.
+    Stopped,
+    /// The server is stopping, or holds no library.
+    Closed,
+}
+
+impl std::fmt::Display for ReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Device(error) => error.fmt(f),
+            Self::Engine(error) => error.fmt(f),
+            Self::Stopped => f.write_str("the read was stopped"),
+            Self::Closed => f.write_str("the server is stopping"),
+        }
+    }
+}
+
+impl From<DeviceError> for ReadFailed {
+    fn from(error: DeviceError) -> Self {
+        Self::Device(error)
+    }
+}
+
+impl From<Error> for ReadFailed {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+/// Reads a device on a thread of its own, unless something is done with it
+/// already, and starts what its settings say comes after.
+pub(crate) fn start(core: &Arc<Core>, device: &Arc<Device>, trigger: Trigger) {
+    let devices = core.synced();
+    if devices.stopping() || !devices.claim(device, SyncDeviceActivity::Reading) {
+        return;
+    }
+    devices.changed(device, &[SyncDeviceChange::State]);
+    let spawned = {
+        let (core, device) = (Arc::clone(core), Arc::clone(device));
+        devices.spawn("ritornel-device-read", move || {
+            let planned = read_and_plan(&core, &device);
+            core.device_done(&device);
+            if let Some(planned) = planned
+                && starts_itself(&planned, trigger)
+            {
+                run::start_unattended(&core, &device, &planned);
+            }
+        })
+    };
+    if let Err(failed) = spawned {
+        log_failed(device.id, "a device could not be read", &failed);
+        core.device_idle(device);
+    }
+}
+
+/// Whether a sync starts by itself after a read.
+fn starts_itself(planned: &plan::Planned, trigger: Trigger) -> bool {
+    let settings = &planned.target.settings;
+    let asked = match trigger {
+        Trigger::Attached => {
+            settings.on_connect == Some(SyncDeviceOnConnect::Sync)
+                || settings.on_library_change == Some(SyncDeviceOnLibraryChange::Sync)
+        }
+        Trigger::Library => settings.on_library_change == Some(SyncDeviceOnLibraryChange::Sync),
+        Trigger::Again => false,
+    };
+    asked && planned.may_start_itself()
+}
+
+/// Reads a device that is claimed, and plans the next sync of it. What goes
+/// wrong is said of the device.
+pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planned> {
+    match read(core, device, &|| core.synced().stopping()) {
+        Ok((read, _)) => {
+            let mut changed = vec![SyncDeviceChange::State];
+            if read.plays_read > 0 {
+                changed.push(SyncDeviceChange::Plays);
+                core.wake_scrobbler();
+            }
+            {
+                let mut state = device.state();
+                state.read = Some(Arc::new(read));
+                state.trouble = None;
+            }
+            core.synced().changed(device, &changed);
+            match core.with_library(|server, library| plan::replan(core, server, library, device)) {
+                Some(Ok(planned)) => Some(planned),
+                Some(Err(failed)) => {
+                    log_failed(device.id, "a sync could not be planned", &failed);
+                    None
+                }
+                None => None,
+            }
+        }
+        Err(failed) => {
+            let gone = matches!(failed, ReadFailed::Device(DeviceError::Detached));
+            if matches!(failed, ReadFailed::Closed | ReadFailed::Stopped) {
+                return None;
+            }
+            log_failed(device.id, "a device could not be read", &failed);
+            let mut state = device.state();
+            state.read = None;
+            if !gone {
+                state.trouble = Some((SyncDeviceAttentionCode::ReadFailed, core.now_ms()));
+            }
+            drop(state);
+            core.synced().changed(device, &[SyncDeviceChange::State]);
+            if gone {
+                // The next look says that it is away.
+                core.look_at_devices();
+            }
+            None
+        }
+    }
+}
+
+/// Reads a device that is claimed, in a session of its own, until `stopped`
+/// says that it is given up.
+pub(crate) fn read(
+    core: &Core,
+    device: &Device,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(ReadNow, Open), ReadFailed> {
+    let here = device
+        .state()
+        .here
+        .clone()
+        .ok_or(ReadFailed::Device(DeviceError::Detached))?;
+    let target = core
+        .with_library(|_, library| library.sync_target(device.id))
+        .ok_or(ReadFailed::Closed)??
+        .ok_or(ReadFailed::Engine(Error::NotFound("no such device")))?;
+    let mut open = Open {
+        session: here.driver.open(&here.volume)?,
+        id: core.new_token()?,
+    };
+    let read = read_session(core, device, &here, &target, &mut open, stopped)?;
+    Ok((read, open))
+}
+
+fn read_session(
+    core: &Core,
+    device: &Device,
+    here: &Here,
+    target: &SyncTarget,
+    open: &mut Open,
+    stopped: &dyn Fn() -> bool,
+) -> Result<ReadNow, ReadFailed> {
+    let (session, id) = (&mut open.session, open.id);
+    let probe = session.probe()?;
+    let storage = session.storage()?;
+    let marker = session.read_marker(Marker::Root)?;
+    let inventory = core.new_token()?;
+    let objects = take_inventory(session.as_mut(), target, inventory, stopped)?;
+    let inventory_at_ms = core.now_ms();
+    let probe = stored(here, &probe, &storage, inventory_at_ms);
+
+    let logs_plays = here.driver.description().logs_plays;
+    let (state, in_doubt) = core
+        .with_library(|_, library| -> Result<_, Error> {
+            library.record_sync_read(
+                target.id,
+                ReadRecord {
+                    capacity_bytes: storage.total_bytes,
+                    free_bytes: storage.free_bytes,
+                    probe: probe.clone(),
+                    whole: !logs_plays,
+                },
+            )?;
+            let state = library.sync_marker(target.id, marker.as_deref())?;
+            // What is in doubt is of this storage only.
+            let in_doubt = if state.needs_adopting() {
+                Vec::new()
+            } else {
+                library.sync_in_doubt(target.id)?
+            };
+            Ok((state, in_doubt))
+        })
+        .ok_or(ReadFailed::Closed)??;
+
+    if !in_doubt.is_empty() {
+        let mut found = HashMap::new();
+        for path in in_doubt {
+            if stopped() {
+                return Err(ReadFailed::Stopped);
+            }
+            let there = match ObjectPath::new(&path) {
+                Some(key) => whole(session.as_mut(), &ObjectKey::Path(key))?,
+                None => None,
+            };
+            found.insert(path, there);
+        }
+        let settled = core
+            .with_library(|_, library| library.sync_settle(target.id, found))
+            .ok_or(ReadFailed::Closed)??;
+        if settled.done > 0 || settled.not_done > 0 || settled.conflicts > 0 {
+            core.synced().changed(device, &[SyncDeviceChange::Music]);
+        }
+        info!(
+            device = %target.id,
+            done = settled.done,
+            not_done = settled.not_done,
+            conflicts = settled.conflicts,
+            "what the last run left is settled"
+        );
+    }
+    // Read logs whenever play reading is on, or when adoption (`set_up` /
+    // `begin_again`) must baseline raw log bytes regardless of `read_plays`.
+    let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
+    let needs_baseline = target.setup == SyncDeviceSetup::New || state.needs_adopting();
+    let (logs, logs_read) = if !logs_plays {
+        (Vec::new(), Logs::Read)
+    } else if keeps || needs_baseline {
+        read_logs(session.as_mut(), stopped)?
+    } else {
+        (Vec::new(), Logs::NotAsked)
+    };
+    // A play of a file that was in doubt is of what it was found to be, and
+    // is kept before anything on the device is planned for or changed. When the
+    // marker does not verify this storage (`needs_adopting`), hold the raw logs
+    // for `begin_again` to baseline instead of ingesting against the old epoch.
+    let plays_read = if keeps && !state.needs_adopting() {
+        core.with_library(|_, library| {
+            // It may have been told to keep none since.
+            let wanted = library.sync_target(target.id)?.is_some_and(|target| {
+                target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
+            });
+            if !wanted {
+                return Ok(0);
+            }
+            ingest(core, library, target.id, here, &probe, &logs)
+        })
+        .ok_or(ReadFailed::Closed)??
+    } else {
+        0
+    };
+    if device.state().here.is_none() {
+        return Err(ReadFailed::Device(DeviceError::Detached));
+    }
+    let (baselines, doubted) = core
+        .with_library(|_, library| library.sync_recorded(target.id))
+        .ok_or(ReadFailed::Closed)??;
+    let baselines = if state.needs_adopting() {
+        Vec::new()
+    } else {
+        baselines
+    };
+    let (ask, sign) = reads_needed(&baselines, &objects, &doubted);
+    let asked: BTreeMap<String, Option<Object>> = ask
+        .iter()
+        .filter_map(path_of)
+        .zip(session.stat(&ask)?)
+        .collect();
+    let mut signed = BTreeMap::new();
+    for key in &sign {
+        if let (Some(path), Some(found)) = (path_of(key), signature(session.as_mut(), key)?) {
+            signed.insert(path, found);
+        }
+    }
+    Ok(ReadNow {
+        session: id,
+        inventory,
+        inventory_at_ms,
+        seen: Seen {
+            objects,
+            asked,
+            signed,
+        },
+        storage,
+        probe,
+        marker,
+        state,
+        plays_read,
+        logs: Arc::new(if needs_baseline { logs } else { Vec::new() }),
+        logs_read,
+    })
+}
+
+pub(super) fn path_of(key: &ObjectKey) -> Option<String> {
+    match key {
+        ObjectKey::Path(path) => Some(path.as_str().to_owned()),
+        ObjectKey::Persistent(_) => None,
+    }
+}
+
+/// The signature of what is at `key`: `None` where nothing is. What is there
+/// and cannot be signed, such as a link, is signed as nothing Ritornel wrote
+/// ever is, so that it stands as something else.
+fn signature(
+    session: &mut dyn DeviceSession,
+    key: &ObjectKey,
+) -> Result<Option<Signature>, DeviceError> {
+    match session.signature(key) {
+        Ok(found) => Ok(Some(found)),
+        Err(DeviceError::NotFound) => Ok(None),
+        Err(DeviceError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            Ok(session
+                .stat(std::slice::from_ref(key))?
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|object| Signature {
+                    bytes: object.bytes,
+                    sampled: ritornel_device::Digest([0; 32]),
+                }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What is at `key`, read whole: `None` where nothing is. What is there and
+/// cannot be read, such as a link, is as nothing Ritornel wrote ever is.
+pub(super) fn whole(
+    session: &mut dyn DeviceSession,
+    key: &ObjectKey,
+) -> Result<Option<Expected>, DeviceError> {
+    match session.whole(key) {
+        Ok(found) => Ok(Some(found)),
+        Err(DeviceError::NotFound) => Ok(None),
+        Err(DeviceError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            Ok(signature(session, key)?.map(unread))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What is at `key`, read whole only where its signature is what `meant`'s is:
+/// anything else is told from it by that.
+pub(super) fn whole_if(
+    session: &mut dyn DeviceSession,
+    key: &ObjectKey,
+    meant: Option<Expected>,
+) -> Result<Option<Expected>, DeviceError> {
+    match signature(session, key)? {
+        Some(found) if meant.is_some_and(|meant| meant.signature == found) => whole(session, key),
+        found => Ok(found.map(unread)),
+    }
+}
+
+/// What has this signature, and the digest of nothing Ritornel wrote.
+fn unread(signature: Signature) -> Expected {
+    Expected {
+        signature,
+        digest: ritornel_device::Digest([0; 32]),
+    }
+}
+
+fn take_inventory(
+    session: &mut dyn DeviceSession,
+    target: &SyncTarget,
+    inventory: Token,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<Object>, ReadFailed> {
+    let scope = InventoryScope {
+        inventory,
+        music_root: ObjectPath::new(&target.music_root),
+    };
+    let (mut objects, mut cursor) = (Vec::new(), None);
+    loop {
+        if stopped() {
+            return Err(ReadFailed::Stopped);
+        }
+        let page = session.inventory(&scope, cursor)?;
+        objects.extend(page.objects);
+        cursor = page.next;
+        if cursor.is_none() {
+            return Ok(objects);
+        }
+    }
+}
+
+/// What a device's logs hold, each as long as it was when they were listed:
+/// what is added to one meanwhile is read the next time. One that is too long
+/// is left out, and said.
+fn read_logs(
+    session: &mut dyn DeviceSession,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Vec<NamedLog>, Logs), ReadFailed> {
+    let (mut logs, mut read) = (Vec::new(), Logs::Read);
+    for log in session.play_logs()? {
+        if log.bytes > LOG_MAX {
+            warn!(log = %log.name, bytes = log.bytes, "a log is too long to be read");
+            read = Logs::TooLong;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        loop {
+            if stopped() {
+                return Err(ReadFailed::Stopped);
+            }
+            let left = log.bytes.saturating_sub(bytes.len() as u64);
+            let block = usize::try_from(left).unwrap_or(LOG_BLOCK).min(LOG_BLOCK);
+            if block == 0 {
+                break;
+            }
+            let part = session.read_play_log(&log.name, bytes.len() as u64, block)?;
+            if part.is_empty() {
+                break;
+            }
+            bytes.extend(part.into_iter().take(block));
+        }
+        logs.push((log.name, bytes));
+    }
+    Ok((logs, read))
+}
+
+fn log_read<'a>(
+    core: &Core,
+    target: Id,
+    probe: &StoredProbe,
+    host_zone: Option<&'a str>,
+    log: &'a str,
+    bytes: &'a [u8],
+) -> DeviceLogRead<'a> {
+    DeviceLogRead {
+        target,
+        log,
+        bytes,
+        host: core.server_id(),
+        clock: probe
+            .device_ms
+            .zip(probe.host_ms)
+            .map(|(device_ms, host_ms)| ritornel_device::ClockPair { device_ms, host_ms }),
+        host_zone,
+    }
+}
+
+/// Archives raw pre-adoption log bytes at epoch start with zero observations,
+/// regardless of `read_plays`.
+pub(super) fn baseline(
+    core: &Core,
+    library: &LibraryStore,
+    target: Id,
+    probe: &StoredProbe,
+    logs: &[NamedLog],
+) -> Result<(), Error> {
+    let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
+    for (name, bytes) in logs {
+        let read = log_read(core, target, probe, zone.as_deref(), name, bytes);
+        library.baseline_device_log(&read)?;
+    }
+    Ok(())
+}
+
+/// Keeps what is new of a device's logs, and says how many plays that is.
+pub(super) fn ingest(
+    core: &Core,
+    library: &LibraryStore,
+    target: Id,
+    here: &Here,
+    probe: &StoredProbe,
+    logs: &[NamedLog],
+) -> Result<u64, Error> {
+    let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
+    let mut lines = 0;
+    for (name, bytes) in logs {
+        let read = log_read(core, target, probe, zone.as_deref(), name, bytes);
+        let done = library.ingest_device_log(&read, here.driver.as_ref())?;
+        if done.lines > 0 {
+            info!(
+                device = %target,
+                log = %name,
+                lines = done.lines,
+                matched = done.matched,
+                "plays are read from a device"
+            );
+        }
+        if done.possible_repeats > 0 {
+            warn!(device = %target, repeats = done.possible_repeats, "lines of a log may be copies");
+        }
+        lines += done.lines;
+    }
+    Ok(lines)
+}
+
+fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredProbe {
+    StoredProbe {
+        read_at_ms: now_ms,
+        model: probe.model.clone(),
+        firmware: probe.firmware.clone(),
+        mode: probe.mode.clone(),
+        logging: match probe.logging {
+            Logging::On => SyncDeviceLogging::On,
+            Logging::Off => SyncDeviceLogging::Off,
+            Logging::Unknown => SyncDeviceLogging::Unknown,
+        },
+        device_ms: probe.clock.map(|clock| clock.device_ms),
+        host_ms: probe.clock.map(|clock| clock.host_ms),
+        log_clock: probe.log_clock.map(|clock| match clock {
+            ritornel_device::LogClock::Local => SyncDeviceLogClock::Local,
+            ritornel_device::LogClock::Utc => SyncDeviceLogClock::Utc,
+        }),
+        host_zone: SystemTimekeeper.zone(),
+        notes: probe.notes.clone(),
+        filesystem: here.volume.filesystem.clone(),
+        speed: here.volume.usb.as_ref().and_then(|usb| usb.speed.clone()),
+        cluster_bytes: storage.cluster_bytes,
+        raw: probe.raw.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use ritornel_device::{
+        Authority, Close, InventoryPage, PlayLog, Progress, Put, Result, Sidecars,
+    };
+
+    use super::*;
+
+    /// A device that holds nothing but logs, each `said` long as it is listed.
+    struct Holding {
+        said: Vec<(&'static str, u64)>,
+        bytes: usize,
+        reads: Cell<usize>,
+    }
+
+    impl DeviceSession for Holding {
+        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+            let log = |(name, bytes): &(&str, u64)| PlayLog {
+                name: (*name).to_owned(),
+                bytes: *bytes,
+            };
+            Ok(self.said.iter().map(log).collect())
+        }
+        fn read_play_log(&mut self, _: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.reads.set(self.reads.get() + 1);
+            let left = self.bytes.saturating_sub(usize::try_from(offset).unwrap());
+            Ok(vec![b'.'; left.min(len)])
+        }
+        fn probe(&mut self) -> Result<Probe> {
+            Err(DeviceError::Unsupported)
+        }
+        fn inventory(&mut self, _: &InventoryScope, _: Option<u64>) -> Result<InventoryPage> {
+            Err(DeviceError::Unsupported)
+        }
+        fn stat(&mut self, _: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
+            Err(DeviceError::Unsupported)
+        }
+        fn read_range(&mut self, _: &ObjectKey, _: u64, _: usize) -> Result<Vec<u8>> {
+            Err(DeviceError::Unsupported)
+        }
+        fn signature(&mut self, _: &ObjectKey) -> Result<Signature> {
+            Err(DeviceError::Unsupported)
+        }
+        fn whole(&mut self, _: &ObjectKey) -> Result<Expected> {
+            Err(DeviceError::Unsupported)
+        }
+        fn storage(&mut self) -> Result<Storage> {
+            Err(DeviceError::Unsupported)
+        }
+        fn read_marker(&mut self, _: Marker) -> Result<Option<String>> {
+            Err(DeviceError::Unsupported)
+        }
+        fn put(&mut self, _: &Authority, _: Put<'_>, _: &dyn Progress) -> Result<Object> {
+            Err(DeviceError::Unsupported)
+        }
+        fn delete(&mut self, _: &Authority, _: &ObjectKey, _: Signature) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn write_marker(&mut self, _: &Authority, _: Marker, _: &str) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn remove_marker(&mut self, _: &Authority, _: Marker) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn clear_partial(&mut self, _: &Authority) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn clear_sidecars(&mut self, _: &Authority, _: &[ObjectKey]) -> Result<Sidecars> {
+            Err(DeviceError::Unsupported)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn close(self: Box<Self>, _: Close) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_log_is_read_as_long_as_it_was_listed_and_not_where_that_is_too_long() {
+        let mut device = Holding {
+            said: vec![
+                ("grows", 3),
+                ("shrank", 10 * LOG_BLOCK as u64),
+                ("too long", LOG_MAX + 1),
+            ],
+            bytes: LOG_BLOCK + 7,
+            reads: Cell::new(0),
+        };
+        let (logs, read) = read_logs(&mut device, &|| false).unwrap();
+        assert_eq!(read, Logs::TooLong);
+        let logs: Vec<(String, usize)> = logs
+            .into_iter()
+            .map(|(name, bytes)| (name, bytes.len()))
+            .collect();
+        assert_eq!(
+            logs,
+            [
+                ("grows".to_owned(), 3),
+                ("shrank".to_owned(), LOG_BLOCK + 7)
+            ]
+        );
+        // One block of the first, and of the second two and where it ends.
+        assert_eq!(device.reads.get(), 4);
+    }
+
+    #[test]
+    fn a_log_is_given_up_between_two_blocks() {
+        let mut device = Holding {
+            said: vec![("long", 10 * LOG_BLOCK as u64)],
+            bytes: 10 * LOG_BLOCK,
+            reads: Cell::new(0),
+        };
+        let asked = Cell::new(0);
+        let stopped = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+        let read = read_logs(&mut device, &stopped);
+        assert!(matches!(read, Err(ReadFailed::Stopped)));
+        assert_eq!(device.reads.get(), 2);
+    }
+}
