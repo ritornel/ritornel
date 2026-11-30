@@ -104,6 +104,10 @@ impl PlanRow {
     /// The row of a plan's action, with what its track is shown by.
     pub fn of(action: &Action, label: Option<&SyncLabel>) -> Self {
         let label = label.cloned().unwrap_or_default();
+        let transfer_file = action
+            .file
+            .as_ref()
+            .filter(|_| matches!(action.kind, Kind::Add | Kind::Replace));
         Self {
             id: action.id,
             kind: action.kind,
@@ -128,9 +132,9 @@ impl PlanRow {
                 album_artist: label.album_artist,
                 album_tracks: label.album_tracks,
                 art: label.art,
-                from: action.file.as_ref().map(|file| file.from.clone()),
-                to: action.file.as_ref().map(|file| file.to.clone()),
-                how: action.file.as_ref().map(|file| file.how),
+                from: transfer_file.map(|file| file.from.clone()),
+                to: transfer_file.map(|file| file.to.clone()),
+                how: transfer_file.map(|file| file.how),
                 conflict: action.conflict.as_ref().map(|conflict| RowConflict {
                     library_bytes: conflict.library_bytes,
                     device_bytes: conflict.device_bytes,

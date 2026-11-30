@@ -96,6 +96,7 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
                 "audio": count(0, 0), "format": count(0, 0),
             },
             "remove": count(2, 600_000_000),
+            "retag": count(0, 0),
             "conflict": count(0, 0), "blocked": count(0, 0),
         },
         "lastSync": last_sync(NOW - DAY, "complete", 46, 46),
@@ -106,7 +107,7 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
             "musicRoot": "Music",
         },
         "capabilities": {
-            "plays": true, "removable": true, "eject": true, "coverSizes": [300, 500],
+            "plays": true, "scrobble": true, "id3v1": true, "embeddedCover": true, "removable": true, "eject": true, "coverSizes": [300, 500],
         },
         "probe": { "readAtMs": NOW, "logging": "on", "notes": [] },
         "room": {
@@ -144,6 +145,7 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
                     "audio": count(0, 0), "format": count(0, 0),
                 },
                 "remove": count(2, 600_000_000),
+                "retag": count(0, 0),
                 "conflict": count(0, 0), "blocked": count(0, 0),
             },
             "encodesNeeded": 0, "encodesCached": 0, "byRule": [],
@@ -216,6 +218,7 @@ fn folder(n: u8, name: &str) -> SyncDeviceDetail {
     folder.device.icon.default = "folder".to_owned();
     folder.device.connection.speed = None;
     folder.capabilities.plays = false;
+    folder.capabilities.scrobble = false;
     folder.capabilities.removable = false;
     folder.capabilities.eject = false;
     folder.settings.on_connect = None;

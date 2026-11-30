@@ -11969,6 +11969,11 @@
               "type": "string"
             },
             {
+              "const": "read_failed",
+              "description": "Reading live usage counters from the device before replacing a track failed.",
+              "type": "string"
+            },
+            {
               "const": "write_failed",
               "description": "Writing or deleting on the device failed.",
               "type": "string"
@@ -12016,6 +12021,11 @@
             {
               "const": "replace",
               "description": "Replaces a file.",
+              "type": "string"
+            },
+            {
+              "const": "retag",
+              "description": "Updates a track's metadata or cover in place without copying audio.",
               "type": "string"
             },
             {
@@ -12304,6 +12314,11 @@
               "type": "string"
             },
             {
+              "const": "unsupported_driver",
+              "description": "The device's USB interface is bound to a system driver Ritornel cannot speak to.",
+              "type": "string"
+            },
+            {
               "const": "replay_gain_unread",
               "description": "The library's ReplayGain tags are still being read; needs nothing from the user (`level: \"none\"`).",
               "type": "string"
@@ -12445,6 +12460,14 @@
               "description": "Whether it can be ejected.",
               "type": "boolean"
             },
+            "embeddedCover": {
+              "description": "Whether album art is embedded inside each audio file rather than stored out of band beside the tracks.",
+              "type": "boolean"
+            },
+            "id3v1": {
+              "description": "Whether it accepts embedded ID3v1 tags alongside ID3v2 on MP3 transfers.",
+              "type": "boolean"
+            },
             "plays": {
               "description": "Whether it has plays to read.",
               "type": "boolean"
@@ -12452,10 +12475,17 @@
             "removable": {
               "description": "Whether its storage can be taken away.",
               "type": "boolean"
+            },
+            "scrobble": {
+              "description": "Whether the plays read from it can be scrobbled.",
+              "type": "boolean"
             }
           },
           "required": [
             "plays",
+            "scrobble",
+            "id3v1",
+            "embeddedCover",
             "removable",
             "eject",
             "coverSizes"
@@ -12736,11 +12766,16 @@
             "replace": {
               "$ref": "#/$defs/fromServer/$defs/SyncDeviceReplaceCounts",
               "description": "What it replaces."
+            },
+            "retag": {
+              "$ref": "#/$defs/fromServer/$defs/SyncDeviceCount",
+              "description": "What it retags in place without copying audio."
             }
           },
           "required": [
             "add",
             "replace",
+            "retag",
             "remove",
             "conflict",
             "blocked"
@@ -13190,6 +13225,11 @@
             {
               "const": "rockbox",
               "description": "A player running Rockbox.",
+              "type": "string"
+            },
+            {
+              "const": "zune",
+              "description": "A Microsoft Zune player over MTPZ.",
               "type": "string"
             }
           ]
@@ -13676,6 +13716,11 @@
               "const": "disk_mode",
               "description": "Apple's disk mode.",
               "type": "string"
+            },
+            {
+              "const": "mtpz",
+              "description": "Microsoft Zune's MTPZ USB protocol.",
+              "type": "string"
             }
           ]
         },
@@ -14027,7 +14072,7 @@
           ]
         },
         "SyncDevicePendingChange": {
-          "description": "What is still to be done to a row of `devices.music` by the run under way, or by the current plan when no run is under way (never an ended run).\n\nCounts actions of kind `add`, `replace` or `remove`; during a run under way, counts only those still in `waiting`, `preparing`, `copying` or `verifying`. Conflicts, blocked actions, cut tracks, and run actions that are `done`, `failed`, `in_doubt` or `skipped` are excluded. On a group row, pending `add` actions for tracks belonging to the same group that are not yet on the device are included, so `tracks` may count tracks not yet in the group's `tracks` total.",
+          "description": "What is still to be done to a row of `devices.music` by the run under way, or by the current plan when no run is under way (never an ended run).\n\nCounts actions of kind `add`, `replace`, `retag` or `remove`; during a run under way, counts only those still in `waiting`, `preparing`, `copying` or `verifying`. Conflicts, blocked actions, cut tracks, and run actions that are `done`, `failed`, `in_doubt` or `skipped` are excluded. On a group row, pending `add` actions for tracks belonging to the same group that are not yet on the device are included, so `tracks` may count tracks not yet in the group's `tracks` total.",
           "properties": {
             "kind": {
               "anyOf": [
@@ -14178,6 +14223,22 @@
             "delivery": {
               "$ref": "#/$defs/fromServer/$defs/SyncDeviceDelivery",
               "description": "What became of sending it."
+            },
+            "notAfterMs": {
+              "description": "Latest instant the play could have happened, where it is undated.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "notBeforeMs": {
+              "description": "Earliest instant the play could have happened, where it is undated.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "path": {
               "description": "The path the device logged, where it matched no track.",
@@ -14332,6 +14393,11 @@
             {
               "const": "root_unbound",
               "description": "A folder whose place on its server is not known: `devices.addFolder` is given it again.",
+              "type": "string"
+            },
+            {
+              "const": "unsupported_driver",
+              "description": "Its USB device is bound to a driver Ritornel cannot speak to.",
               "type": "string"
             }
           ]
@@ -20902,6 +20968,11 @@
               "type": "string"
             },
             {
+              "const": "retag",
+              "description": "Updates a track's metadata or cover in place without copying audio.",
+              "type": "string"
+            },
+            {
               "const": "remove",
               "description": "Removes a file.",
               "type": "string"
@@ -21971,7 +22042,7 @@
     "playback": "playback",
     "players": "players"
   },
-  "contractVersion": 11,
+  "contractVersion": 12,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"

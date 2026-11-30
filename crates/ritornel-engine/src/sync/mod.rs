@@ -37,9 +37,9 @@ pub use preview::{
     group_key,
 };
 pub use records::{
-    FrozenAction, FrozenRun, Issue, NewIdentity, NewTarget, OpenRun, ReadRecord, StoredProbe,
-    SyncLabel, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity, WindowResult,
-    run_row_id,
+    FrozenAction, FrozenRun, Issue, MtpIdentity, NewIdentity, NewTarget, OpenRun, ReadRecord,
+    StoredProbe, SyncLabel, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity,
+    WindowResult, run_row_id,
 };
 pub use recover::{
     BadAdopt, Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, check_adopt, marker_state,
@@ -47,7 +47,7 @@ pub use recover::{
 };
 pub use store::{
     Doubt, DoubtFound, DoubtTarget, KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs,
-    SyncSettings, SyncSnapshot,
+    SyncSettings, SyncSnapshot, TrackMetadataRecipe,
 };
 pub use subset::{Rule, Unit, claim};
 

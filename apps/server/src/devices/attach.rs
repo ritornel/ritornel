@@ -9,9 +9,11 @@ use ritornel_contract::{
     Id, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceProblemReason,
     SyncDeviceSetup,
 };
-use ritornel_device::{DeviceDriver, ObjectPath, Token, Volume, VolumeIdentity};
+use ritornel_device::{
+    Attachment, DeviceDriver, ObjectKeyKind, ObjectPath, Token, Volume, VolumeIdentity,
+};
 use ritornel_engine::sync::{
-    FolderDriver, KnownFolder, NewTarget, SyncTarget, TargetIdentity, find_folder,
+    FolderDriver, KnownFolder, MtpIdentity, NewTarget, SyncTarget, TargetIdentity, find_folder,
 };
 use ritornel_engine::{Error, LibraryStore, ServerStore, WriteRequest};
 use tracing::info;
@@ -32,24 +34,63 @@ pub(super) fn look(core: &Arc<Core>) {
     let ejected = super::lock(&devices.ejecting).over;
     let forgotten = super::lock(&devices.forgotten).count;
     let volumes = devices.volumes();
-    super::lock(&devices.forgotten)
-        .volumes
-        .retain(|(at, gone)| {
+    let families = devices.families();
+    let mtp_ids = devices.mtp_usb_ids();
+    let (mtp_endpoints, mtp_known) = match devices.mtp_endpoints(&mtp_ids) {
+        Ok(endpoints) => {
+            if devices
+                .mtp_enum_failed
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                info!("USB MTP device listing recovered");
+            }
+            (endpoints, true)
+        }
+        Err(error) => {
+            if !devices
+                .mtp_enum_failed
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(%error, "could not list USB MTP devices; keeping last known MTP state");
+            }
+            (Vec::new(), false)
+        }
+    };
+    {
+        let mut forgotten_list = super::lock(&devices.forgotten);
+        forgotten_list.volumes.retain(|(at, gone)| {
             *at > forgotten || volumes.iter().any(|volume| volume.identity == *gone)
         });
-    // Read before the databases are held: a disk may be slow to answer.
-    let families = devices.families();
-    let players: Vec<Player> = volumes
+        if mtp_known {
+            forgotten_list.mtp_serials.retain(|(at, gone)| {
+                *at > forgotten
+                    || mtp_endpoints
+                        .iter()
+                        .any(|endpoint| endpoint.serial.as_deref() == Some(gone.as_str()))
+            });
+        }
+    }
+    // Read before the databases are held: a disk or USB device may be slow to answer.
+    let mut players: Vec<Player> = volumes
         .iter()
         .filter_map(|volume| {
             let driver = families.iter().find(|driver| driver.recognises(volume))?;
-            Some((volume.clone(), Arc::clone(driver)))
+            Some((Attachment::Mounted(volume.clone()), Arc::clone(driver)))
         })
         .collect();
+    if mtp_known {
+        players.extend(mtp_endpoints.iter().filter_map(|endpoint| {
+            let driver = families
+                .iter()
+                .find(|driver| driver.recognises_mtp(endpoint))?;
+            Some((Attachment::Mtp(endpoint.clone()), Arc::clone(driver)))
+        }));
+    }
     let found = core.with_library(|server, library| -> Result<_, Error> {
         let targets = with_new_players(core, library, &players)?;
         let places = targets
             .iter()
+            .filter(|target| mtp_known || !is_mtp_target(target))
             .map(|target| Ok((target.id, place(core, server, target, &volumes, &players)?)))
             .collect::<Result<BTreeMap<Id, Place>, Error>>()?;
         Ok((targets, places))
@@ -68,8 +109,8 @@ pub(super) fn look(core: &Arc<Core>) {
     }
 }
 
-/// A volume that is a player, and its family.
-type Player = (Volume, Arc<dyn DeviceDriver>);
+/// A mounted volume or USB MTP endpoint that is a player, and its family.
+type Player = (Attachment, Arc<dyn DeviceDriver>);
 
 /// Where a target is now.
 enum Place {
@@ -85,43 +126,93 @@ fn with_new_players(
 ) -> Result<Vec<SyncTarget>, Error> {
     let devices = core.synced();
     let mut targets = library.sync_targets()?;
-    for (volume, driver) in players {
-        // One with no serial of its own cannot be known again.
-        if volume.identity.serial.is_none() || volume.identity.bytes.is_none() {
-            continue;
-        }
+    for (attachment, driver) in players {
+        let (name, identity, forgotten) = match attachment {
+            Attachment::Mounted(volume) => {
+                // One with no serial of its own cannot be known again.
+                if volume.identity.serial.is_none() || volume.identity.bytes.is_none() {
+                    continue;
+                }
+                let forgotten = super::lock(&devices.forgotten)
+                    .volumes
+                    .iter()
+                    .any(|(_, gone)| *gone == volume.identity);
+                let name = volume
+                    .root
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "Player".to_owned());
+                let identity = TargetIdentity {
+                    volume: volume.identity.clone(),
+                    mtp: None,
+                    host: None,
+                    root: None,
+                    relative_path: None,
+                };
+                (name, identity, forgotten)
+            }
+            Attachment::Mtp(endpoint) => {
+                let Some(serial) = endpoint
+                    .serial
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|serial| !serial.is_empty())
+                else {
+                    continue;
+                };
+                let forgotten = super::lock(&devices.forgotten)
+                    .mtp_serials
+                    .iter()
+                    .any(|(_, gone)| gone == serial);
+                let name = endpoint
+                    .product
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Player")
+                    .to_owned();
+                let identity = TargetIdentity {
+                    volume: VolumeIdentity::default(),
+                    mtp: Some(MtpIdentity {
+                        serial: serial.to_owned(),
+                        usb_vid: endpoint.vendor_id,
+                        usb_pid: endpoint.product_id,
+                    }),
+                    host: None,
+                    root: None,
+                    relative_path: None,
+                };
+                (name, identity, forgotten)
+            }
+        };
         let known = targets
             .iter()
-            .any(|target| is_player_on(target, driver, &volume.identity));
-        let forgotten = super::lock(&devices.forgotten)
-            .volumes
-            .iter()
-            .any(|(_, gone)| *gone == volume.identity);
+            .any(|target| is_player_on(target, driver, attachment));
         if known || forgotten {
             continue;
         }
         let description = driver.description();
-        let name = volume
-            .root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "Player".to_owned());
+        let persistent = description.key_kind == ObjectKeyKind::Persistent;
         let new = NewTarget {
             kind: SyncDeviceKind::Player,
             family: description.family.to_owned(),
             removable: true,
             name,
-            format: player_format(),
+            format: player_format(&description.plays),
             purpose: None,
             cover_px: description.cover_px.iter().copied().max(),
-            music_root: plan::MUSIC_ROOT.to_owned(),
-            identity: TargetIdentity {
-                volume: volume.identity.clone(),
-                host: None,
-                root: None,
-                relative_path: None,
+            layout: if persistent {
+                "device".to_owned()
+            } else {
+                "artist_album".to_owned()
             },
+            music_root: if persistent {
+                String::new()
+            } else {
+                plan::MUSIC_ROOT.to_owned()
+            },
+            identity,
         };
         let written = library.add_sync_target(
             WriteRequest {
@@ -137,22 +228,59 @@ fn with_new_players(
     Ok(targets)
 }
 
-/// What a player starts with: what it plays as it is, and no more than a
-/// CD's bits and rate.
-fn player_format() -> ritornel_contract::SyncDeviceFormat {
-    ritornel_contract::SyncDeviceFormat::Lossless {
-        hi_res: ritornel_contract::SyncDeviceHiRes::Cd,
+/// What a player starts with, chosen from the codecs its family plays.
+fn player_format(plays: &[&str]) -> ritornel_contract::SyncDeviceFormat {
+    use ritornel_contract::transcode::{Mp3, Vbr};
+    use ritornel_contract::{SyncDeviceFormat, SyncDeviceHiRes, SyncDeviceLossyTarget};
+    if !plays.contains(&"flac") && plays.contains(&"mp3") {
+        SyncDeviceFormat::Encode {
+            target: SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 },
+        }
+    } else if !plays.contains(&"flac") && plays.contains(&"opus") {
+        SyncDeviceFormat::Encode {
+            target: SyncDeviceLossyTarget::Opus {
+                bitrate_kbps: 160,
+                complexity: 10,
+                vbr: Vbr::Variable,
+            },
+        }
+    } else {
+        SyncDeviceFormat::Lossless {
+            hi_res: SyncDeviceHiRes::Cd,
+        }
     }
+}
+
+fn is_mtp_target(target: &SyncTarget) -> bool {
+    target.kind == SyncDeviceKind::Player && target.identities.iter().any(|one| one.mtp.is_some())
 }
 
 fn is_player_on(
     target: &SyncTarget,
     driver: &Arc<dyn DeviceDriver>,
-    volume: &VolumeIdentity,
+    attachment: &Attachment,
 ) -> bool {
-    target.kind == SyncDeviceKind::Player
-        && target.family == driver.description().family
-        && target.identities.iter().any(|one| one.volume == *volume)
+    if target.kind != SyncDeviceKind::Player || target.family != driver.description().family {
+        return false;
+    }
+    match attachment {
+        Attachment::Mounted(volume) => target
+            .identities
+            .iter()
+            .any(|one| one.mtp.is_none() && one.volume == volume.identity),
+        Attachment::Mtp(endpoint) => endpoint
+            .serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|serial| !serial.is_empty())
+            .is_some_and(|serial| {
+                target.identities.iter().any(|one| {
+                    one.mtp
+                        .as_ref()
+                        .is_some_and(|mtp| mtp.serial.trim() == serial)
+                })
+            }),
+    }
 }
 
 /// Where a target is.
@@ -166,9 +294,9 @@ fn place(
     if target.kind == SyncDeviceKind::Player {
         let here = players
             .iter()
-            .find(|(volume, driver)| is_player_on(target, driver, &volume.identity))
-            .map(|(volume, driver)| Here {
-                volume: volume.clone(),
+            .find(|(attachment, driver)| is_player_on(target, driver, attachment))
+            .map(|(attachment, driver)| Here {
+                attachment: attachment.clone(),
                 driver: Arc::clone(driver),
             });
         return Ok(here.map_or(Place::Away(None), |here| Place::Here(Box::new(here))));
@@ -193,10 +321,10 @@ fn place(
             server.bind_sync_root(root, &path)?;
         }
         return Ok(Place::Here(Box::new(Here {
-            volume: Volume {
+            attachment: Attachment::Mounted(Volume {
                 root: path,
                 ..volume
-            },
+            }),
             driver,
         })));
     }
@@ -208,13 +336,13 @@ fn place(
         return Ok(Place::Away(Some(SyncDeviceProblemReason::RootUnbound)));
     };
     Ok(Place::Here(Box::new(Here {
-        volume: Volume {
+        attachment: Attachment::Mounted(Volume {
             root: path,
             identity: VolumeIdentity::default(),
             filesystem: None,
             removable: false,
             usb: None,
-        },
+        }),
         driver,
     })))
 }
@@ -278,8 +406,10 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
             // and lose its rows to a delayed clear.
             let arriving = {
                 let ejecting = super::lock(&devices.ejecting);
-                if devices.is_leaving(&ejecting.disks, &here.volume)
-                    || (here.volume.removable && ejecting.over != ejected)
+                if here
+                    .volume()
+                    .is_some_and(|volume| devices.is_leaving(&ejecting.disks, volume))
+                    || (here.is_removable_volume() && ejecting.over != ejected)
                 {
                     return;
                 }
@@ -287,10 +417,10 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 if state.activity() == SyncDeviceActivity::Ejecting {
                     return;
                 }
-                !state.here.as_ref().is_some_and(|there| {
-                    there.volume.root == here.volume.root
-                        && there.volume.identity == here.volume.identity
-                })
+                !state
+                    .here
+                    .as_ref()
+                    .is_some_and(|there| there.same_attachment(&here))
             };
             if arriving {
                 let _ = core.with_library(|server, _| {
@@ -307,8 +437,10 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 let ejecting = super::lock(&devices.ejecting);
                 // It goes, or may have gone: it is looked for again as the
                 // eject ends.
-                if devices.is_leaving(&ejecting.disks, &here.volume)
-                    || (here.volume.removable && ejecting.over != ejected)
+                if here
+                    .volume()
+                    .is_some_and(|volume| devices.is_leaving(&ejecting.disks, volume))
+                    || (here.is_removable_volume() && ejecting.over != ejected)
                 {
                     return;
                 }
@@ -316,14 +448,17 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 if state.activity() == SyncDeviceActivity::Ejecting {
                     return;
                 }
-                let same = state.here.as_ref().is_some_and(|there| {
-                    there.volume.root == here.volume.root
-                        && there.volume.identity == here.volume.identity
-                });
+                let same = state
+                    .here
+                    .as_ref()
+                    .is_some_and(|there| there.same_attachment(&here));
                 if same {
                     // What a folder plays follows what it is for.
                     state.here = Some(here);
-                    (false, state.read.is_none() && state.trouble.is_none())
+                    (
+                        false,
+                        state.read.is_none() && state.trouble.is_none() && state.problem.is_none(),
+                    )
                 } else {
                     state.here = Some(here);
                     state.arrivals += 1;

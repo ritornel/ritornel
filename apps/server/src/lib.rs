@@ -76,8 +76,10 @@ pub use bounds::{
 pub use cli::run;
 pub use config::{ConfigError, Listen, Origin, Origins, TranscodeConfig};
 pub use data_dir::HeldDir;
+#[cfg(feature = "mtp")]
+pub use devices::SystemMtp;
 #[cfg(feature = "portable-sync")]
-pub use devices::{DevicesRun, RunHook, RunPoint, SystemVolumes, VolumeHost};
+pub use devices::{DevicesRun, MtpHost, RunHook, RunPoint, SystemVolumes, VolumeHost};
 pub use dispatch::NoCover;
 pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;

@@ -122,6 +122,7 @@ pub fn marker_state(
 pub enum IssuedKind {
     Add,
     Replace,
+    Retag,
     Remove,
 }
 
@@ -177,6 +178,13 @@ pub fn settle(issued: &Issued, found: Found) -> Settled {
         IssuedKind::Remove => match found.old {
             None => Settled::Done { old_remains: false },
             old if is_old(old) => Settled::NotDone,
+            other => Settled::Conflict(signed(other)),
+        },
+        IssuedKind::Retag => match found.old {
+            // Audio bytes never change on an out-of-band retag, so a crash
+            // while issued cannot prove metadata landed; retry safely.
+            old if is_old(old) => Settled::NotDone,
+            None => Settled::OldGone,
             other => Settled::Conflict(signed(other)),
         },
         IssuedKind::Replace if issued.same_key => match found.new {

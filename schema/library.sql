@@ -16,6 +16,7 @@
 --   0010_actor_attribution  0840cac689719ea7e2aaecc396c9f89ead8ebf321f5c30483235dc86d8e74ad1
 --   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
 --   0012_portable_sync  3d914927a3e61868c895fc77280cb30330795a6bacd6486894293a23172b979e
+--   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1670,7 +1671,7 @@ CREATE TABLE sync_target_identity (
   relative_path    TEXT,                                              -- a removable folder's path on its volume
   first_seen_at_ms INTEGER NOT NULL,
   last_seen_at_ms  INTEGER NOT NULL,
-  rev              INTEGER NOT NULL,
+  rev              INTEGER NOT NULL, mtp_serial TEXT, usb_vid INTEGER, usb_pid INTEGER,
   CHECK ((volume_serial IS NULL) = (volume_bytes IS NULL)),
   CHECK ((transport = 'folder') = (root_pid IS NOT NULL)),
   CHECK (transport <> 'mass_storage' OR (volume_serial IS NOT NULL AND relative_path IS NULL)),
@@ -1766,16 +1767,6 @@ BEGIN
   SELECT RAISE(ABORT, 'sync_object is kept: end it instead');
 END;
 
-CREATE TABLE sync_unmanaged (
-  id          INTEGER PRIMARY KEY,
-  target_id   INTEGER NOT NULL REFERENCES sync_target(id),
-  path        TEXT NOT NULL,                       -- under the storage root
-  size_bytes  INTEGER NOT NULL CHECK (size_bytes >= 0),
-  mtime_ms    INTEGER,
-  rev         INTEGER NOT NULL,
-  UNIQUE (target_id, path)
-) STRICT;
-
 CREATE TABLE sync_run (
   id                INTEGER PRIMARY KEY,
   public_id         BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),    -- the contract's runId
@@ -1846,7 +1837,7 @@ CREATE TABLE sync_action (
   detail_json           TEXT NOT NULL CHECK (json_valid(detail_json)),         -- what its row shows
   issued_at_ms          INTEGER,
   ended_at_ms           INTEGER,
-  rev                   INTEGER NOT NULL,
+  rev                   INTEGER NOT NULL, carry_play_count INTEGER CHECK (carry_play_count >= 0), carry_rating INTEGER CHECK (carry_rating BETWEEN 0 AND 65535),
   FOREIGN KEY (run_id, target_id) REFERENCES sync_run (id, target_id),
   FOREIGN KEY (object_id, target_id) REFERENCES sync_object (id, target_id),
   FOREIGN KEY (source_item_id, source_revision_id) REFERENCES source_item_revision (source_item_id, id),
@@ -2003,4 +1994,249 @@ CREATE TRIGGER device_log_segment_no_delete
 BEFORE DELETE ON device_log_segment
 BEGIN
   SELECT RAISE(ABORT, 'device_log_segment is immutable: nothing is deleted');
+END;
+
+CREATE INDEX sync_target_identity_mtp ON sync_target_identity (mtp_serial)
+  WHERE mtp_serial IS NOT NULL;
+
+CREATE TRIGGER sync_target_identity_mtp_insert
+BEFORE INSERT ON sync_target_identity
+WHEN (NEW.transport = 'mtp') <> (NEW.mtp_serial IS NOT NULL AND length(NEW.mtp_serial) > 0)
+  OR (NEW.transport <> 'mtp' AND (
+        NEW.mtp_serial IS NOT NULL
+     OR NEW.usb_vid IS NOT NULL
+     OR NEW.usb_pid IS NOT NULL))
+  OR (NEW.transport = 'mtp' AND (
+        NEW.volume_serial IS NOT NULL
+     OR NEW.volume_bytes IS NOT NULL
+     OR NEW.partition_id IS NOT NULL
+     OR NEW.root_pid IS NOT NULL
+     OR NEW.relative_path IS NOT NULL
+     OR NEW.usb_vid IS NULL))
+  OR ((NEW.usb_vid IS NULL) <> (NEW.usb_pid IS NULL))
+  OR (NEW.usb_vid IS NOT NULL AND (NEW.usb_vid < 0 OR NEW.usb_vid > 65535))
+  OR (NEW.usb_pid IS NOT NULL AND (NEW.usb_pid < 0 OR NEW.usb_pid > 65535))
+BEGIN
+  SELECT RAISE(ABORT, 'an mtp identity requires mtp_serial and valid usb_vid/usb_pid, with no volume or folder columns');
+END;
+
+CREATE TRIGGER sync_target_identity_mtp_update
+BEFORE UPDATE ON sync_target_identity
+WHEN (NEW.transport = 'mtp') <> (NEW.mtp_serial IS NOT NULL AND length(NEW.mtp_serial) > 0)
+  OR (NEW.transport <> 'mtp' AND (
+        NEW.mtp_serial IS NOT NULL
+     OR NEW.usb_vid IS NOT NULL
+     OR NEW.usb_pid IS NOT NULL))
+  OR (NEW.transport = 'mtp' AND (
+        NEW.volume_serial IS NOT NULL
+     OR NEW.volume_bytes IS NOT NULL
+     OR NEW.partition_id IS NOT NULL
+     OR NEW.root_pid IS NOT NULL
+     OR NEW.relative_path IS NOT NULL
+     OR NEW.usb_vid IS NULL))
+  OR ((NEW.usb_vid IS NULL) <> (NEW.usb_pid IS NULL))
+  OR (NEW.usb_vid IS NOT NULL AND (NEW.usb_vid < 0 OR NEW.usb_vid > 65535))
+  OR (NEW.usb_pid IS NOT NULL AND (NEW.usb_pid < 0 OR NEW.usb_pid > 65535))
+BEGIN
+  SELECT RAISE(ABORT, 'an mtp identity requires mtp_serial and valid usb_vid/usb_pid, with no volume or folder columns');
+END;
+
+CREATE TABLE "sync_unmanaged" (
+  id            INTEGER PRIMARY KEY,
+  target_id     INTEGER NOT NULL REFERENCES sync_target(id),
+  object_key    TEXT NOT NULL CHECK (length(object_key) > 0),   -- device object key (relative path or persistent object ID)
+  display_path  TEXT NOT NULL,                                  -- path or title shown in the UI
+  size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0),
+  mtime_ms      INTEGER,
+  rev           INTEGER NOT NULL,
+  UNIQUE (target_id, object_key)
+) STRICT;
+
+CREATE TABLE device_counter_observed (
+  sync_object_id  INTEGER PRIMARY KEY REFERENCES sync_object(id),
+  observed_at_ms  INTEGER NOT NULL,
+  rev             INTEGER NOT NULL
+) STRICT;
+
+CREATE TRIGGER sync_action_retag_insert
+BEFORE INSERT ON sync_action
+WHEN (NEW.kind = 'retag' AND NEW.state IN ('issued', 'done') AND (
+        NEW.expect_old_bytes IS NULL
+     OR NEW.appearance_id IS NULL
+     OR NEW.source_item_id IS NULL
+     OR NEW.projection_key IS NULL
+     OR NEW.object_id IS NULL))
+  OR ((NEW.carry_play_count IS NULL) <> (NEW.carry_rating IS NULL))
+  OR (NEW.carry_play_count IS NOT NULL AND NEW.kind NOT IN ('add', 'replace'))
+BEGIN
+  SELECT RAISE(ABORT, 'invalid retag or carried-usage columns on sync_action');
+END;
+
+CREATE TRIGGER sync_action_retag_update
+BEFORE UPDATE ON sync_action
+WHEN (NEW.kind = 'retag' AND NEW.state IN ('issued', 'done') AND (
+        NEW.expect_old_bytes IS NULL
+     OR NEW.appearance_id IS NULL
+     OR NEW.source_item_id IS NULL
+     OR NEW.projection_key IS NULL
+     OR NEW.object_id IS NULL))
+  OR ((NEW.carry_play_count IS NULL) <> (NEW.carry_rating IS NULL))
+  OR (NEW.carry_play_count IS NOT NULL AND NEW.kind NOT IN ('add', 'replace'))
+BEGIN
+  SELECT RAISE(ABORT, 'invalid retag or carried-usage columns on sync_action');
+END;
+
+CREATE TABLE device_counter_read (
+  id              INTEGER PRIMARY KEY,
+  endpoint_id     INTEGER NOT NULL REFERENCES history_endpoint(id),
+  read_at_ms      INTEGER NOT NULL,
+  host_server_id  INTEGER NOT NULL REFERENCES server(id),
+  rev             INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX device_counter_read_endpoint ON device_counter_read (endpoint_id, read_at_ms);
+
+CREATE TABLE device_counter_snapshot (
+  id              INTEGER PRIMARY KEY,
+  endpoint_id     INTEGER NOT NULL REFERENCES history_endpoint(id),
+  read_id         INTEGER REFERENCES device_counter_read(id),
+  sync_object_id  INTEGER NOT NULL REFERENCES sync_object(id),
+  object_key      TEXT NOT NULL CHECK (length(object_key) > 0),
+  kind            TEXT NOT NULL CHECK (kind IN ('written', 'read')),
+  at_ms           INTEGER NOT NULL,
+  play_count      INTEGER NOT NULL CHECK (play_count >= 0),
+  rating          INTEGER NOT NULL CHECK (rating BETWEEN 0 AND 65535),
+  rev             INTEGER NOT NULL,
+  CHECK ((kind = 'read') = (read_id IS NOT NULL))
+) STRICT;
+
+CREATE INDEX device_counter_snapshot_key ON device_counter_snapshot (endpoint_id, object_key, id);
+
+CREATE INDEX device_counter_snapshot_object ON device_counter_snapshot (sync_object_id);
+
+CREATE UNIQUE INDEX device_counter_snapshot_read_key ON device_counter_snapshot (read_id, object_key)
+  WHERE read_id IS NOT NULL;
+
+CREATE TABLE observation_device_counter (
+  observation_id  INTEGER PRIMARY KEY REFERENCES history_observation(id),
+  read_id         INTEGER NOT NULL REFERENCES device_counter_read(id),
+  snapshot_id     INTEGER NOT NULL REFERENCES device_counter_snapshot(id),
+  sync_object_id  INTEGER NOT NULL REFERENCES sync_object(id),
+  object_key      TEXT NOT NULL CHECK (length(object_key) > 0),
+  play_ordinal    INTEGER NOT NULL CHECK (play_ordinal >= 0),
+  not_before_ms   INTEGER NOT NULL,
+  not_after_ms    INTEGER NOT NULL,
+  rev             INTEGER NOT NULL,
+  CHECK (not_after_ms >= not_before_ms)
+) STRICT;
+
+CREATE INDEX observation_device_counter_object ON observation_device_counter (sync_object_id);
+
+CREATE TRIGGER device_counter_read_endpoint_kind
+BEFORE INSERT ON device_counter_read
+WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+BEGIN
+  SELECT RAISE(ABORT, 'a device counter read requires a device_log endpoint');
+END;
+
+CREATE TRIGGER device_counter_snapshot_endpoint_kind
+BEFORE INSERT ON device_counter_snapshot
+WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+BEGIN
+  SELECT RAISE(ABORT, 'a device counter snapshot requires a device_log endpoint');
+END;
+
+CREATE TRIGGER device_counter_snapshot_of_its_read
+BEFORE INSERT ON device_counter_snapshot
+WHEN NEW.read_id IS NOT NULL
+  AND (SELECT endpoint_id FROM device_counter_read WHERE id = NEW.read_id) IS NOT NEW.endpoint_id
+BEGIN
+  SELECT RAISE(ABORT, 'a device counter snapshot must share its read''s endpoint');
+END;
+
+CREATE TRIGGER device_counter_snapshot_of_its_object
+BEFORE INSERT ON device_counter_snapshot
+WHEN NOT EXISTS (
+  SELECT 1 FROM sync_object so
+  JOIN sync_target st ON st.id = so.target_id
+  WHERE so.id = NEW.sync_object_id
+    AND so.object_key = NEW.object_key
+    AND st.endpoint_id = NEW.endpoint_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'a device counter snapshot must match its sync_object, target endpoint, and object_key');
+END;
+
+CREATE TRIGGER history_endpoint_device_counter_stays
+BEFORE UPDATE OF kind ON history_endpoint
+WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
+  AND (EXISTS (SELECT 1 FROM device_counter_read WHERE endpoint_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
+BEGIN
+  SELECT RAISE(ABORT, 'an endpoint with device counter reads or snapshots stays a device_log endpoint');
+END;
+
+CREATE TRIGGER observation_device_counter_kind
+BEFORE INSERT ON observation_device_counter
+WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'device_log'
+BEGIN
+  SELECT RAISE(ABORT, 'observation_device_counter holds the detail of a device_log observation and of nothing else');
+END;
+
+CREATE TRIGGER observation_device_counter_of_its_read
+BEFORE INSERT ON observation_device_counter
+WHEN NOT EXISTS (
+  SELECT 1 FROM device_counter_read r
+  JOIN device_counter_snapshot s ON s.id = NEW.snapshot_id
+  JOIN history_observation o ON o.id = NEW.observation_id
+  JOIN sync_object so ON so.id = NEW.sync_object_id
+  JOIN sync_target st ON st.id = so.target_id
+  WHERE r.id = NEW.read_id
+    AND s.read_id = r.id
+    AND s.endpoint_id = r.endpoint_id
+    AND s.sync_object_id = NEW.sync_object_id
+    AND s.object_key = NEW.object_key
+    AND so.object_key = NEW.object_key
+    AND st.endpoint_id = r.endpoint_id
+    AND o.endpoint_id = r.endpoint_id
+    AND o.source_item_id = so.source_item_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'a device counter observation must match its read, snapshot, sync_object, source_item, endpoint, and object_key');
+END;
+
+CREATE TRIGGER device_counter_read_no_update
+BEFORE UPDATE ON device_counter_read
+BEGIN
+  SELECT RAISE(ABORT, 'device_counter_read is immutable: nothing is changed');
+END;
+
+CREATE TRIGGER device_counter_read_no_delete
+BEFORE DELETE ON device_counter_read
+BEGIN
+  SELECT RAISE(ABORT, 'device_counter_read is immutable: nothing is deleted');
+END;
+
+CREATE TRIGGER device_counter_snapshot_no_update
+BEFORE UPDATE ON device_counter_snapshot
+BEGIN
+  SELECT RAISE(ABORT, 'device_counter_snapshot is immutable: nothing is changed');
+END;
+
+CREATE TRIGGER device_counter_snapshot_no_delete
+BEFORE DELETE ON device_counter_snapshot
+BEGIN
+  SELECT RAISE(ABORT, 'device_counter_snapshot is immutable: nothing is deleted');
+END;
+
+CREATE TRIGGER observation_device_counter_no_update
+BEFORE UPDATE ON observation_device_counter
+BEGIN
+  SELECT RAISE(ABORT, 'observation_device_counter is immutable: nothing is changed');
+END;
+
+CREATE TRIGGER observation_device_counter_no_delete
+BEFORE DELETE ON observation_device_counter
+BEGIN
+  SELECT RAISE(ABORT, 'observation_device_counter is immutable: nothing is deleted');
 END;

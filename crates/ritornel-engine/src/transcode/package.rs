@@ -174,9 +174,18 @@ pub struct Artwork<'a> {
 impl Artwork<'_> {
     /// The picture as it is embedded.
     fn jpeg(self) -> io::Result<Vec<u8>> {
-        let decoded = crate::covers::decode(self.bytes).map_err(io::Error::other)?;
-        crate::covers::scale(&decoded, self.max_side).map_err(io::Error::other)
+        encode_cover_jpeg(self.bytes, self.max_side)
     }
+}
+
+/// Decodes an original cover image and scales it to a JPEG whose longest side
+/// is at most `max_side` pixels.
+pub fn encode_cover_jpeg(bytes: &[u8], max_side: u32) -> io::Result<Vec<u8>> {
+    if max_side == 0 {
+        return Err(io::Error::other("cover size must be positive"));
+    }
+    let decoded = crate::covers::decode(bytes).map_err(io::Error::other)?;
+    crate::covers::scale(&decoded, max_side).map_err(io::Error::other)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +195,9 @@ pub struct Package<'a> {
     pub artwork: Option<Artwork<'a>>,
     /// Also write an ID3v1 trailer for older MP3 players.
     pub id3v1: bool,
+    /// Write only an ID3v2.3 `TXXX:RITORNEL_ID` tag (no text frames, `APIC`,
+    /// ReplayGain, or ID3v1), for MP3 players whose metadata lives out of band.
+    pub minimal_id3: bool,
 }
 
 /// Keep the hold on a derivative until the package call returns.
@@ -274,6 +286,21 @@ impl Package<'_> {
         if self.id3v1 && codec != Codec::Mp3 {
             return Err(io::Error::other("ID3v1 requires MP3 audio"));
         }
+        if self.minimal_id3 {
+            if codec != Codec::Mp3 {
+                return Err(io::Error::other("minimal ID3 requires MP3 audio"));
+            }
+            if self.id3v1 {
+                return Err(io::Error::other(
+                    "minimal ID3 cannot be combined with ID3v1",
+                ));
+            }
+            if self.artwork.is_some() {
+                return Err(io::Error::other(
+                    "minimal ID3 cannot embed artwork in the MP3",
+                ));
+            }
+        }
         if self.artwork.is_some_and(|art| art.max_side == 0) {
             return Err(io::Error::other("cover size must be positive"));
         }
@@ -321,6 +348,20 @@ impl Package<'_> {
         let options = WriteOptions::new()
             .use_id3v23(true)
             .respect_read_only(false);
+        if self.minimal_id3 {
+            let mut ordered = Id3v2Tag::new();
+            if let Some(id) = self.tags.id {
+                ordered.insert(Frame::UserText(ExtendedTextFrame::new(
+                    TextEncoding::Latin1,
+                    RITORNEL_ID,
+                    id.to_string(),
+                )));
+            }
+            ordered
+                .save_to(&mut output, options.remove_others(true))
+                .map_err(|e| source.tag_error(e))?;
+            return Ok(());
+        }
         let named = self.tags.named();
         if codec == Codec::Mp3 {
             let mut converted = Id3v2Tag::from(tag);
@@ -464,6 +505,30 @@ pub fn projection_key(
     picture: Option<(blake3::Hash, u32)>,
     id3v1: bool,
 ) -> io::Result<ProjectionKey> {
+    projection_key_inner(asset, sent, tags, picture, id3v1, None)
+}
+
+/// The key of what a master is written as on an out-of-band metadata player,
+/// hashing the canonical album identity (`album`) into the `tags` part so
+/// moving a track between releases with identical text triggers a retag.
+pub fn out_of_band_projection_key(
+    asset: AudioAsset,
+    sent: Sent,
+    tags: &Tags,
+    picture: Option<(blake3::Hash, u32)>,
+    album: Option<Id>,
+) -> io::Result<ProjectionKey> {
+    projection_key_inner(asset, sent, tags, picture, false, Some(album))
+}
+
+fn projection_key_inner(
+    asset: AudioAsset,
+    sent: Sent,
+    tags: &Tags,
+    picture: Option<(blake3::Hash, u32)>,
+    id3v1: bool,
+    out_of_band_album: Option<Option<Id>>,
+) -> io::Result<ProjectionKey> {
     let sent = match sent {
         Sent::AsIs(codec) => (Some(codec), None),
         Sent::Encoded(profile) => (None, Some(profile.canonical_json()?)),
@@ -476,13 +541,19 @@ pub fn projection_key(
         hasher.update(&of);
         hasher.finalize()
     };
+    let tags_bytes = match out_of_band_album {
+        None => serde_json::to_vec(&(TAGGING_VERSION, tags, id3v1))?,
+        Some(album) => {
+            serde_json::to_vec(&(TAGGING_VERSION, tags, id3v1, album.map(|id| id.to_string())))?
+        }
+    };
     let parts = [
         part(
             "audio",
             serde_json::to_vec(&(asset.scheme, asset.hash.to_hex().as_str()))?,
         ),
         part("format", serde_json::to_vec(&sent)?),
-        part("tags", serde_json::to_vec(&(TAGGING_VERSION, tags, id3v1))?),
+        part("tags", tags_bytes),
         part(
             "cover",
             serde_json::to_vec(&picture.map(|(hash, side)| (hash.to_hex().to_string(), side)))?,

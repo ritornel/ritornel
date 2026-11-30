@@ -108,10 +108,9 @@ impl Fanout {
         self.devices.library_changed();
         // Plays and ratings show only on songs, portraits only on artists.
         // A view that says when is chosen or ordered by one of the first two.
-        let only = match changed.as_slice() {
-            [change @ (LibraryChange::Stats | LibraryChange::Ratings)] => Some(*change),
-            _ => None,
-        };
+        let stats_or_ratings = changed
+            .iter()
+            .all(|change| matches!(change, LibraryChange::Stats | LibraryChange::Ratings));
         let portraits = is_portraits(committed.method);
         for session in sessions {
             session.publish(Event::Library(LibraryEvent {
@@ -119,12 +118,13 @@ impl Fanout {
                 changed: changed.clone(),
             }));
             for (view, held) in session.held_views() {
-                let reorder = match only {
-                    Some(LibraryChange::Stats) => held.by_plays,
-                    Some(LibraryChange::Ratings) => held.by_ratings,
-                    _ => !portraits,
+                let reorder = if stats_or_ratings {
+                    (changed.contains(&LibraryChange::Stats) && held.by_plays)
+                        || (changed.contains(&LibraryChange::Ratings) && held.by_ratings)
+                } else {
+                    !portraits
                 };
-                if only.is_some() && !reorder && !held.shows_plays()
+                if stats_or_ratings && !reorder && !held.shows_plays()
                     || portraits && held.kind != ListKind::Artists
                 {
                     continue;
@@ -143,6 +143,20 @@ impl Fanout {
 /// of a picture folder, asked for or on its own.
 fn is_portraits(method: &str) -> bool {
     method == ArtistsImportPictures::NAME || method == super::watch::REFRESH_PICTURES
+}
+
+/// Whether a write came from device counter ingestion, which can change both
+/// play counts and device loves.
+fn is_counter_ingest(method: &str) -> bool {
+    #[cfg(feature = "portable-sync")]
+    {
+        method == ritornel_engine::COUNTER_INGEST_METHOD
+    }
+    #[cfg(not(feature = "portable-sync"))]
+    {
+        let _ = method;
+        false
+    }
 }
 
 /// What kind of change a write made, by the method that made it: none, for
@@ -175,6 +189,8 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         vec![LibraryChange::Membership]
     } else if is_portraits(method) {
         vec![LibraryChange::Metadata]
+    } else if is_counter_ingest(method) {
+        vec![LibraryChange::Stats, LibraryChange::Ratings]
     } else if method == ritornel_engine::INGEST_METHOD
         || method == HistoryRebuild::NAME
         || method == methods::DevicesSet::NAME

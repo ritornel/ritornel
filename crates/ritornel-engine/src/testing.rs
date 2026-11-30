@@ -175,3 +175,18 @@ pub(crate) fn library_at_schema_eleven(connection: &mut rusqlite::Connection) {
         .execute_batch(include_str!("../saved/library/0011.sql"))
         .unwrap();
 }
+
+/// Makes `connection`, an empty database, the saved library at schema 12,
+/// with a portable sync player, unmanaged row, run, action, and device log.
+pub(crate) fn library_at_schema_twelve(connection: &mut rusqlite::Connection) {
+    library_at_schema_eleven(connection);
+    crate::migrate::run(
+        connection,
+        &crate::migrate::LIBRARY[..12],
+        &FixedClock::at(1_794_780_000_000),
+    )
+    .unwrap();
+    connection
+        .execute_batch(include_str!("../saved/library/0012.sql"))
+        .unwrap();
+}

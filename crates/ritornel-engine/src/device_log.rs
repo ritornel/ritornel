@@ -919,14 +919,17 @@ fn sql_int(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
 }
 
-/// The lines `devices.plays` lists of the target `?1`, with what is known of
-/// sending each to the endpoint `?2`. A track that was skipped, by the
-/// position it reached, is no play and is left out.
+/// The plays `devices.plays` lists of the target `?1` (both play-log lines and
+/// counter-derived plays), with what is known of sending each to the endpoint
+/// `?2`. A track that was skipped, by the position it reached, is no play and
+/// is left out.
 const PLAYS: &str = "FROM sync_target t
     JOIN history_observation o ON o.endpoint_id = t.endpoint_id AND o.kind = 'device_log'
-    JOIN observation_device_log d ON d.observation_id = o.id
-    JOIN device_log_read r ON r.id = d.read_id
-    LEFT JOIN sync_object held ON held.id = d.sync_object_id
+    LEFT JOIN observation_device_log d ON d.observation_id = o.id
+    LEFT JOIN device_log_read r ON r.id = d.read_id
+    LEFT JOIN observation_device_counter c ON c.observation_id = o.id
+    LEFT JOIN device_counter_read cr ON cr.id = c.read_id
+    LEFT JOIN sync_object held ON held.id = coalesce(d.sync_object_id, c.sync_object_id)
     LEFT JOIN play_event_observation peo ON peo.observation_id = o.id
     LEFT JOIN play_event pe ON pe.id = peo.play_event_id
     LEFT JOIN play_event_observation ppeo
@@ -956,7 +959,9 @@ const PLAYS: &str = "FROM sync_target t
           ))
         )
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
-    WHERE t.public_id = ?1 AND (pe.id IS NULL OR pe.counts = 1 OR d.possible_repeat = 1)";
+    WHERE t.public_id = ?1
+      AND (d.observation_id IS NOT NULL OR c.observation_id IS NOT NULL)
+      AND (pe.id IS NULL OR pe.counts = 1 OR coalesce(d.possible_repeat, 0) = 1)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClockState {
@@ -976,7 +981,7 @@ struct Sent {
 }
 
 const SENT: &str = concat!(
-    "d.sync_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
+    "coalesce(d.sync_object_id, c.sync_object_id) IS NOT NULL AND pe.recording_id IS NOT NULL,
     CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_utc_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_ms ELSE r.device_clock_ms END,
     CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_ms ELSE r.host_clock_ms END,
@@ -992,7 +997,7 @@ const SENT: &str = concat!(
     CASE WHEN pe.id IS NOT NULL
          THEN coalesce(pt.scrobble_plays AND pt.read_plays AND pt.setup = 'ready', 0)
          ELSE t.scrobble_plays AND t.read_plays AND t.setup = 'ready' END,
-    del.state, d.possible_repeat, coalesce(pe.excluded, 0)"
+    del.state, coalesce(d.possible_repeat, 0), coalesce(pe.excluded, 0)"
 );
 
 fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite::Result<Sent> {
@@ -1224,10 +1229,14 @@ impl LibraryStore {
             )?;
             let mut statement = connection.prepare(&format!(
                 "SELECT {SENT}, ta.public_id, coalesce(ta.display_title, rec.display_title),
-                        ac.display_text, d.device_path, pic.public_id
+                        ac.display_text, coalesce(d.device_path, c.object_key), pic.public_id,
+                        coalesce(pe.not_before_ms, c.not_before_ms),
+                        coalesce(pe.not_after_ms, c.not_after_ms)
                  {PLAYS}
-                 ORDER BY coalesce(pe.event_at_utc_ms, r.read_at_ms) DESC, d.generation DESC,
-                          d.byte_offset DESC, o.id DESC
+                 ORDER BY coalesce(pe.event_at_utc_ms, r.read_at_ms, cr.read_at_ms) DESC,
+                          coalesce(d.generation, 0) DESC,
+                          coalesce(d.byte_offset, c.play_ordinal, 0) DESC,
+                          o.id DESC
                  LIMIT ?3 OFFSET ?4"
             ))?;
             let id = |row: &rusqlite::Row<'_>, at| -> rusqlite::Result<Option<Id>> {
@@ -1238,6 +1247,8 @@ impl LibraryStore {
                 |row| {
                     let sent = sent(row, 0, &periods)?;
                     let appearance = id(row, 11)?;
+                    let not_before_ms: Option<i64> = row.get(16)?;
+                    let not_after_ms: Option<i64> = row.get(17)?;
                     Ok(SyncDevicePlay {
                         appearance_id: appearance,
                         title: row.get(12)?,
@@ -1248,6 +1259,8 @@ impl LibraryStore {
                         },
                         art_id: id(row, 15)?,
                         at_ms: sent.at_ms,
+                        not_before_ms: sent.at_ms.is_none().then_some(not_before_ms).flatten(),
+                        not_after_ms: sent.at_ms.is_none().then_some(not_after_ms).flatten(),
                         delivery: sent.delivery(sending, now_ms),
                     })
                 },

@@ -13,7 +13,7 @@ use ritornel_contract::{
     SyncDeviceSettings, SyncDeviceSetup, SyncDeviceStepName, SyncDeviceWhenFull,
 };
 use ritornel_device::{
-    Expected, Object, ObjectKey, ObjectKeyKind, Signature, Token, VolumeIdentity,
+    Expected, Object, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token, VolumeIdentity,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
@@ -50,11 +50,24 @@ fn id_at(row: &Row<'_>, at: usize) -> rusqlite::Result<Option<Id>> {
     Ok(row.get::<_, Option<[u8; 16]>>(at)?.map(Id::from_bytes))
 }
 
-/// How one transport knows a target again.
+/// How an MTP device is known across sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtpIdentity {
+    /// USB serial string.
+    pub serial: String,
+    /// USB vendor ID.
+    pub usb_vid: u16,
+    /// USB product ID.
+    pub usb_pid: u16,
+}
+
+/// How one transport knows a target again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetIdentity {
     /// Its volume, for a player or a removable folder.
     pub volume: VolumeIdentity,
+    /// Its MTP USB identity, for an MTP player.
+    pub mtp: Option<MtpIdentity>,
     /// The server an always-present folder is on.
     pub host: Option<Id>,
     /// A folder's root, as its marker names it.
@@ -200,6 +213,9 @@ pub struct NewTarget {
     pub purpose: Option<SyncDevicePurpose>,
     /// The longest side of an embedded picture.
     pub cover_px: Option<u32>,
+    /// Non-empty layout word recorded for the target (`"artist_album"` for
+    /// path-keyed devices, `"device"` for persistent-key devices).
+    pub layout: String,
     /// The folder its files are under. Empty for the storage itself.
     pub music_root: String,
     /// How it is known.
@@ -327,12 +343,15 @@ pub struct FrozenAction {
 pub struct Issue {
     /// Its place.
     pub ordinal: u64,
-    /// What it must leave. `None` for a remove.
+    /// What it must leave. `None` for a remove or retag.
     pub expect_new: Option<Expected>,
     /// Pre-existing keys on the device with the same byte length as
     /// `expect_new` for a device-assigned write, which crash recovery must
     /// never claim.
     pub exclude_keys: Vec<ObjectKey>,
+    /// Carried `(play_count, rating)` for a `Replace` on a counter-based
+    /// player, persisted before `put` so crash recovery preserves the baseline.
+    pub carry: Option<(u32, u16)>,
 }
 
 /// What became of an action of a window.
@@ -619,17 +638,29 @@ impl Bare {
 fn identities(connection: &Connection, target: i64) -> Result<Vec<TargetIdentity>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT i.volume_serial, i.volume_bytes, i.partition_id, s.public_id, i.root_pid,
-                i.relative_path
+                i.relative_path, i.mtp_serial, i.usb_vid, i.usb_pid
          FROM sync_target_identity i LEFT JOIN server s ON s.id = i.host_server_id
          WHERE i.target_id = ?1 ORDER BY i.last_seen_at_ms DESC, i.id DESC",
     )?;
     let rows = statement.query_map([target], |row| {
+        let mtp_serial: Option<String> = row.get(6)?;
+        let usb_vid: Option<i64> = row.get(7)?;
+        let usb_pid: Option<i64> = row.get(8)?;
+        let mtp = mtp_serial
+            .zip(usb_vid.and_then(|v| u16::try_from(v).ok()))
+            .zip(usb_pid.and_then(|p| u16::try_from(p).ok()))
+            .map(|((serial, usb_vid), usb_pid)| MtpIdentity {
+                serial,
+                usb_vid,
+                usb_pid,
+            });
         Ok(TargetIdentity {
             volume: VolumeIdentity {
                 serial: row.get(0)?,
                 bytes: unsigned(row.get(1)?),
                 partition: row.get(2)?,
             },
+            mtp,
             host: id_at(row, 3)?,
             root: row.get::<_, Option<[u8; 16]>>(4)?.map(Token),
             relative_path: row.get(5)?,
@@ -707,24 +738,31 @@ fn put_identity(write: &Write<'_>, target: i64, identity: &NewIdentity) -> Resul
         .host
         .map(|host| server_row(write.connection(), host))
         .transpose()?;
+    let transport = if identity.mtp.is_some() {
+        "mtp"
+    } else if identity.root.is_some() {
+        "folder"
+    } else {
+        "mass_storage"
+    };
     write.connection().execute(
         "INSERT INTO sync_target_identity
            (target_id, transport, volume_serial, volume_bytes, partition_id, host_server_id,
-            root_pid, relative_path, first_seen_at_ms, last_seen_at_ms, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+            root_pid, relative_path, mtp_serial, usb_vid, usb_pid, first_seen_at_ms,
+            last_seen_at_ms, rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
         params![
             target,
-            if identity.root.is_some() {
-                "folder"
-            } else {
-                "mass_storage"
-            },
+            transport,
             identity.volume.serial,
             identity.volume.bytes.map(sql_bytes),
             identity.volume.partition,
             host,
             identity.root.map(|root| root.0),
             identity.relative_path,
+            identity.mtp.as_ref().map(|mtp| mtp.serial.as_str()),
+            identity.mtp.as_ref().map(|mtp| i64::from(mtp.usb_vid)),
+            identity.mtp.as_ref().map(|mtp| i64::from(mtp.usb_pid)),
             write.now_ms(),
             write.rev(),
         ],
@@ -860,16 +898,20 @@ impl LibraryStore {
 
     /// Keeps a target that was not known before, and gives its ID.
     pub fn add_sync_target(&self, asked: WriteRequest, new: NewTarget) -> Result<Written, Error> {
+        if new.layout.trim().is_empty() {
+            return Err(Error::Invalid("sync target layout cannot be empty"));
+        }
         self.write(asked, move |write| {
             let id = write.new_id()?;
             let player = new.kind == SyncDeviceKind::Player;
+            let layout = new.layout.trim();
             write.connection().execute(
                 "INSERT INTO sync_target
                    (public_id, kind, family, removable, name, setup, listener_id, format_json,
                     folder_purpose, cover_px, id3v1, layout, music_root, when_full, on_connect,
                     on_library_change, read_plays, scrobble_plays, created_at_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'new', (SELECT min(id) FROM listener), ?6, ?7, ?8, 0,
-                         'artist_album', ?9, 'ask', ?10, ?11, ?12, 0, ?13, ?14)",
+                         ?9, ?10, 'ask', ?11, ?12, ?13, 0, ?14, ?15)",
                 params![
                     id.as_bytes(),
                     word(&new.kind)?,
@@ -879,6 +921,7 @@ impl LibraryStore {
                     serde_json::to_string(&new.format)?,
                     new.purpose.as_ref().map(word).transpose()?,
                     new.cover_px,
+                    layout,
                     new.music_root,
                     new.removable.then_some("nothing"),
                     (!new.removable).then_some("nothing"),
@@ -1131,22 +1174,36 @@ impl LibraryStore {
     /// Keeps the files a read found that Ritornel did not write, in place of
     /// those of the read before. One that found the same writes nothing.
     pub fn record_sync_unmanaged(&self, target: Id, files: &[Object]) -> Result<(), Error> {
-        let mut by_path = std::collections::BTreeMap::new();
+        let mut by_key = std::collections::BTreeMap::new();
         for file in files {
-            // `sync_unmanaged` is keyed by `(target_id, path)` and read in
-            // `ORDER BY path`; keep the first entry per display path so
-            // repeated live replans do not rewrite unchanged rows.
-            by_path
-                .entry(file.path.clone())
-                .or_insert_with(|| SyncDeviceUnmanagedFile {
-                    path: file.path.clone(),
-                    bytes: file.bytes,
-                    modified_ms: file.modified_ms,
-                });
+            by_key
+                .entry(file.key.to_storage())
+                .or_insert_with(|| (file.path.clone(), file.bytes, file.modified_ms));
         }
-        let files: Vec<SyncDeviceUnmanagedFile> = by_path.into_values().collect();
-        let (_, held) = self.sync_unmanaged(target, 0, u64::MAX)?;
-        if held == files {
+        let next: Vec<(String, String, u64, Option<i64>)> = by_key
+            .into_iter()
+            .map(|(key, (display_path, bytes, modified_ms))| {
+                (key, display_path, bytes, modified_ms)
+            })
+            .collect();
+        let held: Vec<(String, String, u64, Option<i64>)> =
+            self.read_snapshot(move |connection| {
+                let row = target_row(connection, target)?;
+                let mut statement = connection.prepare_cached(
+                    "SELECT object_key, display_path, size_bytes, mtime_ms FROM sync_unmanaged
+                     WHERE target_id = ?1 ORDER BY object_key",
+                )?;
+                let rows = statement.query_map([row], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        unsigned(row.get(2)?).unwrap_or(0),
+                        row.get(3)?,
+                    ))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })?;
+        if held == next {
             return Ok(());
         }
         self.write(request(), move |write| {
@@ -1154,16 +1211,17 @@ impl LibraryStore {
             let row = target_row(connection, target)?;
             connection.execute("DELETE FROM sync_unmanaged WHERE target_id = ?1", [row])?;
             let mut insert = connection.prepare_cached(
-                // Two names that no path can have may be listed as one.
-                "INSERT OR IGNORE INTO sync_unmanaged (target_id, path, size_bytes, mtime_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO sync_unmanaged
+                   (target_id, object_key, display_path, size_bytes, mtime_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for file in &files {
+            for (object_key, display_path, bytes, modified_ms) in &next {
                 insert.execute(params![
                     row,
-                    file.path,
-                    sql_bytes(file.bytes),
-                    file.modified_ms,
+                    object_key,
+                    display_path,
+                    sql_bytes(*bytes),
+                    modified_ms,
                     write.rev(),
                 ])?;
             }
@@ -1173,8 +1231,8 @@ impl LibraryStore {
     }
 
     /// The files on a target that Ritornel did not write, as its last read
-    /// saw them, by path: at most `limit` from `offset`, and how many there
-    /// are.
+    /// saw them, by display path: at most `limit` from `offset`, and how many
+    /// there are.
     pub fn sync_unmanaged(
         &self,
         target: Id,
@@ -1189,8 +1247,8 @@ impl LibraryStore {
                 |found| found.get(0),
             )?;
             let mut statement = connection.prepare_cached(
-                "SELECT path, size_bytes, mtime_ms FROM sync_unmanaged
-                 WHERE target_id = ?1 ORDER BY path LIMIT ?2 OFFSET ?3",
+                "SELECT display_path, size_bytes, mtime_ms FROM sync_unmanaged
+                 WHERE target_id = ?1 ORDER BY display_path, object_key LIMIT ?2 OFFSET ?3",
             )?;
             let files = statement.query_map((row, sql_bytes(limit), sql_bytes(offset)), |row| {
                 Ok(SyncDeviceUnmanagedFile {
@@ -1203,6 +1261,43 @@ impl LibraryStore {
                 unsigned(Some(total)).unwrap_or(0),
                 files.collect::<Result<_, _>>()?,
             ))
+        })
+    }
+
+    /// Unmanaged objects stored from the target's last read, with their real
+    /// device [`ObjectKey`]s for offline planning.
+    pub fn sync_unmanaged_objects(
+        &self,
+        target: Id,
+        key_kind: ObjectKeyKind,
+    ) -> Result<Vec<Object>, Error> {
+        self.read_snapshot(move |connection| {
+            let row = target_row(connection, target)?;
+            let mut statement = connection.prepare_cached(
+                "SELECT object_key, display_path, size_bytes, mtime_ms FROM sync_unmanaged
+                 WHERE target_id = ?1 ORDER BY display_path, object_key",
+            )?;
+            let rows = statement.query_map([row], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    unsigned(row.get(2)?).unwrap_or(0),
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            let mut objects = Vec::new();
+            for row in rows {
+                let (key_text, path, bytes, modified_ms) = row?;
+                if let Some(key) = ObjectKey::from_storage(key_kind, &key_text) {
+                    objects.push(Object {
+                        key,
+                        path,
+                        bytes,
+                        modified_ms,
+                    });
+                }
+            }
+            Ok(objects)
         })
     }
 
@@ -1462,6 +1557,7 @@ impl LibraryStore {
         &self,
         run: Id,
         key_kind: ObjectKeyKind,
+        play_source: PlaySource,
         results: Vec<WindowResult>,
         issue: Vec<Issue>,
     ) -> Result<(), Error> {
@@ -1489,6 +1585,7 @@ impl LibraryStore {
                             written_key: result.written_key.as_ref(),
                             metadata_unverified: false,
                             key_kind,
+                            play_source,
                         },
                         &mut sum,
                     )?;
@@ -1537,7 +1634,8 @@ impl LibraryStore {
                     "UPDATE sync_action
                      SET state = 'issued', issued_at_ms = ?3, expect_new_bytes = ?4,
                          expect_new_hash = ?5, expect_new_sampled = ?6,
-                         detail_json = coalesce(?7, detail_json), rev = ?8
+                         carry_play_count = ?7, carry_rating = ?8,
+                         detail_json = coalesce(?9, detail_json), rev = ?10
                      WHERE run_id = ?1 AND ordinal = ?2 AND state = 'planned'",
                     params![
                         row,
@@ -1546,6 +1644,8 @@ impl LibraryStore {
                         action.expect_new.map(|new| sql_bytes(new.signature.bytes)),
                         action.expect_new.map(|new| new.digest.0),
                         action.expect_new.map(|new| new.signature.sampled.0),
+                        action.carry.map(|(count, _)| i64::from(count)),
+                        action.carry.map(|(_, rating)| i64::from(rating)),
                         detail_json,
                         write.rev(),
                     ],
@@ -1615,7 +1715,30 @@ impl LibraryStore {
                                               AND so.ended_at_ms IS NULL)
                                 AND NOT EXISTS (SELECT 1 FROM sync_action own
                                                 WHERE own.run_id = ?2 AND own.state = 'conflict'
-                                                  AND own.object_id = earlier.object_id))",
+                                                  AND own.object_id = earlier.object_id))
+                       AND NOT (earlier.carry_play_count IS NOT NULL
+                                AND earlier.state = 'failed'
+                                AND ((earlier.kind = 'replace'
+                                      AND earlier.error_code = 'cut_off'
+                                      AND EXISTS (SELECT 1 FROM sync_object so
+                                                  WHERE so.id = earlier.object_id
+                                                    AND so.end_reason = 'missing'))
+                                     OR earlier.kind = 'add')
+                                AND EXISTS (SELECT 1 FROM sync_run sr
+                                            JOIN sync_target_epoch se
+                                              ON se.id = sr.epoch_id AND se.ended_at_ms IS NULL
+                                            WHERE sr.id = earlier.run_id)
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM sync_action own
+                                    JOIN track_appearance own_ta ON own_ta.id = own.appearance_id
+                                    JOIN track_appearance earlier_ta ON earlier_ta.id = earlier.appearance_id
+                                    WHERE own.run_id = ?2
+                                      AND own_ta.canonical_id = earlier_ta.canonical_id
+                                      AND own.kind IN ('add', 'replace', 'remove')
+                                      AND (own.state = 'done'
+                                           OR (own.kind = 'add'
+                                               AND own.state = 'failed'
+                                               AND own.issued_at_ms IS NOT NULL))))",
                     [target, row],
                 )?;
             }

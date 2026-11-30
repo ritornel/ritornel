@@ -93,7 +93,7 @@ pub(crate) struct ActionsArgs {
     /// The group whose rows are shown.
     #[arg(long)]
     pub(crate) parent: Option<String>,
-    /// add, replace, remove, conflict or blocked.
+    /// add, replace, retag, remove, conflict or blocked.
     #[arg(long)]
     pub(crate) kind: Option<String>,
     /// waiting, done, failed and so on.
@@ -483,7 +483,12 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
     let kind: Option<SyncDeviceActionKind> = args
         .kind
         .as_deref()
-        .map(|kind| word(kind, "--kind is add, replace, remove, conflict or blocked"))
+        .map(|kind| {
+            word(
+                kind,
+                "--kind is add, replace, retag, remove, conflict or blocked",
+            )
+        })
         .transpose()?;
     let state: Option<SyncDeviceActionState> = args
         .state
@@ -937,6 +942,15 @@ fn line(device: &SyncDevice) -> String {
             parts.extend(pending);
         }
     }
+    if let Some(retag) = device
+        .counts
+        .as_ref()
+        .map(|counts| counts.retag.tracks)
+        .filter(|tracks| *tracks > 0)
+    {
+        let noun = if retag == 1 { "track" } else { "tracks" };
+        parts.push(format!("{retag} {noun} to retag"));
+    }
     if device.attention.level != SyncDeviceAttentionLevel::None {
         parts.extend(
             device
@@ -1010,11 +1024,16 @@ fn render(detail: &SyncDeviceDetail) -> String {
             + replace.cover.tracks
             + replace.audio.tracks
             + replace.format.tracks;
+        let retags = if plan.counts.retag.tracks > 0 {
+            format!("{} to retag, ", plan.counts.retag.tracks)
+        } else {
+            String::new()
+        };
         lines.push(("Plan", plan.plan_revision.to_string()));
         lines.push((
             "Next sync",
             format!(
-                "{} to add, {replaced} to replace, {} to remove, {} in conflict, {} blocked",
+                "{} to add, {replaced} to replace, {retags}{} to remove, {} in conflict, {} blocked",
                 plan.counts.add.tracks,
                 plan.counts.remove.tracks,
                 plan.counts.conflict.tracks,
@@ -1220,9 +1239,19 @@ fn render_plays(plays: &SyncDevicePlays) -> String {
                 }
                 (None, path) => shown(path.as_deref()),
             };
-            let when = play
-                .at_ms
-                .map_or_else(|| "undated".to_owned(), crate::lastfm::utc);
+            let when = match (play.at_ms, play.not_before_ms, play.not_after_ms) {
+                (Some(at), ..) => crate::lastfm::utc(at),
+                (None, Some(after), Some(before)) => {
+                    format!(
+                        "{}..{}",
+                        crate::lastfm::utc(after),
+                        crate::lastfm::utc(before)
+                    )
+                }
+                (None, None, Some(before)) => format!("before {}", crate::lastfm::utc(before)),
+                (None, Some(after), None) => format!("after {}", crate::lastfm::utc(after)),
+                (None, None, None) => "undated".to_owned(),
+            };
             let delivery = match &play.delivery {
                 SyncDeviceDelivery::NotSent { why } => format!("not sent: {}", said(why)),
                 other => serde_json::to_value(other)
@@ -1351,6 +1380,8 @@ mod tests {
                 art_id: None,
                 path: None,
                 at_ms: Some(1_700_000_000_000),
+                not_before_ms: None,
+                not_after_ms: None,
                 delivery: SyncDeviceDelivery::Accepted,
             }],
         });

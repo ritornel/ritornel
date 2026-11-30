@@ -56,7 +56,10 @@ pub(super) fn connect_by(
     clock: &Clock,
 ) -> Option<(Status, String, String)> {
     let by = detail.device.connect_by_ms?;
-    if detail.device.connection.attached || !detail.settings.scrobble_plays {
+    if !detail.capabilities.scrobble
+        || detail.device.connection.attached
+        || !detail.settings.scrobble_plays
+    {
         return None;
     }
     let name = &detail.device.name;
@@ -122,22 +125,24 @@ impl DevicesPage {
                         });
                     }),
                 ))
-                .child(controls::toggle(
-                    "scrobble-plays",
-                    "Scrobble to Last.fm",
-                    scrobble,
-                    // There are none to send where none are imported.
-                    may_change && import,
-                    cx.listener(move |page, _, _, cx| {
-                        page.devices.update(cx, |devices, cx| {
-                            devices.set(
-                                cx,
-                                |settings| settings.scrobble_plays = !scrobble,
-                                |params| params.scrobble_plays = Some(!scrobble),
-                            );
-                        });
-                    }),
-                ))
+                .children(detail.capabilities.scrobble.then(|| {
+                    controls::toggle(
+                        "scrobble-plays",
+                        "Scrobble to Last.fm",
+                        scrobble,
+                        // There are none to send where none are imported.
+                        may_change && import,
+                        cx.listener(move |page, _, _, cx| {
+                            page.devices.update(cx, |devices, cx| {
+                                devices.set(
+                                    cx,
+                                    |settings| settings.scrobble_plays = !scrobble,
+                                    |params| params.scrobble_plays = Some(!scrobble),
+                                );
+                            });
+                        }),
+                    )
+                }))
                 .child(setting(
                     "Remind to connect",
                     controls::pop_up(

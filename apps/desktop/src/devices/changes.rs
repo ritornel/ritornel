@@ -39,6 +39,7 @@ fn counted(counts: &SyncDeviceCounts, kind: SyncDeviceActionKind) -> u64 {
                 + replace.audio.tracks
                 + replace.format.tracks
         }
+        SyncDeviceActionKind::Retag => counts.retag.tracks,
         SyncDeviceActionKind::Remove => counts.remove.tracks,
         SyncDeviceActionKind::Conflict => counts.conflict.tracks,
         SyncDeviceActionKind::Blocked => counts.blocked.tracks,
@@ -51,10 +52,11 @@ pub(super) fn all(counts: &SyncDeviceCounts) -> u64 {
 }
 
 /// The kinds of action, in the order their filters are in.
-const KINDS: [SyncDeviceActionKind; 5] = [
+const KINDS: [SyncDeviceActionKind; 6] = [
     SyncDeviceActionKind::Add,
     SyncDeviceActionKind::Remove,
     SyncDeviceActionKind::Replace,
+    SyncDeviceActionKind::Retag,
     SyncDeviceActionKind::Conflict,
     SyncDeviceActionKind::Blocked,
 ];
@@ -92,6 +94,7 @@ pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'s
             SyncDeviceActionKind::Remove => "Remove",
             SyncDeviceActionKind::Replace if only_retags => "Retag",
             SyncDeviceActionKind::Replace => "Replace",
+            SyncDeviceActionKind::Retag => "Retag",
             SyncDeviceActionKind::Conflict => "Conflicts",
             SyncDeviceActionKind::Blocked => "Can’t send",
         };
@@ -531,6 +534,7 @@ fn error_code_id(code: SyncDeviceActionErrorCode) -> &'static str {
         Code::NoEncoder => "no_encoder",
         Code::CoverUnavailable => "cover_unavailable",
         Code::PrepareFailed => "prepare_failed",
+        Code::ReadFailed => "read_failed",
         Code::WriteFailed => "write_failed",
         Code::DigestMismatch => "digest_mismatch",
         Code::Stopped => "stopped",

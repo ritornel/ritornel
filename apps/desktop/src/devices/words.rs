@@ -322,6 +322,7 @@ pub(crate) fn syncing(percent: Option<u64>) -> String {
 fn problem_state(reason: SyncDeviceProblemReason) -> &'static str {
     match reason {
         SyncDeviceProblemReason::RootUnbound => "Folder not found",
+        SyncDeviceProblemReason::UnsupportedDriver => "Needs USB driver",
     }
 }
 
@@ -341,6 +342,10 @@ pub(crate) fn problem(
                 "Plug it in again to have it read.",
             ),
         },
+        SyncDeviceProblemReason::UnsupportedDriver => (
+            "It is connected, but the system driver blocks direct USB access.",
+            "Install a WinUSB driver for this device (for example with Zadig), then unplug it and plug it in again.",
+        ),
     }
 }
 
@@ -358,6 +363,7 @@ pub(crate) fn attention_id(reason: SyncDeviceAttentionCode) -> &'static str {
         Code::AskToSync => "ask_to_sync",
         Code::Connect => "connect",
         Code::RootUnbound => "root_unbound",
+        Code::UnsupportedDriver => "unsupported_driver",
         Code::ReplayGainUnread => "replay_gain_unread",
         Code::LogTooLong => "log_too_long",
         Code::SyncFailed => "sync_failed",
@@ -383,6 +389,7 @@ fn attention_state(reason: SyncDeviceAttentionCode) -> &'static str {
         Code::AskToSync => "Ready to sync",
         Code::Connect => "Time to connect it",
         Code::RootUnbound => "Folder not found",
+        Code::UnsupportedDriver => "Needs USB driver",
         Code::ReplayGainUnread => "Waiting for the library",
         Code::LogTooLong => "Play log is too long",
         Code::SyncFailed => "Last sync failed",
@@ -437,6 +444,10 @@ pub(crate) fn attention(reason: SyncDeviceAttentionCode) -> (&'static str, &'sta
         Code::RootUnbound => (
             "The folder isn’t where it was.",
             "Choose the folder again so Ritornel can reconnect to it.",
+        ),
+        Code::UnsupportedDriver => (
+            "The system USB driver blocks direct access to this device.",
+            "Install a WinUSB driver for it (for example with Zadig), then unplug it and plug it in again.",
         ),
         Code::LogTooLong => (
             "Its play log is too long to read.",
@@ -497,6 +508,7 @@ pub(crate) fn error(code: SyncDeviceActionErrorCode) -> &'static str {
         Code::NoEncoder => "The hub has no encoder for this format.",
         Code::CoverUnavailable => "Its cover couldn’t be read.",
         Code::PrepareFailed => "It couldn’t be made.",
+        Code::ReadFailed => "Its plays couldn’t be read from the device first.",
         Code::WriteFailed => "It couldn’t be written.",
         Code::DigestMismatch => "What was written didn’t match, so it was discarded.",
         Code::Stopped => "The sync was stopped first.",
@@ -534,6 +546,7 @@ fn mode(mode: SyncDeviceMode) -> &'static str {
     match mode {
         SyncDeviceMode::RockboxUsb => "Rockbox USB mode",
         SyncDeviceMode::DiskMode => "Disk Mode",
+        SyncDeviceMode::Mtpz => "MTPZ",
     }
 }
 
@@ -934,6 +947,7 @@ pub(crate) fn kind(
             Some(SyncDeviceActionReason::Tags | SyncDeviceActionReason::Cover) => "Retag",
             _ => "Replace",
         },
+        SyncDeviceActionKind::Retag => "Retag",
         SyncDeviceActionKind::Remove => "Remove",
         SyncDeviceActionKind::Conflict => "Conflict",
         SyncDeviceActionKind::Blocked => "Can’t send",
@@ -1149,6 +1163,9 @@ pub(crate) fn eject_refusal(name: &str, error: &Error) -> String {
             return format!("{name} couldn’t be ejected, and isn’t safe to unplug.");
         }
         Some("not_removable") => return format!("{name} can’t be ejected."),
+        Some("not_ejectable") => {
+            return format!("{name} doesn’t need ejecting. Unplug it once it’s idle.");
+        }
         Some("busy") => "It’s busy, or another device on its disk is. Try again in a moment.",
         Some("disk_unknown") => "What else is on its disk can’t be told, and would go with it.",
         Some("attached_again") => "It may have been connected again since. Press Eject again.",
