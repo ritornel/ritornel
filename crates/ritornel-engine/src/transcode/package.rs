@@ -441,6 +441,16 @@ impl ProjectionKey {
             Some(Changed::Audio | Changed::Format)
         )
     }
+
+    /// Keeps the audio and format parts of this key and zeroes the tags and
+    /// cover parts. Used when crash recovery proves the file bytes landed on a
+    /// persistent-key device without proving out-of-band metadata or cover art.
+    pub fn without_metadata(mut self) -> Self {
+        for byte in self.0.iter_mut().skip(PART * 2) {
+            *byte = 0;
+        }
+        self
+    }
 }
 
 /// The bytes of a projection's key each of its four parts has.

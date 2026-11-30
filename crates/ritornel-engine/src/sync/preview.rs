@@ -74,6 +74,11 @@ pub struct RowDetail {
     pub how: Option<SyncDeviceHow>,
     /// What conflicts.
     pub conflict: Option<RowConflict>,
+    /// Pre-existing keys on the device with the same byte length as an issued
+    /// device-assigned write, which crash recovery must never claim. Internal
+    /// to `sync_action.detail_json` and never sent on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_keys: Vec<String>,
 }
 
 /// Both sides of a conflict, as its row shows them.
@@ -106,7 +111,10 @@ impl PlanRow {
             rule: action.rule,
             appearance: action.appearance_id,
             album: action.album,
-            path: action.path.clone(),
+            path: action
+                .destination
+                .as_ref()
+                .map(|destination| destination.storage_key(action.id)),
             bytes: action.size.bytes,
             exact: action.size.exact,
             state: None,
@@ -135,6 +143,7 @@ impl PlanRow {
                     choice: conflict.choice,
                     object: action.old.as_ref().map(|(object, _)| *object),
                 }),
+                exclude_keys: Vec::new(),
             },
         }
     }

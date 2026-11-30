@@ -12,7 +12,9 @@ use ritornel_contract::{
     SyncDevicePurpose, SyncDeviceRuleSpec, SyncDeviceRunError, SyncDeviceRunErrorCode,
     SyncDeviceSettings, SyncDeviceSetup, SyncDeviceStepName, SyncDeviceWhenFull,
 };
-use ritornel_device::{Expected, Object, Signature, Token, VolumeIdentity};
+use ritornel_device::{
+    Expected, Object, ObjectKey, ObjectKeyKind, Signature, Token, VolumeIdentity,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use super::preview::{PlanRow, RowDetail};
 use super::recover::Settled;
 use super::store::{
-    InDoubt, SavedQuery, SettledRun, epoch, issued, request, shown, sql_bytes, target_row,
+    InDoubt, RecordOutcome, SavedQuery, SettledRun, epoch, issued, request, shown, sql_bytes,
+    target_row,
 };
 use crate::library_store::Write;
 use crate::transcode::ProjectionKey;
@@ -320,12 +323,16 @@ pub struct FrozenAction {
 }
 
 /// An action to mark issued, by its place in the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
     /// Its place.
     pub ordinal: u64,
     /// What it must leave. `None` for a remove.
     pub expect_new: Option<Expected>,
+    /// Pre-existing keys on the device with the same byte length as
+    /// `expect_new` for a device-assigned write, which crash recovery must
+    /// never claim.
+    pub exclude_keys: Vec<ObjectKey>,
 }
 
 /// What became of an action of a window.
@@ -336,6 +343,9 @@ pub struct WindowResult {
     /// What became of it: of one that was issued, what the device shows, and
     /// of one that was not, `None`.
     pub settled: Option<Settled>,
+    /// The key the device assigned or wrote the object at, when `settled` is
+    /// `Settled::Done` for an add or replace.
+    pub written_key: Option<ObjectKey>,
     /// Why, where it was not done: the state it ends in, its error code, and
     /// what the system said.
     pub failed: Option<(&'static str, SyncDeviceActionErrorCode, Option<String>)>,
@@ -1121,14 +1131,20 @@ impl LibraryStore {
     /// Keeps the files a read found that Ritornel did not write, in place of
     /// those of the read before. One that found the same writes nothing.
     pub fn record_sync_unmanaged(&self, target: Id, files: &[Object]) -> Result<(), Error> {
-        let files: Vec<SyncDeviceUnmanagedFile> = files
-            .iter()
-            .map(|file| SyncDeviceUnmanagedFile {
-                path: file.path.clone(),
-                bytes: file.bytes,
-                modified_ms: file.modified_ms,
-            })
-            .collect();
+        let mut by_path = std::collections::BTreeMap::new();
+        for file in files {
+            // `sync_unmanaged` is keyed by `(target_id, path)` and read in
+            // `ORDER BY path`; keep the first entry per display path so
+            // repeated live replans do not rewrite unchanged rows.
+            by_path
+                .entry(file.path.clone())
+                .or_insert_with(|| SyncDeviceUnmanagedFile {
+                    path: file.path.clone(),
+                    bytes: file.bytes,
+                    modified_ms: file.modified_ms,
+                });
+        }
+        let files: Vec<SyncDeviceUnmanagedFile> = by_path.into_values().collect();
         let (_, held) = self.sync_unmanaged(target, 0, u64::MAX)?;
         if held == files {
             return Ok(());
@@ -1445,6 +1461,7 @@ impl LibraryStore {
     pub fn sync_window(
         &self,
         run: Id,
+        key_kind: ObjectKeyKind,
         results: Vec<WindowResult>,
         issue: Vec<Issue>,
     ) -> Result<(), Error> {
@@ -1465,7 +1482,16 @@ impl LibraryStore {
                     let action = asked
                         .remove(&ordinal)
                         .ok_or(Error::Corrupt("an action was settled that was not issued"))?;
-                    action.record(write, settled, &mut sum)?;
+                    action.record(
+                        write,
+                        RecordOutcome {
+                            settled,
+                            written_key: result.written_key.as_ref(),
+                            metadata_unverified: false,
+                            key_kind,
+                        },
+                        &mut sum,
+                    )?;
                 }
                 if let Some((state, code, detail)) = &result.failed {
                     connection.execute(
@@ -1486,18 +1512,41 @@ impl LibraryStore {
                 }
             }
             for action in &issue {
+                let ordinal = sql_bytes(action.ordinal);
+                let detail_json = if action.exclude_keys.is_empty() {
+                    None
+                } else {
+                    let current: String = connection
+                        .query_row(
+                            "SELECT detail_json FROM sync_action
+                             WHERE run_id = ?1 AND ordinal = ?2 AND state = 'planned'",
+                            params![row, ordinal],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .ok_or(Error::Corrupt("an action was issued twice"))?;
+                    let mut detail: RowDetail = serde_json::from_str(&current)?;
+                    detail.exclude_keys = action
+                        .exclude_keys
+                        .iter()
+                        .map(ObjectKey::to_storage)
+                        .collect();
+                    Some(serde_json::to_string(&detail)?)
+                };
                 let changed = connection.execute(
                     "UPDATE sync_action
                      SET state = 'issued', issued_at_ms = ?3, expect_new_bytes = ?4,
-                         expect_new_hash = ?5, expect_new_sampled = ?6, rev = ?7
+                         expect_new_hash = ?5, expect_new_sampled = ?6,
+                         detail_json = coalesce(?7, detail_json), rev = ?8
                      WHERE run_id = ?1 AND ordinal = ?2 AND state = 'planned'",
                     params![
                         row,
-                        sql_bytes(action.ordinal),
+                        ordinal,
                         write.now_ms(),
                         action.expect_new.map(|new| sql_bytes(new.signature.bytes)),
                         action.expect_new.map(|new| new.digest.0),
                         action.expect_new.map(|new| new.signature.sampled.0),
+                        detail_json,
                         write.rev(),
                     ],
                 )?;

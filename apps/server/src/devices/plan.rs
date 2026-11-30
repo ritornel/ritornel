@@ -14,7 +14,7 @@ use ritornel_contract::{
     SyncDeviceLossyTarget, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDevicePlan,
     SyncDevicePurpose, SyncDeviceRoom, SyncDeviceSetup,
 };
-use ritornel_device::{Description, DeviceDriver, Object, ObjectKey, ObjectPath, Storage};
+use ritornel_device::{Description, DeviceDriver, ObjectKeyKind, ObjectPath, Storage};
 use ritornel_engine::sync::{
     Breaker, Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
     SyncInputs, SyncTarget, TargetCache, breakers, purpose_defaults,
@@ -120,16 +120,26 @@ pub(crate) fn folder_plays(target: &SyncTarget) -> Vec<&'static str> {
     .plays
 }
 
-/// What a target's family can do, and what its devices play.
-pub(crate) fn description(core: &Core, target: &SyncTarget) -> Description {
+/// What a registered family can do, and what its devices play. `None` when the
+/// target names a player family not registered in this build.
+pub(crate) fn known_description(core: &Core, target: &SyncTarget) -> Option<Description> {
     if target.kind == SyncDeviceKind::Folder {
-        return ritornel_engine::sync::FolderDriver::new(folder_plays(target), None).description();
+        return Some(
+            ritornel_engine::sync::FolderDriver::new(folder_plays(target), None).description(),
+        );
     }
     core.synced()
         .families()
         .iter()
         .map(|family| family.description())
         .find(|description| description.family == target.family)
+}
+
+/// What a target's family can do, and what its devices play, falling back to
+/// Rockbox's display description only for read-only views of an unregistered
+/// player family.
+pub(crate) fn description(core: &Core, target: &SyncTarget) -> Description {
+    known_description(core, target)
         .unwrap_or_else(|| ritornel_device_rockbox::RockboxDriver::default().description())
 }
 
@@ -197,7 +207,7 @@ fn inputs(
     server: &ServerStore,
     library: &LibraryStore,
     target: &SyncTarget,
-    plays: &[&str],
+    description: &Description,
     format: Option<SyncDeviceFormat>,
 ) -> Result<SyncInputs, NoPlan> {
     if library.replay_gain_unread()? > 0 {
@@ -209,7 +219,7 @@ fn inputs(
         target.id,
         core.server_id(),
         &roots(server)?,
-        plays,
+        description,
         format,
         known,
     )?)
@@ -238,6 +248,7 @@ struct Basis {
 fn basis(
     library: &LibraryStore,
     target: &SyncTarget,
+    key_kind: ObjectKeyKind,
     baselines: &[ritornel_engine::sync::Baseline],
     read: Option<&ReadNow>,
 ) -> Result<Basis, NoPlan> {
@@ -251,17 +262,7 @@ fn basis(
     }
     let storage = storage_seen(target).ok_or(NoPlan::NotYet("never_read"))?;
     let (_, others) = library.sync_unmanaged(target.id, 0, u64::MAX)?;
-    let others = others
-        .into_iter()
-        .filter_map(|file| {
-            Some(Object {
-                key: ObjectKey::Path(ObjectPath::new(&file.path)?),
-                path: file.path,
-                bytes: file.bytes,
-                modified_ms: file.modified_ms,
-            })
-        })
-        .collect();
+    let others = Seen::unmanaged_objects(key_kind, others);
     Ok(Basis {
         seen: Seen::as_recorded(baselines, others),
         storage,
@@ -315,6 +316,7 @@ fn plan_with(
     };
     Plan::of(&Inputs {
         target: target.id,
+        key_kind: description.key_kind,
         naming: Naming {
             music_root: inputs
                 .settings
@@ -383,9 +385,15 @@ fn compute(
     let target = library
         .sync_target(device.id)?
         .ok_or(NoPlan::NotYet("forgotten"))?;
-    let description = description(core, &target);
-    let inputs = inputs(core, server, library, &target, &description.plays, None)?;
-    let basis = basis(library, &target, &inputs.baselines, read.as_deref())?;
+    let description = known_description(core, &target).ok_or(NoPlan::NotYet("unknown_family"))?;
+    let inputs = inputs(core, server, library, &target, &description, None)?;
+    let basis = basis(
+        library,
+        &target,
+        description.key_kind,
+        &inputs.baselines,
+        read.as_deref(),
+    )?;
     let plan = plan_of(core, server, &target, &description, &inputs, &basis)?;
     // What a device held before it was set up is not kept.
     if basis.basis == SyncDeviceBasis::Live && target.setup == SyncDeviceSetup::Ready {
@@ -730,7 +738,7 @@ pub(crate) fn format_offers(
     let target = library
         .sync_target(device.id)?
         .ok_or(NoPlan::NotYet("forgotten"))?;
-    let description = description(core, &target);
+    let description = known_description(core, &target).ok_or(NoPlan::NotYet("unknown_family"))?;
     let transcodes = core.transcodes();
     let mut candidates = Vec::new();
     for format in offered(&description.plays) {
@@ -759,8 +767,19 @@ pub(crate) fn format_offers(
     if library.replay_gain_unread()? > 0 {
         return Err(NoPlan::NotYet("replay_gain_unread"));
     }
-    let snapshot = library.sync_snapshot(target.id, core.server_id(), &roots(server)?)?;
-    let basis = basis(library, &target, snapshot.baselines(), read.as_deref())?;
+    let snapshot = library.sync_snapshot(
+        target.id,
+        core.server_id(),
+        &roots(server)?,
+        description.key_kind,
+    )?;
+    let basis = basis(
+        library,
+        &target,
+        description.key_kind,
+        snapshot.baselines(),
+        read.as_deref(),
+    )?;
     let choices = server.sync_choices(target.id, snapshot.baselines())?;
     let known = lazy_known(server, &transcodes);
     let master_cache: RefCell<HashMap<i64, Master>> = RefCell::new(HashMap::new());

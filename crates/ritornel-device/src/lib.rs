@@ -146,6 +146,16 @@ impl fmt::Display for ObjectPath {
     }
 }
 
+/// How a device names its objects across sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ObjectKeyKind {
+    /// By their path under the storage root, on a mounted volume.
+    #[default]
+    Path,
+    /// By a persistent 128-bit ID the device assigns on write.
+    Persistent,
+}
+
 /// What identifies one object on a device, for as long as it is there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObjectKey {
@@ -155,11 +165,48 @@ pub enum ObjectKey {
     Persistent(u128),
 }
 
+impl ObjectKey {
+    /// How this key names its object.
+    pub const fn kind(&self) -> ObjectKeyKind {
+        match self {
+            Self::Path(_) => ObjectKeyKind::Path,
+            Self::Persistent(_) => ObjectKeyKind::Persistent,
+        }
+    }
+
+    /// The key as text for records. Always decoded with the target's
+    /// [`ObjectKeyKind`], never by inspecting the text.
+    pub fn to_storage(&self) -> String {
+        match self {
+            Self::Path(path) => path.as_str().to_owned(),
+            Self::Persistent(id) => format!("{id:032x}"),
+        }
+    }
+
+    /// Decodes stored text according to `kind`.
+    pub fn from_storage(kind: ObjectKeyKind, text: &str) -> Option<Self> {
+        match kind {
+            ObjectKeyKind::Path => ObjectPath::new(text).map(Self::Path),
+            ObjectKeyKind::Persistent => {
+                if text.len() == 32
+                    && text
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                {
+                    u128::from_str_radix(text, 16).ok().map(Self::Persistent)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// What a file is recognised by before it is destroyed: its length, and the
 /// digest of its first and last mebibyte, or of all of it where it is no
 /// longer than both. It guards against accident, not against a file altered
 /// only in its middle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Signature {
     /// Its length in bytes.
     pub bytes: u64,
@@ -168,7 +215,7 @@ pub struct Signature {
 }
 
 /// What an object must be once it is written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Expected {
     /// Its length and the digest of its ends.
     pub signature: Signature,
@@ -241,6 +288,8 @@ pub struct Description {
     pub family: &'static str,
     /// The key of the picture its devices are drawn with.
     pub icon: &'static str,
+    /// How its objects are named across sessions.
+    pub key_kind: ObjectKeyKind,
     /// The codecs its devices play, such as `mp3`, `opus` and `flac`.
     pub plays: Vec<&'static str>,
     /// The sizes of picture it offers, by longest side in pixels.
@@ -397,12 +446,17 @@ pub struct Authority {
 
 /// A new object to publish.
 pub struct Put<'a> {
-    /// Where it goes.
+    /// Where it goes on a path-keyed volume ([`ObjectKeyKind::Path`]), or a
+    /// suggested file name for a device that assigns its own persistent ID
+    /// ([`ObjectKeyKind::Persistent`]).
     pub path: &'a ObjectPath,
     /// What must be there once it is written.
     pub expected: Expected,
-    /// The object it takes the place of. `None` publishes only where
-    /// nothing is.
+    /// The object it takes the place of. On a path-keyed volume, `None`
+    /// publishes only where nothing is; on a persistent-key device, `None`
+    /// creates a new object without checking for name collisions and `Some`
+    /// always creates a new object with a fresh persistent key rather than
+    /// reusing [`Replaces::key`].
     pub replaces: Option<Replaces<'a>>,
     /// Its bytes.
     pub reader: &'a mut dyn Read,
@@ -592,7 +646,26 @@ pub trait DeviceSession: Send {
     /// The marker's text, or `None` where there is none.
     fn read_marker(&mut self, marker: Marker) -> Result<Option<String>>;
 
-    /// Writes an object whole and looks at it again, or publishes nothing.
+    /// Writes an object whole, verifies it on the device, and returns the
+    /// published [`Object`] carrying its final [`ObjectKey`] (the written path
+    /// on [`ObjectKeyKind::Path`], or the device-assigned persistent ID on
+    /// [`ObjectKeyKind::Persistent`]).
+    ///
+    /// On a persistent-key replace, the new object receives a new persistent
+    /// key rather than reusing [`Replaces::key`], and everything the baseline
+    /// depends on (including out-of-band metadata or album references) must be
+    /// on the device before `Ok` is returned.
+    ///
+    /// [`DeviceError::NotAuthorised`], [`DeviceError::NoSpace`], and
+    /// [`DeviceError::Unsupported`] are guaranteed to be returned before
+    /// anything is published on the device (and before `delete_first` removes
+    /// the replaced object). Any other error (such as [`DeviceError::Io`],
+    /// [`DeviceError::Detached`], [`DeviceError::Cancelled`],
+    /// [`DeviceError::Conflict`], [`DeviceError::NotFound`],
+    /// [`DeviceError::DigestMismatch`], or [`DeviceError::Busy`]) may occur
+    /// after the new object has already landed (for instance while deleting the
+    /// replaced object), so the core leaves an ambiguous persistent-key write
+    /// issued for the next inventory to settle.
     fn put(
         &mut self,
         authority: &Authority,
@@ -735,6 +808,7 @@ mod tests {
             Description {
                 family: "nothing",
                 icon: "player.other",
+                key_kind: ObjectKeyKind::Path,
                 plays: vec!["mp3"],
                 cover_px: vec![300, 500],
                 logs_plays: false,
@@ -766,5 +840,50 @@ mod tests {
         };
         assert_eq!(error.to_string(), "the device is gone");
         assert_eq!(family.description().family, "nothing");
+    }
+
+    #[test]
+    fn object_keys_round_trip_strictly_by_kind() {
+        let path = ObjectKey::Path(ObjectPath::new("Music/puoid:01.mp3").unwrap());
+        assert_eq!(path.kind(), ObjectKeyKind::Path);
+        let stored_path = path.to_storage();
+        assert_eq!(stored_path, "Music/puoid:01.mp3");
+        assert_eq!(
+            ObjectKey::from_storage(ObjectKeyKind::Path, &stored_path),
+            Some(path)
+        );
+        assert_eq!(
+            ObjectKey::from_storage(ObjectKeyKind::Persistent, &stored_path),
+            None
+        );
+
+        let id = 0x0123_4567_89ab_cdef_0000_0000_0100_018d_u128;
+        let persistent = ObjectKey::Persistent(id);
+        assert_eq!(persistent.kind(), ObjectKeyKind::Persistent);
+        let stored_id = persistent.to_storage();
+        assert_eq!(stored_id, "0123456789abcdef000000000100018d");
+        assert_eq!(
+            ObjectKey::from_storage(ObjectKeyKind::Persistent, &stored_id),
+            Some(persistent)
+        );
+        // The same 32-hex text decoded as Path stays a Path (never prefix-sniffed).
+        assert_eq!(
+            ObjectKey::from_storage(ObjectKeyKind::Path, &stored_id),
+            Some(ObjectKey::Path(ObjectPath::new(&stored_id).unwrap()))
+        );
+        // Placeholders, wrong lengths, and uppercase hex are rejected for Persistent.
+        for bad in [
+            "",
+            "pending:0123456789abcdef0123456789abcdef",
+            "0123456789ABCDEF000000000100018D",
+            "100018d",
+            "0123456789abcdef000000000100018d0",
+        ] {
+            assert_eq!(
+                ObjectKey::from_storage(ObjectKeyKind::Persistent, bad),
+                None,
+                "{bad:?}"
+            );
+        }
     }
 }

@@ -27,8 +27,9 @@ pub use folder::{
 };
 pub use names::{Names, Naming, clean};
 pub use plan::{
-    Action, Baseline, Breaker, Choice, Closing, Conflict, EndReason, Figures, Inputs, Made, Master,
-    Plan, Seen, Settings, Track, Unmade, breakers, delete_first, reads_needed, signature_text,
+    Action, Baseline, Breaker, Choice, Closing, Conflict, Destination, EndReason, Figures, Inputs,
+    Made, Master, Plan, Seen, Settings, Track, Unmade, breakers, delete_first, reads_needed,
+    signature_text,
 };
 pub use policy::{BadFormat, Policy, PurposeDefaults, purpose_defaults};
 pub use preview::{
@@ -45,7 +46,8 @@ pub use recover::{
     settle,
 };
 pub use store::{
-    KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs, SyncSettings, SyncSnapshot,
+    Doubt, DoubtFound, DoubtTarget, KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs,
+    SyncSettings, SyncSnapshot,
 };
 pub use subset::{Rule, Unit, claim};
 
