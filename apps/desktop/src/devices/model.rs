@@ -130,10 +130,30 @@ pub(crate) struct Music {
     pub(crate) groups: BTreeMap<String, Group<SyncDeviceMusicTrackRow>>,
 }
 
-/// What each format would come to, as last read, and the plan it was read
-/// beside: another plan's are not this one's.
+/// The inputs that decide what each format comes to: the plan and its
+/// room/settings inputs, plus a counter bumped on every `Plan` event so even a
+/// same-revision replan refreshes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FormatKey {
+    plan: Option<u64>,
+    epoch: u64,
+    cover_px: Option<u32>,
+    id3v1: bool,
+    reserve_bytes: Option<u64>,
+    limit_bytes: Option<u64>,
+    folder_purpose: Option<SyncDevicePurpose>,
+    capacity_bytes: Option<u64>,
+    managed_bytes: Option<u64>,
+    unmanaged_bytes: Option<u64>,
+    free_bytes: Option<u64>,
+    wanted_tracks: Option<u64>,
+    wanted_bytes: Option<u64>,
+}
+
+/// What each format would come to, as last read, and the inputs it was read
+/// beside: another plan's or room's are not this one's.
 struct Formats {
-    of: Option<u64>,
+    of: FormatKey,
     read: Result<Vec<SyncDeviceFormatOffer>, String>,
 }
 
@@ -231,7 +251,9 @@ pub(crate) struct Open {
     /// asked for again until it names another.
     gone: Option<u64>,
     pub(crate) left: Option<Left>,
-    pub(crate) skip_retags: bool,
+    /// The plan revision and last observed run for which retags are skipped,
+    /// if the person chose so.
+    skip_retags: Option<(u64, Option<Id>)>,
     /// Whether the plan changed under the person as they acted on it.
     pub(crate) plan_changed: bool,
     /// The music on it, once it is looked at.
@@ -249,6 +271,9 @@ pub(crate) struct Open {
     pub(crate) unmanaged: Option<Pages<SyncDeviceUnmanagedFile>>,
     /// What each format comes to, read ahead of its menu.
     formats: Option<Formats>,
+    /// Bumped on every `Plan` event so even a same-revision replan refreshes
+    /// the offered formats.
+    formats_epoch: u64,
     formats_reading: Reading,
     /// The menu that waits for them.
     formats_then: Option<Offered>,
@@ -311,7 +336,7 @@ impl Open {
             expanded: BTreeSet::new(),
             gone: None,
             left: None,
-            skip_retags: false,
+            skip_retags: None,
             plan_changed: false,
             music: None,
             music_problem: None,
@@ -323,6 +348,7 @@ impl Open {
             plays: Pages::default(),
             unmanaged: None,
             formats: None,
+            formats_epoch: 0,
             formats_reading: Reading::default(),
             formats_then: None,
             names: HashMap::new(),
@@ -362,19 +388,20 @@ impl Open {
             return;
         };
         let running = self.running().is_some();
+        if running {
+            self.skip_retags = None;
+        }
         if self.auto.is_none() || running != self.ran {
             self.auto = Some(opens_on(detail));
         }
         self.ran = running;
     }
 
-    /// What each format would come to, where that was read beside the plan
-    /// shown.
+    /// What each format would come to, where that was read beside the current
+    /// plan and its room/settings inputs.
     pub(crate) fn formats(&self) -> Option<&[SyncDeviceFormatOffer]> {
-        let formats = self
-            .formats
-            .as_ref()
-            .filter(|formats| formats.of == self.plan())?;
+        let key = self.format_key();
+        let formats = self.formats.as_ref().filter(|formats| formats.of == key)?;
         formats.read.as_deref().ok()
     }
 
@@ -387,6 +414,45 @@ impl Open {
     fn plan(&self) -> Option<u64> {
         let plan = self.detail.as_ref()?.plan.as_ref()?;
         Some(plan.plan_revision)
+    }
+
+    /// The plan revision and latest observed run that `skip_retags` is bound to.
+    fn skip_retags_key(&self) -> Option<(u64, Option<Id>)> {
+        let plan = self.plan()?;
+        let run = self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.run.as_ref().map(|run| run.run_id));
+        Some((plan, run))
+    }
+
+    /// Whether retags are skipped for the plan currently shown.
+    pub(crate) fn skips_retags(&self) -> bool {
+        self.skip_retags_key()
+            .is_some_and(|key| self.skip_retags == Some(key))
+    }
+
+    /// The inputs that decide what each format comes to.
+    fn format_key(&self) -> FormatKey {
+        let detail = self.detail.as_ref();
+        let settings = detail.map(|detail| &detail.settings);
+        let room = detail.and_then(|detail| detail.room.as_ref());
+        let plan = detail.and_then(|detail| detail.plan.as_ref());
+        FormatKey {
+            plan: plan.map(|plan| plan.plan_revision),
+            epoch: self.formats_epoch,
+            cover_px: settings.and_then(|settings| settings.cover_px),
+            id3v1: settings.is_some_and(|settings| settings.id3v1),
+            reserve_bytes: settings.and_then(|settings| settings.reserve_bytes),
+            limit_bytes: settings.and_then(|settings| settings.limit_bytes),
+            folder_purpose: settings.and_then(|settings| settings.folder_purpose),
+            capacity_bytes: room.map(|room| room.capacity_bytes),
+            managed_bytes: room.map(|room| room.now.managed_bytes),
+            unmanaged_bytes: room.map(|room| room.now.unmanaged_bytes),
+            free_bytes: room.map(|room| room.now.free_bytes),
+            wanted_tracks: plan.map(|plan| plan.wanted.tracks),
+            wanted_bytes: plan.map(|plan| plan.wanted.bytes),
+        }
     }
 
     /// Whether the rows listed leave out what a run has done: while one is
@@ -472,23 +538,26 @@ impl Open {
     }
 }
 
-/// The part a device opens on, where the work is: its rules before it is
-/// set up, what a sync would do while anything is to be done, is being done
-/// or went wrong, and otherwise what is on it.
+/// The part a device opens on, where the work is: Changes while a run is under
+/// way, its rules before it is set up, Changes while anything is to be done or
+/// went wrong, and otherwise what is on it.
 fn opens_on(detail: &SyncDeviceDetail) -> View {
-    if detail.device.setup == SyncDeviceSetup::New {
-        return View::Rules;
-    }
     let running = detail
         .run
         .as_ref()
         .is_some_and(|run| run.state != SyncDeviceRunState::Ended);
+    if running {
+        return View::Changes;
+    }
+    if detail.device.setup == SyncDeviceSetup::New {
+        return View::Rules;
+    }
     let pending = detail
         .plan
         .as_ref()
         .is_some_and(|plan| super::changes::all(&plan.counts) > 0);
     let asks = detail.device.attention.level != SyncDeviceAttentionLevel::None;
-    if running || pending || asks {
+    if pending || asks {
         View::Changes
     } else {
         View::OnDevice
@@ -947,6 +1016,7 @@ impl Devices {
 
     /// Something of a device changed.
     pub(crate) fn heard(&mut self, event: &SyncDevicesEvent, cx: &mut Context<Self>) {
+        let before = self.percent(event.device_id);
         match event
             .run
             .as_ref()
@@ -958,6 +1028,7 @@ impl Devices {
             }
             None => drop(self.progress.remove(&event.device_id)),
         }
+        let progress_changed = self.percent(event.device_id) != before;
         let listed = self
             .list
             .iter()
@@ -970,10 +1041,33 @@ impl Devices {
         }
         let watched = self.watched;
         let Some(open) = self.open.as_mut().filter(|open| open.id == event.device_id) else {
+            if progress_changed {
+                cx.notify();
+            }
             return;
         };
+        let changed = |what| event.changed.contains(&what);
+        let (actions, music, plays, plan) = (
+            changed(SyncDeviceChange::Actions),
+            changed(SyncDeviceChange::Music),
+            changed(SyncDeviceChange::Plays),
+            changed(SyncDeviceChange::Plan),
+        );
+        if plan {
+            open.formats_epoch = open.formats_epoch.wrapping_add(1);
+        }
+        if let Some(run) = &event.run
+            && open
+                .skip_retags
+                .is_some_and(|(_, seen)| seen != Some(run.run_id))
+        {
+            open.skip_retags = None;
+        }
         if !watched {
             self.missed = true;
+            if progress_changed {
+                cx.notify();
+            }
             return;
         }
         let progress = open.problem.is_none()
@@ -986,13 +1080,6 @@ impl Devices {
         {
             cx.notify();
         }
-        let changed = |what| event.changed.contains(&what);
-        let (actions, music, plays, plan) = (
-            changed(SyncDeviceChange::Actions),
-            changed(SyncDeviceChange::Music),
-            changed(SyncDeviceChange::Plays),
-            changed(SyncDeviceChange::Plan),
-        );
         // A run's own rows change in place. A plan's are read with the
         // device, which says which plan it is.
         if actions && matches!(open.whose(), Some(Whose::Run(_))) {
@@ -1027,6 +1114,13 @@ impl Devices {
     fn read_open(&mut self, cx: &mut Context<Self>) {
         self.missed = false;
         self.read_detail(cx);
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| matches!(open.whose(), Some(Whose::Run(_))))
+        {
+            self.read_rows(cx);
+        }
         self.read_music_if_seen(cx);
         self.read_plays_if_seen(cx);
         if self
@@ -1247,8 +1341,12 @@ impl Devices {
         open.problem = None;
         open.left = left;
         let revision = detail.plan.as_ref().map(|plan| plan.plan_revision);
+        let skip_key = revision.map(|plan| (plan, detail.run.as_ref().map(|run| run.run_id)));
         if open.gone.is_some() && open.gone != revision {
             open.gone = None;
+        }
+        if open.skip_retags.is_some() && open.skip_retags != skip_key {
+            open.skip_retags = None;
         }
         // What failed is looked through for as long as there is any.
         if let Shown::State(state) = open.shown {
@@ -1259,6 +1357,16 @@ impl Devices {
                 open.expanded.clear();
                 open.want = PAGE;
             }
+        }
+        if open.detail.as_ref().is_some_and(|prev| {
+            prev.sources.len() != detail.sources.len()
+                || prev
+                    .sources
+                    .iter()
+                    .zip(&detail.sources)
+                    .any(|(a, b)| a.spec != b.spec)
+        }) {
+            open.formats_epoch = open.formats_epoch.wrapping_add(1);
         }
         open.detail = Some(detail);
         open.settle();
@@ -1355,7 +1463,8 @@ impl Devices {
 
     pub(crate) fn toggle_skip_retags(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
-            open.skip_retags = !open.skip_retags;
+            let key = open.skip_retags_key();
+            open.skip_retags = if open.skips_retags() { None } else { key };
             cx.notify();
         }
     }
@@ -1528,7 +1637,7 @@ impl Devices {
                 .update(cx, |devices, cx| {
                     let open = devices.opened(id)?;
                     match flat(answer) {
-                        Ok((total, rows, groups)) => {
+                        Ok(Some((total, rows, groups))) => {
                             // A group that is no longer there is not asked
                             // for again.
                             open.music_expanded.retain(|group| {
@@ -1542,6 +1651,12 @@ impl Devices {
                                 groups,
                             });
                             open.music_problem = None;
+                        }
+                        // The device moved between pages or open groups: keep
+                        // the last coherent list and read again.
+                        Ok(None) => {
+                            open.music_problem = None;
+                            open.music_reading.again = true;
                         }
                         Err(detail) => fail(&mut open.music_problem, detail),
                     }
@@ -1837,7 +1952,7 @@ impl Devices {
             return;
         };
         let id = open.id;
-        let (adopt, skip_retags) = (words::needs_adopting(detail), open.skip_retags);
+        let (adopt, skip_retags) = (words::needs_adopting(detail), open.skips_retags());
         open.plan_changed = false;
         self.doing.insert(id, Doing::Starting);
         self.send::<DevicesSync>(
@@ -1864,6 +1979,7 @@ impl Devices {
                             devices.filter(Shown::All, cx);
                         }
                         if let Some(open) = devices.opened(id) {
+                            open.skip_retags = None;
                             open.view = None;
                             open.auto = Some(View::Changes);
                         }
@@ -2091,6 +2207,9 @@ impl Devices {
         if sources == before {
             return;
         }
+        if let Some(open) = self.opened(id) {
+            open.formats_epoch = open.formats_epoch.wrapping_add(1);
+        }
         self.sets.entry(id).or_default().sources = Some(sources.clone());
         self.queue(id, |params| params.sources = Some(sources), cx);
         self.read_names(cx);
@@ -2241,15 +2360,29 @@ impl Devices {
 
     // -------------------------------------------------------------- formats
 
+    /// Whether local settings or source edits that affect format offers have
+    /// settled on the server and been read back.
+    fn formats_settled(&self, id: Id) -> bool {
+        self.sets
+            .get(&id)
+            .is_none_or(|sets| sets.settings.is_none() && sets.sources.is_none())
+    }
+
     /// Reads what the device's sources come to in each format ahead of their
-    /// menu, beside each plan that is read, so that the menu opens with its
-    /// sizes at once. The server makes a plan for each, so it is asked only
-    /// by a session that may choose one, and once for each plan.
+    /// menu, beside each plan and its room/settings inputs, so that the menu
+    /// opens with its sizes at once. The server makes a plan for each, so it
+    /// is asked only by a session that may choose one, and once for each set
+    /// of inputs.
     fn read_formats_ahead(&mut self, cx: &mut Context<Self>) {
         let may_change = self.may_change();
-        let wanted = self.open.as_ref().is_some_and(|open| {
-            open.formats.as_ref().map(|formats| formats.of) != Some(open.plan())
-        });
+        let Some(open) = &self.open else {
+            return;
+        };
+        if !self.formats_settled(open.id) {
+            return;
+        }
+        let wanted = open.formats.as_ref().map(|formats| formats.of) != Some(open.format_key())
+            || open.formats_then.is_some();
         if may_change && wanted {
             self.read_formats(cx);
         }
@@ -2265,7 +2398,7 @@ impl Devices {
         if !open.formats_reading.begins() {
             return;
         }
-        let (id, of) = (open.id, open.plan());
+        let (id, of) = (open.id, open.format_key());
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
             client
@@ -2277,6 +2410,7 @@ impl Devices {
             let then = this
                 .update(cx, |devices, cx| {
                     let watched = devices.watched;
+                    let settled = devices.formats_settled(id);
                     let open = devices.opened(id)?;
                     let read = flat(answer).map(|formats| formats.formats);
                     open.formats = Some(Formats {
@@ -2284,8 +2418,15 @@ impl Devices {
                         read: read.clone(),
                     });
                     cx.notify();
-                    // The plan moved while they were read: these are not its.
-                    if open.plan() != of {
+                    // A local settings or source edit is still on its way:
+                    // wait until it settles and is read back before serving a
+                    // deferred menu.
+                    if !settled {
+                        return None;
+                    }
+                    // The plan or its room/settings inputs moved while they
+                    // were read: these are not its.
+                    if open.format_key() != of {
                         open.formats_reading.again = true;
                         return None;
                     }
@@ -2306,10 +2447,10 @@ impl Devices {
                 then(offers, cx);
             }
             this.update(cx, |devices, cx| {
-                if devices
+                let rerun = devices
                     .opened(id)
-                    .is_some_and(|open| open.formats_reading.ends())
-                {
+                    .is_some_and(|open| open.formats_reading.ends());
+                if rerun && devices.formats_settled(id) {
                     devices.read_formats(cx);
                 }
             })
@@ -2326,10 +2467,14 @@ impl Devices {
         cx: &mut Context<Self>,
         then: impl FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp) + 'static,
     ) {
+        let Some(id) = self.open.as_ref().map(|open| open.id) else {
+            return;
+        };
+        let settled = self.formats_settled(id);
         let Some(open) = &mut self.open else {
             return;
         };
-        if let Some(offers) = open.formats().map(<[_]>::to_vec) {
+        if settled && let Some(offers) = open.formats().map(<[_]>::to_vec) {
             cx.spawn(async move |_, cx| then(offers, cx)).detach();
             return;
         }
@@ -2338,8 +2483,9 @@ impl Devices {
         }
         open.formats_then = Some(Box::new(then));
         // What failed ahead of the menu is asked for again now. A read under
-        // way is the one the menu waits for.
-        if open.formats_reading.under_way.is_none() {
+        // way is the one the menu waits for, and a pending local settings edit
+        // defers reading until the server has taken it in.
+        if settled && open.formats_reading.under_way.is_none() {
             self.read_formats(cx);
         }
         cx.notify();
@@ -2431,6 +2577,14 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
     }
 }
 
+/// One page of a paged list: how many rows there are, an optional revision that
+/// must hold across every page of one read, and those of the page.
+struct Page<R> {
+    total: u64,
+    revision: Option<u64>,
+    rows: Vec<R>,
+}
+
 /// A list the server pages from its start, of groups that open to their
 /// tracks.
 trait Paged: Sync {
@@ -2441,15 +2595,14 @@ trait Paged: Sync {
     fn want(&self) -> u64;
     fn expanded(&self) -> &[String];
 
-    /// One page of the outermost rows, or of a group's: how many rows there
-    /// are, and those of the page.
+    /// One page of the outermost rows, or of a group's.
     fn page(
         &self,
         client: &Client,
         parent: Option<&str>,
         offset: u64,
         limit: u64,
-    ) -> impl Future<Output = Result<(u64, Vec<Self::Row>), Error>> + Send;
+    ) -> impl Future<Output = Result<Page<Self::Row>, Error>> + Send;
 
     /// A group's row, which is a track.
     fn track(row: Self::Row) -> Option<Self::Track>;
@@ -2464,28 +2617,48 @@ type Listed<P> = (
 );
 
 /// Reads as many rows as are wanted, in calls of the most each takes, and
-/// then the tracks of each open group.
-async fn read_paged<P: Paged>(ask: &P, client: &Client) -> Result<Listed<P>, Error> {
+/// then the tracks of each open group. Returns `Ok(None)` when a revisioned
+/// list moved between calls so the caller can keep the last coherent list and
+/// read again.
+async fn read_paged<P: Paged>(ask: &P, client: &Client) -> Result<Option<Listed<P>>, Error> {
     let want = ask.want();
     let mut rows = Vec::new();
+    let mut pinned: Option<u64> = None;
     let total = loop {
         let offset = rows.len() as u64;
-        let (total, page) = ask
+        let page = ask
             .page(client, None, offset, (want - offset).min(MOST))
             .await?;
-        let empty = page.is_empty();
-        rows.extend(page);
-        if empty || rows.len() as u64 >= want.min(total) {
-            break total;
+        if let Some(revision) = page.revision {
+            if pinned.is_some_and(|first| first != revision) {
+                return Ok(None);
+            }
+            pinned = Some(revision);
+        }
+        let empty = page.rows.is_empty();
+        rows.extend(page.rows);
+        if empty || rows.len() as u64 >= want.min(page.total) {
+            break page.total;
         }
     };
     let mut groups = BTreeMap::new();
     for group in ask.expanded() {
-        let (total, page) = ask.page(client, Some(group), 0, MOST).await?;
-        let rows = page.into_iter().filter_map(P::track).collect();
-        groups.insert(group.clone(), Group { rows, total });
+        let page = ask.page(client, Some(group), 0, MOST).await?;
+        if let Some(revision) = page.revision
+            && pinned.is_some_and(|first| first != revision)
+        {
+            return Ok(None);
+        }
+        let rows = page.rows.into_iter().filter_map(P::track).collect();
+        groups.insert(
+            group.clone(),
+            Group {
+                rows,
+                total: page.total,
+            },
+        );
     }
-    Ok((total, rows, groups))
+    Ok(Some((total, rows, groups)))
 }
 
 /// What the actions listed are read by.
@@ -2527,7 +2700,7 @@ impl Ask {
     }
 
     async fn read(&self, client: &Client) -> Result<Rows, Error> {
-        let (total, rows, groups) = read_paged(self, client).await?;
+        let (total, rows, groups) = read_paged(self, client).await?.unwrap_or_default();
         Ok(Rows {
             whose: self.whose,
             total,
@@ -2555,10 +2728,14 @@ impl Paged for Ask {
         parent: Option<&str>,
         offset: u64,
         limit: u64,
-    ) -> Result<(u64, Vec<SyncDeviceRow>), Error> {
+    ) -> Result<Page<SyncDeviceRow>, Error> {
         let params = self.params(parent, offset, limit);
         let page = client.call::<DevicesActions>(&params).await?;
-        Ok((page.total, page.rows))
+        Ok(Page {
+            total: page.total,
+            revision: None,
+            rows: page.rows,
+        })
     }
 
     fn track(row: SyncDeviceRow) -> Option<SyncDeviceTrackRow> {
@@ -2595,7 +2772,7 @@ impl Paged for MusicAsk {
         parent: Option<&str>,
         offset: u64,
         limit: u64,
-    ) -> Result<(u64, Vec<SyncDeviceMusicRow>), Error> {
+    ) -> Result<Page<SyncDeviceMusicRow>, Error> {
         let params = SyncDeviceMusicParams {
             device_id: self.device,
             group_by: Some(self.by),
@@ -2604,7 +2781,11 @@ impl Paged for MusicAsk {
             limit,
         };
         let page = client.call::<DevicesMusic>(&params).await?;
-        Ok((page.total, page.rows))
+        Ok(Page {
+            total: page.total,
+            revision: Some(page.device_revision),
+            rows: page.rows,
+        })
     }
 
     fn track(row: SyncDeviceMusicRow) -> Option<SyncDeviceMusicTrackRow> {

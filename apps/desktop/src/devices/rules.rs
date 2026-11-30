@@ -226,6 +226,18 @@ fn same_format(a: &SyncDeviceFormat, b: &SyncDeviceFormat) -> bool {
     a.lossless == b.lossless && (a.lossless != SyncDeviceLossless::AsIs || a.hi_res == b.hi_res)
 }
 
+fn offer_label(name: impl std::fmt::Display, offer: &SyncDeviceFormatOffer) -> String {
+    let size = words::size(offer.estimated_bytes);
+    if offer.fits {
+        format!("{name} · {size}")
+    } else {
+        match offer.over_bytes {
+            Some(over) => format!("{name} · {size}, {} too much", words::size(over)),
+            None => format!("{name} · {size}, doesn’t fit"),
+        }
+    }
+}
+
 /// A format in its menu: its name and what it would come to, whether it can
 /// be chosen, and whether it is the one now. One that does not fit cannot
 /// be, unless none does: a person may then still make what is cut the
@@ -238,18 +250,27 @@ pub(super) fn offered(
     offers
         .iter()
         .map(|offer| {
-            let name = words::format(&offer.format);
-            let size = words::size(offer.estimated_bytes);
-            let text = if offer.fits {
-                format!("{name} · {size}")
-            } else {
-                match offer.over_bytes {
-                    Some(over) => format!("{name} · {size}, {} too much", words::size(over)),
-                    None => format!("{name} · {size}, doesn’t fit"),
-                }
-            };
+            let text = offer_label(words::format(&offer.format), offer);
             let checked = now.is_some_and(|now| same_format(now, &offer.format));
             (text, offer.fits || !any, checked)
+        })
+        .collect()
+}
+
+/// The lossless choices for music above CD quality, from the server's format
+/// offers: only what the hub can make, with the same fit check as `offered`.
+pub(super) fn offered_hi_res(
+    offers: &[SyncDeviceFormatOffer],
+    now: Option<&SyncDeviceFormat>,
+) -> Vec<(SyncDeviceFormat, String, bool, bool)> {
+    let any = offers.iter().any(|offer| offer.fits);
+    offers
+        .iter()
+        .filter(|offer| offer.format.lossless == SyncDeviceLossless::AsIs)
+        .map(|offer| {
+            let text = offer_label(hi_res_words(offer.format.hi_res), offer);
+            let checked = now.is_some_and(|now| same_format(now, &offer.format));
+            (offer.format, text, offer.fits || !any, checked)
         })
         .collect()
 }
@@ -804,29 +825,7 @@ impl DevicesPage {
                 if !may_change || !as_is {
                     return;
                 }
-                let entries = [SyncDeviceHiRes::AsIs, SyncDeviceHiRes::Cd]
-                    .map(|hi_res| {
-                        let devices = page.devices.clone();
-                        choice(
-                            hi_res_words(hi_res),
-                            hi_res == format.hi_res,
-                            move |_, cx| {
-                                devices.update(cx, |devices, cx| {
-                                    let format =
-                                        ritornel_contract::SyncDeviceFormat { hi_res, ..format };
-                                    set_format(devices, format, cx);
-                                });
-                            },
-                        )
-                    })
-                    .into();
-                crate::menu::popup(
-                    "device-hi-res".to_owned(),
-                    entries,
-                    event.position(),
-                    window,
-                    cx,
-                );
+                page.open_hi_res(event.position(), window, cx);
             }),
         );
         let mut sizes: Vec<Option<u32>> = vec![None];
@@ -1136,8 +1135,10 @@ impl DevicesPage {
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {
-            let now = model.settings().map(|settings| settings.format);
             model.with_formats(cx, move |offers, cx| {
+                let now = devices.read_with(cx, |model, _| {
+                    model.settings().map(|settings| settings.format)
+                });
                 let entries: Vec<Option<Entry>> = offered(&offers, now.as_ref())
                     .into_iter()
                     .zip(&offers)
@@ -1155,6 +1156,40 @@ impl DevicesPage {
                     .collect();
                 let _ = handle.update(cx, |_, window, cx| {
                     crate::menu::popup("device-format".to_owned(), entries, at, window, cx);
+                });
+            });
+        });
+    }
+
+    /// Opens the menu of lossless choices above CD quality, using the same
+    /// server format offers and fit check as the format menu.
+    pub(super) fn open_hi_res(&self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let devices = self.devices.clone();
+        self.devices.update(cx, |model, cx| {
+            model.with_formats(cx, move |offers, cx| {
+                let now = devices.read_with(cx, |model, _| {
+                    model.settings().map(|settings| settings.format)
+                });
+                let entries: Vec<Option<Entry>> = offered_hi_res(&offers, now.as_ref())
+                    .into_iter()
+                    .map(|(format, text, enabled, checked)| {
+                        let devices = devices.clone();
+                        Some(Entry::Action {
+                            text,
+                            enabled,
+                            checked,
+                            run: Box::new(move |_, cx| {
+                                devices.update(cx, |devices, cx| set_format(devices, format, cx));
+                            }),
+                        })
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    return;
+                }
+                let _ = handle.update(cx, |_, window, cx| {
+                    crate::menu::popup("device-hi-res".to_owned(), entries, at, window, cx);
                 });
             });
         });

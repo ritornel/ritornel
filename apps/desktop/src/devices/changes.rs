@@ -230,7 +230,7 @@ impl DevicesPage {
         // Leaving retags for another day is a choice about this list: it is
         // made here, as the filters are, and kept no longer than the plan.
         let skip = (retags > 0 && !running).then(|| {
-            rows::chip("Skip retags", None, open.skip_retags)
+            rows::chip("Skip retags", None, open.skips_retags())
                 .debug_selector(|| "skip-retags".into())
                 .when(!may_change, |chip| chip.opacity(theme::DISABLED))
                 .when(may_change, |chip| {

@@ -726,7 +726,7 @@ impl DevicesPage {
             (Some(run), _) => Some(room::progress(run)),
             (None, Some(room)) => {
                 let figures = detail.plan.as_ref().map(|plan| {
-                    if open.skip_retags {
+                    if open.skips_retags() {
                         &plan.figures_skipping_retags
                     } else {
                         &plan.figures
@@ -741,7 +741,7 @@ impl DevicesPage {
             crate::controls::notice_with(
                 Status::Need,
                 format!("Forget {}?", devices.name(device)),
-                "Its plays stay in your history, and its music stays on it. Its settings and its record of what Ritornel wrote are deleted.",
+                "Its music stays on it, and its plays and past sync history stay in Ritornel. Its rules and settings are removed, and Ritornel stops tracking the files on it.",
                 [
                     Button::new("forget-cancel", "Cancel", Role::Secondary).on_click(
                         cx.listener(|page, _, _, cx| {

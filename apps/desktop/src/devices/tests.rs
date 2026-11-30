@@ -288,6 +288,9 @@ struct There {
     run_rows: Vec<SyncDeviceTrackRow>,
     /// The music on a device, and what is still to be done to its album.
     music: Vec<SyncDeviceMusicTrackRow>,
+    /// Bumps `deviceRevision` once on a child `devices.music` call to test
+    /// revision drift across pages or open groups.
+    drift_music_once: bool,
     pending: Option<Value>,
     plays: Vec<Value>,
     unmanaged: Vec<Value>,
@@ -417,7 +420,7 @@ impl Fake {
     }
 
     fn answer(&self, request: &Request) -> Result<Value, RpcError> {
-        let there = self.there();
+        let mut there = self.there();
         if let Some(refused) = there.refused.get(&request.method) {
             return Err(refused.clone());
         }
@@ -519,7 +522,12 @@ impl Fake {
                         .collect()
                 };
                 let mut page = page(rows, "rows");
-                page["deviceRevision"] = json!(device.device.device_revision);
+                let mut rev = device.device.device_revision;
+                if there.drift_music_once && !params["parentId"].is_null() {
+                    there.drift_music_once = false;
+                    rev += 1;
+                }
+                page["deviceRevision"] = json!(rev);
                 page
             }
             "devices.set" | "devices.resolve" => {
@@ -956,7 +964,16 @@ fn a_new_device_opens_on_its_rules_and_is_set_up_by_its_first_sync(cx: &mut Test
     assert_eq!(asked["planRevision"], json!(7));
     assert_eq!(asked["acceptCut"], json!(false));
     assert_eq!(asked["skipRetags"], json!(false));
-    // What goes on is then under Changes.
+    // What goes on is then under Changes, and stays there even when the run
+    // starts while setup is still New (before Adopt finishes).
+    assert_eq!(open.view(), Some(View::Changes));
+    let active = running(4, false);
+    open.fake.change(1, |device| {
+        device.run = Some(active.clone());
+        device.device.activity = SyncDeviceActivity::Syncing;
+    });
+    open.heard(1, &[SyncDeviceChange::State], Some(active));
+    open.settle();
     assert_eq!(open.view(), Some(View::Changes));
 }
 
@@ -3158,11 +3175,23 @@ fn the_column_says_how_far_each_sync_has_come(cx: &mut TestAppContext) {
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
     let percent = |open: &Open, n| open.look(|devices| devices.percent(id(n)));
+    let notifications = Rc::new(std::cell::Cell::new(0usize));
+    let count = Rc::clone(&notifications);
+    let _sub = open.cx.update(|_, cx| {
+        cx.observe(&open.devices, move |_, _| {
+            count.set(count.get() + 1);
+        })
+    });
     // Until its run is heard of, it is only known to be syncing.
     assert_eq!((percent(&open, 1), percent(&open, 2)), (None, None));
+    let before = notifications.get();
     open.heard(2, &[SyncDeviceChange::State], Some(running(4, true)));
     open.settle();
     assert_eq!(percent(&open, 2), Some(19), "500 MB of 2.6 GB");
+    assert!(
+        notifications.get() > before,
+        "an unselected device's progress-only event must notify GPUI to redraw the sidebar"
+    );
     // Before its copy there is nothing to measure it by.
     let mut reading = running(4, false);
     reading.bytes_total = 0;
@@ -4167,4 +4196,271 @@ fn a_stretch_of_room_is_seen_however_small_it_is(cx: &mut TestAppContext) {
         "{kept:?}"
     );
     assert!(cx.debug_bounds("room-adding").is_none());
+}
+
+#[gpui::test]
+fn format_offers_refresh_when_settings_or_plan_change_on_the_same_plan_revision(
+    cx: &mut TestAppContext,
+) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().formats = vec![offer(SyncDeviceLossless::AsIs, true)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.fake.asked("devices.formats").len(), 1);
+
+    // Changing reserve_bytes on the same planRevision invalidates and re-reads
+    // format offers.
+    open.fake.change(1, |device| {
+        device.settings.reserve_bytes = Some(10_000_000_000);
+    });
+    open.heard(1, &[SyncDeviceChange::Settings], None);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.formats").len(), 2);
+
+    // A same-revision Plan event also invalidates and re-reads format offers.
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.formats").len(), 3);
+
+    // A same-revision Plan event while the Devices tab is hidden still
+    // invalidates offers, and free/managed room changes refresh them on return.
+    open.act(|devices, cx| devices.watch(false, cx));
+    open.fake.change(1, |device| {
+        if let Some(room) = &mut device.room {
+            room.now.free_bytes = 500_000_000;
+        }
+    });
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.formats").len(), 3);
+    open.act(|devices, cx| devices.watch(true, cx));
+    assert_eq!(open.fake.asked("devices.formats").len(), 4);
+
+    // A local settings edit defers format-menu reads until the edit settles
+    // and the updated device detail has been read back.
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.fake.hold("devices.set", true);
+    let opened = Rc::new(std::cell::Cell::new(0usize));
+    open.devices.update(open.cx, |devices, cx| {
+        devices.set(
+            cx,
+            |settings| settings.reserve_bytes = Some(20_000_000_000),
+            |params| params.reserve_bytes = Some(Some(20_000_000_000)),
+        );
+        let count = Rc::clone(&opened);
+        devices.with_formats(cx, move |offers, _| count.set(offers.len()));
+    });
+    // Still waiting on devices.set: no premature devices.formats call, menu deferred.
+    assert_eq!(open.fake.asked("devices.formats").len(), 4);
+    assert_eq!(opened.get(), 0);
+    open.fake.change(1, |device| {
+        device.settings.reserve_bytes = Some(20_000_000_000);
+    });
+    open.fake.there().formats = vec![offer(SyncDeviceLossless::AsIs, false), offer(V0, true)];
+    open.fake.hold("devices.set", false);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.formats").len(), 5);
+    assert_eq!(opened.get(), 2);
+
+    // Changing sources while plan revision and room stay identical still
+    // invalidates cached offers once the edit settles.
+    open.act(|devices, cx| {
+        devices.set_sources(cx, |sources| {
+            sources.push(spec(9, SyncDeviceRole::Rule, None));
+        });
+    });
+    assert_eq!(open.fake.asked("devices.formats").len(), 6);
+}
+
+#[test]
+fn hi_res_menu_uses_the_same_offers_and_fit_check_as_formats() {
+    use SyncDeviceHiRes::{AsIs, Cd};
+    let as_is = format(SyncDeviceLossless::AsIs, AsIs);
+    let cd = format(SyncDeviceLossless::AsIs, Cd);
+    let mp3 = format(V0, AsIs);
+
+    // When the hub lacks a FLAC encoder, Cd is absent from offers and not
+    // offered by the hi-res menu either.
+    let no_flac = [offer_of(as_is, true), offer_of(mp3, true)];
+    let entries = super::rules::offered_hi_res(&no_flac, Some(&as_is));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0.hi_res, AsIs);
+    assert!(entries[0].2 && entries[0].3);
+
+    // When full-resolution lossless doesn't fit but CD (or MP3) does, full-res
+    // is disabled and CD is enabled.
+    let tight = [
+        offer_of(as_is, false),
+        offer_of(cd, true),
+        offer_of(mp3, true),
+    ];
+    let entries = super::rules::offered_hi_res(&tight, Some(&cd));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0.hi_res, AsIs);
+    assert!(!entries[0].2 && !entries[0].3);
+    assert_eq!(entries[1].0.hi_res, Cd);
+    assert!(entries[1].2 && entries[1].3);
+}
+
+#[gpui::test]
+fn music_on_device_discards_drifted_pages_and_rereads_coherently(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![up_to_date(1, "Player")]);
+    fake.there().music = vec![on_it(1), on_it(2)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.view(), Some(View::OnDevice));
+
+    // Drift deviceRevision once on the child group call: the client must keep
+    // the coherent list, show no error, and transparently re-read.
+    let before_calls = open.fake.asked("devices.music").len();
+    open.fake.there().drift_music_once = true;
+    open.act(|devices, cx| devices.toggle_music_group("album:one", cx));
+    open.cx
+        .background_executor
+        .advance_clock(super::model::PAGE_SPACING_FOR_TESTS);
+    open.settle();
+
+    assert!(open.look(|devices| {
+        devices
+            .open
+            .as_ref()
+            .is_some_and(|open| open.music_problem.is_none())
+    }));
+    assert_eq!(
+        open.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .and_then(|open| open.music.as_ref())
+                .and_then(|music| music.groups.get("album:one"))
+                .map(|group| group.rows.len())
+        }),
+        Some(2)
+    );
+    // Two calls for the drifted attempt (parent + drifted child) plus two for
+    // the coherent retry.
+    assert_eq!(open.fake.asked("devices.music").len(), before_calls + 4);
+}
+
+#[gpui::test]
+fn returning_to_changes_during_a_copy_refreshes_run_rows_after_missed_actions(
+    cx: &mut TestAppContext,
+) {
+    let mut device = player(1, "Player");
+    device.device.activity = SyncDeviceActivity::Syncing;
+    device.run = Some(running(4, true));
+    let fake = Fake::with(vec![device]);
+    fake.there().run_rows = vec![
+        track(1, SyncDeviceActionKind::Add),
+        track(2, SyncDeviceActionKind::Add),
+    ];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.view(), Some(View::Changes));
+    assert_eq!(
+        open.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .and_then(|open| open.rows.as_ref())
+                .and_then(|rows| rows.rows.first())
+                .map(|row| match row {
+                    SyncDeviceRow::Group(group) => group.tracks,
+                    SyncDeviceRow::Track(_) => 1,
+                })
+        }),
+        Some(2)
+    );
+
+    // Leave the Devices tab while a track finishes copying.
+    open.act(|devices, cx| devices.watch(false, cx));
+    open.fake.there().run_rows[0].state = SyncDeviceActionState::Done;
+    open.heard(1, &[SyncDeviceChange::Actions], Some(running(4, true)));
+    open.settle();
+
+    // Return while the same run continues: the active action window must refresh.
+    open.act(|devices, cx| devices.watch(true, cx));
+    assert_eq!(
+        open.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .and_then(|open| open.rows.as_ref())
+                .and_then(|rows| rows.rows.first())
+                .map(|row| match row {
+                    SyncDeviceRow::Group(group) => group.tracks,
+                    SyncDeviceRow::Track(_) => 1,
+                })
+        }),
+        Some(1)
+    );
+}
+
+#[gpui::test]
+fn skip_retags_is_bound_to_the_plan_revision_reviewed(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.toggle_skip_retags(cx));
+    assert!(open.look(|devices| {
+        devices
+            .open
+            .as_ref()
+            .is_some_and(|open| open.skips_retags())
+    }));
+
+    // When the plan moves to a new revision, skip_retags resets.
+    open.fake.change(1, |device| {
+        if let Some(plan) = &mut device.plan {
+            plan.plan_revision = 8;
+        }
+    });
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert!(!open.look(|devices| {
+        devices
+            .open
+            .as_ref()
+            .is_some_and(|open| open.skips_retags())
+    }));
+
+    // Observing a run started elsewhere also clears skip_retags even while the
+    // Devices tab is hidden and the same plan revision remains after it stops.
+    open.act(|devices, cx| devices.toggle_skip_retags(cx));
+    assert!(open.look(|devices| {
+        devices
+            .open
+            .as_ref()
+            .is_some_and(|open| open.skips_retags())
+    }));
+    open.act(|devices, cx| devices.watch(false, cx));
+    let mut remote = running(9, false);
+    remote.state = SyncDeviceRunState::Ended;
+    remote.outcome = Some(ritornel_contract::SyncDeviceOutcome::Stopped);
+    open.fake.change(1, |device| {
+        device.run = Some(remote.clone());
+    });
+    open.heard(1, &[SyncDeviceChange::State], Some(remote));
+    assert!(!open.look(|devices| {
+        devices
+            .open
+            .as_ref()
+            .is_some_and(|open| open.skips_retags())
+    }));
+    open.act(|devices, cx| devices.watch(true, cx));
+    open.click("device-main");
+    assert_eq!(open.fake.last("devices.sync")["skipRetags"], json!(false));
+}
+
+#[test]
+fn tiles_handle_singular_conflict_and_albumless_tracks() {
+    let mut device = up_to_date(1, "Player");
+    device.facts.albums = 0;
+    device.facts.tracks = 5;
+    if let Some(plan) = &mut device.plan {
+        plan.counts.conflict.tracks = 1;
+    }
+    let tiles = tiles_of(&device, None);
+    assert_eq!(said_by(&tiles, View::Changes), ("1 file", "needs a choice"));
+    assert_eq!(said_by(&tiles, View::OnDevice), ("5 tracks", "0 albums"));
 }

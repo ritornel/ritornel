@@ -115,7 +115,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         };
         return tile(DASH.to_owned(), sub.to_owned());
     };
-    let figures = if open.skip_retags {
+    let figures = if open.skips_retags() {
         plan.figures_skipping_retags
     } else {
         plan.figures
@@ -156,10 +156,12 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         ));
     }
     if counts.conflict.tracks > 0 {
-        return tile(
-            plural(counts.conflict.tracks, "file"),
-            "need a choice".to_owned(),
-        );
+        let sub = if counts.conflict.tracks == 1 {
+            "needs a choice"
+        } else {
+            "need a choice"
+        };
+        return tile(plural(counts.conflict.tracks, "file"), sub.to_owned());
     }
     if counts.blocked.tracks > 0 {
         return tile(
@@ -183,17 +185,23 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
 
 fn on_device(detail: &SyncDeviceDetail) -> Tile {
     let facts = &detail.facts;
-    let value = if facts.albums > 0 {
-        plural(facts.albums, "album")
+    if facts.albums > 0 {
+        Tile::new(
+            View::OnDevice,
+            "On device",
+            plural(facts.albums, "album"),
+            plural(facts.tracks, "track"),
+        )
+    } else if facts.tracks > 0 {
+        Tile::new(
+            View::OnDevice,
+            "On device",
+            plural(facts.tracks, "track"),
+            "0 albums",
+        )
     } else {
-        "None".to_owned()
-    };
-    Tile::new(
-        View::OnDevice,
-        "On device",
-        value,
-        plural(facts.tracks, "track"),
-    )
+        Tile::new(View::OnDevice, "On device", "None", "0 tracks")
+    }
 }
 
 fn rules(detail: &SyncDeviceDetail, sources: &[SyncDeviceSourceSpec]) -> Tile {
