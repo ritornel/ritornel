@@ -9,7 +9,7 @@
 --   0003_transcode_cache  6d3ebee8a3899432d24eb529c7e10fa14a0945e4a3259a65d030c64443a44dab
 --   0004_session_permissions  932cbd123e4d7bba619aa88c22613c5d6b3170ae62fdbdafe80cf253b7efc523
 --   0005_multi_player  5bacdc73b7ca8be387f8004234788156fc06d54475a67debad1e3f873a14afb5
---   0006_portable_sync  ad5cc5b8236bc65d80a8e34a8841a987bda4689907ee1c451235c4957d437291
+--   0006_portable_sync  2bda51e08b29521a249794dc486f4e057ad7bade0b392540e16d855ee258b1d1
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -254,15 +254,23 @@ CREATE TABLE transcode_entry (
 CREATE INDEX transcode_lru ON transcode_entry (last_used_at_ms, id);
 
 CREATE TABLE sync_plan (
-  id                INTEGER PRIMARY KEY,
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
   target_pid        BLOB NOT NULL UNIQUE CHECK (length(target_pid) = 16),   -- public ID of the library's sync_target
-  plan_revision     INTEGER NOT NULL CHECK (plan_revision > 0),             -- moves only when the plan's inputs do: the library, the settings, the inventory
   inputs_hash       BLOB NOT NULL CHECK (length(inputs_hash) = 32),         -- what it was worked out from, to tell whether it still holds
   library_revision  INTEGER NOT NULL,
   basis             TEXT NOT NULL CHECK (basis IN ('live', 'last_seen')),   -- from an inventory of this session, or the last one taken
   fits              INTEGER NOT NULL CHECK (fits IN (0, 1)),
   summary_json      TEXT NOT NULL CHECK (json_valid(summary_json)),
   made_at_ms        INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE sqlite_sequence(name,seq);
+
+CREATE TABLE sync_target_cache (
+  target_pid      BLOB PRIMARY KEY CHECK (length(target_pid) = 16),
+  room_json       TEXT NOT NULL CHECK (json_valid(room_json)),
+  wanted_json     TEXT NOT NULL CHECK (json_valid(wanted_json)),
+  updated_at_ms   INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE sync_plan_action (
@@ -272,7 +280,7 @@ CREATE TABLE sync_plan_action (
   ordinal          INTEGER NOT NULL CHECK (ordinal >= 0),
   kind             TEXT NOT NULL CHECK (length(kind) > 0),
   reason           TEXT NOT NULL CHECK (length(reason) > 0),
-  source_pid       BLOB CHECK (length(source_pid) = 16),                    -- the sync source that claimed it
+  rule_pid         BLOB CHECK (length(rule_pid) = 16),                      -- the sync rule that claimed it
   appearance_pid   BLOB CHECK (length(appearance_pid) = 16),
   album_pid        BLOB CHECK (length(album_pid) = 16),                     -- what it is grouped under
   object_key       TEXT,                                                    -- its identity for the device's transport
@@ -285,6 +293,29 @@ CREATE TABLE sync_plan_action (
 ) STRICT;
 
 CREATE INDEX sync_plan_action_kind ON sync_plan_action (plan_id, kind, ordinal);
+
+CREATE TABLE sync_choice (
+  target_pid      BLOB NOT NULL CHECK (length(target_pid) = 16),
+  action_pid      BLOB NOT NULL CHECK (length(action_pid) = 16),
+  sync_object_id  INTEGER NOT NULL,
+  signature       TEXT NOT NULL,
+  choice          TEXT NOT NULL CHECK (choice IN ('keep_library', 'keep_device', 'skip')),
+  updated_at_ms   INTEGER NOT NULL,
+  PRIMARY KEY (target_pid, action_pid)
+) STRICT;
+
+CREATE TABLE sync_eject (
+  target_pid     BLOB PRIMARY KEY CHECK (length(target_pid) = 16),
+  ejected_at_ms  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE sync_eject_open (
+  command_id  BLOB NOT NULL CHECK (length(command_id) = 16),
+  target_pid  BLOB NOT NULL CHECK (length(target_pid) = 16),
+  PRIMARY KEY (command_id, target_pid)
+) STRICT;
+
+CREATE INDEX sync_eject_open_target ON sync_eject_open (target_pid);
 
 CREATE TABLE sync_root (
   id             INTEGER PRIMARY KEY,

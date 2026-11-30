@@ -54,17 +54,24 @@ FROM transcode_entry_before;
 
 DROP TABLE transcode_entry_before;
 
--- [sync|rebuildable] The preview of one device's next sync, made again whenever it is wanted. What a run does is in library.db.
+-- [sync|rebuildable] The preview of one device's next sync, made again whenever it is wanted. Deleting the row consumes it; its AUTOINCREMENT id is its planRevision. What a run does is in library.db.
 CREATE TABLE sync_plan (
-  id                INTEGER PRIMARY KEY,
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
   target_pid        BLOB NOT NULL UNIQUE CHECK (length(target_pid) = 16),   -- public ID of the library's sync_target
-  plan_revision     INTEGER NOT NULL CHECK (plan_revision > 0),             -- moves only when the plan's inputs do: the library, the settings, the inventory
   inputs_hash       BLOB NOT NULL CHECK (length(inputs_hash) = 32),         -- what it was worked out from, to tell whether it still holds
   library_revision  INTEGER NOT NULL,
   basis             TEXT NOT NULL CHECK (basis IN ('live', 'last_seen')),   -- from an inventory of this session, or the last one taken
   fits              INTEGER NOT NULL CHECK (fits IN (0, 1)),
   summary_json      TEXT NOT NULL CHECK (json_valid(summary_json)),
   made_at_ms        INTEGER NOT NULL
+) STRICT;
+
+-- [sync|rebuildable] Last-seen room and per-rule wanted amounts for a target, kept across plan deletion so clients stay steady during a run or post-run read.
+CREATE TABLE sync_target_cache (
+  target_pid      BLOB PRIMARY KEY CHECK (length(target_pid) = 16),
+  room_json       TEXT NOT NULL CHECK (json_valid(room_json)),
+  wanted_json     TEXT NOT NULL CHECK (json_valid(wanted_json)),
+  updated_at_ms   INTEGER NOT NULL
 ) STRICT;
 
 -- [sync|rebuildable] One action of a preview, in the order it is listed.
@@ -75,7 +82,7 @@ CREATE TABLE sync_plan_action (
   ordinal          INTEGER NOT NULL CHECK (ordinal >= 0),
   kind             TEXT NOT NULL CHECK (length(kind) > 0),
   reason           TEXT NOT NULL CHECK (length(reason) > 0),
-  source_pid       BLOB CHECK (length(source_pid) = 16),                    -- the sync source that claimed it
+  rule_pid         BLOB CHECK (length(rule_pid) = 16),                      -- the sync rule that claimed it
   appearance_pid   BLOB CHECK (length(appearance_pid) = 16),
   album_pid        BLOB CHECK (length(album_pid) = 16),                     -- what it is grouped under
   object_key       TEXT,                                                    -- its identity for the device's transport
@@ -88,6 +95,32 @@ CREATE TABLE sync_plan_action (
 ) STRICT;
 
 CREATE INDEX sync_plan_action_kind ON sync_plan_action (plan_id, kind, ordinal);
+
+-- [sync|durable] Conflict choices made for a device, each bound to one sync_object lifetime and file signature.
+CREATE TABLE sync_choice (
+  target_pid      BLOB NOT NULL CHECK (length(target_pid) = 16),
+  action_pid      BLOB NOT NULL CHECK (length(action_pid) = 16),
+  sync_object_id  INTEGER NOT NULL,
+  signature       TEXT NOT NULL,
+  choice          TEXT NOT NULL CHECK (choice IN ('keep_library', 'keep_device', 'skip')),
+  updated_at_ms   INTEGER NOT NULL,
+  PRIMARY KEY (target_pid, action_pid)
+) STRICT;
+
+-- [sync|durable] When a removable device was cleanly ejected, cleared once it attaches again.
+CREATE TABLE sync_eject (
+  target_pid     BLOB PRIMARY KEY CHECK (length(target_pid) = 16),
+  ejected_at_ms  INTEGER NOT NULL
+) STRICT;
+
+-- [sync|durable] Devices belonging to an in-flight eject command. Dropping a row on reattach stops a crash-retry from stamping a reattached device.
+CREATE TABLE sync_eject_open (
+  command_id  BLOB NOT NULL CHECK (length(command_id) = 16),
+  target_pid  BLOB NOT NULL CHECK (length(target_pid) = 16),
+  PRIMARY KEY (command_id, target_pid)
+) STRICT;
+
+CREATE INDEX sync_eject_open_target ON sync_eject_open (target_pid);
 
 -- [sync|durable] Where a folder target is on this machine. The library knows it by its ID alone.
 CREATE TABLE sync_root (

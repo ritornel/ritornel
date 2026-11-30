@@ -332,9 +332,9 @@ export type MethodMap = {
   "devices.music": { params: SyncDeviceMusicParams; result: SyncDeviceMusic };
   "devices.unmanaged": { params: SyncDevicePageParams; result: SyncDeviceUnmanaged };
   "devices.plays": { params: SyncDevicePageParams; result: SyncDevicePlays };
-  "devices.set": { params: SetSyncDeviceParams; result: SyncDeviceChanged };
-  "devices.addFolder": { params: AddSyncFolderParams; result: SyncDeviceChanged };
-  "devices.resolve": { params: ResolveSyncDeviceParams; result: SyncDeviceChanged };
+  "devices.set": { params: SetSyncDeviceParams; result: SyncDeviceUpdated };
+  "devices.addFolder": { params: AddSyncFolderParams; result: SyncDeviceUpdated };
+  "devices.resolve": { params: ResolveSyncDeviceParams; result: SyncDeviceUpdated };
   "devices.sync": { params: SyncDeviceSyncParams; result: SyncDeviceStarted };
   "devices.eject": { params: SyncDeviceCommandParams; result: SyncDeviceDone };
   "devices.forget": { params: SyncDeviceCommandParams; result: SyncDeviceDone };
@@ -8258,7 +8258,13 @@ export type SetSyncDeviceParams = {
   /**
    * What it holds: the whole list, in order.
    */
-  sources?: Array<SyncDeviceSourceSpec>,
+  rules?: Array<SyncDeviceRuleSpec>,
+  /**
+   * Optimistic concurrency guard for `rules`: if given and `rules` is also
+   * given, the server refuses with `conflict` (`details.currentRevision`)
+   * when the device's `rulesRevision` moved since the client read it.
+   */
+  expectedRulesRevision?: number,
   /**
    * Its format.
    */
@@ -8949,15 +8955,20 @@ export type SyncDevice = {
  */
 export type SyncDeviceActionError = {
   /**
-   * A word the client has text for.
+   * Why.
    */
-  code: string,
+  code: SyncDeviceActionErrorCode,
   /**
    * What the server said. It names no path on a server, unless the
    * session holds `folders:manage`.
    */
   detail: string,
 };
+
+/**
+ * Why an action failed or was skipped during a run.
+ */
+export type SyncDeviceActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorised" | "no_track" | "epoch_ended";
 
 /**
  * What an action does.
@@ -8967,7 +8978,7 @@ export type SyncDeviceActionKind = "add" | "replace" | "remove" | "conflict" | "
 /**
  * Why an action is there.
  */
-export type SyncDeviceActionReason = "source" | "tags" | "cover" | "audio" | "format" | "not_wanted" | "changed_on_device" | "master_gone" | "path_taken" | "no_source" | "no_format" | "master_unavailable";
+export type SyncDeviceActionReason = "rule" | "tags" | "cover" | "audio" | "format" | "not_wanted" | "changed_on_device" | "master_gone" | "path_taken" | "no_master" | "no_format" | "master_unavailable";
 
 /**
  * Where an action is.
@@ -9030,9 +9041,9 @@ export type SyncDeviceActionsParams = {
    */
   excludeDone?: boolean,
   /**
-   * Only actions for this source.
+   * Only actions for this rule.
    */
-  sourceId?: string,
+  ruleId?: string,
   /**
    * What they are grouped by. Left out, each row is a track.
    */
@@ -9079,7 +9090,7 @@ export type SyncDeviceAmount = {
  */
 export type SyncDeviceAttention = {
   /**
-   * How much it matters.
+   * How much it matters (the worst `level` across `reasons`, or `none`).
    */
   level: SyncDeviceAttentionLevel,
   /**
@@ -9089,19 +9100,28 @@ export type SyncDeviceAttention = {
 };
 
 /**
+ * Why a device asks for attention, or why a plan is not ready yet.
+ */
+export type SyncDeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off";
+
+/**
  * Whether a device asks for anything.
  */
 export type SyncDeviceAttentionLevel = "none" | "needs_you" | "failed";
 
 /**
- * One reason a device asks for attention.
+ * One reason a device asks for attention (or explains why it is waiting).
  */
 export type SyncDeviceAttentionReason = {
   /**
-   * A word the client has text for, such as `record_behind` or
-   * `logging_off`.
+   * Why.
    */
-  reason: string,
+  reason: SyncDeviceAttentionCode,
+  /**
+   * How much this reason matters on its own (`none` for informational wait
+   * states such as `replay_gain_unread`).
+   */
+  level: SyncDeviceAttentionLevel,
   /**
    * When it began, where that is known.
    */
@@ -9114,13 +9134,13 @@ export type SyncDeviceAttentionReason = {
 export type SyncDeviceBasis = "live" | "last_seen";
 
 /**
- * What a plan does for one source.
+ * What a plan does for one rule.
  */
-export type SyncDeviceBySource = {
+export type SyncDeviceByRule = {
   /**
-   * The source.
+   * The rule.
    */
-  sourceId: string,
+  ruleId: string,
   /**
    * What of it is copied.
    */
@@ -9157,30 +9177,6 @@ export type SyncDeviceCapabilities = {
  * What of a device changed.
  */
 export type SyncDeviceChange = "state" | "settings" | "plan" | "actions" | "music" | "plays";
-
-/**
- * The result of a command that changes a device: the receipt, and the
- * device as it then is.
- */
-export type SyncDeviceChanged = {
-  /**
-   * The device.
-   */
-  device: SyncDevice,
-  /**
-   * The command's ID: the idempotency key it was sent with.
-   */
-  commandId: string,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  revision?: number,
-};
 
 /**
  * What is done about a conflict.
@@ -9398,7 +9394,16 @@ export type SyncDeviceDetail = {
   /**
    * What it holds, in order.
    */
-  sources: Array<SyncDeviceSource>,
+  rules: Array<SyncDeviceRule>,
+  /**
+   * Moves whenever `rules` changes; pass as `expectedRulesRevision` on
+   * `devices.set` when editing the rule list.
+   */
+  rulesRevision: number,
+  /**
+   * What starting `devices.sync` allows and requires right now.
+   */
+  start: SyncDeviceStart,
   /**
    * What the next sync would do.
    */
@@ -9540,10 +9545,6 @@ export type SyncDeviceFacts = {
    * The folder Ritornel writes in, under the storage root.
    */
   musicRoot: string,
-  /**
-   * How its files are laid out.
-   */
-  layout: string,
 };
 
 /**
@@ -9578,44 +9579,22 @@ export type SyncDeviceFigures = {
 };
 
 /**
- * The plays a first sync would bring in.
+ * What is done with a lossless master. Lossy masters are always sent as they
+ * are and never encoded again.
  */
-export type SyncDeviceFirstPlays = {
+export type SyncDeviceFormat = { "kind": "lossless",
   /**
-   * How many its log holds.
+   * What is done with a lossless master above 16 bits or 44.1 kHz.
    */
-  read: number,
+  hiRes: SyncDeviceHiRes, } | { "kind": "encode",
   /**
-   * How many matched a track.
+   * The encoder's settings.
    */
-  matched: number,
-  /**
-   * How many would be scrobbled.
-   */
-  toScrobble: number,
+  target: SyncDeviceLossyTarget,
 };
 
 /**
- * A device's format: one policy, by the kind of master.
- */
-export type SyncDeviceFormat = {
-  /**
-   * What is done with a lossless master.
-   */
-  lossless: SyncDeviceLossless,
-  /**
-   * What is done with a lossless master of more than a CD's bits or
-   * rate, where lossless ones are sent as they are.
-   */
-  hiRes: SyncDeviceHiRes,
-  /**
-   * What is done with a lossy master.
-   */
-  lossy: SyncDeviceLossy,
-};
-
-/**
- * One format on offer, and what the device's sources come to in it.
+ * One format on offer, and what the device's rules come to in it.
  */
 export type SyncDeviceFormatOffer = {
   /**
@@ -9627,7 +9606,7 @@ export type SyncDeviceFormatOffer = {
    */
   encoder?: SyncDeviceEncoder,
   /**
-   * What the sources come to in it.
+   * What the rules come to in it.
    */
   estimatedBytes: number,
   /**
@@ -9657,7 +9636,7 @@ export type SyncDeviceFormats = {
 /**
  * What the rows of `devices.actions` and `devices.music` are grouped by.
  */
-export type SyncDeviceGroupBy = "album" | "artist" | "track" | "source";
+export type SyncDeviceGroupBy = "album" | "artist" | "track" | "rule";
 
 /**
  * One group of `devices.actions`.
@@ -9749,9 +9728,9 @@ export type SyncDeviceKind = "player" | "folder";
  */
 export type SyncDeviceLastSync = {
   /**
-   * When it ended.
+   * When it ended, in Unix milliseconds.
    */
-  at: number,
+  atMs: number,
   /**
    * How.
    */
@@ -9790,19 +9769,26 @@ export type SyncDeviceLogClock = "local" | "utc";
 export type SyncDeviceLogging = "on" | "off" | "unknown";
 
 /**
- * What is done with a lossless master.
+ * Lossy output codec and its encoder options for a synced device.
  */
-export type SyncDeviceLossless = { "as": "as_is" } | { "as": "encode",
+export type SyncDeviceLossyTarget = { "codec": "mp3",
   /**
-   * The encoder's settings.
+   * Quality preset or constant bitrate.
    */
-  target: Target,
+  mode: Mp3, } | { "codec": "opus",
+  /**
+   * Target bitrate in kbps.
+   */
+  bitrateKbps: number,
+  /**
+   * Encoder effort from 0 to 10.
+   */
+  complexity: number,
+  /**
+   * Bitrate control mode.
+   */
+  vbr: Vbr,
 };
-
-/**
- * What is done with a lossy master.
- */
-export type SyncDeviceLossy = "as_is";
 
 /**
  * How a device is connected, where that changes what it is good for.
@@ -9886,8 +9872,8 @@ export type SyncDeviceMusicParams = {
   deviceId: string,
   /**
    * What the rows are grouped by. Left out, each row is a track. With
-   * `source`, each track is placed in the first current source that claims
-   * it, or in a group of its own when no current source does.
+   * `rule`, each track is placed in the first current rule that claims
+   * it, or in a group of its own when no current rule does.
    */
   groupBy?: SyncDeviceGroupBy,
   /**
@@ -9982,7 +9968,7 @@ export type SyncDeviceOnLibraryChange = "nothing" | "sync";
 /**
  * How a run ended.
  */
-export type SyncDeviceOutcome = "complete" | "cut_off" | "failed_in_part" | "failed" | "stopped";
+export type SyncDeviceOutcome = "complete" | "cut_off" | "failed_in_part" | "failed" | "stopped" | "not_started";
 
 /**
  * The params of `devices.unmanaged` and `devices.plays`.
@@ -10061,8 +10047,8 @@ export type SyncDevicePlan = {
    */
   figuresSkippingRetags: SyncDeviceFigures,
   /**
-   * What all sources want together before any space cut and after
-   * `leave_out` exclusions, each album and track counted once.
+   * What all rules want together before any space cut and after `exclude`
+   * rules, each album and track counted once.
    */
   wanted: SyncDeviceAmount,
   /**
@@ -10086,18 +10072,9 @@ export type SyncDevicePlan = {
    */
   encodesCached: number,
   /**
-   * What it does for each source.
+   * What it does for each rule.
    */
-  bySource: Array<SyncDeviceBySource>,
-  /**
-   * What keeps it from starting by itself, each a word the client has
-   * text for.
-   */
-  needsYou: Array<SyncDeviceAttentionReason>,
-  /**
-   * The plays it would bring in, before a first sync.
-   */
-  firstPlays?: SyncDeviceFirstPlays,
+  byRule: Array<SyncDeviceByRule>,
 };
 
 /**
@@ -10187,11 +10164,15 @@ export type SyncDeviceProbe = {
    */
   clock?: SyncDeviceClock,
   /**
-   * Anything else to know, each a word the client has text for, such as
-   * `database_manual` or `sidecars_present`.
+   * Anything else to know.
    */
-  notes: Array<string>,
+  notes: Array<SyncDeviceProbeNote>,
 };
+
+/**
+ * An informational note a device or its hub reported during a probe.
+ */
+export type SyncDeviceProbeNote = "database_manual" | "sidecars_present";
 
 /**
  * What keeps a device that is there from being reached.
@@ -10206,7 +10187,7 @@ export type SyncDeviceProblem = {
 /**
  * Why a device that is there cannot be reached.
  */
-export type SyncDeviceProblemReason = "not_mounted" | "helper_not_installed" | "helper_needs_background_approval" | "helper_needs_full_disk_access" | "root_unbound";
+export type SyncDeviceProblemReason = "root_unbound";
 
 /**
  * What a folder is for, which sets what it starts with.
@@ -10254,9 +10235,9 @@ export type SyncDeviceResolution = {
 };
 
 /**
- * What a source does.
+ * What a rule does.
  */
-export type SyncDeviceRole = "rule" | "always" | "leave_out";
+export type SyncDeviceRole = "in_order" | "always" | "exclude";
 
 /**
  * How much room a device has.
@@ -10275,6 +10256,10 @@ export type SyncDeviceRoom = {
    */
   reserveBytes: number,
   /**
+   * What its bytes are now.
+   */
+  now: SyncDeviceSpace,
+  /**
    * What they are after the plan.
    */
   after?: SyncDeviceSpace,
@@ -10286,24 +10271,88 @@ export type SyncDeviceRoom = {
    * Whether it was measured now.
    */
   basis: SyncDeviceBasis,
-  /**
-   * In files Ritornel wrote.
-   */
-  managedBytes: number,
-  /**
-   * In anything else.
-   */
-  unmanagedBytes: number,
-  /**
-   * Free.
-   */
-  freeBytes: number,
 };
 
 /**
  * One row of `devices.actions`.
  */
 export type SyncDeviceRow = { "row": "group" } & SyncDeviceGroupRow | { "row": "track" } & SyncDeviceTrackRow;
+
+/**
+ * One rule, with what it comes to.
+ */
+export type SyncDeviceRule = {
+  /**
+   * What of it does not fit.
+   */
+  cut: SyncDeviceAmount,
+  /**
+   * The rule. A new one's is made by the client.
+   */
+  ruleId: string,
+  /**
+   * What it does.
+   */
+  role: SyncDeviceRole,
+  /**
+   * What its query is over: albums or songs.
+   */
+  list: ListKind,
+  /**
+   * What it names, in order: a query as `list.open` takes one.
+   */
+  query: Query,
+  /**
+   * What it is cut by.
+   */
+  unit: SyncDeviceUnit,
+  /**
+   * How many rows of the query it takes, from the first.
+   */
+  limit?: number,
+  /**
+   * Albums.
+   */
+  albums: number,
+  /**
+   * Tracks.
+   */
+  tracks: number,
+  /**
+   * Bytes, in the device's format.
+   */
+  bytes: number,
+};
+
+/**
+ * One rule of what a device holds, as it is set.
+ */
+export type SyncDeviceRuleSpec = {
+  /**
+   * The rule. A new one's is made by the client.
+   */
+  ruleId: string,
+  /**
+   * What it does.
+   */
+  role: SyncDeviceRole,
+  /**
+   * What its query is over: albums or songs.
+   */
+  list: ListKind,
+  /**
+   * What it names, in order: a query as `list.open` takes one.
+   */
+  query: Query,
+  /**
+   * What it is cut by.
+   */
+  unit: SyncDeviceUnit,
+  /**
+   * How many rows of the query it takes, from the first.
+   */
+  limit?: number,
+};
 
 /**
  * A run of a device.
@@ -10329,6 +10378,10 @@ export type SyncDeviceRun = {
    * How it ended.
    */
   outcome?: SyncDeviceOutcome,
+  /**
+   * Why it failed, was cut off, or did not start, where known.
+   */
+  error?: SyncDeviceRunError,
   /**
    * How many actions are done.
    */
@@ -10363,6 +10416,25 @@ export type SyncDeviceRun = {
    */
   working: Array<SyncDeviceTrackRow>,
 };
+
+/**
+ * Why a run failed, was cut off, or did not start, with optional detail.
+ */
+export type SyncDeviceRunError = {
+  /**
+   * Machine-readable reason.
+   */
+  code: SyncDeviceRunErrorCode,
+  /**
+   * Extra context, shown only to sessions holding `folders:manage`.
+   */
+  detail?: string,
+};
+
+/**
+ * Why a run failed, was cut off, or did not start.
+ */
+export type SyncDeviceRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorised" | "write_failed" | "engine";
 
 /**
  * Whether a run goes on.
@@ -10434,82 +10506,6 @@ export type SyncDeviceSettings = {
 export type SyncDeviceSetup = "new" | "ignored" | "ready";
 
 /**
- * One source, with what it comes to.
- */
-export type SyncDeviceSource = {
-  /**
-   * What of it does not fit.
-   */
-  cut: SyncDeviceAmount,
-  /**
-   * The source. A new one's is made by the client.
-   */
-  sourceId: string,
-  /**
-   * What it does.
-   */
-  role: SyncDeviceRole,
-  /**
-   * What its query is over: albums or songs.
-   */
-  list: ListKind,
-  /**
-   * What it names, in order: a query as `list.open` takes one.
-   */
-  query: Query,
-  /**
-   * What it is cut by.
-   */
-  unit: SyncDeviceUnit,
-  /**
-   * How many rows of the query it takes, from the first.
-   */
-  limit?: number,
-  /**
-   * Albums.
-   */
-  albums: number,
-  /**
-   * Tracks.
-   */
-  tracks: number,
-  /**
-   * Bytes, in the device's format.
-   */
-  bytes: number,
-};
-
-/**
- * One source of what a device holds, as it is set.
- */
-export type SyncDeviceSourceSpec = {
-  /**
-   * The source. A new one's is made by the client.
-   */
-  sourceId: string,
-  /**
-   * What it does.
-   */
-  role: SyncDeviceRole,
-  /**
-   * What its query is over: albums or songs.
-   */
-  list: ListKind,
-  /**
-   * What it names, in order: a query as `list.open` takes one.
-   */
-  query: Query,
-  /**
-   * What it is cut by.
-   */
-  unit: SyncDeviceUnit,
-  /**
-   * How many rows of the query it takes, from the first.
-   */
-  limit?: number,
-};
-
-/**
  * What a device's bytes are, at one moment.
  */
 export type SyncDeviceSpace = {
@@ -10531,6 +10527,26 @@ export type SyncDeviceSpace = {
  * How fast a device's connection is.
  */
 export type SyncDeviceSpeed = "full" | "high" | "super";
+
+/**
+ * What starting `devices.sync` allows and requires right now.
+ */
+export type SyncDeviceStart = {
+  /**
+   * Whether `devices.sync` may be called for the current plan now.
+   */
+  canSync: boolean,
+  /**
+   * Whether `devices.sync` requires `beginAgain: true` (a new device, or
+   * one whose marker is missing, foreign, or ahead of the library).
+   */
+  requiresBeginAgain: boolean,
+  /**
+   * Whether `devices.sync` requires `acceptCut: true` because what is
+   * wanted does not fit and `whenFull` is `ask`.
+   */
+  requiresAcceptCut: boolean,
+};
 
 /**
  * The result of `devices.sync`: the receipt, the run and its job.
@@ -10576,7 +10592,7 @@ export type SyncDeviceStep = {
 /**
  * One step of a run.
  */
-export type SyncDeviceStepName = "read" | "plan" | "adopt" | "copy" | "finish";
+export type SyncDeviceStepName = "read" | "plan" | "begin_again" | "copy" | "finish";
 
 /**
  * Where a step of a run is.
@@ -10601,13 +10617,14 @@ export type SyncDeviceSyncParams = {
    */
   planRevision: number,
   /**
-   * That a new epoch of the device's storage begins, in which everything
-   * on it now is a file Ritornel did not write. Required for a device
-   * that is new, for one whose marker is gone or names another root, and
-   * for one whose record the library is behind (`record_behind`), which
-   * keeps its settings and sources. Refused as `invalid` for any other.
+   * Begins a fresh epoch of the device's storage, treating every file
+   * already on the device as unmanaged (existing files at matching paths
+   * will block until moved or removed). Required for a device that is new,
+   * for one whose marker is gone or names another root, and for one whose
+   * record the library is behind (`record_behind`), which keeps its
+   * settings and rules. Refused as `invalid` for any other.
    */
-  adopt?: boolean,
+  beginAgain?: boolean,
   /**
    * That a plan that does not fit is cut. Required for one, where the
    * device asks.
@@ -10640,9 +10657,9 @@ export type SyncDeviceTrackRow = {
    */
   reason: SyncDeviceActionReason,
   /**
-   * The source that wants it.
+   * The rule that wants it.
    */
-  sourceId?: string,
+  ruleId?: string,
   /**
    * The title.
    */
@@ -10690,7 +10707,7 @@ export type SyncDeviceTrackRow = {
 };
 
 /**
- * What a source is cut by when not all of it fits.
+ * What a rule is cut by when not all of it fits.
  */
 export type SyncDeviceUnit = "albums" | "tracks";
 
@@ -10728,6 +10745,30 @@ export type SyncDeviceUnmanagedFile = {
    * When it was last changed, as the device says.
    */
   modifiedMs?: number,
+};
+
+/**
+ * The result of a command that changes a device: the receipt, and the
+ * device as it then is.
+ */
+export type SyncDeviceUpdated = {
+  /**
+   * The device.
+   */
+  device: SyncDevice,
+  /**
+   * The command's ID: the idempotency key it was sent with.
+   */
+  commandId: string,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  revision?: number,
 };
 
 /**

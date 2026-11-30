@@ -37,6 +37,10 @@ pub(crate) const SERVER_ALLOWLIST: &[&str] = &[
     "transcode_size_hint",
     "sync_plan",
     "sync_plan_action",
+    "sync_target_cache",
+    "sync_choice",
+    "sync_eject",
+    "sync_eject_open",
     "sync_root",
 ];
 
@@ -126,7 +130,7 @@ pub(crate) const LIBRARY_ALLOWLIST: &[&str] = &[
     "sync_target",
     "sync_target_identity",
     "sync_target_epoch",
-    "sync_source",
+    "sync_rule",
     "sync_object",
     "sync_unmanaged",
     "sync_run",
@@ -337,7 +341,7 @@ fn library_table_layer(name: &str) -> TableLayer {
         | "track_appearance"
         | "picture_folder"
         | "sync_target"
-        | "sync_source" => TableLayer::Decision,
+        | "sync_rule" => TableLayer::Decision,
         "schema_migration"
         | "server"
         | "library_meta"
@@ -365,7 +369,8 @@ fn server_table_layer(name: &str) -> TableLayer {
         | "transcode_pin"
         | "transcode_size_hint"
         | "sync_plan"
-        | "sync_plan_action" => TableLayer::Rebuildable,
+        | "sync_plan_action"
+        | "sync_target_cache" => TableLayer::Rebuildable,
         _ => TableLayer::Bookkeeping,
     }
 }

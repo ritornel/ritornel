@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::transcode::Target;
+use crate::transcode::{Mp3, Target, Vbr};
 use crate::{Format, Id, Job, ListKind, Query, Receipt};
 
 /// The most rows one `devices.actions`, `devices.music`, `devices.plays` or
@@ -99,14 +99,6 @@ pub enum SyncDeviceSpeed {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SyncDeviceProblemReason {
-    /// Its volume is not mounted.
-    NotMounted,
-    /// Mounting it needs a helper that is not installed.
-    HelperNotInstalled,
-    /// The helper waits to be allowed to run in the background.
-    HelperNeedsBackgroundApproval,
-    /// The helper waits for full disk access.
-    HelperNeedsFullDiskAccess,
     /// A folder whose place on its server is not known: `devices.addFolder`
     /// is given it again.
     RootUnbound,
@@ -185,14 +177,61 @@ pub enum SyncDeviceAttentionLevel {
     Failed,
 }
 
-/// One reason a device asks for attention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Why a device asks for attention, or why a plan is not ready yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDeviceAttentionCode {
+    /// What is wanted does not fit, and the device asks before cutting.
+    DoesNotFit,
+    /// One or more conflicts wait for a choice.
+    Conflict,
+    /// More managed files would change than an unattended sync carries out.
+    ManyChanges,
+    /// Existing unmanaged files on the device are blocking wanted tracks at
+    /// matching paths.
+    PathsBlocked,
+    /// The library's record is behind the device's marker.
+    RecordBehind,
+    /// The device's marker is gone or names another storage epoch.
+    StorageChanged,
+    /// The storage carries another device's marker.
+    AnotherDevices,
+    /// The device is attached with work waiting and `onConnect` is `ask`.
+    AskToSync,
+    /// The device has been away past `remindAfterDays`.
+    Connect,
+    /// A folder target's path is not bound on this server.
+    RootUnbound,
+    /// The library's ReplayGain tags are still being read; needs nothing from
+    /// the user (`level: "none"`).
+    ReplayGainUnread,
+    /// The device's play log is too large to read safely.
+    LogTooLong,
+    /// The last sync run failed.
+    SyncFailed,
+    /// Some files failed in the last sync run.
+    SyncFailedInPart,
+    /// The last sync run was cut off before finishing.
+    SyncCutOff,
+    /// Reading the device failed.
+    ReadFailed,
+    /// A rule's query is invalid or unsupported.
+    BadRule,
+    /// Play logging is turned off on the device while `readPlays` is enabled.
+    LoggingOff,
+}
+
+/// One reason a device asks for attention (or explains why it is waiting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceAttentionReason {
-    /// A word the client has text for, such as `record_behind` or
-    /// `logging_off`.
-    pub reason: String,
+    /// Why.
+    pub reason: SyncDeviceAttentionCode,
+    /// How much this reason matters on its own (`none` for informational wait
+    /// states such as `replay_gain_unread`).
+    pub level: SyncDeviceAttentionLevel,
     /// When it began, where that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -204,7 +243,7 @@ pub struct SyncDeviceAttentionReason {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceAttention {
-    /// How much it matters.
+    /// How much it matters (the worst `level` across `reasons`, or `none`).
     pub level: SyncDeviceAttentionLevel,
     /// Why.
     pub reasons: Vec<SyncDeviceAttentionReason>,
@@ -225,6 +264,10 @@ pub enum SyncDeviceOutcome {
     Failed,
     /// A person stopped it.
     Stopped,
+    /// Preflight refused to start (for example `plan_stale`, `begin_again`,
+    /// `does_not_fit`, or `log_too_long`); nothing was written and `lastSync`
+    /// is not replaced.
+    NotStarted,
 }
 
 /// The last run of a device.
@@ -232,8 +275,8 @@ pub enum SyncDeviceOutcome {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceLastSync {
-    /// When it ended.
-    pub at: i64,
+    /// When it ended, in Unix milliseconds.
+    pub at_ms: i64,
     /// How.
     pub outcome: SyncDeviceOutcome,
     /// How many actions are done.
@@ -344,8 +387,6 @@ pub struct SyncDeviceFacts {
     pub path: Option<String>,
     /// The folder Ritornel writes in, under the storage root.
     pub music_root: String,
-    /// How its files are laid out.
-    pub layout: String,
 }
 
 /// What a device can do.
@@ -401,6 +442,19 @@ pub struct SyncDeviceClock {
     pub skew_ms: Option<i64>,
 }
 
+/// An informational note a device or its hub reported during a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDeviceProbeNote {
+    /// The player's tag database updates manually, so newly synced files need a
+    /// database refresh on the device.
+    DatabaseManual,
+    /// OS sidecar files (such as AppleDouble `._*`) are present in the music
+    /// folder.
+    SidecarsPresent,
+}
+
 /// What a device said of itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -414,9 +468,8 @@ pub struct SyncDeviceProbe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub clock: Option<SyncDeviceClock>,
-    /// Anything else to know, each a word the client has text for, such as
-    /// `database_manual` or `sidecars_present`.
-    pub notes: Vec<String>,
+    /// Anything else to know.
+    pub notes: Vec<SyncDeviceProbeNote>,
 }
 
 /// Whether what is said was measured now.
@@ -456,8 +509,7 @@ pub struct SyncDeviceRoom {
     pub limit_bytes: Option<u64>,
     /// What is kept free.
     pub reserve_bytes: u64,
-    /// What its bytes are.
-    #[serde(flatten)]
+    /// What its bytes are now.
     pub now: SyncDeviceSpace,
     /// What they are after the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,20 +523,6 @@ pub struct SyncDeviceRoom {
     pub basis: SyncDeviceBasis,
 }
 
-/// What is done with a lossless master.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(tag = "as", rename_all = "snake_case")]
-pub enum SyncDeviceLossless {
-    /// Sent as it is.
-    AsIs,
-    /// Encoded, at these settings.
-    Encode {
-        /// The encoder's settings.
-        target: Target,
-    },
-}
-
 /// What is done with a lossless master above 16 bits or 44.1 kHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -496,27 +534,63 @@ pub enum SyncDeviceHiRes {
     Cd,
 }
 
-/// What is done with a lossy master.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum SyncDeviceLossy {
-    /// Sent as it is. Lossy audio is never encoded again.
-    AsIs,
-}
-
-/// A device's format: one policy, by the kind of master.
+/// Lossy output codec and its encoder options for a synced device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct SyncDeviceFormat {
-    /// What is done with a lossless master.
-    pub lossless: SyncDeviceLossless,
-    /// What is done with a lossless master of more than a CD's bits or
-    /// rate, where lossless ones are sent as they are.
-    pub hi_res: SyncDeviceHiRes,
-    /// What is done with a lossy master.
-    pub lossy: SyncDeviceLossy,
+#[serde(tag = "codec", rename_all = "snake_case")]
+pub enum SyncDeviceLossyTarget {
+    /// MP3, via LAME.
+    Mp3 {
+        /// Quality preset or constant bitrate.
+        mode: Mp3,
+    },
+    /// Opus, via opusenc.
+    Opus {
+        /// Target bitrate in kbps.
+        #[serde(rename = "bitrateKbps")]
+        bitrate_kbps: u16,
+        /// Encoder effort from 0 to 10.
+        complexity: u8,
+        /// Bitrate control mode.
+        vbr: Vbr,
+    },
+}
+
+impl SyncDeviceLossyTarget {
+    /// As a transcode [`Target`].
+    pub const fn into_target(self) -> Target {
+        match self {
+            Self::Mp3 { mode } => Target::Mp3 { mode },
+            Self::Opus {
+                bitrate_kbps,
+                complexity,
+                vbr,
+            } => Target::Opus {
+                bitrate_kbps,
+                complexity,
+                vbr,
+            },
+        }
+    }
+}
+
+/// What is done with a lossless master. Lossy masters are always sent as they
+/// are and never encoded again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SyncDeviceFormat {
+    /// Lossless audio (FLAC; other lossless masters are encoded to FLAC).
+    Lossless {
+        /// What is done with a lossless master above 16 bits or 44.1 kHz.
+        #[serde(rename = "hiRes")]
+        hi_res: SyncDeviceHiRes,
+    },
+    /// Encoded to a lossy format at these settings.
+    Encode {
+        /// The encoder's settings.
+        target: SyncDeviceLossyTarget,
+    },
 }
 
 /// What a folder is for, which sets what it starts with.
@@ -623,20 +697,20 @@ pub struct SyncDeviceSettings {
     pub remind_after_days: Option<u32>,
 }
 
-/// What a source does.
+/// What a rule does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SyncDeviceRole {
     /// What it names is wanted, in its turn.
-    Rule,
-    /// What it names is wanted before any rule.
+    InOrder,
+    /// What it names is wanted before any `in_order` rule.
     Always,
     /// What it names is never wanted.
-    LeaveOut,
+    Exclude,
 }
 
-/// What a source is cut by when not all of it fits.
+/// What a rule is cut by when not all of it fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -647,13 +721,13 @@ pub enum SyncDeviceUnit {
     Tracks,
 }
 
-/// One source of what a device holds, as it is set.
+/// One rule of what a device holds, as it is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct SyncDeviceSourceSpec {
-    /// The source. A new one's is made by the client.
-    pub source_id: Id,
+pub struct SyncDeviceRuleSpec {
+    /// The rule. A new one's is made by the client.
+    pub rule_id: Id,
     /// What it does.
     pub role: SyncDeviceRole,
     /// What its query is over: albums or songs.
@@ -681,14 +755,14 @@ pub struct SyncDeviceAmount {
     pub bytes: u64,
 }
 
-/// One source, with what it comes to.
+/// One rule, with what it comes to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct SyncDeviceSource {
-    /// The source as it is set.
+pub struct SyncDeviceRule {
+    /// The rule as it is set.
     #[serde(flatten)]
-    pub spec: SyncDeviceSourceSpec,
+    pub spec: SyncDeviceRuleSpec,
     /// What it comes to.
     #[serde(flatten)]
     pub amount: SyncDeviceAmount,
@@ -756,30 +830,17 @@ pub struct SyncDeviceCounts {
     pub blocked: SyncDeviceCount,
 }
 
-/// What a plan does for one source.
+/// What a plan does for one rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct SyncDeviceBySource {
-    /// The source.
-    pub source_id: Id,
+pub struct SyncDeviceByRule {
+    /// The rule.
+    pub rule_id: Id,
     /// What of it is copied.
     pub copy: SyncDeviceAmount,
     /// What of it does not fit.
     pub cut: SyncDeviceAmount,
-}
-
-/// The plays a first sync would bring in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct SyncDeviceFirstPlays {
-    /// How many its log holds.
-    pub read: u64,
-    /// How many matched a track.
-    pub matched: u64,
-    /// How many would be scrobbled.
-    pub to_scrobble: u64,
 }
 
 /// What the next sync would do.
@@ -796,8 +857,8 @@ pub struct SyncDevicePlan {
     pub figures: SyncDeviceFigures,
     /// Its figures with replaces for tags or a picture alone left out.
     pub figures_skipping_retags: SyncDeviceFigures,
-    /// What all sources want together before any space cut and after
-    /// `leave_out` exclusions, each album and track counted once.
+    /// What all rules want together before any space cut and after `exclude`
+    /// rules, each album and track counted once.
     pub wanted: SyncDeviceAmount,
     /// Whether all of it fits.
     pub fits: bool,
@@ -809,15 +870,23 @@ pub struct SyncDevicePlan {
     pub encodes_needed: u64,
     /// How many that are to be sent are encoded already.
     pub encodes_cached: u64,
-    /// What it does for each source.
-    pub by_source: Vec<SyncDeviceBySource>,
-    /// What keeps it from starting by itself, each a word the client has
-    /// text for.
-    pub needs_you: Vec<SyncDeviceAttentionReason>,
-    /// The plays it would bring in, before a first sync.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub first_plays: Option<SyncDeviceFirstPlays>,
+    /// What it does for each rule.
+    pub by_rule: Vec<SyncDeviceByRule>,
+}
+
+/// What starting `devices.sync` allows and requires right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceStart {
+    /// Whether `devices.sync` may be called for the current plan now.
+    pub can_sync: bool,
+    /// Whether `devices.sync` requires `beginAgain: true` (a new device, or
+    /// one whose marker is missing, foreign, or ahead of the library).
+    pub requires_begin_again: bool,
+    /// Whether `devices.sync` requires `acceptCut: true` because what is
+    /// wanted does not fit and `whenFull` is `ask`.
+    pub requires_accept_cut: bool,
 }
 
 /// One step of a run.
@@ -829,8 +898,8 @@ pub enum SyncDeviceStepName {
     Read,
     /// Work out what to do.
     Plan,
-    /// Make a device that is new Ritornel's.
-    Adopt,
+    /// Start a new storage epoch on the device.
+    BeginAgain,
     /// Remove, replace and add.
     Copy,
     /// Make sure of what was written.
@@ -874,6 +943,54 @@ pub enum SyncDeviceRunState {
     Ended,
 }
 
+/// Why a run failed, was cut off, or did not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDeviceRunErrorCode {
+    /// The device detached or the server stopped before the run ended.
+    CutOff,
+    /// The preview revision changed before the run froze.
+    PlanStale,
+    /// A play log on the device exceeded the size limit.
+    LogTooLong,
+    /// The storage state required or disagreed with `beginAgain`.
+    BeginAgain,
+    /// What is wanted does not fit and `acceptCut` was not set.
+    DoesNotFit,
+    /// A sync rule query is invalid.
+    BadRule,
+    /// Volume levels are still being scanned for tracks in the plan.
+    ReplayGainUnread,
+    /// The device has no inventory yet.
+    NeverRead,
+    /// The device was forgotten before the run began.
+    Forgotten,
+    /// Reading the device failed.
+    ReadFailed,
+    /// The device transport or driver returned an error.
+    Device,
+    /// The device session rejected the write authority.
+    NotAuthorised,
+    /// Repeated write failures stopped the run.
+    WriteFailed,
+    /// An internal library or storage error stopped the run.
+    Engine,
+}
+
+/// Why a run failed, was cut off, or did not start, with optional detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceRunError {
+    /// Machine-readable reason.
+    pub code: SyncDeviceRunErrorCode,
+    /// Extra context, shown only to sessions holding `folders:manage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+}
+
 /// A run of a device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -891,6 +1008,10 @@ pub struct SyncDeviceRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub outcome: Option<SyncDeviceOutcome>,
+    /// Why it failed, was cut off, or did not start, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub error: Option<SyncDeviceRunError>,
     /// How many actions are done.
     pub actions_done: u64,
     /// How many actions there are (`actionsDone + actionsFailed` may be less
@@ -1006,7 +1127,12 @@ pub struct SyncDeviceDetail {
     /// Its settings.
     pub settings: SyncDeviceSettings,
     /// What it holds, in order.
-    pub sources: Vec<SyncDeviceSource>,
+    pub rules: Vec<SyncDeviceRule>,
+    /// Moves whenever `rules` changes; pass as `expectedRulesRevision` on
+    /// `devices.set` when editing the rule list.
+    pub rules_revision: u64,
+    /// What starting `devices.sync` allows and requires right now.
+    pub start: SyncDeviceStart,
     /// What the next sync would do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1034,7 +1160,7 @@ pub struct SyncDeviceEncoder {
     pub version: String,
 }
 
-/// One format on offer, and what the device's sources come to in it.
+/// One format on offer, and what the device's rules come to in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -1045,7 +1171,7 @@ pub struct SyncDeviceFormatOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub encoder: Option<SyncDeviceEncoder>,
-    /// What the sources come to in it.
+    /// What the rules come to in it.
     pub estimated_bytes: u64,
     /// Whether they fit.
     pub fits: bool,
@@ -1090,8 +1216,8 @@ pub enum SyncDeviceActionKind {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SyncDeviceActionReason {
-    /// A source wants it.
-    Source,
+    /// A rule wants it.
+    Rule,
     /// Its tags changed.
     Tags,
     /// Its picture changed.
@@ -1100,7 +1226,7 @@ pub enum SyncDeviceActionReason {
     Audio,
     /// The device's format changed.
     Format,
-    /// No source wants it.
+    /// No rule wants it.
     NotWanted,
     /// The file on the device is not the one Ritornel wrote.
     ChangedOnDevice,
@@ -1109,7 +1235,7 @@ pub enum SyncDeviceActionReason {
     /// A file Ritornel did not write is in its place.
     PathTaken,
     /// No copy of it is there to send.
-    NoSource,
+    NoMaster,
     /// No copy of it is in a format the device plays.
     NoFormat,
     /// Its master cannot be reached now.
@@ -1152,13 +1278,56 @@ pub enum SyncDeviceActionState {
     Skipped,
 }
 
+/// Why an action failed or was skipped during a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDeviceActionErrorCode {
+    /// A conflict had no choice made.
+    Undecided,
+    /// The action was blocked in the plan.
+    Blocked,
+    /// The run skipped tag- and cover-only retags.
+    SkipRetags,
+    /// The device ran out of free space.
+    NoSpace,
+    /// An unmanaged file already exists at the target path.
+    PathTaken,
+    /// The file on the device changed before it could be replaced or removed.
+    ChangedOnDevice,
+    /// The library no longer has a master for the track.
+    MasterGone,
+    /// The track's master file could not be reached.
+    MasterUnavailable,
+    /// The hub lacks the required encoder.
+    NoEncoder,
+    /// The track's cover image could not be read.
+    CoverUnavailable,
+    /// Preparing (encoding or packaging) the file failed.
+    PrepareFailed,
+    /// Writing or deleting on the device failed.
+    WriteFailed,
+    /// The written file's digest did not match what was expected.
+    DigestMismatch,
+    /// The run was stopped by a person.
+    Stopped,
+    /// The run was cut off when the device or server went away.
+    CutOff,
+    /// The device session rejected the write authority.
+    NotAuthorised,
+    /// The action referenced no track or file recipe.
+    NoTrack,
+    /// The storage epoch ended before an in-doubt action could be settled.
+    EpochEnded,
+}
+
 /// How an action failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceActionError {
-    /// A word the client has text for.
-    pub code: String,
+    /// Why.
+    pub code: SyncDeviceActionErrorCode,
     /// What the server said. It names no path on a server, unless the
     /// session holds `folders:manage`.
     pub detail: String,
@@ -1230,10 +1399,10 @@ pub struct SyncDeviceTrackRow {
     pub kind: SyncDeviceActionKind,
     /// Why.
     pub reason: SyncDeviceActionReason,
-    /// The source that wants it.
+    /// The rule that wants it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub source_id: Option<Id>,
+    pub rule_id: Option<Id>,
     /// The title.
     pub title: Option<String>,
     /// The artist.
@@ -1333,8 +1502,8 @@ pub enum SyncDeviceGroupBy {
     Artist,
     /// Nothing: each row is a track.
     Track,
-    /// The source.
-    Source,
+    /// The rule.
+    Rule,
 }
 
 /// The params of `devices.actions`. Exactly one of `planRevision` and
@@ -1373,10 +1542,10 @@ pub struct SyncDeviceActionsParams {
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub exclude_done: bool,
-    /// Only actions for this source.
+    /// Only actions for this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub source_id: Option<Id>,
+    pub rule_id: Option<Id>,
     /// What they are grouped by. Left out, each row is a track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1530,8 +1699,8 @@ pub struct SyncDeviceMusicParams {
     /// The device.
     pub device_id: Id,
     /// What the rows are grouped by. Left out, each row is a track. With
-    /// `source`, each track is placed in the first current source that claims
-    /// it, or in a group of its own when no current source does.
+    /// `rule`, each track is placed in the first current rule that claims
+    /// it, or in a group of its own when no current rule does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub group_by: Option<SyncDeviceGroupBy>,
@@ -1680,7 +1849,13 @@ pub struct SetSyncDeviceParams {
     /// What it holds: the whole list, in order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub sources: Option<Vec<SyncDeviceSourceSpec>>,
+    pub rules: Option<Vec<SyncDeviceRuleSpec>>,
+    /// Optimistic concurrency guard for `rules`: if given and `rules` is also
+    /// given, the server refuses with `conflict` (`details.currentRevision`)
+    /// when the device's `rulesRevision` moved since the client read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub expected_rules_revision: Option<u64>,
     /// Its format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1761,7 +1936,7 @@ pub struct AddSyncFolderParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
-pub struct SyncDeviceChanged {
+pub struct SyncDeviceUpdated {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
@@ -1817,14 +1992,15 @@ pub struct SyncDeviceSyncParams {
     /// The plan that was shown. A run that comes to another ends as
     /// `plan_stale`.
     pub plan_revision: u64,
-    /// That a new epoch of the device's storage begins, in which everything
-    /// on it now is a file Ritornel did not write. Required for a device
-    /// that is new, for one whose marker is gone or names another root, and
-    /// for one whose record the library is behind (`record_behind`), which
-    /// keeps its settings and sources. Refused as `invalid` for any other.
+    /// Begins a fresh epoch of the device's storage, treating every file
+    /// already on the device as unmanaged (existing files at matching paths
+    /// will block until moved or removed). Required for a device that is new,
+    /// for one whose marker is gone or names another root, and for one whose
+    /// record the library is behind (`record_behind`), which keeps its
+    /// settings and rules. Refused as `invalid` for any other.
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
-    pub adopt: bool,
+    pub begin_again: bool,
     /// That a plan that does not fit is cut. Required for one, where the
     /// device asks.
     #[serde(default)]
@@ -1951,7 +2127,7 @@ mod tests {
             "idempotencyKey": key, "deviceId": key, "planRevision": 3,
         }))
         .unwrap();
-        assert!(!sync.adopt && !sync.accept_cut && !sync.skip_retags);
+        assert!(!sync.begin_again && !sync.accept_cut && !sync.skip_retags);
         let all: ResolveSyncDeviceParams = serde_json::from_value(json!({
             "idempotencyKey": key, "deviceId": key, "planRevision": 3, "all": "skip",
         }))
@@ -1964,18 +2140,26 @@ mod tests {
 
     #[test]
     fn a_format_is_encoder_settings_and_never_a_profiles_name() {
-        let format: SyncDeviceFormat = serde_json::from_value(json!({
-            "lossless": { "as": "encode", "target": { "codec": "mp3", "mode": "v0" } },
-            "hiRes": "as_is",
-            "lossy": "as_is",
+        let encoded: SyncDeviceFormat = serde_json::from_value(json!({
+            "kind": "encode",
+            "target": { "codec": "mp3", "mode": "v0" },
         }))
         .unwrap();
         assert_eq!(
-            format.lossless,
-            SyncDeviceLossless::Encode {
-                target: Target::Mp3 {
-                    mode: crate::transcode::Mp3::V0
-                }
+            encoded,
+            SyncDeviceFormat::Encode {
+                target: SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 }
+            }
+        );
+        let lossless: SyncDeviceFormat = serde_json::from_value(json!({
+            "kind": "lossless",
+            "hiRes": "cd",
+        }))
+        .unwrap();
+        assert_eq!(
+            lossless,
+            SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::Cd
             }
         );
         let delivery = SyncDeviceDelivery::NotSent {
@@ -1989,14 +2173,8 @@ mod tests {
 
     #[test]
     fn log_clock_and_clock_skew_round_trip() {
-        let format = SyncDeviceFormat {
-            lossless: SyncDeviceLossless::Encode {
-                target: Target::Mp3 {
-                    mode: crate::transcode::Mp3::V0,
-                },
-            },
-            hi_res: SyncDeviceHiRes::AsIs,
-            lossy: SyncDeviceLossy::AsIs,
+        let format = SyncDeviceFormat::Encode {
+            target: SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 },
         };
         let mut settings = SyncDeviceSettings {
             format,
@@ -2072,7 +2250,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&attached).unwrap(), attached_wire);
 
         let last_wire = json!({
-            "at": 1_700_000_000_000_i64,
+            "atMs": 1_700_000_000_000_i64,
             "outcome": "failed_in_part",
             "actionsDone": 10,
             "actionsTotal": 12,
@@ -2084,6 +2262,31 @@ mod tests {
         assert_eq!(last.actions_failed, 2);
         assert_eq!(last.bytes_total, 60_000_000);
         assert_eq!(serde_json::to_value(last).unwrap(), last_wire);
+
+        let room = SyncDeviceRoom {
+            capacity_bytes: 1_000,
+            limit_bytes: None,
+            reserve_bytes: 100,
+            now: SyncDeviceSpace {
+                managed_bytes: 200,
+                unmanaged_bytes: 50,
+                free_bytes: 750,
+            },
+            after: Some(SyncDeviceSpace {
+                managed_bytes: 400,
+                unmanaged_bytes: 50,
+                free_bytes: 550,
+            }),
+            over_bytes: None,
+            basis: SyncDeviceBasis::Live,
+        };
+        let room_wire = serde_json::to_value(room).unwrap();
+        assert_eq!(room_wire["now"]["managedBytes"], json!(200));
+        assert_eq!(room_wire["after"]["freeBytes"], json!(550));
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceRoom>(room_wire).unwrap(),
+            room
+        );
 
         let actions_default: SyncDeviceActionsParams = serde_json::from_value(json!({
             "deviceId": key,
@@ -2136,7 +2339,7 @@ mod tests {
                     bytes: 120_000_000,
                     pending: Some(SyncDevicePendingChange {
                         kind: Some(SyncDeviceActionKind::Add),
-                        reason: Some(SyncDeviceActionReason::Source),
+                        reason: Some(SyncDeviceActionReason::Rule),
                         tracks: 2,
                     }),
                 }),
@@ -2159,6 +2362,7 @@ mod tests {
         assert_eq!(page_wire["deviceRevision"], json!(7));
         assert_eq!(page_wire["rows"][0]["row"], json!("group"));
         assert_eq!(page_wire["rows"][0]["pending"]["kind"], json!("add"));
+        assert_eq!(page_wire["rows"][0]["pending"]["reason"], json!("rule"));
         assert_eq!(page_wire["rows"][1]["row"], json!("track"));
         assert!(page_wire["rows"][1].get("pending").is_none());
         assert_eq!(
@@ -2194,8 +2398,12 @@ mod tests {
             },
             activity: SyncDeviceActivity::Idle,
             attention: SyncDeviceAttention {
-                level: SyncDeviceAttentionLevel::None,
-                reasons: Vec::new(),
+                level: SyncDeviceAttentionLevel::NeedsYou,
+                reasons: vec![SyncDeviceAttentionReason {
+                    reason: SyncDeviceAttentionCode::PathsBlocked,
+                    level: SyncDeviceAttentionLevel::NeedsYou,
+                    since_ms: None,
+                }],
             },
             to_copy_bytes: Some(0),
             counts: Some(counts),
@@ -2206,6 +2414,10 @@ mod tests {
         let device_wire = serde_json::to_value(&device).unwrap();
         assert_eq!(device_wire["toCopyBytes"], json!(0));
         assert_eq!(device_wire["counts"]["remove"]["tracks"], json!(3));
+        assert_eq!(
+            device_wire["attention"]["reasons"][0],
+            json!({ "reason": "paths_blocked", "level": "needs_you" })
+        );
         assert_eq!(
             serde_json::from_value::<SyncDevice>(device_wire).unwrap(),
             device

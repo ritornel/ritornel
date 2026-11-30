@@ -786,13 +786,13 @@ methods! {
     NoParams => SyncDevicesList;
 
     /// `devices.get`: one device whole: what is known of it, its room, its
-    /// settings and sources, what the next sync would do, and the run under
+    /// settings and rules, what the next sync would do, and the run under
     /// way or the last.
     DevicesGet: "devices.get", Query, needs: [LibraryRead],
     SyncDeviceParams => SyncDeviceDetail;
 
     /// `devices.formats`: each format the hub can make and the device
-    /// plays, with what the device's sources come to in it.
+    /// plays, with what the device's rules come to in it.
     DevicesFormats: "devices.formats", Query, needs: [LibraryRead],
     SyncDeviceParams => SyncDeviceFormats;
 
@@ -818,28 +818,29 @@ methods! {
     DevicesPlays: "devices.plays", Query, needs: [LibraryRead],
     SyncDevicePageParams => SyncDevicePlays;
 
-    /// `devices.set`: a device's name, picture, sources, format and every
+    /// `devices.set`: a device's name, picture, rules, format and every
     /// other setting. A device that is new takes them before it is set up.
     DevicesSet: "devices.set", Command, needs: [LibraryWrite],
-    SetSyncDeviceParams => SyncDeviceChanged;
+    SetSyncDeviceParams => SyncDeviceUpdated;
 
     /// `devices.addFolder`: makes a folder on the server called a device.
     /// It takes a path, so it needs `folders:manage`, and no satellite
     /// forwards it. A folder that is, holds or is inside one of the
     /// library's, the data directory or another device's is refused.
     DevicesAddFolder: "devices.addFolder", Command, needs: [LibraryWrite, FoldersManage],
-    AddSyncFolderParams => SyncDeviceChanged;
+    AddSyncFolderParams => SyncDeviceUpdated;
 
     /// `devices.resolve`: a choice on one conflict or on every one of a
     /// plan. A choice is on the file the person was shown, by its
     /// signature, and on no other.
     DevicesResolve: "devices.resolve", Command, needs: [LibraryWrite],
-    ResolveSyncDeviceParams => SyncDeviceChanged;
+    ResolveSyncDeviceParams => SyncDeviceUpdated;
 
     /// `devices.sync`: starts a run of the plan that was shown, as a job
-    /// that `jobs.cancel` stops. With `adopt` it sets up a device that is
-    /// new, or begins again with one whose record was lost. A second
-    /// run of a device is refused as `conflict` with the reason `busy`.
+    /// that `jobs.cancel` stops. With `beginAgain` it sets up a device that
+    /// is new, or begins a fresh epoch with one whose record was lost. A
+    /// second run of a device is refused as `conflict` with the reason
+    /// `busy`.
     DevicesSync: "devices.sync", Command, needs: [LibraryWrite],
     SyncDeviceSyncParams => SyncDeviceStarted;
 

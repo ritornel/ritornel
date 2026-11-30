@@ -49,6 +49,7 @@ CREATE TABLE sync_target (
   scrobble_plays     INTEGER NOT NULL CHECK (scrobble_plays IN (0, 1)),
   log_clock          TEXT CHECK (log_clock IN ('local', 'utc')),            -- NULL where the device keeps no play log
   remind_after_days  INTEGER CHECK (remind_after_days > 0),                 -- NULL: never
+  rules_revision     INTEGER NOT NULL DEFAULT 0 CHECK (rules_revision >= 0),-- moves whenever sync_rule rows for this target change
 
   -- As last seen.
   write_bps          INTEGER CHECK (write_bps > 0),                         -- the write speed last measured
@@ -67,7 +68,7 @@ CREATE TABLE sync_target (
   CHECK ((setup = 'forgotten') = (forgotten_at_ms IS NOT NULL))
 ) STRICT;
 
--- A log is read for one target at a time. A forgotten one keeps its endpoint, which a target found to be the same player may take.
+-- A log is read for one target at a time. A forgotten one keeps its endpoint.
 CREATE UNIQUE INDEX sync_target_endpoint ON sync_target (endpoint_id)
   WHERE endpoint_id IS NOT NULL AND setup <> 'forgotten';
 
@@ -99,25 +100,25 @@ CREATE UNIQUE INDEX sync_target_identity_root ON sync_target_identity (root_pid)
 
 -- [sync|durable] One lifetime of a target's storage. A marker that is gone or names another root ends it.
 CREATE TABLE sync_target_epoch (
-  id             INTEGER PRIMARY KEY,
-  target_id      INTEGER NOT NULL REFERENCES sync_target(id),
-  number         INTEGER NOT NULL CHECK (number > 0),
-  root_pid       BLOB NOT NULL UNIQUE CHECK (length(root_pid) = 16),   -- as the marker names it
-  started_at_ms  INTEGER NOT NULL,
-  ended_at_ms    INTEGER,
-  rev            INTEGER NOT NULL,
+  id              INTEGER PRIMARY KEY,
+  target_id       INTEGER NOT NULL REFERENCES sync_target(id),
+  number          INTEGER NOT NULL CHECK (number > 0),
+  root_pid        BLOB NOT NULL UNIQUE CHECK (length(root_pid) = 16),   -- as the marker names it
+  started_at_ms   INTEGER NOT NULL,
+  ended_at_ms     INTEGER,
+  rev             INTEGER NOT NULL,
   UNIQUE (target_id, number),
   UNIQUE (id, target_id)
 ) STRICT;
 
 CREATE UNIQUE INDEX sync_target_epoch_open ON sync_target_epoch (target_id) WHERE ended_at_ms IS NULL;
 
--- [sync|durable] One rule of what a target holds, always holds or leaves out, evaluated afresh for each plan.
-CREATE TABLE sync_source (
+-- [sync|durable] One rule of what a target holds, always holds or excludes, evaluated afresh for each plan.
+CREATE TABLE sync_rule (
   id          INTEGER PRIMARY KEY,
-  public_id   BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),     -- the contract's sourceId
+  public_id   BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),     -- the contract's ruleId
   target_id   INTEGER NOT NULL REFERENCES sync_target(id),
-  role        TEXT NOT NULL CHECK (role IN ('rule', 'always', 'leave_out')),
+  role        TEXT NOT NULL CHECK (role IN ('in_order', 'always', 'exclude')),
   position    INTEGER NOT NULL CHECK (position >= 0),
   query_json  TEXT NOT NULL CHECK (json_valid(query_json)),            -- a saved list query: its kind, its order, and its filter with the version it was written in
   unit        TEXT NOT NULL CHECK (unit IN ('albums', 'tracks')),
@@ -150,7 +151,7 @@ CREATE TABLE sync_object (
 ) STRICT;
 
 CREATE UNIQUE INDEX sync_object_live ON sync_object (epoch_id, object_key) WHERE ended_at_ms IS NULL;
-CREATE INDEX sync_object_held ON sync_object (target_id, object_key, written_at_ms);
+CREATE INDEX sync_object_epoch_held ON sync_object (epoch_id, object_key, written_at_ms, id);
 CREATE INDEX sync_object_appearance ON sync_object (appearance_id);
 
 CREATE TRIGGER sync_object_ends_once
@@ -204,7 +205,7 @@ CREATE TABLE sync_run (
   inventory_at_ms   INTEGER,
   plan_revision     INTEGER NOT NULL CHECK (plan_revision > 0),
   library_revision  INTEGER NOT NULL,
-  adopt             INTEGER NOT NULL CHECK (adopt IN (0, 1)),
+  begin_again       INTEGER NOT NULL CHECK (begin_again IN (0, 1)),
   accept_cut        INTEGER NOT NULL CHECK (accept_cut IN (0, 1)),
   skip_retags       INTEGER NOT NULL CHECK (skip_retags IN (0, 1)),
   expected_marker   TEXT CHECK (json_valid(expected_marker)),               -- written here before it is written to the device
@@ -215,15 +216,18 @@ CREATE TABLE sync_run (
   bytes_done        INTEGER NOT NULL DEFAULT 0 CHECK (bytes_done >= 0),
   plays_read        INTEGER NOT NULL DEFAULT 0 CHECK (plays_read >= 0),
   probe_json        TEXT CHECK (json_valid(probe_json)),                    -- as the device gave it
-  outcome           TEXT CHECK (outcome IN ('complete', 'cut_off', 'failed_in_part', 'failed', 'stopped')),
-  error             TEXT,
+  last_step         TEXT CHECK (last_step IS NULL OR last_step IN ('read', 'plan', 'begin_again', 'copy', 'finish')),
+  outcome           TEXT CHECK (outcome IN ('complete', 'cut_off', 'failed_in_part', 'failed', 'stopped', 'not_started')),
+  error_code        TEXT,
+  error_detail      TEXT,
   opened_at_ms      INTEGER NOT NULL,
   ended_at_ms       INTEGER,
   rev               INTEGER NOT NULL,
   FOREIGN KEY (epoch_id, target_id) REFERENCES sync_target_epoch (id, target_id),
   UNIQUE (id, target_id),
   CHECK ((outcome IS NULL) = (ended_at_ms IS NULL)),
-  CHECK ((inventory_pid IS NULL) = (inventory_at_ms IS NULL))
+  CHECK ((inventory_pid IS NULL) = (inventory_at_ms IS NULL)),
+  CHECK (error_detail IS NULL OR error_code IS NOT NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX sync_run_open ON sync_run (target_id) WHERE ended_at_ms IS NULL;
@@ -238,7 +242,7 @@ CREATE TABLE sync_action (
   ordinal               INTEGER NOT NULL CHECK (ordinal >= 0),
   kind                  TEXT NOT NULL CHECK (length(kind) > 0),
   reason                TEXT NOT NULL CHECK (length(reason) > 0),
-  source_pid            BLOB CHECK (length(source_pid) = 16),                  -- the sync_source that claimed it, which may since be gone
+  rule_pid              BLOB CHECK (length(rule_pid) = 16),                    -- the sync_rule that claimed it, which may since be gone
   appearance_id         INTEGER REFERENCES track_appearance(id),
   source_item_id        INTEGER,                                               -- the master its file is made from, and the revision of it
   source_revision_id    INTEGER,
@@ -298,7 +302,7 @@ CREATE TABLE device_log_read (
 
 CREATE INDEX device_log_read_log ON device_log_read (endpoint_id, log_name, generation);
 
--- [history|durable] The bytes a read added to a generation of a log, verbatim, up to its last whole line.
+-- [history|durable] The bytes a read added to a generation of a log, verbatim.
 CREATE TABLE device_log_segment (
   id           INTEGER PRIMARY KEY,
   read_id      INTEGER NOT NULL,

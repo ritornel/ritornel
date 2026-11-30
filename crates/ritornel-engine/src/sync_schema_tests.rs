@@ -30,7 +30,7 @@ fn library() -> Connection {
          VALUES (1, 1, 1, randomblob(16), 1, 8);
          INSERT INTO sync_run
            (id, public_id, target_id, command_id, job_pid, host_server_id, epoch_id, plan_revision,
-            library_revision, adopt, accept_cut, skip_retags, opened_at_ms, rev)
+            library_revision, begin_again, accept_cut, skip_retags, opened_at_ms, rev)
          VALUES (1, randomblob(16), 1, randomblob(16), randomblob(16), 1, 1, 1, 8, 1, 0, 0, 2, 8);
          INSERT INTO sync_object
            (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id, object_key,
@@ -64,14 +64,21 @@ fn a_target_has_one_open_epoch_and_one_open_run() {
     );
     let second = "INSERT INTO sync_run
            (public_id, target_id, command_id, job_pid, host_server_id, plan_revision,
-            library_revision, adopt, accept_cut, skip_retags, opened_at_ms, rev)
+            library_revision, begin_again, accept_cut, skip_retags, opened_at_ms, rev)
          VALUES (randomblob(16), 1, randomblob(16), randomblob(16), 1, 2, 8, 0, 0, 0, 6, 8)";
     refused(&db, second);
-    // An outcome and when it ended go together.
+    // An outcome and when it ended go together; last_step is closed.
     refused(&db, "UPDATE sync_run SET outcome = 'complete' WHERE id = 1");
-    db.execute_batch("UPDATE sync_run SET outcome = 'cut_off', ended_at_ms = 5 WHERE id = 1")
-        .unwrap();
+    refused(&db, "UPDATE sync_run SET last_step = 'bogus' WHERE id = 1");
+    db.execute_batch(
+        "UPDATE sync_run SET last_step = 'copy', outcome = 'cut_off', ended_at_ms = 5 WHERE id = 1",
+    )
+    .unwrap();
     db.execute_batch(second).unwrap();
+    db.execute_batch(
+        "UPDATE sync_run SET last_step = 'plan', outcome = 'not_started', ended_at_ms = 7 WHERE id = 2",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -93,7 +100,7 @@ fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_wri
                 expect_old_sampled, expect_new_bytes, expect_new_hash, expect_new_sampled,
                 appearance_id, source_item_id, source_revision_id, projection_key, bytes, state,
                 detail_json, issued_at_ms, rev)
-             VALUES (randomblob(16), 1, 1, 0, '{kind}', 'source', 'Music/new.mp3', {old}, {new},
+             VALUES (randomblob(16), 1, 1, 0, '{kind}', 'rule', 'Music/new.mp3', {old}, {new},
                      {made}, 9, '{state}', '{{}}', 4, 8)"
         )
     };
@@ -245,9 +252,8 @@ fn server() -> Connection {
     crate::migrate::run(&mut db, crate::migrate::SERVER, &FixedClock::at(0)).unwrap();
     db.execute_batch(
         "INSERT INTO sync_plan
-           (id, target_pid, plan_revision, inputs_hash, library_revision, basis, fits,
-            summary_json, made_at_ms)
-         VALUES (1, randomblob(16), 1, zeroblob(32), 8, 'live', 1, '{}', 1);",
+           (id, target_pid, inputs_hash, library_revision, basis, fits, summary_json, made_at_ms)
+         VALUES (1, randomblob(16), zeroblob(32), 8, 'live', 1, '{}', 1);",
     )
     .unwrap();
     db
@@ -286,7 +292,7 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
         &db,
         "INSERT INTO sync_plan_action
            (plan_id, action_pid, ordinal, kind, reason, bytes, exact, detail_json)
-         SELECT 1, randomblob(16), count(*), ?, 'source', 9, 1, '{}' FROM sync_plan_action",
+         SELECT 1, randomblob(16), count(*), ?, 'rule', 9, 1, '{}' FROM sync_plan_action",
         &ACTION_KINDS,
     );
 
@@ -295,7 +301,7 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
         &db,
         "INSERT INTO sync_action
            (public_id, run_id, target_id, ordinal, kind, reason, bytes, state, detail_json, rev)
-         SELECT randomblob(16), 1, 1, count(*), ?, 'source', 9, 'planned', '{}', 8
+         SELECT randomblob(16), 1, 1, count(*), ?, 'rule', 9, 'planned', '{}', 8
          FROM sync_action",
         &ACTION_KINDS,
     );
@@ -362,7 +368,7 @@ fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
             "INSERT INTO sync_action
                (public_id, run_id, target_id, ordinal, kind, reason, object_key, bytes, state,
                 detail_json, issued_at_ms, rev)
-             VALUES (randomblob(16), 1, 1, 0, 'later', 'source', {key}, 9, 'issued', '{{}}',
+             VALUES (randomblob(16), 1, 1, 0, 'later', 'rule', {key}, 9, 'issued', '{{}}',
                      {issued_at}, 8)"
         )
     };
@@ -466,7 +472,52 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
     db.execute_batch(&line(900, "playback.log", 1)).unwrap();
     refused(
         &db,
-        "UPDATE observation_device_log SET sync_object_id = NULL",
+        "UPDATE observation_device_log SET device_path = '/Music/b.mp3'",
     );
     refused(&db, "DELETE FROM observation_device_log");
+    // Run error_detail requires an error_code.
+    refused(
+        &db,
+        "UPDATE sync_run SET error_detail = 'orphan detail' WHERE id = 1",
+    );
+}
+
+#[test]
+fn server_sync_tables_enforce_choice_eject_and_cache_invariants() {
+    let db = server();
+    refused(
+        &db,
+        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
+         VALUES (X'01', '{}', '[]', 1)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
+         VALUES (zeroblob(16), 'not-json', '[]', 1)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_target_cache (target_pid, room_json, wanted_json, updated_at_ms)
+         VALUES (zeroblob(16), '{}', '[]', 1);
+         DELETE FROM sync_plan WHERE id = 1;
+         INSERT INTO sync_plan (target_pid, inputs_hash, library_revision, basis, fits, summary_json, made_at_ms)
+         VALUES (zeroblob(16), zeroblob(32), 8, 'live', 1, '{}', 2);",
+    )
+    .unwrap();
+    // AUTOINCREMENT id strictly increases past the deleted plan's id.
+    let next_id: i64 = db
+        .query_row("SELECT id FROM sync_plan", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(next_id, 2);
+    refused(
+        &db,
+        "INSERT INTO sync_choice (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
+         VALUES (randomblob(16), randomblob(16), 1, 'sig', 'bogus', 1)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_choice (target_pid, action_pid, sync_object_id, signature, choice, updated_at_ms)
+         VALUES (zeroblob(16), zeroblob(16), 1, 'sig', 'keep_library', 1);
+         INSERT INTO sync_eject (target_pid, ejected_at_ms) VALUES (zeroblob(16), 10);
+         INSERT INTO sync_eject_open (command_id, target_pid) VALUES (randomblob(16), zeroblob(16));",
+    )
+    .unwrap();
 }
