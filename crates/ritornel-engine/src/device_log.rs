@@ -8,15 +8,15 @@
 //! its generation and where it begins, so no line is counted twice however
 //! often it is read.
 //!
-//! A log has an endpoint of its own, which outlives the target it was read
-//! for. A player forgotten and set up again takes its old endpoint back when
-//! the evidence points one way.
+//! Starting a new storage epoch baselines the log's raw bytes with zero
+//! observations so pre-existing lines (including an unterminated trailing
+//! line) can never leak in as plays of files written afterward.
 
 use std::collections::{BTreeSet, HashSet};
 
 use ritornel_contract::{
-    SyncDeviceDelivery, SyncDeviceDeliveryCount, SyncDeviceFirstPlays, SyncDeviceNotSent,
-    SyncDevicePlay, SyncDevicePlayCounts,
+    SyncDeviceDelivery, SyncDeviceDeliveryCount, SyncDeviceNotSent, SyncDevicePlay,
+    SyncDevicePlayCounts,
 };
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, ZonePeriod};
@@ -59,8 +59,6 @@ pub struct DeviceLogIngested {
     pub possible_repeats: u64,
     /// Lines that are copies of one held before, and make no observation.
     pub copies: u64,
-    /// Whether the log took the endpoint of a player that was forgotten.
-    pub rebound: bool,
 }
 
 /// What is sent for a player's plays, and since when.
@@ -98,8 +96,8 @@ struct Target {
     listener: i64,
     /// Whether it is set up and its plays are read.
     read: bool,
-    /// Whether the plays read are scrobbled.
-    scrobbled: bool,
+    /// Whether it has been forgotten.
+    forgotten: bool,
     /// Which clock its play log is written in, if recorded on this target yet.
     log_clock: Option<derive::LogClock>,
 }
@@ -109,7 +107,8 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
         .query_row(
             "SELECT id, name, endpoint_id,
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
-                    setup = 'ready' AND read_plays = 1, scrobble_plays,
+                    setup = 'ready' AND read_plays = 1,
+                    setup = 'forgotten',
                     log_clock
              FROM sync_target WHERE public_id = ?1",
             [target.as_bytes()],
@@ -121,7 +120,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     endpoint: row.get(2)?,
                     listener: row.get(3)?,
                     read: row.get(4)?,
-                    scrobbled: row.get(5)?,
+                    forgotten: row.get(5)?,
                     log_clock: log_clock.as_deref().and_then(derive::LogClock::parse),
                 })
             },
@@ -130,23 +129,28 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
         .ok_or(Error::NotFound("no such device"))
 }
 
-/// The `log_clock` of the most recently forgotten target that held `endpoint`.
-fn forgotten_log_clock(
-    connection: &Connection,
-    endpoint: i64,
-) -> Result<Option<derive::LogClock>, Error> {
-    let text: Option<String> = connection
-        .query_row(
-            concat!(
-                "SELECT ",
-                crate::history_store::forgotten_log_clock_sql!("?1")
-            ),
-            [endpoint],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(text.as_deref().and_then(derive::LogClock::parse))
+/// Ensures `target` holds a `device_log` endpoint and a non-null `log_clock`.
+fn ensure_endpoint(write: &Write<'_>, target: &mut Target) -> Result<i64, Error> {
+    if let Some(endpoint) = target.endpoint {
+        return Ok(endpoint);
+    }
+    let connection = write.connection();
+    let effective = target.log_clock.unwrap_or(derive::LogClock::Local);
+    connection.execute(
+        "INSERT INTO history_endpoint (public_id, kind, name, rev)
+         VALUES (?1, 'device_log', ?2, ?3)",
+        (write.new_id()?.as_bytes(), &target.name, write.rev()),
+    )?;
+    let endpoint = connection.last_insert_rowid();
+    connection.execute(
+        "UPDATE sync_target
+         SET endpoint_id = ?2, log_clock = ?3, rev = ?4
+         WHERE id = ?1",
+        (target.row, endpoint, effective.as_str(), write.rev()),
+    )?;
+    target.endpoint = Some(endpoint);
+    target.log_clock = Some(effective);
+    Ok(endpoint)
 }
 
 /// The newest generation of a log at an endpoint, with the bytes held of it:
@@ -202,48 +206,6 @@ fn texts_before(
     Ok(texts)
 }
 
-/// The endpoint of a player that was forgotten, for a log read from the same
-/// volume that opens with what is held of it. `None` unless exactly one
-/// endpoint fits, held by no target that is still in use.
-fn forgotten_endpoint(
-    connection: &Connection,
-    target: i64,
-    log: &str,
-    whole: &[u8],
-) -> Result<Option<i64>, Error> {
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT other.endpoint_id
-         FROM sync_target_identity mine
-         JOIN sync_target_identity theirs
-           ON theirs.volume_serial = mine.volume_serial
-          AND theirs.volume_bytes = mine.volume_bytes
-          AND theirs.partition_id IS mine.partition_id
-         JOIN sync_target other ON other.id = theirs.target_id AND other.id <> mine.target_id
-         WHERE mine.target_id = ?1 AND other.endpoint_id IS NOT NULL
-         ORDER BY other.endpoint_id",
-    )?;
-    let endpoints: Vec<i64> = statement
-        .query_map([target], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut fits = Vec::new();
-    for endpoint in endpoints {
-        let (_, held) = held(connection, endpoint, log)?;
-        if !held.is_empty() && whole.starts_with(&held) {
-            fits.push(endpoint);
-        }
-    }
-    let [only] = fits.as_slice() else {
-        return Ok(None);
-    };
-    let in_use: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sync_target
-                        WHERE endpoint_id = ?1 AND setup <> 'forgotten')",
-        [only],
-        |row| row.get(0),
-    )?;
-    Ok((!in_use).then_some(*only))
-}
-
 /// One lifetime of a file at a path.
 #[derive(Debug, Clone, Copy)]
 struct Lifetime {
@@ -279,10 +241,22 @@ fn only_one<'a>(mut of: impl Iterator<Item = &'a Lifetime>) -> Option<Lifetime> 
     }
 }
 
+/// The target's current open storage epoch, if any.
+fn open_epoch_of(connection: &Connection, target: i64) -> Result<Option<i64>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT id FROM sync_target_epoch WHERE target_id = ?1 AND ended_at_ms IS NULL",
+        )?
+        .query_row([target], |row| row.get(0))
+        .optional()?)
+}
+
 /// What a read of a log is, where its lines are resolved.
 struct Reading<'a> {
     connection: &'a Connection,
-    endpoint: i64,
+    /// The target's open storage epoch whose `sync_object` lifetimes this read
+    /// may attribute against. `None` matches no lifetime.
+    epoch_id: Option<i64>,
     listener: i64,
     log_clock: derive::LogClock,
     read_at_ms: i64,
@@ -293,20 +267,22 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    /// Every lifetime a file had at a logged path, over each target this
-    /// log was read for, but one that ended as it began, as a clock set back
-    /// leaves: no play is of it.
+    /// Every lifetime a file had at a logged path within this read's open
+    /// storage epoch, excluding any that ended as it began (as a clock set
+    /// back leaves: no play is of it).
     fn lifetimes(&self, path: &str) -> Result<Vec<Lifetime>, Error> {
+        let Some(epoch_id) = self.epoch_id else {
+            return Ok(Vec::new());
+        };
         let path: String = path.nfc().collect();
         let mut statement = self.connection.prepare_cached(
             "SELECT so.id, so.source_item_id, so.written_at_ms, so.ended_at_ms
-             FROM sync_target t
-             JOIN sync_object so ON so.target_id = t.id AND so.object_key = ?2
-             WHERE t.endpoint_id = ?1
+             FROM sync_object so
+             WHERE so.epoch_id = ?1 AND so.object_key = ?2
                AND (so.ended_at_ms IS NULL OR so.ended_at_ms > so.written_at_ms)
              ORDER BY so.written_at_ms, so.id",
         )?;
-        let rows = statement.query_map((self.endpoint, path), |row| {
+        let rows = statement.query_map((epoch_id, path), |row| {
             Ok(Lifetime {
                 object: row.get(0)?,
                 item: row.get(1)?,
@@ -317,10 +293,19 @@ impl Reading<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The lifetime a line was about: the one that held its path at its
-    /// time, or, where the time cannot be trusted, the only one that held it
-    /// since the read before. A path that two held at once says neither.
-    fn resolve(&self, line: &PlayLine) -> Result<Resolved, Error> {
+    /// Resolves one log line to a `sync_object` lifetime in the open epoch.
+    ///
+    /// - For lines whose text an earlier generation held (`held_before`),
+    ///   keeps timestamp-first resolution so copies in a rotated log still
+    ///   drop cleanly.
+    /// - For brand-new lines (`!held_before`), filters open-epoch lifetimes
+    ///   to those overlapping `(previous_ms, read_at_ms]` (or all open-epoch
+    ///   lifetimes when there is no prior read). A unique overlapping lifetime
+    ///   matches unconditionally (even if the device clock is wrong, with
+    ///   `at_ms` dated only when within bounds); multiple overlapping
+    ///   lifetimes tiebreak by half-open timestamp (`written <= at < ended`,
+    ///   two holding at once -> unmatched).
+    fn resolve(&self, line: &PlayLine, held_before: bool) -> Result<Resolved, Error> {
         let lifetimes = self.lifetimes(&line.path)?;
         let at = line
             .ended_wall_s
@@ -335,26 +320,47 @@ impl Reading<'_> {
             })
             .map(|(at, _)| at)
             .filter(|at| *at <= self.read_at_ms);
-        if let Some(at) = at {
-            let held = |one: &&Lifetime| one.written_at_ms <= at && at < one.ended_at_ms;
-            if lifetimes.iter().any(|one| held(&one)) {
-                let lifetime = only_one(lifetimes.iter().filter(held));
-                return Ok(Resolved {
-                    lifetime,
-                    at_ms: lifetime.map(|_| at),
-                });
-            }
-        }
         let since = |one: &&Lifetime| {
             one.written_at_ms <= self.read_at_ms
                 && self
                     .previous_ms
                     .is_none_or(|before| one.ended_at_ms > before)
         };
-        Ok(Resolved {
-            lifetime: only_one(lifetimes.iter().filter(since)),
-            at_ms: None,
-        })
+        if held_before {
+            if let Some(at) = at {
+                let held = |one: &&Lifetime| one.written_at_ms <= at && at < one.ended_at_ms;
+                if lifetimes.iter().any(|one| held(&one)) {
+                    let lifetime = only_one(lifetimes.iter().filter(held));
+                    return Ok(Resolved {
+                        lifetime,
+                        at_ms: lifetime.map(|_| at),
+                    });
+                }
+            }
+            return Ok(Resolved {
+                lifetime: only_one(lifetimes.iter().filter(since)),
+                at_ms: None,
+            });
+        }
+        let overlapping: Vec<&Lifetime> = lifetimes.iter().filter(since).collect();
+        match overlapping.as_slice() {
+            [] => Ok(Resolved::default()),
+            [only] => Ok(Resolved {
+                lifetime: Some(**only),
+                at_ms: at.filter(|at| only.written_at_ms <= *at && *at < only.ended_at_ms),
+            }),
+            many => {
+                if let Some(at) = at {
+                    let held = |one: &&&Lifetime| one.written_at_ms <= at && at < one.ended_at_ms;
+                    let lifetime = only_one(many.iter().filter(held).copied());
+                    return Ok(Resolved {
+                        lifetime,
+                        at_ms: lifetime.map(|_| at),
+                    });
+                }
+                Ok(Resolved::default())
+            }
+        }
     }
 
     /// The new lines of a log, those that begin at `from` or after, without
@@ -372,8 +378,8 @@ impl Reading<'_> {
             if line.offset < from {
                 continue;
             }
-            let resolved = self.resolve(line)?;
             let held_before = before.contains(&line.text);
+            let resolved = self.resolve(line, held_before)?;
             if held_before && resolved.at_ms.is_some() {
                 copies += 1;
                 continue;
@@ -400,9 +406,10 @@ fn last_read(connection: &Connection, endpoint: i64) -> Result<Option<i64>, Erro
     )?)
 }
 
-/// What a log's whole lines are beside what is held of it: the generation they
-/// are of, and where what is new of them begins.
+/// What a log's raw bytes are beside what is held of it: the generation they
+/// are of, and where what is new begins.
 struct Continues {
+    newest: i64,
     generation: i64,
     from: usize,
     /// Whether nothing is held of that generation yet, so that it is a new
@@ -414,17 +421,19 @@ fn continues(
     connection: &Connection,
     endpoint: i64,
     log: &str,
-    whole: &[u8],
+    raw: &[u8],
 ) -> Result<Continues, Error> {
     let (newest, held) = held(connection, endpoint, log)?;
-    Ok(if whole.starts_with(&held) {
+    Ok(if raw.starts_with(&held) {
         Continues {
+            newest,
             generation: newest.max(1),
             from: held.len(),
             starts_over: false,
         }
     } else {
         Continues {
+            newest,
             generation: newest + 1,
             from: 0,
             starts_over: true,
@@ -436,6 +445,7 @@ fn continues(
 struct ToIngest {
     target: Id,
     log: String,
+    raw: Vec<u8>,
     whole: Vec<u8>,
     /// The hash and the length of all that was read, a line cut short
     /// included.
@@ -458,53 +468,89 @@ impl ToIngest {
         let mut done = DeviceLogIngested::default();
         // A log with no whole line yet tells nothing of whose it is.
         if target.endpoint.is_some() || !self.whole.is_empty() {
-            let (endpoint, rederive_old) = match target.endpoint {
-                Some(endpoint) => (endpoint, false),
-                None => {
-                    let old = forgotten_endpoint(connection, target.row, &self.log, &self.whole)?;
-                    done.rebound = old.is_some();
-                    let prev_clock = match old {
-                        Some(endpoint) => forgotten_log_clock(connection, endpoint)?,
-                        None => None,
-                    };
-                    let effective = target
-                        .log_clock
-                        .or(prev_clock)
-                        .unwrap_or(derive::LogClock::Local);
-                    let endpoint = match old {
-                        Some(endpoint) => endpoint,
-                        None => {
-                            connection.execute(
-                                "INSERT INTO history_endpoint (public_id, kind, name, rev)
-                                 VALUES (?1, 'device_log', ?2, ?3)",
-                                (write.new_id()?.as_bytes(), &target.name, write.rev()),
-                            )?;
-                            connection.last_insert_rowid()
-                        }
-                    };
-                    connection.execute(
-                        "UPDATE sync_target
-                         SET endpoint_id = ?2, log_clock = ?3, rev = ?4
-                         WHERE id = ?1",
-                        (target.row, endpoint, effective.as_str(), write.rev()),
-                    )?;
-                    target.log_clock = Some(effective);
-                    // Re-adopting under a different clock basis changes how
-                    // existing observations at this endpoint derive, even when
-                    // the log holds no new lines.
-                    (endpoint, done.rebound && prev_clock != Some(effective))
-                }
-            };
-            if rederive_old {
-                crate::history_store::rederive_endpoint_plays(write, endpoint)?;
-            }
+            let endpoint = ensure_endpoint(write, &mut target)?;
             self.store_lines(write, &target, endpoint, &mut done)?;
         }
-        connection.execute(
+        write.connection().execute(
             "UPDATE sync_target SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
             (target.row, self.read_at_ms, write.rev()),
         )?;
         Ok(done)
+    }
+
+    /// Stores one ordinary raw-byte baseline `device_log_read` + segment with
+    /// zero observations, regardless of `read_plays`, so pre-existing log
+    /// bytes (including an unterminated trailing line) cannot leak into a new
+    /// storage epoch as plays.
+    fn store_baseline(&self, write: &Write<'_>) -> Result<(), Error> {
+        let connection = write.connection();
+        let mut target = target_of(connection, self.target)?;
+        if target.forgotten {
+            return Err(Error::Invalid("the device was forgotten"));
+        }
+        let endpoint = ensure_endpoint(write, &mut target)?;
+        let Continues {
+            newest,
+            generation,
+            from,
+            starts_over,
+        } = continues(connection, endpoint, &self.log, &self.raw)?;
+        let added = self.raw.get(from..).unwrap_or_default();
+        if newest == 0 || starts_over || !added.is_empty() {
+            let host: i64 = connection
+                .query_row(
+                    "SELECT id FROM server WHERE public_id = ?1",
+                    [self.host.as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::NotFound("the server that read the log"))?;
+            let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
+            connection.execute(
+                "INSERT INTO device_log_read
+                   (endpoint_id, log_name, generation, file_hash, file_bytes,
+                    read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
+                    host_zone, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    endpoint,
+                    self.log,
+                    generation,
+                    self.file_hash.as_bytes(),
+                    sql_int(self.file_bytes),
+                    self.read_at_ms,
+                    host,
+                    self.clock.map(|clock| clock.device_ms),
+                    self.clock.map(|clock| clock.host_ms),
+                    host_zone,
+                    write.rev(),
+                ],
+            )?;
+            let read = connection.last_insert_rowid();
+            if !added.is_empty() {
+                connection.execute(
+                    "INSERT INTO device_log_segment
+                       (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        read,
+                        endpoint,
+                        self.log,
+                        generation,
+                        sql_int(from as u64),
+                        added,
+                        write.rev(),
+                    ],
+                )?;
+            }
+        }
+        if target.read {
+            connection.execute(
+                "UPDATE sync_target SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
+                (target.row, self.read_at_ms, write.rev()),
+            )?;
+        }
+        Ok(())
     }
 
     fn store_lines(
@@ -519,7 +565,8 @@ impl ToIngest {
             generation,
             from,
             starts_over,
-        } = continues(connection, endpoint, &self.log, &self.whole)?;
+            ..
+        } = continues(connection, endpoint, &self.log, &self.raw)?;
         let added = self.whole.get(from..).unwrap_or_default();
         // A log that was emptied is a generation that has no line yet: what
         // it is found to hold next is new, whatever it repeats.
@@ -537,10 +584,12 @@ impl ToIngest {
         let periods = crate::history_store::zone_periods(connection)?;
         let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
         let previous_ms = last_read(connection, endpoint)?;
+        let epoch_id = open_epoch_of(connection, target.row)?;
         connection.execute(
             "INSERT INTO device_log_read
-               (endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-                host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
+               (endpoint_id, log_name, generation, file_hash, file_bytes,
+                read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
+                host_zone, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 endpoint,
@@ -576,7 +625,7 @@ impl ToIngest {
         )?;
         let reading = Reading {
             connection,
-            endpoint,
+            epoch_id,
             listener: target.listener,
             log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
@@ -657,8 +706,8 @@ impl ToIngest {
             .prepare_cached(
                 "INSERT INTO observation_device_log
                    (observation_id, read_id, log_name, generation, byte_offset, line_order,
-                    device_ended_at, position_ms, track_length_ms, device_path, sync_object_id,
-                    possible_repeat, rev)
+                    device_ended_at, position_ms, track_length_ms, device_path,
+                    sync_object_id, possible_repeat, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?
             .execute(rusqlite::params![
@@ -722,8 +771,15 @@ const PLAYS: &str = "FROM sync_target t
       ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
     LEFT JOIN history_delivery del ON del.id = (
       SELECT sent.id FROM history_delivery sent
-      JOIN play_event_observation mine ON mine.observation_id = sent.observation_id
-      WHERE mine.play_event_id = pe.id AND sent.endpoint_id = ?2
+      WHERE sent.endpoint_id = ?2
+        AND (
+          sent.observation_id = o.id
+          OR (pe.id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM play_event_observation mine
+            WHERE mine.play_event_id = pe.id
+              AND mine.observation_id = sent.observation_id
+          ))
+        )
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
     WHERE t.public_id = ?1 AND (pe.id IS NULL OR pe.counts = 1 OR d.possible_repeat = 1)";
 
@@ -863,6 +919,7 @@ impl LibraryStore {
         let to_ingest = ToIngest {
             target: read.target,
             log: read.log.to_owned(),
+            raw: read.bytes.to_vec(),
             whole: whole.to_vec(),
             file_hash: blake3::hash(read.bytes),
             file_bytes: read.bytes.len() as u64,
@@ -885,157 +942,49 @@ impl LibraryStore {
                     done.matched,
                     done.possible_repeats,
                     done.copies,
-                    done.rebound,
                 ))?)
             },
         )?;
-        let (lines, matched, possible_repeats, copies, rebound) =
+        let (lines, matched, possible_repeats, copies) =
             serde_json::from_str(&written.result_json)?;
         Ok(DeviceLogIngested {
             lines,
             matched,
             possible_repeats,
             copies,
-            rebound,
         })
     }
 
-    /// What taking in a read of a log would come to, with nothing written:
-    /// how many new plays it holds, how many are of a file Ritornel wrote,
-    /// and how many would be sent to `sending`. For a device that is not set
-    /// up yet, as it is now.
-    pub fn preview_device_log(
-        &self,
-        read: &DeviceLogRead<'_>,
-        driver: &dyn DeviceDriver,
-        sending: Option<SendingTo>,
-    ) -> Result<SyncDeviceFirstPlays, Error> {
-        let whole = whole_lines(read.bytes);
-        let lines = driver.play_lines(read.log, whole);
-        let now_ms = self.clock_now_ms();
-        let (target, log, clock) = (read.target, read.log, read.clock);
-        self.read_snapshot(move |connection| {
-            let target = target_of(connection, target)?;
-            let endpoint = match target.endpoint {
-                Some(endpoint) => Some(endpoint),
-                None => forgotten_endpoint(connection, target.row, log, whole)?,
-            };
-            let Some(endpoint) = endpoint else {
-                // Every line is of a file this library knows nothing of.
-                return Ok(SyncDeviceFirstPlays {
-                    read: lines.len() as u64,
-                    matched: 0,
-                    to_scrobble: 0,
-                });
-            };
-            let continues = continues(connection, endpoint, log, whole)?;
-            let before = texts_before(connection, endpoint, log, continues.generation)?;
-            let periods = crate::history_store::zone_periods(connection)?;
-            let prev_clock = if target.endpoint.is_none() {
-                forgotten_log_clock(connection, endpoint)?
-            } else {
-                None
-            };
-            let log_clock = target
-                .log_clock
-                .or(prev_clock)
-                .unwrap_or(derive::LogClock::Local);
-            let rebound_clock_changes =
-                target.endpoint.is_none() && prev_clock.is_some() && prev_clock != Some(log_clock);
-            let reading = Reading {
-                connection,
-                endpoint,
-                listener: target.listener,
-                log_clock,
-                read_at_ms: now_ms,
-                previous_ms: last_read(connection, endpoint)?,
-                host_zone: read.host_zone,
-                periods: &periods,
-            };
-            let (new, _) = reading.new_lines(&lines, continues.from as u64, &before)?;
-            let clock_ok = clock.is_none_or(|clock| {
-                derive::clock_agrees(
-                    target.listener,
-                    log_clock,
-                    clock.device_ms,
-                    clock.host_ms,
-                    read.host_zone,
-                    &periods,
-                ) == Some(true)
-            });
-            let corrections = crate::history_store::corrections(connection)?;
-            let overrides = derive::RecordingOverrides::build(&corrections);
-            let items = new
-                .iter()
-                .filter_map(|one| Some(one.resolved.lifetime?.item))
-                .collect();
-            let bindings = crate::history_store::bindings(connection, Some(&items))?;
-            let mut batch = sending.map(|sending| {
-                (
-                    sending,
-                    crate::delivery_store::WouldSend::to(sending.account, endpoint),
-                )
-            });
-            let rebound =
-                rebound_clock_changes.then_some((log_clock, periods.as_slice(), &overrides));
-            let mut sent = |one: &NewLine<'_>| -> Result<bool, Error> {
-                let (Some(lifetime), Some(end), Some((sending, batch))) =
-                    (one.resolved.lifetime, one.resolved.at_ms, batch.as_mut())
-                else {
-                    return Ok(false);
-                };
-                let line = one.line;
-                let at = derive::device_start_ms(end, line.position_ms, line.length_ms);
-                let counts = line
-                    .position_ms
-                    .zip(line.length_ms)
-                    .is_some_and(|(position, length)| PlayRule::CURRENT.counts(position, length));
-                let in_time = at >= sending.from_ms && at >= now_ms - SEND_WITHIN_MS;
-                if !(clock_ok && target.scrobbled && counts && in_time) {
-                    return Ok(false);
-                }
-                // As it would be bound: no correction names a line that is
-                // not kept yet, but a window may hold it.
-                let chosen = overrides.for_observation(0, endpoint, lifetime.item, Some(at));
-                let binding = match chosen {
-                    Some((_, chosen)) => chosen.binding,
-                    None => bindings.get(&lifetime.item).copied(),
-                };
-                let Some(binding) = binding else {
-                    return Ok(false);
-                };
-                batch.sends(
-                    connection,
-                    &crate::delivery_store::LineToSend {
-                        binding,
-                        listener: target.listener,
-                        at_ms: at,
-                        position_ms: line.position_ms,
-                        length_ms: line.length_ms,
-                    },
-                    rebound,
-                )
-            };
-            // As deliveries are planned: by their derived start instants.
-            let mut by_instant: Vec<&NewLine<'_>> = new.iter().collect();
-            by_instant.sort_by_key(|one| {
-                one.resolved.at_ms.map(|end| {
-                    derive::device_start_ms(end, one.line.position_ms, one.line.length_ms)
-                })
-            });
-            let mut to_scrobble = 0;
-            for one in by_instant {
-                to_scrobble += u64::from(sent(one)?);
-            }
-            Ok(SyncDeviceFirstPlays {
-                read: new.len() as u64,
-                matched: new
-                    .iter()
-                    .filter(|one| one.resolved.lifetime.is_some())
-                    .count() as u64,
-                to_scrobble,
-            })
-        })
+    /// Archives the raw bytes of a log at epoch start (`set_up` /
+    /// `begin_again`) with zero observations, regardless of `read_plays`, so
+    /// pre-existing bytes (including an unterminated trailing line) cannot
+    /// match or leak in as plays afterward.
+    pub fn baseline_device_log(&self, read: &DeviceLogRead<'_>) -> Result<(), Error> {
+        let to_ingest = ToIngest {
+            target: read.target,
+            log: read.log.to_owned(),
+            raw: read.bytes.to_vec(),
+            whole: Vec::new(),
+            file_hash: blake3::hash(read.bytes),
+            file_bytes: read.bytes.len() as u64,
+            lines: Vec::new(),
+            host: read.host,
+            clock: read.clock,
+            host_zone: read.host_zone.map(str::to_owned),
+            read_at_ms: self.clock_now_ms(),
+        };
+        self.write(
+            WriteRequest {
+                method: INGEST_METHOD,
+                command: None,
+                client: None,
+            },
+            move |write| {
+                to_ingest.store_baseline(write)?;
+                Ok(String::new())
+            },
+        )?;
+        Ok(())
     }
 
     /// When a player's plays must next be read by for what was played right

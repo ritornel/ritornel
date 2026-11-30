@@ -2,7 +2,7 @@
 //! a plan does about it, and the folder target. See "Portable sync" in
 //! docs/internals/playback.md.
 //!
-//! The plan is a pure function of three states: what the target's sources
+//! The plan is a pure function of three states: what the target's rules
 //! want, what its inventory saw, and what the library recorded it wrote.
 //! What identifies a file on a device is that record and never a tag. The
 //! library's side of it is read in `store`, and nothing here writes to a
@@ -34,7 +34,7 @@ pub use recover::{
     settle,
 };
 pub use store::{KnownEncode, SavedQuery, SettledRun, SyncInputs, SyncSettings};
-pub use subset::{Source, Unit, claim};
+pub use subset::{Rule, Unit, claim};
 
 #[cfg(test)]
 mod tests;

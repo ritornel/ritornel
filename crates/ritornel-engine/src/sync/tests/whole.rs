@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ritornel_contract::{
     AlbumRef, Filter, ListKind, Predicate, Query, Sort, SortKey, SyncDeviceActionKind as Kind,
     SyncDeviceActionReason as Reason, SyncDeviceBasis, SyncDeviceFormat, SyncDeviceHiRes,
-    SyncDeviceLossless, SyncDeviceLossy,
+    SyncDeviceLossyTarget,
 };
 use ritornel_device::{
     Authority, DeviceDriver, DeviceError, DeviceSession, Digest, Expected, InventoryScope, Marker,
@@ -87,10 +87,8 @@ fn rig() -> Rig {
         rig.scan(track.file);
     }
     fs::create_dir(rig.folder()).unwrap();
-    let format = serde_json::to_string(&SyncDeviceFormat {
-        lossless: SyncDeviceLossless::AsIs,
+    let format = serde_json::to_string(&SyncDeviceFormat::Lossless {
         hi_res: SyncDeviceHiRes::Cd,
-        lossy: SyncDeviceLossy::AsIs,
     })
     .unwrap();
     rig.sql(&format!(
@@ -184,11 +182,11 @@ impl Rig {
         HashMap::from([("music".to_owned(), self.scratch.path().join("library"))])
     }
 
-    /// Puts a source after those there are.
-    fn source(&self, n: u8, role: &str, unit: &str, list: ListKind, query: Query, limit: &str) {
+    /// Puts a rule after those there are.
+    fn rule(&self, n: u8, role: &str, unit: &str, list: ListKind, query: Query, limit: &str) {
         let saved = serde_json::to_string(&SavedQuery { list, query }).unwrap();
         self.sql(&format!(
-            "INSERT INTO sync_source
+            "INSERT INTO sync_rule
                (public_id, target_id, role, position, query_json, unit, row_limit, rev)
              VALUES (X'{}', 1, '{role}', {n}, '{saved}', '{unit}', {limit}, 1)",
             hex(&[n; 16])
@@ -203,7 +201,7 @@ impl Rig {
             }]),
             ..Query::default()
         };
-        self.source(1, "rule", "tracks", ListKind::Songs, query, "NULL");
+        self.rule(1, "in_order", "tracks", ListKind::Songs, query, "NULL");
     }
 
     fn inputs(&self) -> Result<SyncInputs, ListError> {
@@ -329,7 +327,7 @@ impl Rig {
         self.sql(&format!(
             "INSERT INTO sync_run
                (id, public_id, target_id, command_id, job_pid, host_server_id, epoch_id,
-                plan_revision, library_revision, adopt, accept_cut, skip_retags, outcome,
+                plan_revision, library_revision, begin_again, accept_cut, skip_retags, outcome,
                 opened_at_ms, ended_at_ms, rev)
              VALUES ({run}, X'{}', 1, randomblob(16), randomblob(16),
                      (SELECT min(id) FROM server), 1, 1, 1, 0, 0, 0, 'cut_off', 1, 2, 1)",
@@ -580,14 +578,10 @@ fn a_replace_by_another_format_cut_short_between_its_two_files_leaves_the_new_on
     let mut first = at.look();
     at.cut_off(1, &mut first, 4);
     at.look();
-    let format = serde_json::to_string(&SyncDeviceFormat {
-        lossless: SyncDeviceLossless::Encode {
-            target: ritornel_contract::transcode::Target::Mp3 {
-                mode: ritornel_contract::transcode::Mp3::V0,
-            },
+    let format = serde_json::to_string(&SyncDeviceFormat::Encode {
+        target: SyncDeviceLossyTarget::Mp3 {
+            mode: ritornel_contract::transcode::Mp3::V0,
         },
-        hi_res: SyncDeviceHiRes::AsIs,
-        lossy: SyncDeviceLossy::AsIs,
     })
     .unwrap();
     at.sql(&format!("UPDATE sync_target SET format_json = '{format}'"));
@@ -674,7 +668,7 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
         told,
         [
             (Kind::Replace, Reason::Tags),
-            (Kind::Add, Reason::Source),
+            (Kind::Add, Reason::Rule),
             (Kind::Conflict, Reason::ChangedOnDevice),
         ]
     );
@@ -839,7 +833,7 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
     let mut first = at.look();
     at.cut_off(1, &mut first, 4);
     at.look();
-    at.sql("DELETE FROM sync_source");
+    at.sql("DELETE FROM sync_rule");
     assert_eq!(at.told(), [(Kind::Remove, Reason::NotWanted); 4]);
     let master = |at: &Rig, n: usize| {
         at.library
@@ -924,16 +918,16 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     let tracks = |ids: &[usize]| Predicate::Tracks {
         appearance_ids: ids.iter().map(|n| at.appearances[*n]).collect(),
     };
-    at.source(
+    at.rule(
         1,
-        "rule",
+        "in_order",
         "tracks",
         ListKind::Songs,
         by(SortKey::Album),
         "2",
     );
     assert_eq!(at.wanted(), [[1], [2]]);
-    at.source(
+    at.rule(
         2,
         "always",
         "tracks",
@@ -941,20 +935,20 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         only(tracks(&[3])),
         "NULL",
     );
-    at.source(
+    at.rule(
         3,
-        "leave_out",
+        "exclude",
         "tracks",
         ListKind::Songs,
         only(tracks(&[1])),
         "NULL",
     );
     assert_eq!(at.wanted(), [[4], [1]]);
-    // A whole album, taken from by the source that leaves one out.
-    at.sql("DELETE FROM sync_source WHERE role <> 'leave_out'");
-    at.source(
+    // A whole album, taken from by the rule that excludes one.
+    at.sql("DELETE FROM sync_rule WHERE role <> 'exclude'");
+    at.rule(
         1,
-        "rule",
+        "in_order",
         "albums",
         ListKind::Albums,
         by(SortKey::Artist),
@@ -962,20 +956,20 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     );
     assert_eq!(at.wanted(), [[1, 3, 4]]);
     // What its filter names now, not when it was saved.
-    at.sql("DELETE FROM sync_source");
+    at.sql("DELETE FROM sync_rule");
     let rated = only(Predicate::RatedAtLeast { rating: 60 });
-    at.source(1, "rule", "tracks", ListKind::Songs, rated, "NULL");
+    at.rule(1, "in_order", "tracks", ListKind::Songs, rated, "NULL");
     assert!(at.wanted().is_empty());
     // An album the library no longer has names nothing.
-    at.sql("DELETE FROM sync_source");
+    at.sql("DELETE FROM sync_rule");
     let albums = Predicate::Albums {
         albums: vec![AlbumRef::Release {
             id: Id::from_bytes([9; 16]),
         }],
     };
-    at.source(
+    at.rule(
         1,
-        "rule",
+        "in_order",
         "albums",
         ListKind::Albums,
         only_albums(albums),
@@ -983,17 +977,17 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     );
     assert!(at.wanted().is_empty());
     // A list no device is synced from, or a filter of a later version.
-    at.sql("DELETE FROM sync_source");
-    at.source(
+    at.sql("DELETE FROM sync_rule");
+    at.rule(
         1,
-        "rule",
+        "in_order",
         "tracks",
         ListKind::Artists,
         Query::default(),
         "NULL",
     );
     assert!(matches!(at.inputs(), Err(ListError::Invalid(_))));
-    at.sql("DELETE FROM sync_source");
+    at.sql("DELETE FROM sync_rule");
     let later = Query {
         filter: Some(Filter {
             version: 99,
@@ -1001,7 +995,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         }),
         ..Query::default()
     };
-    at.source(1, "rule", "tracks", ListKind::Songs, later, "NULL");
+    at.rule(1, "in_order", "tracks", ListKind::Songs, later, "NULL");
     assert!(matches!(at.inputs(), Err(ListError::Unsupported(_))));
 }
 
@@ -1134,7 +1128,7 @@ fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() 
     at.sql("UPDATE source_item SET missing_since_ms = 5 WHERE id = 2");
     let inputs = plays(PLAYS).unwrap();
     assert_eq!(inputs.tracks[&1].file, Err(Unmade::NoFormat));
-    assert_eq!(inputs.tracks[&2].file, Err(Unmade::NoSource));
+    assert_eq!(inputs.tracks[&2].file, Err(Unmade::NoMaster));
     at.sql("DELETE FROM revision_replay_gain WHERE revision_id = 3");
     assert!(plays(PLAYS).is_err());
 }

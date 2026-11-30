@@ -5,8 +5,7 @@ use std::fmt;
 
 use ritornel_contract::transcode as wire;
 use ritornel_contract::{
-    SyncDeviceFormat, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceLossless, SyncDeviceLossy,
-    SyncDevicePurpose,
+    SyncDeviceFormat, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceLossyTarget, SyncDevicePurpose,
 };
 
 use crate::transcode::{Codec, Dsp, Mp3, Profile, Sent, Target, Vbr, deeper_than_flac};
@@ -14,10 +13,6 @@ use crate::transcode::{Codec, Dsp, Mp3, Profile, Sent, Target, Vbr, deeper_than_
 /// Why a format cannot be a device's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BadFormat {
-    /// Lossless masters are encoded to FLAC. That is what sending them as
-    /// they are does to one that is not FLAC already, and `hiRes` says which
-    /// are brought down, so it would say one thing in two ways.
-    LosslessToFlac,
     /// The encoder takes no such settings.
     Settings(String),
     /// The device does not play it.
@@ -27,10 +22,6 @@ pub enum BadFormat {
 impl fmt::Display for BadFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LosslessToFlac => f.write_str(
-                "a lossless master is sent as it is or encoded to a lossy format: to bring FLAC \
-                 down, send it as it is with hiRes set to cd",
-            ),
             Self::Settings(why) => f.write_str(why),
             Self::NotPlayed(codec) => write!(f, "the device does not play {codec}"),
         }
@@ -52,17 +43,16 @@ const CD: Dsp = Dsp {
     max_bits: Some(16),
 };
 
-fn target(target: wire::Target) -> Target {
+fn target(target: SyncDeviceLossyTarget) -> Target {
     match target {
-        wire::Target::Flac {} => Target::Flac {},
-        wire::Target::Mp3 { mode } => Target::Mp3 {
+        SyncDeviceLossyTarget::Mp3 { mode } => Target::Mp3 {
             mode: match mode {
                 wire::Mp3::V0 => Mp3::V0,
                 wire::Mp3::V2 => Mp3::V2,
                 wire::Mp3::Cbr(kbps) => Mp3::Cbr(kbps),
             },
         },
-        wire::Target::Opus {
+        SyncDeviceLossyTarget::Opus {
             bitrate_kbps,
             complexity,
             vbr,
@@ -90,20 +80,15 @@ pub(super) fn codec(target: Target) -> Codec {
 impl Policy {
     /// The policy a format sets, for a device that plays the codecs `plays`.
     pub fn of(format: &SyncDeviceFormat, plays: &[&str]) -> Result<Self, BadFormat> {
-        // The only way of a lossy master there is.
-        let SyncDeviceLossy::AsIs = format.lossy;
-        let profile = match format.lossless {
-            SyncDeviceLossless::AsIs => Profile {
+        let profile = match *format {
+            SyncDeviceFormat::Lossless { hi_res } => Profile {
                 target: Target::Flac {},
-                dsp: match format.hi_res {
+                dsp: match hi_res {
                     SyncDeviceHiRes::AsIs => Dsp::default(),
                     SyncDeviceHiRes::Cd => CD,
                 },
             },
-            SyncDeviceLossless::Encode {
-                target: wire::Target::Flac {},
-            } => return Err(BadFormat::LosslessToFlac),
-            SyncDeviceLossless::Encode { target: to } => Profile {
+            SyncDeviceFormat::Encode { target: to } => Profile {
                 target: target(to),
                 dsp: Dsp::default(),
             },
@@ -161,43 +146,39 @@ pub struct PurposeDefaults {
 /// What a folder for `purpose` starts with, each of it changed as any other
 /// setting is.
 pub fn purpose_defaults(purpose: SyncDevicePurpose) -> PurposeDefaults {
-    let format = |lossless, hi_res| SyncDeviceFormat {
-        lossless,
-        hi_res,
-        lossy: SyncDeviceLossy::AsIs,
-    };
-    let encode = |target| SyncDeviceLossless::Encode { target };
     match purpose {
         SyncDevicePurpose::CarStereo => PurposeDefaults {
             plays: vec!["mp3"],
-            format: format(
-                encode(wire::Target::Mp3 {
+            format: SyncDeviceFormat::Encode {
+                target: SyncDeviceLossyTarget::Mp3 {
                     mode: wire::Mp3::V0,
-                }),
-                SyncDeviceHiRes::AsIs,
-            ),
+                },
+            },
             cover_px: 300,
         },
         SyncDevicePurpose::Phone => PurposeDefaults {
             plays: vec!["flac", "mp3", "opus"],
-            format: format(
-                encode(wire::Target::Opus {
+            format: SyncDeviceFormat::Encode {
+                target: SyncDeviceLossyTarget::Opus {
                     bitrate_kbps: 160,
                     complexity: 10,
                     vbr: wire::Vbr::Variable,
-                }),
-                SyncDeviceHiRes::AsIs,
-            ),
+                },
+            },
             cover_px: 500,
         },
         SyncDevicePurpose::OtherPlayer => PurposeDefaults {
             plays: vec!["flac", "mp3"],
-            format: format(SyncDeviceLossless::AsIs, SyncDeviceHiRes::Cd),
+            format: SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::Cd,
+            },
             cover_px: 300,
         },
         SyncDevicePurpose::PlainCopy => PurposeDefaults {
             plays: vec!["flac", "mp3", "opus"],
-            format: format(SyncDeviceLossless::AsIs, SyncDeviceHiRes::AsIs),
+            format: SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::AsIs,
+            },
             cover_px: 500,
         },
     }
@@ -209,34 +190,24 @@ mod tests {
 
     const ALL: &[&str] = &["flac", "mp3", "opus"];
 
-    fn format(lossless: SyncDeviceLossless, hi_res: SyncDeviceHiRes) -> SyncDeviceFormat {
-        SyncDeviceFormat {
-            lossless,
-            hi_res,
-            lossy: SyncDeviceLossy::AsIs,
-        }
-    }
-
     #[test]
     fn a_format_no_device_can_have_is_refused() {
-        let encode = |target| format(SyncDeviceLossless::Encode { target }, SyncDeviceHiRes::AsIs);
-        for hi_res in [SyncDeviceHiRes::AsIs, SyncDeviceHiRes::Cd] {
-            let flac = SyncDeviceFormat {
-                hi_res,
-                ..encode(wire::Target::Flac {})
-            };
-            assert_eq!(Policy::of(&flac, ALL), Err(BadFormat::LosslessToFlac));
-        }
-        let odd = encode(wire::Target::Mp3 {
-            mode: wire::Mp3::Cbr(123),
-        });
+        let odd = SyncDeviceFormat::Encode {
+            target: SyncDeviceLossyTarget::Mp3 {
+                mode: wire::Mp3::Cbr(123),
+            },
+        };
         assert!(matches!(Policy::of(&odd, ALL), Err(BadFormat::Settings(_))));
-        let v0 = encode(wire::Target::Mp3 {
-            mode: wire::Mp3::V0,
-        });
+        let v0 = SyncDeviceFormat::Encode {
+            target: SyncDeviceLossyTarget::Mp3 {
+                mode: wire::Mp3::V0,
+            },
+        };
         assert!(Policy::of(&v0, ALL).is_ok());
         assert_eq!(Policy::of(&v0, &["flac"]), Err(BadFormat::NotPlayed("mp3")));
-        let as_is = format(SyncDeviceLossless::AsIs, SyncDeviceHiRes::AsIs);
+        let as_is = SyncDeviceFormat::Lossless {
+            hi_res: SyncDeviceHiRes::AsIs,
+        };
         assert_eq!(
             Policy::of(&as_is, &["mp3"]),
             Err(BadFormat::NotPlayed("flac"))
@@ -254,9 +225,17 @@ mod tests {
 
     #[test]
     fn only_a_master_above_a_ceiling_is_written_by_it() {
-        let cd = Policy::of(&format(SyncDeviceLossless::AsIs, SyncDeviceHiRes::Cd), ALL).unwrap();
+        let cd = Policy::of(
+            &SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::Cd,
+            },
+            ALL,
+        )
+        .unwrap();
         let as_is = Policy::of(
-            &format(SyncDeviceLossless::AsIs, SyncDeviceHiRes::AsIs),
+            &SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::AsIs,
+            },
             ALL,
         )
         .unwrap();

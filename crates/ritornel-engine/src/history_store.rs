@@ -433,7 +433,7 @@ macro_rules! endpoint_log_clock_sql {
 pub(crate) use endpoint_log_clock_sql;
 
 const LINE_COLUMNS: &str = concat!(
-    "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
+    "o.id, o.endpoint_id, o.listener_id, held.source_item_id,
     d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
     max(held.written_at_ms, min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
     r.device_clock_ms, r.host_clock_ms, ",
@@ -1127,8 +1127,9 @@ pub(crate) fn rederive_delivery_by(
 }
 
 /// Derives again every `device_log` observation of `endpoint` (and any play
-/// sharing an observation or repeat with it), used when the endpoint's
-/// `log_clock` changes on re-adoption or when a target's setting is updated.
+/// sharing an observation or repeat with it), used when a target's `log_clock`
+/// setting is updated.
+#[cfg(test)]
 pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<(), Error> {
     let observations: BTreeSet<i64> = write
         .connection()
@@ -1288,12 +1289,16 @@ fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
 /// Builds a SQL `WHERE` predicate and parameter list for a window target on
 /// one observation table, omitting unconstrained clauses so SQLite can use
 /// indexes on `(endpoint_id, ...)`, `source_item_id`, and timestamps.
-fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::types::Value>) {
+fn window_where(
+    window: Window,
+    source_item_column: &str,
+    time_column: &str,
+) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     let mut clauses = vec!["o.endpoint_id = ?".to_owned()];
     let mut params = vec![Value::Integer(window.endpoint)];
     if let Some(item) = window.source_item {
-        clauses.push("o.source_item_id = ?".to_owned());
+        clauses.push(format!("{source_item_column} = ?"));
         params.push(Value::Integer(item));
     }
     if let Some(from) = window.from_ms {
@@ -1310,7 +1315,8 @@ fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::typ
 /// The observations matched by a window target on one endpoint.
 fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i64>, Error> {
     let mut found = Vec::new();
-    let (import_where, import_params) = window_where(window, "i.played_at_utc_ms");
+    let (import_where, import_params) =
+        window_where(window, "o.source_item_id", "i.played_at_utc_ms");
     let mut imports = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_import i ON i.observation_id = o.id
@@ -1321,7 +1327,8 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     })? {
         found.push(id?);
     }
-    let (listen_where, listen_params) = window_where(window, "l.started_at_utc_ms");
+    let (listen_where, listen_params) =
+        window_where(window, "o.source_item_id", "l.started_at_utc_ms");
     let mut listens = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_listen l ON l.observation_id = o.id
@@ -1334,7 +1341,7 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     }
     // A line is at the instant its play is dated at, which is not what its
     // clock shows, and one that is not dated is at none.
-    let (line_where, line_params) = window_where(window, "pe.event_at_utc_ms");
+    let (line_where, line_params) = window_where(window, "o.source_item_id", "pe.event_at_utc_ms");
     let mut lines = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_device_log d ON d.observation_id = o.id

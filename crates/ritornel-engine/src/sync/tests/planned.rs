@@ -118,7 +118,7 @@ impl States {
     /// Wants track `n`, in a unit of its own.
     fn want(&mut self, n: i64, file: Result<Made, Unmade>) -> &mut Self {
         self.units.push(Unit {
-            source: SOURCE,
+            rule: SOURCE,
             tracks: vec![n],
         });
         self.tracks.insert(
@@ -243,14 +243,14 @@ fn what_is_wanted_and_not_there_is_added_and_a_second_run_does_nothing() {
     assert_eq!(
         told(&plan),
         [
-            (Kind::Add, Reason::Source, 1),
-            (Kind::Add, Reason::Source, 2),
-            (Kind::Add, Reason::Source, 3)
+            (Kind::Add, Reason::Rule, 1),
+            (Kind::Add, Reason::Rule, 2),
+            (Kind::Add, Reason::Rule, 3)
         ]
     );
     let add = &plan.actions[1];
     assert_eq!(add.path, Some(path(2)));
-    assert_eq!((add.source, add.album), (Some(SOURCE), Some(id(99))));
+    assert_eq!((add.rule, add.album), (Some(SOURCE), Some(id(99))));
     assert_eq!((add.expect_old, &add.old), (None, &None));
     assert_eq!(plan.figures.to_copy_bytes, 13_500);
     // Each is five clusters.
@@ -324,7 +324,7 @@ fn a_missing_file_is_added_again_only_once_it_was_asked_for_by_name() {
     );
     states.absent(1).absent(2);
     let plan = states.plan();
-    assert_eq!(told(&plan), [(Kind::Add, Reason::Source, 1)]);
+    assert_eq!(told(&plan), [(Kind::Add, Reason::Rule, 1)]);
     assert_eq!(plan.actions[0].path, Some(path(1)), "it goes where it was");
     let missing = |object| Closing {
         object,
@@ -490,7 +490,7 @@ fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
 fn what_cannot_be_written_is_blocked_and_what_is_there_stays() {
     // Nothing to write it from, or in no format the device plays.
     for (why, reason) in [
-        (Unmade::NoSource, Reason::NoSource),
+        (Unmade::NoMaster, Reason::NoMaster),
         (Unmade::NoFormat, Reason::NoFormat),
     ] {
         let mut states = States::new();
@@ -505,7 +505,7 @@ fn what_cannot_be_written_is_blocked_and_what_is_there_stays() {
     // Its master is away, or was lost since the last scan.
     for (master, reason) in [
         (Master::Unreachable, Reason::MasterUnavailable),
-        (Master::Gone, Reason::NoSource),
+        (Master::Gone, Reason::NoMaster),
     ] {
         let mut states = States::new();
         let mut retagged = made(1, 4_500);
@@ -549,7 +549,7 @@ fn a_file_in_the_place_of_a_folder_is_in_the_way_before_a_run_is_frozen() {
     let mut states = States::new();
     states.want(1, Ok(made(1, 4_500)));
     states.see("Music/Moss Arcade/Tin Weather II", 10);
-    assert_eq!(states.told(), [(Kind::Add, Reason::Source, 1)]);
+    assert_eq!(states.told(), [(Kind::Add, Reason::Rule, 1)]);
 }
 
 #[test]
@@ -585,7 +585,7 @@ fn of_two_files_of_a_track_the_one_that_is_as_it_would_be_written_is_its_own() {
     );
     assert_eq!(plan.actions[1].path, Some(mp3));
     // With nothing to choose by, the last written is.
-    states.tracks.get_mut(&1).unwrap().file = Err(Unmade::NoSource);
+    states.tracks.get_mut(&1).unwrap().file = Err(Unmade::NoMaster);
     let plan = states.plan();
     assert_eq!(plan.actions[0].path, Some(path(1)));
     assert_eq!(plan.actions[0].kind, Kind::Remove);
@@ -689,14 +689,14 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
         told(&plan),
         [
             (Kind::Remove, Reason::NotWanted, 5),
-            (Kind::Add, Reason::Source, 1),
-            (Kind::Add, Reason::Source, 2),
-            (Kind::Add, Reason::Source, 3)
+            (Kind::Add, Reason::Rule, 1),
+            (Kind::Add, Reason::Rule, 2),
+            (Kind::Add, Reason::Rule, 3)
         ]
     );
     assert_eq!((plan.cut.tracks, plan.cut.bytes), (2, 13_500));
-    assert_eq!(plan.by_source[0].cut.tracks, 2);
-    assert_eq!(plan.by_source[0].copy.tracks, 3);
+    assert_eq!(plan.by_rule[0].cut.tracks, 2);
+    assert_eq!(plan.by_rule[0].copy.tracks, 3);
     assert_eq!(
         plan.wanted,
         [(
@@ -718,7 +718,7 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
     );
     // Two sources claiming tracks from the same album count that album once in wanted_total.
     let second_source = Id::from_bytes([9; 16]);
-    states.units[0].source = second_source;
+    states.units[0].rule = second_source;
     let split = states.plan();
     assert_eq!(split.wanted.len(), 2);
     assert_eq!(split.wanted[0].1.albums + split.wanted[1].1.albums, 2);
@@ -742,15 +742,15 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
     }
     states.units = vec![
         Unit {
-            source: SOURCE,
+            rule: SOURCE,
             tracks: vec![1],
         },
         Unit {
-            source: SOURCE,
+            rule: SOURCE,
             tracks: vec![2, 3, 4],
         },
     ];
-    assert_eq!(states.told(), [(Kind::Add, Reason::Source, 1)]);
+    assert_eq!(states.told(), [(Kind::Add, Reason::Rule, 1)]);
 }
 
 #[test]
@@ -872,7 +872,7 @@ fn removes_come_first_then_replaces_that_shrink_then_those_that_grow_then_adds()
             (Kind::Remove, Reason::NotWanted, 4),
             (Kind::Replace, Reason::Tags, 3),
             (Kind::Replace, Reason::Tags, 2),
-            (Kind::Add, Reason::Source, 1),
+            (Kind::Add, Reason::Rule, 1),
             (Kind::Blocked, Reason::NoFormat, 5)
         ]
     );
@@ -952,7 +952,7 @@ fn an_unattended_sync_stops_where_many_files_went_or_are_wanted_no_more() {
             states.see(&path(n), 10);
             if n > gone + unwanted {
                 states.units.push(Unit {
-                    source: SOURCE,
+                    rule: SOURCE,
                     tracks: vec![n],
                 });
                 states.tracks.insert(

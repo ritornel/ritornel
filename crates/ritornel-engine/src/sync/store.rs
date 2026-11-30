@@ -23,7 +23,7 @@ use super::policy::{Policy, codec};
 use super::recover::{
     Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, marker_state, settle,
 };
-use super::subset::{Source, Unit, claim};
+use super::subset::{Rule, Unit, claim};
 use crate::library_store::Write;
 use crate::list::{ListError, row_tracks};
 use crate::playback::FileFacts;
@@ -401,10 +401,10 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
     })
 }
 
-fn sources(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Source>, ListError> {
+fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
-        "SELECT public_id, role, unit, query_json, row_limit FROM sync_source
+        "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
          WHERE target_id = ?1 ORDER BY position",
     )?;
     let stored: Vec<Stored> = statement
@@ -423,12 +423,12 @@ fn sources(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Sour
         .map(|(id, role, unit, query, limit)| {
             let saved: SavedQuery = serde_json::from_str(&query).map_err(Error::from)?;
             let limit = limit.and_then(|limit| usize::try_from(limit).ok());
-            Ok(Source {
+            Ok(Rule {
                 id,
                 role: match role.as_str() {
                     "always" => SyncDeviceRole::Always,
-                    "leave_out" => SyncDeviceRole::LeaveOut,
-                    _ => SyncDeviceRole::Rule,
+                    "exclude" => SyncDeviceRole::Exclude,
+                    _ => SyncDeviceRole::InOrder,
                 },
                 unit: if unit == "albums" {
                     SyncDeviceUnit::Albums
@@ -656,7 +656,7 @@ fn names(shown: &Shown) -> Names {
 }
 
 impl LibraryStore {
-    /// What a plan of `target` is made from: what its sources want now, each
+    /// What a plan of `target` is made from: what its rules want now, each
     /// track's file as it would be written, and what was written before.
     /// Every key and every tag is worked out from the library, so no file is
     /// opened. `plays` are the codecs the device plays, `roots` this
@@ -741,7 +741,7 @@ impl LibraryStore {
                     use ritornel_contract::transcode::TranscodeBlocked;
                     let why = match why {
                         TranscodeBlocked::NoFormat => Unmade::NoFormat,
-                        _ => Unmade::NoSource,
+                        _ => Unmade::NoMaster,
                     };
                     tracks.insert(appearance, track(Err(why)));
                     continue;
@@ -793,7 +793,7 @@ impl LibraryStore {
                 known,
             };
             estimates.learn(&one)?;
-            chosen.push((one, track(Err(Unmade::NoSource))));
+            chosen.push((one, track(Err(Unmade::NoMaster))));
         }
         for (one, mut track) in chosen {
             let from = master_format(one.copy);
@@ -921,8 +921,13 @@ impl LibraryStore {
                            WHERE a.run_id = sync_run.id
                              AND (a.state = 'failed'
                                   OR (a.state = 'conflict'
-                                      AND a.kind IN ('add', 'replace', 'remove'))))
+                                      AND a.kind IN ('add', 'replace', 'remove'))
+                                  OR (a.state = 'skipped'
+                                      AND a.kind IN ('add', 'replace', 'remove')
+                                      AND coalesce(a.error_code, '') <> 'skip_retags')))
                          THEN 'failed_in_part' ELSE 'complete' END,
+                         error_code = NULL,
+                         error_detail = NULL,
                          ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
                      WHERE public_id = ?1",
                     (run.0, write.now_ms(), write.rev()),
@@ -1275,7 +1280,7 @@ fn read_inputs(
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
-        units: claim(&sources(connection, row, now_ms)?),
+        units: claim(&rules(connection, row, now_ms)?),
         baselines: baselines(connection, row)?,
         doubted,
         copies: copies(connection, server)?,

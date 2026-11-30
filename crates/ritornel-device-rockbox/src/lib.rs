@@ -148,9 +148,6 @@ impl Family for Rockbox {
             Logging::Unknown
         };
         let mut notes = Vec::new();
-        if logging == Logging::Off {
-            notes.push("logging_off".to_owned());
-        }
         // Off unless it says otherwise, so a new file is not in Rockbox's
         // database until a person updates it.
         if !is(&said(&config, "tagcache_autoupdate"), "on") {
@@ -292,7 +289,7 @@ mod tests {
         assert_eq!(probe_with(None).log_clock, Some(LogClock::Local));
         let probe = probe_with(Some("play log: off\r\n"));
         assert_eq!(probe.logging, Logging::Off);
-        assert_eq!(probe.notes, ["logging_off", "database_manual"]);
+        assert_eq!(probe.notes, ["database_manual"]);
         // The last of a setting is what Rockbox goes by, in any case.
         let probe = probe_with(Some(
             "play log: off\nPlay Log: On\ntagcache_autoupdate: off\ntagcache_autoupdate: ON\n",

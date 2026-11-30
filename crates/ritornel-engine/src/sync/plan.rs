@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{
     Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceAmount,
-    SyncDeviceBasis, SyncDeviceBySource, SyncDeviceChoice, SyncDeviceCount, SyncDeviceCounts,
-    SyncDeviceFigures, SyncDeviceHow, SyncDeviceRoom, SyncDeviceSpace, SyncDeviceWhenFull,
+    SyncDeviceAttentionCode, SyncDeviceBasis, SyncDeviceByRule, SyncDeviceChoice, SyncDeviceCount,
+    SyncDeviceCounts, SyncDeviceFigures, SyncDeviceHow, SyncDeviceRoom, SyncDeviceSpace,
+    SyncDeviceWhenFull,
 };
 use ritornel_device::mounted::folded;
 use ritornel_device::{Object, ObjectKey, ObjectPath, Signature, Storage};
@@ -36,7 +37,7 @@ pub struct Track {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unmade {
     /// The library has no copy of it.
-    NoSource,
+    NoMaster,
     /// No copy is in a format the device plays, or may be made into one.
     NoFormat,
 }
@@ -236,8 +237,8 @@ pub struct Action {
     pub kind: Kind,
     /// Why.
     pub reason: Reason,
-    /// The source that wants it.
-    pub source: Option<Id>,
+    /// The rule that wants it.
+    pub rule: Option<Id>,
     /// The appearance.
     pub appearance: Option<i64>,
     /// The appearance's ID.
@@ -315,11 +316,11 @@ pub struct Plan {
     pub figures: Figures,
     /// Its figures without replaces for tags or a picture alone.
     pub figures_skipping_retags: Figures,
-    /// What it copies and cuts for each source.
-    pub by_source: Vec<SyncDeviceBySource>,
-    /// What each source comes to, cut or not.
+    /// What it copies and cuts for each rule.
+    pub by_rule: Vec<SyncDeviceByRule>,
+    /// What each rule comes to, cut or not.
     pub wanted: Vec<(Id, SyncDeviceAmount)>,
-    /// What all sources want together before any space cut, each album and
+    /// What all rules want together before any space cut, each album and
     /// track counted once.
     pub wanted_total: SyncDeviceAmount,
     /// How many tracks are to be encoded.
@@ -352,7 +353,7 @@ impl Plan {
                 "{} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
                 action.id,
                 action.reason,
-                action.source,
+                action.rule,
                 action.path,
                 action.old,
                 action.expect_old,
@@ -699,7 +700,7 @@ impl<'a> Making<'a> {
                     Wanted::Conflict
                 } else {
                     Wanted::Blocked(match why {
-                        Unmade::NoSource => Reason::NoSource,
+                        Unmade::NoMaster => Reason::NoMaster,
                         Unmade::NoFormat => Reason::NoFormat,
                     })
                 };
@@ -708,7 +709,7 @@ impl<'a> Making<'a> {
         let written = |done: Wanted| match self.master(track.appearance) {
             Master::Here => done,
             Master::Unreachable => Wanted::Blocked(Reason::MasterUnavailable),
-            Master::Gone => Wanted::Blocked(Reason::NoSource),
+            Master::Gone => Wanted::Blocked(Reason::NoMaster),
         };
         let extension = file.codec.extension();
         let mut new_path = || {
@@ -963,7 +964,7 @@ impl Making<'_> {
         for unit in self.inputs.units.iter().take(cut.units) {
             for appearance in &unit.tracks {
                 if let Some(track) = self.inputs.tracks.get(appearance) {
-                    actions.extend(self.action_of(track, unit.source));
+                    actions.extend(self.action_of(track, unit.rule));
                 }
             }
         }
@@ -1055,13 +1056,13 @@ impl Making<'_> {
         )
     }
 
-    fn action_of(&self, track: &Track, source: Id) -> Option<Action> {
+    fn action_of(&self, track: &Track, rule: Id) -> Option<Action> {
         let file = track.file.as_ref().ok();
         let base = |kind: Kind, reason: Reason, what: &str| Action {
             id: self.action_id(kind, what),
             kind,
             reason,
-            source: Some(source),
+            rule: Some(rule),
             appearance: Some(track.appearance),
             appearance_id: Some(track.id),
             album: track.album,
@@ -1078,7 +1079,7 @@ impl Making<'_> {
             Wanted::Add(path) => Some(Action {
                 path: Some(path.clone()),
                 file: file.cloned(),
-                ..base(Kind::Add, Reason::Source, path)
+                ..base(Kind::Add, Reason::Rule, path)
             }),
             Wanted::Replace {
                 reason,
@@ -1110,7 +1111,7 @@ impl Making<'_> {
                         library_bytes: file.map(|file| file.size.bytes),
                         ..conflict.clone()
                     },
-                    Some((track, source)),
+                    Some((track, rule)),
                 ))
             }
         }
@@ -1121,7 +1122,7 @@ impl Making<'_> {
             id: self.action_id(Kind::Remove, &baseline.path),
             kind: Kind::Remove,
             reason,
-            source: None,
+            rule: None,
             appearance: Some(baseline.appearance),
             appearance_id: Some(baseline.id),
             album: baseline.album,
@@ -1147,7 +1148,7 @@ impl Making<'_> {
         Action {
             id: self.action_id(Kind::Conflict, &baseline.path),
             kind: Kind::Conflict,
-            source: wanted.map(|(_, source)| source),
+            rule: wanted.map(|(_, rule)| rule),
             file: wanted.and_then(|(track, _)| track.file.clone().ok()),
             size: FileSize {
                 bytes: conflict.device_bytes,
@@ -1255,7 +1256,7 @@ impl Making<'_> {
                 .filter(|file| encoded(file) && (file.encode_ms == 0) == made)
                 .count() as u64
         };
-        let (by_source, wanted, wanted_total, cut_amount) = self.amounts(&actions, cut);
+        let (by_rule, wanted, wanted_total, cut_amount) = self.amounts(&actions, cut);
         let (gained, spent) = space_after(false);
         let unmanaged_bytes: u64 = unmanaged
             .iter()
@@ -1290,7 +1291,7 @@ impl Making<'_> {
             },
             figures: figures(false),
             figures_skipping_retags: figures(true),
-            by_source,
+            by_rule,
             wanted,
             wanted_total,
             encodes_needed: encodes(false),
@@ -1319,14 +1320,14 @@ impl Making<'_> {
         }
     }
 
-    /// What is copied and cut for each source, what each wants, what all want
+    /// What is copied and cut for each rule, what each wants, what all want
     /// together, and what is cut in all.
     fn amounts(
         &self,
         actions: &[Action],
         cut: &Cut,
     ) -> (
-        Vec<SyncDeviceBySource>,
+        Vec<SyncDeviceByRule>,
         Vec<(Id, SyncDeviceAmount)>,
         SyncDeviceAmount,
         SyncDeviceAmount,
@@ -1358,8 +1359,8 @@ impl Making<'_> {
         let mut left: HashMap<Id, Amount> = HashMap::new();
         let mut left_in_all = Amount::default();
         for (at, unit) in self.inputs.units.iter().enumerate() {
-            if !order.contains(&unit.source) {
-                order.push(unit.source);
+            if !order.contains(&unit.rule) {
+                order.push(unit.rule);
             }
             for track in unit
                 .tracks
@@ -1367,13 +1368,10 @@ impl Making<'_> {
                 .filter_map(|track| self.inputs.tracks.get(track))
             {
                 let bytes = track.file.as_ref().map_or(0, |file| file.size.bytes);
-                wanted
-                    .entry(unit.source)
-                    .or_default()
-                    .add(track.album, bytes);
+                wanted.entry(unit.rule).or_default().add(track.album, bytes);
                 wanted_in_all.add(track.album, bytes);
                 if at >= cut.units {
-                    left.entry(unit.source).or_default().add(track.album, bytes);
+                    left.entry(unit.rule).or_default().add(track.album, bytes);
                     left_in_all.add(track.album, bytes);
                 }
             }
@@ -1382,32 +1380,42 @@ impl Making<'_> {
             .iter()
             .filter(|action| matches!(action.kind, Kind::Add | Kind::Replace))
         {
-            if let Some(source) = action.source {
+            if let Some(rule) = action.rule {
                 copied
-                    .entry(source)
+                    .entry(rule)
                     .or_default()
                     .add(action.album, action.size.bytes);
             }
         }
-        let amount = |of: &HashMap<Id, Amount>, source: &Id| {
-            of.get(source).map(Amount::amount).unwrap_or_default()
+        let amount = |of: &HashMap<Id, Amount>, rule: &Id| {
+            of.get(rule).map(Amount::amount).unwrap_or_default()
         };
         (
             order
                 .iter()
-                .map(|source| SyncDeviceBySource {
-                    source_id: *source,
-                    copy: amount(&copied, source),
-                    cut: amount(&left, source),
+                .map(|rule| SyncDeviceByRule {
+                    rule_id: *rule,
+                    copy: amount(&copied, rule),
+                    cut: amount(&left, rule),
                 })
                 .collect(),
             order
                 .iter()
-                .map(|source| (*source, amount(&wanted, source)))
+                .map(|rule| (*rule, amount(&wanted, rule)))
                 .collect(),
             wanted_in_all.amount(),
             left_in_all.amount(),
         )
+    }
+}
+
+impl Plan {
+    /// Whether any wanted track is blocked because an unmanaged file already
+    /// occupies its path on the device.
+    pub fn has_path_taken(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| action.kind == Kind::Blocked && action.reason == Reason::PathTaken)
     }
 }
 
@@ -1424,12 +1432,12 @@ pub enum Breaker {
 }
 
 impl Breaker {
-    /// The word a client has text for.
-    pub const fn as_str(self) -> &'static str {
+    /// The typed contract attention code for this breaker.
+    pub const fn as_code(self) -> SyncDeviceAttentionCode {
         match self {
-            Self::DoesNotFit => "does_not_fit",
-            Self::Conflict => "conflict",
-            Self::ManyChanges => "many_changes",
+            Self::DoesNotFit => SyncDeviceAttentionCode::DoesNotFit,
+            Self::Conflict => SyncDeviceAttentionCode::Conflict,
+            Self::ManyChanges => SyncDeviceAttentionCode::ManyChanges,
         }
     }
 }

@@ -513,68 +513,13 @@ fn a_play_at_the_moment_a_file_took_over_is_of_the_new_one_and_of_neither_where_
     assert_eq!(
         at.rows(
             "SELECT so.source_item_id FROM observation_device_log d
-             LEFT JOIN sync_object so ON so.id = d.sync_object_id ORDER BY d.observation_id"
+             LEFT JOIN sync_object so ON so.id = d.sync_object_id
+             ORDER BY d.observation_id"
         ),
         ["1", "4", "-", "2"]
     );
     assert_eq!(at.plays().len(), 3);
     at.stands();
-}
-
-#[test]
-fn a_preview_takes_one_play_for_each_there_is_and_one_for_each_scrobble() {
-    let other = Id::from_bytes([0xd2; 16]);
-    let one = line(T0 - HOUR, 240_000, KITES);
-    let alike = |n: usize| one.repeat(n);
-    // The log has an endpoint of its own, as once it was read.
-    let opening = line(946_685_416_000, 1, "Music/theirs.mp3");
-    let preview = |at: &Rig, n: usize| {
-        let log = format!("{opening}{}", alike(n));
-        let read = DeviceLogRead {
-            target: at.target,
-            log: "playback.log",
-            bytes: log.as_bytes(),
-            host: at.server,
-            clock: Some(ClockPair {
-                device_ms: T0,
-                host_ms: T0,
-            }),
-            host_zone: Some("Etc/UTC"),
-        };
-        let sending = SendingTo {
-            account: at.account,
-            from_ms: 0,
-        };
-        at.library
-            .preview_device_log(&read, &RockboxDriver::default(), Some(sending))
-            .unwrap()
-            .to_scrobble
-    };
-    let rig = || {
-        let at = rig();
-        at.read(&opening);
-        at
-    };
-    let at = rig();
-    assert_eq!([preview(&at, 1), preview(&at, 2)], [1, 2]);
-    // Another log's play takes the first.
-    at.player(2, other, "another");
-    at.write_file(2, 1, KITES, T0 - DAY);
-    at.read_by(other, &alike(1), None);
-    assert_eq!([preview(&at, 1), preview(&at, 2)], [0, 1]);
-    at.read_by(other, &alike(2), None);
-    assert_eq!([preview(&at, 2), preview(&at, 3)], [0, 1]);
-    // And so it comes out.
-    at.read(&format!("{opening}{}", alike(3)));
-    assert_eq!(at.plays().len(), 3);
-    // A scrobble from elsewhere stands for one, and two for two.
-    let at = rig();
-    at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
-    assert_eq!([preview(&at, 1), preview(&at, 2)], [0, 1]);
-    at.scrobbled(T0 - HOUR - 240_000 + 1000, "Paper Kites");
-    assert_eq!([preview(&at, 2), preview(&at, 3)], [0, 1]);
-    at.read(&format!("{opening}{}", alike(3)));
-    assert_eq!(at.plan(), 1);
 }
 
 #[test]
@@ -619,26 +564,8 @@ fn a_possible_repeat_that_a_zone_dates_later_takes_no_play_of_another_log() {
         device_ms: T0 + ahead,
         host_ms: T0,
     });
-    let read = DeviceLogRead {
-        target: at.target,
-        log: "playback.log",
-        bytes: log.as_bytes(),
-        host: at.server,
-        clock,
-        host_zone: Some("Etc/UTC"),
-    };
-    let sending = SendingTo {
-        account: at.account,
-        from_ms: 0,
-    };
-    let preview = at
-        .library
-        .preview_device_log(&read, &RockboxDriver::default(), Some(sending))
-        .unwrap();
-    assert_eq!(preview.to_scrobble, 1);
-    // And so it comes out: the first joins the one play there is (`other`'s
-    // play plus the one new play from `at.target` are planned; `other`'s
-    // `possible_repeat` is not).
+    // The first joins the one play there is (`other`'s play plus the one new
+    // play from `at.target` are planned; `other`'s `possible_repeat` is not).
     assert_eq!(at.plan(), 1);
     at.read_by(at.target, &log, clock);
     assert_eq!(at.plays().len(), 3);
@@ -659,17 +586,18 @@ fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
         line(T0 - HOUR, 240_000, KITES)
     ));
     let matched = "SELECT so.source_item_id FROM observation_device_log d
-         LEFT JOIN sync_object so ON so.id = d.sync_object_id ORDER BY d.observation_id";
+         LEFT JOIN sync_object so ON so.id = d.sync_object_id
+         ORDER BY d.observation_id";
     assert_eq!(at.rows(matched), ["4", "4"]);
     // With nothing after it, it is of no file.
     let at = rig();
     at.end_file(KITES, T0 - DAY);
     at.read(&line(reset, 240_000, KITES));
     assert_eq!(at.rows(matched), ["-"]);
-    // One that ended so after its line was read keeps its bounds in order.
+    // One that ended a millisecond after it began still keeps its bounds in order.
     let at = rig();
     at.read(&line(reset, 240_000, KITES));
-    at.end_file(KITES, T0 - DAY);
+    at.end_file(KITES, T0 - DAY + 1);
     at.library
         .rebuild_history(request(), false, |_| String::new())
         .unwrap();
@@ -680,7 +608,7 @@ fn an_undated_play_is_not_of_a_file_that_ended_as_it_began() {
 }
 
 #[test]
-fn a_log_is_only_previewed_until_its_player_is_set_up_and_its_plays_are_read() {
+fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
     let agreed = Some(ClockPair {
         device_ms: T0,
         host_ms: T0,
@@ -710,167 +638,6 @@ fn a_log_is_only_previewed_until_its_player_is_set_up_and_its_plays_are_read() {
         };
         assert!(at.library.ingest_device_log(&read, &driver).is_err());
         assert_eq!(at.rows(written), ["0"], "{unread}");
-        let preview = at.library.preview_device_log(&read, &driver, None).unwrap();
-        assert_eq!((preview.read, preview.matched), (3, 0));
-        assert_eq!(at.rows(written), ["0"], "{unread}");
-    }
-    // One that would take a forgotten player's endpoint sees what it would
-    // come to, and takes nothing.
-    let at = rig();
-    let opening = line(T0 - HOUR, 240_000, KITES);
-    at.read(&opening);
-    at.forget(1);
-    let new = Id::from_bytes([0xd2; 16]);
-    at.player(2, new, "serial");
-    at.sql("UPDATE sync_target SET setup = 'new' WHERE id = 2".to_owned());
-    let longer = format!(
-        "{opening}{}{}{}",
-        line(T0 - HOUR / 2, 240_000, LANTERN),
-        line(T0 - HOUR / 3, 20_000, LANTERN),
-        line(T0 - HOUR, 240_000, "Music/theirs.mp3")
-    );
-    let read = DeviceLogRead {
-        target: new,
-        log: "playback.log",
-        bytes: longer.as_bytes(),
-        host: at.server,
-        clock: agreed,
-        host_zone: Some("Etc/UTC"),
-    };
-    let sending = SendingTo {
-        account: at.account,
-        from_ms: 0,
-    };
-    let before = at.rows(written);
-    let preview = |read: &DeviceLogRead<'_>, sending| {
-        at.library
-            .preview_device_log(read, &driver, sending)
-            .unwrap()
-    };
-    let found = preview(&read, Some(sending));
-    assert_eq!((found.read, found.matched, found.to_scrobble), (3, 2, 1));
-    assert_eq!(preview(&read, None).to_scrobble, 0);
-    // One of another listener's, one that is bound to nothing, and one the
-    // account has from elsewhere.
-    at.sql(
-        "INSERT INTO listener (id, public_id, name, rev) VALUES (50, randomblob(16), 'Other', 1);
-         UPDATE sync_target SET listener_id = 50 WHERE id = 2"
-            .to_owned(),
-    );
-    assert_eq!(preview(&read, Some(sending)).to_scrobble, 0);
-    at.sql("UPDATE sync_target SET listener_id = NULL WHERE id = 2".to_owned());
-    assert_eq!(preview(&read, Some(sending)).to_scrobble, 1);
-    let late = SendingTo {
-        from_ms: T0,
-        ..sending
-    };
-    assert_eq!(preview(&read, Some(late)).to_scrobble, 0);
-    let unchecked = DeviceLogRead {
-        clock: None,
-        ..read
-    };
-    assert_eq!(preview(&unchecked, Some(sending)).to_scrobble, 1);
-    let wrong_clock = DeviceLogRead {
-        clock: Some(ClockPair {
-            device_ms: T0 + 2 * MINUTE,
-            host_ms: T0,
-        }),
-        ..read
-    };
-    assert_eq!(preview(&wrong_clock, Some(sending)).to_scrobble, 0);
-    assert_eq!(at.rows(written), before);
-    at.scrobbled(T0 - HOUR / 2 - 240_000, "Lanternfish");
-    assert_eq!(preview(&read, Some(sending)).to_scrobble, 0);
-    let sooner = longer.replace(
-        &line(T0 - HOUR / 2, 240_000, LANTERN),
-        &line(T0 - HOUR / 4, 240_000, LANTERN),
-    );
-    let sooner = DeviceLogRead {
-        bytes: sooner.as_bytes(),
-        ..read
-    };
-    assert_eq!(preview(&sooner, Some(sending)).to_scrobble, 1);
-    // A play that another log's line made already is the one it would join.
-    let third = Id::from_bytes([0xd3; 16]);
-    at.player(3, third, "elsewhere");
-    at.write_file(3, 2, LANTERN, T0 - DAY);
-    at.read_by(third, &line(T0 - HOUR / 4, 240_000, LANTERN), None);
-    assert_eq!(preview(&sooner, Some(sending)).to_scrobble, 0);
-    let sooner = longer.replace(
-        &line(T0 - HOUR / 2, 240_000, LANTERN),
-        &line(T0 - HOUR / 5, 240_000, LANTERN),
-    );
-    let sooner = DeviceLogRead {
-        bytes: sooner.as_bytes(),
-        ..read
-    };
-    assert_eq!(preview(&sooner, Some(sending)).to_scrobble, 1);
-    at.sql(
-        "DROP TRIGGER assignment_no_delete; DELETE FROM assignment WHERE source_item_id = 2"
-            .to_owned(),
-    );
-    let unbound = preview(&sooner, Some(sending));
-    assert_eq!((unbound.matched, unbound.to_scrobble), (2, 0));
-}
-
-#[test]
-fn a_player_set_up_again_takes_its_old_endpoint_only_on_evidence_that_points_one_way() {
-    let log = format!(
-        "{}{}",
-        line(T0 - HOUR, 240_000, KITES),
-        line(T0 - 30 * MINUTE, 240_000, LANTERN)
-    );
-    let (opening, again) = (&log[..line(T0 - HOUR, 240_000, KITES).len()], &log);
-    let new = Id::from_bytes([0xd2; 16]);
-    let endpoints = "SELECT count(*) FROM history_endpoint WHERE kind = 'device_log'";
-    // The volume it was known by, and a log that opens with what is held.
-    let at = rig();
-    at.read(opening);
-    at.forget(1);
-    at.player(2, new, "serial");
-    let done = at.read_by(new, again, None);
-    assert!(done.rebound);
-    assert_eq!(
-        (done.lines, done.matched),
-        (1, 1),
-        "its old files are known"
-    );
-    assert_eq!(at.rows(endpoints), ["1"]);
-    assert_eq!(at.plays().len(), 2);
-    at.stands();
-    // Another volume, another log, a player still in use, or an archive that
-    // holds nothing.
-    for why in ["volume", "log", "in use", "empty", "two"] {
-        let at = rig();
-        match why {
-            "empty" => drop(at.read("")),
-            _ => drop(at.read(opening)),
-        }
-        let mut serial = "serial";
-        match why {
-            "volume" => serial = "another",
-            "two" => {
-                // Two forgotten players of that volume with the same log.
-                at.forget(1);
-                at.player(3, Id::from_bytes([0xd3; 16]), "elsewhere");
-                at.read_by(Id::from_bytes([0xd3; 16]), opening, None);
-                at.forget(3);
-                at.sql("UPDATE sync_target_identity SET volume_serial = 'serial'".to_owned());
-            }
-            _ => {}
-        }
-        if why != "in use" {
-            at.forget(1);
-        }
-        at.player(2, new, serial);
-        let read = match why {
-            "log" => format!("# another\n{log}"),
-            _ => log.clone(),
-        };
-        let done = at.read_by(new, &read, None);
-        assert!(!done.rebound, "{why}");
-        // The lines are of no file this player was sent, and say so.
-        assert_eq!((done.lines, done.matched), (2, 0), "{why}");
     }
 }
 
@@ -1505,15 +1272,14 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
 }
 
 #[test]
-fn readopting_a_forgotten_endpoint_rederives_plays_and_export_keeps_forgotten_utc() {
-    // Target 1 ('local') ingests a matched and an unmatched line in
-    // America/New_York and is forgotten.
+fn forgotten_target_keeps_its_utc_clock_and_readding_creates_a_fresh_endpoint() {
     let at = rig();
-    let local_end = T0 - 6 * HOUR;
+    at.sql("UPDATE sync_target SET log_clock = 'utc' WHERE id = 1".into());
+    let wall_end = T0 - 6 * HOUR;
     let log = format!(
         "{}{}",
-        line(local_end, 240_000, KITES),
-        line(local_end, 240_000, "Music/unmatched.mp3")
+        line(wall_end, 240_000, KITES),
+        line(wall_end, 240_000, "Music/unmatched.mp3")
     );
     at.library
         .ingest_device_log(
@@ -1528,48 +1294,10 @@ fn readopting_a_forgotten_endpoint_rederives_plays_and_export_keeps_forgotten_ut
             &RockboxDriver::default(),
         )
         .unwrap();
-    assert_eq!(
-        at.plays(),
-        [format!(
-            "{} 1 device_wall listened",
-            local_end + 5 * HOUR - 240_000
-        )]
-    );
     at.forget(1);
-
-    // Target 2 shares the volume ("serial"), has log_clock explicitly set to
-    // 'utc', and re-adopts the forgotten endpoint with the identical log.
-    let second = Id::from_bytes([0xd8; 16]);
-    at.player(2, second, "serial");
-    at.sql("UPDATE sync_target SET log_clock = 'utc' WHERE id = 2".into());
-    let done = at
-        .library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: second,
-                log: "playback.log",
-                bytes: log.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
-        .unwrap();
-    assert!(done.rebound);
-    assert_eq!(done.lines, 0);
-    // Existing play must be rederived immediately under 'utc' (5h earlier).
-    assert_eq!(
-        at.plays(),
-        [format!("{} 1 device_wall listened", local_end - 240_000)]
-    );
     at.stands();
 
-    // Forgetting Target 2 keeps 'utc' (most recently forgotten) for both the
-    // matched line (whose sync_object belonged to Target 1) and the unmatched
-    // line in export and rebuild.
-    at.sql("UPDATE sync_target SET setup = 'forgotten', forgotten_at_ms = 2 WHERE id = 2".into());
-    at.stands();
+    // Export and rebuild keep 'utc' for the forgotten target's endpoint.
     let into = crate::testing::Scratch::new();
     at.library.export_record(into.path(), T0 + 10_000).unwrap();
     let text = std::fs::read_to_string(into.path().join("observations.jsonl")).unwrap();
@@ -1583,108 +1311,16 @@ fn readopting_a_forgotten_endpoint_rederives_plays_and_export_keeps_forgotten_ut
         assert_eq!(row["deviceLog"]["logClock"], "utc");
     }
 
-    // Target 3 with log_clock = NULL inherits 'utc' on re-adoption.
-    let third = Id::from_bytes([0xd9; 16]);
-    at.player(3, third, "serial");
-    let done = at
-        .library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: third,
-                log: "playback.log",
-                bytes: log.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
-        .unwrap();
-    assert!(done.rebound);
+    // Re-adding a player on the same volume creates a fresh endpoint and does
+    // not match Target 1's old files.
+    let second = Id::from_bytes([0xd8; 16]);
+    at.player(2, second, "serial");
+    let done = at.read_by(second, &log, None);
+    assert_eq!((done.lines, done.matched), (2, 0));
     assert_eq!(
-        at.rows("SELECT log_clock FROM sync_target WHERE id = 3"),
-        ["utc"]
+        at.rows("SELECT count(*) FROM history_endpoint WHERE kind = 'device_log'"),
+        ["2"]
     );
-    at.stands();
-}
-
-#[test]
-fn restore_reconciles_device_plays_across_a_log_clock_flip_without_double_scrobbling() {
-    let restore = |at: &Rig| {
-        at.library
-            .write(request(), move |write| {
-                hold_sending(write.connection(), T0)?;
-                Ok(String::new())
-            })
-            .unwrap();
-    };
-    let local_end = T0 - 6 * HOUR;
-    let utc_start = local_end - 240_000;
-    let log = line(local_end, 240_000, KITES);
-
-    // (a) Unplanned and pre-planned pending deliveries at hold release: backup
-    // had 'local' (NYC, +5h), post-backup flipped to 'utc' and scrobbled at
-    // utc_start.
-    for pre_planned in [false, true] {
-        let at = rig();
-        at.library
-            .ingest_device_log(
-                &DeviceLogRead {
-                    target: at.target,
-                    log: "playback.log",
-                    bytes: log.as_bytes(),
-                    host: at.server,
-                    clock: None,
-                    host_zone: Some("America/New_York"),
-                },
-                &RockboxDriver::default(),
-            )
-            .unwrap();
-        if pre_planned {
-            assert_eq!(at.plan(), 1);
-        }
-        restore(&at);
-        at.scrobbled(utc_start, "Paper Kites");
-        assert!(at.library.release_hold(at.account).unwrap());
-        assert_eq!(
-            at.library.delivery_counts(at.account).unwrap(),
-            [("accepted".to_owned(), 1)],
-            "pre_planned={pre_planned}"
-        );
-        assert_eq!(at.plan(), 0, "pre_planned={pre_planned}");
-        assert!(at.due().is_empty(), "pre_planned={pre_planned}");
-        assert_eq!(at.plays().len(), 1, "pre_planned={pre_planned}");
-        at.stands();
-    }
-
-    // (b) Late ingest after hold release: backup taken before log read under
-    // 'local' (NYC); post-backup switched to 'utc' and scrobbled at utc_start;
-    // restored library imports utc_start, releases hold, then reads the log.
-    let at = rig();
-    restore(&at);
-    at.scrobbled(utc_start, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.clock.set(T0 + HOUR);
-    at.library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: at.target,
-                log: "playback.log",
-                bytes: log.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
-        .unwrap();
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 1)]
-    );
-    assert_eq!(at.plan(), 0);
-    assert!(at.due().is_empty());
-    assert_eq!(at.plays().len(), 1);
     at.stands();
 }
 
@@ -1724,158 +1360,49 @@ fn a_corroborating_line_reports_its_primary_plays_clock_status() {
 }
 
 #[test]
-fn shifted_restore_matching_never_steals_exact_echoes_or_moves_attempted_deliveries() {
-    let restore = |at: &Rig| {
-        at.library
-            .write(request(), move |write| {
-                hold_sending(write.connection(), T0)?;
-                Ok(String::new())
-            })
-            .unwrap();
-    };
-    let ends = [
-        T0 - 4 * HOUR,
-        T0 - 4 * HOUR + 15 * MINUTE,
-        T0 - 4 * HOUR + 30 * MINUTE,
-        T0 - 4 * HOUR + 45 * MINUTE,
-    ];
-    let log: String = ends.iter().map(|&end| line(end, 240_000, KITES)).collect();
-
-    // Probe 1 (`release_hold`): 4 plays 15 min apart, imports at plays 1..=3,
-    // play 0 unsent -> plays 1..=3 match exact seconds; ONLY play 0 is sent.
+fn unchanged_read_between_path_replacement_and_undated_line_survives_rebuild() {
     let at = rig();
-    at.read_by(at.target, &log, None);
-    restore(&at);
-    for &end in &ends[1..] {
-        at.scrobbled(end - 240_000, "Paper Kites");
-    }
-    assert!(at.library.release_hold(at.account).unwrap());
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 3)]
-    );
-    assert_eq!(at.plan(), 1);
-    let [due] = at.due().try_into().unwrap();
-    assert_eq!(due.timestamp_s, (ends[0] - 240_000) / 1000);
+    // Read 1 at T0 brings in a dated play of KITES (Track 1).
+    let first = line(T0 - HOUR, 240_000, KITES);
+    let done = at.read_by(at.target, &first, None);
+    assert_eq!((done.lines, done.matched), (1, 1));
+
+    // Track 2 replaces Track 1 at KITES at T0 + 1h, then an unchanged read at
+    // T0 + 2h advances last_read_at_ms without inserting a device_log_read row.
+    at.end_file(KITES, T0 + HOUR);
+    at.write_file(1, 2, KITES, T0 + HOUR);
+    at.clock.set(T0 + 2 * HOUR);
+    let unchanged = at.read_by(at.target, &first, None);
+    assert_eq!((unchanged.lines, unchanged.matched), (0, 0));
+
+    // At T0 + 3h, an undated line (epoch 0 / bogus clock) arrives at KITES.
+    // Because the match is decided once at ingest and stored directly on
+    // observation_device_log, both ingest and a full rebuild keep Track 2.
+    at.clock.set(T0 + 3 * HOUR);
+    let both = format!("{first}{}", line(0, 240_000, KITES));
+    let done = at.read_by(at.target, &both, None);
+    assert_eq!((done.lines, done.matched), (1, 1));
+    assert_eq!(at.plays().len(), 2);
     at.stands();
+    assert_eq!(at.plays().len(), 2);
+}
 
-    // Probe 2 (late ingest batch): same 4 plays read after hold release ->
-    // plays 1..=3 match exact seconds; ONLY play 0 is sent.
+#[test]
+fn single_overlapping_lifetime_matches_even_with_wrong_clock_and_redates_on_clock_flip() {
     let at = rig();
-    restore(&at);
-    for &end in &ends[1..] {
-        at.scrobbled(end - 240_000, "Paper Kites");
-    }
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.clock.set(T0 + HOUR);
-    at.read_by(at.target, &log, None);
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 3)]
-    );
-    assert_eq!(at.plan(), 1);
-    let [due] = at.due().try_into().unwrap();
-    assert_eq!(due.timestamp_s, (ends[0] - 240_000) / 1000);
-    at.stands();
-
-    // Probe 3 (two players, one scrobble_plays = 0 at 12:00, one scrobbling at
-    // 12:15, import at 12:15): scrobbling player's exact play takes the import
-    // and nothing is re-sent.
-    let at = rig();
-    let other = Id::from_bytes([0xdb; 16]);
-    at.player(2, other, "other-serial");
-    at.write_file(2, 1, KITES, T0 - DAY);
-    at.sql("UPDATE sync_target SET scrobble_plays = 0 WHERE id = 1".into());
-    at.read_by(at.target, &line(ends[0], 240_000, KITES), None);
-    at.read_by(other, &line(ends[1], 240_000, KITES), None);
-    restore(&at);
-    at.scrobbled(ends[1] - 240_000, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 1)]
-    );
-    assert_eq!(at.plan(), 0);
-    assert!(at.due().is_empty());
-    at.stands();
-
-    // Probe 4 (attempted pending delivery): attempts > 0 stays pinned to its
-    // queued second and never accepts a 15-minute-shifted import.
-    let at = rig();
-    at.read_by(at.target, &line(ends[0], 240_000, KITES), None);
-    assert_eq!(at.plan(), 1);
-    let [due] = at.due().try_into().unwrap();
-    at.library
-        .settle_deliveries(vec![(
-            due.delivery,
-            Settled::Later {
-                detail: "retry".to_owned(),
-                at_ms: T0,
-            },
-        )])
-        .unwrap();
-    restore(&at);
-    at.scrobbled(ends[1] - 240_000, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("pending".to_owned(), 1)]
-    );
-    let [still] = at.due().try_into().unwrap();
-    assert_eq!(still.timestamp_s, (ends[0] - 240_000) / 1000);
-    at.stands();
-
-    // Probe 5 (fresh post-restore file): hold releases at T0, file is synced
-    // at T0 + 5m, played at T0 + 15m -> must NOT match an import at T0 - 45m
-    // whose implied end predates `written_at_ms`.
-    let at = rig();
-    at.scrobbled(T0 - 45 * MINUTE, "Paper Kites");
-    restore(&at);
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.sql(format!(
-        "DROP TRIGGER sync_object_ends_once;
-         UPDATE sync_object SET written_at_ms = {} WHERE object_key = '{KITES}'",
-        T0 + 5 * MINUTE
-    ));
-    at.clock.set(T0 + 25 * MINUTE);
-    at.read_by(at.target, &line(T0 + 19 * MINUTE, 240_000, KITES), None);
-    assert!(at.library.delivery_counts(at.account).unwrap().is_empty());
-    assert_eq!(at.plan(), 1);
-    at.stands();
-
-    // Probe 6 (unrelated play at same second): Track A at S has its own
-    // accepted echo; late Track B with opposite-clock import at S still
-    // reconciles instead of being blocked by Track A.
-    let at = rig();
-    let local_end = T0 - 6 * HOUR;
-    let utc_start = local_end - 240_000;
-    at.read_by(
-        at.target,
-        &line(utc_start + 240_000, 240_000, LANTERN),
-        None,
-    );
-    assert_eq!(at.plan(), 1);
-    let [due_lantern] = at.due().try_into().unwrap();
-    at.library
-        .settle_deliveries(vec![(
-            due_lantern.delivery,
-            Settled::Accepted {
-                artist: "Invented Artist".to_owned(),
-                title: "Lanternfish".to_owned(),
-            },
-        )])
-        .unwrap();
-    restore(&at);
-    at.scrobbled(utc_start, "Lanternfish");
-    at.scrobbled(utc_start, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.clock.set(T0 + HOUR);
+    // Track 1 is the only lifetime at KITES. Target starts as 'local' in
+    // America/New_York (UTC-5), while the device actually wrote UTC wall time
+    // T0 - 1h. Under 'local' that reads as T0 + 4h (> read_at_ms T0), so it is
+    // out of bounds at ingest — yet because Track 1 is the unique overlapping
+    // lifetime, it still matches immediately as undated and dates cleanly once
+    // log_clock flips to 'utc'.
+    let utc_end = T0 - HOUR;
     at.library
         .ingest_device_log(
             &DeviceLogRead {
                 target: at.target,
                 log: "playback.log",
-                bytes: line(local_end, 240_000, KITES).as_bytes(),
+                bytes: line(utc_end, 240_000, KITES).as_bytes(),
                 host: at.server,
                 clock: None,
                 host_zone: Some("America/New_York"),
@@ -1883,235 +1410,98 @@ fn shifted_restore_matching_never_steals_exact_echoes_or_moves_attempted_deliver
             &RockboxDriver::default(),
         )
         .unwrap();
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 2)]
-    );
+    assert_eq!(at.plays(), ["- 1 none listened"]);
     assert_eq!(at.plan(), 0);
     at.stands();
 
-    // Probe 7 (exact corrected-name echo beats shifted match): Play at ends[0]
-    // is "Paper Kites", play at ends[1] is "Paper Kites (Remastered)", import
-    // at ends[1] is "Paper Kites" -> ends[1] claims the corrected exact echo
-    // and ends[0] is sent.
-    let at = rig();
-    at.sql(
-        "UPDATE track_appearance SET display_title = 'Paper Kites (Remastered)' WHERE id = 2"
-            .into(),
-    );
-    at.sql("UPDATE recording SET display_title = 'Paper Kites (Remastered)' WHERE id = 2".into());
-    let mixed = format!(
-        "{}{}",
-        line(ends[0], 240_000, KITES),
-        line(ends[1], 240_000, LANTERN)
-    );
-    at.read_by(at.target, &mixed, None);
-    restore(&at);
-    at.scrobbled(ends[1] - 240_000, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 1)]
-    );
-    assert_eq!(at.plan(), 1);
-    let [due] = at.due().try_into().unwrap();
-    assert_eq!(due.timestamp_s, (ends[0] - 240_000) / 1000);
-    at.stands();
-
-    // Probe 8 (same-batch exact match does not block shifted same-artist echo):
-    // Track A at S and Track B shifted to S (opposite log_clock) arrive in the
-    // SAME batch (both release_hold and late ingest) with both imports at S.
-    // Track A claims its exact echo in Tier 0 and no longer reserves B's echo.
-    let at = rig();
-    let shared_end = T0 - 6 * HOUR; // local wall = utc_s when read as UTC
-    let shared_start = shared_end - 240_000;
-    // Target is `local` (America/New_York, UTC-5):
-    // - Lanternfish logged with wall `shared_end - 5h` -> derived start = `shared_start` (exact).
-    // - Paper Kites logged with wall `shared_end` -> derived start = `shared_start + 5h`,
-    //   `alt_play_s` (UTC) = `shared_start`.
-    let batch = format!(
-        "{}{}",
-        line(shared_end - 5 * HOUR, 240_000, LANTERN),
-        line(shared_end, 240_000, KITES),
-    );
-    // 8a: release_hold batch
     at.library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: at.target,
-                log: "playback.log",
-                bytes: batch.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
-        .unwrap();
-    restore(&at);
-    at.scrobbled(shared_start, "Lanternfish");
-    at.scrobbled(shared_start, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 2)]
-    );
-    assert_eq!(at.plan(), 0);
-    at.stands();
-
-    // 8b: late-ingest batch after release_hold
-    let at = rig();
-    restore(&at);
-    at.scrobbled(shared_start, "Lanternfish");
-    at.scrobbled(shared_start, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.clock.set(T0 + HOUR);
-    at.library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: at.target,
-                log: "playback.log",
-                bytes: batch.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
+        .write(request(), |write| {
+            write
+                .connection()
+                .execute("UPDATE sync_target SET log_clock = 'utc' WHERE id = 1", [])?;
+            let endpoint: i64 = write.connection().query_row(
+                "SELECT endpoint_id FROM sync_target WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            crate::history_store::rederive_endpoint_plays(write, endpoint)?;
+            Ok(String::new())
+        })
         .unwrap();
     assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 2)]
+        at.plays(),
+        [format!("{} 1 device_wall listened", utc_end - 240_000)]
     );
-    assert_eq!(at.plan(), 0);
-    at.stands();
-
-    // Probe 9 (whole-second end lifetime bound): an import at S with exact
-    // 240_000 ms elapsed implies whole-second end `S + 240s` (`.000`), which is
-    // rejected when the file was written at `S + 240s + 500 ms` and accepted at
-    // `S + 240s`.
-    let at = rig();
-    let imp_start = T0 - 2 * HOUR;
-    let imp_end = imp_start + 240_000;
-    at.sql(format!(
-        "DROP TRIGGER sync_object_ends_once;
-         UPDATE sync_object SET written_at_ms = {} WHERE object_key = '{KITES}'",
-        imp_end + 500
-    ));
-    restore(&at);
-    at.scrobbled(imp_start, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.clock.set(T0 + HOUR);
-    at.read_by(at.target, &line(imp_end + HOUR, 240_000, KITES), None);
-    assert!(at.library.delivery_counts(at.account).unwrap().is_empty());
     assert_eq!(at.plan(), 1);
-    at.stands();
-
-    let at = rig();
-    at.sql(format!(
-        "DROP TRIGGER sync_object_ends_once;
-         UPDATE sync_object SET written_at_ms = {} WHERE object_key = '{KITES}'",
-        imp_end
-    ));
-    restore(&at);
-    at.scrobbled(imp_start, "Paper Kites");
-    assert!(at.library.release_hold(at.account).unwrap());
-    at.clock.set(T0 + HOUR);
-    at.read_by(at.target, &line(imp_end + HOUR, 240_000, KITES), None);
-    assert_eq!(
-        at.library.delivery_counts(at.account).unwrap(),
-        [("accepted".to_owned(), 1)]
-    );
-    assert_eq!(at.plan(), 0);
     at.stands();
 }
 
 #[test]
-fn readoption_preview_accounts_for_clock_shift_on_shared_play() {
-    // Endpoint 1 (forgotten, 'local' NYC) and Endpoint 2 ('utc') share a play
-    // at 17:00Z (12:00 local on Endpoint 1, 17:00 utc on Endpoint 2).
+fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off() {
     let at = rig();
-    let other = Id::from_bytes([0xdc; 16]);
-    at.player(2, other, "other-serial");
-    at.write_file(2, 1, KITES, T0 - DAY);
-    at.sql("UPDATE sync_target SET log_clock = 'utc' WHERE id = 2".into());
-    let local_1200 = T0 - 6 * HOUR;
-    let utc_1700 = local_1200 + 5 * HOUR;
-    let first_log = line(local_1200, 240_000, KITES);
+    at.sql("UPDATE sync_target SET read_plays = 0 WHERE id = 1".into());
+    // End epoch 1 and open epoch 2, baselining a pre-existing foreign log that
+    // ends with an unterminated partial line.
+    at.sql(format!(
+        "UPDATE sync_object SET ended_at_ms = {T0}, end_reason = 'epoch_ended' WHERE target_id = 1 AND ended_at_ms IS NULL;
+         UPDATE sync_target_epoch SET ended_at_ms = {T0} WHERE id = 1;
+         INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
+         VALUES (2, 1, 2, randomblob(16), {T0}, 2);"
+    ));
+    let foreign_whole = line(T0 - 2 * HOUR, 240_000, KITES);
+    let partial_prefix = format!("{}:240000:240000:/<HDD0>/", wall(T0 - HOUR));
+    let baseline = format!("{foreign_whole}{partial_prefix}");
     at.library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: at.target,
-                log: "playback.log",
-                bytes: first_log.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
+        .baseline_device_log(&DeviceLogRead {
+            target: at.target,
+            log: "playback.log",
+            bytes: baseline.as_bytes(),
+            host: at.server,
+            clock: None,
+            host_zone: Some("Etc/UTC"),
+        })
         .unwrap();
-    at.library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: other,
-                log: "playback.log",
-                bytes: line(utc_1700, 240_000, KITES).as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("Etc/UTC"),
-            },
-            &RockboxDriver::default(),
-        )
-        .unwrap();
-    assert_eq!(at.plays().len(), 1);
-    at.forget(1);
+    // Baseline creates zero observations and does not stamp last_read_at_ms
+    // while read_plays is off.
+    assert_eq!(at.rows("SELECT count(*) FROM history_observation"), ["0"]);
+    assert_eq!(
+        at.rows("SELECT last_read_at_ms FROM sync_target WHERE id = 1"),
+        ["-"]
+    );
 
-    // Target 3 ('utc') re-adopts Endpoint 1 with a new line at 17:00 UTC.
-    // Re-adoption will move Endpoint 1's old line to 12:00Z, leaving Endpoint
-    // 2's 17:00Z play free for the new line to join — so preview must report 0
-    // to scrobble, matching ingest.
-    let adopter = Id::from_bytes([0xdd; 16]);
-    at.player(3, adopter, "serial");
-    at.sql("UPDATE sync_target SET log_clock = 'utc' WHERE id = 3".into());
-    let extended = format!("{first_log}{}", line(utc_1700, 240_000, KITES));
-    let sending = Some(SendingTo {
-        account: at.account,
-        from_ms: 0,
-    });
-    let preview = at
-        .library
-        .preview_device_log(
-            &DeviceLogRead {
-                target: adopter,
-                log: "playback.log",
-                bytes: extended.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-            sending,
-        )
-        .unwrap();
-    assert_eq!(preview.to_scrobble, 0);
+    // Enable read_plays and write Track 2 at KITES in epoch 2.
+    at.sql("UPDATE sync_target SET read_plays = 1 WHERE id = 1".into());
+    at.sql(format!(
+        "INSERT INTO sync_object
+           (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         SELECT 1, 2, a.appearance_id, a.source_item_id, si.current_revision_id,
+                '{KITES}', zeroblob(32), 9, zeroblob(32), zeroblob(32), {}, 2
+         FROM assignment a JOIN source_item si ON si.id = a.source_item_id WHERE a.id = 2",
+        T0 + MINUTE
+    ));
 
-    let done = at
-        .library
-        .ingest_device_log(
-            &DeviceLogRead {
-                target: adopter,
-                log: "playback.log",
-                bytes: extended.as_bytes(),
-                host: at.server,
-                clock: None,
-                host_zone: Some("America/New_York"),
-            },
-            &RockboxDriver::default(),
-        )
-        .unwrap();
-    assert!(done.rebound);
-    // Old line moved to 12:00Z (1 play), new line joined Endpoint 2's 17:00Z play.
-    assert_eq!(at.plays().len(), 2);
+    // Reading the same unterminated baseline again does nothing and does not
+    // start a new generation.
+    at.clock.set(T0 + 2 * MINUTE);
+    let same = at.read_by(at.target, &baseline, None);
+    assert_eq!(same, DeviceLogIngested::default());
+    assert_eq!(
+        at.rows("SELECT max(generation) FROM device_log_read"),
+        ["1"]
+    );
+
+    // Completing the pre-adoption partial line and appending a genuine new
+    // epoch-2 play must skip both pre-adoption lines (offset < from) and
+    // ingest ONLY the genuine new play.
+    at.clock.set(T0 + HOUR);
+    let genuine = line(T0 + 30 * MINUTE, 240_000, KITES);
+    let extended = format!("{baseline}{KITES}\n{genuine}");
+    let done = at.read_by(at.target, &extended, None);
+    assert_eq!((done.lines, done.matched), (1, 1));
+    assert_eq!(
+        at.rows("SELECT source_item_id, event_at_utc_ms FROM play_event"),
+        [format!("2 {}", T0 + 30 * MINUTE - 240_000)]
+    );
     at.stands();
 }

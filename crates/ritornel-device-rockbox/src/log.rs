@@ -43,20 +43,35 @@ fn play(offset: u64, line: &str) -> Option<PlayLine> {
     })
 }
 
-/// A logged path under the storage root: without the volume it is on
-/// (`/<HDD0>/Music/…`), or as it is (`/Music/…`).
+/// A logged path under the primary storage root: strips a primary volume
+/// qualifier (`/<HDD0>/Music/…`, `/<MMC0>/Music/…`) whose volume index is `0`,
+/// while keeping secondary storage qualifiers (`/<microSD1>/Music/…`) so
+/// secondary-card files never collide with managed paths on primary storage.
 fn under_root(path: &str) -> Option<&str> {
     let path = path.trim_start_matches('/');
     let path = match path
         .strip_prefix('<')
         .and_then(|rest| rest.split_once(">/"))
     {
-        Some((volume, rest)) if !volume.is_empty() && !volume.contains('/') => {
+        Some((volume, rest))
+            if !volume.is_empty() && !volume.contains('/') && is_primary_volume(volume) =>
+        {
             rest.trim_start_matches('/')
         }
         _ => path,
     };
     (!path.is_empty()).then_some(path)
+}
+
+/// Whether a Rockbox volume qualifier names primary storage (index `0`, such
+/// as `HDD0`, `MMC0`, `SD0`, `microSD0`). Secondary volumes (`microSD1`,
+/// `SD1`, `HDD1`) return `false`.
+fn is_primary_volume(volume: &str) -> bool {
+    let Some(digits_start) = volume.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let (prefix, digits) = volume.split_at(digits_start);
+    !prefix.is_empty() && digits == "0"
 }
 
 #[cfg(test)]
@@ -105,7 +120,7 @@ mod tests {
                 kites,
                 // A tie, or a line that repeats, is a line of its own.
                 kites,
-                (Some(0), None, None, "Music/a.mp3"),
+                (Some(0), None, None, "<microSD1>/Music/a.mp3"),
             ]
         );
         for line in &found {
@@ -118,9 +133,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_volume_at_the_start_of_a_path_is_stripped() {
+    fn only_a_primary_volume_at_the_start_of_a_path_is_stripped() {
         for (logged, path) in [
             ("/<HDD0>/Music/a.mp3", "Music/a.mp3"),
+            ("/<MMC0>/Music/a.mp3", "Music/a.mp3"),
+            ("/<microSD0>/Music/a.mp3", "Music/a.mp3"),
+            ("/<microSD1>/Music/a.mp3", "<microSD1>/Music/a.mp3"),
+            ("/<SD1>/Music/a.mp3", "<SD1>/Music/a.mp3"),
+            ("/<HDD1>/Music/a.mp3", "<HDD1>/Music/a.mp3"),
             ("/Music/<a>/b.mp3", "Music/<a>/b.mp3"),
             ("/<not a volume.mp3", "<not a volume.mp3"),
             ("/<>/a.mp3", "<>/a.mp3"),
