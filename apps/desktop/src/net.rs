@@ -18,8 +18,8 @@ use hyper_util::rt::TokioIo;
 use ritornel_client::Client;
 use ritornel_client::local::LocalServer;
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, MEDIA_TOKEN_PARAM, ServerRole,
-    ServerStatus, Topic, Versions, capability, route,
+    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, Id, MEDIA_TOKEN_PARAM,
+    Permission, ServerRole, ServerStatus, Topic, Versions, capability, route,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Runtime};
@@ -78,6 +78,26 @@ pub(crate) struct Net {
     /// Whether the server lists places to play (`players.list`), so the
     /// bar may offer to play somewhere else.
     pub players: bool,
+    /// Whether it syncs portable players and folders (`devices.*`).
+    pub devices: bool,
+    /// Whether this session may read the library, and on a satellite its
+    /// hub's too.
+    pub reads_library: bool,
+    /// Whether this session may change the library, and on a satellite its
+    /// hub's too.
+    pub changes_library: bool,
+    /// Whether this session may choose folders of the server's.
+    pub manages_folders: bool,
+}
+
+/// Whether a session described so may do what `permission` allows, on this
+/// server and, on a satellite, through its link to the hub.
+fn allowed(descriptor: &Descriptor, permission: Permission) -> bool {
+    descriptor.permissions.contains(&permission)
+        && descriptor
+            .hub_permissions
+            .as_ref()
+            .is_none_or(|hub| hub.contains(&permission))
 }
 
 impl Net {
@@ -113,6 +133,14 @@ impl Net {
         if players {
             topics.push(Topic::Players);
         }
+        let reads_library = allowed(&descriptor, Permission::LibraryRead);
+        let devices = descriptor.server.has(capability::DEVICES) && reads_library;
+        if devices {
+            topics.push(Topic::Devices);
+        }
+        let changes_library = allowed(&descriptor, Permission::LibraryWrite);
+        // A folder is this server's own: the link has nothing to do with it.
+        let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
         client.subscribe(&topics).await?;
         let token = client.media_token().await?.token;
         // A session of the local owner is `full`, and may read the status.
@@ -140,6 +168,10 @@ impl Net {
                     .is_none_or(|status| status.library.is_some()),
                 hub: status.as_ref().and_then(|status| status.hub.clone()),
                 players,
+                devices,
+                reads_library,
+                changes_library,
+                manages_folders,
             },
             events,
         ))
@@ -159,6 +191,10 @@ impl Net {
             // A hub and a satellite list places (`players` in their
             // descriptor): a server set up as one in this session does too.
             players: self.players || matches!(status.role, ServerRole::Hub | ServerRole::Satellite),
+            devices: self.devices || begins_to_sync(self.reads_library, self.role, status.role),
+            reads_library: self.reads_library,
+            changes_library: self.changes_library,
+            manages_folders: self.manages_folders,
         }
     }
 
@@ -186,6 +222,10 @@ impl Net {
             holds: role != ServerRole::Unassigned,
             hub: None,
             players: false,
+            devices: false,
+            reads_library: true,
+            changes_library: true,
+            manages_folders: true,
         }
     }
 
@@ -220,7 +260,18 @@ impl Net {
                 problem: None,
             }),
             players: false,
+            devices: false,
+            reads_library: true,
+            changes_library: true,
+            manages_folders: true,
         }
+    }
+
+    /// The same, on a server that syncs devices, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_devices(mut self) -> Self {
+        self.devices = true;
+        self
     }
 
     /// The same, on a server that lists places to play, for tests.
@@ -257,6 +308,15 @@ pub(crate) fn no_library(error: &ritornel_client::Error) -> bool {
                 && rpc.data.details.get("reason").and_then(|reason| reason.as_str())
                     == Some("no_library")
     )
+}
+
+/// Whether a server whose role was `was` syncs devices now that it is `now`:
+/// a hub and a satellite do. One that was either as the session began said
+/// then whether it does, and a session that may not read the library is told
+/// of none.
+fn begins_to_sync(reads_library: bool, was: ServerRole, now: ServerRole) -> bool {
+    let either = |role| matches!(role, ServerRole::Hub | ServerRole::Satellite);
+    reads_library && !either(was) && either(now)
 }
 
 /// A few HTTP/1.1 connections to the server, kept alive between covers.
@@ -401,6 +461,18 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn a_server_set_up_in_this_session_syncs_devices_only_where_the_session_may_read() {
+        use ServerRole::{Hub, Satellite, Unassigned};
+        for now in [Hub, Satellite] {
+            assert!(begins_to_sync(true, Unassigned, now));
+            assert!(!begins_to_sync(false, Unassigned, now));
+            // One that was a hub already said whether it syncs any.
+            assert!(!begins_to_sync(true, Hub, now));
+        }
+        assert!(!begins_to_sync(true, Unassigned, Unassigned));
+    }
 
     #[test]
     fn art_http_bounds_in_flight_requests_and_idle_connections()

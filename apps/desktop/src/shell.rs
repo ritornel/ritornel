@@ -22,6 +22,7 @@ use gpui::{
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
 use crate::bar::PlayerBar;
+use crate::devices::{Devices, DevicesPage};
 use crate::frame::{self, Back};
 use crate::frost;
 use crate::history::HistoryPage;
@@ -116,6 +117,8 @@ pub(crate) enum Page {
     },
     /// History: the picture of your listening life.
     History(Entity<HistoryPage>),
+    /// The devices, and the page of the one chosen.
+    Devices(Entity<DevicesPage>),
     /// A tab whose page is not built yet.
     NotBuilt(Tab),
 }
@@ -125,6 +128,7 @@ impl Place for Page {
         match self {
             Self::Library | Self::Album { .. } | Self::Artist { .. } => Tab::Library,
             Self::History(_) => Tab::History,
+            Self::Devices(_) => Tab::Devices,
             Self::NotBuilt(tab) => *tab,
         }
     }
@@ -134,7 +138,7 @@ impl Place for Page {
             (Self::Library, Self::Library) => true,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
-            (Self::History(_), Self::History(_)) => true,
+            (Self::History(_), Self::History(_)) | (Self::Devices(_), Self::Devices(_)) => true,
             (Self::NotBuilt(tab), Self::NotBuilt(other)) => tab == other,
             _ => false,
         }
@@ -148,6 +152,7 @@ enum Shown {
     Album(Entity<Album>),
     Artist(Entity<Artist>),
     History(Entity<HistoryPage>),
+    Devices(Entity<DevicesPage>),
     NotBuilt(Tab),
 }
 
@@ -158,6 +163,7 @@ impl Shown {
             Page::Album { album, .. } => Self::Album(album.clone()),
             Page::Artist { artist, .. } => Self::Artist(artist.clone()),
             Page::History(history) => Self::History(history.clone()),
+            Page::Devices(devices) => Self::Devices(devices.clone()),
             Page::NotBuilt(tab) => Self::NotBuilt(*tab),
         }
     }
@@ -173,6 +179,7 @@ impl Shown {
             Self::Album(album) => album.read(cx).top,
             Self::Artist(artist) => artist.read(cx).top,
             Self::History(history) => history.read(cx).top,
+            Self::Devices(devices) => devices.read(cx).top,
             _ => 0.,
         }
     }
@@ -183,6 +190,7 @@ impl Shown {
             Self::Album(album) => album.read(cx).ready(),
             Self::Artist(artist) => artist.read(cx).ready(),
             Self::History(history) => history.read(cx).ready(),
+            Self::Devices(devices) => devices.read(cx).ready(cx),
             Self::Wall | Self::NotBuilt(_) => true,
         }
     }
@@ -209,6 +217,7 @@ impl Shown {
             Self::Album(album) => album.update(cx, |album, cx| album.seen(seen, cx)),
             Self::Artist(artist) => artist.update(cx, |artist, cx| artist.seen(seen, cx)),
             Self::History(history) => history.update(cx, |history, cx| history.seen(seen, cx)),
+            Self::Devices(devices) => devices.update(cx, |devices, cx| devices.seen(seen, cx)),
             _ => {}
         }
     }
@@ -228,6 +237,7 @@ impl Shown {
             Self::Album(album) => album.clone().into_any_element(),
             Self::Artist(artist) => artist.clone().into_any_element(),
             Self::History(history) => history.clone().into_any_element(),
+            Self::Devices(devices) => devices.clone().into_any_element(),
             Self::NotBuilt(tab) => crate::blank::not_built(*tab, height - TITLE_BAR - PLAYER_BAR),
         }
     }
@@ -256,6 +266,8 @@ pub(crate) struct Shell {
     notices: Entity<Notices>,
     /// Where the music plays, and the bar's picker of places.
     places: Entity<crate::places::Places>,
+    /// The devices music is synced to, followed whatever page is open.
+    devices: Entity<Devices>,
     bar: Entity<PlayerBar>,
     search: Entity<SearchBox>,
     pages: History<Page>,
@@ -278,6 +290,9 @@ pub(crate) struct Shell {
     lean: Option<(Entity<crate::lean::LeanBack>, Subscription)>,
     /// The window's width as last drawn.
     width: f32,
+    /// A devices page just left, whose field may have the keys still: it is
+    /// not drawn any more where motion is reduced, and cannot give them back.
+    left_devices: Option<Entity<DevicesPage>>,
     focus: FocusHandle,
     _open: Subscription,
     _to_artist: Subscription,
@@ -286,6 +301,7 @@ pub(crate) struct Shell {
     _link: Subscription,
     _player: Subscription,
     _notices: Subscription,
+    _devices: Subscription,
 }
 
 impl Shell {
@@ -311,6 +327,9 @@ impl Shell {
         let noticed = cx.observe(&notices, |_, _, cx| cx.notify());
         let places =
             cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
+        let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
+        // The tab's badge says what they ask for.
+        let badged = cx.observe(&devices, |_, _, cx| cx.notify());
         let bar = cx.new(|cx| PlayerBar::new(link.clone(), player.clone(), places.clone(), cx));
         // The bar's cover, or its album's name, opens the album.
         let from_bar = cx.subscribe_in(
@@ -355,6 +374,7 @@ impl Shell {
             player,
             notices,
             places,
+            devices,
             bar,
             search,
             pages: History::new(Page::Library),
@@ -368,6 +388,7 @@ impl Shell {
             move_frames: Vec::new(),
             lean: None,
             width: 0.,
+            left_devices: None,
             focus,
             _open: open,
             _to_artist: to_artist,
@@ -376,6 +397,7 @@ impl Shell {
             _link: followed,
             _player: heard,
             _notices: noticed,
+            _devices: badged,
         }
     }
 
@@ -450,6 +472,14 @@ impl Shell {
         self.album().map(|(album, _)| album.clone())
     }
 
+    /// The devices page open, if it is.
+    pub(crate) fn devices_page(&self) -> Option<Entity<DevicesPage>> {
+        match self.pages.current() {
+            Page::Devices(devices) => Some(devices.clone()),
+            _ => None,
+        }
+    }
+
     /// The artist page open, if one is.
     pub(crate) fn artist_page(&self) -> Option<Entity<Artist>> {
         match self.pages.current() {
@@ -502,6 +532,9 @@ impl Shell {
         let now = self.shown();
         left.seen(false, cx);
         now.seen(true, cx);
+        if let Shown::Devices(devices) = &left {
+            self.left_devices = Some(devices.clone());
+        }
         // Keep the nearest pages in back history warm for instant Back; drop
         // cached pictures on deeper pages so deep navigation chains do not pin VRAM.
         const BEHIND_KEEP: usize = 2;
@@ -542,7 +575,9 @@ impl Shell {
     /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing.
     pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let open = match (tab, self.pages.current()) {
-            (Tab::Library, Page::Library) | (Tab::History, Page::History(_)) => true,
+            (Tab::Library, Page::Library)
+            | (Tab::History, Page::History(_))
+            | (Tab::Devices, Page::Devices(_)) => true,
             (_, Page::NotBuilt(open)) => *open == tab,
             _ => false,
         };
@@ -554,6 +589,11 @@ impl Shell {
             Tab::History => {
                 let link = self.link.clone();
                 Page::History(cx.new(|cx| HistoryPage::new(&link, cx)))
+            }
+            Tab::Devices => {
+                let devices = self.devices.clone();
+                let home = self.focus.clone();
+                Page::Devices(cx.new(|cx| DevicesPage::new(devices, home, cx)))
             }
             _ => Page::NotBuilt(tab),
         };
@@ -1052,7 +1092,7 @@ impl Shell {
                     Target::Nowhere
                 }
             }
-            Page::History(_) | Page::NotBuilt(_) => Target::Nowhere,
+            Page::History(_) | Page::Devices(_) | Page::NotBuilt(_) => Target::Nowhere,
         };
         self.carry = Some(carry);
     }
@@ -1153,6 +1193,7 @@ impl Shell {
             Page::Album { album, .. } => format!("album “{}”", album.read(cx).row.title),
             Page::Artist { artist, .. } => format!("artist {}", artist.read(cx).artist_id),
             Page::History(_) => "History".to_owned(),
+            Page::Devices(_) => "Devices".to_owned(),
             Page::NotBuilt(tab) => format!("{} (not built)", tab.label()),
         };
         crate::debug(format_args!(
@@ -1606,6 +1647,11 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::script::frame();
         crate::carry::settle(cx);
+        if let Some(devices) = self.left_devices.take()
+            && devices.read(cx).holds_keys(window, cx)
+        {
+            window.focus(&self.focus, cx);
+        }
         theme::flush_soft(window, cx);
         crate::covers::flush_dropped(window, cx);
         let now = Instant::now();
@@ -2007,6 +2053,12 @@ impl Render for Shell {
                     if shell.search.read(cx).focused(window, cx) {
                         return;
                     }
+                    // As is typing in a field of a device's page.
+                    if let Page::Devices(devices) = shell.pages.current()
+                        && devices.read(cx).typing(window, cx)
+                    {
+                        return;
+                    }
                     // The picker's keys while it is open, and ⌥↑ and ⌥↓
                     // while a volume slider is shown.
                     if shell
@@ -2037,6 +2089,15 @@ impl Render for Shell {
                             cx.stop_propagation();
                             return;
                         }
+                    }
+                    // The keys of a device's card of drawings while it is
+                    // open, before Space plays and Esc puts Up next away.
+                    if shell.lean.is_none()
+                        && let Page::Devices(devices) = shell.pages.current()
+                        && devices.update(cx, |devices, cx| devices.key(&event.keystroke, cx))
+                    {
+                        cx.stop_propagation();
+                        return;
                     }
                     if shell.lean.is_none()
                         && matches!(shell.pages.current(), Page::Library)
@@ -2112,6 +2173,10 @@ impl Render for Shell {
                         server,
                         unconnected,
                         self.search.clone().into_any_element(),
+                        frame::DevicesTab {
+                            offered: self.devices.read(cx).offered(),
+                            badge: self.devices.read(cx).badge(),
+                        },
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
                         on_tab,
                     ))
@@ -2362,6 +2427,46 @@ mod fade_tests {
 #[cfg(test)]
 mod notice_tests {
     use super::*;
+
+    #[gpui::test]
+    fn leaving_a_field_of_the_devices_page_gives_the_window_its_keys_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for still in [false, true] {
+            let (shell, cx) = cx.add_window_view(|window, cx| {
+                let link = crate::link::unlinked(cx);
+                let notices = cx.new(|_| Notices::default());
+                let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+                let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
+                Shell::new(link, wall, player, notices, window, cx)
+            });
+            shell.update(cx, |shell, cx| shell.go(Tab::Devices, cx));
+            cx.run_until_parked();
+            let devices = shell.read_with(cx, |shell, _| match shell.pages.current() {
+                Page::Devices(devices) => Some(devices.clone()),
+                _ => None,
+            });
+            let Some(devices) = devices else {
+                unreachable!("the Devices page is open");
+            };
+            cx.update(|window, cx| {
+                devices.update(cx, |devices, cx| devices.focus_field(window, cx));
+            });
+            let holds = cx.update(|window, cx| devices.read(cx).holds_keys(window, cx));
+            assert!(holds);
+            // Where motion is reduced the page left is not drawn again.
+            shell.update(cx, |shell, cx| {
+                shell.go(Tab::History, cx);
+                if still {
+                    shell.leaving = None;
+                }
+            });
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            let focused = cx.update(|window, cx| shell.read(cx).focus.is_focused(window));
+            assert!(focused, "still {still}");
+        }
+    }
 
     #[gpui::test]
     fn the_window_says_what_the_player_could_not_do(cx: &mut gpui::TestAppContext) {
