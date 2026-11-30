@@ -17,10 +17,10 @@
 //! excluded, with no observation from that same account, and recent enough
 //! for the service to take it. A listen's clock is trusted when it is dated
 //! by its age. A line's is when its time is within what the hub knows, the
-//! player's clock was checked at the read that brought it in and agreed, and
-//! the player's own scrobbling is on. The rule is its own, pinned to the
-//! service's, and equals play rule 1 today because a play counts by that
-//! rule.
+//! player's clock did not disagree at the read that brought it in (either no
+//! clock was exposed or it agreed), and the player's own scrobbling is on.
+//! The rule is its own, pinned to the service's, and equals play rule 1 today
+//! because a play counts by that rule.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -43,17 +43,17 @@ pub const ELIGIBILITY_VERSION: i64 = 2;
 /// is kept in hand.
 pub const SEND_WITHIN_MS: i64 = 13 * 24 * 60 * 60 * 1000;
 
-/// The condition that the play `pe`, led by the observation `lead`, is dated
-/// by a clock that is trusted: the hub's own measure of a listen's age, or a
-/// player's clock that was checked when the line was read, for a player that
-/// is in use and whose plays are scrobbled. A line's time being within what
-/// the hub knows is what gives its play a `device_wall` time at all.
+/// The SQL condition that the play `pe`, led by the observation `lead`, is
+/// eligible for scrobbling by its source: the hub's own measure of a listen's
+/// age, or a player's `device_wall` play for a player that is in use and whose
+/// plays are scrobbled. When the play is `device_wall`, callers also run
+/// [`device_read_clock_ok`] to withhold plays whose read reported a clock that
+/// disagreed with the host. A read that reported no clock passes.
 macro_rules! trusted_clock {
     ($lead:literal) => {
         concat!(
             "(pe.clock_basis = 'hub_age' OR (pe.clock_basis = 'device_wall' AND EXISTS (
                SELECT 1 FROM observation_device_log line
-               JOIN device_log_read r ON r.id = line.read_id AND r.clock_agreed = 1
                JOIN history_observation lo ON lo.id = line.observation_id
                JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
                 AND target.setup = 'ready' AND target.read_plays = 1
@@ -63,6 +63,61 @@ macro_rules! trusted_clock {
             ")))"
         )
     };
+}
+
+/// Whether the read that brought in a `device_log` observation did not fail a
+/// clock check: `true` when the device reported no clock at read time, or when
+/// its reported clock agreed with the host under the target's `log_clock` and
+/// the listener's or host's time zone.
+fn device_read_clock_ok(
+    connection: &Connection,
+    observation: i64,
+    listener: i64,
+    periods: &[ritornel_domain::history::ZonePeriod],
+) -> Result<bool, Error> {
+    struct ReadClock {
+        device_ms: Option<i64>,
+        host_ms: Option<i64>,
+        host_zone: Option<String>,
+        log_clock: String,
+    }
+    let found = connection
+        .prepare_cached(
+            "SELECT r.device_clock_ms, r.host_clock_ms,
+                    coalesce(r.host_zone, json_extract(lo.payload_json, '$.hostZone')),
+                    target.log_clock
+             FROM observation_device_log line
+             JOIN device_log_read r ON r.id = line.read_id
+             JOIN history_observation lo ON lo.id = line.observation_id
+             JOIN sync_target target ON target.endpoint_id = lo.endpoint_id
+              AND target.setup = 'ready'
+             WHERE line.observation_id = ?1",
+        )?
+        .query_row([observation], |row| {
+            Ok(ReadClock {
+                device_ms: row.get(0)?,
+                host_ms: row.get(1)?,
+                host_zone: row.get(2)?,
+                log_clock: row.get(3)?,
+            })
+        })
+        .optional()?;
+    let Some(read) = found else {
+        return Ok(false);
+    };
+    let Some((device_ms, host_ms)) = read.device_ms.zip(read.host_ms) else {
+        return Ok(true);
+    };
+    let log_clock = ritornel_domain::history::LogClock::parse(&read.log_clock)
+        .unwrap_or(ritornel_domain::history::LogClock::Local);
+    Ok(ritornel_domain::history::clock_agrees(
+        listener,
+        log_clock,
+        device_ms,
+        host_ms,
+        read.host_zone.as_deref(),
+        periods,
+    ) == Some(true))
 }
 
 /// The kinds of observation a play of this library's own is led by: what a
@@ -381,6 +436,8 @@ fn check_pending(
     now_ms: i64,
 ) -> Result<PendingCheck, Error> {
     struct PlayNow {
+        observation: i64,
+        listener: i64,
         counts: bool,
         excluded: bool,
         at: Option<i64>,
@@ -397,7 +454,7 @@ fn check_pending(
         track_number: Option<i64>,
         duration_ms: Option<i64>,
     }
-    let play: Option<PlayNow> = connection
+    let mut play: Option<PlayNow> = connection
         .prepare_cached(&format!(
             "SELECT pe.counts, pe.excluded, pe.event_at_utc_ms, {}, pe.evidence_class,
                     EXISTS (SELECT 1 FROM play_event_observation x
@@ -409,7 +466,7 @@ fn check_pending(
                               AND other.id <> d.id
                               AND other.state NOT IN ('pending', 'withdrawn')),
                     pe.recording_id, {NAMES}, pe.track_duration_ms,
-                    pe.clock_basis = 'device_wall'
+                    pe.clock_basis = 'device_wall', d.observation_id, pe.listener_id
              FROM history_delivery d
              JOIN play_event_observation peo
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
@@ -427,6 +484,8 @@ fn check_pending(
                 at: row.get(2)?,
                 trusted: row.get(3)?,
                 from_device: row.get(14)?,
+                observation: row.get(15)?,
+                listener: row.get(16)?,
                 evidence: row.get(4)?,
                 account_has_it: row.get(5)?,
                 sent_from_another: row.get(6)?,
@@ -440,6 +499,13 @@ fn check_pending(
             })
         })
         .optional()?;
+    if let Some(play) = play.as_mut()
+        && play.from_device
+        && play.trusted
+    {
+        let periods = crate::history_store::zone_periods(connection)?;
+        play.trusted = device_read_clock_ok(connection, play.observation, play.listener, &periods)?;
+    }
     struct Queued {
         attempts: i64,
         snapshot: Snapshot,
@@ -508,7 +574,7 @@ fn check_pending(
     }
     if play.from_device && !play.trusted {
         return Ok(PendingCheck::Withdraw(
-            "its player's scrobbling is off, or its clock was not checked",
+            "its player's scrobbling is off, or its clock was wrong",
         ));
     }
     if !play.trusted || play.evidence != "observed" {
@@ -660,10 +726,20 @@ impl WouldSend {
     /// Whether the play of `line` would be sent, as far as the library says:
     /// it is the account's listener's, it has the names a scrobble takes, it
     /// would join no play there is, and the account has no scrobble of it.
+    ///
+    /// When `rebound` is `Some((new_clock, periods, overrides))` (previewing a
+    /// re-adoption whose `log_clock` differs from the forgotten target's),
+    /// existing plays of `self.log` are projected under `new_clock` so spare
+    /// plays on other endpoints match what ingest will see after re-derivation.
     pub(crate) fn sends(
         &mut self,
         connection: &Connection,
         line: &LineToSend,
+        rebound: Option<(
+            ritornel_domain::history::LogClock,
+            &[ritornel_domain::history::ZonePeriod],
+            &ritornel_domain::history::RecordingOverrides,
+        )>,
     ) -> Result<bool, Error> {
         let (endpoint, listener) = endpoint_of(connection, self.account)?;
         if line.listener != listener {
@@ -671,29 +747,117 @@ impl WouldSend {
         }
         // Lines alike in two logs are joined one to one: this log's next to
         // a play that none of its own is of. A possible repeat joins none.
-        let spare: i64 = connection
-            .prepare_cached(
-                "SELECT count(DISTINCT pe.id) - count(DISTINCT CASE WHEN o.endpoint_id = ?6
-                                                              THEN o.id END)
-                 FROM play_event pe
-                 JOIN play_event_observation peo ON peo.play_event_id = pe.id
-                 JOIN history_observation o ON o.id = peo.observation_id
+        let spare: i64 = if let Some((new_clock, periods, overrides)) = rebound {
+            let other_plays: i64 = connection
+                .prepare_cached(
+                    "SELECT count(DISTINCT pe.id)
+                     FROM play_event pe
+                     JOIN play_event_observation peo ON peo.play_event_id = pe.id
+                     JOIN history_observation o ON o.id = peo.observation_id
+                     JOIN observation_device_log d ON d.observation_id = o.id
+                                                  AND d.possible_repeat = 0
+                     WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
+                       AND d.position_ms IS ?4 AND d.track_length_ms IS ?5
+                       AND o.endpoint_id <> ?6",
+                )?
+                .query_row(
+                    (
+                        line.listener,
+                        line.binding.recording,
+                        line.at_ms,
+                        line.position_ms,
+                        line.length_ms,
+                        self.log,
+                    ),
+                    |row| row.get(0),
+                )?;
+            let mut stmt = connection.prepare_cached(
+                "SELECT o.id, o.source_item_id, d.device_ended_at,
+                        held.written_at_ms,
+                        max(held.written_at_ms,
+                            min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
+                        coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')),
+                        rec.canonical_id
+                 FROM history_observation o
                  JOIN observation_device_log d ON d.observation_id = o.id
                                               AND d.possible_repeat = 0
-                 WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
-                   AND d.position_ms IS ?4 AND d.track_length_ms IS ?5",
-            )?
-            .query_row(
-                (
+                 JOIN device_log_read r ON r.id = d.read_id
+                 JOIN sync_object held ON held.id = d.sync_object_id
+                 LEFT JOIN assignment a
+                   ON a.source_item_id = o.source_item_id AND a.superseded_at_ms IS NULL
+                 LEFT JOIN recording rec ON rec.id = a.recording_id
+                 WHERE o.endpoint_id = ?1 AND o.kind = 'device_log'
+                   AND o.listener_id = ?2 AND d.position_ms IS ?3 AND d.track_length_ms IS ?4",
+            )?;
+            let mut mine_after: i64 = 0;
+            let mut rows =
+                stmt.query((self.log, line.listener, line.position_ms, line.length_ms))?;
+            while let Some(row) = rows.next()? {
+                let obs_id: i64 = row.get(0)?;
+                let item_id: i64 = row.get(1)?;
+                let wall_s: Option<i64> = row.get(2)?;
+                let written_at_ms: i64 = row.get(3)?;
+                let read_at_ms: i64 = row.get(4)?;
+                let host_zone: Option<String> = row.get(5)?;
+                let assigned_rec: Option<i64> = row.get(6)?;
+                let Some(wall_s) = wall_s else {
+                    continue;
+                };
+                let Some((end_ms, _)) = ritornel_domain::history::device_instant(
                     line.listener,
-                    line.binding.recording,
-                    line.at_ms,
+                    new_clock,
+                    wall_s,
+                    host_zone.as_deref(),
+                    periods,
+                ) else {
+                    continue;
+                };
+                if end_ms < written_at_ms || end_ms > read_at_ms {
+                    continue;
+                }
+                let start_ms = ritornel_domain::history::device_start_ms(
+                    end_ms,
                     line.position_ms,
                     line.length_ms,
-                    self.log,
-                ),
-                |row| row.get(0),
-            )?;
+                );
+                if start_ms != line.at_ms {
+                    continue;
+                }
+                let rec = match overrides.for_observation(obs_id, self.log, item_id, Some(start_ms))
+                {
+                    Some((_, chosen)) => chosen.binding.map(|binding| binding.recording),
+                    None => assigned_rec,
+                };
+                if rec == Some(line.binding.recording) {
+                    mine_after += 1;
+                }
+            }
+            other_plays - mine_after
+        } else {
+            connection
+                .prepare_cached(
+                    "SELECT count(DISTINCT pe.id) - count(DISTINCT CASE WHEN o.endpoint_id = ?6
+                                                                  THEN o.id END)
+                     FROM play_event pe
+                     JOIN play_event_observation peo ON peo.play_event_id = pe.id
+                     JOIN history_observation o ON o.id = peo.observation_id
+                     JOIN observation_device_log d ON d.observation_id = o.id
+                                                  AND d.possible_repeat = 0
+                     WHERE pe.listener_id = ?1 AND pe.recording_id = ?2 AND pe.event_at_utc_ms = ?3
+                       AND d.position_ms IS ?4 AND d.track_length_ms IS ?5",
+                )?
+                .query_row(
+                    (
+                        line.listener,
+                        line.binding.recording,
+                        line.at_ms,
+                        line.position_ms,
+                        line.length_ms,
+                        self.log,
+                    ),
+                    |row| row.get(0),
+                )?
+        };
         let alike = (
             line.binding.recording,
             line.at_ms,
@@ -840,23 +1004,34 @@ fn unplanned_listens(
         })
     })?;
     let mut found = Vec::new();
+    let mut periods = None;
     for row in rows {
         let row = row?;
         // A play whose track shows no artist or no title cannot be sent.
-        if let (Some(title), Some(artist)) = (row.title, row.artist) {
-            found.push(UnplannedListen {
-                observation: row.observation,
-                at_ms: row.at_ms,
-                clock_basis: row.clock_basis,
-                time_precision_ms: row.time_precision_ms,
-                artist,
-                title,
-                album: row.album,
-                album_artist: row.album_artist,
-                track_number: row.track_number,
-                duration_ms: row.duration_ms,
-            });
+        let (Some(title), Some(artist)) = (row.title, row.artist) else {
+            continue;
+        };
+        if matches!(scope, ClockScope::Trusted) && row.clock_basis == "device_wall" {
+            let periods = match periods.as_ref() {
+                Some(periods) => periods,
+                None => periods.insert(crate::history_store::zone_periods(connection)?),
+            };
+            if !device_read_clock_ok(connection, row.observation, listener, periods)? {
+                continue;
+            }
         }
+        found.push(UnplannedListen {
+            observation: row.observation,
+            at_ms: row.at_ms,
+            clock_basis: row.clock_basis,
+            time_precision_ms: row.time_precision_ms,
+            artist,
+            title,
+            album: row.album,
+            album_artist: row.album_artist,
+            track_number: row.track_number,
+            duration_ms: row.duration_ms,
+        });
     }
     Ok(found)
 }
@@ -1565,16 +1740,78 @@ fn current_play_snapshot(
     ))
 }
 
-/// One candidate play to reconcile during `release_hold`.
+/// Derived information for a `device_wall` candidate used during post-restore
+/// shifted matching: its opposite-`log_clock` start second (if interpretable)
+/// and the file-lifetime bounds (`written_at_ms`, `max_end_ms`, `elapsed_ms`)
+/// that any shifted play end must satisfy.
+#[derive(Debug, Clone, Copy)]
+struct DeviceShift {
+    alt_play_s: Option<i64>,
+    written_at_ms: i64,
+    max_end_ms: i64,
+    elapsed_ms: i64,
+}
+
+impl DeviceShift {
+    /// Whether an import at `import_s` implies a whole-second play end instant
+    /// inside this file's lifetime on the device (and no later than
+    /// `max_at_ms`, if given).
+    ///
+    /// A device log records whole-second ends (`end_s * 1000`), and the
+    /// scrobbled start second is `(end_s * 1000 - elapsed_ms).div_euclid(1000)`,
+    /// which inverts uniquely to `end_s = import_s + ceil(elapsed_ms / 1000)`.
+    fn allows_import(&self, import_s: i64, max_at_ms: Option<i64>) -> bool {
+        let elapsed_s = self.elapsed_ms.max(0).saturating_add(999).div_euclid(1000);
+        let Some(end_ms) = import_s
+            .checked_add(elapsed_s)
+            .and_then(|s| s.checked_mul(1000))
+        else {
+            return false;
+        };
+        let upper = max_at_ms.map_or(self.max_end_ms, |cap| self.max_end_ms.min(cap));
+        end_ms >= self.written_at_ms && end_ms <= upper
+    }
+}
+
+/// One candidate play to reconcile during `release_hold` or late ingest.
 enum ReconcileCandidate {
     Pending {
         delivery: i64,
+        attempted: bool,
         queued_s: i64,
         queued_artist: String,
         queued_title: String,
         refresh: Option<Snapshot>,
+        device_shift: Option<DeviceShift>,
     },
-    Unplanned(UnplannedListen),
+    Unplanned {
+        listen: UnplannedListen,
+        device_shift: Option<DeviceShift>,
+    },
+}
+
+impl ReconcileCandidate {
+    /// Shift info when this candidate may match a time-shifted import under the
+    /// opposite `log_clock` or a quarter-hour zone offset during restore
+    /// reconciliation. Attempted pending deliveries keep their queued second on
+    /// every retry, so they never carry shift info.
+    fn device_shift(&self) -> Option<DeviceShift> {
+        match self {
+            Self::Pending {
+                attempted,
+                device_shift,
+                ..
+            } => (!*attempted).then_some(*device_shift).flatten(),
+            Self::Unplanned { device_shift, .. } => *device_shift,
+        }
+    }
+
+    fn observation(&self) -> Option<i64> {
+        match self {
+            Self::Pending { .. } => None,
+            Self::Unplanned { listen, .. } => Some(listen.observation),
+        }
+    }
 }
 
 /// Deterministic maximum bipartite matching between restore candidates and
@@ -1671,7 +1908,7 @@ fn sent_at(candidate: &ReconcileCandidate) -> Vec<SentAt<'_>> {
             }
             found
         }
-        ReconcileCandidate::Unplanned(listen) => vec![SentAt {
+        ReconcileCandidate::Unplanned { listen, .. } => vec![SentAt {
             second: listen.at_ms.div_euclid(1000),
             tolerance: restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms),
             artist: &listen.artist,
@@ -1732,6 +1969,15 @@ fn match_corrected(
     }
 }
 
+/// Maximum offset between any two IANA time zones (UTC-12 to UTC+14), used
+/// conservatively during post-restore reconciliation for `device_wall` plays so
+/// a `log_clock` flip or zone change between backup and restore still matches
+/// the scrobble that was already sent.
+const DEVICE_CLOCK_SHIFT_S: i64 = 26 * 3600;
+const DEVICE_CLOCK_SHIFT_MS: i64 = DEVICE_CLOCK_SHIFT_S * 1000;
+/// All modern IANA zone offsets are multiples of 15 minutes.
+const QUARTER_HOUR_S: i64 = 15 * 60;
+
 /// Tolerance in whole seconds for matching an unplanned listen during restore
 /// reconciliation: exact second for `hub_age`, bounded by `time_precision_ms`
 /// (5 seconds) for `server_wall` listens whose dating can shift after a reboot.
@@ -1741,6 +1987,294 @@ fn restore_tolerance_s(clock_basis: &str, time_precision_ms: i64) -> i64 {
     } else {
         0
     }
+}
+
+/// Opposite-`log_clock` start second and file-lifetime bounds for a
+/// `device_log` observation, used conservatively during post-restore
+/// reconciliation.
+fn device_shift_info(
+    connection: &Connection,
+    observation: i64,
+    periods: &[ritornel_domain::history::ZonePeriod],
+) -> Result<Option<DeviceShift>, Error> {
+    let found = connection
+        .prepare_cached(concat!(
+            "SELECT o.listener_id, d.device_ended_at, d.position_ms, d.track_length_ms,
+                    coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')), ",
+            crate::history_store::endpoint_log_clock_sql!("o.endpoint_id"),
+            ", held.written_at_ms,
+                    max(held.written_at_ms,
+                        min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms)))
+             FROM history_observation o
+             JOIN observation_device_log d ON d.observation_id = o.id
+             JOIN device_log_read r ON r.id = d.read_id
+             JOIN sync_object held ON held.id = d.sync_object_id
+             WHERE o.id = ?1"
+        ))?
+        .query_row([observation], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        listener,
+        wall_s,
+        position_ms,
+        length_ms,
+        host_zone,
+        log_clock,
+        written_at_ms,
+        max_end_ms,
+    )) = found
+    else {
+        return Ok(None);
+    };
+    let elapsed_ms =
+        i64::MAX - ritornel_domain::history::device_start_ms(i64::MAX, position_ms, length_ms);
+    let current = ritornel_domain::history::LogClock::parse(&log_clock)
+        .unwrap_or(ritornel_domain::history::LogClock::Local);
+    let alt_play_s = wall_s
+        .and_then(|wall_s| {
+            ritornel_domain::history::device_instant(
+                listener,
+                current.other(),
+                wall_s,
+                host_zone.as_deref(),
+                periods,
+            )
+        })
+        .map(|(alt_end_ms, _)| {
+            ritornel_domain::history::device_start_ms(alt_end_ms, position_ms, length_ms)
+                .div_euclid(1000)
+        });
+    Ok(Some(DeviceShift {
+        alt_play_s,
+        written_at_ms,
+        max_end_ms,
+        elapsed_ms,
+    }))
+}
+
+/// Matched restore candidates keyed by candidate index -> `(import_idx, refresh)`.
+type ReconcileMatches = BTreeMap<usize, (usize, Option<Snapshot>)>;
+
+/// Runs one locked matching tier over currently unmatched candidates and
+/// untaken imports, committing the tier's pairs before later tiers run so a
+/// shifted tier can never reroute or steal an exact match.
+fn match_tier(
+    candidates: &[ReconcileCandidate],
+    matched: &mut ReconcileMatches,
+    taken: &mut BTreeSet<usize>,
+    mut edges_for: impl FnMut(
+        usize,
+        &ReconcileCandidate,
+        &ReconcileMatches,
+        &BTreeSet<usize>,
+    ) -> Vec<(usize, Option<Snapshot>)>,
+) {
+    let edges: Vec<Vec<(usize, Option<Snapshot>)>> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, cand)| {
+            if matched.contains_key(&idx) {
+                Vec::new()
+            } else {
+                edges_for(idx, cand, matched, taken)
+            }
+        })
+        .collect();
+    for (cand_idx, (imp_idx, chosen)) in match_reconcile_candidates(&edges) {
+        taken.insert(imp_idx);
+        matched.insert(cand_idx, (imp_idx, chosen));
+    }
+}
+
+/// Ordered candidate names/seconds for a restore candidate (refreshed current
+/// metadata first, then queued metadata, or the unplanned listen itself).
+fn preferred_sends(candidate: &ReconcileCandidate) -> Vec<SentAt<'_>> {
+    let mut sends = sent_at(candidate);
+    if matches!(
+        candidate,
+        ReconcileCandidate::Pending {
+            refresh: Some(_),
+            ..
+        }
+    ) {
+        sends.reverse();
+    }
+    sends
+}
+
+/// Tier 0 of restore reconciliation: exact second (and `server_wall`
+/// tolerance) `same_track` matching across all candidates.
+fn match_exact_tier(
+    candidates: &[ReconcileCandidate],
+    imports: &[UnmatchedImport],
+    by_second: &BTreeMap<i64, Vec<usize>>,
+) -> ReconcileMatches {
+    let mut matched = BTreeMap::new();
+    let mut taken = BTreeSet::new();
+    match_tier(
+        candidates,
+        &mut matched,
+        &mut taken,
+        |_idx, cand, _matched, taken| {
+            let mut adj = Vec::new();
+            let mut seen_imp = BTreeSet::new();
+            for at in preferred_sends(cand) {
+                let lo = at.second.saturating_sub(at.tolerance);
+                let hi = at.second.saturating_add(at.tolerance);
+                let mut found: Vec<(u64, i64, usize)> = Vec::new();
+                for (&sec, indices) in by_second.range(lo..=hi) {
+                    for &imp_idx in indices {
+                        if taken.contains(&imp_idx) {
+                            continue;
+                        }
+                        if let Some(imp) = imports.get(imp_idx)
+                            && same_track(at.artist, at.title, &imp.artist, &imp.title)
+                        {
+                            found.push((sec.abs_diff(at.second), imp.observation, imp_idx));
+                        }
+                    }
+                }
+                found.sort_unstable();
+                for (_, _, imp_idx) in found {
+                    if seen_imp.insert(imp_idx) {
+                        adj.push((imp_idx, at.refresh.cloned()));
+                    }
+                }
+            }
+            adj
+        },
+    );
+    matched
+}
+
+/// Shifted restore tiers for eligible `device_wall` candidates, run only after
+/// both exact `same_track` and exact-second `corrected_track` matches are
+/// locked:
+/// 1. Opposite `log_clock` (`alt_play_s`), within the file's lifetime bounds.
+/// 2. Quarter-hour zone shift within 26 hours, within the file's lifetime bounds.
+///
+/// Never takes an import whose second is the exact second of another still-
+/// unmatched candidate of the same (or service-corrected) track, or where
+/// `import_claimed_exact` reports another unmatched play in `play_event`.
+fn match_shifted_tiers(
+    candidates: &[ReconcileCandidate],
+    imports: &[UnmatchedImport],
+    by_second: &BTreeMap<i64, Vec<usize>>,
+    matched: &mut ReconcileMatches,
+    max_end_ms: Option<i64>,
+    import_claimed_exact: &dyn Fn(usize, &UnmatchedImport, &ReconcileMatches) -> bool,
+) {
+    let mut taken: BTreeSet<usize> = matched.values().map(|(imp, _)| *imp).collect();
+    let reserved = |cand_idx: usize, imp: &UnmatchedImport, matched: &ReconcileMatches| -> bool {
+        if import_claimed_exact(cand_idx, imp, matched) {
+            return true;
+        }
+        candidates.iter().enumerate().any(|(other_idx, other)| {
+            other_idx != cand_idx
+                && !matched.contains_key(&other_idx)
+                && sent_at(other).into_iter().any(|at| {
+                    at.second == imp.seconds
+                        && (same_track(at.artist, at.title, &imp.artist, &imp.title)
+                            || corrected_track(at.artist, at.title, &imp.artist, &imp.title))
+                })
+        })
+    };
+
+    // Opposite `log_clock` (`alt_play_s`).
+    match_tier(
+        candidates,
+        matched,
+        &mut taken,
+        |idx, cand, matched, taken| {
+            let Some(shift) = cand.device_shift() else {
+                return Vec::new();
+            };
+            let Some(alt_s) = shift.alt_play_s else {
+                return Vec::new();
+            };
+            if !shift.allows_import(alt_s, max_end_ms) {
+                return Vec::new();
+            }
+            let Some(indices) = by_second.get(&alt_s) else {
+                return Vec::new();
+            };
+            let mut adj = Vec::new();
+            let mut seen_imp = BTreeSet::new();
+            for at in preferred_sends(cand) {
+                for &imp_idx in indices {
+                    if taken.contains(&imp_idx) {
+                        continue;
+                    }
+                    if let Some(imp) = imports.get(imp_idx)
+                        && same_track(at.artist, at.title, &imp.artist, &imp.title)
+                        && !reserved(idx, imp, matched)
+                        && seen_imp.insert(imp_idx)
+                    {
+                        adj.push((imp_idx, at.refresh.cloned()));
+                    }
+                }
+            }
+            adj
+        },
+    );
+
+    // Quarter-hour time-zone shift within 26 hours.
+    match_tier(
+        candidates,
+        matched,
+        &mut taken,
+        |idx, cand, matched, taken| {
+            let Some(shift) = cand.device_shift() else {
+                return Vec::new();
+            };
+            let mut adj = Vec::new();
+            let mut seen_imp = BTreeSet::new();
+            for at in preferred_sends(cand) {
+                let lo = at.second.saturating_sub(DEVICE_CLOCK_SHIFT_S);
+                let hi = at.second.saturating_add(DEVICE_CLOCK_SHIFT_S);
+                let mut found: Vec<(u64, i64, usize)> = Vec::new();
+                for (&sec, indices) in by_second.range(lo..=hi) {
+                    let diff = sec.abs_diff(at.second);
+                    if diff == 0
+                        || diff > DEVICE_CLOCK_SHIFT_S as u64
+                        || (sec - at.second).rem_euclid(QUARTER_HOUR_S) != 0
+                        || !shift.allows_import(sec, max_end_ms)
+                    {
+                        continue;
+                    }
+                    for &imp_idx in indices {
+                        if taken.contains(&imp_idx) {
+                            continue;
+                        }
+                        if let Some(imp) = imports.get(imp_idx)
+                            && same_track(at.artist, at.title, &imp.artist, &imp.title)
+                            && !reserved(idx, imp, matched)
+                        {
+                            found.push((diff, imp.observation, imp_idx));
+                        }
+                    }
+                }
+                found.sort_unstable();
+                for (_, _, imp_idx) in found {
+                    if seen_imp.insert(imp_idx) {
+                        adj.push((imp_idx, at.refresh.cloned()));
+                    }
+                }
+            }
+            adj
+        },
+    );
 }
 
 /// Inserts an `accepted` delivery row for an unplanned listen reconciled
@@ -1830,15 +2364,30 @@ fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Resul
     Ok(())
 }
 
-/// Reconciles a newly ingested listen, or line of a player's log, against any active post-restore window
-/// (for satellites reconnecting or deferred local outbox rows delivered after
-/// `release_hold`). Runs inside the listen-ingest transaction before
-/// `plan_deliveries` can observe the listen.
+/// Reconciles one newly ingested listen against any active post-restore window.
 pub(crate) fn reconcile_late_listen(
     write: &crate::library_store::Write<'_>,
     observation: i64,
     rule: PlayRule,
 ) -> Result<(), Error> {
+    reconcile_late_listens(write, &[observation], rule)
+}
+
+/// Reconciles a batch of newly ingested listens or lines of a player's log
+/// against any active post-restore window (for satellites reconnecting,
+/// deferred local outbox rows, or a device log read after `release_hold`).
+/// Runs inside the ingest transaction before `plan_deliveries` can observe the
+/// plays, using the same locked tiered matching as `release_hold` so exact
+/// matches across the whole batch (and existing plays) always win before any
+/// time-shifted `device_wall` match.
+pub(crate) fn reconcile_late_listens(
+    write: &crate::library_store::Write<'_>,
+    observations: &[i64],
+    rule: PlayRule,
+) -> Result<(), Error> {
+    if observations.is_empty() {
+        return Ok(());
+    }
     let connection = write.connection();
     let windows: Vec<(String, i64, i64)> = connection
         .prepare_cached(
@@ -1856,6 +2405,7 @@ pub(crate) fn reconcile_late_listen(
     if windows.is_empty() {
         return Ok(());
     }
+    let periods = crate::history_store::zone_periods(connection)?;
     let now = write.now_ms();
     let cutoff = now.saturating_sub(SEND_WITHIN_MS);
     let mut had_expired = false;
@@ -1879,122 +2429,267 @@ pub(crate) fn reconcile_late_listen(
             continue;
         };
         let min_at_ms = taken_at_ms.saturating_sub(SEND_WITHIN_MS);
-        let listen = connection
-            .prepare_cached(&format!(
-                "SELECT primary_peo.observation_id, pe.event_at_utc_ms, pe.clock_basis,
-                        pe.time_precision_ms, {NAMES}, pe.track_duration_ms
-                 FROM play_event_observation mine
-                 JOIN play_event pe ON pe.id = mine.play_event_id
-                 JOIN play_event_observation primary_peo
-                   ON primary_peo.play_event_id = pe.id AND primary_peo.role = 'primary'
-                 JOIN history_observation o
-                   ON o.id = primary_peo.observation_id AND o.kind IN {OURS}
-                 JOIN recording r ON r.id = pe.recording_id
-                 LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
-                 {NAME_JOINS}
-                 WHERE mine.observation_id = ?1
-                   AND pe.listener_id = ?2
-                   AND pe.event_at_utc_ms BETWEEN ?4 AND ?5
-                   AND pe.counts = 1 AND pe.excluded = 0 AND pe.evidence_class = 'observed'
-                   AND pe.clock_basis IN ('hub_age', 'server_wall', 'device_wall')
-                   AND NOT EXISTS (SELECT 1 FROM play_event_observation x
-                                   JOIN history_observation xo ON xo.id = x.observation_id
-                                   WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
-                   AND NOT EXISTS (SELECT 1 FROM history_delivery d
-                                   JOIN play_event_observation y
-                                     ON y.observation_id = d.observation_id
-                                   WHERE y.play_event_id = pe.id AND d.endpoint_id = ?3)"
-            ))?
-            .query_row(
-                (observation, listener, endpoint, min_at_ms, reconciled_at_ms),
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<i64>>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            primary_obs,
-            at_ms,
-            clock_basis,
-            time_precision_ms,
-            Some(title),
-            Some(artist),
-            album,
-            album_artist,
-            track_number,
-            duration_ms,
-        )) = listen
-        else {
-            continue;
-        };
-        let play_s = at_ms.div_euclid(1000);
-        let tolerance_s = restore_tolerance_s(&clock_basis, time_precision_ms);
-        let imports = unmatched_imports_in(
-            connection,
-            endpoint,
-            play_s.saturating_sub(tolerance_s),
-            play_s.saturating_add(tolerance_s),
-        )?;
-        let named = imports
-            .iter()
-            .filter(|imp| same_track(&artist, &title, &imp.artist, &imp.title))
-            .min_by_key(|imp| (imp.seconds.abs_diff(play_s), imp.observation));
-        // As `match_corrected` does: a scrobble alone in the exact second of
-        // a play alone in it may be the play's, under names the service
-        // corrected.
-        let corrected = || -> Result<Option<&UnmatchedImport>, Error> {
-            let [only] = imports.as_slice() else {
-                return Ok(None);
-            };
-            if tolerance_s != 0
-                || only.seconds != play_s
-                || !corrected_track(&artist, &title, &only.artist, &only.title)
-            {
-                return Ok(None);
-            }
-            let plays: i64 = connection.query_row(
-                &format!(
-                    "SELECT count(*) FROM play_event pe
-                     JOIN play_event_observation peo
-                       ON peo.play_event_id = pe.id AND peo.role = 'primary'
-                     JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
-                     WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
-                       AND pe.counts = 1 AND pe.excluded = 0"
-                ),
-                (listener, play_s * 1000, play_s * 1000 + 999),
-                |row| row.get(0),
-            )?;
-            Ok((plays == 1).then_some(only))
-        };
-        let matched = match named {
-            Some(import) => Some(import.clone()),
-            None => corrected()?.cloned(),
-        };
-        if let Some(import) = matched {
-            let candidate = UnplannedListen {
-                observation: primary_obs,
+        let max_device_at_ms = reconciled_at_ms.saturating_add(DEVICE_CLOCK_SHIFT_MS);
+        let mut seen_primary = BTreeSet::new();
+        let mut candidates: Vec<ReconcileCandidate> = Vec::new();
+        for &observation in observations {
+            let listen = connection
+                .prepare_cached(&format!(
+                    "SELECT primary_peo.observation_id, pe.event_at_utc_ms, pe.clock_basis,
+                            pe.time_precision_ms, {NAMES}, pe.track_duration_ms
+                     FROM play_event_observation mine
+                     JOIN play_event pe ON pe.id = mine.play_event_id
+                     JOIN play_event_observation primary_peo
+                       ON primary_peo.play_event_id = pe.id AND primary_peo.role = 'primary'
+                     JOIN history_observation o
+                       ON o.id = primary_peo.observation_id AND o.kind IN {OURS}
+                     JOIN recording r ON r.id = pe.recording_id
+                     LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+                     {NAME_JOINS}
+                     WHERE mine.observation_id = ?1
+                       AND pe.listener_id = ?2
+                       AND pe.event_at_utc_ms BETWEEN ?4
+                           AND CASE WHEN pe.clock_basis = 'device_wall' THEN ?6 ELSE ?5 END
+                       AND pe.counts = 1 AND pe.excluded = 0 AND pe.evidence_class = 'observed'
+                       AND pe.clock_basis IN ('hub_age', 'server_wall', 'device_wall')
+                       AND NOT EXISTS (SELECT 1 FROM play_event_observation x
+                                       JOIN history_observation xo ON xo.id = x.observation_id
+                                       WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
+                       AND NOT EXISTS (SELECT 1 FROM history_delivery d
+                                       JOIN play_event_observation y
+                                         ON y.observation_id = d.observation_id
+                                       WHERE y.play_event_id = pe.id AND d.endpoint_id = ?3)"
+                ))?
+                .query_row(
+                    (
+                        observation,
+                        listener,
+                        endpoint,
+                        min_at_ms,
+                        reconciled_at_ms,
+                        max_device_at_ms,
+                    ),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, Option<i64>>(8)?,
+                            row.get::<_, Option<i64>>(9)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                primary_obs,
                 at_ms,
                 clock_basis,
                 time_precision_ms,
-                artist,
-                title,
+                Some(title),
+                Some(artist),
                 album,
                 album_artist,
                 track_number,
                 duration_ms,
+            )) = listen
+            else {
+                continue;
             };
-            let delivery = insert_reconciled_delivery(write, &candidate, endpoint, &import)?;
+            if !seen_primary.insert(primary_obs) {
+                continue;
+            }
+            let device_shift = if clock_basis == "device_wall" {
+                device_shift_info(connection, primary_obs, &periods)?
+            } else {
+                None
+            };
+            candidates.push(ReconcileCandidate::Unplanned {
+                listen: UnplannedListen {
+                    observation: primary_obs,
+                    at_ms,
+                    clock_basis,
+                    time_precision_ms,
+                    artist,
+                    title,
+                    album,
+                    album_artist,
+                    track_number,
+                    duration_ms,
+                },
+                device_shift,
+            });
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let mut bounds: Option<(i64, i64)> = None;
+        let mut widen = |lo: i64, hi: i64| {
+            bounds = Some(match bounds {
+                Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
+                None => (lo, hi),
+            });
+        };
+        let reconciled_s = reconciled_at_ms.div_euclid(1000);
+        for candidate in &candidates {
+            if let ReconcileCandidate::Unplanned { listen, .. } = candidate {
+                let play_s = listen.at_ms.div_euclid(1000);
+                if candidate.device_shift().is_some() {
+                    widen(
+                        play_s.saturating_sub(DEVICE_CLOCK_SHIFT_S),
+                        play_s
+                            .saturating_add(DEVICE_CLOCK_SHIFT_S)
+                            .min(reconciled_s),
+                    );
+                } else {
+                    let tol = restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
+                    widen(play_s.saturating_sub(tol), play_s.saturating_add(tol));
+                }
+            }
+        }
+        let Some((min_s, max_s)) = bounds else {
+            continue;
+        };
+        let imports = unmatched_imports_in(connection, endpoint, min_s, max_s)?;
+        if imports.is_empty() {
+            continue;
+        }
+        let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        for (idx, imp) in imports.iter().enumerate() {
+            by_second.entry(imp.seconds).or_default().push(idx);
+        }
+        // Gather counted plays of this listener at each import second: total
+        // count preserves the exact-second uniqueness rule for corrected names,
+        // while unmatched matching-track plays prevent a shifted match from
+        // stealing an existing play's exact echo without letting unrelated or
+        // already-echoed plays block a genuine shifted match.
+        struct ExistingPlay {
+            primary: i64,
+            unmatched: bool,
+            title: Option<String>,
+            artist: Option<String>,
+        }
+        let mut existing_at_second: HashMap<i64, Vec<ExistingPlay>> = HashMap::new();
+        for &sec in by_second.keys() {
+            let mut stmt = connection.prepare_cached(&format!(
+                "SELECT peo.observation_id,
+                        NOT EXISTS (SELECT 1 FROM play_event_observation x
+                                    JOIN history_observation xo ON xo.id = x.observation_id
+                                    WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?4)
+                        AND NOT EXISTS (SELECT 1 FROM history_delivery d
+                                        JOIN play_event_observation y
+                                          ON y.observation_id = d.observation_id
+                                        WHERE y.play_event_id = pe.id AND d.endpoint_id = ?4),
+                        {NAMES}
+                 FROM play_event pe
+                 JOIN play_event_observation peo
+                   ON peo.play_event_id = pe.id AND peo.role = 'primary'
+                 JOIN history_observation o ON o.id = peo.observation_id AND o.kind IN {OURS}
+                 LEFT JOIN recording r ON r.id = pe.recording_id
+                 LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
+                 {NAME_JOINS}
+                 WHERE pe.listener_id = ?1 AND pe.event_at_utc_ms BETWEEN ?2 AND ?3
+                   AND pe.counts = 1 AND pe.excluded = 0"
+            ))?;
+            let rows: Vec<ExistingPlay> = stmt
+                .query_map((listener, sec * 1000, sec * 1000 + 999, endpoint), |row| {
+                    Ok(ExistingPlay {
+                        primary: row.get(0)?,
+                        unmatched: row.get(1)?,
+                        title: row.get(2)?,
+                        artist: row.get(3)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            if !rows.is_empty() {
+                existing_at_second.insert(sec, rows);
+            }
+        }
+
+        // Tier 0: exact `same_track` (and `server_wall` tolerance).
+        let mut matched = match_exact_tier(&candidates, &imports, &by_second);
+
+        // Tier 1: exact-second service-corrected names before any speculative shift.
+        let mut taken: BTreeSet<usize> = matched.values().map(|(imp, _)| *imp).collect();
+        for (cand_idx, candidate) in candidates.iter().enumerate() {
+            if matched.contains_key(&cand_idx) {
+                continue;
+            }
+            let ReconcileCandidate::Unplanned { listen, .. } = candidate else {
+                continue;
+            };
+            let play_s = listen.at_ms.div_euclid(1000);
+            if restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms) != 0 {
+                continue;
+            }
+            let Some(&[imp_idx]) = by_second.get(&play_s).map(Vec::as_slice) else {
+                continue;
+            };
+            if taken.contains(&imp_idx) {
+                continue;
+            }
+            let Some(only) = imports.get(imp_idx) else {
+                continue;
+            };
+            if !corrected_track(&listen.artist, &listen.title, &only.artist, &only.title) {
+                continue;
+            }
+            let plays = existing_at_second.get(&play_s).map_or(0, Vec::len);
+            if plays == 1 {
+                taken.insert(imp_idx);
+                matched.insert(cand_idx, (imp_idx, None));
+            }
+        }
+
+        // Tiers 2–3: opposite `log_clock` and quarter-hour shifts, bounded by
+        // each file's lifetime on the device and `reconciled_at_ms`.
+        match_shifted_tiers(
+            &candidates,
+            &imports,
+            &by_second,
+            &mut matched,
+            Some(reconciled_at_ms),
+            &|cand_idx, imp, matched| {
+                let mine = candidates
+                    .get(cand_idx)
+                    .and_then(ReconcileCandidate::observation);
+                existing_at_second.get(&imp.seconds).is_some_and(|plays| {
+                    plays.iter().any(|play| {
+                        Some(play.primary) != mine
+                            && play.unmatched
+                            && !matched.keys().any(|&other_idx| {
+                                candidates
+                                    .get(other_idx)
+                                    .and_then(ReconcileCandidate::observation)
+                                    == Some(play.primary)
+                            })
+                            && play
+                                .artist
+                                .as_deref()
+                                .zip(play.title.as_deref())
+                                .is_some_and(|(artist, title)| {
+                                    same_track(artist, title, &imp.artist, &imp.title)
+                                        || corrected_track(artist, title, &imp.artist, &imp.title)
+                                })
+                    })
+                })
+            },
+        );
+
+        let mut touched = Vec::new();
+        for (cand_idx, (imp_idx, _)) in matched {
+            if let (Some(ReconcileCandidate::Unplanned { listen, .. }), Some(import)) =
+                (candidates.get(cand_idx), imports.get(imp_idx))
+            {
+                let delivery = insert_reconciled_delivery(write, listen, endpoint, import)?;
+                touched.push(delivery);
+            }
+        }
+        for delivery in touched {
             rederive_delivery_by(write, delivery, rule)?;
         }
     }
@@ -2125,12 +2820,15 @@ impl LibraryStore {
                 // 1. Gather all pending deliveries (on primary listens) and
                 //    unplanned counted listens before mutating any row so
                 //    equal-second and edited-metadata plays match globally.
-                let waiting: Vec<(i64, i64, i64, String, String)> = connection
+                let periods = crate::history_store::zone_periods(connection)?;
+                let waiting: Vec<(i64, i64, i64, String, String, String, i64)> = connection
                     .prepare(
-                        "SELECT d.id, d.attempts, d.sent_timestamp_s, d.artist, d.title
+                        "SELECT d.id, d.attempts, d.sent_timestamp_s, d.artist, d.title,
+                                pe.clock_basis, d.observation_id
                          FROM history_delivery d
                          JOIN play_event_observation peo
                            ON peo.observation_id = d.observation_id AND peo.role = 'primary'
+                         JOIN play_event pe ON pe.id = peo.play_event_id
                          WHERE d.endpoint_id = ?1 AND d.state = 'pending'
                            AND NOT EXISTS (
                              SELECT 1 FROM play_event_observation x
@@ -2147,13 +2845,25 @@ impl LibraryStore {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
                         ))
                     })?
                     .collect::<Result<_, _>>()?;
 
                 let mut candidates = Vec::with_capacity(waiting.len());
-                for (delivery, attempts, queued_s, queued_artist, queued_title) in waiting {
-                    let refresh = if attempts == 0 {
+                for (
+                    delivery,
+                    attempts,
+                    queued_s,
+                    queued_artist,
+                    queued_title,
+                    clock_basis,
+                    observation_id,
+                ) in waiting
+                {
+                    let attempted = attempts > 0;
+                    let refresh = if !attempted {
                         current_play_snapshot(connection, delivery)?.filter(|current| {
                             current.timestamp_s != queued_s
                                 || !same_track(
@@ -2166,12 +2876,19 @@ impl LibraryStore {
                     } else {
                         None
                     };
+                    let device_shift = if !attempted && clock_basis == "device_wall" {
+                        device_shift_info(connection, observation_id, &periods)?
+                    } else {
+                        None
+                    };
                     candidates.push(ReconcileCandidate::Pending {
                         delivery,
+                        attempted,
                         queued_s,
                         queued_artist,
                         queued_title,
                         refresh,
+                        device_shift,
                     });
                 }
 
@@ -2182,10 +2899,20 @@ impl LibraryStore {
                     held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
                     ClockScope::OrWall,
                 )?;
-                candidates.extend(unplanned.into_iter().map(ReconcileCandidate::Unplanned));
+                for listen in unplanned {
+                    let device_shift = if listen.clock_basis == "device_wall" {
+                        device_shift_info(connection, listen.observation, &periods)?
+                    } else {
+                        None
+                    };
+                    candidates.push(ReconcileCandidate::Unplanned {
+                        listen,
+                        device_shift,
+                    });
+                }
 
                 // 2. Fetch active, non-excluded unmatched imports covering the
-                //    candidate time range and compute a maximum 1-to-1 matching.
+                //    candidate time range and compute locked tiered matchings.
                 let mut bounds: Option<(i64, i64)> = None;
                 let mut widen = |lo: i64, hi: i64| {
                     bounds = Some(match bounds {
@@ -2198,15 +2925,29 @@ impl LibraryStore {
                         ReconcileCandidate::Pending {
                             queued_s, refresh, ..
                         } => {
-                            widen(*queued_s, *queued_s);
+                            let shift = if candidate.device_shift().is_some() {
+                                DEVICE_CLOCK_SHIFT_S
+                            } else {
+                                0
+                            };
+                            widen(
+                                queued_s.saturating_sub(shift),
+                                queued_s.saturating_add(shift),
+                            );
                             if let Some(snapshot) = refresh {
-                                widen(snapshot.timestamp_s, snapshot.timestamp_s);
+                                widen(
+                                    snapshot.timestamp_s.saturating_sub(shift),
+                                    snapshot.timestamp_s.saturating_add(shift),
+                                );
                             }
                         }
-                        ReconcileCandidate::Unplanned(listen) => {
+                        ReconcileCandidate::Unplanned { listen, .. } => {
                             let play_s = listen.at_ms.div_euclid(1000);
-                            let tol =
-                                restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
+                            let tol = if candidate.device_shift().is_some() {
+                                DEVICE_CLOCK_SHIFT_S
+                            } else {
+                                restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms)
+                            };
                             widen(play_s.saturating_sub(tol), play_s.saturating_add(tol));
                         }
                     }
@@ -2220,92 +2961,16 @@ impl LibraryStore {
                         by_second.entry(imp.seconds).or_default().push(idx);
                     }
 
-                    let edges: Vec<Vec<(usize, Option<Snapshot>)>> = candidates
-                        .iter()
-                        .map(|candidate| match candidate {
-                            ReconcileCandidate::Pending {
-                                queued_s,
-                                queued_artist,
-                                queued_title,
-                                refresh,
-                                ..
-                            } => {
-                                let mut adj = Vec::new();
-                                let mut seen_imp = BTreeSet::new();
-                                // Prefer refreshed current metadata first, then
-                                // fall back to the queued snapshot.
-                                if let Some(current) = refresh
-                                    && let Some(at_second) = by_second.get(&current.timestamp_s)
-                                {
-                                    for &imp_idx in at_second {
-                                        if let Some(imp) = imports.get(imp_idx)
-                                            && same_track(
-                                                &current.artist,
-                                                &current.title,
-                                                &imp.artist,
-                                                &imp.title,
-                                            )
-                                            && seen_imp.insert(imp_idx)
-                                        {
-                                            adj.push((imp_idx, Some(current.clone())));
-                                        }
-                                    }
-                                }
-                                if let Some(at_second) = by_second.get(queued_s) {
-                                    for &imp_idx in at_second {
-                                        if let Some(imp) = imports.get(imp_idx)
-                                            && same_track(
-                                                queued_artist,
-                                                queued_title,
-                                                &imp.artist,
-                                                &imp.title,
-                                            )
-                                            && seen_imp.insert(imp_idx)
-                                        {
-                                            adj.push((imp_idx, None));
-                                        }
-                                    }
-                                }
-                                adj
-                            }
-                            ReconcileCandidate::Unplanned(listen) => {
-                                let play_s = listen.at_ms.div_euclid(1000);
-                                let tol = restore_tolerance_s(
-                                    &listen.clock_basis,
-                                    listen.time_precision_ms,
-                                );
-                                let lo = play_s.saturating_sub(tol);
-                                let hi = play_s.saturating_add(tol);
-                                let mut matched: Vec<(u64, i64, usize)> = Vec::new();
-                                for (&sec, indices) in by_second.range(lo..=hi) {
-                                    for &imp_idx in indices {
-                                        if let Some(imp) = imports.get(imp_idx)
-                                            && same_track(
-                                                &listen.artist,
-                                                &listen.title,
-                                                &imp.artist,
-                                                &imp.title,
-                                            )
-                                        {
-                                            matched.push((
-                                                sec.abs_diff(play_s),
-                                                imp.observation,
-                                                imp_idx,
-                                            ));
-                                        }
-                                    }
-                                }
-                                matched.sort_unstable();
-                                matched
-                                    .into_iter()
-                                    .map(|(_, _, imp_idx)| (imp_idx, None))
-                                    .collect()
-                            }
-                        })
-                        .collect();
-
-                    let mut matched = match_reconcile_candidates(&edges);
+                    let mut matched = match_exact_tier(&candidates, &imports, &by_second);
                     match_corrected(&candidates, &imports, &mut matched);
+                    match_shifted_tiers(
+                        &candidates,
+                        &imports,
+                        &by_second,
+                        &mut matched,
+                        None,
+                        &|_, _, _| false,
+                    );
                     for (cand_idx, (imp_idx, chosen_refresh)) in matched {
                         let (Some(candidate), Some(import)) =
                             (candidates.get(cand_idx), imports.get(imp_idx))
@@ -2329,7 +2994,7 @@ impl LibraryStore {
                                         )?
                                         .execute(rusqlite::params![
                                             delivery,
-                                            current.timestamp_s,
+                                            import.seconds,
                                             current.artist,
                                             current.title,
                                             current.album,
@@ -2346,14 +3011,15 @@ impl LibraryStore {
                                     connection
                                         .prepare_cached(
                                             "UPDATE history_delivery
-                                             SET state = 'accepted', accepted_artist = ?2,
-                                                 accepted_title = ?3, detail = ?4,
-                                                 next_attempt_at_ms = NULL, updated_at_ms = ?5,
-                                                 rev = ?6
+                                             SET state = 'accepted', sent_timestamp_s = ?2,
+                                                 accepted_artist = ?3, accepted_title = ?4,
+                                                 detail = ?5, next_attempt_at_ms = NULL,
+                                                 updated_at_ms = ?6, rev = ?7
                                              WHERE id = ?1",
                                         )?
                                         .execute(rusqlite::params![
                                             delivery,
+                                            import.seconds,
                                             import.artist,
                                             import.title,
                                             RESTORED_DETAIL,
@@ -2363,7 +3029,7 @@ impl LibraryStore {
                                 }
                                 touched.push(*delivery);
                             }
-                            ReconcileCandidate::Unplanned(listen) => {
+                            ReconcileCandidate::Unplanned { listen, .. } => {
                                 let delivery =
                                     insert_reconciled_delivery(write, listen, endpoint, import)?;
                                 touched.push(delivery);

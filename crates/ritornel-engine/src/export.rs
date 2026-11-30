@@ -23,11 +23,12 @@
 //!
 //! A line of a player's log has a `deviceLog` object. One whose `file` is
 //! `null` resolved to no file Ritornel wrote, and makes no play. Another's
-//! play ended at `endedAtWall`, the player's own clock, read in the
-//! listener's zone then or else in `record.hostZone`, when that is no earlier
-//! than `file.writtenAt` and no later than `readAt` or `file.endedAt`.
-//! Otherwise it is undated. It counts by `positionMs` of `trackDurationMs`,
-//! unless it may repeat a line held before.
+//! play ended at `endedAtWall`, interpreted under `logClock` (`local` in the
+//! listener's zone then or else `clock.hostZone` / `record.hostZone`, or
+//! `utc` directly), when that end is no earlier than `file.writtenAt` and no
+//! later than `readAt` or `file.endedAt`. Otherwise it is undated. Its play
+//! instant is `end - min(positionMs, trackDurationMs)`. It counts by
+//! `positionMs` of `trackDurationMs`, unless it may repeat a line held before.
 //!
 //! An observation is named by its endpoint and its source key, never by
 //! the ID of a play, which a rebuild can change. The observations and the ratings are the record; the plays are derived
@@ -291,6 +292,7 @@ fn record(text: &str) -> Value {
 
 fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
+    let periods = crate::history_store::zone_periods(connection)?;
     let mut statement = connection.prepare(
         "SELECT o.id, e.public_id, o.source_key, o.kind, l.public_id,
                 o.captured_at_utc_ms, o.received_at_utc_ms, o.sent_at_utc_ms, o.clock_skew_ms,
@@ -357,7 +359,11 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "listen" => put(&mut value, "listen", listen(connection, id)?),
             "import" => put(&mut value, "import", import(connection, id)?),
             "correction" => put(&mut value, "correction", correction(connection, id)?),
-            "device_log" => put(&mut value, "deviceLog", device_log(connection, id)?),
+            "device_log" => put(
+                &mut value,
+                "deviceLog",
+                device_log(connection, id, &periods)?,
+            ),
             _ => {}
         }
         line(&mut file, &value)?;
@@ -468,19 +474,27 @@ fn import(connection: &Connection, observation: i64) -> Result<Value, Error> {
 
 /// A line of a player's log: what it says, the read that brought it in and
 /// the file it resolved to.
-fn device_log(connection: &Connection, observation: i64) -> Result<Value, Error> {
-    let mut statement = connection.prepare_cached(
+fn device_log(
+    connection: &Connection,
+    observation: i64,
+    periods: &[ritornel_domain::history::ZonePeriod],
+) -> Result<Value, Error> {
+    let mut statement = connection.prepare_cached(concat!(
         "SELECT d.log_name, d.generation, d.byte_offset, d.device_ended_at, d.position_ms,
                 d.track_length_ms, d.device_path, d.possible_repeat, r.read_at_ms, s.public_id,
-                r.device_clock_ms, r.host_clock_ms, r.clock_agreed, held.object_key,
-                held.written_at_ms, held.ended_at_ms, ta.public_id
+                r.device_clock_ms, r.host_clock_ms,
+                coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')),
+                o.listener_id, ",
+        crate::history_store::endpoint_log_clock_sql!("o.endpoint_id"),
+        ", held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
          FROM observation_device_log d
+         JOIN history_observation o ON o.id = d.observation_id
          JOIN device_log_read r ON r.id = d.read_id
          JOIN server s ON s.id = r.host_server_id
          LEFT JOIN sync_object held ON held.id = d.sync_object_id
          LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
-         WHERE d.observation_id = ?1",
-    )?;
+         WHERE d.observation_id = ?1"
+    ))?;
     Ok(statement.query_row([observation], |row| {
         let wall = |seconds: Option<i64>| {
             let text = seconds
@@ -491,12 +505,30 @@ fn device_log(connection: &Connection, observation: i64) -> Result<Value, Error>
                 Value::String(text.trim_end_matches('Z').to_owned())
             })
         };
-        let file: Option<String> = row.get(13)?;
+        let device_ms: Option<i64> = row.get(10)?;
+        let host_ms: Option<i64> = row.get(11)?;
+        let host_zone: Option<String> = row.get(12)?;
+        let listener: i64 = row.get(13)?;
+        let log_clock_text: String = row.get(14)?;
+        let log_clock = ritornel_domain::history::LogClock::parse(&log_clock_text)
+            .unwrap_or(ritornel_domain::history::LogClock::Local);
+        let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
+            ritornel_domain::history::clock_agrees(
+                listener,
+                log_clock,
+                device_ms,
+                host_ms,
+                host_zone.as_deref(),
+                periods,
+            )
+        });
+        let file: Option<String> = row.get(15)?;
         Ok(json!({
             "log": row.get::<_, String>(0)?,
             "generation": row.get::<_, i64>(1)?,
             "offset": row.get::<_, i64>(2)?,
             "endedAtWall": wall(row.get(3)?),
+            "logClock": log_clock.as_str(),
             "positionMs": row.get::<_, Option<i64>>(4)?,
             "trackDurationMs": row.get::<_, Option<i64>>(5)?,
             "path": row.get::<_, String>(6)?,
@@ -504,17 +536,18 @@ fn device_log(connection: &Connection, observation: i64) -> Result<Value, Error>
             "readAt": utc(row.get(8)?),
             "readBy": key(row.get(9)?),
             "clock": {
-                "deviceMs": row.get::<_, Option<i64>>(10)?,
-                "hostMs": row.get::<_, Option<i64>>(11)?,
-                "agreed": row.get::<_, Option<bool>>(12)?,
+                "deviceMs": device_ms,
+                "hostMs": host_ms,
+                "hostZone": host_zone,
+                "agreed": agreed,
             },
             "file": match file {
                 None => Value::Null,
                 Some(path) => json!({
                     "path": path,
-                    "writtenAt": utc(row.get(14)?),
-                    "endedAt": utc(row.get(15)?),
-                    "appearance": key(row.get(16)?),
+                    "writtenAt": utc(row.get(16)?),
+                    "endedAt": utc(row.get(17)?),
+                    "appearance": key(row.get(18)?),
                 }),
             },
         }))

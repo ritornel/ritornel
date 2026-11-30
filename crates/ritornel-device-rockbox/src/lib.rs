@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use ritornel_device::mounted::{Eject, Family, Files, MountedSession};
 use ritornel_device::{
-    Description, DeviceDriver, DeviceSession, Logging, PlayLine, Probe, Result, Volume,
+    Description, DeviceDriver, DeviceSession, LogClock, Logging, PlayLine, Probe, Result, Volume,
 };
 
 mod log;
@@ -156,6 +156,13 @@ impl Family for Rockbox {
         if !is(&said(&config, "tagcache_autoupdate"), "on") {
             notes.push("database_manual".to_owned());
         }
+        let log_clock = info.as_ref().map(|_| {
+            if is(&said(&info, "CPU"), "hosted") {
+                LogClock::Utc
+            } else {
+                LogClock::Local
+            }
+        });
         Ok(Probe {
             model: said(&info, "Target"),
             firmware: Some(match said(&info, "Version") {
@@ -164,6 +171,7 @@ impl Family for Rockbox {
             }),
             mode: self.mode.clone(),
             logging,
+            log_clock,
             // Nothing Rockbox leaves on the volume shows its clock now.
             clock: None,
             notes,
@@ -267,8 +275,21 @@ mod tests {
         assert_eq!(probe.model.as_deref(), Some("ipodvideo"));
         assert_eq!(probe.firmware.as_deref(), Some("Rockbox 4.0-invented"));
         assert_eq!((probe.logging, probe.notes.len()), (Logging::On, 0));
+        assert_eq!(probe.log_clock, Some(LogClock::Local));
         assert_eq!(probe.clock, None);
         assert_eq!(probe.raw.len(), 2);
+        write(
+            dir.path(),
+            INFO,
+            "Target: hibyr1\nVersion: 4.0-invented\nCPU: hosted\n",
+        );
+        assert_eq!(probe_with(None).log_clock, Some(LogClock::Utc));
+        write(
+            dir.path(),
+            INFO,
+            "Target: ipodvideo\nVersion: 4.0-invented\nCPU: arm\n",
+        );
+        assert_eq!(probe_with(None).log_clock, Some(LogClock::Local));
         let probe = probe_with(Some("play log: off\r\n"));
         assert_eq!(probe.logging, Logging::Off);
         assert_eq!(probe.notes, ["logging_off", "database_manual"]);

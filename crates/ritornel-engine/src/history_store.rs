@@ -396,16 +396,59 @@ fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
     Ok(found)
 }
 
-const LINE_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
+/// SQL subquery resolving the `log_clock` of the most recently forgotten
+/// target that held the given endpoint expression.
+macro_rules! forgotten_log_clock_sql {
+    ($endpoint:literal) => {
+        concat!(
+            "(SELECT prev.log_clock FROM sync_target prev
+              WHERE prev.endpoint_id = ",
+            $endpoint,
+            " AND prev.setup = 'forgotten'
+              ORDER BY prev.forgotten_at_ms DESC, prev.id DESC LIMIT 1)"
+        )
+    };
+}
+pub(crate) use forgotten_log_clock_sql;
+
+/// SQL expression resolving the active `log_clock` for a `device_log`
+/// endpoint expression: the active (non-forgotten) target holding it, else
+/// the most recently forgotten target that held it, else `'local'`.
+macro_rules! endpoint_log_clock_sql {
+    ($endpoint:literal) => {
+        concat!(
+            "coalesce(
+                (SELECT active.log_clock FROM sync_target active
+                 WHERE active.endpoint_id = ",
+            $endpoint,
+            " AND active.setup <> 'forgotten'),
+                ",
+            $crate::history_store::forgotten_log_clock_sql!($endpoint),
+            ",
+                'local'
+            )"
+        )
+    };
+}
+pub(crate) use endpoint_log_clock_sql;
+
+const LINE_COLUMNS: &str = concat!(
+    "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
     d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
     max(held.written_at_ms, min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
-    coalesce(r.clock_agreed, 0), d.possible_repeat, json_extract(o.payload_json, '$.hostZone')
+    r.device_clock_ms, r.host_clock_ms, ",
+    endpoint_log_clock_sql!("o.endpoint_id"),
+    ", d.possible_repeat, coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone'))
     FROM history_observation o
     JOIN observation_device_log d ON d.observation_id = o.id
     JOIN device_log_read r ON r.id = d.read_id
-    JOIN sync_object held ON held.id = d.sync_object_id";
+    JOIN sync_object held ON held.id = d.sync_object_id"
+);
 
 fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
+    let device_clock_ms: Option<i64> = row.get(9)?;
+    let host_clock_ms: Option<i64> = row.get(10)?;
+    let log_clock: String = row.get(11)?;
     Ok(DeviceLine {
         observation: row.get(0)?,
         endpoint: row.get(1)?,
@@ -416,9 +459,10 @@ fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
         length_ms: row.get(6)?,
         written_at_ms: row.get(7)?,
         read_at_ms: row.get(8)?,
-        clock_agreed: row.get(9)?,
-        possible_repeat: row.get(10)?,
-        host_zone: row.get(11)?,
+        log_clock: derive::LogClock::parse(&log_clock).unwrap_or(derive::LogClock::Local),
+        read_clock: device_clock_ms.zip(host_clock_ms),
+        possible_repeat: row.get(12)?,
+        host_zone: row.get(13)?,
     })
 }
 
@@ -1080,6 +1124,24 @@ pub(crate) fn rederive_delivery_by(
     let mut affected: BTreeSet<i64> = imports.into_iter().collect();
     affected.insert(listen);
     rederive(write, &affected, rule)
+}
+
+/// Derives again every `device_log` observation of `endpoint` (and any play
+/// sharing an observation or repeat with it), used when the endpoint's
+/// `log_clock` changes on re-adoption or when a target's setting is updated.
+pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<(), Error> {
+    let observations: BTreeSet<i64> = write
+        .connection()
+        .prepare_cached(
+            "SELECT id FROM history_observation
+             WHERE endpoint_id = ?1 AND kind = 'device_log'",
+        )?
+        .query_map([endpoint], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if observations.is_empty() {
+        return Ok(());
+    }
+    rederive(write, &observations, PlayRule::CURRENT)
 }
 
 /// Derives again the plays of these observations, and of everything chained

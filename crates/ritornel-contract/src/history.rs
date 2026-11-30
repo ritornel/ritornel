@@ -106,8 +106,8 @@ pub struct Play {
     /// The play. Its ID is computed, and a client that meets one it does
     /// not know reads again.
     pub play_id: Id,
-    /// When it was: when it began for a listen or stream, or when it ended
-    /// for a player's log. Left out for a play with no date.
+    /// When it was: when it began for a listen, or worked out from its end
+    /// for a stream or a player's log. Left out for a play with no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub at: Option<i64>,

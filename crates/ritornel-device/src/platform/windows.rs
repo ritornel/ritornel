@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use super::{Entry, Kind, not_plain};
 use crate::Storage;
 
+pub(crate) fn bypass_cache(_file: &File) -> bool {
+    false
+}
+
 /// A folder, held open so that it stays where it is: it is not shared for
 /// deletion, so neither it nor a folder above it can be renamed, removed or
 /// replaced by a junction while it is held, and what is reached through its

@@ -14,3 +14,7 @@ impl Folder {
         }
     }
 }
+
+pub(crate) fn bypass_cache(_file: &std::fs::File) -> bool {
+    false
+}

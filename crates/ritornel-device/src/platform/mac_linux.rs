@@ -23,3 +23,18 @@ impl Folder {
         }
     }
 }
+
+/// Asks the OS to avoid retaining buffer-cache pages for `file` (`F_NOCACHE`
+/// on macOS) so a follow-up signature read retries after a transient cache glitch.
+/// Returns `true` when the request succeeded and a retry is worth attempting.
+pub(crate) fn bypass_cache(file: &std::fs::File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        rustix::fs::fcntl_nocache(file, true).is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        false
+    }
+}

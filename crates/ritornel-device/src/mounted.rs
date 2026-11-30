@@ -363,16 +363,37 @@ fn depth_of(music_root: Option<&ObjectPath>) -> usize {
     music_root.map_or(0, |root| root.as_str().split('/').count())
 }
 
+/// Checks `file` against `expected`, retrying once with [`crate::platform::bypass_cache`]
+/// if the first sampled read disagrees (to guard against transient mass-storage
+/// cache glitches on macOS).
+fn check_signature(
+    file: &mut File,
+    expected: Signature,
+) -> io::Result<std::result::Result<(), Signature>> {
+    let found = signature_of(file)?;
+    if found == expected {
+        return Ok(Ok(()));
+    }
+    if crate::platform::bypass_cache(file) {
+        let retry = signature_of(file)?;
+        if retry == expected {
+            return Ok(Ok(()));
+        }
+        return Ok(Err(retry));
+    }
+    Ok(Err(found))
+}
+
 /// Refuses unless `name` in `folder` is what `signature` says.
 fn must_be_in(folder: &Folder, name: &str, signature: Signature) -> Result<()> {
-    let found = folder
+    let mut file = folder
         .read(name)
-        .and_then(|mut file| signature_of(&mut file))
         .map_err(|error| not_what_was_written(error.into()))?;
-    if found == signature {
-        Ok(())
-    } else {
-        Err(DeviceError::Conflict(Some(found)))
+    match check_signature(&mut file, signature)
+        .map_err(|error| not_what_was_written(error.into()))?
+    {
+        Ok(()) => Ok(()),
+        Err(found) => Err(DeviceError::Conflict(Some(found))),
     }
 }
 
@@ -521,7 +542,7 @@ impl<F: Family> MountedSession<F> {
         }
         file.sync_all()?;
         // Read again from the device before it has its name.
-        if signature_of(&mut file)? != expected.signature {
+        if check_signature(&mut file, expected.signature)?.is_err() {
             return Err(DeviceError::DigestMismatch);
         }
         Ok(())

@@ -100,6 +100,8 @@ struct Target {
     read: bool,
     /// Whether the plays read are scrobbled.
     scrobbled: bool,
+    /// Which clock its play log is written in, if recorded on this target yet.
+    log_clock: Option<derive::LogClock>,
 }
 
 fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
@@ -107,10 +109,12 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
         .query_row(
             "SELECT id, name, endpoint_id,
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
-                    setup = 'ready' AND read_plays = 1, scrobble_plays
+                    setup = 'ready' AND read_plays = 1, scrobble_plays,
+                    log_clock
              FROM sync_target WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
+                let log_clock: Option<String> = row.get(6)?;
                 Ok(Target {
                     row: row.get(0)?,
                     name: row.get(1)?,
@@ -118,11 +122,31 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     listener: row.get(3)?,
                     read: row.get(4)?,
                     scrobbled: row.get(5)?,
+                    log_clock: log_clock.as_deref().and_then(derive::LogClock::parse),
                 })
             },
         )
         .optional()?
         .ok_or(Error::NotFound("no such device"))
+}
+
+/// The `log_clock` of the most recently forgotten target that held `endpoint`.
+fn forgotten_log_clock(
+    connection: &Connection,
+    endpoint: i64,
+) -> Result<Option<derive::LogClock>, Error> {
+    let text: Option<String> = connection
+        .query_row(
+            concat!(
+                "SELECT ",
+                crate::history_store::forgotten_log_clock_sql!("?1")
+            ),
+            [endpoint],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(text.as_deref().and_then(derive::LogClock::parse))
 }
 
 /// The newest generation of a log at an endpoint, with the bytes held of it:
@@ -260,6 +284,7 @@ struct Reading<'a> {
     connection: &'a Connection,
     endpoint: i64,
     listener: i64,
+    log_clock: derive::LogClock,
     read_at_ms: i64,
     /// When this log was read before.
     previous_ms: Option<i64>,
@@ -300,7 +325,13 @@ impl Reading<'_> {
         let at = line
             .ended_wall_s
             .and_then(|wall_s| {
-                derive::device_instant(self.listener, wall_s, self.host_zone, self.periods)
+                derive::device_instant(
+                    self.listener,
+                    self.log_clock,
+                    wall_s,
+                    self.host_zone,
+                    self.periods,
+                )
             })
             .map(|(at, _)| at)
             .filter(|at| *at <= self.read_at_ms);
@@ -401,22 +432,6 @@ fn continues(
     })
 }
 
-/// Whether the clock a player shows agrees with its host's, read in the zone
-/// its log's times are read in.
-fn clock_agrees(
-    listener: i64,
-    clock: ClockPair,
-    zone: Option<&str>,
-    periods: &[ZonePeriod],
-) -> bool {
-    derive::device_instant(listener, clock.device_ms.div_euclid(1000), zone, periods).is_some_and(
-        |(at, _)| {
-            let at = at.saturating_add(clock.device_ms.rem_euclid(1000));
-            at.abs_diff(clock.host_ms) <= derive::DEVICE_CLOCK_TOLERANCE_MS.unsigned_abs()
-        },
-    )
-}
-
 /// What a write of a read is given.
 struct ToIngest {
     target: Id,
@@ -436,18 +451,26 @@ struct ToIngest {
 impl ToIngest {
     fn store(&self, write: &Write<'_>) -> Result<DeviceLogIngested, Error> {
         let connection = write.connection();
-        let target = target_of(connection, self.target)?;
+        let mut target = target_of(connection, self.target)?;
         if !target.read {
             return Err(Error::Invalid("the device's plays are not read"));
         }
         let mut done = DeviceLogIngested::default();
         // A log with no whole line yet tells nothing of whose it is.
         if target.endpoint.is_some() || !self.whole.is_empty() {
-            let endpoint = match target.endpoint {
-                Some(endpoint) => endpoint,
+            let (endpoint, rederive_old) = match target.endpoint {
+                Some(endpoint) => (endpoint, false),
                 None => {
                     let old = forgotten_endpoint(connection, target.row, &self.log, &self.whole)?;
                     done.rebound = old.is_some();
+                    let prev_clock = match old {
+                        Some(endpoint) => forgotten_log_clock(connection, endpoint)?,
+                        None => None,
+                    };
+                    let effective = target
+                        .log_clock
+                        .or(prev_clock)
+                        .unwrap_or(derive::LogClock::Local);
                     let endpoint = match old {
                         Some(endpoint) => endpoint,
                         None => {
@@ -460,12 +483,21 @@ impl ToIngest {
                         }
                     };
                     connection.execute(
-                        "UPDATE sync_target SET endpoint_id = ?2, rev = ?3 WHERE id = ?1",
-                        (target.row, endpoint, write.rev()),
+                        "UPDATE sync_target
+                         SET endpoint_id = ?2, log_clock = ?3, rev = ?4
+                         WHERE id = ?1",
+                        (target.row, endpoint, effective.as_str(), write.rev()),
                     )?;
-                    endpoint
+                    target.log_clock = Some(effective);
+                    // Re-adopting under a different clock basis changes how
+                    // existing observations at this endpoint derive, even when
+                    // the log holds no new lines.
+                    (endpoint, done.rebound && prev_clock != Some(effective))
                 }
             };
+            if rederive_old {
+                crate::history_store::rederive_endpoint_plays(write, endpoint)?;
+            }
             self.store_lines(write, &target, endpoint, &mut done)?;
         }
         connection.execute(
@@ -503,15 +535,12 @@ impl ToIngest {
             .optional()?
             .ok_or(Error::NotFound("the server that read the log"))?;
         let periods = crate::history_store::zone_periods(connection)?;
-        let host_zone = self.host_zone.as_deref();
-        let agreed = self
-            .clock
-            .map(|clock| clock_agrees(target.listener, clock, host_zone, &periods));
+        let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
         let previous_ms = last_read(connection, endpoint)?;
         connection.execute(
             "INSERT INTO device_log_read
                (endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-                host_server_id, device_clock_ms, host_clock_ms, clock_agreed, rev)
+                host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 endpoint,
@@ -523,7 +552,7 @@ impl ToIngest {
                 host,
                 self.clock.map(|clock| clock.device_ms),
                 self.clock.map(|clock| clock.host_ms),
-                agreed,
+                host_zone,
                 write.rev(),
             ],
         )?;
@@ -549,6 +578,7 @@ impl ToIngest {
             connection,
             endpoint,
             listener: target.listener,
+            log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
             previous_ms,
             host_zone,
@@ -577,9 +607,8 @@ impl ToIngest {
             done.possible_repeats += u64::from(one.held_before);
         }
         crate::history_store::rederive(write, &observations, PlayRule::CURRENT)?;
-        for observation in observations {
-            crate::delivery_store::reconcile_late_listen(write, observation, PlayRule::CURRENT)?;
-        }
+        let batch: Vec<i64> = observations.into_iter().collect();
+        crate::delivery_store::reconcile_late_listens(write, &batch, PlayRule::CURRENT)?;
         Ok(())
     }
 
@@ -676,6 +705,13 @@ const PLAYS: &str = "FROM sync_target t
     LEFT JOIN sync_object held ON held.id = d.sync_object_id
     LEFT JOIN play_event_observation peo ON peo.observation_id = o.id
     LEFT JOIN play_event pe ON pe.id = peo.play_event_id
+    LEFT JOIN play_event_observation ppeo
+      ON ppeo.play_event_id = pe.id AND ppeo.role = 'primary'
+    LEFT JOIN history_observation po ON po.id = ppeo.observation_id
+    LEFT JOIN observation_device_log pd ON pd.observation_id = po.id
+    LEFT JOIN device_log_read pr ON pr.id = pd.read_id
+    LEFT JOIN sync_target pt
+      ON pt.endpoint_id = po.endpoint_id AND pt.setup <> 'forgotten'
     LEFT JOIN track_appearance heard ON heard.id = coalesce(pe.appearance_id, held.appearance_id)
     LEFT JOIN track_appearance ta ON ta.id = heard.canonical_id
     LEFT JOIN recording rec ON rec.id = coalesce(pe.recording_id, ta.recording_id)
@@ -691,32 +727,75 @@ const PLAYS: &str = "FROM sync_target t
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
     WHERE t.public_id = ?1 AND (pe.id IS NULL OR pe.counts = 1 OR d.possible_repeat = 1)";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockState {
+    Ok,
+    Wrong,
+    Uncheckable,
+}
+
 /// What is asked of one row of [`PLAYS`] to say what became of it.
 struct Sent {
     matched: bool,
     at_ms: Option<i64>,
-    clock_agreed: bool,
+    clock_state: ClockState,
     scrobbles: bool,
     state: Option<String>,
     excluded: bool,
 }
 
-const SENT: &str = "d.sync_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
+const SENT: &str = concat!(
+    "d.sync_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
     CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_utc_ms END,
-    coalesce(r.clock_agreed, 0), t.scrobble_plays AND t.read_plays AND t.setup = 'ready',
-    del.state, d.possible_repeat, coalesce(pe.excluded, 0)";
+    CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_ms ELSE r.device_clock_ms END,
+    CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_ms ELSE r.host_clock_ms END,
+    CASE WHEN pe.id IS NOT NULL
+         THEN coalesce(pr.host_zone, json_extract(po.payload_json, '$.hostZone'))
+         ELSE coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')) END,
+    CASE WHEN pe.id IS NOT NULL
+         THEN coalesce(pt.log_clock, ",
+    crate::history_store::forgotten_log_clock_sql!("po.endpoint_id"),
+    ", 'local')
+         ELSE coalesce(t.log_clock, 'local') END,
+    coalesce(po.listener_id, o.listener_id),
+    CASE WHEN pe.id IS NOT NULL
+         THEN coalesce(pt.scrobble_plays AND pt.read_plays AND pt.setup = 'ready', 0)
+         ELSE t.scrobble_plays AND t.read_plays AND t.setup = 'ready' END,
+    del.state, d.possible_repeat, coalesce(pe.excluded, 0)"
+);
 
-fn sent(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Sent> {
-    let possible_repeat: bool = row.get(at + 5)?;
+fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite::Result<Sent> {
+    let device_ms: Option<i64> = row.get(at + 2)?;
+    let host_ms: Option<i64> = row.get(at + 3)?;
+    let host_zone: Option<String> = row.get(at + 4)?;
+    let log_clock: String = row.get(at + 5)?;
+    let listener: i64 = row.get(at + 6)?;
+    let log_clock = derive::LogClock::parse(&log_clock).unwrap_or(derive::LogClock::Local);
+    let clock_state = match device_ms.zip(host_ms) {
+        None => ClockState::Ok,
+        Some((device_ms, host_ms)) => match derive::clock_agrees(
+            listener,
+            log_clock,
+            device_ms,
+            host_ms,
+            host_zone.as_deref(),
+            periods,
+        ) {
+            Some(true) => ClockState::Ok,
+            Some(false) => ClockState::Wrong,
+            None => ClockState::Uncheckable,
+        },
+    };
+    let possible_repeat: bool = row.get(at + 9)?;
     Ok(Sent {
         matched: row.get::<_, Option<bool>>(at)?.unwrap_or(false),
         at_ms: row
             .get::<_, Option<i64>>(at + 1)?
             .filter(|_| !possible_repeat),
-        clock_agreed: row.get(at + 2)?,
-        scrobbles: row.get(at + 3)?,
-        state: row.get(at + 4)?,
-        excluded: row.get(at + 6)?,
+        clock_state,
+        scrobbles: row.get(at + 7)?,
+        state: row.get(at + 8)?,
+        excluded: row.get(at + 10)?,
     })
 }
 
@@ -741,8 +820,10 @@ impl Sent {
         let Some(at) = self.at_ms else {
             return not(SyncDeviceNotSent::Undated);
         };
-        if !self.clock_agreed {
-            return not(SyncDeviceNotSent::ClockUnchecked);
+        match self.clock_state {
+            ClockState::Ok => {}
+            ClockState::Wrong => return not(SyncDeviceNotSent::ClockWrong),
+            ClockState::Uncheckable => return not(SyncDeviceNotSent::Undated),
         }
         match sending {
             Some(sending) if self.scrobbles && at >= sending.from_ms => {}
@@ -850,18 +931,37 @@ impl LibraryStore {
             let continues = continues(connection, endpoint, log, whole)?;
             let before = texts_before(connection, endpoint, log, continues.generation)?;
             let periods = crate::history_store::zone_periods(connection)?;
+            let prev_clock = if target.endpoint.is_none() {
+                forgotten_log_clock(connection, endpoint)?
+            } else {
+                None
+            };
+            let log_clock = target
+                .log_clock
+                .or(prev_clock)
+                .unwrap_or(derive::LogClock::Local);
+            let rebound_clock_changes =
+                target.endpoint.is_none() && prev_clock.is_some() && prev_clock != Some(log_clock);
             let reading = Reading {
                 connection,
                 endpoint,
                 listener: target.listener,
+                log_clock,
                 read_at_ms: now_ms,
                 previous_ms: last_read(connection, endpoint)?,
                 host_zone: read.host_zone,
                 periods: &periods,
             };
             let (new, _) = reading.new_lines(&lines, continues.from as u64, &before)?;
-            let agreed = clock.is_some_and(|clock| {
-                clock_agrees(target.listener, clock, read.host_zone, &periods)
+            let clock_ok = clock.is_none_or(|clock| {
+                derive::clock_agrees(
+                    target.listener,
+                    log_clock,
+                    clock.device_ms,
+                    clock.host_ms,
+                    read.host_zone,
+                    &periods,
+                ) == Some(true)
             });
             let corrections = crate::history_store::corrections(connection)?;
             let overrides = derive::RecordingOverrides::build(&corrections);
@@ -876,24 +976,27 @@ impl LibraryStore {
                     crate::delivery_store::WouldSend::to(sending.account, endpoint),
                 )
             });
+            let rebound =
+                rebound_clock_changes.then_some((log_clock, periods.as_slice(), &overrides));
             let mut sent = |one: &NewLine<'_>| -> Result<bool, Error> {
-                let (Some(lifetime), Some(at), Some((sending, batch))) =
+                let (Some(lifetime), Some(end), Some((sending, batch))) =
                     (one.resolved.lifetime, one.resolved.at_ms, batch.as_mut())
                 else {
                     return Ok(false);
                 };
                 let line = one.line;
+                let at = derive::device_start_ms(end, line.position_ms, line.length_ms);
                 let counts = line
                     .position_ms
                     .zip(line.length_ms)
                     .is_some_and(|(position, length)| PlayRule::CURRENT.counts(position, length));
                 let in_time = at >= sending.from_ms && at >= now_ms - SEND_WITHIN_MS;
-                if !(agreed && target.scrobbled && counts && in_time) {
+                if !(clock_ok && target.scrobbled && counts && in_time) {
                     return Ok(false);
                 }
                 // As it would be bound: no correction names a line that is
                 // not kept yet, but a window may hold it.
-                let chosen = overrides.for_observation(0, endpoint, lifetime.item, at);
+                let chosen = overrides.for_observation(0, endpoint, lifetime.item, Some(at));
                 let binding = match chosen {
                     Some((_, chosen)) => chosen.binding,
                     None => bindings.get(&lifetime.item).copied(),
@@ -910,11 +1013,16 @@ impl LibraryStore {
                         position_ms: line.position_ms,
                         length_ms: line.length_ms,
                     },
+                    rebound,
                 )
             };
-            // As deliveries are planned: by their instants.
+            // As deliveries are planned: by their derived start instants.
             let mut by_instant: Vec<&NewLine<'_>> = new.iter().collect();
-            by_instant.sort_by_key(|one| one.resolved.at_ms);
+            by_instant.sort_by_key(|one| {
+                one.resolved.at_ms.map(|end| {
+                    derive::device_start_ms(end, one.line.position_ms, one.line.length_ms)
+                })
+            });
             let mut to_scrobble = 0;
             for one in by_instant {
                 to_scrobble += u64::from(sent(one)?);
@@ -965,6 +1073,7 @@ impl LibraryStore {
             // Told from one whose log holds nothing.
             target_of(connection, target)?;
             let endpoint = account_endpoint(connection, sending)?;
+            let periods = crate::history_store::zone_periods(connection)?;
             let total: i64 = connection.query_row(
                 &format!("SELECT count(*) {PLAYS}"),
                 (target.as_bytes(), endpoint),
@@ -984,17 +1093,17 @@ impl LibraryStore {
             let rows = statement.query_map(
                 (target.as_bytes(), endpoint, sql_int(limit), sql_int(offset)),
                 |row| {
-                    let sent = sent(row, 0)?;
-                    let appearance = id(row, 7)?;
+                    let sent = sent(row, 0, &periods)?;
+                    let appearance = id(row, 11)?;
                     Ok(SyncDevicePlay {
                         appearance_id: appearance,
-                        title: row.get(8)?,
-                        artist: row.get(9)?,
+                        title: row.get(12)?,
+                        artist: row.get(13)?,
                         path: match appearance {
                             Some(_) => None,
-                            None => Some(row.get(10)?),
+                            None => Some(row.get(14)?),
                         },
-                        art_id: id(row, 11)?,
+                        art_id: id(row, 15)?,
                         at_ms: sent.at_ms,
                         delivery: sent.delivery(sending, now_ms),
                     })
@@ -1016,6 +1125,7 @@ impl LibraryStore {
         let now_ms = self.clock_now_ms();
         self.read_snapshot(move |connection| {
             let endpoint = account_endpoint(connection, sending)?;
+            let periods = crate::history_store::zone_periods(connection)?;
             let last_read_ms: Option<i64> = connection
                 .query_row(
                     "SELECT last_read_at_ms FROM sync_target WHERE public_id = ?1",
@@ -1025,7 +1135,8 @@ impl LibraryStore {
                 .optional()?
                 .ok_or(Error::NotFound("no such device"))?;
             let mut statement = connection.prepare(&format!("SELECT {SENT} {PLAYS}"))?;
-            let rows = statement.query_map((target.as_bytes(), endpoint), |row| sent(row, 0))?;
+            let rows =
+                statement.query_map((target.as_bytes(), endpoint), |row| sent(row, 0, &periods))?;
             let mut counts = SyncDevicePlayCounts {
                 last_read_ms,
                 count: 0,
