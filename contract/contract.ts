@@ -5803,8 +5803,8 @@ export type Play = {
    */
   playId: string,
   /**
-   * When it was: when it began for a listen or stream, or when it ended
-   * for a player's log. Left out for a play with no date.
+   * When it was: when it began for a listen, or worked out from its end
+   * for a stream or a player's log. Left out for a play with no date.
    */
   at?: number,
   /**
@@ -10102,7 +10102,7 @@ export type SyncDevicePlay = {
    */
   artId?: string,
   /**
-   * When, as the device had it, where that can be trusted.
+   * When it began, worked out from its end, where that can be trusted.
    */
   atMs?: number,
   /**

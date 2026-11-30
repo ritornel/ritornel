@@ -5,7 +5,7 @@
 use super::{AudioAsset, Codec, EncoderId, GainTags, Profile, Target};
 use crate::{Error, Id, ServerStore};
 use rusqlite::{OptionalExtension, Transaction, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -413,6 +413,54 @@ impl TranscodeCache {
                 return Ok(());
             }
         }
+    }
+
+    /// The length of an encode that was made once, and whether it is in the
+    /// cache now.
+    pub fn known(
+        &self,
+        store: &ServerStore,
+        key: blake3::Hash,
+    ) -> Result<Option<(u64, bool)>, Error> {
+        store.read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT size_bytes, 1 FROM transcode_entry WHERE cache_key=?1
+                     UNION ALL SELECT size_bytes, 0 FROM transcode_size_hint WHERE cache_key=?1
+                     LIMIT 1",
+                )?
+                .query_row([key.to_hex().as_str()], |row| {
+                    Ok((size_column(row, 0)?, row.get(1)?))
+                })
+                .optional()?)
+        })
+    }
+
+    /// Every encode whose length is known, whether in the cache now (`true`)
+    /// or only remembered as a size hint (`false`), read in one snapshot.
+    pub fn known_all(
+        &self,
+        store: &ServerStore,
+    ) -> Result<HashMap<blake3::Hash, (u64, bool)>, Error> {
+        store.read(|db| {
+            let mut found = HashMap::new();
+            let mut stmt = db.prepare_cached(
+                "SELECT cache_key, size_bytes, 1 FROM transcode_entry
+                 UNION ALL
+                 SELECT h.cache_key, h.size_bytes, 0 FROM transcode_size_hint h
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM transcode_entry e WHERE e.cache_key = h.cache_key
+                 )",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let hex: String = row.get(0)?;
+                if let Ok(key) = blake3::Hash::from_hex(&hex) {
+                    found.insert(key, (size_column(row, 1)?, row.get(2)?));
+                }
+            }
+            Ok(found)
+        })
     }
 
     pub fn size_hint(&self, store: &ServerStore, key: blake3::Hash) -> Result<Option<u64>, Error> {

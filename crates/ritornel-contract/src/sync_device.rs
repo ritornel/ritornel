@@ -1800,7 +1800,7 @@ pub struct SyncDevicePlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub art_id: Option<Id>,
-    /// When, as the device had it, where that can be trusted.
+    /// When it began, worked out from its end, where that can be trusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub at_ms: Option<i64>,

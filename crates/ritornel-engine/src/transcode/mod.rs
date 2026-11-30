@@ -5,13 +5,13 @@ mod cli;
 mod package;
 pub use cache::{CacheEntry, Derivative, Pin, PinOwner, TranscodeCache};
 pub use package::{
-    Artwork, COVER_SIZES, Codec, Package, PackageSource, RitornelId, Sent, TAGGING_VERSION, Tags,
-    projection_key,
+    Artwork, COVER_SIZES, Changed, Codec, Package, PackageSource, ProjectionKey, RitornelId, Sent,
+    TAGGING_VERSION, Tags, projection_key,
 };
 mod pool;
 pub use pool::{
-    Cover, EncodeItem, Encoded, Encoding, Master, Packaging, PreparedTransfer, TranscodePool,
-    Transfer, TransferAudio, TransferError, TransferItem, TransferReader,
+    Cover, EncodeItem, Encoded, Encoding, Master, Packaging, PreparedTransfer, SYNC_WINDOW,
+    TranscodePool, Transfer, TransferAudio, TransferError, TransferItem, TransferReader,
 };
 mod quantise;
 
@@ -38,7 +38,7 @@ pub(crate) const DEEPEST_FLAC: u16 = 24;
 
 /// Whether audio, by its codec and the bits a sample where those are known,
 /// holds more than a FLAC encode does. Floating point always does.
-fn deeper_than_flac(codec: &str, bits: Option<i64>) -> bool {
+pub(crate) fn deeper_than_flac(codec: &str, bits: Option<i64>) -> bool {
     codec.starts_with("pcm_f") || bits.is_some_and(|bits| bits > i64::from(DEEPEST_FLAC))
 }
 

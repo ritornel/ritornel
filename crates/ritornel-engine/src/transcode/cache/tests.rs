@@ -319,3 +319,29 @@ fn eviction_can_skip_an_unremovable_file_and_meet_the_budget() {
     assert!(third.path().is_file());
     assert!(!second.path().exists());
 }
+
+#[test]
+fn known_all_reports_cached_entries_and_evicted_size_hints() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FixedClock::at(10));
+    let db =
+        ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default())).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 5).unwrap();
+    let id = encoder();
+    let first = cache
+        .derivative(&db, spec(&id, 1), pin(2), |path, _| {
+            fs::write(path, b"1234")
+        })
+        .unwrap();
+    cache.release(&db, pin(2).id).unwrap();
+    clock.set(20);
+    let second = cache
+        .derivative(&db, spec(&id, 2), pin(3), |path, _| {
+            fs::write(path, b"12345")
+        })
+        .unwrap();
+    // Evicting `first` leaves its size hint while `second` stays cached.
+    let all = cache.known_all(&db).unwrap();
+    assert_eq!(all.get(&first.key()), Some(&(4, false)));
+    assert_eq!(all.get(&second.key()), Some(&(5, true)));
+}

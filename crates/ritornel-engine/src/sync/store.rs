@@ -1,0 +1,1348 @@
+//! What a plan is made from, read from the library, and what the last run left
+//! written back to it.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+
+use ritornel_contract::{
+    Format, ListKind, Query, SyncDeviceFormat, SyncDeviceHow, SyncDeviceRole, SyncDeviceUnit,
+    SyncDeviceWhenFull,
+};
+use ritornel_device::{Digest, Expected, ObjectPath, Signature, Token};
+use ritornel_domain::payload::lossless;
+use ritornel_domain::selection::Candidate;
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+use super::estimate::{FileSize, MasterFacts, NominalRatio, around, nominal_bytes};
+use super::names::Names;
+use super::plan::{
+    Baseline, EndReason, Made, Master, Settings, Track, Unmade, canonical, signature_text,
+};
+use super::policy::{Policy, codec};
+use super::recover::{
+    Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, marker_state, settle,
+};
+use super::subset::{Rule, Unit, claim};
+use crate::library_store::Write;
+use crate::list::{ListError, row_tracks};
+use crate::playback::FileFacts;
+use crate::transcode::{
+    AudioAsset, Codec, GainTags, Mp3, Profile, ProjectionKey, RitornelId, Sent, SourceChoice,
+    SourceCopy, Tags, Target, choose_source, projection_key,
+};
+use crate::{Error, Id, LibraryStore, ServerStore, WriteRequest};
+
+/// What a write of a sync's records is called.
+const METHOD: &str = "devices.record";
+
+/// A source's query, as it is stored: what its list is of, its order, and its
+/// filter with the version it was written in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQuery {
+    /// What the list is of.
+    pub list: ListKind,
+    /// Which rows, and in what order.
+    pub query: Query,
+}
+
+/// A target's settings, as a plan needs them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncSettings {
+    /// Its format.
+    pub format: SyncDeviceFormat,
+    /// The longest side of an embedded picture.
+    pub cover_px: Option<u32>,
+    /// Whether an MP3 also ends in an ID3v1 tag.
+    pub id3v1: bool,
+    /// The folder its files are under. `None` for the storage itself.
+    pub music_root: Option<ObjectPath>,
+    /// What is kept free, what it may hold, and what happens when it is full.
+    pub room: Settings,
+    /// The write speed last measured.
+    pub write_bps: Option<u64>,
+}
+
+/// Where a master is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    /// The root it is in, by name, where that is this server's.
+    root: Option<String>,
+    rel_path: String,
+    /// What the scan recorded of its file.
+    facts: FileFacts,
+}
+
+/// What a wanted track is written from.
+#[derive(Debug, Clone)]
+struct Recipe {
+    place: Place,
+    asset: AudioAsset,
+    facts: FileFacts,
+    gain: GainTags,
+    sent: Sent,
+    tags: Tags,
+    art: Option<Id>,
+}
+
+/// What [`super::Plan::of`] is given of the library, and what its actions are
+/// carried out with.
+#[derive(Debug)]
+pub struct SyncInputs {
+    /// The library's revision.
+    pub revision: i64,
+    /// The target's settings.
+    pub settings: SyncSettings,
+    /// The open epoch: its number and its root.
+    pub epoch: Option<(u64, Token)>,
+    /// What is wanted, in claim order.
+    pub units: Vec<Unit>,
+    /// Every track of it, by its appearance's row.
+    pub tracks: HashMap<i64, Track>,
+    /// What was recorded as written.
+    pub baselines: Vec<Baseline>,
+    /// The files an earlier run found to be other than recorded, by path: they
+    /// are signed before a plan is made.
+    pub doubted: BTreeSet<String>,
+    recipes: HashMap<i64, Recipe>,
+    places: HashMap<i64, Vec<Place>>,
+    roots: HashMap<String, PathBuf>,
+}
+
+impl SyncInputs {
+    /// Whether what an appearance is made from is there now. It looks at the
+    /// files and opens none.
+    pub fn master(&self, appearance: i64) -> Master {
+        state_of(
+            self.places
+                .get(&appearance)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            &self.roots,
+        )
+    }
+
+    /// The records a plan stands on, for a device whose marker says this of
+    /// it: none where it begins again, since nothing on it is known then.
+    pub fn baselines_for(&self, state: MarkerState) -> &[Baseline] {
+        if state.needs_adopting() {
+            &[]
+        } else {
+            &self.baselines
+        }
+    }
+
+    /// What a wanted track's file is written from: its master, how it is
+    /// sent, its tags, and the picture that goes with it. `None` for one
+    /// with no file to write, or whose master this server has no folder for.
+    pub fn recipe(
+        &self,
+        appearance: i64,
+    ) -> Option<(crate::transcode::Master, Sent, Tags, Option<Id>)> {
+        let recipe = self.recipes.get(&appearance)?;
+        let root = self.roots.get(recipe.place.root.as_ref()?)?;
+        crate::walk::confined(root, &recipe.place.rel_path).then(|| {
+            (
+                crate::transcode::Master {
+                    path: crate::walk::under(root, &recipe.place.rel_path),
+                    asset: recipe.asset,
+                    facts: recipe.facts,
+                    gain: Some(recipe.gain),
+                },
+                recipe.sent,
+                recipe.tags.clone(),
+                recipe.art,
+            )
+        })
+    }
+}
+
+/// Whether any of these places has its file now, as it was scanned.
+fn state_of(places: &[Place], roots: &HashMap<String, PathBuf>) -> Master {
+    let mut away = false;
+    for place in places {
+        let Some(root) = place.root.as_ref().and_then(|root| roots.get(root)) else {
+            away = true;
+            continue;
+        };
+        let found = std::fs::metadata(crate::walk::under(root, &place.rel_path));
+        match found {
+            // A folder that has become a link is not followed to one.
+            _ if !crate::walk::confined(root, &place.rel_path) => away = true,
+            Ok(found) if found.is_file() && FileFacts::of(&found) == place.facts => {
+                return Master::Here;
+            }
+            // Cut short or written over since the scan, it may hold another
+            // song or none. It is not the master until a scan says so.
+            Ok(found) if found.is_file() => away = true,
+            // Its root is there, and it is not in it.
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound && root.is_dir() => {}
+            Ok(_) => {}
+            Err(_) => away = true,
+        }
+    }
+    if away {
+        Master::Unreachable
+    } else {
+        Master::Gone
+    }
+}
+
+/// One copy of a track, as the library has it.
+struct CopyRow {
+    candidate: Candidate,
+    codec: String,
+    container: Option<String>,
+    place: Place,
+    asset: AudioAsset,
+    facts: FileFacts,
+    gain: Option<GainTags>,
+    item: Id,
+    revision: i64,
+    duration_ms: u64,
+}
+
+/// What the scan recorded of a file, from its size and its time. One that the
+/// scan left without them matches no file.
+fn facts(size: Option<i64>, mtime_ms: Option<i64>) -> FileFacts {
+    FileFacts {
+        size_bytes: size
+            .and_then(|size| u64::try_from(size).ok())
+            .unwrap_or(u64::MAX),
+        mtime_ms: mtime_ms.unwrap_or(i64::MIN),
+    }
+}
+
+/// Every copy of every track, by appearance: those in this server's roots
+/// with where they are, and another server's as away.
+fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT ta.canonical_id, si.id, aa.id, aa.lossless, aa.sample_rate_hz, aa.bit_depth,
+                aa.bitrate_kbps, si.missing_since_ms IS NOT NULL, aa.codec,
+                json_extract(sr.payload_json, '$.container'), s.public_id = ?1, lr.name,
+                si.provider_key, aa.hash_scheme, aa.audio_hash, si.size_bytes, si.mtime_ms,
+                rg.revision_id IS NOT NULL, rg.track_gain_db, rg.track_peak, rg.album_gain_db,
+                rg.album_peak, si.public_id, sr.id, aa.duration_ms
+         FROM assignment a
+         JOIN track_appearance ta ON ta.id = a.appearance_id
+         JOIN source_item si ON si.id = a.source_item_id
+         JOIN source_item_revision sr ON sr.id = si.current_revision_id
+         JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+         JOIN source_instance src ON src.id = si.source_instance_id
+         JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
+         JOIN server s ON s.id = lr.server_id
+         LEFT JOIN revision_replay_gain rg ON rg.revision_id = sr.id
+         WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL
+           AND si.item_kind = 'file'",
+    )?;
+    let rows = statement.query_map([server.as_bytes()], |row| {
+        let ours: bool = row.get(10)?;
+        let codec: String = row.get(8)?;
+        let facts = facts(row.get(15)?, row.get(16)?);
+        let read: bool = row.get(17)?;
+        Ok((
+            row.get::<_, i64>(0)?,
+            CopyRow {
+                candidate: Candidate {
+                    source_item: row.get(1)?,
+                    asset: row.get(2)?,
+                    // By the codec as well: an asset scanned under an earlier
+                    // rule keeps what that said of it.
+                    lossless: row.get::<_, bool>(3)? && lossless(&codec),
+                    sample_rate_hz: row.get(4)?,
+                    bit_depth: row.get(5)?,
+                    bitrate_kbps: row.get(6)?,
+                    missing: row.get::<_, bool>(7)? || !ours,
+                },
+                codec,
+                container: row.get(9)?,
+                place: Place {
+                    root: ours.then(|| row.get(11)).transpose()?,
+                    rel_path: row.get(12)?,
+                    facts,
+                },
+                asset: AudioAsset {
+                    scheme: row.get(13)?,
+                    hash: row.get::<_, [u8; 32]>(14)?.into(),
+                },
+                facts,
+                gain: if read {
+                    Some(crate::replay_gain::columns(row, 18)?)
+                } else {
+                    None
+                },
+                item: Id::from_bytes(row.get(22)?),
+                revision: row.get(23)?,
+                duration_ms: u64::try_from(row.get::<_, i64>(24)?).unwrap_or(0),
+            },
+        ))
+    })?;
+    let mut found: HashMap<i64, Vec<CopyRow>> = HashMap::new();
+    for row in rows {
+        let (appearance, copy) = row?;
+        found.entry(appearance).or_default().push(copy);
+    }
+    Ok(found)
+}
+
+/// What a track shows, which its file is named and tagged with.
+struct Shown {
+    id: Id,
+    album: Option<Id>,
+    title: Option<String>,
+    artist: Option<String>,
+    album_title: Option<String>,
+    album_artist: Option<String>,
+    disc: Option<u32>,
+    several_discs: bool,
+    track: Option<u32>,
+    year: Option<u16>,
+    art: Option<(Id, blake3::Hash)>,
+}
+
+fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT ta.id, ta.public_id, rel.public_id, coalesce(ta.display_title, rec.display_title),
+                ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
+                ta.display_track_number, rel.display_year, pic.public_id, pic.content_hash,
+                (SELECT count(DISTINCT other.display_disc_number) FROM track_appearance other
+                 WHERE other.release_id = ta.release_id AND other.redirect_to_id IS NULL) > 1
+         FROM track_appearance ta
+         JOIN recording rec ON rec.id = (SELECT canonical_id FROM recording WHERE id = ta.recording_id)
+         LEFT JOIN release own ON own.id = ta.release_id
+         LEFT JOIN release rel ON rel.id = own.canonical_id
+         LEFT JOIN artist_credit ac
+           ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
+         LEFT JOIN artist_credit rac ON rac.id = rel.display_artist_credit_id
+         LEFT JOIN picture pic ON pic.id = rel.display_picture_id
+         WHERE ta.redirect_to_id IS NULL",
+    )?;
+    let number = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
+        Ok(row
+            .get::<_, Option<i64>>(at)?
+            .and_then(|n| u32::try_from(n).ok()))
+    };
+    let rows = statement.query_map([], |row| {
+        let art: Option<[u8; 16]> = row.get(10)?;
+        let hash: Option<Vec<u8>> = row.get(11)?;
+        Ok((
+            row.get::<_, i64>(0)?,
+            Shown {
+                id: Id::from_bytes(row.get(1)?),
+                album: row.get::<_, Option<[u8; 16]>>(2)?.map(Id::from_bytes),
+                title: row.get(3)?,
+                artist: row.get(4)?,
+                album_title: row.get(5)?,
+                album_artist: row.get(6)?,
+                disc: number(row, 7)?,
+                track: number(row, 8)?,
+                year: number(row, 9)?.and_then(|year| u16::try_from(year).ok()),
+                art: art.zip(hash).map(|(art, hash)| {
+                    let hash = <[u8; 32]>::try_from(hash.as_slice())
+                        .map_or_else(|_| blake3::hash(&hash), blake3::Hash::from_bytes);
+                    (Id::from_bytes(art), hash)
+                }),
+                several_discs: row.get(12)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error> {
+    let unsigned = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u64>> {
+        Ok(row
+            .get::<_, Option<i64>>(at)?
+            .and_then(|n| u64::try_from(n).ok()))
+    };
+    let (format, settings) = connection.query_row(
+        "SELECT format_json, cover_px, id3v1, music_root, reserve_bytes, limit_bytes, when_full,
+                write_bps
+         FROM sync_target WHERE id = ?1",
+        [target],
+        |row| {
+            let format: String = row.get(0)?;
+            let when_full: String = row.get(6)?;
+            Ok((
+                format,
+                (
+                    unsigned(row, 1)?.and_then(|px| u32::try_from(px).ok()),
+                    row.get(2)?,
+                    row.get(3)?,
+                    Settings {
+                        reserve_bytes: unsigned(row, 4)?,
+                        limit_bytes: unsigned(row, 5)?,
+                        when_full: if when_full == "fill" {
+                            SyncDeviceWhenFull::Fill
+                        } else {
+                            SyncDeviceWhenFull::Ask
+                        },
+                    },
+                    unsigned(row, 7)?,
+                ),
+            ))
+        },
+    )?;
+    let (cover_px, id3v1, music_root, room, write_bps): (_, _, String, _, _) = settings;
+    let music_root = match music_root.as_str() {
+        "" => None,
+        root => {
+            Some(ObjectPath::new(root).ok_or(Error::Corrupt("a device's music root is no path"))?)
+        }
+    };
+    Ok(SyncSettings {
+        format: serde_json::from_str(&format)?,
+        cover_px,
+        id3v1,
+        music_root,
+        room,
+        write_bps,
+    })
+}
+
+fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
+    type Stored = (Id, String, String, String, Option<i64>);
+    let mut statement = connection.prepare(
+        "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
+         WHERE target_id = ?1 ORDER BY position",
+    )?;
+    let stored: Vec<Stored> = statement
+        .query_map([target], |row| {
+            Ok((
+                Id::from_bytes(row.get(0)?),
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    stored
+        .into_iter()
+        .map(|(id, role, unit, query, limit)| {
+            let saved: SavedQuery = serde_json::from_str(&query).map_err(Error::from)?;
+            let limit = limit.and_then(|limit| usize::try_from(limit).ok());
+            Ok(Rule {
+                id,
+                role: match role.as_str() {
+                    "always" => SyncDeviceRole::Always,
+                    "exclude" => SyncDeviceRole::Exclude,
+                    _ => SyncDeviceRole::InOrder,
+                },
+                unit: if unit == "albums" {
+                    SyncDeviceUnit::Albums
+                } else {
+                    SyncDeviceUnit::Tracks
+                },
+                rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms)?,
+            })
+        })
+        .collect()
+}
+
+fn signature(bytes: i64, sampled: [u8; 32]) -> Signature {
+    Signature {
+        bytes: u64::try_from(bytes).unwrap_or(0),
+        sampled: Digest(sampled),
+    }
+}
+
+fn baselines(connection: &Connection, target: i64) -> Result<Vec<Baseline>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT so.id, now.id, now.public_id, rel.public_id, so.object_key, so.projection_key,
+                so.size_bytes, so.sampled_hash
+         FROM sync_object so
+         JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
+         JOIN track_appearance ta ON ta.id = so.appearance_id
+         JOIN track_appearance now ON now.id = ta.canonical_id
+         LEFT JOIN release own ON own.id = now.release_id
+         LEFT JOIN release rel ON rel.id = own.canonical_id
+         WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL ORDER BY so.object_key",
+    )?;
+    let rows = statement.query_map([target], |row| {
+        Ok(Baseline {
+            object: row.get(0)?,
+            appearance: row.get(1)?,
+            id: Id::from_bytes(row.get(2)?),
+            album: row.get::<_, Option<[u8; 16]>>(3)?.map(Id::from_bytes),
+            path: row.get(4)?,
+            key: ProjectionKey::from_bytes(row.get(5)?),
+            signature: signature(row.get(6)?, row.get(7)?),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn epoch(connection: &Connection, target: i64) -> Result<Option<(i64, u64, Token)>, Error> {
+    Ok(connection
+        .query_row(
+            "SELECT id, number, root_pid FROM sync_target_epoch
+             WHERE target_id = ?1 AND ended_at_ms IS NULL",
+            [target],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    Token(row.get(2)?),
+                ))
+            },
+        )
+        .optional()?)
+}
+
+fn target_row(connection: &Connection, target: Id) -> Result<i64, Error> {
+    connection
+        .query_row(
+            "SELECT id FROM sync_target WHERE public_id = ?1",
+            [target.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("no such device"))
+}
+
+/// The bitrate a lossy format is shown with.
+fn kbps(target: Target) -> Option<u32> {
+    match target {
+        Target::Mp3 { mode: Mp3::V0 } => Some(245),
+        Target::Mp3 { mode: Mp3::V2 } => Some(190),
+        Target::Mp3 {
+            mode: Mp3::Cbr(kbps),
+        } => Some(u32::from(kbps)),
+        Target::Opus { bitrate_kbps, .. } => Some(u32::from(bitrate_kbps)),
+        Target::Flac {} => None,
+    }
+}
+
+fn master_format(copy: &CopyRow) -> Format {
+    let number = |n: Option<i64>| n.and_then(|n| u32::try_from(n).ok());
+    Format {
+        codec: copy.codec.clone(),
+        lossless: copy.candidate.lossless,
+        bit_depth: number(copy.candidate.bit_depth),
+        sample_rate_hz: number(Some(copy.candidate.sample_rate_hz)).unwrap_or(0),
+        bitrate_kbps: number(copy.candidate.bitrate_kbps).filter(|_| !copy.candidate.lossless),
+    }
+}
+
+fn encoded_format(profile: Profile, from: &Format) -> Format {
+    let lossless = matches!(profile.target, Target::Flac {});
+    Format {
+        codec: codec(profile.target).extension().to_owned(),
+        lossless,
+        // A depth that is not known is brought down to the ceiling.
+        bit_depth: match (from.bit_depth, profile.dsp.max_bits.map(u32::from)) {
+            (Some(bits), Some(max)) => Some(bits.min(max)),
+            (bits, max) => bits.or(max),
+        }
+        .filter(|_| lossless),
+        sample_rate_hz: profile
+            .dsp
+            .max_rate_hz
+            .map_or(from.sample_rate_hz, |max| max.min(from.sample_rate_hz)),
+        bitrate_kbps: kbps(profile.target),
+    }
+}
+
+/// What is known of an encode: its length, and whether it is in the cache.
+pub type KnownEncode = Option<(u64, bool)>;
+
+/// A track whose source was chosen, before its size is worked out.
+struct Chosen<'a> {
+    appearance: i64,
+    copy: &'a CopyRow,
+    codec: Codec,
+    sent: Sent,
+    how: SyncDeviceHow,
+    key: ProjectionKey,
+    known: KnownEncode,
+}
+
+/// What a file's length is worked out from.
+struct Estimates<'a> {
+    ratios: HashMap<String, NominalRatio>,
+    written: HashMap<i64, Vec<&'a Baseline>>,
+    cover_px: Option<u32>,
+}
+
+impl Estimates<'_> {
+    fn facts(copy: &CopyRow) -> MasterFacts {
+        MasterFacts {
+            bytes: copy.facts.size_bytes,
+            duration_ms: copy.duration_ms,
+            rate_hz: copy.candidate.sample_rate_hz,
+            bits: copy.candidate.bit_depth,
+        }
+    }
+
+    fn learn(&mut self, chosen: &Chosen<'_>) -> Result<(), Error> {
+        if let (Sent::Encoded(profile), Some((real, _))) = (chosen.sent, chosen.known) {
+            self.ratios
+                .entry(profile.canonical_json().map_err(Error::Io)?)
+                .or_default()
+                .learn(real, nominal_bytes(Self::facts(chosen.copy), profile));
+        }
+        Ok(())
+    }
+
+    /// The best that is known of a file's length: what it came to when it was
+    /// written, what its encode came to, its master's where that is sent, or
+    /// its nominal length as this library's encodes have really come to.
+    fn size(&self, chosen: &Chosen<'_>) -> Result<FileSize, Error> {
+        let exact = |bytes| FileSize { bytes, exact: true };
+        let written = self.written.get(&chosen.appearance);
+        if let Some(baseline) =
+            written.and_then(|written| canonical(written.iter().copied(), Some(&chosen.key)))
+            && baseline.key.same_audio(&chosen.key)
+        {
+            return Ok(FileSize {
+                bytes: baseline.signature.bytes,
+                // Other tags or another picture come to another length.
+                exact: baseline.key == chosen.key,
+            });
+        }
+        let around = around(self.cover_px);
+        Ok(match (chosen.sent, chosen.known) {
+            (Sent::AsIs(_), _) => exact(chosen.copy.facts.size_bytes),
+            // Its audio is known, and what is written around it is not yet.
+            (Sent::Encoded(_), Some((bytes, _))) => FileSize {
+                bytes: bytes + around,
+                exact: false,
+            },
+            (Sent::Encoded(profile), None) => {
+                let nominal = nominal_bytes(Self::facts(chosen.copy), profile);
+                let ratio = self
+                    .ratios
+                    .get(&profile.canonical_json().map_err(Error::Io)?)
+                    .copied()
+                    .unwrap_or_default();
+                FileSize {
+                    bytes: ratio.correct(nominal) + around,
+                    exact: false,
+                }
+            }
+        })
+    }
+}
+
+fn tags(shown: &Shown, gain: GainTags, library: Id, item: Id) -> Tags {
+    Tags {
+        title: shown.title.clone(),
+        artist: shown.artist.clone(),
+        album: shown.album_title.clone(),
+        album_artist: shown.album_artist.clone(),
+        track: shown.track,
+        disc: shown.disc,
+        year: shown.year,
+        genre: None,
+        replay_gain: gain,
+        id: Some(RitornelId {
+            library,
+            source_item: item,
+            appearance: shown.id,
+        }),
+    }
+}
+
+fn names(shown: &Shown) -> Names {
+    Names {
+        album_artist: shown.album_artist.clone().or_else(|| shown.artist.clone()),
+        album: shown.album_title.clone(),
+        title: shown.title.clone(),
+        disc: shown.disc.filter(|_| shown.several_discs),
+        track: shown.track,
+    }
+}
+
+impl LibraryStore {
+    /// What a plan of `target` is made from: what its rules want now, each
+    /// track's file as it would be written, and what was written before.
+    /// Every key and every tag is worked out from the library, so no file is
+    /// opened. `plays` are the codecs the device plays, `roots` this
+    /// server's, and `known` says what is known of an encode of a master in
+    /// a profile.
+    pub fn sync_inputs(
+        &self,
+        target: Id,
+        server: Id,
+        roots: &HashMap<String, PathBuf>,
+        plays: &[&str],
+        known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
+    ) -> Result<SyncInputs, ListError> {
+        // A figure that came later would change the tags of every file sent.
+        if self.replay_gain_unread()? > 0 {
+            return Err(ListError::Engine(Error::Invalid(
+                "the ReplayGain of every file has not been read yet",
+            )));
+        }
+        let now_ms = self.clock_now_ms();
+        let library = self.library_id();
+        let read = self.read_snapshot(move |connection| {
+            // A query that is wrong is an answer, not a failed read.
+            Ok(read_inputs(connection, target, server, now_ms))
+        })?;
+        let Read {
+            revision,
+            settings,
+            epoch,
+            units,
+            baselines,
+            doubted,
+            copies,
+            shown,
+        } = read?;
+        let policy = Policy::of(&settings.format, plays)
+            .map_err(|bad| ListError::Invalid(bad.to_string()))?;
+        let mut estimates = Estimates {
+            ratios: HashMap::new(),
+            written: HashMap::new(),
+            cover_px: settings.cover_px,
+        };
+        for baseline in &baselines {
+            estimates
+                .written
+                .entry(baseline.appearance)
+                .or_default()
+                .push(baseline);
+        }
+        let mut chosen = Vec::new();
+        let mut tracks = HashMap::new();
+        let mut recipes = HashMap::new();
+        for appearance in units.iter().flat_map(|unit| &unit.tracks).copied() {
+            let Some(shown) = shown.get(&appearance) else {
+                continue;
+            };
+            let track = |file| Track {
+                appearance,
+                id: shown.id,
+                album: shown.album,
+                names: names(shown),
+                file,
+            };
+            let rows = copies
+                .get(&appearance)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let offered: Vec<SourceCopy<'_>> = rows
+                .iter()
+                .map(|copy| SourceCopy {
+                    candidate: &copy.candidate,
+                    codec: &copy.codec,
+                    container: copy.container.as_deref(),
+                })
+                .collect();
+            let accepts = |codec: Codec| plays.contains(&codec.extension());
+            let choice = choose_source(&offered, policy.profile(), accepts).map_err(Error::Io)?;
+            let (candidate, pass) = match choice {
+                SourceChoice::PassThrough(candidate, codec) => (candidate, Some(codec)),
+                SourceChoice::Encode(candidate) => (candidate, None),
+                SourceChoice::Blocked(why) => {
+                    use ritornel_contract::transcode::TranscodeBlocked;
+                    let why = match why {
+                        TranscodeBlocked::NoFormat => Unmade::NoFormat,
+                        _ => Unmade::NoMaster,
+                    };
+                    tracks.insert(appearance, track(Err(why)));
+                    continue;
+                }
+            };
+            let copy = rows
+                .iter()
+                .find(|copy| copy.candidate == *candidate)
+                .ok_or(Error::Corrupt("a source was chosen from no copy"))?;
+            let gain = copy.gain.unwrap_or_default();
+            let (sent, how, codec) = match pass {
+                Some(codec) => (Sent::AsIs(codec), SyncDeviceHow::AsIs, codec),
+                None => {
+                    let (sent, how) =
+                        policy.encoded(&copy.codec, candidate.sample_rate_hz, candidate.bit_depth);
+                    (sent, how, codec(policy.profile().target))
+                }
+            };
+            let tags = tags(shown, gain, library, copy.item);
+            let picture = shown.art.map(|(_, hash)| hash).zip(settings.cover_px);
+            let id3v1 = settings.id3v1 && codec == Codec::Mp3;
+            let key = projection_key(copy.asset, sent, &tags, picture, id3v1).map_err(Error::Io)?;
+            let known = match sent {
+                Sent::AsIs(_) => None,
+                Sent::Encoded(profile) => known(profile, copy.asset, gain)?,
+            };
+            recipes.insert(
+                appearance,
+                Recipe {
+                    place: copy.place.clone(),
+                    asset: copy.asset,
+                    facts: copy.facts,
+                    gain,
+                    sent,
+                    tags,
+                    art: shown
+                        .art
+                        .map(|(art, _)| art)
+                        .filter(|_| settings.cover_px.is_some()),
+                },
+            );
+            let one = Chosen {
+                appearance,
+                copy,
+                codec,
+                sent,
+                how,
+                key,
+                known,
+            };
+            estimates.learn(&one)?;
+            chosen.push((one, track(Err(Unmade::NoMaster))));
+        }
+        for (one, mut track) in chosen {
+            let from = master_format(one.copy);
+            track.file = Ok(Made {
+                key: one.key,
+                codec: one.codec,
+                how: one.how,
+                size: estimates.size(&one)?,
+                encode_ms: match (one.sent, one.known) {
+                    (Sent::AsIs(_), _) | (_, Some((_, true))) => 0,
+                    // At least something, so that it is one to be made.
+                    _ => one.copy.duration_ms.max(1),
+                },
+                item: one.copy.candidate.source_item,
+                revision: one.copy.revision,
+                to: match one.sent {
+                    Sent::AsIs(_) => from.clone(),
+                    Sent::Encoded(profile) => encoded_format(profile, &from),
+                },
+                from,
+            });
+            tracks.insert(one.appearance, track);
+        }
+        let places = copies
+            .into_iter()
+            .map(|(appearance, copies)| {
+                let places = copies.into_iter().map(|copy| copy.place).collect();
+                (appearance, places)
+            })
+            .collect();
+        Ok(SyncInputs {
+            revision,
+            settings,
+            epoch,
+            units,
+            tracks,
+            baselines,
+            doubted,
+            recipes,
+            places,
+            roots: roots.clone(),
+        })
+    }
+
+    /// Whether what `appearance` is made from is in the library and on disk
+    /// now. It is asked just before a file is removed: a master can go while
+    /// its folder stays, and the last scan would not know.
+    pub fn sync_master(
+        &self,
+        appearance: Id,
+        server: Id,
+        roots: &HashMap<String, PathBuf>,
+    ) -> Result<Master, Error> {
+        let places = self.read(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT s.public_id = ?2, lr.name, si.provider_key, si.size_bytes, si.mtime_ms
+                 FROM track_appearance asked
+                 JOIN track_appearance ta ON ta.canonical_id = asked.canonical_id
+                 JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
+                 JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
+                                    AND si.retired_at_ms IS NULL
+                 JOIN source_instance src ON src.id = si.source_instance_id
+                 JOIN library_root lr ON lr.id = src.root_id AND lr.kind = 'master'
+                 JOIN server s ON s.id = lr.server_id
+                 WHERE asked.public_id = ?1",
+            )?;
+            let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
+                let ours: bool = row.get(0)?;
+                Ok(Place {
+                    root: ours.then(|| row.get(1)).transpose()?,
+                    rel_path: row.get(2)?,
+                    facts: facts(row.get(3)?, row.get(4)?),
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })?;
+        Ok(state_of(&places, roots))
+    }
+
+    /// What the marker on a target's device says of what is recorded, and
+    /// where it names a run that crashed as it finished, records that run
+    /// complete, or failed in part where any of its actions failed.
+    pub fn sync_marker(&self, target: Id, marker: Option<&str>) -> Result<MarkerState, Error> {
+        let text = marker.map(str::to_owned);
+        let state = self.read(move |connection| {
+            let row = target_row(connection, target)?;
+            let epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
+            let mut failed = None;
+            let state = marker_state(Token(*target.as_bytes()), epoch, text.as_deref(), |run| {
+                let found = connection
+                    .query_row(
+                        "SELECT outcome, expected_marker FROM sync_run
+                             WHERE target_id = ?1 AND public_id = ?2",
+                        (row, run.0),
+                        |found| {
+                            Ok(KnownRun {
+                                finished: matches!(
+                                    found.get::<_, Option<String>>(0)?.as_deref(),
+                                    Some("complete" | "failed_in_part")
+                                ),
+                                expected_marker: found.get(1)?,
+                            })
+                        },
+                    )
+                    .optional();
+                match found {
+                    Ok(found) => found,
+                    Err(error) => {
+                        failed = Some(error);
+                        None
+                    }
+                }
+            });
+            match failed {
+                Some(error) => Err(error.into()),
+                None => Ok(state),
+            }
+        })?;
+        if let MarkerState::Finished(run) = state {
+            self.write(request(), move |write| {
+                write.connection().execute(
+                    "UPDATE sync_run
+                     SET outcome = CASE WHEN actions_failed > 0 OR EXISTS (
+                           SELECT 1 FROM sync_action a
+                           WHERE a.run_id = sync_run.id
+                             AND (a.state = 'failed'
+                                  OR (a.state = 'conflict'
+                                      AND a.kind IN ('add', 'replace', 'remove'))
+                                  OR (a.state = 'skipped'
+                                      AND a.kind IN ('add', 'replace', 'remove')
+                                      AND coalesce(a.error_code, '') <> 'skip_retags')))
+                         THEN 'failed_in_part' ELSE 'complete' END,
+                         error_code = NULL,
+                         error_detail = NULL,
+                         ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
+                     WHERE public_id = ?1",
+                    (run.0, write.now_ms(), write.rev()),
+                )?;
+                Ok(String::new())
+            })?;
+        }
+        Ok(state)
+    }
+
+    /// The paths of every action of a target whose run has ended and that
+    /// nothing says the end of: what the device shows there settles them.
+    pub fn sync_in_doubt(&self, target: Id) -> Result<Vec<String>, Error> {
+        self.read(move |connection| {
+            let row = target_row(connection, target)?;
+            let mut paths = BTreeSet::new();
+            for action in issued(connection, row)? {
+                paths.insert(action.path.clone());
+                paths.extend(action.old_path);
+            }
+            Ok(paths.into_iter().collect())
+        })
+    }
+
+    /// Settles every action in doubt of a target by what its device shows:
+    /// each path of [`Self::sync_in_doubt`] with what is there, read whole, or
+    /// with none. What was done gets its record, as of when it was
+    /// asked for; what was not is for the next plan; and what is neither is
+    /// a conflict, and nothing is touched.
+    pub fn sync_settle(
+        &self,
+        target: Id,
+        found: HashMap<String, Option<Expected>>,
+    ) -> Result<SettledRun, Error> {
+        if self.sync_in_doubt(target)?.is_empty() {
+            return Ok(SettledRun::default());
+        }
+        let written = self.write(request(), move |write| {
+            let row = target_row(write.connection(), target)?;
+            let mut settled = SettledRun::default();
+            for action in issued(write.connection(), row)? {
+                let at = |path: &Option<String>| -> Result<Option<Expected>, Error> {
+                    match path {
+                        None => Ok(None),
+                        Some(path) => found.get(path).copied().ok_or(Error::Invalid(
+                            "what is at a path in doubt was not looked at",
+                        )),
+                    }
+                };
+                let shown = Found {
+                    new: at(&Some(action.path.clone()))?,
+                    old: at(&action.old_path)?,
+                };
+                action.record(write, settle(&action.issued, shown), &mut settled)?;
+            }
+            Ok(serde_json::to_string(&(
+                settled.done,
+                settled.not_done,
+                settled.conflicts,
+            ))?)
+        })?;
+        let (done, not_done, conflicts) = serde_json::from_str(&written.result_json)?;
+        Ok(SettledRun {
+            done,
+            not_done,
+            conflicts,
+        })
+    }
+
+    /// Ends records of a target that no action on its device goes with: what
+    /// is gone from it, and what is no longer managed.
+    pub fn sync_close(&self, target: Id, closing: Vec<super::plan::Closing>) -> Result<(), Error> {
+        if closing.is_empty() {
+            return Ok(());
+        }
+        self.write(request(), move |write| {
+            let row = target_row(write.connection(), target)?;
+            for one in &closing {
+                end(write, row, one.object, one.reason, write.now_ms())?;
+            }
+            Ok(String::new())
+        })?;
+        Ok(())
+    }
+}
+
+/// What settling a run's actions came to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettledRun {
+    /// Those that were done.
+    pub done: u64,
+    /// Those that were not, which the next plan takes up.
+    pub not_done: u64,
+    /// Those whose paths hold something else.
+    pub conflicts: u64,
+}
+
+fn request() -> WriteRequest {
+    WriteRequest {
+        method: METHOD,
+        command: None,
+        client: None,
+    }
+}
+
+/// Ends the record of a file on a device at `at_ms`, or when it began if that
+/// is later, and gives the moment. A lifetime is from when its file was
+/// written up to when it ended, that moment not included: the file that took
+/// its place begins there.
+fn end(
+    write: &Write<'_>,
+    target: i64,
+    object: i64,
+    reason: EndReason,
+    at_ms: i64,
+) -> Result<i64, Error> {
+    let connection = write.connection();
+    connection
+        .prepare_cached(
+            "UPDATE sync_object SET ended_at_ms = max(written_at_ms, ?3), end_reason = ?4, rev = ?5
+             WHERE id = ?1 AND target_id = ?2 AND ended_at_ms IS NULL",
+        )?
+        .execute((object, target, at_ms, reason.as_str(), write.rev()))?;
+    Ok(connection
+        .prepare_cached("SELECT ended_at_ms FROM sync_object WHERE id = ?1 AND target_id = ?2")?
+        .query_row((object, target), |row| row.get(0))?)
+}
+
+/// An action in doubt, as it was frozen.
+struct InDoubt {
+    row: i64,
+    run: i64,
+    target: i64,
+    epoch: Option<i64>,
+    epoch_open: bool,
+    appearance: Option<i64>,
+    object: Option<i64>,
+    path: String,
+    old_path: Option<String>,
+    key: Option<[u8; 32]>,
+    issued_at_ms: i64,
+    /// The master it was made from, and the revision of it.
+    source: Option<(i64, i64)>,
+    issued: Issued,
+}
+
+fn issued(connection: &Connection, target: i64) -> Result<Vec<InDoubt>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT a.id, a.run_id, r.epoch_id, e.id IS NOT NULL AND e.ended_at_ms IS NULL, a.kind,
+                a.appearance_id, a.object_id, a.object_key, so.object_key, a.projection_key,
+                a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
+                a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
+                a.source_revision_id
+         FROM sync_action a
+         JOIN sync_run r ON r.id = a.run_id AND r.ended_at_ms IS NOT NULL
+         LEFT JOIN sync_target_epoch e ON e.id = r.epoch_id
+         LEFT JOIN sync_object so ON so.id = a.object_id
+         WHERE a.target_id = ?1 AND a.state = 'issued' ORDER BY a.id",
+    )?;
+    let pair = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<Signature>> {
+        let bytes: Option<i64> = row.get(at)?;
+        let sampled: Option<[u8; 32]> = row.get(at + 1)?;
+        Ok(bytes
+            .zip(sampled)
+            .map(|(bytes, sampled)| signature(bytes, sampled)))
+    };
+    let rows = statement.query_map([target], |row| {
+        let kind: String = row.get(4)?;
+        let path: String = row.get(7)?;
+        let old_path: Option<String> = row.get(8)?;
+        let item: Option<i64> = row.get(16)?;
+        let revision: Option<i64> = row.get(17)?;
+        let kind = match kind.as_str() {
+            "replace" => IssuedKind::Replace,
+            "remove" => IssuedKind::Remove,
+            _ => IssuedKind::Add,
+        };
+        Ok(InDoubt {
+            row: row.get(0)?,
+            run: row.get(1)?,
+            target,
+            epoch: row.get(2)?,
+            epoch_open: row.get(3)?,
+            appearance: row.get(5)?,
+            object: row.get(6)?,
+            key: row.get(9)?,
+            issued: Issued {
+                kind,
+                same_path: old_path.as_ref().is_none_or(|old| *old == path),
+                expect_old: pair(row, 10)?,
+                expect_new: pair(row, 12)?.zip(row.get::<_, Option<[u8; 32]>>(14)?).map(
+                    |(signature, digest)| Expected {
+                        signature,
+                        digest: Digest(digest),
+                    },
+                ),
+            },
+            // A remove names what it removes.
+            old_path: old_path.or_else(|| (kind != IssuedKind::Add).then(|| path.clone())),
+            path,
+            issued_at_ms: row.get(15)?,
+            source: item.zip(revision),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+impl InDoubt {
+    fn record(
+        &self,
+        write: &Write<'_>,
+        settled: Settled,
+        sum: &mut SettledRun,
+    ) -> Result<(), Error> {
+        let (state, code, detail) = match settled {
+            // Storage that was made anew holds nothing of that run.
+            _ if !self.epoch_open => {
+                sum.not_done += 1;
+                ("skipped", Some("epoch_ended"), None)
+            }
+            Settled::Done { old_remains } => {
+                sum.done += 1;
+                self.record_done(write, old_remains)?;
+                ("done", None, None)
+            }
+            Settled::NotDone => {
+                sum.not_done += 1;
+                ("skipped", Some("cut_off"), None)
+            }
+            Settled::OldGone => {
+                sum.not_done += 1;
+                if let Some(object) = self.object {
+                    end(
+                        write,
+                        self.target,
+                        object,
+                        EndReason::Missing,
+                        self.issued_at_ms,
+                    )?;
+                }
+                ("failed", Some("cut_off"), None)
+            }
+            Settled::Conflict(found) => {
+                sum.conflicts += 1;
+                (
+                    "conflict",
+                    Some("changed_on_device"),
+                    found.map(|found| signature_text(&found)),
+                )
+            }
+        };
+        write.connection().execute(
+            "UPDATE sync_action
+             SET state = ?2, error_code = ?3, error_detail = ?4, ended_at_ms = ?5, rev = ?6
+             WHERE id = ?1",
+            (self.row, state, code, detail, write.now_ms(), write.rev()),
+        )?;
+        Ok(())
+    }
+
+    fn record_done(&self, write: &Write<'_>, old_remains: bool) -> Result<(), Error> {
+        let connection = write.connection();
+        // The old file went and the new one came at one moment, and no play
+        // is of both. It is when they were asked for: the new one may have
+        // been there, and played, from then on.
+        let mut at_ms = self.issued_at_ms;
+        if let Some(object) = self.object.filter(|_| !old_remains) {
+            let reason = match self.issued.kind {
+                IssuedKind::Remove => EndReason::Removed,
+                _ => EndReason::Replaced,
+            };
+            at_ms = end(write, self.target, object, reason, at_ms)?;
+        }
+        let mut bytes = 0;
+        if self.issued.kind != IssuedKind::Remove {
+            let (Some(new), Some(key), Some((item, revision))) =
+                (self.issued.expect_new, self.key, self.source)
+            else {
+                return Err(Error::Corrupt("an action was issued with nothing to leave"));
+            };
+            bytes = new.signature.bytes;
+            connection.execute(
+                "INSERT INTO sync_object
+                   (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    written_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    self.target,
+                    self.epoch,
+                    self.appearance,
+                    item,
+                    revision,
+                    self.path,
+                    key,
+                    i64::try_from(new.signature.bytes).unwrap_or(i64::MAX),
+                    new.signature.sampled.0,
+                    new.digest.0,
+                    at_ms,
+                    write.rev(),
+                ],
+            )?;
+        }
+        connection.execute(
+            "UPDATE sync_run SET actions_done = actions_done + 1, bytes_done = bytes_done + ?2,
+                    rev = ?3
+             WHERE id = ?1",
+            (
+                self.run,
+                i64::try_from(bytes).unwrap_or(i64::MAX),
+                write.rev(),
+            ),
+        )?;
+        Ok(())
+    }
+}
+
+/// What [`LibraryStore::sync_inputs`] reads in one transaction.
+struct Read {
+    revision: i64,
+    settings: SyncSettings,
+    epoch: Option<(u64, Token)>,
+    units: Vec<Unit>,
+    baselines: Vec<Baseline>,
+    doubted: BTreeSet<String>,
+    copies: HashMap<i64, Vec<CopyRow>>,
+    shown: HashMap<i64, Shown>,
+}
+
+fn read_inputs(
+    connection: &Connection,
+    target: Id,
+    server: Id,
+    now_ms: i64,
+) -> Result<Read, ListError> {
+    let row = target_row(connection, target)?;
+    let revision: i64 =
+        connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })?;
+    let mut statement = connection.prepare(
+        "SELECT coalesce(so.object_key, a.object_key) FROM sync_action a
+         LEFT JOIN sync_object so ON so.id = a.object_id
+         WHERE a.target_id = ?1 AND a.state = 'conflict' AND a.object_key IS NOT NULL",
+    )?;
+    let doubted = statement
+        .query_map([row], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(Read {
+        revision,
+        settings: settings(connection, row)?,
+        epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
+        units: claim(&rules(connection, row, now_ms)?),
+        baselines: baselines(connection, row)?,
+        doubted,
+        copies: copies(connection, server)?,
+        shown: shown(connection)?,
+    })
+}
+
+impl ServerStore {
+    /// Where the folder target with this root is on this machine.
+    pub fn sync_root(&self, root: Token) -> Result<Option<PathBuf>, Error> {
+        self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT path FROM sync_root WHERE root_pid = ?1",
+                    [root.0],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(PathBuf::from))
+        })
+    }
+
+    /// Every folder target on this machine, with its root.
+    pub fn sync_roots(&self) -> Result<Vec<(Token, PathBuf)>, Error> {
+        self.read(|db| {
+            let mut statement = db.prepare("SELECT root_pid, path FROM sync_root ORDER BY id")?;
+            let rows = statement.query_map([], |row| {
+                Ok((Token(row.get(0)?), PathBuf::from(row.get::<_, String>(1)?)))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Binds a folder target's root to where it is on this machine, in place
+    /// of where it was. Another root that was bound to that folder is bound
+    /// to none.
+    pub fn bind_sync_root(&self, root: Token, path: &std::path::Path) -> Result<(), Error> {
+        let path = path
+            .to_str()
+            .ok_or(Error::Invalid("the folder's path is not UTF-8"))?
+            .to_owned();
+        self.transact(move |tx, now, _| {
+            tx.execute(
+                "DELETE FROM sync_root WHERE path = ?1 AND root_pid <> ?2",
+                (&path, root.0),
+            )?;
+            tx.execute(
+                "INSERT INTO sync_root (root_pid, path, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT (root_pid) DO UPDATE
+                 SET path = excluded.path, updated_at_ms = excluded.updated_at_ms",
+                (root.0, &path, now),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forgets where a folder target was on this machine.
+    pub fn unbind_sync_root(&self, root: Token) -> Result<(), Error> {
+        self.transact(move |tx, _, _| {
+            tx.execute("DELETE FROM sync_root WHERE root_pid = ?1", [root.0])?;
+            Ok(())
+        })
+    }
+}

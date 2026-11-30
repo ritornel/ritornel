@@ -395,6 +395,60 @@ fn a_projection_follows_what_is_sent_and_neither_the_encoder_nor_the_hint() {
 }
 
 #[test]
+fn two_projections_say_what_changed_and_the_most_of_it() {
+    let asset = |of: &[u8]| AudioAsset {
+        scheme: 1,
+        hash: blake3::hash(of),
+    };
+    let art = Some((blake3::hash(b"art"), 500));
+    let (flac, mp3) = (
+        Sent::AsIs(Codec::Flac),
+        Sent::Encoded(crate::transcode::tests::mp3()),
+    );
+    let key =
+        |asset, sent, tags: &Tags, art| projection_key(asset, sent, tags, art, false).unwrap();
+    let old = key(asset(b"audio"), flac, &tags(), art);
+    let retitled = Tags {
+        title: Some("Another".into()),
+        ..tags()
+    };
+    let mut quieter = tags();
+    quieter.replay_gain.track.gain_db = Some(-1.0);
+    for (new, changed, same_audio) in [
+        (key(asset(b"audio"), flac, &tags(), art), None, true),
+        (
+            key(asset(b"other"), mp3, &retitled, None),
+            Some(Changed::Audio),
+            false,
+        ),
+        (
+            key(asset(b"audio"), mp3, &retitled, None),
+            Some(Changed::Format),
+            false,
+        ),
+        (
+            key(asset(b"audio"), flac, &retitled, None),
+            Some(Changed::Tags),
+            true,
+        ),
+        (
+            key(asset(b"audio"), flac, &quieter, art),
+            Some(Changed::Tags),
+            true,
+        ),
+        (
+            key(asset(b"audio"), flac, &tags(), None),
+            Some(Changed::Cover),
+            true,
+        ),
+    ] {
+        assert_eq!(new.changed_since(&old), changed);
+        assert_eq!(new.same_audio(&old), same_audio);
+        assert_eq!(ProjectionKey::from_bytes(*new.as_bytes()), new);
+    }
+}
+
+#[test]
 fn what_a_format_cannot_carry_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let cover = picture(1);

@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{DeviceKind, PlayedVia};
 use ritornel_domain::history::{
-    self as derive, Binding, ContextKind, CopyKind, Correction, EndReason, Import, Inputs, Listen,
-    Play, PlayRule, Received, RecordingOverride, StartReason, Verb, Window, ZonePeriod,
+    self as derive, Binding, ContextKind, CopyKind, Correction, DeviceLine, EndReason, Import,
+    Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason, Verb, Window,
+    ZonePeriod,
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -395,6 +396,96 @@ fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
     Ok(found)
 }
 
+/// SQL subquery resolving the `log_clock` of the most recently forgotten
+/// target that held the given endpoint expression.
+macro_rules! forgotten_log_clock_sql {
+    ($endpoint:literal) => {
+        concat!(
+            "(SELECT prev.log_clock FROM sync_target prev
+              WHERE prev.endpoint_id = ",
+            $endpoint,
+            " AND prev.setup = 'forgotten'
+              ORDER BY prev.forgotten_at_ms DESC, prev.id DESC LIMIT 1)"
+        )
+    };
+}
+pub(crate) use forgotten_log_clock_sql;
+
+/// SQL expression resolving the active `log_clock` for a `device_log`
+/// endpoint expression: the active (non-forgotten) target holding it, else
+/// the most recently forgotten target that held it, else `'local'`.
+macro_rules! endpoint_log_clock_sql {
+    ($endpoint:literal) => {
+        concat!(
+            "coalesce(
+                (SELECT active.log_clock FROM sync_target active
+                 WHERE active.endpoint_id = ",
+            $endpoint,
+            " AND active.setup <> 'forgotten'),
+                ",
+            $crate::history_store::forgotten_log_clock_sql!($endpoint),
+            ",
+                'local'
+            )"
+        )
+    };
+}
+pub(crate) use endpoint_log_clock_sql;
+
+const LINE_COLUMNS: &str = concat!(
+    "o.id, o.endpoint_id, o.listener_id, held.source_item_id,
+    d.device_ended_at, d.position_ms, d.track_length_ms, held.written_at_ms,
+    max(held.written_at_ms, min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
+    r.device_clock_ms, r.host_clock_ms, ",
+    endpoint_log_clock_sql!("o.endpoint_id"),
+    ", d.possible_repeat, coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone'))
+    FROM history_observation o
+    JOIN observation_device_log d ON d.observation_id = o.id
+    JOIN device_log_read r ON r.id = d.read_id
+    JOIN sync_object held ON held.id = d.sync_object_id"
+);
+
+fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
+    let device_clock_ms: Option<i64> = row.get(9)?;
+    let host_clock_ms: Option<i64> = row.get(10)?;
+    let log_clock: String = row.get(11)?;
+    Ok(DeviceLine {
+        observation: row.get(0)?,
+        endpoint: row.get(1)?,
+        listener: row.get(2)?,
+        source_item: row.get(3)?,
+        ended_wall_s: row.get(4)?,
+        position_ms: row.get(5)?,
+        length_ms: row.get(6)?,
+        written_at_ms: row.get(7)?,
+        read_at_ms: row.get(8)?,
+        log_clock: derive::LogClock::parse(&log_clock).unwrap_or(derive::LogClock::Local),
+        read_clock: device_clock_ms.zip(host_clock_ms),
+        possible_repeat: row.get(12)?,
+        host_zone: row.get(13)?,
+    })
+}
+
+/// The lines of play logs with these observation IDs, or every one, of those
+/// that resolved to a file Ritornel wrote.
+fn device_lines(
+    connection: &Connection,
+    only: Option<&BTreeSet<i64>>,
+) -> Result<Vec<DeviceLine>, Error> {
+    let Some(only) = only else {
+        let mut statement =
+            connection.prepare_cached(&format!("SELECT {LINE_COLUMNS} ORDER BY o.id"))?;
+        let all = statement.query_map([], device_line)?;
+        return Ok(all.collect::<Result<_, _>>()?);
+    };
+    let mut one = connection.prepare_cached(&format!("SELECT {LINE_COLUMNS} WHERE o.id = ?1"))?;
+    let mut found = Vec::new();
+    for observation in only {
+        found.extend(one.query_row([observation], device_line).optional()?);
+    }
+    Ok(found)
+}
+
 /// Which observations a `set_recording` correction targets: explicit
 /// observations named by `(endpoint, source_key)`, or a half-open UTC time
 /// window on one endpoint, optionally narrowed to one source item.
@@ -420,7 +511,7 @@ pub enum CorrectionTargets {
 /// every source item, the recording and appearance read through their
 /// redirects. An appearance that leads to another recording's is no
 /// appearance of this one, as for a correction.
-fn bindings(
+pub(crate) fn bindings(
     connection: &Connection,
     only: Option<&BTreeSet<i64>>,
 ) -> Result<HashMap<i64, Binding>, Error> {
@@ -797,6 +888,28 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
             )?);
         }
         near.extend(crate::history_streams::neighbours(connection, at)?);
+    } else if what == "device_log" {
+        // What may be the same line in another log, whichever zones their
+        // clocks are read in: no two are more than a day and two hours apart.
+        let joined: Vec<i64> = connection
+            .prepare_cached(
+                "SELECT other.observation_id FROM observation_device_log mine
+                 JOIN history_observation o ON o.id = mine.observation_id
+                 JOIN history_endpoint e ON e.kind = 'device_log' AND e.id <> o.endpoint_id
+                 JOIN history_observation p ON p.endpoint_id = e.id
+                                           AND p.listener_id = o.listener_id
+                 JOIN observation_device_log other
+                   ON other.observation_id = p.id
+                  AND other.device_ended_at BETWEEN mine.device_ended_at - 93600
+                                                AND mine.device_ended_at + 93600
+                  AND other.position_ms IS mine.position_ms
+                  AND other.track_length_ms IS mine.track_length_ms
+                 WHERE mine.observation_id = ?1",
+            )?
+            .query_map([at], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        near.extend(joined);
+        near.extend(echoes_of(connection, at)?);
     } else {
         for sql in [
             "SELECT p.id FROM history_observation o
@@ -905,10 +1018,10 @@ fn link_plays(
                     zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow,
                     calendar_basis, evidence_class, ms_played, track_duration_ms, outcome, counts,
                     count_basis, play_rule_version, grouper_version, excluded, context_kind,
-                    context_ref, shuffle, rev)
+                    context_ref, shuffle, rev, not_before_ms, not_after_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                          ?17, 'observed', ?18, ?19, ?20, ?21, ?29, ?22, ?23, ?24, ?25,
-                         ?26, ?27, ?28)",
+                         ?26, ?27, ?28, ?30, ?31)",
             )?
             .execute(rusqlite::params![
                 play_id(&endpoint, &key),
@@ -940,6 +1053,8 @@ fn link_plays(
                 play.shuffle,
                 write.rev(),
                 play.count_basis.as_str(),
+                time.bounds_ms.map(|(from, _)| from),
+                time.bounds_ms.map(|(_, to)| to),
             ])?;
         let event = connection.last_insert_rowid();
         heard.link(&crate::history_heard::ToLink {
@@ -1011,6 +1126,25 @@ pub(crate) fn rederive_delivery_by(
     rederive(write, &affected, rule)
 }
 
+/// Derives again every `device_log` observation of `endpoint` (and any play
+/// sharing an observation or repeat with it), used when a target's `log_clock`
+/// setting is updated.
+#[cfg(test)]
+pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<(), Error> {
+    let observations: BTreeSet<i64> = write
+        .connection()
+        .prepare_cached(
+            "SELECT id FROM history_observation
+             WHERE endpoint_id = ?1 AND kind = 'device_log'",
+        )?
+        .query_map([endpoint], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if observations.is_empty() {
+        return Ok(());
+    }
+    rederive(write, &observations, PlayRule::CURRENT)
+}
+
 /// Derives again the plays of these observations, and of everything chained
 /// to them or sharing an existing play with them.
 pub(crate) fn rederive(
@@ -1052,17 +1186,20 @@ pub(crate) fn rederive(
     drop_plays_of(write, &around, &mut heard)?;
     let listens = listens(connection, Some(&around))?;
     let imports = imports(connection, Some(&around))?;
+    let lines = device_lines(connection, Some(&around))?;
     let streams = crate::history_streams::streams(connection, Some(&around))?;
     let items: BTreeSet<i64> = listens
         .iter()
         .map(|listen| listen.source_item)
         .chain(imports.iter().map(|import| import.source_item))
+        .chain(lines.iter().map(|line| line.source_item))
         .chain(streams.iter().map(|stream| stream.source_item))
         .collect();
     let tracks: BTreeSet<i64> = streams.iter().map(|stream| stream.source_item).collect();
     let plays = derive::derive(&Inputs {
         listens: &listens,
         imports: &imports,
+        device_lines: &lines,
         bindings: &bindings(connection, Some(&items))?,
         corrections: &corrections(connection)?,
         zone_periods: &zone_periods(connection)?,
@@ -1082,6 +1219,7 @@ pub(crate) fn derive_all(connection: &Connection, rule: PlayRule) -> Result<Vec<
     Ok(derive::derive(&Inputs {
         listens: &listens,
         imports: &imports,
+        device_lines: &device_lines(connection, None)?,
         bindings: &bindings(connection, None)?,
         corrections: &corrections(connection)?,
         zone_periods: &zone_periods(connection)?,
@@ -1151,12 +1289,16 @@ fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
 /// Builds a SQL `WHERE` predicate and parameter list for a window target on
 /// one observation table, omitting unconstrained clauses so SQLite can use
 /// indexes on `(endpoint_id, ...)`, `source_item_id`, and timestamps.
-fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::types::Value>) {
+fn window_where(
+    window: Window,
+    source_item_column: &str,
+    time_column: &str,
+) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     let mut clauses = vec!["o.endpoint_id = ?".to_owned()];
     let mut params = vec![Value::Integer(window.endpoint)];
     if let Some(item) = window.source_item {
-        clauses.push("o.source_item_id = ?".to_owned());
+        clauses.push(format!("{source_item_column} = ?"));
         params.push(Value::Integer(item));
     }
     if let Some(from) = window.from_ms {
@@ -1173,7 +1315,8 @@ fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::typ
 /// The observations matched by a window target on one endpoint.
 fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i64>, Error> {
     let mut found = Vec::new();
-    let (import_where, import_params) = window_where(window, "i.played_at_utc_ms");
+    let (import_where, import_params) =
+        window_where(window, "o.source_item_id", "i.played_at_utc_ms");
     let mut imports = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_import i ON i.observation_id = o.id
@@ -1184,13 +1327,29 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     })? {
         found.push(id?);
     }
-    let (listen_where, listen_params) = window_where(window, "l.started_at_utc_ms");
+    let (listen_where, listen_params) =
+        window_where(window, "o.source_item_id", "l.started_at_utc_ms");
     let mut listens = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_listen l ON l.observation_id = o.id
          WHERE {listen_where}"
     ))?;
     for id in listens.query_map(rusqlite::params_from_iter(listen_params), |row| {
+        row.get::<_, i64>(0)
+    })? {
+        found.push(id?);
+    }
+    // A line is at the instant its play is dated at, which is not what its
+    // clock shows, and one that is not dated is at none.
+    let (line_where, line_params) = window_where(window, "o.source_item_id", "pe.event_at_utc_ms");
+    let mut lines = connection.prepare(&format!(
+        "SELECT o.id FROM history_observation o
+         JOIN observation_device_log d ON d.observation_id = o.id
+         JOIN play_event_observation peo ON peo.observation_id = o.id
+         JOIN play_event pe ON pe.id = peo.play_event_id
+         WHERE {line_where}"
+    ))?;
+    for id in lines.query_map(rusqlite::params_from_iter(line_params), |row| {
         row.get::<_, i64>(0)
     })? {
         found.push(id?);
@@ -1454,6 +1613,18 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
               AND (w.from_ms IS NULL OR l.started_at_utc_ms >= w.from_ms)
               AND (w.to_ms IS NULL OR l.started_at_utc_ms < w.to_ms)
              JOIN play_event_observation peo ON peo.observation_id = o.id
+             UNION ALL
+             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
+             FROM active_win w
+             JOIN history_observation o
+               ON o.endpoint_id = w.endpoint_id
+              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
+             JOIN observation_device_log d ON d.observation_id = o.id
+             JOIN play_event_observation peo ON peo.observation_id = o.id
+             JOIN play_event pe
+               ON pe.id = peo.play_event_id
+              AND (w.from_ms IS NULL OR pe.event_at_utc_ms >= w.from_ms)
+              AND (w.to_ms IS NULL OR pe.event_at_utc_ms < w.to_ms)
          ),
          winner AS (
              SELECT play_event_id, want_rec, want_app,
@@ -1765,6 +1936,11 @@ fn play_rows(
            CASE WHEN pe.recording_id IS NULL THEN
              (SELECT l.queued_appearance_id FROM play_event_observation peo
               JOIN observation_listen l ON l.observation_id = peo.observation_id
+              WHERE peo.play_event_id = pe.id AND peo.role = 'primary'
+              UNION ALL
+              SELECT held.appearance_id FROM play_event_observation peo
+              JOIN observation_device_log d ON d.observation_id = peo.observation_id
+              JOIN sync_object held ON held.id = d.sync_object_id
               WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
            END)
          LEFT JOIN artist_credit ac

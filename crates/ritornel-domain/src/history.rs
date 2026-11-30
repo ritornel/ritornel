@@ -23,8 +23,12 @@
 //! verdict and is dated in the listener's zone for that date, except the
 //! echo of a play this library sent there itself: it joins that play, matched
 //! exactly through the record of what was sent, with no window of time.
-//! Grouping across sources by a window (step 3) and rank (step 4) arrive with
-//! a second source that reports the same plays. The other correction verbs
+//!
+//! Lines a player kept of what it played are [`DeviceLine`]s. Each is a play
+//! of its own, judged by the position it reached, except one that another
+//! log of the same player's holds too, which joins the first. Grouping across
+//! sources by a window (step 3) and rank (step 4) arrive with a second source
+//! that reports the same plays at other times. The other correction verbs
 //! are not applied yet: no call records them.
 //!
 //! Local dates come from the IANA time zone database built into this crate
@@ -67,6 +71,14 @@ pub const SOURCE_SECOND_PRECISION_MS: i64 = 1_000;
 /// above [`SKEW_TOLERANCE_MS`] has been taken out: the skew that was let
 /// stand, and whatever the clock was wrong by when the listen was made.
 pub const SERVER_WALL_PRECISION_MS: i64 = SKEW_TOLERANCE_MS;
+
+/// How far a device's clock may be from its host's, both read at one moment,
+/// and agree with it.
+pub const DEVICE_CLOCK_TOLERANCE_MS: i64 = 60_000;
+
+/// How far a time on a device's wall clock may be off, when the clock was
+/// not checked: a device keeps it by itself, for months.
+pub const DEVICE_WALL_PRECISION_MS: i64 = 15 * 60 * 1000;
 
 /// The rule that says whether a play counts. See "Observations and
 /// derivation" in docs/internals/history.md: the rule is versioned, and a
@@ -467,6 +479,80 @@ pub struct StreamImport {
     pub record: ritornel_contract::SpotifyStream,
 }
 
+/// Which clock a portable device writes its play log in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogClock {
+    /// The player's local wall clock, read in the listener's zone period at
+    /// the play's time, or the host's time zone when none covers it.
+    Local,
+    /// Coordinated Universal Time.
+    Utc,
+}
+
+impl LogClock {
+    /// The SQL / wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Utc => "utc",
+        }
+    }
+
+    /// Reads the SQL / wire spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(Self::Local),
+            "utc" => Some(Self::Utc),
+            _ => None,
+        }
+    }
+
+    /// The other log clock interpretation.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Local => Self::Utc,
+            Self::Utc => Self::Local,
+        }
+    }
+}
+
+/// One line of a play log, as derivation reads it: one that resolved to a
+/// file Ritornel wrote. A line that did not says nothing of what was heard
+/// and makes no play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLine {
+    /// The observation's row.
+    pub observation: i64,
+    /// The endpoint of the log.
+    pub endpoint: i64,
+    /// Whose play it is.
+    pub listener: i64,
+    /// The source item of the master the file was made from.
+    pub source_item: i64,
+    /// When the play ended: the device's clock, written as if it were Unix
+    /// seconds.
+    pub ended_wall_s: Option<i64>,
+    /// How far into the track it was then.
+    pub position_ms: Option<i64>,
+    /// How long the track is, as the device has it.
+    pub length_ms: Option<i64>,
+    /// When the hub wrote the file: no play of it is earlier.
+    pub written_at_ms: i64,
+    /// When the line was read, or the file had gone if that was before: no
+    /// play of it is later.
+    pub read_at_ms: i64,
+    /// Which clock this player's log is written in.
+    pub log_clock: LogClock,
+    /// The raw `(device_clock_ms, host_clock_ms)` observed when the read ran,
+    /// where the device reported a clock.
+    pub read_clock: Option<(i64, i64)>,
+    /// Whether the log held the same line before, and its time cannot say
+    /// which of a copy and a second play this is.
+    pub possible_repeat: bool,
+    /// The zone of the host that read it, by its IANA name.
+    pub host_zone: Option<String>,
+}
+
 /// What a source item is bound to now: its current assignment, with the
 /// recording read through its redirects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,12 +593,21 @@ pub struct Window {
 
 impl Window {
     /// Whether an observation reported on `endpoint` for `source_item` at
-    /// `reported_at_ms` falls in this window.
-    pub fn matches(&self, endpoint: i64, source_item: i64, reported_at_ms: i64) -> bool {
+    /// `reported_at_ms` falls in this window. One with no instant falls only
+    /// in a window that is open at both ends.
+    pub fn matches(
+        &self,
+        endpoint: i64,
+        source_item: i64,
+        reported_at_ms: impl Into<Option<i64>>,
+    ) -> bool {
+        let at = reported_at_ms.into();
         self.endpoint == endpoint
             && self.source_item.is_none_or(|item| item == source_item)
-            && self.from_ms.is_none_or(|from| reported_at_ms >= from)
-            && self.to_ms.is_none_or(|to| reported_at_ms < to)
+            && self
+                .from_ms
+                .is_none_or(|from| at.is_some_and(|at| at >= from))
+            && self.to_ms.is_none_or(|to| at.is_some_and(|at| at < to))
     }
 }
 
@@ -550,6 +645,9 @@ pub struct Inputs<'a> {
     /// The imports to derive plays from. An echo joins its listen's play
     /// only if that listen is here.
     pub imports: &'a [Import],
+    /// The lines of play logs to derive plays from. One joins the same play
+    /// in another log only if both are here.
+    pub device_lines: &'a [DeviceLine],
     /// The current binding of each source item that has one.
     pub bindings: &'a HashMap<i64, Binding>,
     /// Every correction.
@@ -601,6 +699,8 @@ pub struct PlayTime {
     pub local: Option<LocalTime>,
     /// Where the local date came from.
     pub calendar_basis: CalendarBasis,
+    /// What a play with no instant was no earlier than, and no later.
+    pub bounds_ms: Option<(i64, i64)>,
 }
 
 /// One play, derived.
@@ -813,6 +913,7 @@ fn import_time(import: &Import, periods: &[ZonePeriod]) -> PlayTime {
             CalendarBasis::None
         },
         local,
+        bounds_ms: None,
     }
 }
 
@@ -836,6 +937,281 @@ fn play_time(head: &Listen, periods: &[ZonePeriod]) -> PlayTime {
             CalendarBasis::None
         },
         local,
+        bounds_ms: None,
+    }
+}
+
+/// Maximum track length subtracted when deriving a device play's start time
+/// from its end (24 hours), guarding against corrupt log entries pushing
+/// timestamps out of JavaScript's safe integer range.
+const MAX_DEVICE_ELAPSED_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The instant a wall clock showed `wall_s`, written as if it were Unix
+/// seconds, in the zone `name`. A time the zone's clocks skipped is read as
+/// the zone's next, and one they showed twice as the first of the two.
+pub fn wall_instant(wall_s: i64, name: &str) -> Option<i64> {
+    let civil = Timestamp::from_second(wall_s)
+        .ok()?
+        .to_zoned(TimeZone::UTC)
+        .datetime();
+    let zoned = civil.to_zoned(zone(name)?).ok()?;
+    Some(zoned.timestamp().as_millisecond())
+}
+
+/// The candidate UTC instants a wall clock showing `wall_s` in `name` can mean,
+/// in preference order (earlier first). A DST fall-back fold yields two
+/// instants; an unambiguous time or spring-forward gap yields one (`compatible`).
+fn wall_instants(wall_s: i64, name: &str) -> Option<(i64, Option<i64>)> {
+    let civil = Timestamp::from_second(wall_s)
+        .ok()?
+        .to_zoned(TimeZone::UTC)
+        .datetime();
+    let ambiguous = zone(name)?.to_ambiguous_zoned(civil);
+    match ambiguous.offset() {
+        jiff::tz::AmbiguousOffset::Fold { .. } => {
+            let earlier = ambiguous
+                .clone()
+                .earlier()
+                .ok()?
+                .timestamp()
+                .as_millisecond();
+            let later = ambiguous.later().ok()?.timestamp().as_millisecond();
+            Some((earlier, (later != earlier).then_some(later)))
+        }
+        jiff::tz::AmbiguousOffset::Unambiguous { .. } | jiff::tz::AmbiguousOffset::Gap { .. } => {
+            let at = ambiguous.compatible().ok()?.timestamp().as_millisecond();
+            Some((at, None))
+        }
+    }
+}
+
+/// The instant a device's clock says, interpreted under `clock`, together with
+/// the listener's or host's IANA zone where one is known.
+///
+/// Under [`LogClock::Local`], each candidate listener zone period is validated
+/// so that the resulting UTC instant actually falls within that period (and is
+/// selected by [`assumed_zone`] for that instant), testing both instants of a
+/// DST fall-back fold (earlier first) and falling back to `host_zone` when no
+/// listener period matches. Under [`LogClock::Utc`], `wall_s` is already Unix
+/// seconds and the zone is used only for local calendar fields.
+pub fn device_instant(
+    listener: i64,
+    clock: LogClock,
+    wall_s: i64,
+    host_zone: Option<&str>,
+    periods: &[ZonePeriod],
+) -> Option<(i64, Option<String>)> {
+    let near = wall_s.checked_mul(1000)?;
+    match clock {
+        LogClock::Utc => {
+            let zone = assumed_zone(listener, near, periods)
+                .map(|period| period.zone.as_str())
+                .into_iter()
+                .chain(host_zone)
+                .find(|name| known_zone(name))
+                .map(str::to_owned);
+            Some((near, zone))
+        }
+        LogClock::Local => {
+            // Try candidate periods for this listener in the same priority order
+            // as `assumed_zone` (latest `from_ms` first) and accept the first
+            // whose converted UTC instant actually resolves back to that period.
+            let mut candidates: Vec<&ZonePeriod> = periods
+                .iter()
+                .filter(|period| period.listener == listener && known_zone(&period.zone))
+                .collect();
+            candidates.sort_by_key(|period| std::cmp::Reverse(period.from_ms.unwrap_or(i64::MIN)));
+            for period in candidates {
+                let Some((first, second)) = wall_instants(wall_s, &period.zone) else {
+                    continue;
+                };
+                for at in std::iter::once(first).chain(second) {
+                    if assumed_zone(listener, at, periods) == Some(period) {
+                        return Some((at, Some(period.zone.clone())));
+                    }
+                }
+            }
+            let name = host_zone.filter(|name| known_zone(name))?;
+            Some((wall_instant(wall_s, name)?, Some(name.to_owned())))
+        }
+    }
+}
+
+/// The signed skew (`interpreted_device_ms - host_ms`) between a device's raw
+/// clock reading and the host's Unix clock under `clock`.
+///
+/// Uses `host_ms` (exact UTC) to select the listener's zone period and to
+/// disambiguate a DST fall-back repeated hour under [`LogClock::Local`]. A
+/// nonexistent spring-forward gap wall time is compared directly against the
+/// host's local wall-clock face so a clock stuck on standard time never passes.
+/// Returns `None` when `clock` is [`LogClock::Local`] and no time zone is
+/// known to interpret `device_ms`, or on integer overflow.
+pub fn device_clock_skew_ms(
+    listener: i64,
+    clock: LogClock,
+    device_ms: i64,
+    host_ms: i64,
+    host_zone: Option<&str>,
+    periods: &[ZonePeriod],
+) -> Option<i64> {
+    match clock {
+        LogClock::Utc => device_ms.checked_sub(host_ms),
+        LogClock::Local => {
+            let zone_name = assumed_zone(listener, host_ms, periods)
+                .map(|period| period.zone.as_str())
+                .into_iter()
+                .chain(host_zone)
+                .find(|name| known_zone(name))?;
+            let tz = zone(zone_name)?;
+            let sub_ms = device_ms.rem_euclid(1000);
+            let wall_s = device_ms.div_euclid(1000);
+            let civil = Timestamp::from_second(wall_s)
+                .ok()?
+                .to_zoned(TimeZone::UTC)
+                .datetime();
+            let ambiguous = tz.to_ambiguous_zoned(civil);
+            match ambiguous.offset() {
+                jiff::tz::AmbiguousOffset::Fold { .. } => {
+                    let near = host_ms.saturating_sub(sub_ms);
+                    let earlier = ambiguous
+                        .clone()
+                        .earlier()
+                        .ok()?
+                        .timestamp()
+                        .as_millisecond();
+                    let later = ambiguous.later().ok()?.timestamp().as_millisecond();
+                    let at = if later.abs_diff(near) < earlier.abs_diff(near) {
+                        later
+                    } else {
+                        earlier
+                    };
+                    at.checked_add(sub_ms)?.checked_sub(host_ms)
+                }
+                jiff::tz::AmbiguousOffset::Unambiguous { .. } => {
+                    let at = ambiguous.compatible().ok()?.timestamp().as_millisecond();
+                    at.checked_add(sub_ms)?.checked_sub(host_ms)
+                }
+                jiff::tz::AmbiguousOffset::Gap { .. } => {
+                    let host_ts = Timestamp::from_millisecond(host_ms).ok()?;
+                    let host_offset_ms =
+                        i64::from(tz.to_offset(host_ts).seconds()).checked_mul(1000)?;
+                    let host_wall_ms = host_ms.checked_add(host_offset_ms)?;
+                    device_ms.checked_sub(host_wall_ms)
+                }
+            }
+        }
+    }
+}
+
+/// Whether a device's raw clock reading agrees with the host's clock within
+/// [`DEVICE_CLOCK_TOLERANCE_MS`] under `clock`.
+///
+/// Returns `None` when the reading cannot be interpreted (such as a `local`
+/// clock with no known time zone).
+pub fn clock_agrees(
+    listener: i64,
+    clock: LogClock,
+    device_ms: i64,
+    host_ms: i64,
+    host_zone: Option<&str>,
+    periods: &[ZonePeriod],
+) -> Option<bool> {
+    let skew = device_clock_skew_ms(listener, clock, device_ms, host_ms, host_zone, periods)?;
+    Some(skew.unsigned_abs() <= DEVICE_CLOCK_TOLERANCE_MS.unsigned_abs())
+}
+
+/// When a device play started, worked out from its believed end instant less
+/// `min(position, length)` (clamped to `0..=24h`; returns `end_ms` when
+/// `length_ms` is absent so an uncapped position cannot corrupt the timestamp).
+pub fn device_start_ms(end_ms: i64, position_ms: Option<i64>, length_ms: Option<i64>) -> i64 {
+    let elapsed = match (position_ms, length_ms) {
+        (Some(position), Some(length)) => {
+            position.max(0).min(length.clamp(0, MAX_DEVICE_ELAPSED_MS))
+        }
+        _ => 0,
+    };
+    end_ms.saturating_sub(elapsed)
+}
+
+/// When the play a log's line tells of ended, if its time can be trusted:
+/// no earlier than the file was written, and no later than the line was
+/// read. A clock that fell back does not pass.
+pub fn date_line(line: &DeviceLine, periods: &[ZonePeriod]) -> Option<(i64, Option<String>)> {
+    let wall_s = line.ended_wall_s?;
+    let (at, zone) = device_instant(
+        line.listener,
+        line.log_clock,
+        wall_s,
+        line.host_zone.as_deref(),
+        periods,
+    )?;
+    (line.written_at_ms..=line.read_at_ms)
+        .contains(&at)
+        .then_some((at, zone))
+}
+
+/// When a line's play was. Bounds are checked on the end instant as the device
+/// logged it; the play's instant is then worked out as `end - min(position, length)`
+/// with `anchor = End`. Because position is playback position rather than true
+/// elapsed time, seeks or resumes shift the derived start by up to the track's
+/// length; `precision_ms` reflects the clock's tolerance.
+fn line_time(line: &DeviceLine, periods: &[ZonePeriod]) -> PlayTime {
+    let Some((end, end_zone)) = date_line(line, periods) else {
+        return PlayTime {
+            event_at_ms: None,
+            anchor: TimeAnchor::None,
+            clock_basis: ClockBasis::None,
+            precision_ms: None,
+            zone: None,
+            zone_basis: ZoneBasis::None,
+            local: None,
+            calendar_basis: CalendarBasis::None,
+            bounds_ms: Some((line.written_at_ms, line.read_at_ms)),
+        };
+    };
+    let start = device_start_ms(end, line.position_ms, line.length_ms);
+    let zone = match line.log_clock {
+        LogClock::Local => end_zone,
+        LogClock::Utc => assumed_zone(line.listener, start, periods)
+            .map(|period| period.zone.as_str())
+            .into_iter()
+            .chain(line.host_zone.as_deref())
+            .find(|name| known_zone(name))
+            .map(str::to_owned),
+    };
+    let local = zone.as_deref().and_then(|name| local_time(start, name));
+    let agreed = line.read_clock.and_then(|(device_ms, host_ms)| {
+        clock_agrees(
+            line.listener,
+            line.log_clock,
+            device_ms,
+            host_ms,
+            line.host_zone.as_deref(),
+            periods,
+        )
+    });
+    PlayTime {
+        event_at_ms: Some(start),
+        anchor: TimeAnchor::End,
+        clock_basis: ClockBasis::DeviceWall,
+        precision_ms: Some(if agreed == Some(true) {
+            DEVICE_CLOCK_TOLERANCE_MS
+        } else {
+            DEVICE_WALL_PRECISION_MS
+        }),
+        zone_basis: if zone.is_some() {
+            ZoneBasis::Assumed
+        } else {
+            ZoneBasis::None
+        },
+        calendar_basis: match (local.is_some(), line.log_clock) {
+            (true, LogClock::Local) => CalendarBasis::DeviceWall,
+            (true, LogClock::Utc) => CalendarBasis::Zone,
+            (false, _) => CalendarBasis::None,
+        },
+        zone,
+        local,
+        bounds_ms: None,
     }
 }
 
@@ -926,8 +1302,9 @@ impl<'a> RecordingOverrides<'a> {
         observation: i64,
         endpoint: i64,
         source_item: i64,
-        reported_at_ms: i64,
+        reported_at_ms: impl Into<Option<i64>>,
     ) -> Option<(i64, RecordingOverride)> {
+        let reported_at_ms = reported_at_ms.into();
         let mut best = self.by_target.get(&observation).copied();
         for correction in &self.windows {
             if best.is_some_and(|(best_id, _)| best_id >= correction.observation) {
@@ -1226,6 +1603,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
     let excluded = excluded(inputs.corrections);
     let overrides = RecordingOverrides::build(inputs.corrections);
     let (mut plays, mut override_ids) = derive_listens(inputs, &excluded, &overrides);
+    derive_lines(inputs, &excluded, &overrides, &mut plays, &mut override_ids);
     let by_listen: HashMap<i64, usize> = plays
         .iter()
         .enumerate()
@@ -1323,6 +1701,7 @@ fn stream_time(stream: &StreamImport, periods: &[ZonePeriod]) -> PlayTime {
             CalendarBasis::None
         },
         local,
+        bounds_ms: None,
     }
 }
 
@@ -1514,6 +1893,100 @@ fn derive_streams_of(
         });
     }
     taken
+}
+
+/// The plays of the lines of play logs. Each is one play, but a line that
+/// another log holds too: the same listener's play of the same recording, at
+/// the same instant and the same position, joins the first. Lines that are
+/// alike are joined one to one, each log's first to the first, and so on.
+fn derive_lines(
+    inputs: &Inputs<'_>,
+    excluded: &BTreeSet<i64>,
+    overrides: &RecordingOverrides<'_>,
+    plays: &mut Vec<Play>,
+    override_ids: &mut Vec<Option<i64>>,
+) {
+    /// What two lines are alike by, and which of a log's own that are.
+    type Alike = (i64, i64, i64, Option<i64>, Option<i64>);
+    let mut lines: Vec<&DeviceLine> = inputs.device_lines.iter().collect();
+    lines.sort_by_key(|line| line.observation);
+    let mut seen: HashMap<(Alike, i64), usize> = HashMap::new();
+    let mut first: HashMap<(Alike, usize), usize> = HashMap::new();
+    for line in lines {
+        let time = line_time(line, inputs.zone_periods);
+        let chosen = overrides.for_observation(
+            line.observation,
+            line.endpoint,
+            line.source_item,
+            time.event_at_ms,
+        );
+        let binding = match chosen {
+            Some((_, chosen)) => chosen.binding,
+            None => inputs.bindings.get(&line.source_item).copied(),
+        };
+        let recording = binding.map(|binding| binding.recording);
+        let alike = recording
+            .zip(time.event_at_ms)
+            .filter(|_| !line.possible_repeat)
+            .map(|(recording, at_ms)| {
+                (
+                    line.listener,
+                    recording,
+                    at_ms,
+                    line.position_ms,
+                    line.length_ms,
+                )
+            });
+        if let Some(alike) = alike {
+            let occurrence = seen.entry((alike, line.endpoint)).or_default();
+            let nth = *occurrence;
+            *occurrence += 1;
+            match first.entry((alike, nth)) {
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    if let Some(play) = plays.get_mut(*at.get()) {
+                        play.observations
+                            .push((line.observation, Role::Corroborating));
+                        play.joined.push((line.observation, Joined::Repeat));
+                        play.excluded |= excluded.contains(&line.observation);
+                        continue;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(to) => {
+                    to.insert(plays.len());
+                }
+            }
+        }
+        let (counts, outcome) = match (line.position_ms, line.length_ms) {
+            _ if line.possible_repeat => (false, Outcome::Unknown),
+            (Some(position), Some(length)) if inputs.rule.counts(position, length) => {
+                (true, Outcome::Listened)
+            }
+            // A line does not say whether the listener moved on.
+            (Some(_), Some(_)) => (false, Outcome::Partial),
+            _ => (false, Outcome::Unknown),
+        };
+        plays.push(Play {
+            observations: vec![(line.observation, Role::Primary)],
+            listener: line.listener,
+            recording,
+            appearance: binding.and_then(|binding| binding.appearance),
+            source_item: line.source_item,
+            time,
+            ms_played: None,
+            track_duration_ms: line.length_ms,
+            outcome,
+            counts,
+            count_basis: CountBasis::DevicePosition,
+            play_rule_version: inputs.rule.version,
+            grouper_version: GROUPER_VERSION,
+            excluded: excluded.contains(&line.observation),
+            context_kind: None,
+            context_ref: None,
+            shuffle: None,
+            joined: Vec::new(),
+        });
+        override_ids.push(chosen.map(|(corr_id, _)| corr_id));
+    }
 }
 
 /// The plays of the listens: one for each chain, paired with the newest
