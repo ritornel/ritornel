@@ -1,11 +1,20 @@
 //! A device's room, as one bar: what is on it, what a sync would add, what
-//! is left alone, and how far a sync may fill it.
+//! is left alone, and how far a sync may fill it. While a sync runs, the
+//! same bar is its progress.
+
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{Div, FontWeight, InteractiveElement, ParentElement, Rgba, Styled, div, px, relative};
-use ritornel_contract::{SyncDeviceDetail, SyncDeviceFigures, SyncDeviceRoom};
+use gpui::{
+    Animation, AnimationExt as _, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Rgba, Styled, div, px, relative,
+};
+use ritornel_contract::{
+    SyncDeviceDetail, SyncDeviceFigures, SyncDeviceRoom, SyncDeviceRun, SyncDeviceRunState,
+    SyncDeviceStepName,
+};
 
-use super::words::size;
+use super::words::{self, size};
 use crate::theme;
 
 /// The bar's stretches, each a share of its length.
@@ -110,14 +119,14 @@ pub(crate) fn legend(
 ) -> Vec<(&'static str, String, Rgba)> {
     let mut said = Vec::new();
     if room.now.managed_bytes > 0 {
-        said.push(("On it", size(room.now.managed_bytes), theme::acc()));
+        said.push(("Music", size(room.now.managed_bytes), theme::acc()));
     }
     if let Some(figures) = figures.filter(|figures| figures.to_copy_bytes > 0) {
         said.push(("To copy", size(figures.to_copy_bytes), theme::room_adding()));
     }
     let left = left_alone(room);
     if left > 0 {
-        said.push(("Left alone", size(left), theme::room_left()));
+        said.push(("Other files", size(left), theme::room_left()));
     }
     if let Some(over) = room.over_bytes.filter(|over| *over > 0) {
         said.push(("Doesn’t fit", size(over), theme::need()));
@@ -125,13 +134,69 @@ pub(crate) fn legend(
     said
 }
 
+/// What is free, at the bar's end: its size, and what it is free of. With a
+/// plan it is what a sync would leave, and of a folder with a limit, what is
+/// left of the limit where that is less than the disk has.
+pub(crate) fn free(
+    detail: &SyncDeviceDetail,
+    room: &SyncDeviceRoom,
+    figures: Option<&SyncDeviceFigures>,
+) -> (String, String) {
+    let free = figures.map_or(room.now.free_bytes, |figures| figures.free_after_bytes);
+    let (left, limited) = left_after(detail, free);
+    let of = match limit(room).filter(|_| limited) {
+        Some(limit) => format!(" left of a {} limit", size(limit)),
+        None => format!(" of {} free", size(room.capacity_bytes)),
+    };
+    let after = figures.is_some_and(|figures| figures.to_copy_bytes > 0)
+        || room.after.is_some_and(|after| after != room.now);
+    (
+        size(left),
+        if after {
+            format!("{of} after sync")
+        } else {
+            of
+        },
+    )
+}
+
+/// How tall the bar is, the gap under it, and the one line of words there.
+/// A device's room and a run's progress take the same place and the same
+/// height, so that nothing under them moves as a sync begins or ends.
+const BAR: f32 = 9.;
+const GAP: f32 = 8.;
+const LINE: f32 = 18.;
+
+/// The one line under the bar: what is said from its left, cut where it
+/// does not fit, and what stands whole at its right.
+fn line(left: Div, right: Div) -> Div {
+    div()
+        .debug_selector(|| "room-words".into())
+        .mt(px(GAP))
+        .h(px(LINE))
+        .flex()
+        .items_center()
+        .gap(px(18.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(12.5))
+        .line_height(px(LINE))
+        .text_color(theme::dim())
+        .child(left.flex_1().min_w_0().overflow_hidden())
+        .child(right.flex_none())
+}
+
 /// The bar and what it says.
-pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) -> Div {
+pub(crate) fn bar(
+    detail: &SyncDeviceDetail,
+    room: &SyncDeviceRoom,
+    figures: Option<&SyncDeviceFigures>,
+) -> Div {
     let Stretches {
         kept,
         adding,
         left,
-        line,
+        line: most,
     } = stretches(room);
     // The stretch at either end is rounded as the bar is: a clip is square.
     let first = [kept, adding, left].iter().position(|share| *share > 0.);
@@ -151,15 +216,30 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
         })
     };
     let over = room.over_bytes.is_some_and(|over| over > 0);
-    let end = match limit(room) {
-        Some(limit) => format!("Limit {}", size(limit)),
-        None => size(room.capacity_bytes),
-    };
+    let (free, of) = free(detail, room, figures);
+    let keys = legend(room, figures)
+        .into_iter()
+        .map(|(label, said, color)| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(div().size(px(8.)).rounded(px(2.)).bg(color))
+                .child(label)
+                .child(
+                    div()
+                        .font_weight(FontWeight(600.))
+                        .text_color(theme::ink())
+                        .child(said),
+                )
+        });
     div()
+        .debug_selector(|| "room".into())
         .child(
             div()
                 .relative()
-                .h(px(9.))
+                .h(px(BAR))
                 .w_full()
                 .child(
                     div()
@@ -175,7 +255,7 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
                 )
                 // Up to where a sync may fill it, in amber where what is
                 // wanted goes past that.
-                .children((line < 1. || over).then(|| {
+                .children((most < 1. || over).then(|| {
                     div()
                         .debug_selector(|| "room-line".into())
                         .absolute()
@@ -183,7 +263,7 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
                         .h(px(15.))
                         .w(px(2.))
                         .rounded(px(1.))
-                        .left(relative(line.clamp(0., 1.)))
+                        .left(relative(most.clamp(0., 1.)))
                         .ml(px(-2.))
                         .bg(if over {
                             theme::need_text()
@@ -192,36 +272,102 @@ pub(crate) fn bar(room: &SyncDeviceRoom, figures: Option<&SyncDeviceFigures>) ->
                         })
                 })),
         )
+        .child(line(
+            div().flex().gap(px(18.)).children(keys),
+            div()
+                .flex()
+                .debug_selector(|| "room-free".into())
+                .child(
+                    div()
+                        .font_weight(FontWeight(600.))
+                        .text_color(theme::ink())
+                        .child(free),
+                )
+                .child(of),
+        ))
+}
+
+/// How far a run's copy has come, as a share of its bytes.
+pub(crate) fn share(run: &SyncDeviceRun) -> f32 {
+    if run.bytes_total == 0 {
+        0.
+    } else {
+        (run.bytes_done as f64 / run.bytes_total as f64).clamp(0., 1.) as f32
+    }
+}
+
+/// How long the bar of a step with no measure takes to breathe once.
+const BREATH: Duration = Duration::from_millis(1600);
+
+/// A run's progress, where the bar of room is while nothing runs: the bar
+/// fills as the copy goes, and at a step with no measure of its own
+/// breathes whole. Under it, on the one line, what is being done and how
+/// far it has come.
+pub(crate) fn progress(run: &SyncDeviceRun) -> Div {
+    let step = words::step(run);
+    let copying = step == Some(SyncDeviceStepName::Copy);
+    let stopping = run.state == SyncDeviceRunState::Stopping;
+    let fill = div()
+        .debug_selector(|| "run-bar".into())
+        .h_full()
+        .rounded_full()
+        .bg(theme::working());
+    let fill = if copying {
+        fill.min_w(px(2.))
+            .w(relative(share(run)))
+            .into_any_element()
+    } else if crate::platform::reduce_motion() {
+        fill.w_full().opacity(0.5).into_any_element()
+    } else {
+        fill.w_full()
+            .with_animation("breathing", Animation::new(BREATH).repeat(), |fill, at| {
+                fill.opacity(0.3 + 0.3 * (1. - (2. * at - 1.).abs()))
+            })
+            .into_any_element()
+    };
+    // The track being written, and where it is; before and after the copy,
+    // the step.
+    let working = run.working.first().filter(|_| copying && !stopping);
+    let (state, now) = match working {
+        Some(track) => {
+            let title = track.title.clone().unwrap_or_else(|| "Untitled".to_owned());
+            let now = match &track.artist {
+                Some(artist) => format!("{title} · {artist}"),
+                None => title,
+            };
+            (Some(words::action_state(track.state)), now)
+        }
+        None => (None, words::step_words(step, stopping).to_owned()),
+    };
+    div()
+        .debug_selector(|| "run-progress".into())
         .child(
             div()
-                .mt(px(8.))
-                .flex()
-                .flex_wrap()
-                .gap_x(px(18.))
-                .gap_y(px(4.))
-                .text_size(px(12.5))
-                .text_color(theme::dim())
-                .children(
-                    legend(room, figures)
-                        .into_iter()
-                        .map(|(label, said, color)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(div().size(px(8.)).rounded(px(2.)).bg(color))
-                                .child(label)
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(theme::ink())
-                                        .child(said),
-                                )
-                        }),
-                )
-                .child(div().flex_1())
-                .child(end),
+                .h(px(BAR))
+                .w_full()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(theme::fill2())
+                .child(fill),
         )
+        .child(line(
+            div()
+                .flex()
+                .gap(px(8.))
+                .children(state.map(|state| div().flex_none().child(state)))
+                .child(
+                    div()
+                        .debug_selector(|| "run-now".into())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::ink())
+                        .child(now),
+                ),
+            div()
+                .debug_selector(|| "run-figures".into())
+                .children(copying.then(|| words::progress(run))),
+        ))
 }
 
 #[cfg(test)]
@@ -294,7 +440,7 @@ mod tests {
         assert!(
             legend(&limited, None)
                 .iter()
-                .all(|(label, ..)| *label != "Left alone")
+                .all(|(label, ..)| *label != "Other files")
         );
 
         // What is left of it is what it has room for, not the whole disk's.

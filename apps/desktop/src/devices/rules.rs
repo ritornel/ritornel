@@ -1,28 +1,29 @@
-//! The Music view of a device's page: what goes on it, in order, and in what
-//! form.
+//! Rules, of a device's page: what goes on it, in order, with what they
+//! come to together, and under them the form the music is sent in and how
+//! the device's room is used.
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AsyncApp, ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, Pixels,
-    Point, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, RecordType, SearchParams,
     SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer,
-    SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLossless, SyncDeviceRole, SyncDeviceSource,
-    SyncDeviceSourceSpec, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLossless, SyncDeviceOnLibraryChange, SyncDevicePlan,
+    SyncDeviceRole, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use super::model::{Devices, Open};
-use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, more, words};
+use super::rows::{self, Row};
+use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, words};
 use crate::button::{Button, Role, icon_button};
 use crate::controls;
 use crate::menu::Entry;
-use crate::settings::words::{Clock, when};
 use crate::theme;
 use crate::words::plural;
 
@@ -254,20 +255,16 @@ pub(super) fn offered(
 }
 
 impl DevicesPage {
-    pub(super) fn music_view(
+    pub(super) fn rules_view(
         &mut self,
         model: &Devices,
         open: &Open,
         detail: &SyncDeviceDetail,
-        clock: &Clock,
         width: f32,
         cx: &Context<Self>,
     ) -> Div {
         let may_change = model.may_change();
-        let mut view = div().flex().flex_col().gap(px(14.));
-        if detail.device.kind == SyncDeviceKind::Folder {
-            view = view.child(self.made_for(model, may_change, cx));
-        }
+        let mut view = div().flex().flex_col();
         let sources = model.sources();
         let of = |role| {
             sources
@@ -276,34 +273,29 @@ impl DevicesPage {
                 .collect::<Vec<_>>()
         };
         let rules = of(SyncDeviceRole::Rule);
+        let always = of(SyncDeviceRole::Always);
+        let said = if !rules.is_empty() {
+            "In order, until the device is full"
+        } else if !always.is_empty() {
+            "No rules. Only what is always included goes on."
+        } else {
+            "No rules yet. Add a rule, an artist, an album or a track."
+        };
         view = view.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(heading("What goes on"))
-                .child(label("in order, until it’s full"))
+            rows::bar()
+                .child(label(said).debug_selector(|| "rules-said".into()))
                 .child(div().flex_1())
-                .child(self.add_button(SyncDeviceRole::Rule, "Add", may_change, cx)),
+                .child(self.add_button(
+                    SyncDeviceRole::Rule,
+                    "Add",
+                    Role::Secondary,
+                    may_change,
+                    cx,
+                )),
         );
-        if rules.is_empty() {
-            let always = !of(SyncDeviceRole::Always).is_empty();
-            view = view.child(
-                div()
-                    .debug_selector(|| "no-rules".into())
-                    .text_size(px(13.))
-                    .text_color(theme::dim())
-                    .child(if always {
-                        "No rules. Only what is always on it goes on."
-                    } else {
-                        "Nothing is chosen, so nothing goes on. Add a rule, an artist, an album or a track."
-                    }),
-            );
-        }
         view = view.children(self.finder(SyncDeviceRole::Rule, width, cx));
-        let mut list = div().flex().flex_col();
         for (at, (spec, read)) in rules.iter().enumerate() {
-            list = list.child(self.source_row(
+            view = view.child(self.source_row(
                 open,
                 spec,
                 *read,
@@ -312,21 +304,29 @@ impl DevicesPage {
                 cx,
             ));
         }
-        view = view.child(list);
+        // A role with nothing in it is a quiet button to add to it.
+        let mut empty = Vec::new();
         for (role, text, what) in [
             (
                 SyncDeviceRole::Always,
-                "Always",
-                "on it before any rule, whatever else fits",
+                "Always include",
+                "first, whatever else fits",
             ),
-            (SyncDeviceRole::LeaveOut, "Leave out", "never on it"),
+            (SyncDeviceRole::LeaveOut, "Exclude", "never on it"),
         ] {
             let rows = of(role);
-            let mut section = div().mt(px(6.)).flex().flex_col().child(
+            let typing = self.finder(role, width, cx);
+            if rows.is_empty() && typing.is_none() {
+                empty.push(self.add_button(role, text, Role::Quiet, may_change, cx));
+                continue;
+            }
+            view = view.child(
                 div()
+                    .mt(px(14.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .min_h(px(30.))
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -335,68 +335,27 @@ impl DevicesPage {
                     )
                     .child(label(what))
                     .child(div().flex_1())
-                    .child(self.add_button(role, "Add", may_change, cx)),
+                    .child(self.add_button(role, "Add", Role::Secondary, may_change, cx)),
             );
-            section = section.children(self.finder(role, width, cx));
+            view = view.children(typing);
             for (spec, read) in rows {
-                section = section.child(self.source_row(open, spec, *read, None, may_change, cx));
+                view = view.child(self.source_row(open, spec, *read, None, may_change, cx));
             }
-            view = view.child(section);
         }
-        view = view.child(self.already(open, detail, clock, cx));
+        if !empty.is_empty() && !sources.is_empty() {
+            view = view.child(
+                div()
+                    .mt(px(8.))
+                    .ml(px(-rows::REACH))
+                    .flex()
+                    .gap(px(2.))
+                    .children(empty),
+            );
+        }
+        if let Some(plan) = detail.plan.as_ref().filter(|_| !sources.is_empty()) {
+            view = view.child(wanted(plan));
+        }
         view.child(self.form(model, open, detail, may_change, cx))
-    }
-
-    fn made_for(&self, model: &Devices, may_change: bool, cx: &Context<Self>) -> Div {
-        let now = model
-            .settings()
-            .and_then(|settings| settings.folder_purpose);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(label("Made for"))
-            .child(
-                controls::pop_up(
-                    "device-purpose",
-                    now.map_or("Nothing in particular", words::purpose),
-                    if now.is_some() { 138. } else { 190. },
-                    cx.listener(move |page, event: &ClickEvent, window, cx| {
-                        if !may_change {
-                            return;
-                        }
-                        let entries = PURPOSES
-                            .map(|(purpose, _)| {
-                                let devices = page.devices.clone();
-                                choice(
-                                    words::purpose(purpose),
-                                    now == Some(purpose),
-                                    move |_, cx| {
-                                        devices.update(cx, |devices, cx| {
-                                            // It brings a format and a cover
-                                            // size, which are then read.
-                                            devices.set(
-                                                cx,
-                                                |settings| settings.folder_purpose = Some(purpose),
-                                                |params| params.folder_purpose = Some(purpose),
-                                            );
-                                        });
-                                    },
-                                )
-                            })
-                            .into();
-                        crate::menu::popup(
-                            "device-purpose".to_owned(),
-                            entries,
-                            event.position(),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .when(!may_change, |control| control.opacity(theme::DISABLED)),
-            )
-            .child(label("which sets its format and covers to begin with"))
     }
 
     /// The button that adds a source of a role, from a menu.
@@ -404,6 +363,7 @@ impl DevicesPage {
         &self,
         role: SyncDeviceRole,
         text: &'static str,
+        look: Role,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Button {
@@ -412,7 +372,7 @@ impl DevicesPage {
             SyncDeviceRole::Always => "add-always",
             SyncDeviceRole::LeaveOut => "add-leave-out",
         };
-        Button::new(id, text, Role::Secondary)
+        Button::new(id, text, look)
             .icon("plus")
             .compact()
             .disabled(!may_change)
@@ -488,9 +448,10 @@ impl DevicesPage {
             .map(|cut| format!("{} don’t fit", words::amount(&cut, spec.unit)));
         let step = |up: bool| {
             let (name, can) = match place {
+                // One rule alone has no order to change.
+                Some((_, 1)) | None => return None,
                 Some((at, _)) if up => ("up", at > 0),
                 Some((at, all)) => ("down", at + 1 < all),
-                None => return None,
             };
             Some(
                 icon_button(SharedString::from(format!("{name}-{id}")), name)
@@ -503,15 +464,26 @@ impl DevicesPage {
             )
         };
         let kept = spec.clone();
-        div()
-            .debug_selector(|| "source-row".into())
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_h(px(38.))
-            .children(place.map(|(at, _)| {
+        let dots = icon_button(SharedString::from(format!("more-{id}")), "dots")
+            .enabled(may_change)
+            .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
+                let entries = page.row_entries(&kept);
+                crate::menu::popup(
+                    format!("source-{id}"),
+                    entries,
+                    event.position(),
+                    window,
+                    cx,
+                );
+            }));
+        let row = Row::new(words::source(spec, name))
+            .sub(amount)
+            .in_pill_column(div().flex().children(step(true)).children(step(false)))
+            .size(bytes.unwrap_or_default())
+            .end(dots, DOTS);
+        let row = match place {
+            Some((at, _)) => row.lead(
                 div()
-                    .flex_none()
                     .size(px(20.))
                     .rounded_full()
                     .bg(theme::fill())
@@ -520,76 +492,20 @@ impl DevicesPage {
                     .justify_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
-                    .child((at + 1).to_string())
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight(550.))
-                    .child(words::source(spec, name)),
-            )
-            .children(cut.map(|cut| {
-                div()
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .text_color(theme::need_text())
-                    .child(cut)
-            }))
-            .children(amount.map(|amount| {
-                div()
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .text_color(theme::dim())
-                    .child(amount)
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(74.))
-                    .text_right()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight(550.))
-                    .children(bytes),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .children(step(true))
-                    .children(step(false))
-                    .child(
-                        icon_button(SharedString::from(format!("more-{id}")), "dots")
-                            .enabled(may_change)
-                            .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
-                                let entries = page.row_entries(&kept);
-                                crate::menu::popup(
-                                    format!("source-{id}"),
-                                    entries,
-                                    event.position(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        icon_button(SharedString::from(format!("remove-{id}")), "close")
-                            .enabled(may_change)
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.devices.update(cx, |devices, cx| {
-                                    devices.set_sources(cx, |sources| {
-                                        sources.retain(|one| one.source_id != id);
-                                    });
-                                });
-                            })),
-                    ),
-            )
+                    .child((at + 1).to_string()),
+            ),
+            None => row,
+        };
+        match cut {
+            Some(cut) => row.about_with(div().truncate().text_color(theme::need_text()).child(cut)),
+            None => row,
+        }
+        .draw()
+        .debug_selector(|| "source-row".into())
     }
 
     /// What a source's dots offer.
-    fn row_entries(&self, spec: &SyncDeviceSourceSpec) -> Vec<Option<Entry>> {
+    pub(super) fn row_entries(&self, spec: &SyncDeviceSourceSpec) -> Vec<Option<Entry>> {
         let id = spec.source_id;
         let change = |text: String, checked: bool, to: fn(&mut SyncDeviceSourceSpec)| {
             let devices = self.devices.clone();
@@ -654,20 +570,31 @@ impl DevicesPage {
             }),
             Some(Entry::Separator),
             change(
-                "In Order".to_owned(),
+                "Include in Order".to_owned(),
                 spec.role == SyncDeviceRole::Rule,
                 |one| one.role = SyncDeviceRole::Rule,
             ),
             change(
-                "Always".to_owned(),
+                "Always Include".to_owned(),
                 spec.role == SyncDeviceRole::Always,
                 |one| one.role = SyncDeviceRole::Always,
             ),
             change(
-                "Leave Out".to_owned(),
+                "Exclude".to_owned(),
                 spec.role == SyncDeviceRole::LeaveOut,
                 |one| one.role = SyncDeviceRole::LeaveOut,
             ),
+            Some(Entry::Separator),
+            choice("Remove", false, {
+                let devices = self.devices.clone();
+                move |_, cx| {
+                    devices.update(cx, |devices, cx| {
+                        devices.set_sources(cx, |sources| {
+                            sources.retain(|one| one.source_id != id);
+                        });
+                    });
+                }
+            }),
         ]
     }
 
@@ -779,7 +706,7 @@ impl DevicesPage {
         });
         Some(
             div()
-                .my(px(6.))
+                .mb(px(6.))
                 .w(px(width.min(420.)))
                 .flex()
                 .flex_col()
@@ -817,124 +744,10 @@ impl DevicesPage {
         )
     }
 
-    // -------------------------------------------------------- already on it
-
-    /// The files on it that are not Ritornel's, which are left alone.
-    fn already(
-        &self,
-        open: &Open,
-        detail: &SyncDeviceDetail,
-        clock: &Clock,
-        cx: &Context<Self>,
-    ) -> Div {
-        let bytes = detail.room.as_ref().map(|room| room.now.unmanaged_bytes);
-        let known = open
-            .unmanaged
-            .as_ref()
-            .and_then(|pages| pages.read.as_ref())
-            .map(|(total, _)| *total);
-        let mut parts = Vec::new();
-        parts.extend(known.map(|files| plural(files, "file")));
-        parts.extend(
-            bytes
-                .filter(|bytes| *bytes > 0)
-                .map(|bytes| format!("{} Ritornel didn’t write", words::size(bytes))),
-        );
-        let nothing = bytes == Some(0) && known.unwrap_or(0) == 0;
-        let said = if nothing {
-            "Nothing that isn’t Ritornel’s.".to_owned()
-        } else if parts.is_empty() {
-            "Files Ritornel didn’t write are left alone.".to_owned()
-        } else {
-            format!("{}, left alone", parts.join(" · "))
-        };
-        let reviewing = open.unmanaged.is_some();
-        let mut section = div().mt(px(8.)).flex().flex_col().gap(px(8.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight(600.))
-                        .child("Already on it"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.))
-                        .text_color(theme::dim())
-                        .child(said),
-                )
-                .when(!nothing || reviewing, |line| {
-                    line.child(
-                        Button::new(
-                            "review",
-                            if reviewing { "Hide" } else { "Review" },
-                            Role::Quiet,
-                        )
-                        .compact()
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.devices.update(cx, |devices, cx| devices.review(cx));
-                        })),
-                    )
-                }),
-        );
-        let Some(pages) = &open.unmanaged else {
-            return section;
-        };
-        if let Some(problem) = &pages.problem {
-            section = section.child(problem.notice(
-                "Those files could not be listed.",
-                cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.read_unmanaged(cx));
-                }),
-            ));
-        }
-        let Some((total, files)) = &pages.read else {
-            return section;
-        };
-        if files.is_empty() {
-            return section.child(label("None."));
-        }
-        for file in files {
-            let at = file.modified_ms.map(|at| when(at, clock));
-            section = section.child(
-                div()
-                    .debug_selector(|| "unmanaged-file".into())
-                    .flex()
-                    .gap(px(12.))
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
-                    .child(div().flex_1().min_w_0().truncate().child(file.path.clone()))
-                    .children(at.map(|at| div().flex_none().text_color(theme::dim()).child(at)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(74.))
-                            .text_right()
-                            .text_color(theme::dim())
-                            .child(words::size(file.bytes)),
-                    ),
-            );
-        }
-        let left = total.saturating_sub(files.len() as u64);
-        if left > 0 {
-            section = section.child(div().flex().child(
-                more("more-unmanaged", left, "file").on_click(cx.listener(|page, _, _, cx| {
-                    page.devices
-                        .update(cx, |devices, cx| devices.more_unmanaged(cx));
-                })),
-            ));
-        }
-        section
-    }
-
     // --------------------------------------------------------------- format
 
+    /// The form the music is sent in and how the device's room is used: set
+    /// once, and so under the rules, which they decide the size of.
     fn form(
         &self,
         model: &Devices,
@@ -948,12 +761,14 @@ impl DevicesPage {
         };
         let format = settings.format;
         let as_is = format.lossless == SyncDeviceLossless::AsIs;
-        let (cover, reserve, limit, full, id3v1) = (
+        let (cover, reserve, limit, full, id3v1, purpose, on_change) = (
             settings.cover_px,
             settings.reserve_bytes,
             settings.limit_bytes,
             settings.when_full,
             settings.id3v1,
+            settings.folder_purpose,
+            settings.on_library_change,
         );
         let field = |text: &'static str, control: Div| {
             div()
@@ -968,7 +783,7 @@ impl DevicesPage {
         };
         let formats = controls::pop_up(
             "device-format",
-            if open.formats_reading() {
+            if open.formats_awaited() {
                 "Working out sizes…".to_owned()
             } else {
                 words::format(&format)
@@ -1022,7 +837,7 @@ impl DevicesPage {
         let covers = controls::pop_up(
             "device-covers",
             words::cover(cover),
-            156.,
+            172.,
             cx.listener(move |page, event: &ClickEvent, window, cx| {
                 if !may_change {
                     return;
@@ -1100,6 +915,82 @@ impl DevicesPage {
                 cx,
             )
         });
+        // A folder that is always here is synced as the library changes.
+        let on_change = on_change.map(|now| {
+            controls::pop_up(
+                "device-on-change",
+                words::on_library_change(now),
+                112.,
+                cx.listener(move |page, event: &ClickEvent, window, cx| {
+                    if !may_change {
+                        return;
+                    }
+                    let entries = [
+                        SyncDeviceOnLibraryChange::Nothing,
+                        SyncDeviceOnLibraryChange::Sync,
+                    ]
+                    .map(|one| {
+                        let devices = page.devices.clone();
+                        choice(words::on_library_change(one), one == now, move |_, cx| {
+                            devices.update(cx, |devices, cx| {
+                                devices.set(
+                                    cx,
+                                    |settings| settings.on_library_change = Some(one),
+                                    |params| params.on_library_change = Some(one),
+                                );
+                            });
+                        })
+                    })
+                    .into();
+                    crate::menu::popup(
+                        "device-on-change".to_owned(),
+                        entries,
+                        event.position(),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .debug_selector(|| "device-on-change".into())
+        });
+        // What a folder is made for sets its format and covers to begin
+        // with, so it is chosen beside them.
+        let made_for = (detail.device.kind == SyncDeviceKind::Folder).then(|| {
+            controls::pop_up(
+                "device-purpose",
+                purpose.map_or("Nothing in particular", words::purpose),
+                if purpose.is_some() { 138. } else { 190. },
+                cx.listener(move |page, event: &ClickEvent, window, cx| {
+                    if !may_change {
+                        return;
+                    }
+                    let entries = PURPOSES
+                        .map(|(one, _)| {
+                            let devices = page.devices.clone();
+                            choice(words::purpose(one), purpose == Some(one), move |_, cx| {
+                                devices.update(cx, |devices, cx| {
+                                    // It brings a format and a cover size,
+                                    // which are then read.
+                                    devices.set(
+                                        cx,
+                                        |settings| settings.folder_purpose = Some(one),
+                                        |params| params.folder_purpose = Some(one),
+                                    );
+                                });
+                            })
+                        })
+                        .into();
+                    crate::menu::popup(
+                        "device-purpose".to_owned(),
+                        entries,
+                        event.position(),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .debug_selector(|| "device-purpose".into())
+        });
         let id3 = (id3v1 || words::makes_mp3(&format)).then(|| {
             controls::toggle(
                 "device-id3v1",
@@ -1118,44 +1009,53 @@ impl DevicesPage {
             )
             .text_size(px(13.))
         });
-        let row = || div().flex().flex_wrap().gap_x(px(22.)).gap_y(px(14.));
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_x(px(22.))
+                .gap_y(px(14.))
+        };
         div()
-            .mt(px(14.))
+            .debug_selector(|| "format-and-storage".into())
+            .mt(px(26.))
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(heading("Format"))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(heading("Format and storage"))
+                    .child(label("Lossy music is always sent as it is")),
+            )
             .child(
                 row()
-                    .child(field("Lossless music", faded(formats, may_change)))
+                    .children(
+                        made_for.map(|made_for| field("Made for", faded(made_for, may_change))),
+                    )
+                    .child(field("Format", faded(formats, may_change)))
                     .child(field(
                         "Above CD quality",
                         faded(hi_res, may_change && as_is),
                     ))
-                    .child(field("Covers", faded(covers, may_change))),
+                    .child(field("Album art", faded(covers, may_change)))
+                    .children(
+                        id3.map(|toggle| div().h(px(30.)).flex().items_center().child(toggle)),
+                    ),
             )
-            .children(id3.map(|toggle| div().flex().child(toggle)))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::dim())
-                    .child("Music that’s already lossy is always sent as it is."),
-            )
-            .child(div().mt(px(8.)).child(heading("On the device")))
             .child(
                 row()
                     .child(field("Keep free", reserve))
-                    .children(limit.map(|limit| field("Use at most", limit)))
-                    .child(field("When it doesn’t all fit", faded(fulls, may_change))),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::dim())
-                    .child(format!(
-                        "Folders: {}",
-                        words::layout(&detail.facts.layout, &detail.facts.music_root)
-                    )),
+                    .children(limit.map(|limit| field("Limit", limit)))
+                    .child(field("When space runs out", faded(fulls, may_change)))
+                    .children(
+                        on_change.map(|control| {
+                            field("When library changes", faded(control, may_change))
+                        }),
+                    ),
             )
     }
 
@@ -1225,18 +1125,19 @@ impl DevicesPage {
                     crate::menu::popup(id.to_owned(), entries, event.position(), window, cx);
                 }),
             )
+            .debug_selector(move || id.into())
             .when(!may_change, |control| control.opacity(theme::DISABLED)),
         )
     }
 
-    /// Reads the sizes in each format, then opens their menu. The server
-    /// makes a plan for each, so they are not read before.
+    /// Opens the menu of formats, each with what it would come to: at once
+    /// where the sizes were read ahead, and otherwise once they are.
     pub(super) fn open_formats(&self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         let devices = self.devices.clone();
         self.devices.update(cx, |model, cx| {
             let now = model.settings().map(|settings| settings.format);
-            model.read_formats(cx, move |offers, cx: &mut AsyncApp| {
+            model.with_formats(cx, move |offers, cx| {
                 let entries: Vec<Option<Entry>> = offered(&offers, now.as_ref())
                     .into_iter()
                     .zip(&offers)
@@ -1258,6 +1159,43 @@ impl DevicesPage {
             });
         });
     }
+}
+
+/// How wide a source's dots are, at its row's end.
+const DOTS: f32 = 28.;
+
+/// What all the sources want together, under them: each album and track
+/// counted once, before anything is cut for room, in line with their sizes.
+fn wanted(plan: &SyncDevicePlan) -> Div {
+    let wanted = &plan.wanted;
+    let row = Row::new("Together")
+        .sub(Some(format!(
+            "{} · {}",
+            plural(wanted.albums, "album"),
+            plural(wanted.tracks, "track")
+        )))
+        .size(words::size(wanted.bytes))
+        .end_width(DOTS);
+    let row = if plan.fits {
+        row
+    } else {
+        row.about_with(
+            div()
+                .truncate()
+                .text_color(theme::need_text())
+                .child(format!(
+                    "{} don’t fit, {}",
+                    plural(plan.cut.albums, "album"),
+                    words::size(plan.cut.bytes)
+                )),
+        )
+    };
+    div()
+        .debug_selector(|| "wanted".into())
+        .mt(px(6.))
+        .border_t_1()
+        .border_color(theme::line())
+        .child(row.draw())
 }
 
 fn set_format(

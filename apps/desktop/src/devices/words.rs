@@ -11,9 +11,9 @@ use ritornel_contract::{
     SyncDeviceAmount, SyncDeviceAttentionLevel, SyncDeviceDelivery, SyncDeviceDetail,
     SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceKind,
     SyncDeviceLossless, SyncDeviceMode, SyncDeviceNotSent, SyncDeviceOnConnect,
-    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDeviceProblemReason, SyncDevicePurpose,
-    SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSpeed,
-    SyncDeviceStepName, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange, SyncDeviceProblemReason,
+    SyncDevicePurpose, SyncDeviceRun, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSpeed,
+    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
@@ -76,27 +76,73 @@ pub(crate) fn day(ms: i64, clock: &Clock) -> String {
 
 // --------------------------------------------------------- a device's state
 
-/// What a device is doing or waiting for, on one line: its mark and words.
-pub(crate) fn state(device: &SyncDevice, clock: &Clock) -> (Mark, String) {
+/// How long a device that was ejected is said to be safe to unplug: long
+/// enough to see it and pull the cable. After that it is only not connected.
+pub(crate) const SAFE_TO_UNPLUG_MS: i64 = 5 * 60 * 1000;
+
+/// What a device is doing or waiting for, in a word or two after its mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    pub(crate) mark: Mark,
+    pub(crate) words: String,
+    /// What the column says in their place, which has no tiles to say how
+    /// much there is to do.
+    column: Option<String>,
+    /// Whether it was ejected a moment ago, and wears the eject mark.
+    pub(crate) ejected: bool,
+}
+
+impl State {
+    fn new(mark: Mark, words: &str) -> Self {
+        Self {
+            mark,
+            words: words.to_owned(),
+            column: None,
+            ejected: false,
+        }
+    }
+
+    /// What the column of devices says.
+    pub(crate) fn column(&self) -> &str {
+        self.column.as_deref().unwrap_or(&self.words)
+    }
+}
+
+/// Until when a device is said to be safe to unplug: it was ejected, and has
+/// not been attached since.
+pub(crate) fn safe_until(device: &SyncDevice) -> Option<i64> {
+    let ejected = device.connection.ejected_at_ms?;
+    (!device.connection.attached).then_some(ejected.saturating_add(SAFE_TO_UNPLUG_MS))
+}
+
+/// What a device is doing, or what is wrong with it or keeps it away:
+/// what is being done, then whether it was just ejected, then what is wrong,
+/// then where it is. `None` for one that is here with nothing wrong, whose
+/// plan says how it stands.
+fn standing(device: &SyncDevice, clock: &Clock) -> Option<State> {
     let here = device.connection.attached;
     let mark = |status| Mark { status, here };
+    let working = |words| Some(State::new(Mark::here(Status::Working), words));
     match device.activity {
-        SyncDeviceActivity::Syncing => {
-            return (Mark::here(Status::Working), "Syncing…".to_owned());
-        }
-        SyncDeviceActivity::Reading => {
-            return (Mark::here(Status::Working), "Reading…".to_owned());
-        }
-        SyncDeviceActivity::Ejecting => {
-            return (Mark::here(Status::Working), "Ejecting…".to_owned());
-        }
+        SyncDeviceActivity::Syncing => return working("Syncing…"),
+        SyncDeviceActivity::Reading => return working("Reading…"),
+        SyncDeviceActivity::Ejecting => return working("Ejecting…"),
         SyncDeviceActivity::Idle => {}
     }
+    if safe_until(device).is_some_and(|until| clock.now < until) {
+        return Some(State {
+            ejected: true,
+            ..State::new(Mark::here(Status::Ok), "Safe to unplug")
+        });
+    }
     if device.setup == SyncDeviceSetup::Ignored {
-        return (mark(Status::Quiet), "Ignored".to_owned());
+        return Some(State::new(mark(Status::Quiet), "Ignored"));
     }
     if let Some(problem) = &device.connection.problem {
-        return (mark(Status::Need), problem_state(problem.reason).to_owned());
+        return Some(State::new(
+            mark(Status::Need),
+            problem_state(problem.reason),
+        ));
     }
     let first = device.attention.reasons.first();
     match device.attention.level {
@@ -104,50 +150,103 @@ pub(crate) fn state(device: &SyncDevice, clock: &Clock) -> (Mark, String) {
             let said = first.map_or("Something went wrong", |one| attention_state(&one.reason));
             // What went wrong is wrong whether or not the device is here,
             // so it keeps its dot.
-            return (Mark::here(Status::Fail), said.to_owned());
+            return Some(State::new(Mark::here(Status::Fail), said));
         }
         SyncDeviceAttentionLevel::NeedsYou => {
             let said = first.map_or("Needs you", |one| attention_state(&one.reason));
-            return (mark(Status::Need), said.to_owned());
+            return Some(State::new(mark(Status::Need), said));
         }
         SyncDeviceAttentionLevel::None => {}
     }
     if device.setup == SyncDeviceSetup::New {
-        return (mark(Status::Quiet), "Not set up".to_owned());
+        return Some(State::new(mark(Status::Quiet), "Not set up"));
     }
-    if !here {
-        return match device.connect_by_ms {
-            Some(by) if by > clock.now => {
-                (mark(Status::Need), format!("Connect by {}", day(by, clock)))
-            }
-            _ => (mark(Status::Quiet), "Not connected".to_owned()),
-        };
+    if here {
+        return None;
     }
-    let said = match device.to_copy_bytes {
-        // There may be something to remove, which the list does not say.
-        Some(0) => "Nothing to copy".to_owned(),
-        Some(bytes) => format!("{} to sync", size(bytes)),
-        None => "Connected".to_owned(),
-    };
-    (mark(Status::Ok), said)
+    Some(match device.connect_by_ms {
+        Some(by) if by > clock.now => State::new(
+            mark(Status::Need),
+            &format!("Connect by {}", day(by, clock)),
+        ),
+        _ => State::new(mark(Status::Quiet), "Not connected"),
+    })
 }
 
-/// The same of a device that has been read, whose plan says all it would do.
-pub(crate) fn state_read(detail: &SyncDeviceDetail, clock: &Clock) -> (Mark, String) {
-    let (mark, said) = state(&detail.device, clock);
-    if mark != Mark::here(Status::Ok) || detail.device.to_copy_bytes != Some(0) {
-        return (mark, said);
+/// A device's state as the column of devices says it, of one known only by
+/// the list. Green is for what is done and amber for what waits, so one
+/// with something to copy is amber, and one whose plan is not known is
+/// neither.
+pub(crate) fn state(device: &SyncDevice, clock: &Clock) -> State {
+    standing(device, clock).unwrap_or_else(|| match device.to_copy_bytes {
+        // There may be something to remove, which the list does not say.
+        Some(0) => State::new(Mark::here(Status::Quiet), "Nothing to copy"),
+        Some(bytes) => State::new(
+            Mark::here(Status::Need),
+            &format!("{} to sync", size(bytes)),
+        ),
+        None => State::new(Mark::here(Status::Quiet), "Connected"),
+    })
+}
+
+/// The same of a device that has been read, as the pill beside its name says
+/// it: a word for how it stands, since the tiles say how much there is to
+/// do. The column has no tiles, and says how much.
+pub(crate) fn state_read(detail: &SyncDeviceDetail, clock: &Clock) -> State {
+    if let Some(said) = standing(&detail.device, clock) {
+        if detail.device.activity == SyncDeviceActivity::Syncing {
+            return State {
+                column: Some(said.words),
+                ..State::new(said.mark, "Syncing")
+            };
+        }
+        return said;
     }
-    let removes = detail
-        .plan
-        .as_ref()
-        .map_or(0, |plan| plan.counts.remove.tracks);
-    let said = if removes > 0 {
-        format!("{} to remove", plural(removes, "track"))
-    } else {
-        "Up to date".to_owned()
+    let Some(plan) = &detail.plan else {
+        return state(&detail.device, clock);
     };
-    (mark, said)
+    if super::changes::all(&plan.counts) == 0 {
+        return State::new(Mark::here(Status::Ok), "Up to date");
+    }
+    let removes = plan.counts.remove.tracks;
+    let column = if plan.figures.to_copy_bytes > 0 {
+        Some(format!("{} to sync", size(plan.figures.to_copy_bytes)))
+    } else if removes > 0 {
+        Some(format!("{} to remove", plural(removes, "track")))
+    } else {
+        None
+    };
+    State {
+        column,
+        ..State::new(Mark::here(Status::Need), "Changes pending")
+    }
+}
+
+/// Where a device that is not here went, beside its state: when it was
+/// ejected, or since when it has been away.
+pub(crate) fn away(device: &SyncDevice, state: &State, clock: &Clock) -> Option<String> {
+    let connection = &device.connection;
+    if connection.attached {
+        return None;
+    }
+    if let Some(ejected) = connection.ejected_at_ms {
+        return Some(format!("Ejected {}", when(ejected, clock)));
+    }
+    let since = connection.since_ms.map(|since| when(since, clock));
+    match (state.words == "Not connected", since) {
+        (true, since) => since.map(|since| format!("since {since}")),
+        (false, Some(since)) => Some(format!("Not connected since {since}")),
+        (false, None) => Some("Not connected".to_owned()),
+    }
+}
+
+/// How a device that is syncing is said in the column: how far it has come,
+/// once it is known how much there is to write.
+pub(crate) fn syncing(percent: Option<u64>) -> String {
+    match percent {
+        Some(percent) => format!("Syncing · {percent}%"),
+        None => "Syncing…".to_owned(),
+    }
 }
 
 /// A problem of the connection, on a device's tab.
@@ -199,7 +298,7 @@ pub(crate) fn problem(
 /// An attention reason, on a device's tab.
 fn attention_state(reason: &str) -> &'static str {
     match reason {
-        "does_not_fit" => "Doesn’t all fit",
+        "does_not_fit" => "Not enough space",
         "conflict" => "Files need a choice",
         "many_changes" => "A lot would change",
         "record_behind" => "Synced elsewhere since",
@@ -225,7 +324,7 @@ pub(crate) fn attention(reason: &str, level: SyncDeviceAttentionLevel) -> (Strin
     let (what, then) = match reason {
         "does_not_fit" => (
             "What’s chosen doesn’t all fit.",
-            "Sync what fits, in order, or choose less or a smaller format under Music.",
+            "Sync what fits, in order, or choose less or a smaller format under Rules.",
         ),
         "conflict" => (
             "Some files need a choice.",
@@ -261,7 +360,7 @@ pub(crate) fn attention(reason: &str, level: SyncDeviceAttentionLevel) -> (Strin
         ),
         "log_too_long" => (
             "Its play log is too long to read.",
-            "A sync would lose the plays in it, so none can start. Move the log off the device and connect it again, or turn off Read plays under Plays.",
+            "A sync would lose the plays in it, so none can start. Move the log off the device and connect it again, or turn off Import plays under History.",
         ),
         "replay_gain_unread" => (
             "The library’s volume levels are still being read.",
@@ -273,7 +372,7 @@ pub(crate) fn attention(reason: &str, level: SyncDeviceAttentionLevel) -> (Strin
         ),
         "sync_failed_in_part" => (
             "Some files weren’t synced.",
-            "Everything else is done. Failed, under Sync, says why for each.",
+            "Everything else is done. Failed, under Changes, says why for each.",
         ),
         "sync_cut_off" => (
             "The last sync was cut off.",
@@ -285,7 +384,7 @@ pub(crate) fn attention(reason: &str, level: SyncDeviceAttentionLevel) -> (Strin
         ),
         "bad_source" => (
             "One of its rules can’t be read by this version.",
-            "Remove or change it under Music. Nothing is synced until then.",
+            "Remove or change it under Rules. Nothing is synced until then.",
         ),
         "logging_off" => (
             "Plays on it are being lost.",
@@ -396,97 +495,70 @@ fn mode(mode: SyncDeviceMode) -> &'static str {
     }
 }
 
-/// The line of facts under a device's name.
-pub(crate) fn facts(detail: &SyncDeviceDetail, host: Option<&str>) -> String {
+/// What is known of a device, behind its name: each fact that is known,
+/// under what it is a fact of. Where a folder is has a line of its own.
+pub(crate) fn about(detail: &SyncDeviceDetail, host: Option<&str>) -> Vec<(&'static str, String)> {
     let facts = &detail.facts;
-    let mut parts: Vec<String> = Vec::new();
-    let mut add = |part: Option<String>| parts.extend(part.filter(|part| !part.is_empty()));
-    match detail.device.kind {
-        SyncDeviceKind::Player => {
-            add(facts.model.clone());
-            add(facts.firmware.clone());
-        }
-        // Where it is has a line of its own, however long.
-        SyncDeviceKind::Folder => {}
+    let connection = &detail.device.connection;
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    let mut add = |what, fact: Option<String>| {
+        rows.extend(
+            fact.filter(|fact| !fact.is_empty())
+                .map(|fact| (what, fact)),
+        );
+    };
+    if detail.device.kind == SyncDeviceKind::Player {
+        add("Player", facts.model.clone());
+        add("Firmware", facts.firmware.clone());
     }
-    add(facts.filesystem.clone());
-    add(facts.capacity_bytes.map(size));
-    if facts.tracks > 0 {
-        add(Some(plural(facts.albums, "album")));
-        add(Some(plural(facts.tracks, "track")));
-    }
-    add(detail
-        .device
-        .connection
-        .mode
-        .map(|one| mode(one).to_owned()));
-    add(host.map(|host| format!("on {host}")));
-    parts.join(" · ")
+    add("Folder", facts.path.clone());
+    add("File system", facts.filesystem.clone());
+    add("Capacity", facts.capacity_bytes.map(size));
+    add("Layout", Some(layout(&facts.layout, &facts.music_root)));
+    let how: Vec<&str> = connection
+        .speed
+        .map(speed)
+        .into_iter()
+        .chain(connection.mode.map(mode))
+        .collect();
+    add("Connection", Some(how.join(" · ")));
+    add("Connected to", host.map(str::to_owned));
+    rows
 }
 
-/// When a device last synced, for the line beside its state.
-pub(crate) fn synced(device: &SyncDevice, clock: &Clock) -> Option<String> {
-    let last = device.last_sync?;
-    Some(match last.outcome {
-        SyncDeviceOutcome::Complete | SyncDeviceOutcome::FailedInPart => {
-            format!("synced {}", when(last.at, clock))
-        }
-        _ => format!("last tried {}", when(last.at, clock)),
-    })
-}
-
-/// How the last run ended and what it did, for the Sync view.
-pub(crate) fn last_run(detail: &SyncDeviceDetail, failed: Option<u64>, clock: &Clock) -> String {
+/// How a device's last run ended, under its name: when, and how far it came
+/// where that was not all the way. What it did when it did everything is
+/// the Changes tile's to say.
+pub(crate) fn last_run(detail: &SyncDeviceDetail, clock: &Clock) -> String {
     let Some(last) = detail.device.last_sync else {
-        return "Not synced yet.".to_owned();
+        return "Not synced yet".to_owned();
     };
     let at = when(last.at, clock);
-    // One under way says how it goes on its own.
-    let run = detail
-        .run
-        .as_ref()
-        .filter(|run| run.state == SyncDeviceRunState::Ended);
-    let done = run.map(|run| {
-        format!(
-            "{} of {} done, {} copied",
-            thousands(run.actions_done),
-            thousands(run.actions_total),
-            size(run.bytes_done)
-        )
+    let done = (last.actions_total > 0).then(|| {
+        let mut done = format!(
+            "{} of {} done",
+            thousands(last.actions_done),
+            thousands(last.actions_total)
+        );
+        if last.actions_failed > 0 {
+            done.push_str(&format!(", {} failed", thousands(last.actions_failed)));
+        }
+        done
     });
-    match last.outcome {
-        SyncDeviceOutcome::Complete => match run {
-            Some(run) if run.actions_total > 0 => format!(
-                "Last synced {at} · {} done, {} copied",
-                thousands(run.actions_done),
-                size(run.bytes_done)
-            ),
-            _ => format!("Last synced {at} · nothing to do"),
-        },
-        SyncDeviceOutcome::FailedInPart => {
-            let failed = match failed {
-                Some(count) if count > 0 => format!("{} failed", thousands(count)),
-                _ => "some failed".to_owned(),
-            };
-            match done {
-                Some(done) => format!("Last synced {at} · {done} · {failed}"),
-                None => format!("Last synced {at} · {failed}"),
-            }
-        }
+    let how = match last.outcome {
+        SyncDeviceOutcome::Complete => return format!("Last synced {at}"),
+        SyncDeviceOutcome::FailedInPart => "Last synced",
+        // Nothing was written, and nothing went wrong.
         SyncDeviceOutcome::Failed if plan_had_changed(detail) => {
-            format!("Last tried {at} · the plan had changed, so nothing was written")
+            return format!("Last tried {at}");
         }
-        outcome => {
-            let how = match outcome {
-                SyncDeviceOutcome::CutOff => "Cut off",
-                SyncDeviceOutcome::Stopped => "Stopped",
-                _ => "Failed",
-            };
-            match done {
-                Some(done) => format!("{how} {at} · {done}"),
-                None => format!("{how} {at}"),
-            }
-        }
+        SyncDeviceOutcome::CutOff => "Cut off",
+        SyncDeviceOutcome::Stopped => "Stopped",
+        SyncDeviceOutcome::Failed => "Failed",
+    };
+    match done {
+        Some(done) => format!("{how} {at} · {done}"),
+        None => format!("{how} {at}"),
     }
 }
 
@@ -510,24 +582,40 @@ pub(crate) fn plan_had_changed(detail: &SyncDeviceDetail) -> bool {
             .any(|one| one.reason == "sync_failed")
 }
 
-/// What a step of a run is.
-pub(crate) fn step(step: SyncDeviceStepName) -> &'static str {
+/// The step a run is at.
+pub(crate) fn step(run: &SyncDeviceRun) -> Option<SyncDeviceStepName> {
+    let running = |state| run.steps.iter().find(move |step| step.state == state);
+    running(SyncDeviceStepState::Running)
+        // Between two steps, it is about to begin the next.
+        .or_else(|| running(SyncDeviceStepState::ToCome))
+        .map(|step| step.step)
+}
+
+/// What a run is doing at a step other than its copy, which names its track.
+pub(crate) fn step_words(step: Option<SyncDeviceStepName>, stopping: bool) -> &'static str {
+    if stopping {
+        return "Stopping";
+    }
     match step {
-        SyncDeviceStepName::Read => "Read it and save its plays",
-        SyncDeviceStepName::Plan => "Check the plan",
-        SyncDeviceStepName::Adopt => "Set it up",
-        SyncDeviceStepName::Copy => "Copy",
-        SyncDeviceStepName::Finish => "Finish",
+        Some(SyncDeviceStepName::Read) => "Reading the device and saving its plays",
+        Some(SyncDeviceStepName::Plan) => "Checking the plan",
+        Some(SyncDeviceStepName::Adopt) => "Setting it up",
+        Some(SyncDeviceStepName::Copy) => "Copying",
+        Some(SyncDeviceStepName::Finish) | None => "Finishing",
     }
 }
 
-/// How far a run has come.
+/// How far a run's copy has come: its actions, its bytes, and how fast it
+/// goes and how long is left once those are known.
 pub(crate) fn progress(run: &SyncDeviceRun) -> String {
-    let mut parts = vec![format!(
-        "{} of {}",
-        size(run.bytes_done),
-        size(run.bytes_total)
-    )];
+    let mut parts = vec![
+        format!(
+            "{} of {}",
+            thousands(run.actions_done),
+            thousands(run.actions_total)
+        ),
+        format!("{} of {}", size(run.bytes_done), size(run.bytes_total)),
+    ];
     if let Some(rate) = run.rate_bytes_per_sec {
         parts.push(format!("{}/s", size(rate)));
     }
@@ -541,8 +629,8 @@ pub(crate) fn progress(run: &SyncDeviceRun) -> String {
 
 pub(crate) fn on_connect(choice: SyncDeviceOnConnect) -> &'static str {
     match choice {
-        SyncDeviceOnConnect::Nothing => "Do nothing",
-        SyncDeviceOnConnect::Ask => "Ask",
+        SyncDeviceOnConnect::Nothing => "Do Nothing",
+        SyncDeviceOnConnect::Ask => "Ask to Sync",
         SyncDeviceOnConnect::Sync => "Sync",
     }
 }
@@ -782,6 +870,32 @@ pub(crate) fn reason(reason: SyncDeviceActionReason) -> Option<&'static str> {
     }
 }
 
+/// What is still to be done to a row of the music on a device, where its
+/// pill does not say it all: how many of an album's tracks are to come or
+/// go, or why. `tracks` is how many of the row's are on the device.
+pub(crate) fn pending(pending: &SyncDevicePendingChange, tracks: u64) -> Option<String> {
+    let some = thousands(pending.tracks);
+    match pending.kind {
+        // What is to be added to an album is not on it yet.
+        Some(SyncDeviceActionKind::Add) => Some(format!("{some} to add")),
+        Some(SyncDeviceActionKind::Remove) if pending.tracks < tracks => {
+            Some(format!("{some} to remove"))
+        }
+        Some(SyncDeviceActionKind::Replace) if pending.tracks < tracks => {
+            let retag = matches!(
+                pending.reason,
+                Some(SyncDeviceActionReason::Tags | SyncDeviceActionReason::Cover)
+            );
+            Some(format!(
+                "{some} to {}",
+                if retag { "retag" } else { "replace" }
+            ))
+        }
+        None => Some(format!("{} to change", plural(pending.tracks, "track"))),
+        Some(_) => pending.reason.and_then(reason).map(str::to_owned),
+    }
+}
+
 /// Where an action of a run is.
 pub(crate) fn action_state(state: SyncDeviceActionState) -> &'static str {
     match state {
@@ -925,7 +1039,7 @@ pub(crate) fn refused(word: &str) -> Option<&'static str> {
             "It wasn’t ejected. It may have been connected again since. Press Eject again."
         }
         "log_too_long" => {
-            "Its play log is too long to read. Move it off the device, or turn off Read plays."
+            "Its play log is too long to read. Move it off the device, or turn off Import plays."
         }
         "signature" => "The file changed since it was shown.",
         "replay_gain_unread" => "The library’s volume levels are still being read.",

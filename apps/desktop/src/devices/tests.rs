@@ -21,15 +21,16 @@ use ritornel_contract::{
     SyncDeviceActionState, SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionLevel,
     SyncDeviceAttentionReason, SyncDeviceChange, SyncDeviceChoice, SyncDeviceDelivery,
     SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceHiRes,
-    SyncDeviceKind, SyncDeviceLossless, SyncDeviceLossy, SyncDeviceNotSent, SyncDeviceOutcome,
-    SyncDeviceProblem, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow,
-    SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceTrackRow,
-    SyncDeviceUnit, SyncDeviceWhenFull, SyncDevicesEvent,
+    SyncDeviceKind, SyncDeviceLossless, SyncDeviceLossy, SyncDeviceMusicTrackRow,
+    SyncDeviceNotSent, SyncDeviceProblem, SyncDeviceProblemReason, SyncDevicePurpose,
+    SyncDeviceRole, SyncDeviceRow, SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup,
+    SyncDeviceSourceSpec, SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, SyncDevicesEvent,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::model::{Doing, MainButton, Primary, Shown, View, Whose, badge, in_order, may_eject};
+use super::tiles::{self, Tile};
 use super::{Devices, DevicesPage, words};
 use crate::link::Link;
 use crate::marks::Mark;
@@ -86,7 +87,7 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
         "activity": "idle",
         "attention": { "level": "none", "reasons": [] },
         "toCopyBytes": 2_600_000_000_u64,
-        "lastSync": { "at": NOW - DAY, "outcome": "complete" },
+        "lastSync": last_sync(NOW - DAY, "complete", 46, 46),
         "deviceRevision": 1,
         "facts": {
             "model": "Invented Player", "firmware": "Rockbox 4.0", "filesystem": "FAT32",
@@ -118,6 +119,7 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
         "plan": {
             "planRevision": 7, "basis": "live",
             "figures": figures(2_600_000_000), "figuresSkippingRetags": figures(2_000_000_000),
+            "wanted": { "albums": 2_118, "tracks": 24_014, "bytes": 310_600_000_000_u64 },
             "fits": true, "cut": { "albums": 0, "tracks": 0, "bytes": 0 },
             "counts": {
                 "add": count(14, 2_000_000_000),
@@ -135,27 +137,58 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
     }))
 }
 
+/// How many of a run's actions failed, in these fixtures: what one that
+/// failed in part left undone.
+fn failed_of(outcome: &str, done: u64, total: u64) -> u64 {
+    if outcome == "failed_in_part" {
+        total - done
+    } else {
+        0
+    }
+}
+
+/// A device's last run as the list has it, with its five counters.
+fn last_sync(at: i64, outcome: &str, done: u64, total: u64) -> Value {
+    json!({
+        "at": at, "outcome": outcome,
+        "actionsDone": done, "actionsTotal": total,
+        "actionsFailed": failed_of(outcome, done, total),
+        "bytesDone": 1_000_000_000_u64, "bytesTotal": 1_000_000_000_u64,
+    })
+}
+
 fn ended(run: u8, outcome: &str, done: u64, total: u64) -> Value {
     json!({
         "runId": id(run), "jobId": id(run + 100), "state": "ended",
         "steps": [], "outcome": outcome,
         "actionsDone": done, "actionsTotal": total,
+        "actionsFailed": failed_of(outcome, done, total),
         "bytesDone": 1_000_000_000_u64, "bytesTotal": 1_000_000_000_u64, "working": [],
     })
 }
 
+/// A device whose last run ended so, as both its list and its run say it.
+fn ended_as(device: &mut SyncDeviceDetail, run: u8, outcome: &str, done: u64, total: u64) {
+    device.device.last_sync = Some(read!(last_sync(NOW, outcome, done, total)));
+    device.run = Some(read!(ended(run, outcome, done, total)));
+}
+
 fn running(run: u8, copying: bool) -> SyncDeviceRun {
     let copy = if copying { "running" } else { "to_come" };
-    let read_state = if copying { "done" } else { "running" };
+    let before = if copying { "done" } else { "running" };
+    // The track being written, while it copies.
+    let mut working = track(9, SyncDeviceActionKind::Add);
+    working.state = SyncDeviceActionState::Copying;
+    let working: Vec<SyncDeviceTrackRow> = copying.then_some(working).into_iter().collect();
     read!(json!({
         "runId": id(run), "jobId": id(run + 100), "state": "running",
         "steps": [
-            { "step": "read", "state": read_state }, { "step": "plan", "state": "to_come" },
+            { "step": "read", "state": before }, { "step": "plan", "state": before },
             { "step": "copy", "state": copy }, { "step": "finish", "state": "to_come" },
         ],
-        "actionsDone": 3, "actionsTotal": 47,
+        "actionsDone": 3, "actionsTotal": 47, "actionsFailed": 0,
         "bytesDone": 500_000_000_u64, "bytesTotal": 2_600_000_000_u64,
-        "rateBytesPerSec": 5_000_000, "etaMs": 420_000, "working": [],
+        "rateBytesPerSec": 5_000_000, "etaMs": 420_000, "working": working,
     }))
 }
 
@@ -220,6 +253,15 @@ fn conflict(n: u8) -> SyncDeviceTrackRow {
     row
 }
 
+/// A track of an invented album that is on a device.
+fn on_it(n: u8) -> SyncDeviceMusicTrackRow {
+    read!(json!({
+        "appearanceId": id(n), "title": format!("Invented Song {n}"),
+        "artist": "Invented Artist", "album": "Invented Album", "trackNumber": n,
+        "bytes": 30_000_000, "writtenAtMs": NOW - DAY,
+    }))
+}
+
 fn failed(n: u8, code: &str) -> SyncDeviceTrackRow {
     let mut row = track(n, SyncDeviceActionKind::Add);
     row.state = SyncDeviceActionState::Failed;
@@ -244,6 +286,9 @@ struct There {
     /// A plan's rows, and the last run's.
     rows: Vec<SyncDeviceTrackRow>,
     run_rows: Vec<SyncDeviceTrackRow>,
+    /// The music on a device, and what is still to be done to its album.
+    music: Vec<SyncDeviceMusicTrackRow>,
+    pending: Option<Value>,
     plays: Vec<Value>,
     unmanaged: Vec<Value>,
     formats: Vec<SyncDeviceFormatOffer>,
@@ -423,10 +468,12 @@ impl Fake {
                     None => &there.run_rows,
                 };
                 let group = params["groupBy"] != "track" && params["parentId"].is_null();
+                let left_out = params["excludeDone"] == json!(true);
                 let rows: Vec<&SyncDeviceTrackRow> = rows
                     .iter()
                     .filter(|row| params["kind"].is_null() || json!(row.kind) == params["kind"])
                     .filter(|row| params["state"].is_null() || json!(row.state) == params["state"])
+                    .filter(|row| !left_out || row.state != SyncDeviceActionState::Done)
                     .collect();
                 if group && !rows.is_empty() {
                     let bytes: u64 = rows.iter().map(|row| row.bytes).sum();
@@ -445,6 +492,35 @@ impl Fake {
                         .collect();
                     page(rows, "rows")
                 }
+            }
+            "devices.music" => {
+                let device = device.ok_or_else(none)?;
+                let group = params["groupBy"] != "track" && params["parentId"].is_null();
+                let rows = if group && !there.music.is_empty() {
+                    let bytes: u64 = there.music.iter().map(|row| row.bytes).sum();
+                    let mut row = json!({
+                        "row": "group", "groupId": "album:one", "title": "Invented Album",
+                        "artist": "Invented Artist", "tracks": there.music.len(),
+                        "albumTracks": 12, "bytes": bytes,
+                    });
+                    if let Some(pending) = &there.pending {
+                        row["pending"] = pending.clone();
+                    }
+                    vec![row]
+                } else {
+                    there
+                        .music
+                        .iter()
+                        .map(|track| {
+                            let mut row = json!(track);
+                            row["row"] = json!("track");
+                            row
+                        })
+                        .collect()
+                };
+                let mut page = page(rows, "rows");
+                page["deviceRevision"] = json!(device.device.device_revision);
+                page
             }
             "devices.set" | "devices.resolve" => {
                 with(json!({ "device": device.ok_or_else(none)?.device }))
@@ -688,6 +764,43 @@ impl Open<'_> {
         self.settle();
     }
 
+    /// Opens the card of what the device's state asks for.
+    fn open_state(&mut self) {
+        self.click("device-state");
+        assert!(self.drawn("state-card"), "the state's card is open");
+    }
+
+    /// Clicks a button of that card.
+    fn click_in_state(&mut self, selector: &'static str) {
+        self.open_state();
+        self.click(selector);
+    }
+
+    /// Whether the state's card says `selector`, looked at and put away.
+    fn state_says(&mut self, selector: &'static str) -> bool {
+        if self.cx.debug_bounds("device-state").is_none() {
+            return false;
+        }
+        self.click("device-state");
+        let says = self.drawn(selector);
+        if self.drawn("state-card") {
+            self.click("device-state");
+        }
+        says
+    }
+
+    fn view(&self) -> Option<View> {
+        self.look(|devices| devices.open.as_ref().map(super::model::Open::view))
+    }
+
+    /// What a selector's element says, where it is drawn: the height it is
+    /// at and how tall it is.
+    fn place(&mut self, selector: &'static str) -> Option<(gpui::Pixels, gpui::Pixels)> {
+        self.cx
+            .debug_bounds(selector)
+            .map(|bounds| (bounds.top(), bounds.size.height))
+    }
+
     /// The last thing the window said.
     fn said(&self) -> Option<String> {
         self.said.borrow().last().cloned()
@@ -798,10 +911,10 @@ fn a_device_that_cannot_be_read_shows_no_figures_of_its_own(cx: &mut TestAppCont
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
     assert!(open.drawn("notice"));
-    assert!(!open.drawn("figure-copy") && !open.drawn("device-main"));
+    assert!(!open.drawn("tile-Changes") && !open.drawn("device-main"));
     open.fake.refuse("devices.get", None);
     open.click("try-again");
-    assert!(open.drawn("figure-copy") && !open.drawn("notice"));
+    assert!(open.drawn("tile-Changes") && !open.drawn("notice"));
 }
 
 #[gpui::test]
@@ -810,10 +923,10 @@ fn actions_that_cannot_be_listed_are_said_not_to_be_none(cx: &mut TestAppContext
     fake.refuse("devices.actions", Some(refusal(ErrorCode::Internal, "")));
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    assert!(open.drawn("notice") && !open.drawn("nothing-to-do"));
+    assert!(open.drawn("notice") && !open.drawn("no-changes"));
     open.fake.refuse("devices.actions", None);
     open.click("try-again");
-    assert!(!open.drawn("notice") && open.drawn("nothing-to-do"));
+    assert!(!open.drawn("notice") && open.drawn("no-changes"));
 }
 
 #[gpui::test]
@@ -832,25 +945,19 @@ fn with_one_device_there_is_no_column_and_with_none_the_page_says_what_to_do(
 }
 
 #[gpui::test]
-fn a_new_device_opens_on_music_and_is_set_up_by_its_first_sync(cx: &mut TestAppContext) {
+fn a_new_device_opens_on_its_rules_and_is_set_up_by_its_first_sync(cx: &mut TestAppContext) {
     let fake = Fake::with(vec![new(player(1, "New"))]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    assert_eq!(
-        open.look(|devices| devices.open.as_ref().map(super::model::Open::view)),
-        Some(View::Music)
-    );
+    assert_eq!(open.view(), Some(View::Rules));
     open.click("device-main");
     let asked = open.fake.last("devices.sync");
     assert_eq!(asked["adopt"], json!(true));
     assert_eq!(asked["planRevision"], json!(7));
     assert_eq!(asked["acceptCut"], json!(false));
     assert_eq!(asked["skipRetags"], json!(false));
-    // What goes on is then on the Sync view.
-    assert_eq!(
-        open.look(|devices| devices.open.as_ref().map(super::model::Open::view)),
-        Some(View::Sync)
-    );
+    // What goes on is then under Changes.
+    assert_eq!(open.view(), Some(View::Changes));
 }
 
 #[gpui::test]
@@ -922,8 +1029,7 @@ fn a_plan_that_went_stale_is_read_again_and_synced_when_the_person_says(cx: &mut
 #[gpui::test]
 fn a_run_that_ended_as_the_plan_had_changed_is_not_said_to_have_failed(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
-    device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "failed" })));
-    device.run = Some(read!(ended(4, "failed", 0, 0)));
+    ended_as(&mut device, 4, "failed", 0, 0);
     let fake = Fake::with(vec![device]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
@@ -938,7 +1044,7 @@ fn a_run_that_ended_as_the_plan_had_changed_is_not_said_to_have_failed(cx: &mut 
     });
     open.heard(1, &[SyncDeviceChange::State], None);
     open.settle();
-    assert!(!open.drawn("plan-changed") && open.drawn("attention-sync_failed"));
+    assert!(!open.drawn("plan-changed") && open.state_says("attention-sync_failed"));
 }
 
 #[gpui::test]
@@ -973,14 +1079,23 @@ fn rows_of_a_plan_that_moved_are_read_of_the_new_one_without_a_failure(cx: &mut 
 }
 
 #[gpui::test]
-fn a_run_shows_its_steps_stops_and_takes_the_rows_once_it_has_settled_on_them(
+fn a_run_takes_the_bar_s_place_stops_and_lists_what_is_left_once_it_has_settled_on_its_rows(
     cx: &mut TestAppContext,
 ) {
     let fake = Fake::with(vec![player(1, "Player")]);
     fake.there().rows = vec![track(1, SyncDeviceActionKind::Add)];
-    fake.there().run_rows = vec![track(2, SyncDeviceActionKind::Add)];
+    let mut done = track(3, SyncDeviceActionKind::Add);
+    done.state = SyncDeviceActionState::Done;
+    fake.there().run_rows = vec![track(2, SyncDeviceActionKind::Add), done];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
+    assert!(open.drawn("room") && !open.drawn("run-progress"));
+    // Where everything under the bar is before a run.
+    let before = ["room-words", "tile-Changes", "device-body"].map(|one| open.place(one));
+    assert_eq!(
+        open.fake.last("devices.actions")["excludeDone"],
+        json!(false)
+    );
     let begin = |open: &mut Open, copying| {
         open.fake.change(1, |device| {
             device.run = Some(running(4, copying));
@@ -994,7 +1109,7 @@ fn a_run_shows_its_steps_stops_and_takes_the_rows_once_it_has_settled_on_them(
     };
     begin(&mut open, false);
     open.settle();
-    assert!(open.drawn("run-progress"));
+    assert!(open.drawn("run-progress") && !open.drawn("room"));
     let whose = |open: &Open| {
         open.look(|devices| {
             devices
@@ -1005,9 +1120,20 @@ fn a_run_shows_its_steps_stops_and_takes_the_rows_once_it_has_settled_on_them(
         })
     };
     assert_eq!(whose(&open), Some(Whose::Plan(7)), "the plan's until then");
+    // Before the copy there is no measure, and the step is what is said.
+    assert!(open.drawn("run-now"));
     begin(&mut open, true);
     open.settle();
     assert_eq!(whose(&open), Some(Whose::Run(id(4))));
+    // What the run has done is left out of what is listed, and counted out.
+    let asked = open.fake.last("devices.actions");
+    assert_eq!(asked["excludeDone"], json!(true));
+    let total = open.look(|devices| Some(devices.open.as_ref()?.rows.as_ref()?.total));
+    assert_eq!(total, Some(1));
+    assert!(open.drawn("changes-count") && !open.drawn("filter-Add"));
+    // Nothing under the bar has moved, at either step.
+    let during = ["room-words", "tile-Changes", "device-body"].map(|one| open.place(one));
+    assert_eq!(before, during);
 
     open.click("device-main");
     assert_eq!(open.fake.last("jobs.cancel")["jobId"], json!(id(104)));
@@ -1036,8 +1162,7 @@ fn a_runs_progress_is_taken_from_its_event_without_a_read(cx: &mut TestAppContex
 #[gpui::test]
 fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
-    device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "failed_in_part" })));
-    device.run = Some(read!(ended(4, "failed_in_part", 45, 47)));
+    ended_as(&mut device, 4, "failed_in_part", 45, 47);
     asks(
         &mut device,
         SyncDeviceAttentionLevel::Failed,
@@ -1053,11 +1178,11 @@ fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut Test
     let mut open = open(fake, net, cx);
     let left = open.look(|devices| devices.open.as_ref().and_then(|open| open.left));
     assert_eq!(left.map(|left| (left.failed, left.in_doubt)), Some((2, 0)));
-    assert!(open.drawn("attention-sync_failed_in_part"));
+    assert!(open.state_says("attention-sync_failed_in_part"));
     assert!(open.drawn("filter-Failed") && !open.drawn("filter-To be checked"));
 
-    open.click("way-out-sync_failed_in_part");
-    assert!(open.drawn("row-error"));
+    open.click_in_state("way-out-sync_failed_in_part");
+    assert!(open.drawn("row-error") && !open.drawn("state-card"));
     let rows = open.look(|devices| {
         let open = devices.open.as_ref()?;
         let rows = open.rows.as_ref()?;
@@ -1079,8 +1204,7 @@ fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut Test
 
     // A run that does everything leaves nothing to look through.
     open.fake.change(1, |device| {
-        device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "complete" })));
-        device.run = Some(read!(ended(5, "complete", 2, 2)));
+        ended_as(device, 5, "complete", 2, 2);
         asks(device, SyncDeviceAttentionLevel::None, &[]);
     });
     open.heard(1, &[SyncDeviceChange::State], None);
@@ -1093,40 +1217,79 @@ fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut Test
 }
 
 #[gpui::test]
-fn formats_are_read_only_as_their_menu_opens(cx: &mut TestAppContext) {
+fn formats_are_read_ahead_of_their_menu_once_for_each_plan(cx: &mut TestAppContext) {
     let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().formats = vec![offer(V0, true)];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.act(|devices, cx| devices.show(View::Music, cx));
-    open.heard(1, &[SyncDeviceChange::Settings], None);
-    open.settle();
-    assert_eq!(open.fake.asked("devices.formats").len(), 0);
-    open.fake.hold("devices.formats", true);
-    open.click("device-format");
-    assert!(open.look(|devices| {
-        devices
-            .open
-            .as_ref()
-            .is_some_and(super::model::Open::formats_reading)
-    }));
-    // A second click, while they are read, asks for nothing more.
-    open.click("device-format");
-    open.fake.hold("devices.formats", false);
+    let known = |open: &Open| {
+        open.look(|devices| {
+            let open = devices.open.as_ref()?;
+            open.formats().map(<[_]>::len)
+        })
+    };
+    // As the device is opened, with nothing asked of the person.
+    assert_eq!(open.fake.asked("devices.formats").len(), 1);
+    assert_eq!(known(&open), Some(1));
+    // Another read of the same plan asks for nothing more.
+    open.heard(1, &[SyncDeviceChange::State], None);
     open.settle();
     assert_eq!(open.fake.asked("devices.formats").len(), 1);
-    assert!(!open.look(|devices| {
-        devices
-            .open
-            .as_ref()
-            .is_some_and(super::model::Open::formats_reading)
-    }));
 
-    // They are read afresh each time, and one that fails says so.
+    // Their menu opens with what was read, and asks for nothing.
+    let opened = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&opened);
+    open.act(|devices, cx| {
+        devices.with_formats(cx, move |offers, _| count.set(count.get() + offers.len()));
+    });
+    assert_eq!(opened.get(), 1);
+    assert_eq!(open.fake.asked("devices.formats").len(), 1);
+
+    // A plan that moves, as its rules, settings or room do, has its own.
+    open.fake.change(1, |device| {
+        if let Some(plan) = &mut device.plan {
+            plan.plan_revision = 8;
+        }
+    });
+    open.fake.hold("devices.formats", true);
+    open.heard(
+        1,
+        &[SyncDeviceChange::Settings, SyncDeviceChange::Plan],
+        None,
+    );
+    open.until(|fake| fake.asked("devices.formats").len() == 2);
+    // Until they are read, the last plan's are not this one's.
+    assert_eq!(known(&open), None);
+    open.fake.hold("devices.formats", false);
+    open.settle();
+    assert_eq!(known(&open), Some(1));
+
+    // One that fails ahead of the menu says nothing, and is asked for again
+    // and said once the menu is.
     open.fake
         .refuse("devices.formats", Some(refusal(ErrorCode::Internal, "")));
+    open.fake.change(1, |device| {
+        if let Some(plan) = &mut device.plan {
+            plan.plan_revision = 9;
+        }
+    });
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.formats").len(), 3);
+    assert_eq!((known(&open), open.said()), (None, None));
+    open.act(|devices, cx| devices.show(View::Rules, cx));
     open.click("device-format");
-    assert_eq!(open.fake.asked("devices.formats").len(), 2);
+    assert_eq!(open.fake.asked("devices.formats").len(), 4);
     assert!(open.said().is_some());
+}
+
+#[gpui::test]
+fn a_session_that_may_not_choose_a_format_has_none_read(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let mut net = hub(&fake);
+    net.changes_library = false;
+    let open = open(fake, net, cx);
+    assert!(open.fake.asked("devices.formats").is_empty());
 }
 
 fn offer(lossless: SyncDeviceLossless, fits: bool) -> SyncDeviceFormatOffer {
@@ -1158,7 +1321,7 @@ const V0: SyncDeviceLossless = SyncDeviceLossless::Encode {
 
 #[test]
 fn a_format_that_does_not_fit_is_listed_and_cannot_be_chosen_unless_none_does() {
-    let some = super::music::offered(
+    let some = super::rules::offered(
         &[offer(SyncDeviceLossless::AsIs, false), offer(V0, true)],
         None,
     );
@@ -1173,7 +1336,7 @@ fn a_format_that_does_not_fit_is_listed_and_cannot_be_chosen_unless_none_does() 
             ("MP3 V0 · 40 GB".to_owned(), true, false),
         ]
     );
-    let none = super::music::offered(
+    let none = super::rules::offered(
         &[offer(SyncDeviceLossless::AsIs, false), offer(V0, false)],
         None,
     );
@@ -1186,7 +1349,7 @@ fn both_ways_of_sending_lossless_as_it_is_are_told_apart_and_one_of_them_is_chec
     let mut offers =
         [AsIs, Cd].map(|hi_res| offer_of(format(SyncDeviceLossless::AsIs, hi_res), true));
     let names = |offers: &[SyncDeviceFormatOffer], now| {
-        super::music::offered(offers, Some(&now))
+        super::rules::offered(offers, Some(&now))
             .into_iter()
             .map(|(text, _, checked)| (text, checked))
             .collect::<Vec<_>>()
@@ -1233,7 +1396,7 @@ fn a_choice_on_a_conflict_names_the_file_that_was_shown_and_one_for_all_names_no
     fake.there().rows = vec![conflict(1), conflict(2)];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.click("way-out-conflict");
+    open.click_in_state("way-out-conflict");
     let name: &'static str = Box::leak(format!("choose-device-{}", id(2)).into_boxed_str());
     open.click(name);
     let asked = open.fake.last("devices.resolve");
@@ -1277,7 +1440,7 @@ fn a_file_the_library_no_longer_has_is_kept_or_removed_and_never_replaced() {
     if let Some(conflict) = &mut conflict {
         conflict.library = None;
     }
-    let choices = conflict.as_ref().map(super::sync::choices);
+    let choices = conflict.as_ref().map(super::changes::choices);
     assert_eq!(
         choices.map(|choices| choices.map(|(_, text)| text)),
         Some(["Remove it", "Keep the device’s", "Skip"])
@@ -1289,7 +1452,18 @@ fn retags_can_be_left_for_another_day_and_the_figures_say_what_that_saves(cx: &m
     let fake = Fake::with(vec![player(1, "Player")]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
+    let to_copy = |open: &mut Open| {
+        open.look(|devices| {
+            let open = devices.open.as_ref()?;
+            let (detail, settings) = (open.detail.as_ref()?, devices.settings()?);
+            let tiles = tiles::of(open, detail, settings, &[], &clock());
+            tiles.first().map(|tile| tile.value.clone())
+        })
+    };
+    assert_eq!(to_copy(&mut open).as_deref(), Some("2.6 GB"));
     open.click("skip-retags");
+    // What the sync then comes to is what the tile and the bar say.
+    assert_eq!(to_copy(&mut open).as_deref(), Some("2 GB"));
     open.click("device-main");
     assert_eq!(open.fake.last("devices.sync")["skipRetags"], json!(true));
 
@@ -1328,12 +1502,12 @@ fn what_does_not_fit_is_synced_only_once_the_cut_is_agreed_to(cx: &mut TestAppCo
     let mut open = open(fake, net, cx);
     open.click("device-main");
     assert_eq!(open.fake.asked("devices.sync").len(), 0, "it asks first");
-    open.click("cut-music");
-    assert_eq!(
-        open.look(|devices| devices.open.as_ref().map(super::model::Open::view)),
-        Some(View::Music)
-    );
-    open.click("cut-accept");
+    // The ways out are in the state's card, which the page has no box for.
+    assert!(!open.drawn("notice") && !open.drawn("cut-accept"));
+    open.click_in_state("cut-rules");
+    assert_eq!(open.view(), Some(View::Rules));
+    assert!(!open.drawn("state-card"));
+    open.click_in_state("cut-accept");
     let asked = open.fake.last("devices.sync");
     assert_eq!(
         (asked["acceptCut"].clone(), asked["adopt"].clone()),
@@ -1347,7 +1521,7 @@ fn what_does_not_fit_is_synced_only_once_the_cut_is_agreed_to(cx: &mut TestAppCo
     });
     open.heard(1, &[SyncDeviceChange::Settings], None);
     open.settle();
-    assert!(!open.drawn("cut-accept"));
+    assert!(!open.state_says("cut-accept"));
     open.click("device-main");
     assert_eq!(open.fake.asked("devices.sync").len(), 2);
 }
@@ -1416,6 +1590,22 @@ fn a_folder_bound_again_keeps_the_drawing_it_has(cx: &mut TestAppContext) {
     );
 }
 
+/// Does what the entry of a menu that says `text` does, as choosing it would.
+fn choose(open: &mut Open, entries: Vec<Option<crate::menu::Entry>>, text: &str) -> bool {
+    let run = entries.into_iter().flatten().find_map(|entry| match entry {
+        crate::menu::Entry::Action {
+            text: said, run, ..
+        } if said == text => Some(run),
+        _ => None,
+    });
+    let Some(run) = run else {
+        return false;
+    };
+    open.cx.update(|window, cx| run(window, cx));
+    open.settle();
+    true
+}
+
 fn entries(open: &mut Open) -> Vec<(String, bool)> {
     fn said(entries: Vec<Option<crate::menu::Entry>>, into: &mut Vec<(String, bool)>) {
         for entry in entries.into_iter().flatten() {
@@ -1452,6 +1642,8 @@ fn a_satellite_adds_no_folder_and_a_session_that_may_not_changes_nothing(cx: &mu
         "For Another Player…",
         "As a Plain Copy…",
         "Rename",
+        "When Connected",
+        "Ask to Sync",
         "Ignore",
         "Forget…",
     ] {
@@ -1478,7 +1670,9 @@ fn a_satellite_adds_no_folder_and_a_session_that_may_not_changes_nothing(cx: &mu
     assert!(
         entries(&mut reading)
             .iter()
-            .filter(|(text, _)| ["Rename", "Ignore", "Forget…"].contains(&text.as_str()))
+            .filter(|(text, _)| {
+                ["Rename", "Ask to Sync", "Ignore", "Forget…"].contains(&text.as_str())
+            })
             .all(|(_, enabled)| !enabled)
     );
 }
@@ -1581,20 +1775,28 @@ fn a_device_that_is_busy_or_away_is_not_ejected_and_one_always_here_never_is() {
 }
 
 #[gpui::test]
-fn a_folder_has_no_plays_and_no_eject_and_a_player_that_logs_nothing_says_so_in_red(
+fn a_folder_has_no_history_and_no_eject_and_a_player_that_logs_nothing_says_so_in_red(
     cx: &mut TestAppContext,
 ) {
     let fake = Fake::with(vec![folder(1, "Folder")]);
     let net = hub(&fake);
     let mut on_folder = open(fake, net, cx);
-    assert!(on_folder.drawn("device-views-Sync") && on_folder.drawn("device-views-Music"));
-    assert!(!on_folder.drawn("device-views-Plays") && !on_folder.drawn("device-eject"));
-    // Asked for all the same, it is the Sync view that is shown.
-    on_folder.act(|devices, cx| devices.show(View::Plays, cx));
-    assert_eq!(
-        on_folder.look(|devices| devices.open.as_ref().map(super::model::Open::view)),
-        Some(View::Sync)
-    );
+    for tile in ["tile-Changes", "tile-On device", "tile-Rules"] {
+        assert!(on_folder.drawn(tile), "{tile}");
+    }
+    assert!(!on_folder.drawn("tile-History") && !on_folder.drawn("device-eject"));
+    // Asked for all the same, it is where the device opened that is shown.
+    on_folder.act(|devices, cx| devices.show(View::History, cx));
+    assert_eq!(on_folder.view(), Some(View::Changes));
+    assert!(on_folder.fake.asked("devices.plays").is_empty());
+    // What a folder alone has is set beside its format, and its path is
+    // behind its name, for the session that may see it.
+    on_folder.click("tile-Rules");
+    for control in ["device-purpose", "device-limit", "device-on-change"] {
+        assert!(on_folder.drawn(control), "{control}");
+    }
+    on_folder.click("device-about");
+    assert!(on_folder.drawn("about-Folder") && !on_folder.drawn("about-Firmware"));
 
     let mut device = player(1, "Player");
     if let Some(probe) = &mut device.probe {
@@ -1603,11 +1805,16 @@ fn a_folder_has_no_plays_and_no_eject_and_a_player_that_logs_nothing_says_so_in_
     let fake = Fake::with(vec![device]);
     let net = hub(&fake);
     let mut on_player = open(fake, net, cx);
-    assert!(on_player.drawn("device-views-Plays"));
-    assert!(!on_player.drawn("attention-logging_off"));
-    on_player.click("device-views-Plays");
+    assert!(on_player.drawn("tile-History"));
+    on_player.click("tile-Rules");
+    for control in ["device-purpose", "device-limit", "device-on-change"] {
+        assert!(!on_player.drawn(control), "{control}");
+    }
+    // Said in the state's card, and nowhere on the page.
+    assert!(!on_player.drawn("attention-logging_off") && !on_player.drawn("notice"));
+    on_player.open_state();
     assert!(on_player.drawn("attention-logging_off"));
-    let tint = Status::Fail.tint().map(gpui::Hsla::from);
+    let red = gpui::Hsla::from(Status::Fail.text());
     let quads = on_player.cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         window
@@ -1617,7 +1824,7 @@ fn a_folder_has_no_plays_and_no_eject_and_a_player_that_logs_nothing_says_so_in_
             .filter_map(|quad| quad.background.as_solid())
             .collect::<Vec<_>>()
     });
-    assert!(tint.is_some_and(|tint| quads.contains(&tint)), "in red");
+    assert!(quads.contains(&red), "in red");
     // With its plays not wanted, none are lost.
     on_player
         .fake
@@ -1644,9 +1851,10 @@ fn plays_are_read_as_their_view_opens_and_more_are_read_when_asked_for(cx: &mut 
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
     assert!(open.fake.asked("devices.plays").is_empty());
-    assert!(!open.drawn("connect-by"));
-    open.click("device-views-Plays");
-    assert!(open.drawn("connect-by") && open.drawn("play-row"));
+    // By when it is to be connected is its state, and why is in its card.
+    assert!(open.state_says("attention-connect-by"));
+    open.click("tile-History");
+    assert!(open.drawn("play-row") && open.drawn("play-settings"));
     assert_eq!(open.fake.last("devices.plays")["limit"], json!(100));
     open.act(Devices::more_plays);
     let read = open.look(|devices| {
@@ -1669,17 +1877,33 @@ fn plays_are_read_as_their_view_opens_and_more_are_read_when_asked_for(cx: &mut 
 }
 
 #[gpui::test]
-fn files_already_on_it_are_listed_once_they_are_asked_for(cx: &mut TestAppContext) {
+fn the_files_that_are_not_ritornels_are_listed_in_the_musics_place(cx: &mut TestAppContext) {
     let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().music = vec![on_it(1)];
     fake.there().unmanaged = vec![json!({ "path": "Podcasts/invented.mp3", "bytes": 9 })];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.act(|devices, cx| devices.show(View::Music, cx));
+    // Neither is read until what is on it is looked at.
+    assert_eq!(open.view(), Some(View::Changes));
     assert!(open.fake.asked("devices.unmanaged").is_empty());
-    open.click("review");
-    assert!(open.drawn("unmanaged-file"));
-    open.click("review");
-    assert!(!open.drawn("unmanaged-file"));
+    assert!(open.fake.asked("devices.music").is_empty());
+    open.click("tile-On device");
+    assert!(open.drawn("music-group") && !open.drawn("unmanaged-file"));
+    // How many there are is said on their chip, so they are read with it.
+    assert_eq!(open.fake.asked("devices.unmanaged").len(), 1);
+    open.click("filter-Other files");
+    assert!(open.drawn("unmanaged-file") && !open.drawn("music-group"));
+    open.click("filter-Music");
+    assert!(!open.drawn("unmanaged-file") && open.drawn("music-group"));
+
+    // A failure keeps those that were read, and is said where they are.
+    open.fake
+        .refuse("devices.unmanaged", Some(refusal(ErrorCode::Internal, "")));
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert!(!open.drawn("notice"));
+    open.click("filter-Other files");
+    assert!(open.drawn("notice") && open.drawn("unmanaged-file"));
 }
 
 #[gpui::test]
@@ -1687,7 +1911,7 @@ fn settings_are_shown_as_changed_and_sent_in_order_one_at_a_time(cx: &mut TestAp
     let fake = Fake::with(vec![player(1, "Player")]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.click("device-views-Plays");
+    open.click("tile-History");
     open.fake.hold("devices.set", true);
     open.click("scrobble-plays");
     open.click("read-plays");
@@ -1773,13 +1997,17 @@ fn sources_are_edited_whole_and_one_made_elsewhere_goes_back_as_it_came(cx: &mut
     let fake = Fake::with(vec![device]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.act(|devices, cx| devices.show(View::Music, cx));
+    open.click("tile-Rules");
+    assert!(open.drawn("source-row") && open.drawn("wanted"));
     open.fake.hold("devices.set", true);
     let up: &'static str = Box::leak(format!("up-{}", id(12)).into_boxed_str());
     open.click(up);
-    // The second stands on the first, though it is not answered yet.
-    let remove: &'static str = Box::leak(format!("remove-{}", id(13)).into_boxed_str());
-    open.click(remove);
+    // The second stands on the first, though it is not answered yet. It is
+    // removed from its dots, as its role is changed there.
+    let page = open.page.clone();
+    let excluded = spec(13, SyncDeviceRole::LeaveOut, None);
+    let entries = page.update(open.cx, |page, _| page.row_entries(&excluded));
+    assert!(choose(&mut open, entries, "Remove"), "Remove is offered");
     open.fake.hold("devices.set", false);
     open.settle();
     let sent = open.fake.asked("devices.set");
@@ -1814,13 +2042,13 @@ fn a_source_moves_among_those_of_its_role_alone() {
     let order = |sources: &[SyncDeviceSourceSpec]| {
         sources.iter().map(|one| one.source_id).collect::<Vec<_>>()
     };
-    super::music::moved(&mut sources, id(1), false);
+    super::rules::moved(&mut sources, id(1), false);
     assert_eq!(order(&sources), [id(3), id(2), id(1)]);
     // At the end of them there is nowhere further.
-    super::music::moved(&mut sources, id(1), false);
-    super::music::moved(&mut sources, id(2), true);
+    super::rules::moved(&mut sources, id(1), false);
+    super::rules::moved(&mut sources, id(2), true);
     assert_eq!(order(&sources), [id(3), id(2), id(1)]);
-    super::music::moved(&mut sources, id(1), true);
+    super::rules::moved(&mut sources, id(1), true);
     assert_eq!(order(&sources), [id(1), id(2), id(3)]);
 }
 
@@ -1937,7 +2165,7 @@ fn a_page_behind_another_reads_only_the_list_until_it_is_shown_again(cx: &mut Te
     page.update(open.cx, |page, cx| page.seen(true, cx));
     open.settle();
     assert_eq!(open.fake.asked("devices.get").len(), get + 1);
-    assert!(open.drawn("attention-read_failed"));
+    assert!(open.state_says("attention-read_failed"));
 }
 
 #[gpui::test]
@@ -1954,8 +2182,12 @@ fn the_page_keeps_to_a_narrow_window_and_draws_its_bar_of_room(cx: &mut TestAppC
             "device-main",
             "device-eject",
             "device-more",
-            "figure-time",
+            "device-state",
+            "device-about",
+            "tile-History",
             "room-line",
+            "room-free",
+            "row-size",
         ] {
             let bounds = open.cx.debug_bounds(selector);
             assert!(
@@ -2231,8 +2463,7 @@ fn what_failed_can_be_looked_through_with_no_plan_to_show(cx: &mut TestAppContex
     let mut device = player(1, "Player");
     device.plan = None;
     device.device.connection.attached = false;
-    device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "cut_off" })));
-    device.run = Some(read!(ended(4, "cut_off", 3, 47)));
+    ended_as(&mut device, 4, "cut_off", 3, 47);
     asks(
         &mut device,
         SyncDeviceAttentionLevel::Failed,
@@ -2245,7 +2476,7 @@ fn what_failed_can_be_looked_through_with_no_plan_to_show(cx: &mut TestAppContex
     assert!(open.drawn("no-plan") && open.drawn("filter-Failed"));
     assert!(!open.drawn("device-group"), "there is nothing to group");
     assert!(!open.drawn("filter-Add") && !open.drawn("skip-retags"));
-    open.click("way-out-sync_cut_off");
+    open.click_in_state("way-out-sync_cut_off");
     assert!(open.drawn("row-error"));
     // Back to all, there is no plan to list.
     open.click("filter-All");
@@ -2379,8 +2610,7 @@ fn what_is_typed_for_one_device_is_not_taken_for_another(cx: &mut TestAppContext
 #[gpui::test]
 fn a_question_that_failed_is_asked_again_with_the_next_read(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
-    device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": "failed_in_part" })));
-    device.run = Some(read!(ended(4, "failed_in_part", 45, 47)));
+    ended_as(&mut device, 4, "failed_in_part", 45, 47);
     device.sources = vec![ritornel_contract::SyncDeviceSource {
         spec: spec(
             11,
@@ -2423,24 +2653,47 @@ fn a_question_that_failed_is_asked_again_with_the_next_read(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn a_menu_of_formats_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
+fn a_menu_of_formats_that_waits_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
     let fake = Fake::with(vec![player(1, "Player")]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.act(|devices, cx| devices.show(View::Music, cx));
+    open.act(|devices, cx| devices.show(View::Rules, cx));
     let opened = Rc::new(std::cell::Cell::new(0));
+    let waits = |open: &Open| {
+        open.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .is_some_and(super::model::Open::formats_awaited)
+        })
+    };
     for (leaves, expected) in [(false, 1), (true, 1)] {
+        // The plan moves, so that what was read ahead is not its own, and
+        // the menu waits for what is: asked for once the device has been
+        // read with its new plan.
+        let read = open.fake.asked("devices.formats").len();
         open.fake.hold("devices.formats", true);
-        let count = Rc::clone(&opened);
-        open.devices.update(open.cx, |devices, cx| {
-            devices.read_formats(cx, move |_, _| count.set(count.get() + 1));
-            if leaves {
-                devices.show(View::Sync, cx);
+        open.fake.change(1, |device| {
+            if let Some(plan) = &mut device.plan {
+                plan.plan_revision += 1;
             }
         });
+        open.heard(1, &[SyncDeviceChange::Plan], None);
+        open.until(|fake| fake.asked("devices.formats").len() == read + 1);
+        let count = Rc::clone(&opened);
+        open.devices.update(open.cx, |devices, cx| {
+            devices.with_formats(cx, move |_, _| count.set(count.get() + 1));
+            // A second ask, while they are read, is no second menu.
+            devices.with_formats(cx, |_, _| unreachable!("one menu at a time"));
+            if leaves {
+                devices.show(View::Changes, cx);
+            }
+        });
+        assert!(waits(&open));
         open.fake.hold("devices.formats", false);
         open.settle();
         assert_eq!(opened.get(), expected, "leaves {leaves}");
+        assert!(!waits(&open));
     }
 }
 
@@ -2493,9 +2746,9 @@ fn a_plan_that_had_changed_is_not_said_to_have_once_it_is_acted_on(cx: &mut Test
 
 #[test]
 fn a_reminder_set_to_other_days_is_among_those_offered() {
-    let offered = super::plays::reminders(Some(21));
+    let offered = super::history::reminders(Some(21));
     assert!(offered.contains(&Some(21)) && offered.contains(&None));
-    assert_eq!(super::plays::reminders(Some(7)).len(), offered.len() - 1);
+    assert_eq!(super::history::reminders(Some(7)).len(), offered.len() - 1);
 }
 
 #[gpui::test]
@@ -2516,7 +2769,8 @@ fn a_play_log_that_is_too_long_keeps_a_sync_from_starting_and_says_the_ways_out(
     let mut open = open(fake, net, cx);
     open.click("device-main");
     assert!(open.fake.asked("devices.sync").is_empty());
-    open.click("way-out-log_too_long");
+    open.click_in_state("way-out-log_too_long");
+    assert_eq!(open.view(), Some(View::History));
     assert!(open.drawn("read-plays") && !open.drawn("way-out-log_too_long"));
     open.click("read-plays");
     assert_eq!(open.fake.last("devices.set")["readPlays"], json!(false));
@@ -2562,6 +2816,662 @@ fn an_eject_that_is_refused_says_what_else_it_would_have_taken(cx: &mut TestAppC
             "{reason}"
         );
     }
+}
+
+// ------------------------------------------------- the page's four parts
+
+/// An invented player with nothing to do.
+fn up_to_date(n: u8, name: &str) -> SyncDeviceDetail {
+    let mut device = player(n, name);
+    device.device.to_copy_bytes = Some(0);
+    if let Some(plan) = &mut device.plan {
+        plan.figures.to_copy_bytes = 0;
+        plan.figures_skipping_retags.to_copy_bytes = 0;
+        plan.counts = Default::default();
+    }
+    device
+}
+
+#[gpui::test]
+fn a_device_opens_where_the_work_is_and_stays_where_a_tile_puts_it(cx: &mut TestAppContext) {
+    let mut failed = up_to_date(3, "Failed");
+    asks(
+        &mut failed,
+        SyncDeviceAttentionLevel::Failed,
+        &["read_failed"],
+    );
+    let fake = Fake::with(vec![
+        player(1, "Pending"),
+        up_to_date(2, "Up to date"),
+        failed,
+        new(player(4, "New")),
+    ]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    for (n, opens_on) in [
+        (1, View::Changes),
+        (2, View::OnDevice),
+        (3, View::Changes),
+        (4, View::Rules),
+    ] {
+        open.act(|devices, cx| devices.choose(id(n), cx));
+        assert_eq!(open.view(), Some(opens_on), "device {n}");
+    }
+
+    // Something to do that comes later moves nothing under the person.
+    open.act(|devices, cx| devices.choose(id(2), cx));
+    open.fake
+        .change(2, |device| *device = player(2, "Up to date"));
+    open.heard(2, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::OnDevice));
+    // A run that begins is where the work is, and when it ends the device
+    // opens where it then stands.
+    let run = |open: &mut Open, run: Option<SyncDeviceRun>, device: SyncDeviceDetail| {
+        open.fake.change(2, |there| *there = device);
+        open.heard(2, &[SyncDeviceChange::State], run);
+        open.settle();
+    };
+    let mut syncing = player(2, "Up to date");
+    syncing.run = Some(running(4, true));
+    syncing.device.activity = SyncDeviceActivity::Syncing;
+    run(&mut open, Some(running(4, true)), syncing.clone());
+    assert_eq!(open.view(), Some(View::Changes));
+    run(&mut open, None, up_to_date(2, "Up to date"));
+    assert_eq!(open.view(), Some(View::OnDevice));
+
+    // A tile is where the person put it, whatever begins or ends.
+    open.click("tile-Rules");
+    run(&mut open, Some(running(5, true)), syncing);
+    run(&mut open, None, up_to_date(2, "Up to date"));
+    assert_eq!(open.view(), Some(View::Rules));
+    // Until a sync is asked for here, which is then what is shown.
+    open.fake
+        .change(2, |device| *device = player(2, "Up to date"));
+    open.heard(2, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    open.click("device-main");
+    assert_eq!(open.view(), Some(View::Changes));
+}
+
+fn tiles_of(device: &SyncDeviceDetail, run: Option<SyncDeviceRun>) -> Vec<Tile> {
+    let mut open = super::model::Open::for_tests(device.clone());
+    if let (Some(run), Some(detail)) = (run, &mut open.detail) {
+        detail.run = Some(run);
+    }
+    let detail = open.detail.as_ref().unwrap_or(device);
+    let sources: Vec<SyncDeviceSourceSpec> =
+        device.sources.iter().map(|one| one.spec.clone()).collect();
+    tiles::of(&open, detail, &device.settings, &sources, &clock())
+}
+
+/// A tile's figure and the words under it.
+fn said_by(tiles: &[Tile], view: View) -> (&str, &str) {
+    tiles
+        .iter()
+        .find(|tile| tile.view == view)
+        .map_or(("", ""), |tile| (tile.value.as_str(), tile.sub.as_str()))
+}
+
+#[test]
+fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
+    let pending = player(1, "Player");
+    let tiles = tiles_of(&pending, None);
+    let views: Vec<View> = tiles.iter().map(|tile| tile.view).collect();
+    assert_eq!(
+        views,
+        [View::Changes, View::OnDevice, View::Rules, View::History]
+    );
+    assert_eq!(
+        said_by(&tiles, View::Changes),
+        ("2.6 GB", "to copy, about · 4 min")
+    );
+    assert_eq!(
+        said_by(&tiles, View::OnDevice),
+        ("2,104 albums", "24,000 tracks")
+    );
+    // With no rules, what is wanted is still what the plan says.
+    assert_eq!(
+        said_by(&tiles, View::Rules),
+        ("None", "2,118 albums · 311 GB")
+    );
+    // Read at this moment, which is told by its time alone.
+    let imported = said_by(&tiles, View::History).1;
+    assert!(
+        imported.starts_with("imported ") && !imported.contains("today"),
+        "{imported}"
+    );
+    assert_eq!(said_by(&tiles, View::History).0, "0 plays");
+    assert!(
+        tiles
+            .iter()
+            .all(|tile| !tile.stale && tile.status.is_none())
+    );
+
+    // Nothing to do says what the last sync did, from the device's own
+    // count of it.
+    let done = up_to_date(1, "Player");
+    assert_eq!(
+        said_by(&tiles_of(&done, None), View::Changes),
+        ("None", "last sync 46 tracks")
+    );
+    let mut never = done.clone();
+    never.device.last_sync = None;
+    assert_eq!(
+        said_by(&tiles_of(&never, None), View::Changes),
+        ("None", "not synced yet")
+    );
+    let mut nothing = done.clone();
+    ended_as(&mut nothing, 4, "complete", 0, 0);
+    assert_eq!(
+        said_by(&tiles_of(&nothing, None), View::Changes),
+        ("None", "last sync no changes")
+    );
+
+    // A run says how much is written, and before its copy that nothing is.
+    let copying = tiles_of(&pending, Some(running(4, true)));
+    assert_eq!(
+        said_by(&copying, View::Changes),
+        ("500 MB", "of 2.6 GB · 7 min left")
+    );
+    let reading = tiles_of(&pending, Some(running(4, false)));
+    assert_eq!(said_by(&reading, View::Changes), ("—", "of 2.6 GB"));
+    let mut failing = running(4, true);
+    failing.actions_failed = 2;
+    let failing = tiles_of(&pending, Some(failing));
+    assert_eq!(said_by(&failing, View::Changes), ("500 MB", "2 failed"));
+    assert_eq!(
+        failing.first().and_then(|tile| tile.status),
+        Some(Status::Fail)
+    );
+
+    // What the last run left undone is the first thing to know of the next.
+    let mut part = pending.clone();
+    ended_as(&mut part, 4, "failed_in_part", 45, 47);
+    let part = tiles_of(&part, None);
+    assert_eq!(
+        said_by(&part, View::Changes),
+        ("2.6 GB", "2 failed last time")
+    );
+    assert_eq!(
+        part.first().and_then(|tile| tile.status),
+        Some(Status::Fail)
+    );
+
+    // With nothing to copy, what else there is to do.
+    let mut removes = done.clone();
+    if let Some(plan) = &mut removes.plan {
+        plan.counts.remove = read!(count(2, 600_000_000));
+    }
+    assert_eq!(
+        said_by(&tiles_of(&removes, None), View::Changes),
+        ("600 MB", "to remove · 2 tracks")
+    );
+    let mut conflicts = done.clone();
+    if let Some(plan) = &mut conflicts.plan {
+        plan.counts.conflict.tracks = 3;
+    }
+    assert_eq!(
+        said_by(&tiles_of(&conflicts, None), View::Changes),
+        ("3 files", "need a choice")
+    );
+
+    // A device that is away says what was last seen of it, quietly, and
+    // one with no plan says there is none.
+    let mut away = pending.clone();
+    away.device.connection.attached = false;
+    let away_tiles = tiles_of(&away, None);
+    assert_eq!(
+        said_by(&away_tiles, View::Changes),
+        ("2.6 GB", "to copy, about")
+    );
+    let stale: Vec<bool> = away_tiles.iter().map(|tile| tile.stale).collect();
+    assert_eq!(stale, [true, true, false, false]);
+    away.plan = None;
+    assert_eq!(
+        said_by(&tiles_of(&away, None), View::Changes),
+        ("—", "worked out when connected")
+    );
+
+    // Rules count what is included, and say what does not fit in amber.
+    let mut ruled = pending.clone();
+    ruled.sources = [
+        spec(11, SyncDeviceRole::Rule, None),
+        spec(12, SyncDeviceRole::Always, None),
+        spec(13, SyncDeviceRole::LeaveOut, None),
+    ]
+    .map(|spec| ritornel_contract::SyncDeviceSource {
+        spec,
+        amount: SyncDeviceAmount::default(),
+        cut: SyncDeviceAmount::default(),
+    })
+    .to_vec();
+    assert_eq!(said_by(&tiles_of(&ruled, None), View::Rules).0, "2 rules");
+    if let (Some(plan), Some(room)) = (&mut ruled.plan, &mut ruled.room) {
+        plan.fits = false;
+        room.over_bytes = Some(8_000_000_000);
+    }
+    let over = tiles_of(&ruled, None);
+    assert_eq!(said_by(&over, View::Rules), ("2 rules", "8 GB too much"));
+    assert_eq!(
+        over.iter()
+            .find(|tile| tile.view == View::Rules)
+            .and_then(|tile| tile.status),
+        Some(Status::Need)
+    );
+
+    // History says whether plays are imported, and how many were.
+    let mut played = pending.clone();
+    played.plays = Some(read!(
+        json!({ "lastReadMs": NOW, "count": 214, "deliveries": [] })
+    ));
+    assert_eq!(
+        said_by(&tiles_of(&played, None), View::History).0,
+        "214 plays"
+    );
+    played.settings.read_plays = false;
+    assert_eq!(
+        said_by(&tiles_of(&played, None), View::History),
+        ("Off", "plays not imported")
+    );
+    let mut unread = pending.clone();
+    unread.plays = None;
+    assert_eq!(
+        said_by(&tiles_of(&unread, None), View::History),
+        ("None", "not imported yet")
+    );
+    // A folder has none.
+    assert_eq!(tiles_of(&folder(1, "Folder"), None).len(), 3);
+}
+
+#[gpui::test]
+fn the_header_stays_put_while_the_part_shown_scrolls_under_it(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player"), player(2, "Second")]);
+    fake.there().rows = (1..=60)
+        .map(|n| track(n, SyncDeviceActionKind::Add))
+        .collect();
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.cx
+        .simulate_window_resize(open.cx.window_handle(), size(px(1100.), px(700.)));
+    open.act(|devices, cx| devices.group(SyncDeviceGroupBy::Track, cx));
+    let fixed = [
+        "device-name",
+        "device-main",
+        "room",
+        "tile-Changes",
+        "tile-History",
+    ];
+    let before = fixed.map(|one| open.place(one));
+    let row = open.place("row").map(|(top, _)| top);
+    // The hairline under the header is the only thing drawn in its colour.
+    let line = |open: &mut Open| {
+        let hairline = gpui::Hsla::from(crate::theme::line());
+        open.cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_scene().quads;
+            quads
+                .iter()
+                .any(|quad| quad.background.as_solid() == Some(hairline))
+        })
+    };
+    assert!(!line(&mut open), "nothing is under the header yet");
+
+    let page = open.page.clone();
+    page.update(open.cx, |page, cx| {
+        page.top = 300.;
+        cx.notify();
+    });
+    open.settle();
+    assert!(line(&mut open), "what is scrolled under it is edged");
+    assert_eq!(fixed.map(|one| open.place(one)), before);
+    assert_eq!(
+        open.place("row").map(|(top, _)| top),
+        row.map(|top| top - px(300.))
+    );
+    // It is never scrolled past its end.
+    page.update(open.cx, |page, cx| {
+        page.top = 1e6;
+        cx.notify();
+    });
+    open.settle();
+    let most = page.read_with(open.cx, |page, _| (page.top, page.most()));
+    assert!(most.0 > 300. && most.0 == most.1, "{most:?}");
+    // The list ends above the window's edge with room to spare, and the
+    // header's buttons keep clear of where Up next's rail is.
+    let (body, last) = (open.place("device-body"), open.place("row"));
+    assert!(
+        body.zip(last)
+            .is_some_and(|(body, last)| last.0 + last.1 < body.0 + body.1),
+        "{body:?} {last:?}"
+    );
+    // Another part, or another device, starts at its top.
+    open.click("tile-Rules");
+    assert_eq!(page.read_with(open.cx, |page, _| page.top), 0.);
+}
+
+#[gpui::test]
+fn the_column_says_how_far_each_sync_has_come(cx: &mut TestAppContext) {
+    let mut syncing = player(2, "Second");
+    syncing.device.activity = SyncDeviceActivity::Syncing;
+    let fake = Fake::with(vec![player(1, "First"), syncing]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let percent = |open: &Open, n| open.look(|devices| devices.percent(id(n)));
+    // Until its run is heard of, it is only known to be syncing.
+    assert_eq!((percent(&open, 1), percent(&open, 2)), (None, None));
+    open.heard(2, &[SyncDeviceChange::State], Some(running(4, true)));
+    open.settle();
+    assert_eq!(percent(&open, 2), Some(19), "500 MB of 2.6 GB");
+    // Before its copy there is nothing to measure it by.
+    let mut reading = running(4, false);
+    reading.bytes_total = 0;
+    open.heard(2, &[SyncDeviceChange::State], Some(reading));
+    open.settle();
+    assert_eq!(percent(&open, 2), None);
+    // The one chosen says what its own run does.
+    open.fake.change(1, |device| {
+        device.run = Some(running(5, true));
+        device.device.activity = SyncDeviceActivity::Syncing;
+    });
+    open.heard(1, &[SyncDeviceChange::State], Some(running(5, true)));
+    open.settle();
+    assert_eq!(percent(&open, 1), Some(19));
+    // One that has ended is not said to be anywhere.
+    open.heard(2, &[SyncDeviceChange::State], Some(running(4, true)));
+    open.fake.change(2, |device| {
+        device.device.activity = SyncDeviceActivity::Idle;
+    });
+    open.heard(2, &[SyncDeviceChange::State], None);
+    open.settle();
+    assert_eq!(percent(&open, 2), None);
+}
+
+#[gpui::test]
+fn the_music_on_it_is_read_once_it_is_looked_at_and_grouped_opened_and_paged(
+    cx: &mut TestAppContext,
+) {
+    let fake = Fake::with(vec![up_to_date(1, "Player"), player(2, "Second")]);
+    fake.there().music = vec![on_it(1), on_it(2), on_it(3)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // It opens on what is on it, which is read as it does.
+    assert_eq!(open.view(), Some(View::OnDevice));
+    let asked = open.fake.last("devices.music");
+    assert_eq!(
+        (asked["groupBy"].clone(), asked["limit"].clone()),
+        (json!("album"), json!(100))
+    );
+    assert!(asked["parentId"].is_null());
+    assert!(open.drawn("music-group") && !open.drawn("nested-row"));
+
+    // A group opens to its tracks, and one that is gone is not asked for.
+    open.act(|devices, cx| devices.toggle_music_group("album:one", cx));
+    assert_eq!(
+        open.fake.last("devices.music")["parentId"],
+        json!("album:one")
+    );
+    assert!(open.drawn("nested-row"));
+    open.act(|devices, cx| devices.toggle_music_group("album:gone", cx));
+    let music = |open: &Open| {
+        open.look(|devices| {
+            let open = devices.open.as_ref()?;
+            let music = open.music.as_ref()?;
+            Some((
+                music.total,
+                music.rows.len(),
+                music.groups.get("album:one").map(|group| group.rows.len()),
+                open.music_expanded.iter().cloned().collect::<Vec<_>>(),
+            ))
+        })
+    };
+    assert_eq!(
+        music(&open),
+        Some((1, 1, Some(3), vec!["album:one".to_owned()]))
+    );
+
+    // What changes on it is read again, one read at a time.
+    let reads = open.fake.asked("devices.music").len();
+    for _ in 0..8 {
+        open.heard(1, &[SyncDeviceChange::Music], None);
+    }
+    open.settle();
+    let again = open.fake.asked("devices.music").len() - reads;
+    // Each read is the rows and the open group's tracks.
+    assert!((2..=4).contains(&again), "{again} calls");
+
+    // Grouped otherwise it is read from the first again, and more of a
+    // long list is read when asked for.
+    open.act(|devices, cx| devices.group_music(SyncDeviceGroupBy::Track, cx));
+    assert_eq!(open.fake.last("devices.music")["groupBy"], json!("track"));
+    assert_eq!(music(&open), Some((3, 3, None, Vec::new())));
+    open.act(Devices::more_music);
+    assert_eq!(open.fake.last("devices.music")["limit"], json!(200));
+
+    // A failure keeps what was read, and says so with a way to try again.
+    open.fake
+        .refuse("devices.music", Some(refusal(ErrorCode::Internal, "")));
+    open.heard(1, &[SyncDeviceChange::Music], None);
+    open.settle();
+    assert!(open.drawn("notice") && open.drawn("row"));
+    open.fake.refuse("devices.music", None);
+    open.click("try-again");
+    assert!(!open.drawn("notice") && open.drawn("row"));
+
+    // One that is not looked at reads none of it, whatever changes.
+    open.act(|devices, cx| devices.choose(id(2), cx));
+    let reads = open.fake.asked("devices.music").len();
+    open.heard(2, &[SyncDeviceChange::Music], None);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.music").len(), reads);
+}
+
+#[gpui::test]
+fn what_a_sync_would_still_do_to_the_music_on_it_is_a_pill_on_its_row(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![up_to_date(1, "Player")]);
+    let mut removed = on_it(2);
+    removed.pending = Some(read!(
+        json!({ "kind": "remove", "reason": "not_wanted", "tracks": 1 })
+    ));
+    fake.there().music = vec![on_it(1), removed];
+    // An album held in part, with more of it to come.
+    fake.there().pending = Some(json!({ "kind": "add", "reason": "source", "tracks": 4 }));
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert!(open.drawn("pill-Add") && !open.drawn("pill-Remove"));
+    // By track, each says its own.
+    open.act(|devices, cx| devices.group_music(SyncDeviceGroupBy::Track, cx));
+    assert!(open.drawn("pill-Remove") && !open.drawn("pill-Add"));
+    // The plan moves, and with it what is pending.
+    open.fake.there().music.truncate(1);
+    let reads = open.fake.asked("devices.music").len();
+    open.heard(1, &[SyncDeviceChange::Plan], None);
+    open.settle();
+    assert!(open.fake.asked("devices.music").len() > reads);
+    assert!(!open.drawn("pill-Remove"));
+}
+
+#[test]
+fn what_is_pending_on_a_row_says_how_many_or_why() {
+    let pending = |kind: Option<&str>, reason: Option<&str>, tracks: u64| {
+        let pending = read!(json!({ "kind": kind, "reason": reason, "tracks": tracks }));
+        move |on_device| words::pending(&pending, on_device)
+    };
+    // What is to be added is not on it yet, so it is always counted.
+    assert_eq!(
+        pending(Some("add"), Some("source"), 4)(7).as_deref(),
+        Some("4 to add")
+    );
+    // All of a row says why, and part of it says how many.
+    assert_eq!(
+        pending(Some("remove"), Some("not_wanted"), 7)(7).as_deref(),
+        Some("no longer wanted")
+    );
+    assert_eq!(
+        pending(Some("remove"), Some("not_wanted"), 2)(7).as_deref(),
+        Some("2 to remove")
+    );
+    assert_eq!(
+        pending(Some("replace"), Some("tags"), 3)(7).as_deref(),
+        Some("3 to retag")
+    );
+    assert_eq!(
+        pending(Some("replace"), Some("format"), 3)(7).as_deref(),
+        Some("3 to replace")
+    );
+    assert_eq!(
+        pending(Some("replace"), Some("format"), 7)(7).as_deref(),
+        Some("format changed")
+    );
+    // Several kinds at once are only counted.
+    assert_eq!(
+        pending(None, None, 5)(7).as_deref(),
+        Some("5 tracks to change")
+    );
+}
+
+#[test]
+fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
+    use ritornel_contract::SyncDeviceStepName as Step;
+    let copying = running(4, true);
+    assert_eq!(words::step(&copying), Some(Step::Copy));
+    assert_eq!(
+        words::progress(&copying),
+        "3 of 47 · 500 MB of 2.6 GB · 5 MB/s · 7 min left"
+    );
+    assert_eq!(super::room::share(&copying), 500. / 2_600.);
+    let mut bare = copying.clone();
+    (bare.rate_bytes_per_sec, bare.eta_ms, bare.bytes_total) = (None, None, 0);
+    assert_eq!(words::progress(&bare), "3 of 47 · 500 MB of 0 bytes");
+    assert_eq!(super::room::share(&bare), 0.);
+
+    let reading = running(4, false);
+    assert_eq!(words::step(&reading), Some(Step::Read));
+    let mut said = std::collections::HashSet::new();
+    for step in [
+        Step::Read,
+        Step::Plan,
+        Step::Adopt,
+        Step::Copy,
+        Step::Finish,
+    ] {
+        said.insert(words::step_words(Some(step), false));
+    }
+    assert_eq!(said.len(), 5);
+    assert_eq!(words::step_words(Some(Step::Copy), true), "Stopping");
+    // Between two steps it is about to begin the next, and after the last
+    // it is finishing.
+    let mut between = copying;
+    for step in &mut between.steps {
+        if step.step == Step::Copy {
+            step.state = ritornel_contract::SyncDeviceStepState::Done;
+        }
+    }
+    assert_eq!(words::step(&between), Some(Step::Finish));
+    between.steps.clear();
+    assert_eq!(words::step_words(words::step(&between), false), "Finishing");
+}
+
+#[gpui::test]
+fn a_device_just_ejected_is_safe_to_unplug_until_five_minutes_have_passed(cx: &mut TestAppContext) {
+    let mut ejected = up_to_date(1, "Player");
+    ejected.device.connection.attached = false;
+    ejected.device.connection.ejected_at_ms = Some(NOW - 60_000);
+    let fake = Fake::with(vec![ejected, up_to_date(2, "Second")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // The page's clock is the test's.
+    let now = Rc::new(std::cell::Cell::new(NOW));
+    let read = Rc::clone(&now);
+    let page = open.page.clone();
+    page.update(open.cx, |page, cx| {
+        page.with_clock(move || Clock {
+            now: read.get(),
+            ..clock()
+        });
+        cx.notify();
+    });
+    open.settle();
+    let green = gpui::Hsla::from(crate::theme::ok_tint());
+    let said_safe = |open: &mut Open| {
+        open.cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_scene().quads;
+            quads
+                .iter()
+                .any(|quad| quad.background.as_solid() == Some(green))
+        })
+    };
+    assert!(said_safe(&mut open), "its pill is green");
+    assert!(open.drawn("device-away"), "and says when it was ejected");
+    let until = page.read_with(open.cx, |page, _| {
+        page.safe.as_ref().map(|(until, _)| *until)
+    });
+    assert_eq!(until, Some(NOW - 60_000 + words::SAFE_TO_UNPLUG_MS));
+
+    // Nothing is heard from the server as the five minutes run out: the
+    // page draws itself again.
+    let wait = Duration::from_millis(4 * 60_000);
+    now.set(NOW + 4 * 60_000);
+    open.cx.executor().advance_clock(wait);
+    open.cx.run_until_parked();
+    assert!(open.cx.refresh().is_ok());
+    assert!(!said_safe(&mut open), "and is then only not connected");
+    assert!(open.drawn("device-away"), "still with when it was ejected");
+    assert!(page.read_with(open.cx, |page, _| page.safe.is_none()));
+}
+
+#[gpui::test]
+fn what_a_state_asks_for_is_in_a_card_opened_from_its_pill_and_forgetting_is_asked_on_the_page(
+    cx: &mut TestAppContext,
+) {
+    let mut asking = player(1, "Player");
+    asks(
+        &mut asking,
+        SyncDeviceAttentionLevel::NeedsYou,
+        &["many_changes"],
+    );
+    if let Some(probe) = &mut asking.probe {
+        probe.notes = vec!["database_manual".to_owned()];
+    }
+    let fake = Fake::with(vec![asking, up_to_date(2, "Quiet")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // Nothing of it is on the page until it is asked for.
+    assert!(!open.drawn("notice") && !open.drawn("state-card"));
+    let below = ["room", "tile-Changes", "device-body"].map(|one| open.place(one));
+    open.open_state();
+    assert!(open.drawn("attention-many_changes") && open.drawn("note-0"));
+    // It lies over the page and moves nothing.
+    assert_eq!(
+        ["room", "tile-Changes", "device-body"].map(|one| open.place(one)),
+        below
+    );
+    // A click anywhere else puts it away, and so does its pill's own.
+    open.click("device-name");
+    assert!(!open.drawn("state-card"));
+    open.open_state();
+    open.click("device-state");
+    assert!(!open.drawn("state-card"));
+
+    // What is known of the device is behind the mark beside when it synced.
+    open.click("device-about");
+    assert!(open.drawn("about-card") && open.drawn("about-Firmware"));
+    // One card at a time.
+    open.click("device-state");
+    assert!(open.drawn("state-card") && !open.drawn("about-card"));
+
+    // Forgetting is asked on the page itself, where it cannot be missed.
+    let page = open.page.clone();
+    page.update(open.cx, DevicesPage::ask_to_forget);
+    open.settle();
+    assert!(open.drawn("forget") && !open.drawn("state-card"));
+    open.click("forget-cancel");
+
+    // A state with nothing more to say opens nothing.
+    open.act(|devices, cx| devices.choose(id(2), cx));
+    open.click("device-state");
+    assert!(!open.drawn("state-card"));
 }
 
 // --------------------------------------------------------- pure decisions
@@ -2658,38 +3568,79 @@ fn the_badge_is_the_worst_of_what_they_ask_for_and_the_column_has_an_order() {
     assert_eq!(names, ["a", "b", "A folder", "0"]);
 }
 
+/// A state's mark and what the column says of it.
+fn column(state: &words::State) -> (Mark, &str) {
+    (state.mark, state.column())
+}
+
 #[test]
 fn a_devices_state_says_what_it_does_then_what_is_wrong_then_where_it_is() {
     let clock = clock();
     let say = |device: &SyncDeviceDetail| words::state(&device.device, &clock);
+    let read = |device: &SyncDeviceDetail| words::state_read(device, &clock);
     let mut device = player(1, "Player");
+    // What waits to be synced is amber: green is for what is done.
     assert_eq!(
-        say(&device),
-        (Mark::here(Status::Ok), "2.6 GB to sync".to_owned())
+        column(&say(&device)),
+        (Mark::here(Status::Need), "2.6 GB to sync")
+    );
+    // Beside its name it is a word, since the tiles say how much.
+    let pending = read(&device);
+    assert_eq!(
+        (pending.mark, pending.words.as_str(), pending.column()),
+        (
+            Mark::here(Status::Need),
+            "Changes pending",
+            "2.6 GB to sync"
+        )
     );
     device.device.to_copy_bytes = Some(0);
-    assert_eq!(say(&device).1, "Nothing to copy");
-    // Where it has been read, it is known whether there is anything else.
-    assert_eq!(words::state_read(&device, &clock).1, "2 tracks to remove");
+    if let Some(plan) = &mut device.plan {
+        plan.figures.to_copy_bytes = 0;
+        plan.counts.add = Default::default();
+        plan.counts.replace = Default::default();
+    }
+    // The list cannot say whether anything is to be removed, so it is
+    // neither green nor amber. Where it has been read, it is known.
+    assert_eq!(
+        column(&say(&device)),
+        (Mark::here(Status::Quiet), "Nothing to copy")
+    );
+    assert_eq!(
+        (read(&device).words.as_str(), read(&device).column()),
+        ("Changes pending", "2 tracks to remove")
+    );
     if let Some(plan) = &mut device.plan {
         plan.counts.remove.tracks = 0;
     }
-    assert_eq!(words::state_read(&device, &clock).1, "Up to date");
+    assert_eq!(
+        column(&read(&device)),
+        (Mark::here(Status::Ok), "Up to date")
+    );
+    // With no plan yet, it is only known to be here.
+    let mut unplanned = device.clone();
+    unplanned.plan = None;
+    unplanned.device.to_copy_bytes = None;
+    assert_eq!(
+        column(&read(&unplanned)),
+        (Mark::here(Status::Quiet), "Connected")
+    );
+
     device.device.connection.attached = false;
     assert_eq!(
-        say(&device),
-        (Mark::away(Status::Quiet), "Not connected".to_owned())
+        column(&say(&device)),
+        (Mark::away(Status::Quiet), "Not connected")
     );
     device.device.connect_by_ms = Some(NOW + 3 * DAY);
-    let (mark, said) = say(&device);
-    assert_eq!(mark, Mark::away(Status::Need));
+    let by = say(&device);
+    assert_eq!(by.mark, Mark::away(Status::Need));
     assert!(
-        said.starts_with("Connect by ") && !said.contains(" at "),
-        "{said}"
+        by.words.starts_with("Connect by ") && !by.words.contains(" at "),
+        "{by:?}"
     );
     // Once it has passed there is no date to keep to.
     device.device.connect_by_ms = Some(NOW - DAY);
-    assert_eq!(say(&device).1, "Not connected");
+    assert_eq!(say(&device).words, "Not connected");
 
     asks(
         &mut device,
@@ -2697,17 +3648,107 @@ fn a_devices_state_says_what_it_does_then_what_is_wrong_then_where_it_is() {
         &["logging_off"],
     );
     assert_eq!(
-        say(&device),
-        (Mark::here(Status::Fail), "Plays are being lost".to_owned())
+        column(&say(&device)),
+        (Mark::here(Status::Fail), "Plays are being lost")
     );
     device.device.setup = SyncDeviceSetup::Ignored;
-    assert_eq!(say(&device).1, "Ignored");
+    assert_eq!(say(&device).words, "Ignored");
     device.device.activity = SyncDeviceActivity::Reading;
     assert_eq!(
-        say(&device),
-        (Mark::here(Status::Working), "Reading…".to_owned())
+        column(&say(&device)),
+        (Mark::here(Status::Working), "Reading…")
     );
-    assert_eq!(say(&new(player(1, "New"))).1, "Not set up");
+    assert_eq!(say(&new(player(1, "New"))).words, "Not set up");
+
+    // A sync is a word beside the name, and in the column how far it has
+    // come once that can be said.
+    let mut syncing = player(1, "Player");
+    syncing.device.activity = SyncDeviceActivity::Syncing;
+    let state = read(&syncing);
+    assert_eq!(
+        (state.mark, state.words.as_str(), state.column()),
+        (Mark::here(Status::Working), "Syncing", "Syncing…")
+    );
+    assert_eq!(words::syncing(Some(19)), "Syncing · 19%");
+    assert_eq!(words::syncing(None), "Syncing…");
+}
+
+#[test]
+fn a_device_that_was_ejected_is_safe_to_unplug_for_five_minutes_and_then_not_connected() {
+    let mut clock = clock();
+    let mut device = player(1, "Player");
+    device.device.connection.attached = false;
+    device.device.connection.since_ms = Some(NOW - 60_000);
+    device.device.connection.ejected_at_ms = Some(NOW - 60_000);
+    // Whatever else is to be said of it, for as long as it is in the hand.
+    asks(
+        &mut device,
+        SyncDeviceAttentionLevel::Failed,
+        &["sync_failed"],
+    );
+    let safe = words::state_read(&device, &clock);
+    assert_eq!(
+        (safe.mark, safe.words.as_str(), safe.ejected),
+        (Mark::here(Status::Ok), "Safe to unplug", true)
+    );
+    assert_eq!(words::state(&device.device, &clock), safe);
+    let ejected = words::away(&device.device, &safe, &clock);
+    assert!(
+        ejected
+            .as_ref()
+            .is_some_and(|said| said.starts_with("Ejected today at ")),
+        "{ejected:?}"
+    );
+    assert_eq!(
+        words::safe_until(&device.device),
+        Some(NOW - 60_000 + words::SAFE_TO_UNPLUG_MS)
+    );
+
+    // To the millisecond: five minutes after it was ejected it is only away.
+    asks(&mut device, SyncDeviceAttentionLevel::None, &[]);
+    clock.now = NOW - 60_000 + words::SAFE_TO_UNPLUG_MS - 1;
+    assert!(words::state(&device.device, &clock).ejected);
+    clock.now += 1;
+    let after = words::state_read(&device, &clock);
+    assert_eq!(
+        (after.mark, after.words.as_str(), after.ejected),
+        (Mark::away(Status::Quiet), "Not connected", false)
+    );
+    // When it was ejected is still said beside it.
+    assert_eq!(words::away(&device.device, &after, &clock), ejected);
+
+    // One pulled out without being ejected was never safe, and says since
+    // when it has been away where that is known.
+    device.device.connection.ejected_at_ms = None;
+    clock.now = NOW;
+    let pulled = words::state_read(&device, &clock);
+    assert_eq!(
+        (pulled.words.as_str(), pulled.ejected),
+        ("Not connected", false)
+    );
+    assert_eq!(words::safe_until(&device.device), None);
+    let since = words::away(&device.device, &pulled, &clock);
+    assert!(
+        since
+            .as_ref()
+            .is_some_and(|said| said.starts_with("since today at ")),
+        "{since:?}"
+    );
+    device.device.connection.since_ms = None;
+    assert_eq!(words::away(&device.device, &pulled, &clock), None);
+    // Under another state, that it is away is said beside it.
+    let unset = new(device.clone());
+    let state = words::state_read(&unset, &clock);
+    assert_eq!(
+        words::away(&unset.device, &state, &clock).as_deref(),
+        Some("Not connected")
+    );
+
+    // One that is back is as any other that is here.
+    device.device.connection.attached = true;
+    device.device.connection.ejected_at_ms = Some(NOW);
+    assert_eq!(words::safe_until(&device.device), None);
+    assert_eq!(words::away(&device.device, &pulled, &clock), None);
 }
 
 #[test]
@@ -2826,41 +3867,52 @@ fn every_word_listed_in_the_contracts_guide_is_one_this_client_has() {
 }
 
 #[test]
-fn a_last_sync_says_how_it_ended_and_what_it_did() {
+fn a_last_sync_says_when_it_ended_and_how_far_it_came_where_that_was_not_all_the_way() {
     let clock = clock();
     let mut device = player(1, "Player");
+    let at = crate::settings::words::when(NOW - DAY, &clock);
+    // What it did when it did everything is the Changes tile's to say.
     assert_eq!(
-        words::last_run(&device, None, &clock),
-        "Last synced yesterday at 20:53 · 46 done, 1 GB copied".replace(
-            "20:53",
-            &crate::settings::words::when(NOW - DAY, &clock)[13..]
-        )
+        words::last_run(&device, &clock),
+        format!("Last synced {at}")
     );
-    let mut ended_as = |outcome: &str, done, total, failed| {
-        device.device.last_sync = Some(read!(json!({ "at": NOW, "outcome": outcome })));
-        device.run = Some(read!(ended(4, outcome, done, total)));
+    let mut ended = |outcome: &str, done, total| {
+        ended_as(&mut device, 4, outcome, done, total);
         asks(
             &mut device,
             SyncDeviceAttentionLevel::Failed,
             &["sync_failed"],
         );
-        words::last_run(&device, failed, &clock)
+        words::last_run(&device, &clock)
     };
-    let part = ended_as("failed_in_part", 45, 47, Some(2));
+    let part = ended("failed_in_part", 45, 47);
     assert!(
-        part.starts_with("Last synced today")
-            && part.ends_with("45 of 47 done, 1 GB copied · 2 failed"),
+        part.starts_with("Last synced today") && part.ends_with("· 45 of 47 done, 2 failed"),
         "{part}"
     );
-    assert!(ended_as("cut_off", 4, 47, None).starts_with("Cut off today"));
-    assert!(ended_as("stopped", 4, 47, None).starts_with("Stopped today"));
-    assert!(ended_as("failed", 0, 47, None).starts_with("Failed today"));
-    // While another goes on, what it has done so far is not the last one's.
+    let cut_off = ended("cut_off", 4, 47);
+    assert!(
+        cut_off.starts_with("Cut off today") && cut_off.ends_with("· 4 of 47 done"),
+        "{cut_off}"
+    );
+    assert!(ended("stopped", 4, 47).starts_with("Stopped today"));
+    // One that had nothing to do has nothing to count.
+    let failed = ended("failed", 0, 0);
+    assert!(
+        failed.starts_with("Failed today") && !failed.contains(" of "),
+        "{failed}"
+    );
+    // While another goes on, it is still the last one that is said: the
+    // device's own, which the run under way has no part in.
     device.run = Some(running(5, true));
-    assert!(words::last_run(&device, None, &clock).starts_with("Failed today"));
-    assert!(!words::last_run(&device, None, &clock).contains("of 47"));
+    assert_eq!(words::last_run(&device, &clock), failed);
+    // One that failed because the plan had changed wrote nothing, and is
+    // said to have been tried.
+    ended_as(&mut device, 4, "failed", 0, 0);
+    asks(&mut device, SyncDeviceAttentionLevel::None, &[]);
+    assert!(words::last_run(&device, &clock).starts_with("Last tried today"));
     device.device.last_sync = None;
-    assert_eq!(words::last_run(&device, None, &clock), "Not synced yet.");
+    assert_eq!(words::last_run(&device, &clock), "Not synced yet");
 }
 
 #[test]
@@ -2895,7 +3947,7 @@ fn sizes_and_times_are_said_as_a_person_would() {
         ("lots", None),
         ("nan", None),
     ] {
-        assert_eq!(super::music::gigabytes(text), bytes, "{text}");
+        assert_eq!(super::rules::gigabytes(text), bytes, "{text}");
     }
 }
 
@@ -3000,7 +4052,7 @@ fn connect_by_is_said_while_a_player_is_away_and_its_plays_are_sent() {
     let clock = clock();
     let mut device = player(1, "Player");
     device.device.connect_by_ms = Some(NOW + 2 * DAY);
-    let say = |device: &SyncDeviceDetail| super::plays::connect_by(device, &clock);
+    let say = |device: &SyncDeviceDetail| super::history::connect_by(device, &clock);
     assert_eq!(say(&device), None, "it is here");
     device.device.connection.attached = false;
     let ahead = say(&device);
@@ -3041,31 +4093,48 @@ fn what_is_worth_knowing_is_said_by_its_word_and_a_large_copy_warns_of_rockboxs_
             .map(str::to_owned)
             .to_vec();
     }
-    assert_eq!(super::sync::notes(&device).len(), 1);
+    assert_eq!(super::changes::notes(&device).len(), 1);
     device.device.connection.mode = Some(ritornel_contract::SyncDeviceMode::RockboxUsb);
-    assert_eq!(super::sync::notes(&device).len(), 1, "a small one is fine");
+    assert_eq!(
+        super::changes::notes(&device).len(),
+        1,
+        "a small one is fine"
+    );
     if let Some(plan) = &mut device.plan {
         plan.figures.to_copy_bytes = 40_000_000_000;
     }
-    assert_eq!(super::sync::notes(&device).len(), 2);
+    assert_eq!(super::changes::notes(&device).len(), 2);
 }
 
 #[test]
-fn a_device_is_said_to_have_synced_only_where_a_run_came_to_its_end() {
-    let clock = clock();
+fn what_is_known_of_a_device_is_listed_behind_its_name_by_what_it_is() {
     let mut device = player(1, "Player");
-    for (outcome, starts) in [
-        (SyncDeviceOutcome::Complete, "synced "),
-        (SyncDeviceOutcome::FailedInPart, "synced "),
-        (SyncDeviceOutcome::Failed, "last tried "),
-        (SyncDeviceOutcome::CutOff, "last tried "),
-    ] {
-        if let Some(last) = &mut device.device.last_sync {
-            last.outcome = outcome;
-        }
-        let said = words::synced(&device.device, &clock);
-        assert!(said.is_some_and(|said| said.starts_with(starts)));
-    }
+    device.device.connection.mode = Some(ritornel_contract::SyncDeviceMode::DiskMode);
+    let said = words::about(&device, Some("the hub"));
+    assert_eq!(
+        said,
+        [
+            ("Player", "Invented Player".to_owned()),
+            ("Firmware", "Rockbox 4.0".to_owned()),
+            ("File system", "FAT32".to_owned()),
+            ("Capacity", "495 GB".to_owned()),
+            ("Layout", "Artist / Album / 01 Title, in Music".to_owned()),
+            ("Connection", "USB 2.0 · Disk Mode".to_owned()),
+            ("Connected to", "the hub".to_owned()),
+        ]
+    );
+    // A folder is no player, and says where it is to one who may know.
+    let folder = folder(1, "Folder");
+    let said = words::about(&folder, None);
+    let whats: Vec<&str> = said.iter().map(|(what, _)| *what).collect();
+    assert_eq!(whats, ["Folder", "File system", "Capacity", "Layout"]);
+    let mut hidden = folder;
+    hidden.facts.path = None;
+    assert!(
+        words::about(&hidden, None)
+            .iter()
+            .all(|(what, _)| *what != "Folder")
+    );
 }
 
 struct Box_(Status);
@@ -3076,15 +4145,13 @@ impl gpui::Render for Box_ {
         _: &mut gpui::Window,
         _: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
+        let room = read!(json!({
+            "capacityBytes": 1_000, "reserveBytes": 10, "managedBytes": 1,
+            "unmanagedBytes": 0, "freeBytes": 999, "basis": "live",
+        }));
         gpui::div()
             .w(px(700.))
-            .child(super::room::bar(
-                &read!(json!({
-                    "capacityBytes": 1_000, "reserveBytes": 10, "managedBytes": 1,
-                    "unmanagedBytes": 0, "freeBytes": 999, "basis": "live",
-                })),
-                None,
-            ))
+            .child(super::room::bar(&folder_with(room), &room, None))
             .child(crate::marks::said(self.0.into(), "here"))
             .into_any_element()
     }

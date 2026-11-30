@@ -66,6 +66,20 @@ const ICONS: &[(&str, &str, bool)] = &[
     ("chevron", "M4 6.2 8 10.2l4-4", true),
     ("chevronRight", "M6.2 4l4 4-4 4", true),
     ("menu", "M2.5 4h11M2.5 8h11M2.5 12h11", true),
+    // A device that was ejected, and may be unplugged.
+    (
+        "eject",
+        "M8 2.6 13.4 9.4H2.6zM2.6 11.2h10.8v2.2H2.6z",
+        false,
+    ),
+    // What is known of a thing, behind it.
+    (
+        "info",
+        "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 7.4v3.4M8 5.1v.1",
+        true,
+    ),
+    // A file that is no track of the library's.
+    ("file", "M4 1.8h5l3 3v9.4H4zM9 2v3h3", true),
     // A place to play: a speaker's cabinet, its cone and its tweeter.
     (
         "speaker",

@@ -1,19 +1,25 @@
-//! The Plays view of a player's page: what was played on it, when, and what
-//! became of sending each to Last.fm.
+//! History, of a player's page: what was played on it, when, and what
+//! became of sending each to Last.fm, under the settings for importing and
+//! scrobbling its plays.
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, px,
+use gpui::{ClickEvent, Context, Div, InteractiveElement, ParentElement, Styled, div, px};
+use ritornel_contract::{
+    SyncDeviceAttentionLevel, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFirstPlays,
+    SyncDeviceLogging, SyncDeviceNotSent, SyncDevicePlay, SyncDeviceSettings,
 };
-use ritornel_contract::{SyncDeviceDetail, SyncDeviceNotSent, SyncDevicePlay};
 
 use super::model::{Devices, Open};
+use super::rows::{self, Row};
 use super::{DevicesPage, choice, label, more, words};
 use crate::controls;
 use crate::marks::said;
-use crate::settings::words::{Clock, when, when_capital};
+use crate::settings::words::{Clock, when_capital};
 use crate::theme::{self, Status};
-use crate::words::plural;
+use crate::words::{plural, thousands};
+
+/// How wide the column of when a play was made is.
+const WHEN: f32 = 128.;
 
 /// After how many days away a player can be asked for.
 const REMIND: [Option<u32>; 5] = [None, Some(7), Some(10), Some(13), Some(30)];
@@ -62,23 +68,8 @@ pub(super) fn connect_by(
     })
 }
 
-/// What came back, counted.
-pub(super) fn summary(detail: &SyncDeviceDetail, clock: &Clock) -> String {
-    let Some(plays) = &detail.plays else {
-        return "Its plays haven’t been read yet.".to_owned();
-    };
-    let Some(read) = plays.last_read_ms else {
-        return "Its plays haven’t been read yet.".to_owned();
-    };
-    format!(
-        "{} · last read {}",
-        plural(plays.count, "play"),
-        when(read, clock)
-    )
-}
-
 impl DevicesPage {
-    pub(super) fn plays_view(
+    pub(super) fn history_view(
         &mut self,
         model: &Devices,
         open: &Open,
@@ -86,23 +77,20 @@ impl DevicesPage {
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
-        let mut view = div().flex().flex_col().gap(px(16.));
-        if let Some((status, what, then)) = connect_by(detail, clock) {
-            view = view.child(
-                controls::notice(status, what, then, None).debug_selector(|| "connect-by".into()),
-            );
-        }
+        let mut view = div().flex().flex_col();
         let may_change = model.may_change();
         let Some(settings) = model.settings() else {
             return view;
         };
-        let (read_plays, scrobble, remind_after) = (
+        let (import, scrobble, remind_after) = (
             settings.read_plays,
             settings.scrobble_plays,
             settings.remind_after_days,
         );
         view = view.child(
             div()
+                .debug_selector(|| "play-settings".into())
+                .mb(px(14.))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -111,25 +99,25 @@ impl DevicesPage {
                 .text_size(px(13.))
                 .child(controls::toggle(
                     "read-plays",
-                    "Read plays",
-                    read_plays,
+                    "Import plays",
+                    import,
                     may_change,
                     cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
                             devices.set(
                                 cx,
-                                |settings| settings.read_plays = !read_plays,
-                                |params| params.read_plays = Some(!read_plays),
+                                |settings| settings.read_plays = !import,
+                                |params| params.read_plays = Some(!import),
                             );
                         });
                     }),
                 ))
                 .child(controls::toggle(
                     "scrobble-plays",
-                    "Scrobble plays",
+                    "Scrobble to Last.fm",
                     scrobble,
-                    // There are none to send where none are read.
-                    may_change && read_plays,
+                    // There are none to send where none are imported.
+                    may_change && import,
                     cx.listener(move |page, _, _, cx| {
                         page.devices.update(cx, |devices, cx| {
                             devices.set(
@@ -145,7 +133,7 @@ impl DevicesPage {
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(label("Remind me to connect it"))
+                        .child(label("Remind to connect"))
                         .child(
                             controls::pop_up(
                                 "device-remind",
@@ -192,61 +180,57 @@ impl DevicesPage {
                         ),
                 ),
         );
-        view = view.child(
-            div()
-                .text_size(px(13.))
-                .text_color(theme::dim())
-                .child(summary(detail, clock)),
-        );
-        if let Some(line) = clock_line(detail) {
-            view = view.child(
-                div()
-                    .debug_selector(|| "clock-off".into())
-                    .max_w(px(680.))
-                    .text_size(px(13.))
-                    .child(said(Status::Need.into(), line)),
-            );
+        // What a first sync would bring in, before there is anything else.
+        if let Some(first) = detail.plan.as_ref().and_then(|plan| plan.first_plays) {
+            view = view.child(rows::line(first_plays(&first)));
         }
-        if let Some(plays) = &detail.plays {
+        let counts: Vec<Div> = detail
+            .plays
+            .iter()
+            .flat_map(|plays| &plays.deliveries)
+            .filter(|one| one.count > 0)
+            .map(|one| {
+                let (_, status) = words::delivery(one.delivery);
+                said(status.into(), words::delivered(one.delivery, one.count)).flex_none()
+            })
+            .collect();
+        if !counts.is_empty() {
             view = view.child(
-                div()
-                    .flex()
+                rows::bar()
+                    .debug_selector(|| "play-counts".into())
                     .flex_wrap()
                     .gap_x(px(18.))
-                    .gap_y(px(4.))
-                    .text_size(px(12.5))
+                    .text_size(px(13.))
                     .text_color(theme::dim())
-                    .children(
-                        plays
-                            .deliveries
-                            .iter()
-                            .filter(|one| one.count > 0)
-                            .map(|one| {
-                                let (_, status) = words::delivery(one.delivery);
-                                said(status.into(), words::delivered(one.delivery, one.count))
-                            }),
-                    ),
+                    .children(counts),
             );
         }
         if let Some(problem) = &open.plays.problem {
-            view = view.child(problem.notice(
+            view = view.child(div().mb(px(8.)).child(problem.notice(
                 "Its plays could not be read.",
                 cx.listener(|page, _, _, cx| {
                     page.devices
                         .update(cx, |devices, cx| devices.read_plays(cx));
                 }),
-            ));
+            )));
         }
         let Some((total, plays)) = &open.plays.read else {
             return view;
         };
         if plays.is_empty() {
+            let imported = detail
+                .plays
+                .as_ref()
+                .is_some_and(|plays| plays.last_read_ms.is_some());
             return view.child(
-                div()
-                    .debug_selector(|| "no-plays".into())
-                    .text_size(px(13.))
-                    .text_color(theme::dim())
-                    .child("No plays have come from it yet."),
+                rows::line(if !import {
+                    "Importing plays is off."
+                } else if imported {
+                    "No plays yet."
+                } else {
+                    "Its plays haven’t been imported yet."
+                })
+                .debug_selector(|| "no-plays".into()),
             );
         }
         let mut list = div().flex().flex_col();
@@ -286,57 +270,88 @@ impl DevicesPage {
             .at_ms
             .map_or_else(|| "No time".to_owned(), |at| when_capital(at, clock));
         let (delivery, status) = words::delivery(play.delivery);
-        div()
-            .debug_selector(|| "play-row".into())
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_h(px(42.))
-            .py(px(4.))
-            .child(self.thumbs.cover(play.art_id))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(550.))
-                            .child(title),
-                    )
-                    .children(under.map(|under| {
-                        div()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .line_height(px(16.))
-                            .text_color(theme::dim())
-                            .child(under)
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(170.))
-                    .text_size(px(12.5))
-                    .text_color(theme::dim())
-                    .child(at),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(230.))
-                    .text_size(px(12.5))
-                    .text_color(theme::dim())
-                    .child(said(status.into(), delivery)),
-            )
+        let row = Row::new(title)
+            .lead(self.thumbs.cover(play.art_id))
+            .sub(under);
+        // A play says what became of it only where it was not sent as it
+        // should be: the counts above say the rest.
+        let row = if play.delivery == SyncDeviceDelivery::Accepted {
+            row
+        } else {
+            row.about_with(said(status.into(), delivery))
+        };
+        row.end(
+            div()
+                .w_full()
+                .text_right()
+                .whitespace_nowrap()
+                .text_size(px(12.5))
+                .text_color(theme::dim())
+                .child(at),
+            WHEN,
+        )
+        .draw()
+        .debug_selector(|| "play-row".into())
     }
 }
 
+/// What a first sync would bring in of a player's plays.
+fn first_plays(first: &SyncDeviceFirstPlays) -> String {
+    let mut line = format!(
+        "{} on it, {} of them of music in your library",
+        plural(first.read, "play"),
+        thousands(first.matched)
+    );
+    if first.to_scrobble > 0 {
+        line.push_str(&format!(
+            ", {} to be scrobbled",
+            thousands(first.to_scrobble)
+        ));
+    }
+    line.push('.');
+    line
+}
+
+/// What a player's own state keeps from its history, each as a warning for
+/// the state's card: plays being lost, a date to connect it by, a clock that
+/// is wrong.
+pub(super) fn warnings(
+    detail: &SyncDeviceDetail,
+    settings: Option<&SyncDeviceSettings>,
+    clock: &Clock,
+) -> Vec<(&'static str, Status, String, String)> {
+    let mut warnings = Vec::new();
+    // A player that logs nothing says so even where it is ignored, as long
+    // as its plays are wanted.
+    let wanted = settings.is_some_and(|settings| settings.read_plays);
+    let logging_off = wanted
+        && detail.probe.as_ref().is_some_and(|probe| {
+            probe.logging == SyncDeviceLogging::Off
+                || probe.notes.iter().any(|note| note == "logging_off")
+        });
+    let said_so = detail
+        .device
+        .attention
+        .reasons
+        .iter()
+        .any(|one| one.reason == "logging_off");
+    if logging_off && !said_so {
+        let (what, then) = words::attention("logging_off", SyncDeviceAttentionLevel::Failed);
+        warnings.push(("logging_off", Status::Fail, what, then));
+    }
+    if let Some((status, what, then)) = connect_by(detail, clock) {
+        warnings.push(("connect-by", status, what, then));
+    }
+    if let Some((status, what, then)) = clock_off(detail) {
+        warnings.push(("clock-off", status, what, then));
+    }
+    warnings
+}
+
 /// Whether a player's clock was wrong when it was read, or could not be
-/// checked while that keeps plays from being sent.
-fn clock_line(detail: &SyncDeviceDetail) -> Option<String> {
+/// checked while that keeps plays from being sent: what is wrong, and what
+/// to do about it.
+fn clock_off(detail: &SyncDeviceDetail) -> Option<(Status, String, String)> {
     let probe = detail.probe.as_ref()?;
     if let Some(clock) = probe.clock {
         let off = clock.device_ms - clock.host_ms;
@@ -345,20 +360,27 @@ fn clock_line(detail: &SyncDeviceDetail) -> Option<String> {
         }
         let by = words::span(off.unsigned_abs());
         let way = if off > 0 { "ahead" } else { "behind" };
-        return Some(format!(
-            "Its clock is {by} {way}. Set it on the player, so that plays have the right time."
+        return Some((
+            Status::Need,
+            format!("Its clock is {by} {way}."),
+            "Set it on the player, so that plays have the right time.".to_owned(),
         ));
     }
     let held = detail.plays.as_ref().is_some_and(|plays| {
         plays.deliveries.iter().any(|one| {
             one.count > 0
                 && one.delivery
-                    == ritornel_contract::SyncDeviceDelivery::NotSent {
+                    == SyncDeviceDelivery::NotSent {
                         why: SyncDeviceNotSent::ClockUnchecked,
                     }
         })
     });
+    // Nothing can be done about it now, so it is a note and no warning.
     held.then(|| {
-        "Its clock couldn’t be checked, so plays are kept in your history and not sent.".to_owned()
+        (
+            Status::Quiet,
+            "Its clock couldn’t be checked.".to_owned(),
+            "Plays read then are in your history and aren’t scrobbled.".to_owned(),
+        )
     })
 }

@@ -1,0 +1,260 @@
+//! The four tiles of a device's page: Changes, On device, Rules and History,
+//! always in that order and each always about the same thing. A tile says
+//! how its part stands in a figure and a few words, and opens it. Every
+//! figure has one home: how much there is to do is Changes', what is there
+//! On device's, what is wanted Rules', and bytes and room the bar's.
+
+use ritornel_contract::{
+    SyncDeviceDetail, SyncDeviceOutcome, SyncDeviceRole, SyncDeviceSettings, SyncDeviceSourceSpec,
+    SyncDeviceStepName,
+};
+
+use super::changes;
+use super::model::{Open, View};
+use super::words::{self, size, span};
+use crate::settings::words::{Clock, when};
+use crate::theme::Status;
+use crate::words::{plural, thousands};
+
+/// What a tile says where there is nothing to count.
+const DASH: &str = "—";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Tile {
+    pub(super) view: View,
+    pub(super) label: &'static str,
+    pub(super) value: String,
+    pub(super) sub: String,
+    /// What the words under the figure say went wrong or waits, after its
+    /// mark.
+    pub(super) status: Option<Status>,
+    /// Whether the figure is as the device was when last seen.
+    pub(super) stale: bool,
+}
+
+impl Tile {
+    fn new(
+        view: View,
+        label: &'static str,
+        value: impl Into<String>,
+        sub: impl Into<String>,
+    ) -> Self {
+        Self {
+            view,
+            label,
+            value: value.into(),
+            sub: sub.into(),
+            status: None,
+            stale: false,
+        }
+    }
+
+    /// Whether the figure says there is nothing, and is drawn quietly.
+    pub(super) fn quiet(&self) -> bool {
+        self.stale || matches!(self.value.as_str(), "None" | "Off" | DASH)
+    }
+}
+
+/// The tiles of a device, as it stands. A device with no plays has no
+/// History.
+pub(super) fn of(
+    open: &Open,
+    detail: &SyncDeviceDetail,
+    settings: &SyncDeviceSettings,
+    sources: &[SyncDeviceSourceSpec],
+    clock: &Clock,
+) -> Vec<Tile> {
+    // What was last seen of a device that is away is said, and said quietly.
+    let stale = !detail.device.connection.attached && open.running().is_none();
+    let mut tiles = vec![
+        Tile {
+            stale,
+            ..changes(open, detail)
+        },
+        Tile {
+            stale,
+            ..on_device(detail)
+        },
+        rules(detail, sources),
+    ];
+    if detail.capabilities.plays {
+        tiles.push(history(detail, settings, clock));
+    }
+    tiles
+}
+
+fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
+    let tile = |value: String, sub: String| Tile::new(View::Changes, "Changes", value, sub);
+    if let Some(run) = open.running() {
+        let step = words::step(run);
+        let copying = step == Some(SyncDeviceStepName::Copy);
+        let written = copying || step == Some(SyncDeviceStepName::Finish);
+        let of = format!("of {}", size(run.bytes_total));
+        let value = if written {
+            size(run.bytes_done)
+        } else {
+            DASH.to_owned()
+        };
+        if run.actions_failed > 0 {
+            return Tile {
+                status: Some(Status::Fail),
+                ..tile(value, format!("{} failed", thousands(run.actions_failed)))
+            };
+        }
+        let sub = match run.eta_ms.filter(|_| copying) {
+            Some(eta) => format!("{of} · {} left", span(eta)),
+            None => of,
+        };
+        return tile(value, sub);
+    }
+    let Some(plan) = &detail.plan else {
+        let sub = if detail.device.connection.attached {
+            "being worked out"
+        } else {
+            "worked out when connected"
+        };
+        return tile(DASH.to_owned(), sub.to_owned());
+    };
+    let figures = if open.skip_retags {
+        plan.figures_skipping_retags
+    } else {
+        plan.figures
+    };
+    let counts = &plan.counts;
+    // What the last run left undone is the first thing to know of the next.
+    let failed = detail
+        .device
+        .last_sync
+        .filter(|last| last.outcome != SyncDeviceOutcome::Complete)
+        .map(|last| last.actions_failed)
+        .filter(|failed| *failed > 0);
+    let after_failure = |made: Tile| match failed {
+        Some(failed) => Tile {
+            sub: format!("{} failed last time", thousands(failed)),
+            status: Some(Status::Fail),
+            ..made
+        },
+        None => made,
+    };
+    if figures.to_copy_bytes > 0 {
+        let to_copy = if figures.exact {
+            "to copy"
+        } else {
+            "to copy, about"
+        };
+        let sub = if detail.device.connection.attached {
+            format!("{to_copy} · {}", span(figures.estimated_ms))
+        } else {
+            to_copy.to_owned()
+        };
+        return after_failure(tile(size(figures.to_copy_bytes), sub));
+    }
+    if counts.remove.tracks > 0 {
+        return after_failure(tile(
+            size(counts.remove.bytes),
+            format!("to remove · {}", plural(counts.remove.tracks, "track")),
+        ));
+    }
+    if counts.conflict.tracks > 0 {
+        return tile(
+            plural(counts.conflict.tracks, "file"),
+            "need a choice".to_owned(),
+        );
+    }
+    if counts.blocked.tracks > 0 {
+        return tile(
+            plural(counts.blocked.tracks, "track"),
+            "can’t be sent".to_owned(),
+        );
+    }
+    if changes::all(counts) > 0 {
+        // Only what was left for another day.
+        return tile("None".to_owned(), "retags skipped".to_owned());
+    }
+    let sub = match detail.device.last_sync {
+        Some(last) if last.actions_done > 0 => {
+            format!("last sync {}", plural(last.actions_done, "track"))
+        }
+        Some(_) => "last sync no changes".to_owned(),
+        None => "not synced yet".to_owned(),
+    };
+    tile("None".to_owned(), sub)
+}
+
+fn on_device(detail: &SyncDeviceDetail) -> Tile {
+    let facts = &detail.facts;
+    let value = if facts.albums > 0 {
+        plural(facts.albums, "album")
+    } else {
+        "None".to_owned()
+    };
+    Tile::new(
+        View::OnDevice,
+        "On device",
+        value,
+        plural(facts.tracks, "track"),
+    )
+}
+
+fn rules(detail: &SyncDeviceDetail, sources: &[SyncDeviceSourceSpec]) -> Tile {
+    let rules = sources
+        .iter()
+        .filter(|spec| spec.role != SyncDeviceRole::LeaveOut)
+        .count() as u64;
+    let value = if rules > 0 {
+        plural(rules, "rule")
+    } else {
+        "None".to_owned()
+    };
+    let tile = |sub: String| Tile::new(View::Rules, "Rules", value.clone(), sub);
+    let Some(plan) = &detail.plan else {
+        return tile(if rules > 0 {
+            String::new()
+        } else {
+            "nothing chosen".to_owned()
+        });
+    };
+    if !plan.fits {
+        let over = detail.room.as_ref().and_then(|room| room.over_bytes);
+        return Tile {
+            status: Some(Status::Need),
+            ..tile(match over {
+                Some(over) => format!("{} too much", size(over)),
+                None => "doesn’t all fit".to_owned(),
+            })
+        };
+    }
+    if plan.wanted.tracks == 0 {
+        return tile("nothing chosen".to_owned());
+    }
+    tile(format!(
+        "{} · {}",
+        plural(plan.wanted.albums, "album"),
+        size(plan.wanted.bytes)
+    ))
+}
+
+fn history(detail: &SyncDeviceDetail, settings: &SyncDeviceSettings, clock: &Clock) -> Tile {
+    let tile = |value: String, sub: String| Tile::new(View::History, "History", value, sub);
+    if !settings.read_plays {
+        return tile("Off".to_owned(), "plays not imported".to_owned());
+    }
+    let plays = detail.plays.as_ref();
+    let read = plays.and_then(|plays| plays.last_read_ms);
+    let count = plays.map_or(0, |plays| plays.count);
+    let value = match read {
+        Some(_) => plural(count, "play"),
+        None if count > 0 => plural(count, "play"),
+        None => "None".to_owned(),
+    };
+    let sub = match read {
+        // Today's is told by its time alone, which is all a tile has room
+        // for.
+        Some(read) => {
+            let at = when(read, clock);
+            format!("imported {}", at.strip_prefix("today at ").unwrap_or(&at))
+        }
+        None => "not imported yet".to_owned(),
+    };
+    tile(value, sub)
+}

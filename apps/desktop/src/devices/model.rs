@@ -10,6 +10,7 @@
 //! lands, and a read that failed says so beside it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,15 +18,16 @@ use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Client, Error, idempotency_key};
 use ritornel_contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
-    DevicesList, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync, DevicesUnmanaged,
-    JobsCancel, ListClose, ListOpen, Method,
+    DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
+    DevicesUnmanaged, JobsCancel, ListClose, ListOpen, Method,
 };
 use ritornel_contract::{
     AddSyncFolderParams, ErrorCode, Event, Id, JobCancelParams, ListOpenParams, NoParams,
     Predicate, ResolveSyncDeviceParams, Row, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
     SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDetail,
-    SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceIcon, SyncDeviceKind, SyncDeviceOutcome,
+    SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceIcon, SyncDeviceKind,
+    SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceMusicTrackRow, SyncDeviceOutcome,
     SyncDevicePageParams, SyncDeviceParams, SyncDevicePlay, SyncDevicePurpose,
     SyncDeviceResolution, SyncDeviceRow, SyncDeviceRun, SyncDeviceRunState, SyncDeviceSettings,
     SyncDeviceSetup, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceStepName,
@@ -74,12 +76,18 @@ impl Reading {
     }
 }
 
-/// The views of a device's page.
+/// The parts of a device's page: each has a tile that says how it stands,
+/// and the one chosen is listed under them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
-    Sync,
-    Music,
-    Plays,
+    /// What a sync would do, or while one runs, what is left of it.
+    Changes,
+    /// The music on it, and the files that are not Ritornel's.
+    OnDevice,
+    /// What decides the music, and the form it is sent in.
+    Rules,
+    /// What was played on it.
+    History,
 }
 
 /// Which actions are listed.
@@ -99,9 +107,9 @@ pub(crate) enum Whose {
 }
 
 /// The tracks of an open group.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Group {
-    pub(crate) rows: Vec<SyncDeviceTrackRow>,
+#[derive(Debug, Clone)]
+pub(crate) struct Group<T> {
+    pub(crate) rows: Vec<T>,
     pub(crate) total: u64,
 }
 
@@ -111,8 +119,26 @@ pub(crate) struct Rows {
     pub(crate) whose: Whose,
     pub(crate) total: u64,
     pub(crate) rows: Vec<SyncDeviceRow>,
-    pub(crate) groups: BTreeMap<String, Group>,
+    pub(crate) groups: BTreeMap<String, Group<SyncDeviceTrackRow>>,
 }
+
+/// The music on a device, as last read.
+#[derive(Debug, Clone)]
+pub(crate) struct Music {
+    pub(crate) total: u64,
+    pub(crate) rows: Vec<SyncDeviceMusicRow>,
+    pub(crate) groups: BTreeMap<String, Group<SyncDeviceMusicTrackRow>>,
+}
+
+/// What each format would come to, as last read, and the plan it was read
+/// beside: another plan's are not this one's.
+struct Formats {
+    of: Option<u64>,
+    read: Result<Vec<SyncDeviceFormatOffer>, String>,
+}
+
+/// What is done with the formats once they are read.
+type Offered = Box<dyn FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp)>;
 
 /// A list read a page at a time from its start.
 pub(crate) struct Pages<T> {
@@ -185,8 +211,13 @@ pub(crate) struct Open {
     live: Option<Live>,
     pub(crate) problem: Option<Problem>,
     reading: Reading,
-    /// The view chosen, or the one a device opens on.
+    /// The part chosen by its tile.
     view: Option<View>,
+    /// The part a device opens on, where the work is: settled as it is first
+    /// read, and again as a run begins or ends.
+    auto: Option<View>,
+    /// Whether a run was under way when that was settled.
+    ran: bool,
     pub(crate) shown: Shown,
     pub(crate) group_by: SyncDeviceGroupBy,
     pub(crate) rows: Option<Rows>,
@@ -203,11 +234,24 @@ pub(crate) struct Open {
     pub(crate) skip_retags: bool,
     /// Whether the plan changed under the person as they acted on it.
     pub(crate) plan_changed: bool,
+    /// The music on it, once it is looked at.
+    pub(crate) music: Option<Music>,
+    pub(crate) music_problem: Option<Problem>,
+    music_reading: Reading,
+    /// What it is grouped by, how many rows are wanted, and the groups open.
+    pub(crate) music_by: SyncDeviceGroupBy,
+    music_want: u64,
+    pub(crate) music_expanded: BTreeSet<String>,
+    /// Whether the files that are not Ritornel's are listed in its place.
+    pub(crate) other_files: bool,
     pub(crate) plays: Pages<SyncDevicePlay>,
     /// The files on it that are not Ritornel's, once they are looked at.
     pub(crate) unmanaged: Option<Pages<SyncDeviceUnmanagedFile>>,
-    /// What each format comes to, while it is read for the menu.
-    formats: Option<Task<()>>,
+    /// What each format comes to, read ahead of its menu.
+    formats: Option<Formats>,
+    formats_reading: Reading,
+    /// The menu that waits for them.
+    formats_then: Option<Offered>,
     /// What the one thing each source names is called.
     pub(crate) names: HashMap<Id, String>,
     /// The names being read, or that were read and are not there.
@@ -256,6 +300,8 @@ impl Open {
             problem: None,
             reading: Reading::default(),
             view: None,
+            auto: None,
+            ran: false,
             shown: Shown::All,
             group_by: SyncDeviceGroupBy::Album,
             rows: None,
@@ -267,38 +313,86 @@ impl Open {
             left: None,
             skip_retags: false,
             plan_changed: false,
+            music: None,
+            music_problem: None,
+            music_reading: Reading::default(),
+            music_by: SyncDeviceGroupBy::Album,
+            music_want: PAGE,
+            music_expanded: BTreeSet::new(),
+            other_files: false,
             plays: Pages::default(),
             unmanaged: None,
             formats: None,
+            formats_reading: Reading::default(),
+            formats_then: None,
             names: HashMap::new(),
             naming: HashMap::new(),
         }
     }
 
-    /// The view shown: the one chosen, or Music for a device that is not set
-    /// up and Sync for one that is. A folder has no plays.
+    /// A device as it was read, with nothing else known of it, for tests of
+    /// what is said of one.
+    #[cfg(test)]
+    pub(crate) fn for_tests(detail: SyncDeviceDetail) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::new(Id::from_bytes([0; 16]))
+        }
+    }
+
+    /// The part shown: the one chosen, or the one the device opened on. A
+    /// folder has no history.
     pub(crate) fn view(&self) -> View {
         let plays = self
             .detail
             .as_ref()
             .is_some_and(|detail| detail.capabilities.plays);
-        match self.view {
-            Some(View::Plays) if !plays => View::Sync,
-            Some(view) => view,
-            None if self
-                .detail
-                .as_ref()
-                .is_some_and(|detail| detail.device.setup == SyncDeviceSetup::New) =>
-            {
-                View::Music
-            }
-            None => View::Sync,
+        let auto = self.auto.unwrap_or(View::OnDevice);
+        match self.view.unwrap_or(auto) {
+            View::History if !plays => auto,
+            view => view,
         }
     }
 
-    /// Whether the formats' sizes are being read, for their menu.
-    pub(crate) fn formats_reading(&self) -> bool {
-        self.formats.is_some()
+    /// Settles the part a device opens on, as it is first read and as a run
+    /// begins or ends. Between those it stays, whatever else changes, so that
+    /// nothing moves under the person.
+    fn settle(&mut self) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let running = self.running().is_some();
+        if self.auto.is_none() || running != self.ran {
+            self.auto = Some(opens_on(detail));
+        }
+        self.ran = running;
+    }
+
+    /// What each format would come to, where that was read beside the plan
+    /// shown.
+    pub(crate) fn formats(&self) -> Option<&[SyncDeviceFormatOffer]> {
+        let formats = self
+            .formats
+            .as_ref()
+            .filter(|formats| formats.of == self.plan())?;
+        formats.read.as_deref().ok()
+    }
+
+    /// Whether the formats' menu waits for them to be read.
+    pub(crate) fn formats_awaited(&self) -> bool {
+        self.formats_then.is_some()
+    }
+
+    /// The revision of the plan shown.
+    fn plan(&self) -> Option<u64> {
+        let plan = self.detail.as_ref()?.plan.as_ref()?;
+        Some(plan.plan_revision)
+    }
+
+    /// Whether the rows listed leave out what a run has done: while one is
+    /// under way, what is done is no longer a change to come.
+    fn leaves_out_done(&self) -> bool {
+        self.running().is_some() && !matches!(self.shown, Shown::State(_))
     }
 
     /// What the actions are grouped by. A choice is made, and a reason said,
@@ -346,6 +440,11 @@ impl Open {
             run: run.clone(),
             behind: false,
         });
+        // One that has begun is where the work is. One that has ended is
+        // settled with the read that follows, which says how it then stands.
+        if self.running().is_some() {
+            self.settle();
+        }
         true
     }
 
@@ -370,6 +469,29 @@ impl Open {
             .plan
             .as_ref()
             .map(|plan| Whose::Plan(plan.plan_revision))
+    }
+}
+
+/// The part a device opens on, where the work is: its rules before it is
+/// set up, what a sync would do while anything is to be done, is being done
+/// or went wrong, and otherwise what is on it.
+fn opens_on(detail: &SyncDeviceDetail) -> View {
+    if detail.device.setup == SyncDeviceSetup::New {
+        return View::Rules;
+    }
+    let running = detail
+        .run
+        .as_ref()
+        .is_some_and(|run| run.state != SyncDeviceRunState::Ended);
+    let pending = detail
+        .plan
+        .as_ref()
+        .is_some_and(|plan| super::changes::all(&plan.counts) > 0);
+    let asks = detail.device.attention.level != SyncDeviceAttentionLevel::None;
+    if running || pending || asks {
+        View::Changes
+    } else {
+        View::OnDevice
     }
 }
 
@@ -545,6 +667,9 @@ pub(crate) struct Devices {
     /// Whether the chosen device changed while it was not.
     missed: bool,
     doing: HashMap<Id, Doing>,
+    /// How far each device's run has come, as its last event had it: the
+    /// bytes written and those there are to write.
+    progress: HashMap<Id, (u64, u64)>,
     /// The changes of settings on their way, by device.
     sets: HashMap<Id, Sets>,
     /// Whether the server last known syncs devices.
@@ -591,6 +716,7 @@ impl Devices {
             watched: false,
             missed: false,
             doing: HashMap::new(),
+            progress: HashMap::new(),
             sets: HashMap::new(),
             offered: true,
             adding: false,
@@ -659,12 +785,13 @@ impl Devices {
             || self.open.as_ref().is_some_and(|open| {
                 reading(&open.reading)
                     || reading(&open.rows_reading)
+                    || reading(&open.music_reading)
+                    || reading(&open.formats_reading)
                     || reading(&open.plays.reading)
                     || open
                         .unmanaged
                         .as_ref()
                         .is_some_and(|pages| reading(&pages.reading))
-                    || open.formats_reading()
             })
             || self.changing()
     }
@@ -684,6 +811,17 @@ impl Devices {
     /// What is being asked of the device chosen.
     pub(crate) fn doing(&self) -> Option<Doing> {
         self.doing.get(&self.open.as_ref()?.id).copied()
+    }
+
+    /// How far a device's sync has come, from 0 to 100, once it is known how
+    /// much there is to write.
+    pub(crate) fn percent(&self, device: Id) -> Option<u64> {
+        let open = self.open.as_ref().filter(|open| open.id == device);
+        let (done, total) = match open.and_then(Open::running) {
+            Some(run) => (run.bytes_done, run.bytes_total),
+            None => self.progress.get(&device).copied()?,
+        };
+        (total > 0).then(|| (done.min(total) as f64 / total as f64 * 100.).floor() as u64)
     }
 
     /// The settings of the device chosen as they are shown: with what was
@@ -747,6 +885,7 @@ impl Devices {
         self.offered = devices;
         self.net = Some(net);
         self.doing.clear();
+        self.progress.clear();
         self.sets.clear();
         self.adding = false;
         // Nothing read through the last session is taken now.
@@ -754,12 +893,15 @@ impl Devices {
         if let Some(open) = &mut self.open {
             open.reading = Reading::default();
             open.rows_reading = Reading::default();
+            open.music_reading = Reading::default();
             open.plays.reading = Reading::default();
             if let Some(unmanaged) = &mut open.unmanaged {
                 unmanaged.reading = Reading::default();
             }
             open.naming.clear();
             open.formats = None;
+            open.formats_reading = Reading::default();
+            open.formats_then = None;
             open.gone = None;
             // Another server, or the same begun again, counts from elsewhere.
             open.read_here = false;
@@ -805,6 +947,17 @@ impl Devices {
 
     /// Something of a device changed.
     pub(crate) fn heard(&mut self, event: &SyncDevicesEvent, cx: &mut Context<Self>) {
+        match event
+            .run
+            .as_ref()
+            .filter(|run| run.state != SyncDeviceRunState::Ended)
+        {
+            Some(run) => {
+                let progress = (run.bytes_done, run.bytes_total);
+                self.progress.insert(event.device_id, progress);
+            }
+            None => drop(self.progress.remove(&event.device_id)),
+        }
         let listed = self
             .list
             .iter()
@@ -834,8 +987,9 @@ impl Devices {
             cx.notify();
         }
         let changed = |what| event.changed.contains(&what);
-        let (actions, plays, plan) = (
+        let (actions, music, plays, plan) = (
             changed(SyncDeviceChange::Actions),
+            changed(SyncDeviceChange::Music),
             changed(SyncDeviceChange::Plays),
             changed(SyncDeviceChange::Plan),
         );
@@ -843,6 +997,10 @@ impl Devices {
         // device, which says which plan it is.
         if actions && matches!(open.whose(), Some(Whose::Run(_))) {
             self.read_rows(cx);
+        }
+        // What is to be done to the music on it is the plan's to say too.
+        if music || plan {
+            self.read_music_if_seen(cx);
         }
         if plays {
             self.read_plays_if_seen(cx);
@@ -869,6 +1027,7 @@ impl Devices {
     fn read_open(&mut self, cx: &mut Context<Self>) {
         self.missed = false;
         self.read_detail(cx);
+        self.read_music_if_seen(cx);
         self.read_plays_if_seen(cx);
         if self
             .open
@@ -951,9 +1110,15 @@ impl Devices {
                 }
             }
         }
-        // What was being changed of one that is gone goes with it.
+        // What was being changed of one that is gone goes with it, and how
+        // far a run had come with the run.
         self.sets
             .retain(|id, _| list.iter().any(|device| device.device_id == *id));
+        self.progress.retain(|id, _| {
+            list.iter().any(|device| {
+                device.device_id == *id && device.activity == SyncDeviceActivity::Syncing
+            })
+        });
         let chosen = self.open.as_ref().map(|open| open.id);
         let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == *id));
         let first = in_order(&list).first().map(|device| device.device_id);
@@ -1096,6 +1261,7 @@ impl Devices {
             }
         }
         open.detail = Some(detail);
+        open.settle();
         let whose = open.whose();
         let stale = open.rows_problem.is_some()
             || match &open.rows {
@@ -1109,17 +1275,52 @@ impl Devices {
             self.read_rows(cx);
         }
         self.read_names(cx);
+        self.read_shown(cx);
+        self.read_formats_ahead(cx);
     }
 
+    /// Shows a part of the page, as its tile does.
     pub(crate) fn show(&mut self, view: View, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else {
             return;
         };
         open.view = Some(view);
-        if view == View::Plays && open.plays.read.is_none() {
-            self.read_plays(cx);
-        }
+        self.read_shown(cx);
         cx.notify();
+    }
+
+    /// Reads what the part shown lists and has not yet been read.
+    fn read_shown(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match open.view() {
+            View::OnDevice => {
+                let music = open.music.is_none()
+                    && open.music_problem.is_none()
+                    && open.music_reading.under_way.is_none();
+                // How many files are not Ritornel's is said beside the
+                // music, so they are read with it.
+                let files = open.unmanaged.is_none();
+                if files {
+                    open.unmanaged = Some(Pages::default());
+                }
+                if music {
+                    self.read_music(cx);
+                }
+                if files {
+                    self.read_unmanaged(cx);
+                }
+            }
+            View::History
+                if open.plays.read.is_none()
+                    && open.plays.problem.is_none()
+                    && open.plays.reading.under_way.is_none() =>
+            {
+                self.read_plays(cx);
+            }
+            View::Changes | View::Rules | View::History => {}
+        }
     }
 
     // ------------------------------------------------------------ actions
@@ -1127,7 +1328,7 @@ impl Devices {
     /// Lists only some actions.
     pub(crate) fn filter(&mut self, shown: Shown, cx: &mut Context<Self>) {
         self.relist(cx, |open| {
-            open.view = Some(View::Sync);
+            open.view = Some(View::Changes);
             open.shown = shown;
         });
     }
@@ -1199,6 +1400,7 @@ impl Devices {
             device: id,
             whose,
             shown: open.shown,
+            exclude_done: open.leaves_out_done(),
             by: open.grouped(),
             want: open.want,
             expanded: open.expanded.iter().cloned().collect(),
@@ -1285,13 +1487,137 @@ impl Devices {
         }
     }
 
+    // -------------------------------------------------------------- music
+
+    /// Reads the music on it again, once it has been looked at.
+    fn read_music_if_seen(&mut self, cx: &mut Context<Self>) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.music.is_some() || open.view() == View::OnDevice)
+        {
+            self.read_music(cx);
+        }
+    }
+
+    pub(crate) fn read_music(&mut self, cx: &mut Context<Self>) {
+        let Some(net) = self.net.clone().filter(|net| net.devices) else {
+            return;
+        };
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if !open.music_reading.begins() {
+            return;
+        }
+        retrying(&mut open.music_problem);
+        let id = open.id;
+        let ask = MusicAsk {
+            device: id,
+            by: open.music_by,
+            want: open.music_want,
+            expanded: open.music_expanded.iter().cloned().collect(),
+        };
+        let client = Arc::clone(&net.client);
+        let read = net
+            .rt()
+            .spawn(async move { read_paged(&ask, &client).await });
+        open.music_reading.under_way = Some(cx.spawn(async move |this, cx| {
+            let answer = read.await;
+            let again = this
+                .update(cx, |devices, cx| {
+                    let open = devices.opened(id)?;
+                    match flat(answer) {
+                        Ok((total, rows, groups)) => {
+                            // A group that is no longer there is not asked
+                            // for again.
+                            open.music_expanded.retain(|group| {
+                                rows.iter().any(|row| {
+                                    matches!(row, SyncDeviceMusicRow::Group(row) if row.group_id == *group)
+                                })
+                            });
+                            open.music = Some(Music {
+                                total,
+                                rows,
+                                groups,
+                            });
+                            open.music_problem = None;
+                        }
+                        Err(detail) => fail(&mut open.music_problem, detail),
+                    }
+                    cx.notify();
+                    Some(open.music_reading.again)
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if again {
+                cx.background_executor().timer(SPACING).await;
+            }
+            this.update(cx, |devices, cx| {
+                if devices
+                    .opened(id)
+                    .is_some_and(|open| open.music_reading.ends())
+                {
+                    devices.read_music(cx);
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Groups the music on it otherwise: from the first again.
+    pub(crate) fn group_music(&mut self, by: SyncDeviceGroupBy, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        open.music_by = by;
+        open.music = None;
+        open.music_problem = None;
+        // What is under way answers for the old list.
+        open.music_reading = Reading::default();
+        open.music_want = PAGE;
+        open.music_expanded.clear();
+        self.read_music(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn more_music(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.music_want += PAGE;
+        }
+        self.read_music(cx);
+    }
+
+    /// Opens a group of the music on it, or closes it.
+    pub(crate) fn toggle_music_group(&mut self, group: &str, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if !open.music_expanded.remove(group) {
+            open.music_expanded.insert(group.to_owned());
+            self.read_music(cx);
+        }
+        cx.notify();
+    }
+
+    /// Lists the files that are not Ritornel's in the music's place, or the
+    /// music again.
+    pub(crate) fn list_other_files(&mut self, other: bool, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.other_files = other;
+            cx.notify();
+        }
+    }
+
     // --------------------------------------------------- plays, unmanaged
 
     fn read_plays_if_seen(&mut self, cx: &mut Context<Self>) {
         if self
             .open
             .as_ref()
-            .is_some_and(|open| open.plays.read.is_some() || open.view() == View::Plays)
+            .is_some_and(|open| open.plays.read.is_some() || open.view() == View::History)
         {
             self.read_plays(cx);
         }
@@ -1316,18 +1642,6 @@ impl Devices {
             open.plays.want += PAGE;
         }
         self.read_plays(cx);
-    }
-
-    /// Shows the files that are not Ritornel's, or puts them away.
-    pub(crate) fn review(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-        if open.unmanaged.take().is_none() {
-            open.unmanaged = Some(Pages::default());
-            self.read_unmanaged(cx);
-        }
-        cx.notify();
     }
 
     pub(crate) fn read_unmanaged(&mut self, cx: &mut Context<Self>) {
@@ -1540,12 +1854,18 @@ impl Devices {
                 devices.doing.remove(&id);
                 match answer {
                     Ok(_) => {
-                        // What goes on is on the Sync view, all of it.
+                        // What goes on is under Changes, all of it, until
+                        // the run ends and the device opens where it then
+                        // stands.
+                        if devices
+                            .opened(id)
+                            .is_some_and(|open| open.shown != Shown::All)
+                        {
+                            devices.filter(Shown::All, cx);
+                        }
                         if let Some(open) = devices.opened(id) {
-                            open.view = Some(View::Sync);
-                            if open.shown != Shown::All {
-                                devices.filter(Shown::All, cx);
-                            }
+                            open.view = None;
+                            open.auto = Some(View::Changes);
                         }
                     }
                     // What was shown is no longer the plan. The new one is
@@ -1553,6 +1873,7 @@ impl Devices {
                     Err(error) if code(&error) == Some(ErrorCode::PlanStale) => {
                         if let Some(open) = devices.opened(id) {
                             open.plan_changed = true;
+                            open.view = Some(View::Changes);
                         }
                     }
                     Err(error) => devices.say_failed(&error, cx),
@@ -1920,56 +2241,107 @@ impl Devices {
 
     // -------------------------------------------------------------- formats
 
-    /// Reads what the device's sources come to in each format, and hands
-    /// them to `then`. The server makes a plan for each, so they are read
-    /// only as their menu opens.
-    pub(crate) fn read_formats(
-        &mut self,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp) + 'static,
-    ) {
+    /// Reads what the device's sources come to in each format ahead of their
+    /// menu, beside each plan that is read, so that the menu opens with its
+    /// sizes at once. The server makes a plan for each, so it is asked only
+    /// by a session that may choose one, and once for each plan.
+    fn read_formats_ahead(&mut self, cx: &mut Context<Self>) {
+        let may_change = self.may_change();
+        let wanted = self.open.as_ref().is_some_and(|open| {
+            open.formats.as_ref().map(|formats| formats.of) != Some(open.plan())
+        });
+        if may_change && wanted {
+            self.read_formats(cx);
+        }
+    }
+
+    fn read_formats(&mut self, cx: &mut Context<Self>) {
         let Some(net) = self.net.clone().filter(|net| net.devices) else {
             return;
         };
-        let Some(open) = self.open.as_mut().filter(|open| open.formats.is_none()) else {
+        let Some(open) = &mut self.open else {
             return;
         };
-        let id = open.id;
+        if !open.formats_reading.begins() {
+            return;
+        }
+        let (id, of) = (open.id, open.plan());
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
             client
                 .call::<DevicesFormats>(&SyncDeviceParams { device_id: id })
                 .await
         });
-        open.formats = Some(cx.spawn(async move |this, cx| {
+        open.formats_reading.under_way = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
-            let offers = this
+            let then = this
                 .update(cx, |devices, cx| {
                     let watched = devices.watched;
                     let open = devices.opened(id)?;
-                    let task = open.formats.take();
-                    let seen = watched && open.view() == View::Music;
+                    let read = flat(answer).map(|formats| formats.formats);
+                    open.formats = Some(Formats {
+                        of,
+                        read: read.clone(),
+                    });
                     cx.notify();
-                    // Its own task goes on to open the menu.
-                    if let Some(task) = task {
-                        task.detach();
+                    // The plan moved while they were read: these are not its.
+                    if open.plan() != of {
+                        open.formats_reading.again = true;
+                        return None;
                     }
-                    match answer {
-                        // A menu opens only where it was asked for.
-                        Ok(Ok(formats)) => seen.then_some(formats.formats),
-                        Ok(Err(error)) => {
-                            devices.say_failed(&error, cx);
+                    // A menu opens only where it was asked for.
+                    let then = open.formats_then.take()?;
+                    let seen = watched && open.view() == View::Rules;
+                    match read {
+                        Ok(offers) => seen.then_some((then, offers)),
+                        Err(why) => {
+                            devices.say_wrong(why, cx);
                             None
                         }
-                        Err(_) => None,
                     }
                 })
                 .ok()
                 .flatten();
-            if let Some(offers) = offers {
+            if let Some((then, offers)) = then {
                 then(offers, cx);
             }
+            this.update(cx, |devices, cx| {
+                if devices
+                    .opened(id)
+                    .is_some_and(|open| open.formats_reading.ends())
+                {
+                    devices.read_formats(cx);
+                }
+            })
+            .ok();
         }));
+        cx.notify();
+    }
+
+    /// Hands what each format comes to to `then`, which opens their menu: at
+    /// once where they were read ahead, and otherwise once they are, one
+    /// menu at a time.
+    pub(crate) fn with_formats(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(Vec<SyncDeviceFormatOffer>, &mut gpui::AsyncApp) + 'static,
+    ) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if let Some(offers) = open.formats().map(<[_]>::to_vec) {
+            cx.spawn(async move |_, cx| then(offers, cx)).detach();
+            return;
+        }
+        if open.formats_then.is_some() {
+            return;
+        }
+        open.formats_then = Some(Box::new(then));
+        // What failed ahead of the menu is asked for again now. A read under
+        // way is the one the menu waits for.
+        if open.formats_reading.under_way.is_none() {
+            self.read_formats(cx);
+        }
         cx.notify();
     }
 
@@ -2059,11 +2431,70 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
     }
 }
 
+/// A list the server pages from its start, of groups that open to their
+/// tracks.
+trait Paged: Sync {
+    type Row: Send;
+    type Track: Send;
+
+    /// How many rows are wanted, and the groups that are open.
+    fn want(&self) -> u64;
+    fn expanded(&self) -> &[String];
+
+    /// One page of the outermost rows, or of a group's: how many rows there
+    /// are, and those of the page.
+    fn page(
+        &self,
+        client: &Client,
+        parent: Option<&str>,
+        offset: u64,
+        limit: u64,
+    ) -> impl Future<Output = Result<(u64, Vec<Self::Row>), Error>> + Send;
+
+    /// A group's row, which is a track.
+    fn track(row: Self::Row) -> Option<Self::Track>;
+}
+
+/// A list as it was read: how many rows there are, those wanted, and the
+/// tracks of the groups that are open.
+type Listed<P> = (
+    u64,
+    Vec<<P as Paged>::Row>,
+    BTreeMap<String, Group<<P as Paged>::Track>>,
+);
+
+/// Reads as many rows as are wanted, in calls of the most each takes, and
+/// then the tracks of each open group.
+async fn read_paged<P: Paged>(ask: &P, client: &Client) -> Result<Listed<P>, Error> {
+    let want = ask.want();
+    let mut rows = Vec::new();
+    let total = loop {
+        let offset = rows.len() as u64;
+        let (total, page) = ask
+            .page(client, None, offset, (want - offset).min(MOST))
+            .await?;
+        let empty = page.is_empty();
+        rows.extend(page);
+        if empty || rows.len() as u64 >= want.min(total) {
+            break total;
+        }
+    };
+    let mut groups = BTreeMap::new();
+    for group in ask.expanded() {
+        let (total, page) = ask.page(client, Some(group), 0, MOST).await?;
+        let rows = page.into_iter().filter_map(P::track).collect();
+        groups.insert(group.clone(), Group { rows, total });
+    }
+    Ok((total, rows, groups))
+}
+
 /// What the actions listed are read by.
 struct Ask {
     device: Id,
     whose: Whose,
     shown: Shown,
+    /// Whether what a run has done is left out.
+    exclude_done: bool,
     by: SyncDeviceGroupBy,
     want: u64,
     expanded: Vec<String>,
@@ -2086,6 +2517,7 @@ impl Ask {
             run_id,
             kind,
             state,
+            exclude_done: self.exclude_done,
             source_id: None,
             group_by: Some(self.by),
             parent_id: parent_id.map(str::to_owned),
@@ -2095,43 +2527,91 @@ impl Ask {
     }
 
     async fn read(&self, client: &Client) -> Result<Rows, Error> {
-        let mut rows = Vec::new();
-        let total = loop {
-            let offset = rows.len() as u64;
-            let params = self.params(None, offset, (self.want - offset).min(MOST));
-            let page = client.call::<DevicesActions>(&params).await?;
-            let empty = page.rows.is_empty();
-            rows.extend(page.rows);
-            if empty || rows.len() as u64 >= self.want.min(page.total) {
-                break page.total;
-            }
-        };
-        let mut groups = BTreeMap::new();
-        for group in &self.expanded {
-            let params = self.params(Some(group), 0, MOST);
-            let page = client.call::<DevicesActions>(&params).await?;
-            let tracks = page
-                .rows
-                .into_iter()
-                .filter_map(|row| match row {
-                    SyncDeviceRow::Track(track) => Some(*track),
-                    SyncDeviceRow::Group(_) => None,
-                })
-                .collect();
-            groups.insert(
-                group.clone(),
-                Group {
-                    rows: tracks,
-                    total: page.total,
-                },
-            );
-        }
+        let (total, rows, groups) = read_paged(self, client).await?;
         Ok(Rows {
             whose: self.whose,
             total,
             rows,
             groups,
         })
+    }
+}
+
+impl Paged for Ask {
+    type Row = SyncDeviceRow;
+    type Track = SyncDeviceTrackRow;
+
+    fn want(&self) -> u64 {
+        self.want
+    }
+
+    fn expanded(&self) -> &[String] {
+        &self.expanded
+    }
+
+    async fn page(
+        &self,
+        client: &Client,
+        parent: Option<&str>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<(u64, Vec<SyncDeviceRow>), Error> {
+        let params = self.params(parent, offset, limit);
+        let page = client.call::<DevicesActions>(&params).await?;
+        Ok((page.total, page.rows))
+    }
+
+    fn track(row: SyncDeviceRow) -> Option<SyncDeviceTrackRow> {
+        match row {
+            SyncDeviceRow::Track(track) => Some(*track),
+            SyncDeviceRow::Group(_) => None,
+        }
+    }
+}
+
+/// What the music on a device is read by.
+struct MusicAsk {
+    device: Id,
+    by: SyncDeviceGroupBy,
+    want: u64,
+    expanded: Vec<String>,
+}
+
+impl Paged for MusicAsk {
+    type Row = SyncDeviceMusicRow;
+    type Track = SyncDeviceMusicTrackRow;
+
+    fn want(&self) -> u64 {
+        self.want
+    }
+
+    fn expanded(&self) -> &[String] {
+        &self.expanded
+    }
+
+    async fn page(
+        &self,
+        client: &Client,
+        parent: Option<&str>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<(u64, Vec<SyncDeviceMusicRow>), Error> {
+        let params = SyncDeviceMusicParams {
+            device_id: self.device,
+            group_by: Some(self.by),
+            parent_id: parent.map(str::to_owned),
+            offset,
+            limit,
+        };
+        let page = client.call::<DevicesMusic>(&params).await?;
+        Ok((page.total, page.rows))
+    }
+
+    fn track(row: SyncDeviceMusicRow) -> Option<SyncDeviceMusicTrackRow> {
+        match row {
+            SyncDeviceMusicRow::Track(track) => Some(*track),
+            SyncDeviceMusicRow::Group(_) => None,
+        }
     }
 }
 
@@ -2154,6 +2634,7 @@ async fn left_by(client: &Client, detail: &SyncDeviceDetail, before: Option<Left
             device: detail.device.device_id,
             whose: Whose::Run(run.run_id),
             shown: Shown::State(state),
+            exclude_done: false,
             by: SyncDeviceGroupBy::Track,
             want: 1,
             expanded: Vec::new(),
