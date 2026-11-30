@@ -238,8 +238,10 @@ pub struct Probe {
     pub mode: Option<String>,
     /// Whether it logs what it plays.
     pub logging: Logging,
-    /// The device's clock, and the host's at the same moment, in Unix
-    /// milliseconds.
+    /// Which clock this device writes its play log in, where it keeps one.
+    /// Families with [`Description::logs_plays`] set report `Some`.
+    pub log_clock: Option<LogClock>,
+    /// The device's clock, and the host's at the same moment.
     pub clock: Option<ClockPair>,
     /// Anything else a person should know, each a word, such as
     /// `database_manual`.
@@ -261,12 +263,27 @@ pub enum Logging {
 }
 
 /// Two clocks read at the same moment.
+///
+/// `host_ms` is Unix milliseconds (UTC). `device_ms` is the raw reading as the
+/// device showed it, its face value encoded as though it were Unix
+/// milliseconds; the hub interprets it using the target's stored `log_clock`
+/// (and the listener's or host's time zone when `local`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockPair {
-    /// The device's, in Unix milliseconds.
+    /// The device's raw reading, its face value encoded as though UTC
+    /// milliseconds.
     pub device_ms: i64,
-    /// The host's, in Unix milliseconds.
+    /// The host's clock in Unix milliseconds (UTC).
     pub host_ms: i64,
+}
+
+/// Which clock a device writes its play log in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogClock {
+    /// The player's local wall clock.
+    Local,
+    /// Coordinated Universal Time.
+    Utc,
 }
 
 /// A device's storage.

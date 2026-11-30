@@ -41,7 +41,7 @@ Traits in `ritornel-source` are treated as unstable until at least two plugins i
 `crates/ritornel-device` defines what a device family implements and the transport-independent types it shares with the engine, as `ritornel-source` does for a source. No family implements it yet.
 
 - **`DeviceDriver`** is one family: what it can do and what its devices play (`Description`), whether a mounted `Volume` is one of its devices (`recognises`), and a session on one (`open`). It never mounts anything.
-- **`DeviceSession`** is one device held open. It reads a probe, an inventory in pages, named objects (`stat`), a range of a file, its play logs, its storage and its marker. It writes an object from a reader (`put`), deletes one, and writes or removes the marker. It closes with or without ejecting. It keeps nothing.
+- **`DeviceSession`** is one device held open. It reads a probe, an inventory in pages, named objects (`stat`), a range of a file, its play logs, its storage and its marker. It writes an object from a reader (`put`), deletes one, and writes or removes the marker. It closes with or without ejecting. It keeps nothing. On `Probe`, `log_clock` (`LogClock::Local` or `LogClock::Utc`) reports which clock the device writes its play log in where it keeps one (seeded from the first probe that reports one without overwriting a stored choice), and `clock` (`ClockPair`) reports the host's Unix ms alongside the device's raw clock face value encoded as though UTC, interpreted by the hub using the target's stored `log_clock`.
 
 Three things hold for every write:
 

@@ -8304,6 +8304,10 @@ export type SetSyncDeviceParams = {
    */
   scrobblePlays?: boolean,
   /**
+   * Which clock its play log is written in. Logging devices only.
+   */
+  logClock?: SyncDeviceLogClock,
+  /**
    * After how many days away it is asked for, or `null` for never.
    */
   remindAfterDays?: number | null,
@@ -9181,16 +9185,30 @@ export type SyncDeviceChoice = "keep_library" | "keep_device" | "skip";
 
 /**
  * A device's clock and its host's, read at the same moment.
+ *
+ * `hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the
+ * device showed it, its face value encoded as though it were Unix
+ * milliseconds; the hub interprets it using the device's stored `logClock`
+ * (and the listener's or host's time zone when `"local"`). Clients should read
+ * `skewMs` rather than subtracting `deviceMs - hostMs`, because under
+ * `"local"` the raw difference includes the time zone offset.
  */
 export type SyncDeviceClock = {
   /**
-   * The device's.
+   * The device's raw reading, its face value encoded as though UTC
+   * milliseconds.
    */
   deviceMs: number,
   /**
-   * Its host's.
+   * Its host's clock in Unix milliseconds (UTC).
    */
   hostMs: number,
+  /**
+   * Signed skew (`interpreted_device_ms - host_ms`): positive when the
+   * device's clock is ahead of the host's, negative when behind. Omitted
+   * when `logClock` is `"local"` and no time zone is known to interpret it.
+   */
+  skewMs?: number,
 };
 
 /**
@@ -9754,6 +9772,11 @@ export type SyncDeviceLastSync = {
 };
 
 /**
+ * Which clock a device writes its play log in.
+ */
+export type SyncDeviceLogClock = "local" | "utc";
+
+/**
  * Whether a device logs what it plays.
  */
 export type SyncDeviceLogging = "on" | "off" | "unknown";
@@ -9936,7 +9959,7 @@ export type SyncDeviceMusicTrackRow = {
 /**
  * Why a play read from a device is not sent.
  */
-export type SyncDeviceNotSent = "too_old" | "undated" | "clock_unchecked" | "scrobbling_off" | "unmatched";
+export type SyncDeviceNotSent = "too_old" | "undated" | "clock_wrong" | "scrobbling_off" | "unmatched";
 
 /**
  * What happens when a removable device is attached.
@@ -10386,6 +10409,11 @@ export type SyncDeviceSettings = {
    * Whether the plays read are scrobbled.
    */
   scrobblePlays: boolean,
+  /**
+   * Which clock its play log is written in. Omitted for devices that keep no
+   * play log.
+   */
+  logClock?: SyncDeviceLogClock,
   /**
    * After how many days away it is asked for, or `null` for never.
    */

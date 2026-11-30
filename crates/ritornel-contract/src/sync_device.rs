@@ -373,14 +373,28 @@ pub enum SyncDeviceLogging {
 }
 
 /// A device's clock and its host's, read at the same moment.
+///
+/// `hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the
+/// device showed it, its face value encoded as though it were Unix
+/// milliseconds; the hub interprets it using the device's stored `logClock`
+/// (and the listener's or host's time zone when `"local"`). Clients should read
+/// `skewMs` rather than subtracting `deviceMs - hostMs`, because under
+/// `"local"` the raw difference includes the time zone offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDeviceClock {
-    /// The device's.
+    /// The device's raw reading, its face value encoded as though UTC
+    /// milliseconds.
     pub device_ms: i64,
-    /// Its host's.
+    /// Its host's clock in Unix milliseconds (UTC).
     pub host_ms: i64,
+    /// Signed skew (`interpreted_device_ms - host_ms`): positive when the
+    /// device's clock is ahead of the host's, negative when behind. Omitted
+    /// when `logClock` is `"local"` and no time zone is known to interpret it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub skew_ms: Option<i64>,
 }
 
 /// What a device said of itself.
@@ -551,6 +565,18 @@ pub enum SyncDeviceOnLibraryChange {
     Sync,
 }
 
+/// Which clock a device writes its play log in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDeviceLogClock {
+    /// The player's local wall clock, read in the listener's zone period at the
+    /// play's time, or the host's time zone when none covers it.
+    Local,
+    /// Coordinated Universal Time.
+    Utc,
+}
+
 /// A device's settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -584,6 +610,11 @@ pub struct SyncDeviceSettings {
     pub read_plays: bool,
     /// Whether the plays read are scrobbled.
     pub scrobble_plays: bool,
+    /// Which clock its play log is written in. Omitted for devices that keep no
+    /// play log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub log_clock: Option<SyncDeviceLogClock>,
     /// After how many days away it is asked for, or `null` for never.
     pub remind_after_days: Option<u32>,
 }
@@ -888,9 +919,8 @@ pub enum SyncDeviceNotSent {
     TooOld,
     /// It has no time that can be trusted.
     Undated,
-    /// The device's clock was not checked when it was read, or did not
-    /// agree.
-    ClockUnchecked,
+    /// The device's clock was checked when it was read and did not agree.
+    ClockWrong,
     /// Scrobbling is off.
     ScrobblingOff,
     /// It matched no track.
@@ -1694,6 +1724,10 @@ pub struct SetSyncDeviceParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub scrobble_plays: Option<bool>,
+    /// Which clock its play log is written in. Logging devices only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub log_clock: Option<SyncDeviceLogClock>,
     /// After how many days away it is asked for, or `null` for never.
     #[serde(deserialize_with = "given")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1895,6 +1929,15 @@ mod tests {
         assert_eq!(read(json!({ "coverPx": null })).cover_px, Some(None));
         assert_eq!(read(json!({ "coverPx": 300 })).cover_px, Some(Some(300)));
         assert_eq!(read(json!({ "iconKey": null })).icon_key, Some(None));
+        assert_eq!(read(json!({})).log_clock, None);
+        assert_eq!(
+            read(json!({ "logClock": "utc" })).log_clock,
+            Some(SyncDeviceLogClock::Utc)
+        );
+        assert_eq!(
+            read(json!({ "logClock": "local" })).log_clock,
+            Some(SyncDeviceLogClock::Local)
+        );
     }
 
     #[test]
@@ -1932,11 +1975,79 @@ mod tests {
             }
         );
         let delivery = SyncDeviceDelivery::NotSent {
-            why: SyncDeviceNotSent::ClockUnchecked,
+            why: SyncDeviceNotSent::ClockWrong,
         };
         assert_eq!(
             serde_json::to_value(delivery).unwrap(),
-            json!({ "state": "not_sent", "why": "clock_unchecked" })
+            json!({ "state": "not_sent", "why": "clock_wrong" })
+        );
+    }
+
+    #[test]
+    fn log_clock_and_clock_skew_round_trip() {
+        let format = SyncDeviceFormat {
+            lossless: SyncDeviceLossless::Encode {
+                target: Target::Mp3 {
+                    mode: crate::transcode::Mp3::V0,
+                },
+            },
+            hi_res: SyncDeviceHiRes::AsIs,
+            lossy: SyncDeviceLossy::AsIs,
+        };
+        let mut settings = SyncDeviceSettings {
+            format,
+            folder_purpose: None,
+            cover_px: Some(500),
+            id3v1: false,
+            reserve_bytes: None,
+            limit_bytes: None,
+            when_full: SyncDeviceWhenFull::Ask,
+            on_connect: Some(SyncDeviceOnConnect::Ask),
+            on_library_change: None,
+            read_plays: true,
+            scrobble_plays: false,
+            log_clock: None,
+            remind_after_days: None,
+        };
+        let without_clock = serde_json::to_value(&settings).unwrap();
+        assert!(without_clock.get("logClock").is_none());
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceSettings>(without_clock).unwrap(),
+            settings
+        );
+        for (basis, wire) in [
+            (SyncDeviceLogClock::Local, "local"),
+            (SyncDeviceLogClock::Utc, "utc"),
+        ] {
+            settings.log_clock = Some(basis);
+            let encoded = serde_json::to_value(&settings).unwrap();
+            assert_eq!(encoded["logClock"], json!(wire));
+            assert_eq!(
+                serde_json::from_value::<SyncDeviceSettings>(encoded).unwrap(),
+                settings
+            );
+        }
+
+        let unresolved = SyncDeviceClock {
+            device_ms: 1_700_000_000_000,
+            host_ms: 1_700_018_000_000,
+            skew_ms: None,
+        };
+        let unresolved_wire = serde_json::to_value(unresolved).unwrap();
+        assert!(unresolved_wire.get("skewMs").is_none());
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceClock>(unresolved_wire).unwrap(),
+            unresolved
+        );
+        let resolved = SyncDeviceClock {
+            skew_ms: Some(-3_000),
+            ..unresolved
+        };
+        let resolved_wire = serde_json::to_value(resolved).unwrap();
+        assert_eq!(resolved_wire["skewMs"], json!(-3_000));
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceClock>(resolved_wire).unwrap(),
+            resolved
         );
     }
 

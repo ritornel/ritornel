@@ -47,6 +47,7 @@ CREATE TABLE sync_target (
   on_library_change  TEXT CHECK (on_library_change IN ('nothing', 'sync')),
   read_plays         INTEGER NOT NULL CHECK (read_plays IN (0, 1)),
   scrobble_plays     INTEGER NOT NULL CHECK (scrobble_plays IN (0, 1)),
+  log_clock          TEXT CHECK (log_clock IN ('local', 'utc')),            -- NULL where the device keeps no play log
   remind_after_days  INTEGER CHECK (remind_after_days > 0),                 -- NULL: never
 
   -- As last seen.
@@ -62,6 +63,7 @@ CREATE TABLE sync_target (
   CHECK (removable = 0 OR limit_bytes IS NULL),
   CHECK ((removable = 1) = (on_connect IS NOT NULL)),
   CHECK ((removable = 0) = (on_library_change IS NOT NULL)),
+  CHECK (endpoint_id IS NULL OR log_clock IS NOT NULL),
   CHECK ((setup = 'forgotten') = (forgotten_at_ms IS NOT NULL))
 ) STRICT;
 
@@ -288,11 +290,10 @@ CREATE TABLE device_log_read (
   host_server_id   INTEGER NOT NULL REFERENCES server(id),
   device_clock_ms  INTEGER,                                        -- as the device showed it, where it showed one
   host_clock_ms    INTEGER,                                        -- the host's at that moment
-  clock_agreed     INTEGER CHECK (clock_agreed IN (0, 1)),         -- NULL: it showed none, so nothing was checked
+  host_zone        TEXT CHECK (host_zone IS NULL OR length(host_zone) > 0), -- the host's IANA time zone when read; NULL when unknown
   rev              INTEGER NOT NULL,
   UNIQUE (id, endpoint_id, log_name, generation),
-  CHECK ((device_clock_ms IS NULL) = (host_clock_ms IS NULL)),
-  CHECK ((device_clock_ms IS NULL) = (clock_agreed IS NULL))
+  CHECK ((device_clock_ms IS NULL) = (host_clock_ms IS NULL))
 ) STRICT;
 
 CREATE INDEX device_log_read_log ON device_log_read (endpoint_id, log_name, generation);

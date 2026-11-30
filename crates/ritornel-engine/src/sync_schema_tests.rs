@@ -22,9 +22,10 @@ fn library() -> Connection {
          VALUES (90, zeroblob(16), 'device_log', 'playback.log', 8);
          INSERT INTO sync_target
            (id, public_id, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
-            layout, music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
+            layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
+            created_at_ms, rev)
          VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'Invented player', 'ready', 90, '{}', 0,
-                 'artist_album', 'Music', 'ask', 'nothing', 1, 0, 1, 8);
+                 'artist_album', 'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8);
          INSERT INTO sync_target_epoch (id, target_id, number, root_pid, started_at_ms, rev)
          VALUES (1, 1, 1, randomblob(16), 1, 8);
          INSERT INTO sync_run
@@ -188,8 +189,14 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
         "UPDATE sync_target SET limit_bytes = 1000",
         "UPDATE sync_target SET on_library_change = 'sync'",
         "UPDATE sync_target SET setup = 'forgotten'",
+        "UPDATE sync_target SET log_clock = 'bogus'",
+        "UPDATE sync_target SET log_clock = NULL",
     ] {
         refused(&db, sql);
+    }
+    for log_clock in ["'local'", "'utc'"] {
+        db.execute_batch(&format!("UPDATE sync_target SET log_clock = {log_clock}"))
+            .unwrap();
     }
     // Endpoint 1 is a player's.
     refused(&db, "UPDATE sync_target SET endpoint_id = 1");
@@ -197,11 +204,11 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
         &db,
         "INSERT INTO sync_target
            (public_id, kind, family, removable, name, setup, endpoint_id, format_json, id3v1, layout,
-            music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
+            music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock, created_at_ms, rev)
          VALUES (randomblob(16), 'player', 'rockbox', 1, 'Another', 'new', 1, '{}', 0, 'artist_album',
-                 'Music', 'ask', 'nothing', 1, 0, 1, 8)",
+                 'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8)",
     );
-    db.execute_batch("UPDATE sync_target SET endpoint_id = NULL")
+    db.execute_batch("UPDATE sync_target SET endpoint_id = NULL, log_clock = NULL")
         .unwrap();
     db.execute_batch(
         "UPDATE sync_target
@@ -396,21 +403,31 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
         format!(
             "INSERT INTO device_log_read
                (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
-                host_server_id, device_clock_ms, host_clock_ms, clock_agreed, rev)
+                host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
              VALUES (1, {endpoint}, 'playback.log', 1, zeroblob(32), 20, 5, 1, {clock}, 8)"
         )
     };
     // Endpoint 1 is a player's.
     refused(&db, &read(1, "NULL, NULL, NULL"));
-    refused(&db, &read(90, "4, NULL, 1"));
-    db.execute_batch(&read(90, "4, 5, 1")).unwrap();
+    refused(&db, &read(90, "4, NULL, NULL"));
+    refused(&db, &read(90, "NULL, 5, NULL"));
+    refused(&db, &read(90, "NULL, NULL, ''"));
+    db.execute_batch(&read(90, "4, 5, 'America/New_York'"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO device_log_read
+           (id, endpoint_id, log_name, generation, file_hash, file_bytes, read_at_ms,
+            host_server_id, device_clock_ms, host_clock_ms, host_zone, rev)
+         VALUES (2, 90, 'playback.log', 2, zeroblob(32), 20, 6, 1, NULL, NULL, 'America/New_York', 8)",
+    )
+    .unwrap();
     let segment = "INSERT INTO device_log_segment
            (read_id, endpoint_id, log_name, generation, byte_offset, bytes, rev)
          VALUES (1, 90, 'playback.log', 1, 0, X'6162', 8)";
     db.execute_batch(segment).unwrap();
     refused(&db, segment);
     for sql in [
-        "UPDATE device_log_read SET clock_agreed = 0",
+        "UPDATE device_log_read SET host_zone = 'UTC'",
         "DELETE FROM device_log_segment",
         "UPDATE device_log_segment SET bytes = X'00'",
     ] {
