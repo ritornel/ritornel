@@ -6183,8 +6183,8 @@ async fn begin_again_with_read_plays_off_baselines_logs_and_refuses_oversized() 
 mod persistent {
     use ritornel_device::{
         Authority, Close, Description, DeviceDriver, DeviceError, DeviceSession, Digest, Expected,
-        InventoryPage, InventoryScope, Marker, Object, ObjectKey, ObjectKeyKind, PlayLog, Probe,
-        Progress, Put, Result, Signature, Storage, Token, Volume,
+        InventoryPage, InventoryScope, Marker, MetadataMode, Object, ObjectKey, ObjectKeyKind,
+        PlayLog, PlaySource, Probe, Progress, Put, Result, Signature, Storage, Token, Volume,
     };
 
     use super::*;
@@ -6303,9 +6303,10 @@ mod persistent {
                 family: "rockbox",
                 icon: "player.other",
                 key_kind: ObjectKeyKind::Persistent,
+                metadata_mode: MetadataMode::Embedded,
                 plays: vec!["flac", "mp3"],
                 cover_px: vec![300, 500],
-                logs_plays: false,
+                play_source: PlaySource::None,
                 max_path_bytes: None,
                 write_bps: 5_000_000,
             }

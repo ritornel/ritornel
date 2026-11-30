@@ -905,7 +905,7 @@ impl Shown<'_> {
         let plan = self.plan(id)?;
         let description = description(self.core, target);
         let sending = crate::devices::sending(self.server).map_err(stored)?;
-        let plays = if description.logs_plays {
+        let plays = if description.reads_plays() {
             Some(
                 self.library
                     .device_play_counts(target.id, sending)
@@ -923,7 +923,7 @@ impl Shown<'_> {
             }
         };
         let sidecars = plan.as_ref().map_or(0, |(_, summary)| summary.sidecars);
-        let effective_log_clock = if description.logs_plays {
+        let effective_log_clock = if description.has_play_log() {
             Some(
                 target
                     .settings
@@ -1051,7 +1051,7 @@ impl Shown<'_> {
                 music_root: target.music_root.clone(),
             },
             capabilities: SyncDeviceCapabilities {
-                plays: description.logs_plays,
+                plays: description.reads_plays(),
                 removable: target.removable,
                 eject: target.removable,
                 cover_sizes: description.cover_px,
@@ -1727,18 +1727,19 @@ impl Core {
             }
             changes.on_library_change = Some(on_change);
         }
-        for (field, value) in [
-            ("readPlays", params.read_plays),
-            ("scrobblePlays", params.scrobble_plays),
-        ] {
-            if value == Some(true) && !description.logs_plays {
-                return Err(invalid(field, "the device has no plays to read"));
-            }
+        if params.read_plays == Some(true) && !description.reads_plays() {
+            return Err(invalid("readPlays", "the device has no plays to read"));
+        }
+        if params.scrobble_plays == Some(true) && !description.has_play_log() {
+            return Err(invalid(
+                "scrobblePlays",
+                "the device has no timestamped plays to scrobble",
+            ));
         }
         changes.read_plays = params.read_plays;
         changes.scrobble_plays = params.scrobble_plays;
         if let Some(clock) = params.log_clock {
-            if !description.logs_plays {
+            if !description.has_play_log() {
                 return Err(invalid("logClock", "the device has no play log"));
             }
             changes.log_clock = Some(clock);

@@ -86,6 +86,9 @@ only("ritornel-device", "ritornel-windows")
 only("ritornel-device-rockbox", "ritornel-device", "ritornel-windows")
 forbid("ritornel-device-rockbox", "rusqlite")
 forbid("ritornel-engine", "ritornel-device-rockbox")
+only("ritornel-device-zune", "ritornel-device", "ritornel-windows")
+forbid("ritornel-device-zune", "rusqlite")
+forbid("ritornel-engine", "ritornel-device-zune")
 
 # What Windows asks for that takes unsafe code stands beside the core: it
 # builds on no crate of the workspace, and the engine, the server and the
