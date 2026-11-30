@@ -15,18 +15,19 @@ use ritornel_client::contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
     DevicesList, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync, DevicesUnmanaged,
 };
-use ritornel_client::contract::transcode::{Mp3, Target, Vbr};
+use ritornel_client::contract::transcode::{Mp3, Vbr};
 use ritornel_client::contract::{
     AddSyncFolderParams, ErrorCode, Id, JobState, NoParams, ResolveSyncDeviceParams, RpcError,
     SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState,
     SyncDeviceActions, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
-    SyncDeviceChanged, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceConnection,
-    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceDone, SyncDeviceFormat, SyncDeviceFormats,
-    SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLossless,
-    SyncDeviceLossy, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
-    SyncDevicePageParams, SyncDeviceParams, SyncDevicePlays, SyncDevicePurpose,
-    SyncDeviceResolution, SyncDeviceRow, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec,
-    SyncDeviceSyncParams, SyncDeviceUnmanaged, SyncDeviceWhenFull, SyncDevicesList,
+    SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceConnection, SyncDeviceDelivery,
+    SyncDeviceDetail, SyncDeviceDone, SyncDeviceFormat, SyncDeviceFormats, SyncDeviceGroupBy,
+    SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLogging, SyncDeviceLossyTarget,
+    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams,
+    SyncDeviceParams, SyncDevicePlays, SyncDevicePurpose, SyncDeviceResolution, SyncDeviceRow,
+    SyncDeviceRuleSpec, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceStepName,
+    SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceUnmanaged, SyncDeviceUpdated,
+    SyncDeviceWhenFull, SyncDevicesList,
 };
 use ritornel_client::local;
 use serde::Serialize;
@@ -86,7 +87,7 @@ pub(crate) struct ActionsArgs {
     /// The last run's rows, in place of the next plan's.
     #[arg(long)]
     pub(crate) run: bool,
-    /// album, artist, track or source.
+    /// album, artist, track or rule.
     #[arg(long)]
     pub(crate) group_by: Option<String>,
     /// The group whose rows are shown.
@@ -137,9 +138,9 @@ pub(crate) struct SetArgs {
     pub(crate) icon: Option<String>,
     #[arg(long, value_enum)]
     pub(crate) ignored: Option<Switch>,
-    /// A JSON file of the whole list of sources, or `-` for standard input.
+    /// A JSON file of the whole list of rules, or `-` for standard input.
     #[arg(long)]
-    pub(crate) sources: Option<PathBuf>,
+    pub(crate) rules: Option<PathBuf>,
     /// A format's name, as `devices formats` prints it.
     #[arg(long)]
     pub(crate) format: Option<String>,
@@ -201,7 +202,7 @@ pub(crate) struct SyncArgs {
     #[arg(long)]
     pub(crate) plan: Option<u64>,
     #[arg(long)]
-    pub(crate) adopt: bool,
+    pub(crate) begin_again: bool,
     #[arg(long)]
     pub(crate) accept_cut: bool,
     #[arg(long)]
@@ -240,68 +241,69 @@ fn cleared<T: std::str::FromStr>(
 
 /// A format by the name it is printed with.
 fn format_named(name: &str) -> Option<SyncDeviceFormat> {
-    let as_is = |hi_res| SyncDeviceFormat {
-        lossless: SyncDeviceLossless::AsIs,
-        hi_res,
-        lossy: SyncDeviceLossy::AsIs,
-    };
     match name {
-        "flac" => return Some(as_is(SyncDeviceHiRes::AsIs)),
-        "flac-cd" => return Some(as_is(SyncDeviceHiRes::Cd)),
+        "flac" => {
+            return Some(SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::AsIs,
+            });
+        }
+        "flac-cd" => {
+            return Some(SyncDeviceFormat::Lossless {
+                hi_res: SyncDeviceHiRes::Cd,
+            });
+        }
         _ => {}
     }
     let (codec, rate) = name.split_once('-')?;
     let target = match (codec, rate) {
-        ("mp3", "v0") => Target::Mp3 { mode: Mp3::V0 },
-        ("mp3", "v2") => Target::Mp3 { mode: Mp3::V2 },
-        ("mp3", kbps) => Target::Mp3 {
+        ("mp3", "v0") => SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 },
+        ("mp3", "v2") => SyncDeviceLossyTarget::Mp3 { mode: Mp3::V2 },
+        ("mp3", kbps) => SyncDeviceLossyTarget::Mp3 {
             mode: Mp3::Cbr(kbps.parse().ok()?),
         },
-        ("opus", kbps) => Target::Opus {
+        ("opus", kbps) => SyncDeviceLossyTarget::Opus {
             bitrate_kbps: kbps.parse().ok()?,
             complexity: 10,
             vbr: Vbr::Variable,
         },
         _ => return None,
     };
-    Some(SyncDeviceFormat {
-        lossless: SyncDeviceLossless::Encode { target },
-        ..as_is(SyncDeviceHiRes::AsIs)
-    })
+    Some(SyncDeviceFormat::Encode { target })
 }
 
 /// The name a format is printed with.
 fn format_name(format: &SyncDeviceFormat) -> String {
-    match format.lossless {
-        SyncDeviceLossless::AsIs => match format.hi_res {
-            SyncDeviceHiRes::AsIs => "flac".to_owned(),
-            SyncDeviceHiRes::Cd => "flac-cd".to_owned(),
-        },
-        SyncDeviceLossless::Encode { target } => match target {
-            Target::Mp3 { mode: Mp3::V0 } => "mp3-v0".to_owned(),
-            Target::Mp3 { mode: Mp3::V2 } => "mp3-v2".to_owned(),
-            Target::Mp3 {
+    match format {
+        SyncDeviceFormat::Lossless {
+            hi_res: SyncDeviceHiRes::AsIs,
+        } => "flac".to_owned(),
+        SyncDeviceFormat::Lossless {
+            hi_res: SyncDeviceHiRes::Cd,
+        } => "flac-cd".to_owned(),
+        SyncDeviceFormat::Encode { target } => match target {
+            SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 } => "mp3-v0".to_owned(),
+            SyncDeviceLossyTarget::Mp3 { mode: Mp3::V2 } => "mp3-v2".to_owned(),
+            SyncDeviceLossyTarget::Mp3 {
                 mode: Mp3::Cbr(kbps),
             } => format!("mp3-{kbps}"),
-            Target::Opus { bitrate_kbps, .. } => format!("opus-{bitrate_kbps}"),
-            Target::Flac {} => "flac".to_owned(),
+            SyncDeviceLossyTarget::Opus { bitrate_kbps, .. } => format!("opus-{bitrate_kbps}"),
         },
     }
 }
 
-/// The sources a file holds: the list as `devices get --json` prints it, or
+/// The rules a file holds: the list as `devices get --json` prints it, or
 /// as the contract takes it.
-fn read_sources(path: &std::path::Path) -> Result<Vec<SyncDeviceSourceSpec>, Error> {
+fn read_rules(path: &std::path::Path) -> Result<Vec<SyncDeviceRuleSpec>, Error> {
     let mut text = String::new();
     if path == std::path::Path::new("-") {
         std::io::stdin()
             .read_to_string(&mut text)
-            .map_err(Error::SourcesFile)?;
+            .map_err(Error::RulesFile)?;
     } else {
-        text = std::fs::read_to_string(path).map_err(Error::SourcesFile)?;
+        text = std::fs::read_to_string(path).map_err(Error::RulesFile)?;
     }
     serde_json::from_str(&text)
-        .map_err(|_| Error::Usage("the sources are not a list the server takes"))
+        .map_err(|_| Error::Usage("the rules are not a list the server takes"))
 }
 
 /// What is asked of the server where a device is named.
@@ -456,7 +458,7 @@ fn print_done(
 fn print_changed(
     args: &ServerArgs,
     out: &mut dyn Write,
-    changed: &SyncDeviceChanged,
+    changed: &SyncDeviceUpdated,
 ) -> Result<(), Error> {
     server::print(
         args,
@@ -471,7 +473,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
     let group_by: Option<SyncDeviceGroupBy> = args
         .group_by
         .as_deref()
-        .map(|by| word(by, "--group-by is album, artist, track or source"))
+        .map(|by| word(by, "--group-by is album, artist, track or rule"))
         .transpose()?;
     if args.parent.is_some() && group_by.is_none() {
         return Err(Error::Usage(
@@ -512,7 +514,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
                 kind,
                 state,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by,
                 parent_id: args.parent.clone(),
                 offset: args.offset.unwrap_or(0),
@@ -579,7 +581,8 @@ fn changes(args: &SetArgs) -> Result<SetSyncDeviceParams, Error> {
             .as_ref()
             .map(|icon| Some(icon.clone()).filter(|icon| icon != "default")),
         ignored: on(args.ignored),
-        sources: None,
+        rules: None,
+        expected_rules_revision: None,
         format: None,
         folder_purpose: args.purpose.as_deref().map(purpose).transpose()?,
         cover_px: args
@@ -633,8 +636,8 @@ fn changes(args: &SetArgs) -> Result<SetSyncDeviceParams, Error> {
             "a format is flac, flac-cd, mp3-v0, mp3-v2, mp3-<kbps> or opus-<kbps>",
         ))?);
     }
-    if let Some(path) = &args.sources {
-        set.sources = Some(read_sources(path)?);
+    if let Some(path) = &args.rules {
+        set.rules = Some(read_rules(path)?);
     }
     Ok(set)
 }
@@ -644,6 +647,14 @@ fn set(args: &SetArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), E
     let changed = server::ask(&args.server, env, async |client| {
         params.idempotency_key = ritornel_client::idempotency_key()?;
         params.device_id = find(client, &args.device).await?;
+        if params.rules.is_some() {
+            let current = client
+                .call::<DevicesGet>(&SyncDeviceParams {
+                    device_id: params.device_id,
+                })
+                .await?;
+            params.expected_rules_revision = Some(current.rules_revision);
+        }
         client.call::<DevicesSet>(&params).await
     })?;
     print_changed(&args.server, out, &changed)
@@ -666,7 +677,7 @@ async fn conflicts(
                 kind: Some(SyncDeviceActionKind::Conflict),
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: None,
                 parent_id: None,
                 offset: all.len() as u64,
@@ -737,11 +748,24 @@ fn progress(detail: &SyncDeviceDetail) -> String {
     let Some(run) = &detail.run else {
         return String::new();
     };
-    let step = run
+    let active = run
         .steps
         .iter()
-        .find(|step| step.state == ritornel_client::contract::SyncDeviceStepState::Running)
-        .map_or_else(|| said(&detail.device.activity), |step| said(&step.step));
+        .find(|step| step.state == SyncDeviceStepState::Running)
+        .map(|step| step.step);
+    let step = active.map_or_else(|| said(&detail.device.activity), |step| said(&step));
+    if run.actions_total == 0
+        && matches!(
+            active,
+            Some(
+                SyncDeviceStepName::Read
+                    | SyncDeviceStepName::Plan
+                    | SyncDeviceStepName::BeginAgain
+            )
+        )
+    {
+        return format!("{step}...\n");
+    }
     let rate = run
         .rate_bytes_per_sec
         .map(|rate| format!(", {}/s", size(rate)))
@@ -783,7 +807,7 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                     idempotency_key: ritornel_client::idempotency_key()?,
                     device_id,
                     plan_revision,
-                    adopt: args.adopt,
+                    begin_again: args.begin_again,
                     accept_cut: args.accept_cut,
                     skip_retags: args.skip_retags,
                 })
@@ -806,13 +830,45 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                 }
                 let job = client.job(started.job.job_id).await?.job;
                 if job.state.ended() {
-                    return Ok((started, Some((get().await?, job))));
+                    let detail = get().await?;
+                    // Tie the partial-failure exit code strictly to `started.run_id`,
+                    // even if another sync began before our final `devices.get`.
+                    let outcome = match detail.run.as_ref().filter(|r| r.run_id == started.run_id) {
+                        Some(run) => run.outcome,
+                        None if job.state == JobState::Succeeded => {
+                            let failed = client
+                                .call::<DevicesActions>(&SyncDeviceActionsParams {
+                                    device_id,
+                                    plan_revision: None,
+                                    run_id: Some(started.run_id),
+                                    kind: None,
+                                    state: Some(SyncDeviceActionState::Failed),
+                                    exclude_done: false,
+                                    rule_id: None,
+                                    group_by: None,
+                                    parent_id: None,
+                                    offset: 0,
+                                    limit: 1,
+                                })
+                                .await
+                                .ok()
+                                .map(|page| page.total)
+                                .unwrap_or(0);
+                            Some(if failed > 0 {
+                                SyncDeviceOutcome::FailedInPart
+                            } else {
+                                SyncDeviceOutcome::Complete
+                            })
+                        }
+                        None => None,
+                    };
+                    return Ok((started, Some((detail, job, outcome))));
                 }
                 tokio::time::sleep(LOOK_EVERY).await;
             }
         },
     )?;
-    let Some((detail, job)) = done else {
+    let Some((detail, job, outcome)) = done else {
         return server::print(
             &args.server,
             out,
@@ -831,7 +887,7 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
     if job.state != JobState::Succeeded {
         return Err(Error::Job(job.state.as_str()));
     }
-    match detail.run.and_then(|run| run.outcome) {
+    match outcome {
         Some(SyncDeviceOutcome::FailedInPart) => Err(Error::SyncInPart),
         _ => Ok(()),
     }
@@ -866,6 +922,20 @@ fn line(device: &SyncDevice) -> String {
     }
     if let Some(bytes) = device.to_copy_bytes.filter(|bytes| *bytes > 0) {
         parts.push(format!("{} to copy", size(bytes)));
+    } else if let Some(counts) = device.counts {
+        let mut pending = Vec::new();
+        if counts.remove.tracks > 0 {
+            pending.push(format!("{} to remove", counts.remove.tracks));
+        }
+        if counts.conflict.tracks > 0 {
+            pending.push(format!("{} in conflict", counts.conflict.tracks));
+        }
+        if counts.blocked.tracks > 0 {
+            pending.push(format!("{} blocked", counts.blocked.tracks));
+        }
+        if !pending.is_empty() {
+            parts.extend(pending);
+        }
     }
     if device.attention.level != SyncDeviceAttentionLevel::None {
         parts.extend(
@@ -873,7 +943,8 @@ fn line(device: &SyncDevice) -> String {
                 .attention
                 .reasons
                 .iter()
-                .map(|reason| reason.reason.replace('_', " ")),
+                .filter(|reason| reason.level != SyncDeviceAttentionLevel::None)
+                .map(|reason| said(&reason.reason)),
         );
     }
     format!(
@@ -900,9 +971,9 @@ fn render(detail: &SyncDeviceDetail) -> String {
     let mut lines = vec![
         ("Device", device.device_id.to_string()),
         ("Name", safe_text(&device.name)),
-        ("Where", connected(&device.connection)),
-        ("Set up", said(&device.setup)),
-        ("Now", said(&device.activity)),
+        ("Status", connected(&device.connection)),
+        ("Setup", said(&device.setup)),
+        ("Activity", said(&device.activity)),
     ];
     if let Some(model) = &detail.facts.model {
         lines.push(("Model", safe_text(model)));
@@ -986,9 +1057,18 @@ fn render(detail: &SyncDeviceDetail) -> String {
             .attention
             .reasons
             .iter()
-            .map(|reason| reason.reason.replace('_', " "))
+            .map(|reason| said(&reason.reason))
             .collect();
-        lines.push(("Asks for", reasons.join(", ")));
+        lines.push(("Attention", reasons.join(", ")));
+    }
+    if let Some(probe) = &detail.probe {
+        let mut notes: Vec<String> = probe.notes.iter().map(said).collect();
+        if probe.logging == SyncDeviceLogging::Off {
+            notes.insert(0, "play logging off".to_owned());
+        }
+        if !notes.is_empty() {
+            lines.push(("Notes", notes.join(", ")));
+        }
     }
     if let Some(run) = &detail.run {
         let how = match run.outcome {
@@ -996,6 +1076,16 @@ fn render(detail: &SyncDeviceDetail) -> String {
             None if run.state == SyncDeviceRunState::Stopping => "stopping".to_owned(),
             None => "under way".to_owned(),
         };
+        let error = run
+            .error
+            .as_ref()
+            .map(
+                |err| match err.detail.as_deref().filter(|d| !d.is_empty()) {
+                    Some(detail) => format!(" ({}: {})", said(&err.code), safe_text(detail)),
+                    None => format!(" ({})", said(&err.code)),
+                },
+            )
+            .unwrap_or_default();
         let failed = if run.actions_failed > 0 {
             format!(", {} failed", run.actions_failed)
         } else {
@@ -1003,12 +1093,16 @@ fn render(detail: &SyncDeviceDetail) -> String {
         };
         lines.push((
             "Last sync",
-            format!(
-                "{how}, {} of {} tracks{failed}, {}",
-                run.actions_done,
-                run.actions_total,
-                size(run.bytes_done)
-            ),
+            if run.outcome == Some(SyncDeviceOutcome::NotStarted) {
+                format!("{how}{error}")
+            } else {
+                format!(
+                    "{how}{error}, {} of {} tracks{failed}, {}",
+                    run.actions_done,
+                    run.actions_total,
+                    size(run.bytes_done)
+                )
+            },
         ));
     }
     if let Some(plays) = &detail.plays {
@@ -1065,9 +1159,13 @@ fn render_actions(actions: &SyncDeviceActions) -> String {
         .iter()
         .map(|row| match row {
             SyncDeviceRow::Group(group) => {
-                // A source's has the name of neither.
+                // A rule's has the name of neither; an artist group carries
+                // the artist in both fields.
                 let named = match (&group.artist, &group.title) {
                     (None, None) => String::new(),
+                    (Some(artist), Some(title)) if artist == title => {
+                        format!("{}, ", safe_text(title))
+                    }
                     (artist, title) => format!(
                         "{} - {}, ",
                         shown(artist.as_deref()),
@@ -1086,7 +1184,7 @@ fn render_actions(actions: &SyncDeviceActions) -> String {
                 let error = row
                     .error
                     .as_ref()
-                    .map(|error| format!(", {}", error.code.replace('_', " ")))
+                    .map(|error| format!(", {}", said(&error.code)))
                     .unwrap_or_default();
                 format!(
                     "{}  {:<9}{} - {}, {}, {}, {}{error}\n",
@@ -1112,7 +1210,7 @@ fn render_plays(plays: &SyncDevicePlays) -> String {
     if plays.plays.is_empty() {
         return "No plays.\n".to_owned();
     }
-    plays
+    let mut text: String = plays
         .plays
         .iter()
         .map(|play| {
@@ -1134,7 +1232,12 @@ fn render_plays(plays: &SyncDevicePlays) -> String {
             };
             format!("{when}  {what}  {delivery}\n")
         })
-        .collect()
+        .collect();
+    let end = plays.offset + plays.plays.len() as u64;
+    if end < plays.total {
+        text.push_str(&format!("{end} of {}\n", plays.total));
+    }
+    text
 }
 
 fn render_unmanaged(files: &SyncDeviceUnmanaged) -> String {
@@ -1205,10 +1308,10 @@ mod tests {
     }
 
     #[test]
-    fn a_group_with_no_name_is_shown_by_what_is_in_it() {
+    fn a_group_with_no_name_is_shown_by_what_is_in_it_and_artist_is_not_doubled() {
         let group = |named: serde_json::Value| {
             let mut row = serde_json::json!({
-                "row": "group", "groupId": "source:1", "title": null, "artist": null,
+                "row": "group", "groupId": "rule:1", "title": null, "artist": null,
                 "tracks": 3, "bytes": 0, "bytesDone": 0, "state": "waiting",
             });
             for (field, value) in named.as_object().unwrap() {
@@ -1221,11 +1324,37 @@ mod tests {
                 offset: 0,
             })
         };
-        assert!(group(serde_json::json!({})).starts_with("source:1  3 tracks, "));
+        assert!(group(serde_json::json!({})).starts_with("rule:1  3 tracks, "));
         assert!(
             group(serde_json::json!({ "title": "Tin Weather" }))
-                .starts_with("source:1  ? - Tin Weather, 3 tracks, ")
+                .starts_with("rule:1  ? - Tin Weather, 3 tracks, ")
         );
+        assert!(
+            group(serde_json::json!({
+                "groupId": "artist:abc",
+                "title": "Moss Arcade",
+                "artist": "Moss Arcade"
+            }))
+            .starts_with("artist:abc  Moss Arcade, 3 tracks, ")
+        );
+    }
+
+    #[test]
+    fn render_plays_prints_pagination_footer_when_truncated() {
+        let out = render_plays(&SyncDevicePlays {
+            total: 3,
+            offset: 0,
+            plays: vec![ritornel_client::contract::SyncDevicePlay {
+                appearance_id: None,
+                title: Some("First Light".to_owned()),
+                artist: Some("Moss Arcade".to_owned()),
+                art_id: None,
+                path: None,
+                at_ms: Some(1_700_000_000_000),
+                delivery: SyncDeviceDelivery::Accepted,
+            }],
+        });
+        assert!(out.ends_with("\n1 of 3\n"), "{out}");
     }
 
     #[test]

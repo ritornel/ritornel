@@ -1,4 +1,4 @@
-//! A run: Open, Read, Plan, Adopt, Copy, Finish. See "Sync runs" in
+//! A run: Open, Read, Plan, Begin again, Copy, Finish. See "Sync runs" in
 //! docs/internals/server.md.
 //!
 //! What a device is asked for is written down first, a window at a time, with
@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::methods::{DevicesSync, Method};
 use ritornel_contract::{
-    Id, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceActionState,
-    SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceOutcome, SyncDeviceSetup,
-    SyncDeviceStepName, SyncDeviceWhenFull,
+    Id, SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason,
+    SyncDeviceActionState, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceOutcome,
+    SyncDeviceRunError, SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceStepName,
+    SyncDeviceWhenFull,
 };
 use ritornel_device::{
     Authority, DeviceError, Expected, Marker, ObjectKey, ObjectPath, Progress as DeviceProgress,
@@ -65,7 +66,7 @@ pub(super) const SERVER_STOPPED: &str = "the server stopped before the sync had 
 pub(crate) struct RunParams {
     pub(crate) device_id: Id,
     pub(crate) plan_revision: u64,
-    pub(crate) adopt: bool,
+    pub(crate) begin_again: bool,
     pub(crate) accept_cut: bool,
     pub(crate) skip_retags: bool,
     /// The run of the server that took it: what it read of the device is
@@ -85,15 +86,17 @@ enum Ended {
     Stopped,
     /// The device went, or the server is stopping.
     CutOff,
+    /// Refused at preflight before freezing or writing anything.
+    NotStarted(SyncDeviceRunErrorCode, Option<String>),
     /// It could not be done, for this reason, with what the system said.
-    Failed(&'static str, Option<String>),
+    Failed(SyncDeviceRunErrorCode, Option<String>),
     /// A test ended it as a crash would.
     Crashed,
 }
 
 impl From<Error> for Ended {
     fn from(error: Error) -> Self {
-        Self::Failed("engine", Some(error.to_string()))
+        Self::Failed(SyncDeviceRunErrorCode::Engine, Some(error.to_string()))
     }
 }
 
@@ -104,7 +107,9 @@ impl From<read::ReadFailed> for Ended {
                 Self::CutOff
             }
             read::ReadFailed::Stopped => Self::Stopped,
-            read::ReadFailed::Device(error) => Self::Failed("read_failed", Some(error.to_string())),
+            read::ReadFailed::Device(error) => {
+                Self::Failed(SyncDeviceRunErrorCode::ReadFailed, Some(error.to_string()))
+            }
             read::ReadFailed::Engine(error) => error.into(),
         }
     }
@@ -115,8 +120,19 @@ impl From<DeviceError> for Ended {
         match error {
             DeviceError::Detached => Self::CutOff,
             DeviceError::Cancelled => Self::Stopped,
-            error => Self::Failed("device", Some(error.to_string())),
+            error => Self::Failed(SyncDeviceRunErrorCode::Device, Some(error.to_string())),
         }
+    }
+}
+
+fn run_error_text(error: &SyncDeviceRunError) -> String {
+    let code = serde_json::to_value(error.code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "engine".to_owned());
+    match error.detail.as_deref() {
+        Some(detail) if !detail.is_empty() => format!("{code}: {detail}"),
+        _ => code,
     }
 }
 
@@ -164,7 +180,7 @@ pub(crate) fn start_job(
     };
     let run = run_of(job.public_id);
     core.synced().at(RunPoint::Queued);
-    device.state().run = Some(Live::new(run, job.public_id, params.adopt));
+    device.state().run = Some(Live::new(run, job.public_id, params.begin_again));
     core.synced().changed(
         device,
         &[SyncDeviceChange::State, SyncDeviceChange::Actions],
@@ -191,7 +207,7 @@ pub(super) fn start_unattended(core: &Arc<Core>, device: &Arc<Device>, planned: 
     let params = RunParams {
         device_id: device.id,
         plan_revision: planned.revision,
-        adopt: false,
+        begin_again: false,
         accept_cut: false,
         skip_retags: false,
         boot,
@@ -262,18 +278,24 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
 /// left open: the next read settles what it was at.
 fn let_go(core: &Core, device: &Device, job: Id) {
     let mut state = device.state();
-    let was_frozen = match state.run.as_ref() {
-        Some(live) if live.job == job && !live.crashed => live.frozen,
+    let (was_frozen, last_step) = match state.run.as_ref() {
+        Some(live) if live.job == job && !live.crashed => (live.frozen, live.step),
         _ => return,
     };
-    if was_frozen {
-        state.plan_spent = true;
-    }
     state.run = None;
     state.read = None;
     drop(state);
     let _ = core.with_library(|_, library| {
-        library.close_sync_run(run_of(job), SyncDeviceOutcome::CutOff, None, None)
+        library.close_sync_run(
+            run_of(job),
+            SyncDeviceOutcome::CutOff,
+            Some(SyncDeviceRunError {
+                code: SyncDeviceRunErrorCode::CutOff,
+                detail: None,
+            }),
+            last_step,
+            None,
+        )
     });
     if was_frozen {
         core.synced().changed(
@@ -374,9 +396,6 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     let (here, was_frozen) = {
         let mut state = device.state();
         let frozen = state.run.as_ref().is_some_and(|live| live.frozen);
-        if frozen {
-            state.plan_spent = true;
-        }
         state.run = None;
         (state.here.is_some(), frozen)
     };
@@ -416,6 +435,7 @@ struct Run<'a> {
     params: RunParams,
     cancel: JobCancel,
     run: Id,
+    last_step: Option<SyncDeviceStepName>,
     write_bps: Option<u64>,
     saved: Instant,
 }
@@ -435,6 +455,7 @@ impl<'a> Run<'a> {
             params,
             cancel,
             run: run_of(job.public_id),
+            last_step: None,
             write_bps: None,
             saved: Instant::now(),
         }
@@ -471,7 +492,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn step(&self, step: SyncDeviceStepName) {
+    fn step(&mut self, step: SyncDeviceStepName) {
+        self.last_step = Some(step);
         if let Some(live) = &mut self.device.state().run {
             live.step = Some(step);
         }
@@ -491,7 +513,7 @@ impl<'a> Run<'a> {
                 target: self.device.id,
                 host: self.core.server_id(),
                 plan_revision: self.params.plan_revision,
-                adopt: self.params.adopt,
+                begin_again: self.params.begin_again,
                 accept_cut: self.params.accept_cut,
                 skip_retags: self.params.skip_retags,
             })
@@ -505,11 +527,24 @@ impl<'a> Run<'a> {
         }
         info!(device = %self.device.id, run = %self.run, "a sync begins");
         let done = self.carry_steps();
-        let (outcome, code, said) = match done {
-            Ok(outcome) => (outcome, None, None),
-            Err(Ended::Stopped) => (SyncDeviceOutcome::Stopped, None, None),
-            Err(Ended::CutOff) => (SyncDeviceOutcome::CutOff, Some("cut_off"), None),
-            Err(Ended::Failed(code, said)) => (SyncDeviceOutcome::Failed, Some(code), said),
+        let (outcome, run_error) = match done {
+            Ok(outcome) => (outcome, None),
+            Err(Ended::Stopped) => (SyncDeviceOutcome::Stopped, None),
+            Err(Ended::CutOff) => (
+                SyncDeviceOutcome::CutOff,
+                Some(SyncDeviceRunError {
+                    code: SyncDeviceRunErrorCode::CutOff,
+                    detail: None,
+                }),
+            ),
+            Err(Ended::NotStarted(code, detail)) => (
+                SyncDeviceOutcome::NotStarted,
+                Some(SyncDeviceRunError { code, detail }),
+            ),
+            Err(Ended::Failed(code, detail)) => (
+                SyncDeviceOutcome::Failed,
+                Some(SyncDeviceRunError { code, detail }),
+            ),
             Err(Ended::Crashed) => {
                 if let Some(live) = &mut self.device.state().run {
                     live.crashed = true;
@@ -520,16 +555,19 @@ impl<'a> Run<'a> {
         if matches!(outcome, SyncDeviceOutcome::CutOff) {
             self.device.state().read = None;
         }
-        let why = code.map(|code| match &said {
-            Some(said) => format!("{code}: {said}"),
-            None => code.to_owned(),
-        });
+        let why = run_error.as_ref().map(run_error_text);
         match outcome {
             // Recorded with the last of what it did.
             SyncDeviceOutcome::Complete | SyncDeviceOutcome::FailedInPart => {}
             _ => {
                 let closed = self.library(|_, library| {
-                    library.close_sync_run(self.run, outcome, why.clone(), self.write_bps)
+                    library.close_sync_run(
+                        self.run,
+                        outcome,
+                        run_error.clone(),
+                        self.last_step,
+                        self.write_bps,
+                    )
                 });
                 if let Err(Ended::Failed(_, Some(failed))) = closed {
                     error!(run = %self.run, error = %failed, "a run could not be closed");
@@ -551,10 +589,10 @@ impl<'a> Run<'a> {
         let plays_read = self.set_up(&read, &planned)?;
         self.freeze(&read, &planned, plays_read)?;
         let (root, epoch) = match planned.inputs.epoch {
-            Some((epoch, root)) if !self.params.adopt => (root, epoch),
+            Some((epoch, root)) if !self.params.begin_again => (root, epoch),
             _ => {
-                self.step(SyncDeviceStepName::Adopt);
-                self.adopt(open, &read, &planned)?
+                self.step(SyncDeviceStepName::BeginAgain);
+                self.begin_again(open, &read, &planned)?
             }
         };
         self.step(SyncDeviceStepName::Copy);
@@ -609,74 +647,108 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Sets up a device that is new, now that its plan stands, and keeps its
-    /// plays and what else it holds before anything on it changes: a line is
-    /// of what held its path then, and a file this run writes is not that.
-    /// How many plays the run read, its own read's included.
+    /// Sets up a device that is new, now that its plan stands, and records its
+    /// unmanaged files before anything on it changes. Pre-existing play logs
+    /// are baselined when `begin_again` starts the first epoch immediately
+    /// afterward.
     fn set_up(&self, read: &ReadNow, planned: &plan::Planned) -> Result<u64, Ended> {
         if planned.target.setup == SyncDeviceSetup::Ready {
             return Ok(read.plays_read);
         }
-        let here = self.device.state().here.clone().ok_or(Ended::CutOff)?;
-        let plays = self.library(|_, library| {
+        self.library(|_, library| {
             library.sync_set_up(self.run)?;
             library.record_sync_unmanaged(self.device.id, &planned.plan.unmanaged)?;
-            if !planned.target.settings.read_plays || read.logs.is_empty() {
-                return Ok(0);
-            }
-            read::ingest(
-                self.core,
-                library,
-                self.device.id,
-                &here,
-                &read.probe,
-                &read.logs,
-            )
+            Ok(())
         })?;
-        self.read_plays(plays);
         self.core
             .synced()
             .changed(self.device, &[SyncDeviceChange::Settings]);
-        Ok(plays)
+        Ok(read.plays_read)
     }
 
     /// The plan, if it is the one that was asked for and may be carried out.
+    /// Atomically deletes `sync_plan` as the final preflight gate before
+    /// `set_up` and `freeze`.
     fn planned(&self) -> Result<plan::Planned, Ended> {
-        let planned = self
+        let computed = self
             .core
-            .with_library(|server, library| plan::replan(self.core, server, library, self.device))
+            .with_library(|server, library| plan::for_run(self.core, server, library, self.device))
             .ok_or(Ended::CutOff)?
             .map_err(|failed| match failed {
-                plan::NoPlan::NotYet(why) => Ended::Failed(why, None),
-                plan::NoPlan::Wrong(why) => Ended::Failed("bad_source", Some(why)),
+                plan::NoPlan::NotYet("replay_gain_unread") => {
+                    Ended::NotStarted(SyncDeviceRunErrorCode::ReplayGainUnread, None)
+                }
+                plan::NoPlan::NotYet("never_read") => {
+                    Ended::NotStarted(SyncDeviceRunErrorCode::NeverRead, None)
+                }
+                plan::NoPlan::NotYet("forgotten") => {
+                    Ended::NotStarted(SyncDeviceRunErrorCode::Forgotten, None)
+                }
+                plan::NoPlan::NotYet(other) => {
+                    Ended::NotStarted(SyncDeviceRunErrorCode::PlanStale, Some(other.to_owned()))
+                }
+                plan::NoPlan::Wrong(why) => {
+                    Ended::NotStarted(SyncDeviceRunErrorCode::BadRule, Some(why))
+                }
                 plan::NoPlan::Engine(error) => error.into(),
             })?;
-        if planned.revision != self.params.plan_revision {
-            return Err(Ended::Failed("plan_stale", None));
-        }
-        // What was played is kept before a file it was played from goes.
-        let logs = self.device.state().read.as_ref().map(|read| read.logs_read);
-        if planned.target.settings.read_plays {
-            match logs {
-                Some(Logs::Read) | None => {}
-                Some(Logs::TooLong) => return Err(Ended::Failed("log_too_long", None)),
-                // Its plays were wanted only once it had been read.
-                Some(Logs::NotAsked) => return Err(Ended::Failed("plan_stale", None)),
-            }
-        }
-        let set_up = planned.target.setup == SyncDeviceSetup::Ready;
-        let Some(state) = planned.state else {
+        let set_up = computed.target.setup == SyncDeviceSetup::Ready;
+        let Some(state) = computed.state else {
             return Err(Ended::CutOff);
         };
-        check_adopt(self.params.adopt, set_up, state)
-            .map_err(|bad| Ended::Failed("adopt", Some(bad.to_string())))?;
-        if !planned.plan.fits
-            && planned.inputs.settings.room.when_full == SyncDeviceWhenFull::Ask
+        // Check an oversized play log before consuming the plan so a log that
+        // grew since preview reports `log_too_long` instead of `plan_stale`
+        // (including on adoption when `readPlays` is off, since adoption must
+        // baseline the raw log bytes).
+        let needs_logs = computed.target.settings.read_plays || !set_up || state.needs_adopting();
+        let logs = self.device.state().read.as_ref().map(|read| read.logs_read);
+        if needs_logs {
+            match logs {
+                Some(Logs::Read) | None => {}
+                Some(Logs::TooLong) => {
+                    return Err(Ended::NotStarted(SyncDeviceRunErrorCode::LogTooLong, None));
+                }
+                // Its plays were wanted only once it had been read.
+                Some(Logs::NotAsked) => {
+                    return Err(Ended::NotStarted(SyncDeviceRunErrorCode::PlanStale, None));
+                }
+            }
+        }
+        check_adopt(self.params.begin_again, set_up, state).map_err(|bad| {
+            Ended::NotStarted(SyncDeviceRunErrorCode::BeginAgain, Some(bad.to_string()))
+        })?;
+        if !computed.plan.fits
+            && computed.inputs.settings.room.when_full == SyncDeviceWhenFull::Ask
             && !self.params.accept_cut
         {
-            return Err(Ended::Failed("does_not_fit", None));
+            return Err(Ended::NotStarted(SyncDeviceRunErrorCode::DoesNotFit, None));
         }
-        Ok(planned)
+        // Final preflight gate: atomically delete the stored preview at
+        // `plan_revision` if its inputs hash still matches. Any concurrent
+        // `devices.resolve` or input change fails cleanly with `plan_stale`.
+        let consumed = self
+            .core
+            .with_stores(|stores| {
+                stores.server().consume_sync_plan(
+                    self.device.id,
+                    self.params.plan_revision,
+                    Some(computed.fingerprint),
+                    Some(computed.cache),
+                )
+            })
+            .ok_or(Ended::CutOff)??;
+        if !consumed {
+            return Err(Ended::NotStarted(SyncDeviceRunErrorCode::PlanStale, None));
+        }
+        Ok(plan::Planned {
+            plan: computed.plan,
+            inputs: computed.inputs,
+            rows: computed.rows,
+            revision: self.params.plan_revision,
+            state: computed.state,
+            unread: computed.unread,
+            target: computed.target,
+        })
     }
 
     fn freeze(
@@ -707,9 +779,9 @@ impl<'a> Run<'a> {
                 key: action.file.as_ref().map(|file| file.key),
                 expect_old: action.expect_old,
                 left_out: match action.kind {
-                    Kind::Conflict => Some("undecided"),
-                    Kind::Blocked => Some("blocked"),
-                    _ if retag(action) => Some("skip_retags"),
+                    Kind::Conflict => Some(SyncDeviceActionErrorCode::Undecided),
+                    Kind::Blocked => Some(SyncDeviceActionErrorCode::Blocked),
+                    _ if retag(action) => Some(SyncDeviceActionErrorCode::SkipRetags),
                     _ => None,
                 },
             })
@@ -737,15 +809,19 @@ impl<'a> Run<'a> {
                 },
             )
         })?;
-        if let Some(live) = &mut self.device.state().run {
-            live.frozen = true;
-            live.actions_total = total;
-            live.bytes_total = bytes;
+        {
+            let mut state = self.device.state();
+            if let Some(live) = &mut state.run {
+                live.frozen = true;
+                live.actions_total = total;
+                live.bytes_total = bytes;
+            }
         }
         self.core.synced().changed(
             self.device,
             &[
                 SyncDeviceChange::State,
+                SyncDeviceChange::Plan,
                 SyncDeviceChange::Actions,
                 SyncDeviceChange::Music,
             ],
@@ -753,14 +829,20 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// Begins a new epoch of the device's storage: the record first, then the
-    /// marker that names it.
-    fn adopt(
+    /// Begins a new epoch of the device's storage: baselines any pre-existing
+    /// raw play log bytes with zero observations regardless of `read_plays`,
+    /// records the new epoch, and writes the marker that names it.
+    fn begin_again(
         &self,
         open: &mut Open,
         read: &ReadNow,
         planned: &plan::Planned,
     ) -> Result<(Token, u64), Ended> {
+        if !read.logs.is_empty() {
+            self.library(|_, library| {
+                read::baseline(self.core, library, self.device.id, &read.probe, &read.logs)
+            })?;
+        }
         let target = Token(*self.device.id.as_bytes());
         // A marker of an epoch the library has forgotten is not outdone by
         // one that is numbered as it was.
@@ -853,7 +935,13 @@ impl<'a> Run<'a> {
             SyncDeviceOutcome::Complete
         };
         self.library(|server, library| {
-            library.close_sync_run(self.run, outcome, None, self.write_bps)?;
+            library.close_sync_run(
+                self.run,
+                outcome,
+                None,
+                Some(SyncDeviceStepName::Finish),
+                self.write_bps,
+            )?;
             if outcome == SyncDeviceOutcome::Complete {
                 server.choices_carried_out(self.device.id)?;
             }
@@ -1129,7 +1217,12 @@ impl<'r, 'a> Copying<'r, 'a> {
                     transfer: Some(transfer),
                 }),
                 Some(Err(failed)) => {
-                    self.left_out(&todo, "failed", "prepare_failed", Some(failed.to_string()));
+                    self.left_out(
+                        &todo,
+                        "failed",
+                        SyncDeviceActionErrorCode::PrepareFailed,
+                        Some(failed.to_string()),
+                    );
                 }
                 None => rest.push(todo),
             }
@@ -1163,9 +1256,12 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// What keeps a file from being removed now, if anything does: the state
     /// and the reason its action ends with.
-    fn keeps(&self, action: &Action) -> Result<Option<(&'static str, &'static str)>, Ended> {
+    fn keeps(
+        &self,
+        action: &Action,
+    ) -> Result<Option<(&'static str, SyncDeviceActionErrorCode)>, Ended> {
         let Some(appearance) = action.appearance_id else {
-            return Ok(Some(("failed", "no_track")));
+            return Ok(Some(("failed", SyncDeviceActionErrorCode::NoTrack)));
         };
         let (server_id, roots) = (self.run.core.server_id(), &self.roots);
         let master = self
@@ -1175,25 +1271,33 @@ impl<'r, 'a> Copying<'r, 'a> {
         Ok(match master {
             Master::Here => None,
             Master::Gone if chosen => None,
-            Master::Gone => Some(("conflict", "master_gone")),
-            Master::Unreachable => Some(("skipped", "master_unavailable")),
+            Master::Gone => Some(("conflict", SyncDeviceActionErrorCode::MasterGone)),
+            Master::Unreachable => Some(("skipped", SyncDeviceActionErrorCode::MasterUnavailable)),
         })
     }
 
     /// What an action's file is made from.
-    fn item(&mut self, action: &Action) -> Result<TransferItem, (&'static str, Option<String>)> {
-        let appearance = action.appearance.ok_or(("no_track", None))?;
+    fn item(
+        &mut self,
+        action: &Action,
+    ) -> Result<TransferItem, (SyncDeviceActionErrorCode, Option<String>)> {
+        let appearance = action
+            .appearance
+            .ok_or((SyncDeviceActionErrorCode::NoTrack, None))?;
         let (master, sent, tags, art) = self
             .inputs
             .recipe(appearance)
-            .ok_or(("master_unavailable", None))?;
-        let file = action.file.as_ref().ok_or(("no_track", None))?;
+            .ok_or((SyncDeviceActionErrorCode::MasterUnavailable, None))?;
+        let file = action
+            .file
+            .as_ref()
+            .ok_or((SyncDeviceActionErrorCode::NoTrack, None))?;
         let cover = match (art, self.inputs.settings.cover_px) {
             (Some(art), Some(px)) => Some(
                 self.cover_of(art)
                     .map(|bytes| Cover::new(bytes, px))
                     // Its key is of the picture, so it is not sent without.
-                    .ok_or(("cover_unavailable", None))?,
+                    .ok_or((SyncDeviceActionErrorCode::CoverUnavailable, None))?,
             ),
             _ => None,
         };
@@ -1204,7 +1308,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                     .transcodes
                     .as_ref()
                     .and_then(|transcodes| transcodes.encoder(profile.target))
-                    .ok_or(("no_encoder", None))?;
+                    .ok_or((SyncDeviceActionErrorCode::NoEncoder, None))?;
                 TransferAudio::Encode(Encoding {
                     backend,
                     id: id.clone(),
@@ -1321,19 +1425,14 @@ impl<'r, 'a> Copying<'r, 'a> {
         &self,
         todo: &Todo,
         state: SyncDeviceActionState,
-        error: Option<(&'static str, Option<String>)>,
+        error: Option<(SyncDeviceActionErrorCode, Option<String>)>,
     ) {
         if let Some(live) = &mut self.run.device.state().run {
             live.actions_failed = self.copied.failed;
             let this = ritornel_engine::sync::run_row_id(self.run.run, todo.action.id);
             live.working.retain(|row| row.action_id != this);
-            live.settled.insert(
-                this,
-                crate::devices::SettledLive {
-                    state,
-                    error: error.map(|(code, detail)| (code.to_owned(), detail)),
-                },
-            );
+            live.settled
+                .insert(this, crate::devices::SettledLive { state, error });
         }
         self.run.core.synced().changed(
             self.run.device,
@@ -1349,11 +1448,11 @@ impl<'r, 'a> Copying<'r, 'a> {
         &mut self,
         todo: &Todo,
         state: &'static str,
-        code: &'static str,
+        code: SyncDeviceActionErrorCode,
         said: Option<String>,
     ) {
         if let Some(said) = &said {
-            warn!(run = %self.run.run, code, error = %said, "an action was not done");
+            warn!(run = %self.run.run, ?code, error = %said, "an action was not done");
         }
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
@@ -1412,7 +1511,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                 (Ok(()), None) => return Ok(()),
                 (Ok(()), Some(next)) if self.full && next.todo.action.kind == Kind::Add => {
                     if let Some(next) = window.pop_front() {
-                        self.not_asked(&next.todo, "skipped", "no_space");
+                        self.not_asked(&next.todo, "skipped", SyncDeviceActionErrorCode::NoSpace);
                         self.copied.in_part = true;
                     }
                     continue;
@@ -1425,7 +1524,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             if let Err(ended) = went {
                 if matches!(ended, Ended::Stopped) {
                     for left in window {
-                        self.not_asked(&left.todo, "skipped", "stopped");
+                        self.not_asked(&left.todo, "skipped", SyncDeviceActionErrorCode::Stopped);
                     }
                 }
                 return Err(ended);
@@ -1435,7 +1534,7 @@ impl<'r, 'a> Copying<'r, 'a> {
     }
 
     /// What was issued and the device was not asked for: it is as it was.
-    fn not_asked(&mut self, todo: &Todo, state: &'static str, code: &'static str) {
+    fn not_asked(&mut self, todo: &Todo, state: &'static str, code: SyncDeviceActionErrorCode) {
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: Some(Settled::NotDone),
@@ -1449,7 +1548,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         let Asked { todo, transfer } = asked;
         self.run.at(RunPoint::BeforeAction(todo.ordinal))?;
         let Some(path) = todo.action.path.as_deref().and_then(ObjectPath::new) else {
-            return Err(Ended::Failed("device", None));
+            return Err(Ended::Failed(SyncDeviceRunErrorCode::Device, None));
         };
         // A master may have gone since its window was made.
         if transfer.is_none()
@@ -1650,13 +1749,15 @@ impl<'r, 'a> Copying<'r, 'a> {
             return Ok(());
         }
         let code = match &failed {
-            DeviceError::NoSpace => "no_space",
-            DeviceError::Conflict(_) if action.kind == Kind::Add => "path_taken",
-            DeviceError::Conflict(_) => "changed_on_device",
-            DeviceError::DigestMismatch => "digest_mismatch",
-            DeviceError::Cancelled => "stopped",
-            DeviceError::NotAuthorised => "not_authorised",
-            _ => "write_failed",
+            DeviceError::NoSpace => SyncDeviceActionErrorCode::NoSpace,
+            DeviceError::Conflict(_) if action.kind == Kind::Add => {
+                SyncDeviceActionErrorCode::PathTaken
+            }
+            DeviceError::Conflict(_) => SyncDeviceActionErrorCode::ChangedOnDevice,
+            DeviceError::DigestMismatch => SyncDeviceActionErrorCode::DigestMismatch,
+            DeviceError::Cancelled => SyncDeviceActionErrorCode::Stopped,
+            DeviceError::NotAuthorised => SyncDeviceActionErrorCode::NotAuthorised,
+            _ => SyncDeviceActionErrorCode::WriteFailed,
         };
         let state = match (&failed, how) {
             (DeviceError::Cancelled, Settled::NotDone) => "skipped",
@@ -1683,10 +1784,10 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.copied.in_part = true;
         self.copied.failed += 1;
         self.settle_live(todo, live_failed_state(state), Some((code, said.clone())));
-        warn!(run = %self.run.run, code, error = %failed, "an action was not done");
+        warn!(run = %self.run.run, ?code, error = %failed, "an action was not done");
         match failed {
             DeviceError::NotAuthorised => {
-                return Err(Ended::Failed("not_authorised", None));
+                return Err(Ended::Failed(SyncDeviceRunErrorCode::NotAuthorised, None));
             }
             // What is left is left whole, so that the last of what is wanted
             // is what goes without: what is of this window too.
@@ -1700,14 +1801,14 @@ impl<'r, 'a> Copying<'r, 'a> {
                     .collect();
                 self.todo.retain(|todo| todo.action.kind != Kind::Add);
                 for one in left {
-                    self.left_out(&one, "skipped", "no_space", None);
+                    self.left_out(&one, "skipped", SyncDeviceActionErrorCode::NoSpace, None);
                 }
             }
             DeviceError::NoSpace | DeviceError::Conflict(_) => {}
             _ => {
                 self.in_a_row += 1;
                 if self.in_a_row >= FAILED_IN_A_ROW {
-                    return Err(Ended::Failed("write_failed", said));
+                    return Err(Ended::Failed(SyncDeviceRunErrorCode::WriteFailed, said));
                 }
             }
         }

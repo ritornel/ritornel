@@ -31,7 +31,10 @@ pub use plan::{
     Plan, Seen, Settings, Track, Unmade, breakers, delete_first, reads_needed, signature_text,
 };
 pub use policy::{BadFormat, Policy, PurposeDefaults, purpose_defaults};
-pub use preview::{Eject, PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, group_key};
+pub use preview::{
+    ChooseSyncError, Eject, PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, TargetCache,
+    group_key,
+};
 pub use records::{
     FrozenAction, FrozenRun, Issue, NewIdentity, NewTarget, OpenRun, ReadRecord, StoredProbe,
     SyncLabel, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity, WindowResult,

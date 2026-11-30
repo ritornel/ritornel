@@ -8,21 +8,22 @@ use std::sync::Arc;
 
 use ritornel_contract::transcode as wire;
 use ritornel_contract::{
-    Id, SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionReason, SyncDeviceBasis,
-    SyncDeviceChange, SyncDeviceFormat, SyncDeviceFormatOffer, SyncDeviceHiRes, SyncDeviceKind,
-    SyncDeviceLossless, SyncDeviceLossy, SyncDeviceOnLibraryChange, SyncDevicePlan,
+    Id, SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceAttentionLevel,
+    SyncDeviceAttentionReason, SyncDeviceBasis, SyncDeviceChange, SyncDeviceFormat,
+    SyncDeviceFormatOffer, SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogClock,
+    SyncDeviceLossyTarget, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDevicePlan,
     SyncDevicePurpose, SyncDeviceRoom, SyncDeviceSetup,
 };
 use ritornel_device::{Description, DeviceDriver, Object, ObjectKey, ObjectPath, Storage};
 use ritornel_engine::sync::{
-    Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
-    SyncInputs, SyncTarget, breakers, purpose_defaults,
+    Breaker, Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
+    SyncInputs, SyncTarget, TargetCache, breakers, purpose_defaults,
 };
 use ritornel_engine::transcode::{Derivative, EncoderId, GainTags, Profile, Target};
 use ritornel_engine::{Error, LibraryStore, ListError, ServerStore};
 use serde::{Deserialize, Serialize};
 
-use super::{Device, Here, Logs, ReadNow, log_failed, read};
+use super::{Device, Logs, ReadNow, log_failed, read};
 use crate::dispatch::{Core, Transcodes};
 
 /// The folder Ritornel writes in, under a device's storage root.
@@ -39,8 +40,11 @@ pub(crate) struct Summary {
     /// The plan, whose revision is the row's.
     pub(crate) plan: SyncDevicePlan,
     pub(crate) room: SyncDeviceRoom,
-    /// What each source comes to.
+    /// What each rule comes to.
     pub(crate) wanted: Vec<(Id, SyncDeviceAmount)>,
+    /// Plan-derived attention reasons surfaced in `device.attention`.
+    #[serde(default)]
+    pub(crate) attention: Vec<SyncDeviceAttentionReason>,
     /// How many of the files that are not Ritornel's are the system's own.
     pub(crate) sidecars: u64,
 }
@@ -336,24 +340,39 @@ fn plan_with(
     })
 }
 
-/// Where a device is, and what was read of it there.
-fn here_and_read(device: &Device) -> (Option<Here>, Option<Arc<ReadNow>>) {
-    let state = device.state();
-    let read = state.here.as_ref().and(state.read.clone());
-    (state.here.clone(), read)
+/// A computed plan in memory, before persisting to or consuming from
+/// `sync_plan`.
+pub(crate) struct Computed {
+    pub(crate) plan: Plan,
+    pub(crate) inputs: SyncInputs,
+    pub(crate) rows: Vec<PlanRow>,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) basis: SyncDeviceBasis,
+    pub(crate) summary: Summary,
+    pub(crate) cache: TargetCache,
+    /// What a device's marker says of it. `None` for one that is away.
+    pub(crate) state: Option<MarkerState>,
+    /// Whether it has plays that could not be read.
+    pub(crate) unread: bool,
+    pub(crate) target: SyncTarget,
 }
 
-/// Makes the plan of a device now and keeps its preview. The databases are
-/// the caller's, which holds them.
-pub(crate) fn make_plan(
+/// What was read of a device, if it is still attached.
+fn live_read(device: &Device) -> Option<Arc<ReadNow>> {
+    let state = device.state();
+    state.here.as_ref().and(state.read.clone())
+}
+
+/// Computes the plan of a device from its current library state and latest
+/// read without writing `sync_plan`. Used by both `make_plan` and the runner's
+/// preflight check (`for_run`).
+fn compute(
     core: &Core,
     server: &ServerStore,
     library: &LibraryStore,
     device: &Device,
-) -> Result<Planned, NoPlan> {
-    let _planning = super::lock(&device.planning);
-    device.state().unplanned = false;
-    let (here, read) = here_and_read(device);
+) -> Result<Computed, NoPlan> {
+    let read = live_read(device);
     let target = library
         .sync_target(device.id)?
         .ok_or(NoPlan::NotYet("forgotten"))?;
@@ -372,23 +391,23 @@ pub(crate) fn make_plan(
         .collect();
     let labels = library.sync_labels(&appearances)?;
     let rows = PlanRow::all(&plan, &labels);
-    let first_plays = match (&here, &read) {
-        (Some(here), Some(read)) if target.setup == SyncDeviceSetup::New => {
-            read::first_plays(core, server, library, target.id, here, read)?
-        }
-        _ => None,
-    };
-    let unread = target.settings.read_plays
+    let needs_adopt = target.setup == SyncDeviceSetup::New
+        || basis.state.is_some_and(MarkerState::needs_adopting);
+    let unread = (target.settings.read_plays || needs_adopt)
         && read
             .as_ref()
             .is_some_and(|read| read.logs_read == Logs::TooLong);
-    let mut needs_you = needs_you(&plan, &inputs, basis.state, target.setup);
+    let unattended = target.settings.on_connect == Some(SyncDeviceOnConnect::Sync)
+        || target.settings.on_library_change == Some(SyncDeviceOnLibraryChange::Sync);
+    let mut attention = plan_attention(&plan, &inputs, basis.state, target.setup, unattended);
     if unread {
-        needs_you.push(SyncDeviceAttentionReason {
-            reason: "log_too_long".to_owned(),
+        attention.push(SyncDeviceAttentionReason {
+            reason: SyncDeviceAttentionCode::LogTooLong,
+            level: SyncDeviceAttentionLevel::NeedsYou,
             since_ms: None,
         });
     }
+    let fingerprint = preview_fingerprint(&plan, &target, basis.state, unread);
     let summary = Summary {
         plan: SyncDevicePlan {
             plan_revision: 0,
@@ -401,57 +420,162 @@ pub(crate) fn make_plan(
             counts: plan.counts,
             encodes_needed: plan.encodes_needed,
             encodes_cached: plan.encodes_cached,
-            by_source: plan.by_source.clone(),
-            needs_you,
-            first_plays,
+            by_rule: plan.by_rule.clone(),
         },
         room: plan.room,
         wanted: plan.wanted.clone(),
+        attention,
         sidecars: plan.sidecars,
     };
-    let revision = server.save_sync_plan(
-        target.id,
-        PlanPreview {
-            fingerprint: *plan.fingerprint().as_bytes(),
-            library_revision: inputs.revision,
-            basis: basis.basis,
-            fits: plan.fits,
-            summary_json: serde_json::to_string(&summary).map_err(Error::Json)?,
-            rows: rows.clone(),
-        },
-    )?;
-    device.state().plan_spent = false;
-    Ok(Planned {
+    let cached_room = SyncDeviceRoom {
+        basis: SyncDeviceBasis::LastSeen,
+        after: None,
+        over_bytes: None,
+        ..plan.room
+    };
+    let cache = TargetCache {
+        room_json: serde_json::to_string(&cached_room).map_err(Error::Json)?,
+        wanted_json: serde_json::to_string(&plan.wanted).map_err(Error::Json)?,
+    };
+    Ok(Computed {
         plan,
         inputs,
         rows,
-        revision,
+        fingerprint,
+        basis: basis.basis,
+        summary,
+        cache,
         state: basis.state,
         unread,
         target,
     })
 }
 
-/// What keeps a sync from starting by itself.
-fn needs_you(
+/// Computes the plan for an open run's preflight check without saving to
+/// `sync_plan`.
+pub(crate) fn for_run(
+    core: &Core,
+    server: &ServerStore,
+    library: &LibraryStore,
+    device: &Device,
+) -> Result<Computed, NoPlan> {
+    let _planning = super::lock(&device.planning);
+    compute(core, server, library, device)
+}
+
+/// Makes the plan of a device now and keeps its preview. Refuses while an open
+/// run exists for the device so a live run's consumed preview is never
+/// overwritten. The databases are the caller's, which holds them.
+pub(crate) fn make_plan(
+    core: &Core,
+    server: &ServerStore,
+    library: &LibraryStore,
+    device: &Device,
+) -> Result<Planned, NoPlan> {
+    let _planning = super::lock(&device.planning);
+    if device.state().run.is_some() || library.has_open_sync_run(device.id)? {
+        return Err(NoPlan::NotYet("syncing"));
+    }
+    device.state().unplanned = false;
+    let computed = compute(core, server, library, device)?;
+    let revision = server.save_sync_plan(
+        computed.target.id,
+        PlanPreview {
+            fingerprint: computed.fingerprint,
+            library_revision: computed.inputs.revision,
+            basis: computed.basis,
+            fits: computed.plan.fits,
+            summary_json: serde_json::to_string(&computed.summary).map_err(Error::Json)?,
+            cache: Some(computed.cache),
+            rows: computed.rows.clone(),
+        },
+    )?;
+    Ok(Planned {
+        plan: computed.plan,
+        inputs: computed.inputs,
+        rows: computed.rows,
+        revision,
+        state: computed.state,
+        unread: computed.unread,
+        target: computed.target,
+    })
+}
+
+/// Combines the file-transfer plan fingerprint with setup/play-log approval
+/// inputs so changing `readPlays`, `scrobblePlays`, `logClock`, or marker
+/// adoption state advances `planRevision`.
+fn preview_fingerprint(
+    plan: &Plan,
+    target: &SyncTarget,
+    state: Option<MarkerState>,
+    unread: bool,
+) -> [u8; 32] {
+    let mut data = Vec::with_capacity(64);
+    data.extend_from_slice(plan.fingerprint().as_bytes());
+    let setup_tag = match target.setup {
+        SyncDeviceSetup::New => 0u8,
+        SyncDeviceSetup::Ready => 1u8,
+        SyncDeviceSetup::Ignored => 2u8,
+    };
+    // Both `Current` and `Finished(_)` identify verified current storage:
+    // reading `Finished(_)` closes that prior run, so the next run's read sees
+    // `Current` and must not spuriously invalidate the preview revision.
+    let state_tag = match state {
+        None => 0u8,
+        Some(MarkerState::Current | MarkerState::Finished(_)) => 1u8,
+        Some(MarkerState::New) => 3u8,
+        Some(MarkerState::EpochEnded) => 4u8,
+        Some(MarkerState::RecordBehind) => 5u8,
+        Some(MarkerState::Foreign(_)) => 6u8,
+    };
+    data.extend_from_slice(&[setup_tag, state_tag, u8::from(unread)]);
+    if target.setup == SyncDeviceSetup::New {
+        let clock_tag = match target
+            .settings
+            .log_clock
+            .or_else(|| target.probe.as_ref().and_then(|probe| probe.log_clock))
+            .unwrap_or(SyncDeviceLogClock::Local)
+        {
+            SyncDeviceLogClock::Local => 0u8,
+            SyncDeviceLogClock::Utc => 1u8,
+        };
+        data.extend_from_slice(&[
+            u8::from(target.settings.read_plays),
+            u8::from(target.settings.scrobble_plays),
+            clock_tag,
+        ]);
+    }
+    *ritornel_engine::Fingerprint::of("ritornel-sync-preview-v1", &data).as_bytes()
+}
+
+/// Plan-derived attention reasons surfaced on `SyncDevice.attention`.
+fn plan_attention(
     plan: &Plan,
     inputs: &SyncInputs,
     state: Option<MarkerState>,
     setup: SyncDeviceSetup,
+    unattended: bool,
 ) -> Vec<SyncDeviceAttentionReason> {
-    let word = |reason: &str| SyncDeviceAttentionReason {
-        reason: reason.to_owned(),
+    let ask = |reason: SyncDeviceAttentionCode| SyncDeviceAttentionReason {
+        reason,
+        level: SyncDeviceAttentionLevel::NeedsYou,
         since_ms: None,
     };
     let mut reasons: Vec<_> = breakers(plan, &inputs.settings.room)
         .into_iter()
-        .map(|breaker| word(breaker.as_str()))
+        .filter(|breaker| unattended || *breaker != Breaker::ManyChanges)
+        .map(|breaker| ask(breaker.as_code()))
         .collect();
+    if plan.has_path_taken() {
+        reasons.push(ask(SyncDeviceAttentionCode::PathsBlocked));
+    }
     if setup == SyncDeviceSetup::Ready {
         reasons.extend(match state {
-            Some(MarkerState::RecordBehind) => Some(word("record_behind")),
-            Some(MarkerState::EpochEnded | MarkerState::New) => Some(word("storage_changed")),
-            Some(MarkerState::Foreign(_)) => Some(word("another_devices")),
+            Some(MarkerState::RecordBehind) => Some(ask(SyncDeviceAttentionCode::RecordBehind)),
+            Some(MarkerState::EpochEnded | MarkerState::New) => {
+                Some(ask(SyncDeviceAttentionCode::StorageChanged))
+            }
+            Some(MarkerState::Foreign(_)) => Some(ask(SyncDeviceAttentionCode::AnotherDevices)),
             Some(MarkerState::Current | MarkerState::Finished(_)) | None => None,
         });
     }
@@ -466,9 +590,14 @@ pub(crate) fn replan(
     device: &Device,
 ) -> Result<Planned, NoPlan> {
     let planned = make_plan(core, server, library, device);
+    if matches!(planned, Err(NoPlan::NotYet("syncing"))) {
+        return planned;
+    }
     let trouble = match &planned {
-        Err(NoPlan::NotYet(why)) if *why != "never_read" => Some(*why),
-        Err(NoPlan::Wrong(_)) => Some("bad_source"),
+        Err(NoPlan::NotYet("replay_gain_unread")) => {
+            Some(SyncDeviceAttentionCode::ReplayGainUnread)
+        }
+        Err(NoPlan::Wrong(_)) => Some(SyncDeviceAttentionCode::BadRule),
         _ => None,
     };
     {
@@ -480,10 +609,13 @@ pub(crate) fn replan(
             }
             Some(_) => {}
             None => {
-                if state
-                    .trouble
-                    .is_some_and(|(was, _)| matches!(was, "replay_gain_unread" | "bad_source"))
-                {
+                if state.trouble.is_some_and(|(was, _)| {
+                    matches!(
+                        was,
+                        SyncDeviceAttentionCode::ReplayGainUnread
+                            | SyncDeviceAttentionCode::BadRule
+                    )
+                }) {
                     state.trouble = None;
                 }
             }
@@ -546,44 +678,43 @@ pub(super) fn library_changed(core: &Arc<Core>) {
 fn offered(plays: &[&str]) -> Vec<SyncDeviceFormat> {
     let mut formats = Vec::new();
     if plays.contains(&"flac") {
-        formats.extend([SyncDeviceHiRes::AsIs, SyncDeviceHiRes::Cd].map(|hi_res| {
-            SyncDeviceFormat {
-                lossless: SyncDeviceLossless::AsIs,
-                hi_res,
-                lossy: SyncDeviceLossy::AsIs,
-            }
-        }));
+        formats.extend(
+            [SyncDeviceHiRes::AsIs, SyncDeviceHiRes::Cd]
+                .map(|hi_res| SyncDeviceFormat::Lossless { hi_res }),
+        );
     }
     let mut targets = Vec::new();
     if plays.contains(&"opus") {
-        targets.extend([160, 128, 96].map(|bitrate_kbps| wire::Target::Opus {
-            bitrate_kbps,
-            complexity: 10,
-            vbr: wire::Vbr::Variable,
-        }));
+        targets.extend(
+            [160, 128, 96].map(|bitrate_kbps| SyncDeviceLossyTarget::Opus {
+                bitrate_kbps,
+                complexity: 10,
+                vbr: wire::Vbr::Variable,
+            }),
+        );
     }
     if plays.contains(&"mp3") {
         targets.extend(
             [wire::Mp3::Cbr(320), wire::Mp3::V0, wire::Mp3::V2]
-                .map(|mode| wire::Target::Mp3 { mode }),
+                .map(|mode| SyncDeviceLossyTarget::Mp3 { mode }),
         );
     }
-    formats.extend(targets.into_iter().map(|target| SyncDeviceFormat {
-        lossless: SyncDeviceLossless::Encode { target },
-        hi_res: SyncDeviceHiRes::AsIs,
-        lossy: SyncDeviceLossy::AsIs,
-    }));
+    formats.extend(
+        targets
+            .into_iter()
+            .map(|target| SyncDeviceFormat::Encode { target }),
+    );
     formats
 }
 
-/// Each format on offer for a device, and what its sources come to in it.
+/// Each format on offer for a device, and what its rules come to in it.
 pub(crate) fn format_offers(
     core: &Core,
     server: &ServerStore,
     library: &LibraryStore,
     device: &Device,
 ) -> Result<Vec<SyncDeviceFormatOffer>, NoPlan> {
-    let (_, read) = here_and_read(device);
+    let read = live_read(device);
     let target = library
         .sync_target(device.id)?
         .ok_or(NoPlan::NotYet("forgotten"))?;
@@ -596,10 +727,16 @@ pub(crate) fn format_offers(
         let id = transcodes
             .as_ref()
             .and_then(|transcodes| encoder(transcodes, policy.profile().target));
-        let encodes = matches!(format.lossless, SyncDeviceLossless::Encode { .. });
+        let needs_encoder = matches!(
+            format,
+            SyncDeviceFormat::Encode { .. }
+                | SyncDeviceFormat::Lossless {
+                    hi_res: SyncDeviceHiRes::Cd,
+                }
+        );
         // One the hub cannot make is not on offer. FLAC as it is needs its
         // encoder only for what is not FLAC, or is brought down.
-        if id.is_none() && (encodes || format.hi_res == SyncDeviceHiRes::Cd) {
+        if id.is_none() && needs_encoder {
             continue;
         }
         candidates.push((format, id.cloned()));

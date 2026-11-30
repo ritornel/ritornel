@@ -140,14 +140,14 @@ A device does one thing at a time. A thread claims it (`Device::claim`) for `rea
 
 A device that comes is read (`read::read`), and nothing on it is written:
 
-1. Its probe, its storage, its marker and its inventory, and its logs where its plays are read or it is not set up yet. A log is read as long as it was when it was listed, a block at a time, and one over 64 MiB is not read: the device says `log_too_long`, and no sync of it begins or goes on while its plays are wanted. A read that is given up stops between two blocks.
+1. Its probe, its storage, its marker and its inventory, and its logs where its plays are read or it needs adopting (`setup = new` or unverified marker). A log is read as long as it was when it was listed, a block at a time, and one over 64 MiB is not read: the device says `log_too_long`, and no sync of it begins or goes on while its plays are wanted or while adoption must baseline the log. A read that is given up stops between two blocks.
 2. Its probe and its room are kept, and `sync_marker` says what the marker is to the record. Where the record is of this storage, every path of `sync_in_doubt` is read whole and `sync_settle` settles what the last run left.
-3. Each log is ingested where the target is set up and its plays are read: a play of a file that was in doubt is then of the track it was found to be. A target that is not set up keeps its row and its probe alone: what is on it is served from memory, and `preview_device_log` says what its log would bring in (`firstPlays`).
+3. Each log is ingested where the target is set up, its marker verifies this storage (`!state.needs_adopting()`), and its plays are read: a play of a file that was in doubt is then of the track it was found to be. A target that is not set up keeps its row and its probe alone; its pre-existing log is baselined only when the first sync runs.
 4. What `reads_needed` names is asked for and signed, and the next sync is planned.
 
-The preview is kept in `server.db` (`sync_plan`, `sync_plan_action`), and its revision moves only with `Plan::fingerprint`. A device that is away is planned from its records (`Seen::as_recorded`). Choices on conflicts are kept beside it under the `server_setting` key `sync.choices.<device>`: they outlive a plan, and each counts only while the device's file is the one it was made on and the `sync_object` row it is of is open. Carrying a choice out ends that row in the transaction that records it as done, so no choice is carried out twice, whatever else in its run failed and wherever the server stopped.
+The preview is kept in `server.db` (`sync_plan`, `sync_plan_action`), and its `AUTOINCREMENT` `id` is `planRevision`: unchanged-fingerprint saves update in place, while changed saves, `devices.resolve`, and run consumption delete the row so the next save advances `planRevision`. Last-known `room` and per-rule `wanted` counts are cached alongside in `sync_target_cache` so `devices.get` stays steady while no `sync_plan` row exists (during runs and post-run reads). A device that is away is planned from its records (`Seen::as_recorded`). Choices on conflicts are kept beside it in `sync_choice`: they outlive a plan, and each counts only while the device's file is the one it was made on and the `sync_object` row it is of is open. Carrying a choice out ends that row in the transaction that records it as done, so no choice is carried out twice, whatever else in its run failed and wherever the server stopped.
 
-A read starts a sync by itself where the settings ask for one (`onConnect` as a removable device is attached, `onLibraryChange` as the library changes), the target is set up, its marker needs no adopting, and `breakers` finds nothing. A folder synced on a library change is read again first, since others write to it.
+A read starts a sync by itself where the settings ask for one (`onConnect` as a removable device is attached, `onLibraryChange` as the library changes), the target is set up, its marker needs no beginning again, and `breakers` finds nothing. A folder synced on a library change is read again first, since others write to it.
 
 ### Sync runs
 
@@ -157,8 +157,8 @@ A read starts a sync by itself where the settings ask for one (`onConnect` as a 
 |---|---|
 | Open | `open_sync_run`, under a command ID made from the job's. A second open run of a target is refused. |
 | Read | A read as above, in the session the run writes in. |
-| Plan | The plan is made again. Another revision than was asked for ends the run as `plan_stale`. A target that is new is set up now that its plan stands, with the files on it that are not Ritornel's recorded (`sync_unmanaged`) and its log ingested, before anything on it changes. The actions are frozen into `sync_action`. |
-| Adopt | With `adopt`: the old epoch ends with every record in it and a new one begins in the library, then the marker is written. A folder's new root is expected in `server.db` first (`expect_sync_root`), by which `sync_folder` finds the folder if the server stops before it is bound. |
+| Plan | The plan is recomputed in memory against live state; preflight checks `log_too_long`, `begin_again`, and `does_not_fit`, then atomically deletes `sync_plan` matching `(target_pid, plan_revision, inputs_hash)` (`consume_sync_plan`) while upserting `sync_target_cache`. Refusals end the run as `not_started` without overwriting `last_sync`. A target that is new is set up now that its plan stands, with its unmanaged files recorded (`sync_unmanaged`) before anything on it changes, and the actions are frozen into `sync_action`. |
+| Begin again | With `beginAgain`: any pre-existing play log is baselined as raw bytes with zero observations regardless of `readPlays` (`baseline_device_log`), then the old epoch ends with every record in it and a new one begins in the library, then the marker is written. A folder's new root is expected in `server.db` first (`expect_sync_root`), by which `sync_folder` finds the folder if the server stops before it is bound. |
 | Copy | `clear_partial`, then `sync_close` for what the plan ends, then each window. |
 | Finish | `flush`, `clear_sidecars`, the marker's text recorded as `expected_marker`, the marker, the outcome. |
 
@@ -207,6 +207,8 @@ Two WAL-mode SQLite files cannot commit atomically together, so state lives in t
 | Client `session` rows, `service_session` tokens | `server.db` | Local authentication and external-service credentials |
 | Each player's queue, session and `listen_staging` rows, by `player_pid` | `server.db` | Machine-local playback state |
 | `command_receipt` (server-local commands), `job`, `outbox`, `server_setting` | `server.db` | Local durable work and delivery queue |
+| `transcode_entry`, `transcode_pin`, `transcode_size` | `server.db` | Local transcode cache index, in-flight pins, and size estimates |
+| `sync_plan`, `sync_plan_action`, `sync_target_cache`, `sync_choice`, `sync_eject`, `sync_eject_open`, `sync_root` | `server.db` | Local sync previews, cached room/rule totals, conflict choices, eject state, and folder path bindings |
 
 `library.db` records the server ID allowed to write it (`library_meta`). Startup verifies the hub pointer and library ID on a read-only connection before opening `library.db` for writing, so a refused library is left byte-for-byte untouched—neither switching journal mode nor running migrations. Every file location is stored as a named root plus a relative path, while the root's absolute path lives only in that server's `server.db`.
 

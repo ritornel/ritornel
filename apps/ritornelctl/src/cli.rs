@@ -34,7 +34,7 @@
 //! ritornelctl devices add-folder <folder> [--name <name>] [--purpose <purpose>]
 //! ritornelctl devices set <device> [<settings>]
 //! ritornelctl devices resolve <device> <choice> <conflict>... | --all
-//! ritornelctl devices sync <device> [--adopt] [--accept-cut] [--skip-retags] [--no-wait]
+//! ritornelctl devices sync <device> [--begin-again] [--accept-cut] [--skip-retags] [--no-wait]
 //! ritornelctl devices eject | forget <device>
 //! ritornelctl seek <position> [--on <player>]
 //! ritornelctl volume [<level> | mute | unmute] [--on <player>]
@@ -147,7 +147,7 @@ Usage:
   ritornelctl devices add-folder <folder> [--name <name>] [--purpose <purpose>]
                               [--data-dir <dir>] [--json]
   ritornelctl devices set <device> [--name <name>] [--icon <key | default>]
-                              [--ignored <on | off>] [--sources <file | ->]
+                              [--ignored <on | off>] [--rules <file | ->]
                               [--format <format>] [--purpose <purpose>]
                               [--cover <pixels | none>] [--id3v1 <on | off>]
                               [--reserve <bytes | default>] [--limit <bytes | none>]
@@ -155,10 +155,11 @@ Usage:
                               [--on-connect <nothing | ask | sync>]
                               [--on-library-change <nothing | sync>]
                               [--read-plays <on | off>] [--scrobble-plays <on | off>]
+                              [--log-clock <local | utc>]
                               [--remind <days | never>] [--data-dir <dir>] [--json]
   ritornelctl devices resolve <device> <keep-library | keep-device | skip>
                               <conflict>... | --all [--data-dir <dir>] [--json]
-  ritornelctl devices sync <device> [--plan <n>] [--adopt] [--accept-cut]
+  ritornelctl devices sync <device> [--plan <n>] [--begin-again] [--accept-cut]
                               [--skip-retags] [--no-wait] [--data-dir <dir>] [--json]
   ritornelctl devices eject | forget <device> [--data-dir <dir>] [--json]
   ritornelctl history [--limit <n>] [--data-dir <dir>] [--json]
@@ -352,7 +353,7 @@ Commands:
                    comes to in each
   devices actions <device>
                    List what the next sync would do, or with --run what the
-                   last did, flat or with --group-by album, artist or source
+                   last did, flat or with --group-by album, artist or rule
   devices plays <device>, devices unmanaged <device>
                    List the plays read from it and what became of sending
                    each, or the files on it that are not Ritornel's
@@ -360,17 +361,18 @@ Commands:
                    Make a folder of the server's machine a device. One that
                    was a device before and moved is the same one again
   devices set <device>
-                   Change its settings. --sources takes a JSON list of what
+                   Change its settings. --rules takes a JSON list of what
                    it holds, as `devices get --json` prints it
   devices resolve <device> <choice>
                    Choose what is done about conflicts, by their IDs, or
                    with --all about every one: keep-library, keep-device or
                    skip. A choice is on the file as it is now
   devices sync <device>
-                   Sync it, and show the sync until it ends. --adopt is
-                   needed the first time, and --accept-cut where not all of
-                   it fits. The sync is the server's: it carries on if this
-                   program stops, and `jobs --cancel` stops it
+                   Sync it, and show the sync until it ends. --begin-again is
+                   needed the first time (or to start a new epoch), and
+                   --accept-cut where not all of it fits. The sync is the
+                   server's: it carries on if this program stops, and
+                   `jobs --cancel` stops it
   devices eject <device>
                    Eject it, and say when it is safe to unplug
   devices forget <device>
@@ -619,8 +621,8 @@ pub(crate) enum Error {
     Transcodes(usize),
     /// The folder to sync to could not be found.
     DeviceFolder(std::io::Error),
-    /// The file a device's sources are in could not be read.
-    SourcesFile(std::io::Error),
+    /// The file a device's rules are in could not be read.
+    RulesFile(std::io::Error),
     /// A sync ended with some of it not done.
     SyncInPart,
     /// There was nothing to do it to.
@@ -660,7 +662,7 @@ impl fmt::Display for Error {
             Self::Transcodes(1) => f.write_str("1 track was blocked or failed"),
             Self::Transcodes(count) => write!(f, "{count} tracks were blocked or failed"),
             Self::DeviceFolder(error) => write!(f, "cannot sync to that folder: {error}"),
-            Self::SourcesFile(error) => write!(f, "cannot read the sources: {error}"),
+            Self::RulesFile(error) => write!(f, "cannot read the rules: {error}"),
             Self::SyncInPart => f.write_str("some of it was not done"),
             Self::Nothing(what) => f.write_str(what),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),

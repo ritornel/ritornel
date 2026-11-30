@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    SyncDeviceActivity, SyncDeviceChange, SyncDeviceFirstPlays, SyncDeviceLogClock,
+    SyncDeviceActivity, SyncDeviceAttentionCode, SyncDeviceChange, SyncDeviceLogClock,
     SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceSetup,
 };
 use ritornel_device::{
@@ -13,9 +13,7 @@ use ritornel_device::{
     ObjectPath, Probe, Signature, Storage, Token,
 };
 use ritornel_engine::sync::{MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget, reads_needed};
-use ritornel_engine::{
-    DeviceLogRead, Error, Id, LibraryStore, ServerStore, SystemTimekeeper, Timekeeper,
-};
+use ritornel_engine::{DeviceLogRead, Error, Id, LibraryStore, SystemTimekeeper, Timekeeper};
 use tracing::{info, warn};
 
 use super::{Device, Here, Open, log_failed, plan, run};
@@ -184,7 +182,7 @@ pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planne
             let mut state = device.state();
             state.read = None;
             if !gone {
-                state.trouble = Some(("read_failed", core.now_ms()));
+                state.trouble = Some((SyncDeviceAttentionCode::ReadFailed, core.now_ms()));
             }
             drop(state);
             core.synced().changed(device, &[SyncDeviceChange::State]);
@@ -236,16 +234,6 @@ fn read_session(
     let inventory = core.new_token()?;
     let objects = take_inventory(session.as_mut(), target, inventory, stopped)?;
     let inventory_at_ms = core.now_ms();
-    // A player's log is kept once it is set up, and before that is only
-    // counted.
-    let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
-    let (logs, logs_read) = if !here.driver.description().logs_plays {
-        (Vec::new(), Logs::Read)
-    } else if keeps || target.setup == SyncDeviceSetup::New {
-        read_logs(session.as_mut(), stopped)?
-    } else {
-        (Vec::new(), Logs::NotAsked)
-    };
     let probe = stored(here, &probe, &storage, inventory_at_ms);
 
     let logs_plays = here.driver.description().logs_plays;
@@ -297,9 +285,22 @@ fn read_session(
             "what the last run left is settled"
         );
     }
+    // Read logs whenever play reading is on, or when adoption (`set_up` /
+    // `begin_again`) must baseline raw log bytes regardless of `read_plays`.
+    let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
+    let needs_baseline = target.setup == SyncDeviceSetup::New || state.needs_adopting();
+    let (logs, logs_read) = if !logs_plays {
+        (Vec::new(), Logs::Read)
+    } else if keeps || needs_baseline {
+        read_logs(session.as_mut(), stopped)?
+    } else {
+        (Vec::new(), Logs::NotAsked)
+    };
     // A play of a file that was in doubt is of what it was found to be, and
-    // is kept before anything on the device is planned for or changed.
-    let plays_read = if keeps {
+    // is kept before anything on the device is planned for or changed. When the
+    // marker does not verify this storage (`needs_adopting`), hold the raw logs
+    // for `begin_again` to baseline instead of ingesting against the old epoch.
+    let plays_read = if keeps && !state.needs_adopting() {
         core.with_library(|_, library| {
             // It may have been told to keep none since.
             let wanted = library.sync_target(target.id)?.is_some_and(|target| {
@@ -351,11 +352,7 @@ fn read_session(
         marker,
         state,
         plays_read,
-        logs: Arc::new(if target.setup == SyncDeviceSetup::New {
-            logs
-        } else {
-            Vec::new()
-        }),
+        logs: Arc::new(if needs_baseline { logs } else { Vec::new() }),
         logs_read,
     })
 }
@@ -488,40 +485,6 @@ fn read_logs(
     Ok((logs, read))
 }
 
-/// What a first sync of a device that is not set up would bring in: with
-/// nothing kept, as it and the account plays are sent to are now.
-pub(super) fn first_plays(
-    core: &Core,
-    server: &ServerStore,
-    library: &LibraryStore,
-    target: Id,
-    here: &Here,
-    read: &ReadNow,
-) -> Result<Option<SyncDeviceFirstPlays>, Error> {
-    if read.logs.is_empty() {
-        return Ok(None);
-    }
-    let sending = super::sending(server)?;
-    let zone = read
-        .probe
-        .host_zone
-        .clone()
-        .or_else(|| SystemTimekeeper.zone());
-    let mut sum = SyncDeviceFirstPlays {
-        read: 0,
-        matched: 0,
-        to_scrobble: 0,
-    };
-    for (name, bytes) in read.logs.iter() {
-        let log = log_read(core, target, &read.probe, zone.as_deref(), name, bytes);
-        let one = library.preview_device_log(&log, here.driver.as_ref(), sending)?;
-        sum.read += one.read;
-        sum.matched += one.matched;
-        sum.to_scrobble += one.to_scrobble;
-    }
-    Ok(Some(sum))
-}
-
 fn log_read<'a>(
     core: &Core,
     target: Id,
@@ -541,6 +504,23 @@ fn log_read<'a>(
             .map(|(device_ms, host_ms)| ritornel_device::ClockPair { device_ms, host_ms }),
         host_zone,
     }
+}
+
+/// Archives raw pre-adoption log bytes at epoch start with zero observations,
+/// regardless of `read_plays`.
+pub(super) fn baseline(
+    core: &Core,
+    library: &LibraryStore,
+    target: Id,
+    probe: &StoredProbe,
+    logs: &[NamedLog],
+) -> Result<(), Error> {
+    let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
+    for (name, bytes) in logs {
+        let read = log_read(core, target, probe, zone.as_deref(), name, bytes);
+        library.baseline_device_log(&read)?;
+    }
+    Ok(())
 }
 
 /// Keeps what is new of a device's logs, and says how many plays that is.

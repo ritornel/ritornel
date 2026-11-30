@@ -18,15 +18,17 @@ use ritornel_client::contract::methods::{
 use ritornel_client::contract::{
     AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, JobState,
     LibraryChange, ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
-    SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
-    SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAmount,
-    SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
-    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock,
-    SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect,
-    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams,
-    SyncDevicePendingChange, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole,
-    SyncDeviceRow, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams,
-    SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
+    SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionErrorCode,
+    SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActionsParams,
+    SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceBasis,
+    SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery,
+    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceMusicParams,
+    SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
+    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec,
+    SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceStarted, SyncDeviceStepName,
+    SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit,
+    SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -87,10 +89,10 @@ fn write_album(music: &Path, artist: &str) {
 }
 
 /// Every song, by record.
-fn everything() -> SyncDeviceSourceSpec {
-    SyncDeviceSourceSpec {
-        source_id: Id::from_bytes([0x50; 16]),
-        role: SyncDeviceRole::Rule,
+fn everything() -> SyncDeviceRuleSpec {
+    SyncDeviceRuleSpec {
+        rule_id: Id::from_bytes([0x50; 16]),
+        role: SyncDeviceRole::InOrder,
         list: ListKind::Songs,
         query: Query {
             sort: Some(vec![Sort {
@@ -506,7 +508,7 @@ impl Rig {
     /// tests are run on is.
     async fn want_everything(&self, device: Id) {
         self.set(device, |set| {
-            set.sources = Some(vec![everything()]);
+            set.rules = Some(vec![everything()]);
             set.reserve_bytes = Some(Some(0));
         })
         .await;
@@ -522,7 +524,7 @@ impl Rig {
             idempotency_key: key(),
             device_id: device,
             plan_revision: plan.plan_revision,
-            adopt: false,
+            begin_again: false,
             accept_cut: false,
             skip_retags: false,
         };
@@ -549,7 +551,7 @@ impl Rig {
     async fn set_up(&self, name: &str) -> (Id, PathBuf) {
         let (device, path) = self.folder(name).await;
         self.want_everything(device).await;
-        let (outcome, _) = self.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, _) = self.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         (device, path)
     }
@@ -568,7 +570,7 @@ impl Rig {
                 kind: None,
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: None,
                 parent_id: None,
                 offset: 0,
@@ -686,12 +688,12 @@ fn refusal(error: ritornel_client::Error) -> (ErrorCode, Option<String>) {
     }
 }
 
-fn reasons(device: &SyncDevice) -> Vec<&str> {
+fn reasons(device: &SyncDevice) -> Vec<SyncDeviceAttentionCode> {
     device
         .attention
         .reasons
         .iter()
-        .map(|reason| reason.reason.as_str())
+        .map(|reason| reason.reason)
         .collect()
 }
 
@@ -721,9 +723,12 @@ async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
         let refused = rig.sync(device, |_| {}).await.unwrap_err();
         assert_eq!(
             refusal(refused),
-            (ErrorCode::Invalid, Some("adopt".to_owned()))
+            (ErrorCode::Invalid, Some("beginAgain".to_owned()))
         );
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
         let after = rig.ready(device).await;
         assert_eq!(after.device.setup, SyncDeviceSetup::Ready);
@@ -768,7 +773,7 @@ async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
                 kind: None,
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: None,
                 parent_id: None,
                 offset: 0,
@@ -781,7 +786,10 @@ async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
             (ErrorCode::NotFound, Some("actions_expired".to_owned()))
         );
         // One that is Ritornel's is not adopted again.
-        let refused = rig.sync(device, |ask| ask.adopt = true).await.unwrap_err();
+        let refused = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap_err();
         assert_eq!(refusal(refused).0, ErrorCode::Invalid);
         assert!(again.device.attention.reasons.is_empty());
         // It was said as it went.
@@ -831,7 +839,7 @@ async fn retags_replace_files_where_they_are_unless_they_wait_for_another_day() 
         assert!(
             rows.iter()
                 .all(|row| row.state == SyncDeviceActionState::Skipped
-                    && row.error.as_ref().unwrap().code == "skip_retags")
+                    && row.error.as_ref().unwrap().code == SyncDeviceActionErrorCode::SkipRetags)
         );
         assert_eq!(skipped.plan.unwrap().counts.replace.tags.tracks, 3);
         let (outcome, done) = rig.synced(device, |_| {}).await;
@@ -865,7 +873,7 @@ async fn a_changed_file_waits_for_a_choice_and_a_choice_reaches_that_file_alone(
         let found = rig.ready(device).await;
         let plan = found.plan.unwrap();
         assert_eq!(plan.counts.conflict.tracks, 2);
-        assert!(reasons(&found.device).contains(&"conflict"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::Conflict));
         let rows = rig.rows(device, Of::Plan(plan.plan_revision)).await;
         let of = |bytes: u64| {
             let row = rows
@@ -954,7 +962,7 @@ async fn a_file_whose_master_is_gone_stays_until_a_person_lets_it_go() {
         // It is wanted no more, and its master goes from the disk: the last
         // scan does not know, and a look at the file does.
         std::fs::remove_file(rig.music().join("Tin Weather/03.mp3")).unwrap();
-        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
         let (outcome, done) = rig.synced(device, |_| {}).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         let left = files(&path);
@@ -980,7 +988,7 @@ async fn a_file_whose_master_is_gone_stays_until_a_person_lets_it_go() {
             .unwrap();
         let (_, skipped) = rig.synced(device, |_| {}).await;
         assert_eq!(files(&path), left);
-        assert!(!reasons(&skipped.device).contains(&"conflict"));
+        assert!(!reasons(&skipped.device).contains(&SyncDeviceAttentionCode::Conflict));
         let revision = skipped.plan.unwrap().plan_revision;
         rig.client
             .call::<DevicesResolve>(&all(SyncDeviceChoice::KeepLibrary, revision))
@@ -1018,14 +1026,17 @@ async fn what_does_not_fit_is_cut_when_a_person_agrees() {
         assert!(!plan.fits);
         assert_eq!((plan.counts.add.tracks, plan.cut.tracks), (2, 1));
         assert!(rig.get(device).await.room.unwrap().over_bytes.is_some());
-        let refused = rig.sync(device, |ask| ask.adopt = true).await.unwrap_err();
+        let refused = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap_err();
         assert_eq!(
             refusal(refused),
             (ErrorCode::Invalid, Some("acceptCut".to_owned()))
         );
         let (outcome, _) = rig
             .synced(device, |ask| {
-                ask.adopt = true;
+                ask.begin_again = true;
                 ask.accept_cut = true;
             })
             .await;
@@ -1058,7 +1069,7 @@ async fn rows_are_grouped_filtered_and_paged_and_formats_are_on_offer() {
                 kind: None,
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: None,
                 parent_id: None,
                 offset: 0,
@@ -1070,7 +1081,7 @@ async fn rows_are_grouped_filtered_and_paged_and_formats_are_on_offer() {
         for by in [
             SyncDeviceGroupBy::Album,
             SyncDeviceGroupBy::Artist,
-            SyncDeviceGroupBy::Source,
+            SyncDeviceGroupBy::Rule,
         ] {
             let found = ask(&|params| params.group_by = Some(by)).await.unwrap();
             assert_eq!(found.total, 1);
@@ -1097,7 +1108,7 @@ async fn rows_are_grouped_filtered_and_paged_and_formats_are_on_offer() {
             .await
             .unwrap();
         assert_eq!(none.total, 0);
-        let mine = ask(&|params| params.source_id = Some(everything().source_id))
+        let mine = ask(&|params| params.rule_id = Some(everything().rule_id))
             .await
             .unwrap();
         assert_eq!(mine.total, 3);
@@ -1158,17 +1169,17 @@ async fn settings_a_device_cannot_have_are_refused_and_a_folder_is_one_device() 
             refused(&|set| set.icon_key = Some(Some("No Such".to_owned()))).await,
             field("iconKey")
         );
-        let artists = || SyncDeviceSourceSpec {
+        let artists = || SyncDeviceRuleSpec {
             list: ListKind::Artists,
             ..everything()
         };
         assert_eq!(
-            refused(&|set| set.sources = Some(vec![artists()])).await,
-            field("sources")
+            refused(&|set| set.rules = Some(vec![artists()])).await,
+            field("rules")
         );
         assert_eq!(
-            refused(&|set| set.sources = Some(vec![everything(), everything()])).await,
-            field("sources")
+            refused(&|set| set.rules = Some(vec![everything(), everything()])).await,
+            field("rules")
         );
         // Sent again, a command changes nothing more.
         let mut params = settings(device);
@@ -1327,7 +1338,10 @@ async fn a_device_pulled_in_the_middle_is_cut_off_and_the_next_sync_does_the_res
         let (device, root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         while !gone.load(Ordering::SeqCst) {
             tick().await;
         }
@@ -1345,7 +1359,7 @@ async fn a_device_pulled_in_the_middle_is_cut_off_and_the_next_sync_does_the_res
             })
             .await;
         assert_eq!(found.run.unwrap().outcome, Some(SyncDeviceOutcome::CutOff));
-        assert!(reasons(&found.device).contains(&"sync_cut_off"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::SyncCutOff));
         let rows = rig.rows(device, Of::Run(started.run_id)).await;
         assert!(
             rows.iter()
@@ -1379,7 +1393,10 @@ async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_i
         let mut rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, path) = rig.folder("car").await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         rig.until(device, "crashed", |_| files(&path).len() == 1)
             .await;
         rig.restart().await;
@@ -1405,7 +1422,10 @@ async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
             let mut rig = Rig::with(Run::default(), Some(hook)).await;
             let (device, path) = rig.folder("car").await;
             rig.want_everything(device).await;
-            let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+            let started = rig
+                .sync(device, |ask| ask.begin_again = true)
+                .await
+                .unwrap();
             let marker = path.join(".ritornel/root.json");
             let named = started.run_id.to_string().replace('-', "");
             if at == RunPoint::MarkerWritten {
@@ -1427,10 +1447,37 @@ async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
             } else {
                 SyncDeviceOutcome::CutOff
             };
-            assert_eq!(found.run.unwrap().outcome, Some(expected));
-            assert!(!reasons(&found.device).contains(&"record_behind"));
+            let run = found.run.as_ref().unwrap();
+            assert_eq!(run.outcome, Some(expected));
+            if at == RunPoint::MarkerWritten {
+                assert_eq!(run.error, None);
+            } else {
+                assert_eq!(
+                    run.error.as_ref().map(|e| e.code),
+                    Some(SyncDeviceRunErrorCode::CutOff)
+                );
+                let step = |name| run.steps.iter().find(|s| s.step == name).map(|s| s.state);
+                assert_eq!(
+                    step(SyncDeviceStepName::Copy),
+                    Some(SyncDeviceStepState::Done)
+                );
+                assert_eq!(
+                    step(SyncDeviceStepName::Finish),
+                    Some(SyncDeviceStepState::ToCome)
+                );
+            }
+            assert!(!reasons(&found.device).contains(&SyncDeviceAttentionCode::RecordBehind));
             assert_eq!(found.plan.unwrap().counts, Default::default());
             assert_eq!(found.facts.tracks, 3);
+            if at == RunPoint::MarkerWritten {
+                // A follow-up sync after recovering from MarkerWritten must
+                // match the preview fingerprint instead of failing plan_stale.
+                rig.set(device, |set| set.rules = Some(Vec::new())).await;
+                let (outcome, after) = rig.synced(device, |_| {}).await;
+                assert_eq!(outcome, SyncDeviceOutcome::Complete);
+                assert_eq!(after.facts.tracks, 0);
+                assert!(files(&path).is_empty());
+            }
         })
         .await;
     }
@@ -1454,21 +1501,27 @@ async fn what_cannot_be_written_is_said_and_a_run_that_did_the_rest_stays_one_th
         let (device, path) = rig.folder("car").await;
         *folder.lock().unwrap() = Some(path.clone());
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
         let found = rig.ready(device).await;
         assert_eq!(
             found.run.unwrap().outcome,
             Some(SyncDeviceOutcome::FailedInPart)
         );
-        assert!(reasons(&found.device).contains(&"sync_failed_in_part"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::SyncFailedInPart));
         let rows = rig.rows(device, Of::Run(started.run_id)).await;
         let failed: Vec<_> = rows
             .iter()
             .filter(|row| row.state == SyncDeviceActionState::Failed)
             .collect();
         assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].error.as_ref().unwrap().code, "path_taken");
+        assert_eq!(
+            failed[0].error.as_ref().unwrap().code,
+            SyncDeviceActionErrorCode::PathTaken
+        );
         let now = files(&path);
         assert_eq!(now.len(), 3);
         assert_eq!(now[&path_of(2, "Moss Arcade")], b"in the way");
@@ -1479,7 +1532,7 @@ async fn what_cannot_be_written_is_said_and_a_run_that_did_the_rest_stays_one_th
             found.run.unwrap().outcome,
             Some(SyncDeviceOutcome::FailedInPart)
         );
-        assert!(!reasons(&found.device).contains(&"record_behind"));
+        assert!(!reasons(&found.device).contains(&SyncDeviceAttentionCode::RecordBehind));
         let plan = found.plan.unwrap();
         assert_eq!((plan.counts.add.tracks, plan.counts.blocked.tracks), (0, 1));
         std::fs::remove_file(path.join(path_of(2, "Moss Arcade"))).unwrap();
@@ -1501,7 +1554,7 @@ async fn a_sync_cancelled_before_it_begins_lets_its_device_go() {
         rig.want_everything(device).await;
         // The two race, and whichever wins the device is let go.
         for _ in 0..5 {
-            let Ok(started) = rig.sync(device, |ask| ask.adopt = true).await else {
+            let Ok(started) = rig.sync(device, |ask| ask.begin_again = true).await else {
                 break;
             };
             rig.client
@@ -1516,7 +1569,7 @@ async fn a_sync_cancelled_before_it_begins_lets_its_device_go() {
             }
         }
         let adopt = rig.get(device).await.device.setup == SyncDeviceSetup::New;
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = adopt).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = adopt).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!(files(&path).len(), 3);
     })
@@ -1547,12 +1600,38 @@ async fn a_run_that_is_stopped_leaves_nothing_half_written_and_holds_its_device_
         std::fs::create_dir_all(rig.scratch.0.join("card")).unwrap();
         let (device, path) = rig.folder("card/Sync").await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let pre_rev = rig.ready(device).await.plan.unwrap().plan_revision;
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         while !reached.load(Ordering::SeqCst) {
             tick().await;
         }
         let during = rig.get(device).await;
         assert_eq!(during.device.activity, SyncDeviceActivity::Syncing);
+        // Once frozen, the pre-run preview is spent and hidden across every surface.
+        assert!(during.plan.is_none());
+        assert_eq!(during.device.counts, None);
+        assert_eq!(during.device.to_copy_bytes, None);
+        let stale_actions = rig
+            .client
+            .call::<DevicesActions>(&SyncDeviceActionsParams {
+                device_id: device,
+                plan_revision: Some(pre_rev),
+                run_id: None,
+                kind: None,
+                state: None,
+                exclude_done: false,
+                rule_id: None,
+                group_by: Some(SyncDeviceGroupBy::Album),
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(stale_actions).0, ErrorCode::PlanStale);
         // While its writer runs, nothing else is done with it.
         let busy = (ErrorCode::Conflict, Some("busy".to_owned()));
         let second = rig
@@ -1560,8 +1639,8 @@ async fn a_run_that_is_stopped_leaves_nothing_half_written_and_holds_its_device_
             .call::<DevicesSync>(&SyncDeviceSyncParams {
                 idempotency_key: key(),
                 device_id: device,
-                plan_revision: during.plan.unwrap().plan_revision,
-                adopt: false,
+                plan_revision: pre_rev,
+                begin_again: false,
                 accept_cut: false,
                 skip_retags: false,
             })
@@ -1641,9 +1720,9 @@ fn states(rows: &[SyncDeviceTrackRow], state: SyncDeviceActionState) -> usize {
     rows.iter().filter(|row| row.state == state).count()
 }
 
-fn codes(rows: &[SyncDeviceTrackRow]) -> Vec<Option<&str>> {
+fn codes(rows: &[SyncDeviceTrackRow]) -> Vec<Option<SyncDeviceActionErrorCode>> {
     rows.iter()
-        .map(|row| row.error.as_ref().map(|error| error.code.as_str()))
+        .map(|row| row.error.as_ref().map(|error| error.code))
         .collect()
 }
 
@@ -1652,14 +1731,15 @@ async fn a_sync_that_is_asked_for_as_another_ends_is_a_job_of_its_own() {
     bounded(async {
         let rig = Rig::new().await;
         let (device, _) = rig.set_up("car").await;
-        let plan_revision = rig.ready(device).await.plan.unwrap().plan_revision;
+        rig.ready(device).await;
         let mut jobs = std::collections::BTreeSet::new();
         for _ in 0..8 {
+            let plan_revision = rig.get(device).await.plan.unwrap().plan_revision;
             let params = SyncDeviceSyncParams {
                 idempotency_key: key(),
                 device_id: device,
                 plan_revision,
-                adopt: false,
+                begin_again: false,
                 accept_cut: false,
                 skip_retags: false,
             };
@@ -1746,7 +1826,7 @@ async fn a_sync_that_fails_before_it_is_its_devices_lets_the_device_go() {
         let rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, path) = rig.folder("car").await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true);
+        let started = rig.sync(device, |ask| ask.begin_again = true);
         let woken = async {
             set_soon(&queued).await;
             // Another job wakes the worker.
@@ -1758,7 +1838,7 @@ async fn a_sync_that_fails_before_it_is_its_devices_lets_the_device_go() {
         assert_eq!(rig.ended(job).await.0, JobState::Failed);
         let found = rig.ready(device).await;
         assert!(found.run.is_none());
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!(files(&path).len(), 3);
     })
@@ -1772,7 +1852,10 @@ async fn a_run_stopped_between_two_files_leaves_nothing_of_its_window_in_doubt()
         let rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, path) = rig.folder("car").await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         set_soon(&reached).await;
         rig.client
             .cancel_job(key(), started.job.job_id)
@@ -1784,7 +1867,11 @@ async fn a_run_stopped_between_two_files_leaves_nothing_of_its_window_in_doubt()
         // As the run wrote it down, and not as the read after it settled it.
         assert_eq!(
             codes(&rows),
-            [None, Some("stopped"), Some("stopped")],
+            [
+                None,
+                Some(SyncDeviceActionErrorCode::Stopped),
+                Some(SyncDeviceActionErrorCode::Stopped)
+            ],
             "{rows:#?}"
         );
         assert_eq!(states(&rows, SyncDeviceActionState::Done), 1);
@@ -1820,7 +1907,10 @@ async fn what_is_left_of_a_window_goes_without_where_one_does_not_fit() {
         let (device, root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         rig.ended(started.job.job_id).await;
         let found = rig.ready(device).await;
         assert_eq!(
@@ -1830,7 +1920,11 @@ async fn what_is_left_of_a_window_goes_without_where_one_does_not_fit() {
         let rows = rig.rows(device, Of::Run(started.run_id)).await;
         assert_eq!(
             codes(&rows),
-            [None, Some("no_space"), Some("no_space")],
+            [
+                None,
+                Some(SyncDeviceActionErrorCode::NoSpace),
+                Some(SyncDeviceActionErrorCode::NoSpace)
+            ],
             "{rows:#?}"
         );
         assert_eq!(states(&rows, SyncDeviceActionState::Failed), 1);
@@ -1861,7 +1955,7 @@ async fn a_master_that_goes_as_its_file_is_about_to_be_removed_keeps_it() {
         let rig = Rig::with(Run::default(), Some(hook)).await;
         *music.lock().unwrap() = rig.music();
         let (device, path) = rig.set_up("car").await;
-        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
         armed.store(true, Ordering::SeqCst);
         let started = rig.sync(device, |_| {}).await.unwrap();
         assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
@@ -1875,21 +1969,21 @@ async fn a_master_that_goes_as_its_file_is_about_to_be_removed_keeps_it() {
                 .iter()
                 .find(|row| row.title.as_deref() == Some(title))
                 .unwrap();
-            (row.state, row.error.as_ref().map(|one| one.code.clone()))
+            (row.state, row.error.as_ref().map(|one| one.code))
         };
         assert_eq!(of("Paper Kites"), (SyncDeviceActionState::Done, None));
         assert_eq!(
             of("Lanternfish"),
             (
                 SyncDeviceActionState::Skipped,
-                Some("master_unavailable".to_owned())
+                Some(SyncDeviceActionErrorCode::MasterUnavailable)
             )
         );
         assert_eq!(
             of("Salt Road"),
             (
                 SyncDeviceActionState::Failed,
-                Some("master_gone".to_owned())
+                Some(SyncDeviceActionErrorCode::MasterGone)
             )
         );
         // Nothing of it is in doubt, and the file that stays is recorded.
@@ -1948,7 +2042,7 @@ async fn a_choice_that_was_carried_out_is_not_again_whatever_else_failed() {
         rig.restart().await;
         let found = rig.ready(device).await;
         assert_eq!(found.plan.unwrap().counts.conflict.tracks, 1);
-        assert!(reasons(&found.device).contains(&"conflict"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::Conflict));
         let (_, _) = rig.synced(device, |_| {}).await;
         assert_eq!(std::fs::read(&mine).unwrap(), b"another file");
     })
@@ -1965,7 +2059,9 @@ async fn what_a_device_held_is_kept_before_anything_is_written_to_it() {
         std::fs::write(path.join("Music/Old/mine.mp3"), b"mine").unwrap();
         rig.read_again(device).await;
         rig.want_everything(device).await;
-        rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        rig.sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         rig.until(device, "set up", |found| {
             found.device.setup == SyncDeviceSetup::Ready
                 && found.run.as_ref().is_some_and(|run| run.actions_total == 3)
@@ -2012,8 +2108,10 @@ async fn a_folder_that_begins_again_is_found_after_a_crash_in_the_middle_of_it()
         );
         rig.begin(Some(hook)).await;
         let found = rig.ready(device).await;
-        assert!(reasons(&found.device).contains(&"storage_changed"));
-        rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::StorageChanged));
+        rig.sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         set_soon(&reached).await;
         rig.machine.paused.store(true, Ordering::SeqCst);
         rig.restart().await;
@@ -2022,8 +2120,8 @@ async fn a_folder_that_begins_again_is_found_after_a_crash_in_the_middle_of_it()
         rig.machine.paused.store(false, Ordering::SeqCst);
         let found = rig.ready(device).await;
         assert!(is_at(&found, &path), "{found:#?}");
-        assert!(reasons(&found.device).contains(&"storage_changed"));
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::StorageChanged));
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         // And is there still by what its marker names.
         rig.restart().await;
@@ -2052,30 +2150,35 @@ async fn a_record_that_is_behind_its_device_writes_nothing_until_a_person_begins
         rig.client = owner(&server).await;
         rig.server = Some(server);
         let found = rig.ready(device).await;
-        assert!(reasons(&found.device).contains(&"record_behind"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::RecordBehind));
         // What is there is none of Ritornel's, and is left.
         let plan = found.plan.unwrap();
         assert_eq!(plan.counts.blocked.tracks, 3);
         let refused = rig.sync(device, |_| {}).await.unwrap_err();
         assert_eq!(
             refusal(refused),
-            (ErrorCode::Invalid, Some("adopt".to_owned()))
+            (ErrorCode::Invalid, Some("beginAgain".to_owned()))
         );
-        let (outcome, begun) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, begun) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!(files(&path), first);
-        assert!(begun.device.attention.reasons.is_empty(), "{begun:#?}");
-        // Its sources and its settings are as they were.
-        assert_eq!(begun.sources.len(), 1);
+        assert_eq!(
+            reasons(&begun.device),
+            vec![SyncDeviceAttentionCode::PathsBlocked],
+            "{begun:#?}"
+        );
+        // Its rules and its settings are as they were.
+        assert_eq!(begun.rules.len(), 1);
         assert_eq!(begun.facts.tracks, 0);
         // And one whose marker is gone begins again as well.
         std::fs::remove_dir_all(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         rig.restart().await;
         let found = rig.ready(device).await;
-        assert!(reasons(&found.device).contains(&"storage_changed"));
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::StorageChanged));
+        let (outcome, cleared) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert!(cleared.device.attention.reasons.is_empty(), "{cleared:#?}");
         assert_eq!(files(&path).len(), 3);
     })
     .await;
@@ -2178,7 +2281,7 @@ async fn a_folder_that_is_synced_when_the_library_changes_is_and_stops_at_a_brea
         let found = rig
             .until(device, "waiting", |found| {
                 found.device.activity == SyncDeviceActivity::Idle
-                    && reasons(&found.device).contains(&"conflict")
+                    && reasons(&found.device).contains(&SyncDeviceAttentionCode::Conflict)
                     && found
                         .plan
                         .as_ref()
@@ -2238,7 +2341,7 @@ async fn a_folder_is_registered_once_and_for_one_thing() {
         }
         // One whose marker is a player's is not a folder of its own.
         rig.want_everything(player).await;
-        rig.synced(player, |ask| ask.adopt = true).await;
+        rig.synced(player, |ask| ask.begin_again = true).await;
         let copy = dir("copy/.ritornel");
         std::fs::copy(root.join(".ritornel/root.json"), copy.join("root.json")).unwrap();
         rig.machine.unplug();
@@ -2333,11 +2436,14 @@ async fn a_setting_that_changes_as_a_device_is_synced_is_planned_for_once_it_is_
         let rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, _) = rig.folder("car").await;
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         set_soon(&reached).await;
-        let before = rig.get(device).await.plan.unwrap().plan_revision;
-        rig.set(device, |set| set.sources = Some(Vec::new())).await;
-        assert_eq!(rig.get(device).await.plan.unwrap().plan_revision, before);
+        assert!(rig.get(device).await.plan.is_none());
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        assert!(rig.get(device).await.plan.is_none());
         go.store(true, Ordering::SeqCst);
         assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
         let found = rig.ready(device).await;
@@ -2462,8 +2568,6 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
         assert_eq!(new.facts.model.as_deref(), Some("ipodvideo"));
         assert_eq!(new.facts.filesystem.as_deref(), Some("msdos"));
         assert!(new.capabilities.plays && new.capabilities.eject);
-        let first = new.plan.unwrap().first_plays.unwrap();
-        assert_eq!((first.read, first.matched, first.to_scrobble), (2, 0, 0));
         // Nothing of its log is kept before its first sync.
         assert_eq!(new.plays.unwrap().count, 0);
         rig.want_everything(device).await;
@@ -2471,7 +2575,10 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
         let mine = root.join(path_of(3, "Moss Arcade"));
         std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
         std::fs::write(&mine, b"mine").unwrap();
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         let (state, error) = rig.ended(started.job.job_id).await;
         assert_eq!(
             (state, error.as_deref()),
@@ -2486,12 +2593,13 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
         rig.until(device, "away", |found| !found.device.connection.attached)
             .await;
         rig.machine.plug(&root, "1234-ABCD");
-        let (outcome, found) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, found) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!(files(&root).len(), 3);
-        // Its plays were kept before anything was written to it: the line of
-        // a path that Ritornel has written since is of no file of Ritornel's.
-        assert_eq!(found.plays.unwrap().count, 2);
+        // Pre-existing log bytes were baselined before anything was written to
+        // it, recording zero observations so prior plays never attribute to
+        // tracks written in epoch 1.
+        assert_eq!(found.plays.unwrap().count, 0);
         // Away, what it would do is as it was when last seen.
         rig.machine.unplug();
         let away = rig
@@ -2512,7 +2620,7 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
         log_line(&root, wall_now(), 1);
         rig.machine.plug(&root, "1234-ABCD");
         rig.until(device, "read back", |found| {
-            found.plays.as_ref().is_some_and(|plays| plays.count == 3)
+            found.plays.as_ref().is_some_and(|plays| plays.count == 1)
         })
         .await;
         let plays = rig
@@ -2524,10 +2632,7 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
             })
             .await
             .unwrap();
-        assert_eq!(plays.total, 3);
-        // The matched play's start is derived 4 min before `wall_now()`, so it
-        // sorts after the two earlier undated lines whose fallback sort key is
-        // their first-sync `read_at_ms`.
+        assert_eq!(plays.total, 1);
         let matched = plays
             .plays
             .iter()
@@ -2540,30 +2645,12 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
                 why: SyncDeviceNotSent::ScrobblingOff
             }
         ));
-        let unmatched: Vec<_> = plays
-            .plays
-            .iter()
-            .filter(|play| play.title.is_none())
-            .collect();
-        assert_eq!(unmatched.len(), 2);
-        for (play, path) in unmatched
-            .iter()
-            .zip([path_of(2, "Moss Arcade"), "Music/Old/Song.mp3".to_owned()])
-        {
-            assert_eq!(play.path.as_deref(), Some(path.as_str()));
-            assert_eq!(
-                play.delivery,
-                SyncDeviceDelivery::NotSent {
-                    why: SyncDeviceNotSent::Unmatched
-                }
-            );
-        }
         // Read again, the same log adds nothing.
         rig.machine.unplug();
         rig.until(device, "away", |found| !found.device.connection.attached)
             .await;
         rig.machine.plug(&root, "1234-ABCD");
-        assert_eq!(rig.ready(device).await.plays.unwrap().count, 3);
+        assert_eq!(rig.ready(device).await.plays.unwrap().count, 1);
         // Ejected only when nothing else uses it, and then it is away.
         rig.machine.in_use.store(true, Ordering::SeqCst);
         let refused = rig
@@ -2610,7 +2697,7 @@ async fn a_player_is_synced_as_it_is_attached_where_it_is_set_to_and_never_befor
         replug().await;
         let found = rig.ready(device).await;
         assert!(found.run.is_none() && files(&root).is_empty());
-        rig.synced(device, |ask| ask.adopt = true).await;
+        rig.synced(device, |ask| ask.begin_again = true).await;
         std::fs::remove_file(root.join(path_of(2, "Moss Arcade"))).unwrap();
         replug().await;
         rig.until(device, "made whole", |found| {
@@ -2625,7 +2712,7 @@ async fn a_player_is_synced_as_it_is_attached_where_it_is_set_to_and_never_befor
         std::fs::remove_file(root.join(path_of(2, "Moss Arcade"))).unwrap();
         replug().await;
         let found = rig.ready(device).await;
-        assert!(reasons(&found.device).contains(&"ask_to_sync"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::AskToSync));
         assert_eq!(files(&root).len(), 2);
         // Another player's volume is not this one, and a forgotten one is not
         // new until it has been away.
@@ -2667,7 +2754,7 @@ async fn a_folder_on_a_card_follows_it_to_wherever_that_is_mounted() {
         rig.want_everything(device).await;
         let found = rig.ready(device).await;
         assert!(found.capabilities.removable && found.capabilities.eject);
-        rig.synced(device, |ask| ask.adopt = true).await;
+        rig.synced(device, |ask| ask.begin_again = true).await;
         rig.machine.unplug();
         let away = rig
             .until(device, "away", |found| !found.device.connection.attached)
@@ -2707,7 +2794,9 @@ async fn a_play_of_a_file_that_was_in_doubt_is_of_the_track_it_was_found_to_be()
         let (device, root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        rig.sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         set_soon(&reached).await;
         rig.stop().await;
         // Pulled out as it is, it plays what it got.
@@ -2763,9 +2852,9 @@ async fn a_players_logs_are_read_only_where_its_plays_are_wanted() {
         let (device, root) = plugged_at(&rig, root).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        rig.synced(device, |ask| ask.adopt = true).await;
+        rig.synced(device, |ask| ask.begin_again = true).await;
         let found = rig.ready(device).await;
-        assert!(reasons(&found.device).contains(&"logging_off"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::LoggingOff));
         let replug = async || {
             rig.machine.unplug();
             rig.until(device, "away", |found| !found.device.connection.attached)
@@ -2779,7 +2868,7 @@ async fn a_players_logs_are_read_only_where_its_plays_are_wanted() {
         let found = replug().await;
         assert_eq!(logs.load(Ordering::SeqCst), before);
         // That it is not logging matters to no one, and is said of it still.
-        assert!(!reasons(&found.device).contains(&"logging_off"));
+        assert!(!reasons(&found.device).contains(&SyncDeviceAttentionCode::LoggingOff));
         rig.set(device, |set| set.read_plays = Some(true)).await;
         replug().await;
         assert!(logs.load(Ordering::SeqCst) > before);
@@ -2804,7 +2893,7 @@ async fn devices_on_one_disk_are_ejected_together_and_not_while_one_is_used() {
         let two = folder("two", "TWO").await;
         rig.want_everything(one).await;
         rig.machine.one_disk.store(true, Ordering::SeqCst);
-        let started = rig.sync(one, |ask| ask.adopt = true).await.unwrap();
+        let started = rig.sync(one, |ask| ask.begin_again = true).await.unwrap();
         set_soon(&reached).await;
         let refused = rig
             .client
@@ -3268,7 +3357,7 @@ async fn a_cut_short_eject_is_refused_even_while_its_disk_is_busy() {
         rig.begin(Some(hook)).await;
         rig.ready(one).await;
         rig.ready(two).await;
-        let started = rig.sync(one, |ask| ask.adopt = true).await.unwrap();
+        let started = rig.sync(one, |ask| ask.begin_again = true).await.unwrap();
         set_soon(&reached).await;
         let again = (ErrorCode::Conflict, Some("attached_again".to_owned()));
         for stale in [&stale_one, &stale_two] {
@@ -3504,7 +3593,7 @@ async fn a_player_that_is_forgotten_is_not_found_new_before_its_marker_is_gone()
         let (device, root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        rig.synced(device, |ask| ask.adopt = true).await;
+        rig.synced(device, |ask| ask.begin_again = true).await;
         // Whatever becomes of this test, it goes on.
         let _goes_on = GoesOn(Arc::clone(&pause));
         pause.store(true, Ordering::SeqCst);
@@ -3575,7 +3664,7 @@ async fn a_player_with_a_log_too_long_to_read_is_not_written_to_while_its_plays_
         let (device, root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        rig.synced(device, |ask| ask.adopt = true).await;
+        rig.synced(device, |ask| ask.begin_again = true).await;
         rig.set(device, |set| {
             set.on_connect = Some(SyncDeviceOnConnect::Sync)
         })
@@ -3597,7 +3686,7 @@ async fn a_player_with_a_log_too_long_to_read_is_not_written_to_while_its_plays_
         // It says so, and no sync begins, by itself or because it is asked.
         long();
         let found = replug().await;
-        assert!(reasons(&found.device).contains(&"log_too_long"));
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::LogTooLong));
         assert_eq!(found.plan.unwrap().counts.add.tracks, 1);
         let refused = rig.sync(device, |_| {}).await.unwrap_err();
         assert_eq!(
@@ -3618,7 +3707,7 @@ async fn a_player_with_a_log_too_long_to_read_is_not_written_to_while_its_plays_
         })
         .await;
         let found = replug().await;
-        assert!(!reasons(&found.device).contains(&"log_too_long"));
+        assert!(!reasons(&found.device).contains(&SyncDeviceAttentionCode::LogTooLong));
         long();
         let started = rig.sync(device, |_| {}).await.unwrap();
         let (state, error) = rig.ended(started.job.job_id).await;
@@ -3630,7 +3719,7 @@ async fn a_player_with_a_log_too_long_to_read_is_not_written_to_while_its_plays_
         // Its plays given up, it is synced.
         rig.set(device, |set| set.read_plays = Some(false)).await;
         let found = rig.ready(device).await;
-        assert!(!reasons(&found.device).contains(&"log_too_long"));
+        assert!(!reasons(&found.device).contains(&SyncDeviceAttentionCode::LogTooLong));
         let (outcome, _) = rig.synced(device, |_| {}).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!(files(&root), first);
@@ -3691,7 +3780,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
         while events.try_recv().is_ok() {}
 
         rig.want_everything(device).await;
-        let (outcome, after) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, after) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!((after.facts.tracks, after.facts.albums), (3, 1));
 
@@ -3725,7 +3814,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
         for by in [
             SyncDeviceGroupBy::Album,
             SyncDeviceGroupBy::Artist,
-            SyncDeviceGroupBy::Source,
+            SyncDeviceGroupBy::Rule,
         ] {
             let grouped = ask(&rig.client, Some(by), None, 0, 500).await.unwrap();
             assert_eq!(grouped.total, 1);
@@ -3782,7 +3871,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
             album.pending,
             Some(SyncDevicePendingChange {
                 kind: Some(SyncDeviceActionKind::Add),
-                reason: Some(SyncDeviceActionReason::Source),
+                reason: Some(SyncDeviceActionReason::Rule),
                 tracks: 1,
             })
         );
@@ -3793,7 +3882,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
         )));
 
         // Remove all sources: every on-device track and group reports pending Remove.
-        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
         rig.until(device, "remove planned", |found| {
             found
                 .plan
@@ -3830,7 +3919,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
                 tracks: 3,
             })
         );
-        let source_remove = ask(&rig.client, Some(SyncDeviceGroupBy::Source), None, 0, 500)
+        let source_remove = ask(&rig.client, Some(SyncDeviceGroupBy::Rule), None, 0, 500)
             .await
             .unwrap();
         let SyncDeviceMusicRow::Group(unclaimed) = &source_remove.rows[0] else {
@@ -3908,7 +3997,10 @@ async fn exclude_done_hides_finished_actions_and_counters_report_partial_failure
         let (device, path) = rig.folder("car").await;
         *folder.lock().unwrap() = Some(path);
         rig.want_everything(device).await;
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         while !reached.load(Ordering::SeqCst) {
             tick().await;
         }
@@ -3925,7 +4017,7 @@ async fn exclude_done_hides_finished_actions_and_counters_report_partial_failure
                     kind: None,
                     state,
                     exclude_done,
-                    source_id: None,
+                    rule_id: None,
                     group_by,
                     parent_id: None,
                     offset: 0,
@@ -4039,8 +4131,8 @@ async fn plan_wanted_deduplicates_overlapping_sources_and_precedes_space_cuts() 
         let rig = Rig::new().await;
         let (device, _) = rig.folder("small").await;
         let mut second = everything();
-        second.source_id = Id::from_bytes([0x51; 16]);
-        rig.set(device, |set| set.sources = Some(vec![everything(), second]))
+        second.rule_id = Id::from_bytes([0x51; 16]);
+        rig.set(device, |set| set.rules = Some(vec![everything(), second]))
             .await;
         let full = rig.ready(device).await;
         let plan = full.plan.unwrap();
@@ -4102,11 +4194,11 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
         let rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, _) = rig.folder("car").await;
         rig.want_everything(device).await;
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
 
         // Clear sources so all 3 tracks on device are planned for removal.
-        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
         rig.until(device, "remove planned", |found| {
             found
                 .plan
@@ -4157,7 +4249,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
         // Changing sources while the run is busy emits `SyncDeviceChange::Music`
         // immediately (without waiting for the deferred replan).
         while events.try_recv().is_ok() {}
-        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
         loop {
             let Some(event) = events.recv().await else {
                 panic!("event stream closed before busy devices.set Music event");
@@ -4186,7 +4278,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
                 kind: None,
                 state: None,
                 exclude_done: true,
-                source_id: None,
+                rule_id: None,
                 group_by: None,
                 parent_id: None,
                 offset: 0,
@@ -4365,7 +4457,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             },
             ..Run::default()
         };
-        let rig = Rig::with(run, Some(hook)).await;
+        let mut rig = Rig::with(run.clone(), Some(hook)).await;
         let (device, _root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
@@ -4380,7 +4472,10 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             .find(|one| one.device_id == device)
             .unwrap();
         assert_eq!(listed_before.counts, Some(pre_plan.counts));
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         set_soon(&pd).await;
 
         // While the post-run read is held, `state.run` is None and the stored
@@ -4437,7 +4532,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         assert!(detail_after.plan.is_none());
         assert_eq!(detail_after.device.to_copy_bytes, None);
         assert_eq!(detail_after.device.counts, None);
-        assert_eq!(detail_after.sources[0].cut, SyncDeviceAmount::default());
+        assert_eq!(detail_after.rules[0].cut, SyncDeviceAmount::default());
         let listed_after = rig
             .list()
             .await
@@ -4455,7 +4550,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
                 kind: None,
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: None,
                 parent_id: None,
                 offset: 0,
@@ -4470,7 +4565,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
                 idempotency_key: key(),
                 device_id: device,
                 plan_revision: pre_rev,
-                adopt: false,
+                begin_again: false,
                 accept_cut: false,
                 skip_retags: false,
             })
@@ -4480,6 +4575,46 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             refusal(sync_err),
             (ErrorCode::Unavailable, Some("not_read".to_owned()))
         );
+
+        // Restart the hub while the player is still attached and unreadable:
+        // the spent flag persists in server.db, so the pre-run preview and rows
+        // still do not resurface after restart.
+        rig.stop().await;
+        let server = start(&rig.scratch, Rig::run(run, &rig.machine, None)).await;
+        rig.client = owner(&server).await;
+        rig.server = Some(server);
+        let after_restart = rig
+            .until(device, "idle after restart read failure", |found| {
+                found.device.activity == SyncDeviceActivity::Idle
+                    && reasons(&found.device).contains(&SyncDeviceAttentionCode::ReadFailed)
+            })
+            .await;
+        assert!(after_restart.plan.is_none());
+        assert_eq!(after_restart.device.to_copy_bytes, None);
+        assert_eq!(after_restart.device.counts, None);
+        assert_eq!(after_restart.rules[0].cut, SyncDeviceAmount::default());
+        assert_eq!(
+            after_restart.room.expect("room stays present").basis,
+            SyncDeviceBasis::LastSeen
+        );
+        let actions_after_restart = rig
+            .client
+            .call::<DevicesActions>(&SyncDeviceActionsParams {
+                device_id: device,
+                plan_revision: Some(pre_rev),
+                run_id: None,
+                kind: None,
+                state: None,
+                exclude_done: false,
+                rule_id: None,
+                group_by: None,
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(actions_after_restart).0, ErrorCode::PlanStale);
     })
     .await;
 }
@@ -4748,7 +4883,7 @@ mod scrobbled {
             let (device, root) = plugged(&rig).await;
             rig.want_everything(device).await;
             rig.set(device, |set| set.scrobble_plays = Some(true)).await;
-            rig.synced(device, |ask| ask.adopt = true).await;
+            rig.synced(device, |ask| ask.begin_again = true).await;
             let probe = rig.get(device).await.probe.unwrap();
             assert!(probe.clock.is_some());
             assert!(rig.get(device).await.device.connect_by_ms.is_none());
@@ -4865,7 +5000,7 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         assert!(utc_skew.abs() < 5_000, "utc skew should be ~0, got {utc_skew}");
 
         rig.want_everything(device).await;
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
 
         // Write a UTC-stamped play line and replug to ingest it.
@@ -5003,9 +5138,9 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
             Some(SyncDeviceLogClock::Utc)
         );
 
-        // Forgetting the player and re-adopting it when the probe reports
-        // `local` (`CPU: PP5021C`) preserves the forgotten endpoint's `utc`
-        // setting and leaves existing play dates untouched.
+        // Forgetting the player and re-adopting it starts a fresh endpoint:
+        // its `log_clock` seeds from the probe (`local`) and the pre-existing
+        // log is baselined with zero observations.
         rig.client
             .call::<DevicesForget>(&command(device))
             .await
@@ -5026,9 +5161,9 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
         };
         let _ = rig.ready(reborn).await;
         rig.want_everything(reborn).await;
-        let (outcome, adopted) = rig.synced(reborn, |ask| ask.adopt = true).await;
+        let (outcome, adopted) = rig.synced(reborn, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
-        assert_eq!(adopted.settings.log_clock, Some(SyncDeviceLogClock::Utc));
+        assert_eq!(adopted.settings.log_clock, Some(SyncDeviceLogClock::Local));
         let plays_reborn = rig
             .client
             .call::<DevicesPlays>(&SyncDevicePageParams {
@@ -5038,7 +5173,8 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
             })
             .await
             .unwrap();
-        assert_eq!(plays_reborn.plays[0].at_ms, Some(expected_start_ms));
+        assert_eq!(plays_reborn.total, 0);
+        assert!(expected_start_ms > 0);
     })
     .await;
 }
@@ -5125,7 +5261,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                 kind: None,
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: Some(SyncDeviceGroupBy::Artist),
                 parent_id: None,
                 offset: 0,
@@ -5148,7 +5284,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
         );
 
         // Synced on-device music grouped by artist: same portrait + fallback behavior.
-        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         let music = rig
             .client
@@ -5199,7 +5335,10 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         let mut events = listener.take_events();
         while events.try_recv().is_ok() {}
 
-        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
         set_soon(&reached).await;
 
         // Marking the pre-run plan spent emits `SyncDeviceChange::Plan` so
@@ -5226,7 +5365,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         assert_eq!(during_read.device.to_copy_bytes, None);
         assert_eq!(during_read.device.counts, None);
         assert!(during_read.plan.is_none());
-        assert_eq!(during_read.sources[0].cut, SyncDeviceAmount::default());
+        assert_eq!(during_read.rules[0].cut, SyncDeviceAmount::default());
         let room = during_read
             .room
             .expect("room stays present without jumping");
@@ -5252,7 +5391,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
                 kind: None,
                 state: None,
                 exclude_done: false,
-                source_id: None,
+                rule_id: None,
                 group_by: Some(SyncDeviceGroupBy::Album),
                 parent_id: None,
                 offset: 0,
@@ -5292,6 +5431,403 @@ async fn spent_plan_is_hidden_during_post_run_read() {
             .unwrap();
         assert_eq!(listed_after.to_copy_bytes, Some(0));
         assert_eq!(listed_after.counts, Some(plan.counts));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unverified_storage_does_not_ingest_play_log_before_or_after_begin_again() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(rig.ready(device).await.plays.unwrap().count, 0);
+
+        // Wait one second so the foreign log line's timestamp falls inside
+        // epoch 1's lifetime and WOULD match epoch 1 without provenance gating.
+        next_second().await;
+
+        // Unplug, replace the card contents with a foreign marker, and write a
+        // playback log line matching one of epoch 1's synced paths at `wall_now()`.
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        let _ = std::fs::remove_dir_all(root.join("Music"));
+        let foreign = ritornel_device::RootMarker {
+            target: ritornel_device::Token([0x99; 16]),
+            root: ritornel_device::Token([0x88; 16]),
+            epoch: 1,
+            run: None,
+        };
+        std::fs::write(root.join(".ritornel/root.json"), foreign.to_text()).unwrap();
+        log_line(&root, wall_now(), 1);
+
+        rig.machine.plug(&root, "1234-ABCD");
+        let found = rig.ready(device).await;
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::AnotherDevices));
+        assert!(found.start.requires_begin_again);
+        assert_eq!(
+            found.plays.unwrap().count,
+            0,
+            "play log must not be ingested against an endpoint whose marker is foreign"
+        );
+
+        // Now begin again on the swapped storage. The pre-existing foreign line
+        // is baselined as raw bytes with zero observations and must never match
+        // epoch 1 or epoch 2.
+        let (outcome, after_begin) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(after_begin.plays.unwrap().count, 0);
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 0);
+
+        // A genuinely new play recorded AFTER epoch 2 wrote the track DOES match.
+        next_second().await;
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        log_line(&root, wall_now(), 1);
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.until(device, "epoch 2 play read", |found| {
+            found.plays.as_ref().is_some_and(|p| p.count == 1)
+        })
+        .await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 1);
+        assert_eq!(plays.plays[0].title.as_deref(), Some("Paper Kites"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_device_play_log_setting_changes_advance_plan_revision() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let root = player(&rig);
+        log_line(&root, 1_700_000_000, 1);
+        let (device, _root) = plugged_at(&rig, root).await;
+        let initial = rig.ready(device).await;
+        assert_eq!(initial.device.setup, SyncDeviceSetup::New);
+        assert!(initial.start.can_sync);
+        assert!(initial.start.requires_begin_again);
+        let rev1 = initial.plan.as_ref().unwrap().plan_revision;
+
+        rig.set(device, |set| set.scrobble_plays = Some(true)).await;
+        let rev2 = rig.ready(device).await.plan.unwrap().plan_revision;
+        assert!(
+            rev2 > rev1,
+            "toggling scrobblePlays must advance planRevision"
+        );
+
+        rig.set(device, |set| set.log_clock = Some(SyncDeviceLogClock::Utc))
+            .await;
+        let rev3 = rig.ready(device).await.plan.unwrap().plan_revision;
+        assert!(rev3 > rev2, "toggling logClock must advance planRevision");
+
+        rig.set(device, |set| set.read_plays = Some(false)).await;
+        let after_off = rig.ready(device).await;
+        let plan_off = after_off.plan.unwrap();
+        assert!(
+            plan_off.plan_revision > rev3,
+            "toggling readPlays must advance planRevision"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paths_blocked_attention_and_expected_rules_revision_conflict() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, path) = rig.folder("car").await;
+        let initial = rig.ready(device).await;
+        assert_eq!(initial.rules_revision, 0);
+
+        // Stale expected_rules_revision fails with Conflict (reason: rules_stale).
+        let mut stale = settings(device);
+        stale.rules = Some(vec![everything()]);
+        stale.expected_rules_revision = Some(7);
+        let err = rig.client.call::<DevicesSet>(&stale).await.unwrap_err();
+        assert_eq!(
+            refusal(err),
+            (ErrorCode::Conflict, Some("rules_stale".to_owned()))
+        );
+
+        // Matching expected_rules_revision succeeds and bumps rules_revision.
+        let mut ok_set = settings(device);
+        ok_set.rules = Some(vec![everything()]);
+        ok_set.expected_rules_revision = Some(0);
+        ok_set.reserve_bytes = Some(Some(0));
+        rig.client.call::<DevicesSet>(&ok_set).await.unwrap();
+        let after = rig.ready(device).await;
+        assert_eq!(after.rules_revision, 1);
+
+        // Place an unmanaged file at a target path: triggers PathsBlocked attention.
+        let blocking = path.join(path_of(1, "Moss Arcade"));
+        std::fs::create_dir_all(blocking.parent().unwrap()).unwrap();
+        std::fs::write(&blocking, b"unmanaged").unwrap();
+        rig.read_again(device).await;
+        let blocked = rig.ready(device).await;
+        assert_eq!(blocked.plan.as_ref().unwrap().counts.blocked.tracks, 1);
+        assert!(reasons(&blocked.device).contains(&SyncDeviceAttentionCode::PathsBlocked));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_error_redacts_detail_without_folders_manage_and_resolve_rejects_superseded_plan() {
+    bounded(async {
+        let marker_dir: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+        let target_dir = Arc::clone(&marker_dir);
+        let hook: RunHook = Arc::new(move |point| {
+            if point == RunPoint::Claimed
+                && let Some(root) = target_dir.lock().unwrap().take()
+            {
+                let marker_root = root.join(".ritornel");
+                let _ = std::fs::remove_dir_all(&marker_root);
+                let _ = std::fs::write(&marker_root, b"not a directory");
+            }
+            true
+        });
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, path) = rig.set_up("car").await;
+
+        // First exercise atomic `devices.resolve`: resolving against a conflict
+        // revision supersedes it so a competing resolve on the same revision
+        // fails with `plan_stale`.
+        let mine = path.join(path_of(1, "Moss Arcade"));
+        std::fs::write(&mine, b"changed").unwrap();
+        rig.read_again(device).await;
+        let conflicted = rig.ready(device).await;
+        let conflict_rev = conflicted.plan.unwrap().plan_revision;
+        rig.client
+            .call::<DevicesResolve>(&ResolveSyncDeviceParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision: conflict_rev,
+                choices: Vec::new(),
+                all: Some(SyncDeviceChoice::Skip),
+            })
+            .await
+            .unwrap();
+        let after_resolve = rig.ready(device).await;
+        assert!(
+            after_resolve
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.plan_revision > conflict_rev)
+        );
+        let stale_resolve = rig
+            .client
+            .call::<DevicesResolve>(&ResolveSyncDeviceParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision: conflict_rev,
+                choices: Vec::new(),
+                all: Some(SyncDeviceChoice::KeepDevice),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(stale_resolve).0, ErrorCode::PlanStale);
+
+        // Now trigger a `read_failed` run error carrying an OS error detail and
+        // confirm a `Personal` session (without `folders:manage`) still sees the
+        // typed error code while its `detail` is redacted to `None`.
+        *marker_dir.lock().unwrap() = Some(path.clone());
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Failed);
+
+        let owner_detail = rig.get(device).await;
+        let owner_err = owner_detail
+            .run
+            .as_ref()
+            .and_then(|run| run.error.as_ref())
+            .expect("owner sees typed run error");
+        assert_eq!(owner_err.code, SyncDeviceRunErrorCode::ReadFailed);
+        assert!(
+            owner_err.detail.as_deref().is_some_and(|d| !d.is_empty()),
+            "owner sees unredacted detail"
+        );
+
+        let (outgoing, incoming) = rig.server().connect_in_memory(TokenRole::Personal);
+        let personal = greeted(Client::over_memory(outgoing, incoming)).await;
+        let personal_detail = personal
+            .call::<DevicesGet>(&SyncDeviceParams { device_id: device })
+            .await
+            .unwrap();
+        let personal_err = personal_detail
+            .run
+            .as_ref()
+            .and_then(|run| run.error.as_ref())
+            .expect("personal session sees typed run error code");
+        assert_eq!(personal_err.code, SyncDeviceRunErrorCode::ReadFailed);
+        assert_eq!(personal_err.detail, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn begin_again_with_read_plays_off_baselines_logs_and_refuses_oversized() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        rig.set(device, |set| set.read_plays = Some(false)).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Swap to foreign storage while `readPlays` is off. An oversized log
+        // must still block `beginAgain` with `log_too_long` so pre-adoption
+        // bytes can never bypass baselining.
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        let _ = std::fs::remove_dir_all(root.join("Music"));
+        let foreign = ritornel_device::RootMarker {
+            target: ritornel_device::Token([0x99; 16]),
+            root: ritornel_device::Token([0x77; 16]),
+            epoch: 1,
+            run: None,
+        };
+        std::fs::write(root.join(".ritornel/root.json"), foreign.to_text()).unwrap();
+        let log = root.join(".rockbox/playback.log");
+        {
+            let file = std::fs::File::create(&log).unwrap();
+            file.set_len((64 << 20) + 1).unwrap();
+        }
+        rig.machine.plug(&root, "1234-ABCD");
+        let blocked = rig.ready(device).await;
+        assert!(reasons(&blocked.device).contains(&SyncDeviceAttentionCode::LogTooLong));
+        assert!(!blocked.start.can_sync);
+        let refused = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(refused),
+            (ErrorCode::Unavailable, Some("log_too_long".to_owned()))
+        );
+
+        // Replace with a normal foreign log containing both a complete line at
+        // track 1's path and an unterminated trailing line at track 2's path.
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        let pre = format!(
+            "# Started\n{}:240000:240000:/<HDD0>/{}\n{}:240000:240000:/<HDD0>/{}",
+            wall_now(),
+            path_of(1, "Moss Arcade"),
+            wall_now(),
+            path_of(2, "Moss Arcade")
+        );
+        std::fs::write(&log, &pre).unwrap();
+        rig.machine.plug(&root, "1234-ABCD");
+        let ready = rig.ready(device).await;
+        assert!(!reasons(&ready.device).contains(&SyncDeviceAttentionCode::LogTooLong));
+        assert!(ready.start.requires_begin_again);
+        assert!(ready.start.can_sync);
+
+        // Begin again with `readPlays` still off: pre-adoption bytes (including
+        // the unterminated trailing line) are baselined with zero observations.
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Now terminate the pre-adoption partial line AND append a genuine
+        // epoch 2 play, then turn `readPlays` back on.
+        next_second().await;
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        let after = format!(
+            "{pre}\n{}:240000:240000:/<HDD0>/{}\n",
+            wall_now(),
+            path_of(1, "Moss Arcade")
+        );
+        std::fs::write(&log, after).unwrap();
+        rig.set(device, |set| set.read_plays = Some(true)).await;
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.until(device, "epoch 2 play read", |found| {
+            found.plays.as_ref().is_some_and(|p| p.count == 1)
+        })
+        .await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 1);
+        assert_eq!(plays.plays[0].title.as_deref(), Some("Paper Kites"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sync_target_cache_keeps_room_and_rule_amounts_steady_while_plan_is_absent() {
+    bounded(async {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let hook = once_at(
+            |point| point == RunPoint::BeforeAction(0),
+            move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx.lock().unwrap().recv();
+                true
+            },
+        );
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, _path) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let before = rig.ready(device).await;
+        assert!(before.plan.is_some());
+        assert!(before.rules[0].amount.tracks > 0);
+
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || paused_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Mid-run, `sync_plan` has been consumed and deleted, yet `devices.get`
+        // keeps `room` (`LastSeen`, without live `after`/`over_bytes`) and
+        // `rules[0].amount` steady from `sync_target_cache`.
+        let during = rig.get(device).await;
+        assert!(during.plan.is_none());
+        let room = during.room.expect("cached room stays visible during run");
+        assert_eq!(room.basis, SyncDeviceBasis::LastSeen);
+        assert!(room.after.is_none());
+        assert!(room.over_bytes.is_none());
+        assert_eq!(during.rules[0].amount, before.rules[0].amount);
+
+        let _ = resume_tx.send(());
+        let (state, _) = rig.ended(started.job.job_id).await;
+        assert_eq!(state, JobState::Succeeded);
     })
     .await;
 }

@@ -5168,8 +5168,8 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
         );
         let set = serde_json::from_value(serde_json::json!({
             "idempotencyKey": key(), "deviceId": device_id,
-            "sources": [{
-                "sourceId": key(), "role": "rule", "list": "songs", "query": {},
+            "rules": [{
+                "ruleId": key(), "role": "in_order", "list": "songs", "query": {},
                 "unit": "tracks",
             }],
         }))
@@ -5181,7 +5181,7 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
                 idempotency_key: key(),
                 device_id,
                 plan_revision: plan.plan_revision,
-                adopt: true,
+                begin_again: true,
                 accept_cut: false,
                 skip_retags: false,
             })

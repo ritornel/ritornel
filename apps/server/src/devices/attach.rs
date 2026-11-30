@@ -140,11 +140,8 @@ fn with_new_players(
 /// What a player starts with: what it plays as it is, and no more than a
 /// CD's bits and rate.
 fn player_format() -> ritornel_contract::SyncDeviceFormat {
-    use ritornel_contract::{SyncDeviceHiRes, SyncDeviceLossless, SyncDeviceLossy};
-    ritornel_contract::SyncDeviceFormat {
-        lossless: SyncDeviceLossless::AsIs,
-        hi_res: SyncDeviceHiRes::Cd,
-        lossy: SyncDeviceLossy::AsIs,
+    ritornel_contract::SyncDeviceFormat::Lossless {
+        hi_res: ritornel_contract::SyncDeviceHiRes::Cd,
     }
 }
 
@@ -274,8 +271,39 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
     let now = core.now_ms();
     match place {
         Place::Here(here) => {
+            let here = *here;
+            // Clear any prior clean-eject timestamp and open-eject rows BEFORE
+            // publishing `state.here = Some(here)` for a new arrival, so a
+            // concurrent `devices.eject` on the new arrival cannot race with
+            // and lose its rows to a delayed clear.
+            let arriving = {
+                let ejecting = super::lock(&devices.ejecting);
+                if devices.is_leaving(&ejecting.disks, &here.volume)
+                    || (here.volume.removable && ejecting.over != ejected)
+                {
+                    return;
+                }
+                let state = device.state();
+                if state.activity() == SyncDeviceActivity::Ejecting {
+                    return;
+                }
+                !state.here.as_ref().is_some_and(|there| {
+                    there.volume.root == here.volume.root
+                        && there.volume.identity == here.volume.identity
+                })
+            };
+            if arriving {
+                let _ = core.with_library(|server, _| {
+                    if let Err(failed) = server.clear_sync_ejected_at(target.id) {
+                        log_failed(
+                            target.id,
+                            "could not clear eject timestamp on attach",
+                            &failed,
+                        );
+                    }
+                });
+            }
             let (came, unread) = {
-                let here = *here;
                 let ejecting = super::lock(&devices.ejecting);
                 // It goes, or may have gone: it is looked for again as the
                 // eject ends.
@@ -316,22 +344,13 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 return;
             }
             info!(device = %target.id, name = %target.name, "a device is attached");
-            let _ = core.with_library(|server, _| {
-                if let Err(failed) = server.clear_sync_ejected_at(target.id) {
-                    log_failed(
-                        target.id,
-                        "could not clear eject timestamp on attach",
-                        &failed,
-                    );
-                }
-            });
             devices.changed(&device, &[SyncDeviceChange::State]);
             if wanted {
                 read::start(core, &device, read::Trigger::Attached);
             }
         }
         Place::Away(problem) => {
-            let (went, said, first) = {
+            let (went, said, first, running) = {
                 let mut state = device.state();
                 let went = state.here.take().is_some();
                 if went {
@@ -341,7 +360,12 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 }
                 let said = state.problem != problem;
                 state.problem = problem;
-                (went, said, !std::mem::replace(&mut state.looked, true))
+                (
+                    went,
+                    said,
+                    !std::mem::replace(&mut state.looked, true),
+                    state.run.is_some(),
+                )
             };
             if went {
                 info!(device = %target.id, name = %target.name, "a device is away");
@@ -349,7 +373,7 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
             if went || said {
                 devices.changed(&device, &[SyncDeviceChange::State]);
             }
-            if went || first {
+            if (went || first) && !running {
                 let _ = core.with_library(|server, library| {
                     if let Err(failed) = plan::replan(core, server, library, &device) {
                         log_failed(

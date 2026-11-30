@@ -40,10 +40,10 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     let idle =
         |found: &serde_json::Value| found["activity"] == "idle" && found["plan"]["basis"] == "live";
     until(&dir, &["devices", "get", "car"], idle);
-    let sources = scratch.0.join("sources.json");
+    let rules = scratch.0.join("rules.json");
     std::fs::write(
-        &sources,
-        r#"[{"sourceId": "0190d5a4-1c2b-7000-8000-000000000001", "role": "rule",
+        &rules,
+        r#"[{"ruleId": "0190d5a4-1c2b-7000-8000-000000000001", "role": "in_order",
              "list": "songs", "query": {}, "unit": "tracks"}]"#,
     )
     .unwrap();
@@ -55,8 +55,8 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
             "CAR",
             "--name",
             "The car",
-            "--sources",
-            sources.to_str().unwrap(),
+            "--rules",
+            rules.to_str().unwrap(),
             "--when-full",
             "fill",
         ],
@@ -83,8 +83,8 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     // The first sync says that the folder becomes Ritornel's.
     let (code, _, stderr) = ritornelctl(&dir, &["devices", "sync", "The car"]);
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("adopt"), "{stderr}");
-    let synced = ok(&dir, &["devices", "sync", "The car", "--adopt"]);
+    assert!(stderr.contains("beginAgain"), "{stderr}");
+    let synced = ok(&dir, &["devices", "sync", "The car", "--begin-again"]);
     assert!(synced.contains("complete"), "{synced}");
     assert!(folder.join(".ritornel/root.json").exists());
     assert_eq!(

@@ -733,7 +733,7 @@ fn build_tracks(
                 use ritornel_contract::transcode::TranscodeBlocked;
                 let why = match why {
                     TranscodeBlocked::NoFormat => Unmade::NoFormat,
-                    _ => Unmade::NoSource,
+                    _ => Unmade::NoMaster,
                 };
                 tracks.insert(appearance, track(Err(why)));
                 continue;
@@ -785,7 +785,7 @@ fn build_tracks(
             known,
         };
         estimates.learn(&one)?;
-        chosen.push((one, track(Err(Unmade::NoSource))));
+        chosen.push((one, track(Err(Unmade::NoMaster))));
     }
     for (one, mut track) in chosen {
         let from = master_format(one.copy);
@@ -897,16 +897,16 @@ impl LibraryStore {
 
     /// Which current source claims each appearance for `target`, in claim
     /// order (`always` before `rule`, after `leave_out` exclusions). If any
-    /// saved source query is invalid, returns an empty map so tracks degrade
+    /// saved rule query is invalid, returns an empty map so tracks degrade
     /// cleanly to the unclaimed group instead of misattributing across rules.
-    pub fn sync_source_claims(&self, target: Id) -> Result<HashMap<i64, Id>, Error> {
+    pub fn sync_rule_claims(&self, target: Id) -> Result<HashMap<i64, Id>, Error> {
         let now_ms = self.clock_now_ms();
         let found = self.read_snapshot(move |connection| {
             let row = target_row(connection, target)?;
-            Ok(sources(connection, row, now_ms))
+            Ok(rules(connection, row, now_ms))
         })?;
         let found = match found {
-            Ok(sources) => sources,
+            Ok(rules) => rules,
             Err(ListError::Invalid(_) | ListError::Unsupported(_)) => return Ok(HashMap::new()),
             Err(ListError::Engine(error)) => return Err(error),
         };
@@ -914,7 +914,7 @@ impl LibraryStore {
         let mut claims = HashMap::new();
         for unit in units {
             for track in unit.tracks {
-                claims.entry(track).or_insert(unit.source);
+                claims.entry(track).or_insert(unit.rule);
             }
         }
         Ok(claims)

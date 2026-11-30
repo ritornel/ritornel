@@ -28,7 +28,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{
-    Event, Id, SyncDeviceActionState, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind,
+    Event, Id, SyncDeviceActionErrorCode, SyncDeviceActionState, SyncDeviceActivity,
+    SyncDeviceAttentionCode, SyncDeviceChange, SyncDeviceKind, SyncDeviceOutcome,
     SyncDeviceProblemReason, SyncDeviceRun, SyncDeviceRunState, SyncDeviceStep, SyncDeviceStepName,
     SyncDeviceStepState, SyncDeviceTrackRow, SyncDevicesEvent,
 };
@@ -212,7 +213,7 @@ pub(crate) struct Open {
 #[derive(Debug, Clone)]
 pub(crate) struct SettledLive {
     pub(crate) state: SyncDeviceActionState,
-    pub(crate) error: Option<(String, Option<String>)>,
+    pub(crate) error: Option<(SyncDeviceActionErrorCode, Option<String>)>,
 }
 
 /// A run under way, or asked for.
@@ -220,7 +221,7 @@ pub(crate) struct SettledLive {
 pub(crate) struct Live {
     pub(crate) run: Id,
     pub(crate) job: Id,
-    pub(crate) adopt: bool,
+    pub(crate) begin_again: bool,
     /// Whether `freeze_sync_run` has recorded this run's actions yet.
     pub(crate) frozen: bool,
     pub(crate) step: Option<SyncDeviceStepName>,
@@ -242,11 +243,11 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    pub(crate) fn new(run: Id, job: Id, adopt: bool) -> Self {
+    pub(crate) fn new(run: Id, job: Id, begin_again: bool) -> Self {
         Self {
             run,
             job,
-            adopt,
+            begin_again,
             frozen: false,
             step: None,
             stopping: false,
@@ -274,8 +275,9 @@ impl Live {
             } else {
                 SyncDeviceRunState::Running
             },
-            steps: steps(self.adopt, self.step, false),
+            steps: steps(self.begin_again, self.step, None),
             outcome: None,
+            error: None,
             actions_done: self.actions_done,
             actions_total: self.actions_total,
             actions_failed: self.actions_failed,
@@ -293,26 +295,30 @@ impl Live {
     }
 }
 
-/// The steps of a run at `at`, or of one that has ended.
+/// The steps of a run at `at`, live (`outcome: None`) or ended (`Some`).
 pub(crate) fn steps(
-    adopt: bool,
+    begin_again: bool,
     at: Option<SyncDeviceStepName>,
-    ended: bool,
+    outcome: Option<SyncDeviceOutcome>,
 ) -> Vec<SyncDeviceStep> {
-    use SyncDeviceStepName::{Adopt, Copy, Finish, Plan, Read};
-    let order = [Read, Plan, Adopt, Copy, Finish];
+    use SyncDeviceOutcome::{Complete, FailedInPart};
+    use SyncDeviceStepName::{BeginAgain, Copy, Finish, Plan, Read};
+    let order = [Read, Plan, BeginAgain, Copy, Finish];
     let place = |step| order.iter().position(|one| *one == step);
     let now = at.and_then(place);
+    let finished_all = matches!(outcome, Some(Complete | FailedInPart));
     order
         .into_iter()
-        .filter(|step| adopt || *step != Adopt)
+        .filter(|step| begin_again || *step != BeginAgain)
         .map(|step| SyncDeviceStep {
             step,
-            state: match (ended, now, place(step)) {
-                (true, ..) => SyncDeviceStepState::Done,
-                (_, Some(now), Some(this)) if this < now => SyncDeviceStepState::Done,
-                (_, Some(now), Some(this)) if this == now => SyncDeviceStepState::Running,
-                _ => SyncDeviceStepState::ToCome,
+            state: match (outcome, finished_all, now, place(step)) {
+                (Some(_), true, ..) => SyncDeviceStepState::Done,
+                (Some(_), false, Some(now), Some(this)) if this < now => SyncDeviceStepState::Done,
+                (Some(_), false, ..) => SyncDeviceStepState::ToCome,
+                (None, _, Some(now), Some(this)) if this < now => SyncDeviceStepState::Done,
+                (None, _, Some(now), Some(this)) if this == now => SyncDeviceStepState::Running,
+                (None, ..) => SyncDeviceStepState::ToCome,
             },
         })
         .collect()
@@ -333,15 +339,10 @@ pub(crate) struct State {
     activity: Option<SyncDeviceActivity>,
     /// What was last read of it since it was attached.
     pub(crate) read: Option<Arc<ReadNow>>,
-    /// Why it could not be read or planned, as a word, and since when.
-    pub(crate) trouble: Option<(&'static str, i64)>,
+    /// Why it could not be read or planned, and since when.
+    pub(crate) trouble: Option<(SyncDeviceAttentionCode, i64)>,
     /// The run under way, or asked for.
     pub(crate) run: Option<Live>,
-    /// Set when a frozen run ends until a fresh plan preview replaces the
-    /// spent pre-run plan, so `devices.list`, `devices.get`, `devices.actions`,
-    /// `devices.music`, `devices.sync`, and `devices.resolve` do not expose or
-    /// act on stale pre-run changes during (or after a failed) post-run read.
-    pub(crate) plan_spent: bool,
     /// Whether this run has looked for it.
     pub(crate) looked: bool,
     /// Whether the library changed while something was being done with it.
@@ -731,12 +732,17 @@ impl Tending {
         let _ = devices
             .first_revision
             .set(u64::try_from(core.now_ms()).unwrap_or(1));
-        let closed = core.with_library(|server, library| {
-            library.close_open_sync_runs(|job| {
-                // Asked to stop, whatever became of its job since.
-                matches!(server.job(job), Ok(Some(job)) if job.cancel_requested)
-            })
-        });
+        let closed =
+            core.with_library(|server, library| -> Result<usize, ritornel_engine::Error> {
+                let ended = library.close_open_sync_runs(|job| {
+                    // Asked to stop, whatever became of its job since.
+                    matches!(server.job(job), Ok(Some(job)) if job.cancel_requested)
+                })?;
+                for &(target, _) in &ended {
+                    server.clear_sync_plan(target)?;
+                }
+                Ok(ended.len())
+            });
         match closed {
             Some(Ok(0)) | None => {}
             Some(Ok(closed)) => {
@@ -1011,24 +1017,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_steps_of_a_run_are_done_in_order_and_only_a_first_one_adopts() {
-        use SyncDeviceStepName::{Adopt, Copy, Plan, Read};
+    fn the_steps_of_a_run_are_done_in_order_and_only_a_first_one_begins_again() {
+        use SyncDeviceOutcome::{Complete, Failed};
+        use SyncDeviceStepName::{BeginAgain, Copy, Finish, Plan, Read};
         use SyncDeviceStepState::{Done, Running, ToCome};
-        let states = |adopt, at, ended| -> Vec<_> {
-            steps(adopt, at, ended)
+        let states = |begin_again, at, outcome| -> Vec<_> {
+            steps(begin_again, at, outcome)
                 .into_iter()
                 .map(|step| (step.step, step.state))
                 .collect()
         };
-        let first = states(true, Some(Copy), false);
+        let first = states(true, Some(Copy), None);
         assert_eq!(first.len(), 5);
-        assert_eq!(first[2], (Adopt, Done));
+        assert_eq!(first[2], (BeginAgain, Done));
         assert_eq!(first[3], (Copy, Running));
         assert_eq!(first[4].1, ToCome);
-        let later = states(false, Some(Plan), false);
+        let later = states(false, Some(Plan), None);
         assert_eq!(later.len(), 4);
         assert_eq!(later[0], (Read, Done));
-        assert!(states(false, None, true).iter().all(|(_, s)| *s == Done));
+        assert!(
+            states(false, Some(Finish), Some(Complete))
+                .iter()
+                .all(|(_, s)| *s == Done)
+        );
+        // A run that failed during Copy marks only steps strictly before Copy as Done.
+        let failed = states(false, Some(Copy), Some(Failed));
+        assert_eq!(
+            failed,
+            vec![(Read, Done), (Plan, Done), (Copy, ToCome), (Finish, ToCome)]
+        );
     }
 
     #[test]

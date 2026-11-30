@@ -4,12 +4,13 @@
 
 use std::collections::HashMap;
 
+use ritornel_contract::SyncDeviceUnmanagedFile;
 use ritornel_contract::{
-    SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceChoice,
-    SyncDeviceFormat, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogClock, SyncDeviceLogging,
-    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePurpose,
-    SyncDeviceSettings, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceUnmanagedFile,
-    SyncDeviceWhenFull,
+    SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason,
+    SyncDeviceChoice, SyncDeviceFormat, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogClock,
+    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
+    SyncDevicePurpose, SyncDeviceRuleSpec, SyncDeviceRunError, SyncDeviceRunErrorCode,
+    SyncDeviceSettings, SyncDeviceSetup, SyncDeviceStepName, SyncDeviceWhenFull,
 };
 use ritornel_device::{Expected, Object, Signature, Token, VolumeIdentity};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -108,10 +109,12 @@ pub struct SyncRun {
     pub job: Id,
     /// How it ended. `None` while it is open.
     pub outcome: Option<SyncDeviceOutcome>,
-    /// Why, where it failed.
-    pub error: Option<String>,
+    /// Why, where it failed, was cut off, or did not start.
+    pub error: Option<SyncDeviceRunError>,
     /// Whether it began a new epoch.
-    pub adopt: bool,
+    pub begin_again: bool,
+    /// The last step the run reached.
+    pub last_step: Option<SyncDeviceStepName>,
     /// How many actions it has.
     pub actions_total: u64,
     /// How many are done.
@@ -164,7 +167,9 @@ pub struct SyncTarget {
     /// Its open epoch: the number and the root.
     pub epoch: Option<(u64, Token)>,
     /// What it holds, in order.
-    pub sources: Vec<SyncDeviceSourceSpec>,
+    pub rules: Vec<SyncDeviceRuleSpec>,
+    /// Incremented each time `rules` is saved.
+    pub rules_revision: u64,
     /// How many tracks Ritornel wrote are on it.
     pub tracks: u64,
     /// How many albums those are of.
@@ -208,7 +213,10 @@ pub struct TargetChanges {
     /// Whether it is set up, ignored or neither.
     pub setup: Option<SyncDeviceSetup>,
     /// What it holds.
-    pub sources: Option<Vec<SyncDeviceSourceSpec>>,
+    pub rules: Option<Vec<SyncDeviceRuleSpec>>,
+    /// When given, `rules` is only replaced if the target's `rules_revision`
+    /// matches; otherwise [`Error::StaleSyncRules`] is returned.
+    pub expected_rules_revision: Option<u64>,
     /// Its format.
     pub format: Option<SyncDeviceFormat>,
     /// What a folder is for.
@@ -267,7 +275,7 @@ pub struct OpenRun {
     /// The plan that was asked for.
     pub plan_revision: u64,
     /// Whether it begins a new epoch.
-    pub adopt: bool,
+    pub begin_again: bool,
     /// Whether a plan that does not fit is cut.
     pub accept_cut: bool,
     /// Whether replaces for tags or a picture alone wait.
@@ -310,7 +318,7 @@ pub struct FrozenAction {
     pub expect_old: Option<Signature>,
     /// Whether the run does it. One it does not is left out, for this
     /// reason.
-    pub left_out: Option<&'static str>,
+    pub left_out: Option<SyncDeviceActionErrorCode>,
 }
 
 /// An action to mark issued, by its place in the run.
@@ -330,9 +338,9 @@ pub struct WindowResult {
     /// What became of it: of one that was issued, what the device shows, and
     /// of one that was not, `None`.
     pub settled: Option<Settled>,
-    /// Why, where it was not done: the state it ends in, a word, and what the
-    /// system said.
-    pub failed: Option<(&'static str, &'static str, Option<String>)>,
+    /// Why, where it was not done: the state it ends in, its error code, and
+    /// what the system said.
+    pub failed: Option<(&'static str, SyncDeviceActionErrorCode, Option<String>)>,
 }
 
 /// What a track is shown by in a row of a plan or a run.
@@ -398,37 +406,61 @@ const TARGET: &str = "SELECT t.id, t.public_id, t.kind, t.family, t.removable, t
         t.setup, t.format_json, t.folder_purpose, t.cover_px, t.id3v1, t.reserve_bytes,
         t.limit_bytes, t.when_full, t.on_connect, t.on_library_change, t.read_plays,
         t.scrobble_plays, t.remind_after_days, t.layout, t.music_root, t.write_bps,
-        t.capacity_bytes, t.free_bytes, t.probe_json, t.created_at_ms, t.log_clock
+        t.capacity_bytes, t.free_bytes, t.probe_json, t.created_at_ms, t.log_clock,
+        t.rules_revision
      FROM sync_target t WHERE t.setup <> 'forgotten'";
 
-const RUN: &str = "SELECT r.public_id, r.job_pid, r.outcome, r.error, r.adopt, r.actions_total,
-        r.actions_done, r.actions_failed, r.bytes_total, r.bytes_done, r.opened_at_ms,
-        r.ended_at_ms
+const RUN: &str = "SELECT r.public_id, r.job_pid, r.outcome, r.error_code, r.error_detail,
+        r.begin_again, r.actions_total, r.actions_done, r.actions_failed, r.bytes_total,
+        r.bytes_done, r.opened_at_ms, r.ended_at_ms, r.last_step
      FROM sync_run r";
 
-fn run(row: &Row<'_>) -> rusqlite::Result<(SyncRun, Option<String>)> {
+type RawRun = (
+    SyncRun,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn run(row: &Row<'_>) -> rusqlite::Result<RawRun> {
     let count = |at: usize| Ok::<_, rusqlite::Error>(unsigned(row.get(at)?).unwrap_or(0));
     Ok((
         SyncRun {
             id: Id::from_bytes(row.get(0)?),
             job: Id::from_bytes(row.get(1)?),
             outcome: None,
-            error: row.get(3)?,
-            adopt: row.get(4)?,
-            actions_total: count(5)?,
-            actions_done: count(6)?,
-            actions_failed: count(7)?,
-            bytes_total: count(8)?,
-            bytes_done: count(9)?,
-            opened_at_ms: row.get(10)?,
-            ended_at_ms: row.get(11)?,
+            error: None,
+            begin_again: row.get(5)?,
+            last_step: None,
+            actions_total: count(6)?,
+            actions_done: count(7)?,
+            actions_failed: count(8)?,
+            bytes_total: count(9)?,
+            bytes_done: count(10)?,
+            opened_at_ms: row.get(11)?,
+            ended_at_ms: row.get(12)?,
         },
         row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(13)?,
     ))
 }
 
-fn with_outcome((mut run, outcome): (SyncRun, Option<String>)) -> Result<SyncRun, Error> {
+fn with_outcome(
+    (mut run, outcome, error_code, error_detail, last_step): RawRun,
+) -> Result<SyncRun, Error> {
     run.outcome = outcome.map(of_word).transpose()?;
+    run.error = error_code
+        .map(|code| -> Result<SyncDeviceRunError, Error> {
+            Ok(SyncDeviceRunError {
+                code: of_word::<SyncDeviceRunErrorCode>(code)?,
+                detail: error_detail,
+            })
+        })
+        .transpose()?;
+    run.last_step = last_step.map(of_word).transpose()?;
     Ok(run)
 }
 
@@ -453,7 +485,7 @@ struct Words {
 }
 
 fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
-    use ritornel_contract::{SyncDeviceHiRes, SyncDeviceLossless, SyncDeviceLossy};
+    use ritornel_contract::SyncDeviceHiRes;
     let px = |at: usize| -> rusqlite::Result<Option<u32>> {
         Ok(row
             .get::<_, Option<i64>>(at)?
@@ -470,10 +502,8 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
             icon_key: row.get(6)?,
             setup: SyncDeviceSetup::New,
             settings: SyncDeviceSettings {
-                format: SyncDeviceFormat {
-                    lossless: SyncDeviceLossless::AsIs,
+                format: SyncDeviceFormat::Lossless {
                     hi_res: SyncDeviceHiRes::AsIs,
-                    lossy: SyncDeviceLossy::AsIs,
                 },
                 folder_purpose: None,
                 cover_px: px(10)?,
@@ -496,7 +526,8 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
             probe: None,
             identities: Vec::new(),
             epoch: None,
-            sources: Vec::new(),
+            rules: Vec::new(),
+            rules_revision: unsigned(row.get(28)?).unwrap_or(0),
             tracks: 0,
             albums: 0,
             last_run: None,
@@ -526,7 +557,13 @@ impl Bare {
         target.kind = of_word(words.kind)?;
         target.setup = of_word(words.setup)?;
         target.settings.format = serde_json::from_str(&words.format)?;
-        target.settings.folder_purpose = words.purpose.map(of_word).transpose()?;
+        target.settings.folder_purpose = words.purpose.and_then(|word| match of_word(word.clone()) {
+            Ok(purpose) => Some(purpose),
+            Err(_) => {
+                tracing::warn!(target = %target.id, purpose = %word, "ignoring unknown stored folder purpose");
+                None
+            }
+        });
         target.settings.when_full = of_word(words.when_full)?;
         target.settings.on_connect = words.on_connect.map(of_word).transpose()?;
         target.settings.on_library_change = words.on_library_change.map(of_word).transpose()?;
@@ -537,7 +574,7 @@ impl Bare {
             .transpose()?;
         target.identities = identities(connection, row)?;
         target.epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
-        target.sources = sources(connection, row)?;
+        target.rules = rules(connection, row)?;
         (target.tracks, target.albums) = connection.query_row(
             "SELECT count(DISTINCT now.id), count(DISTINCT rel.id)
              FROM sync_object so
@@ -593,9 +630,9 @@ fn identities(connection: &Connection, target: i64) -> Result<Vec<TargetIdentity
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn sources(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceSourceSpec>, Error> {
+fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceRuleSpec>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT public_id, role, unit, query_json, row_limit FROM sync_source
+        "SELECT public_id, role, unit, query_json, row_limit FROM sync_rule
          WHERE target_id = ?1 ORDER BY position",
     )?;
     let rows = statement.query_map([target], |row| {
@@ -609,10 +646,10 @@ fn sources(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceSourceS
     })?;
     let mut found = Vec::new();
     for row in rows {
-        let (source_id, role, unit, query, limit) = row?;
+        let (rule_id, role, unit, query, limit) = row?;
         let saved: SavedQuery = serde_json::from_str(&query)?;
-        found.push(SyncDeviceSourceSpec {
-            source_id,
+        found.push(SyncDeviceRuleSpec {
+            rule_id,
             role: of_word(role)?,
             list: saved.list,
             query: saved.query,
@@ -623,37 +660,33 @@ fn sources(connection: &Connection, target: i64) -> Result<Vec<SyncDeviceSourceS
     Ok(found)
 }
 
-fn put_sources(
-    write: &Write<'_>,
-    target: i64,
-    sources: &[SyncDeviceSourceSpec],
-) -> Result<(), Error> {
+fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncDeviceRuleSpec]) -> Result<(), Error> {
     let connection = write.connection();
-    connection.execute("DELETE FROM sync_source WHERE target_id = ?1", [target])?;
-    for (position, source) in sources.iter().enumerate() {
+    connection.execute("DELETE FROM sync_rule WHERE target_id = ?1", [target])?;
+    for (position, rule) in rules.iter().enumerate() {
         let taken: bool = connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sync_source WHERE public_id = ?1)",
-            [source.source_id.as_bytes()],
+            "SELECT EXISTS (SELECT 1 FROM sync_rule WHERE public_id = ?1)",
+            [rule.rule_id.as_bytes()],
             |row| row.get(0),
         )?;
         if taken {
-            return Err(Error::Invalid("a source's ID is another source's"));
+            return Err(Error::Invalid("a rule's ID is another rule's"));
         }
         connection.execute(
-            "INSERT INTO sync_source
+            "INSERT INTO sync_rule
                (public_id, target_id, role, position, query_json, unit, row_limit, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                source.source_id.as_bytes(),
+                rule.rule_id.as_bytes(),
                 target,
-                word(&source.role)?,
+                word(&rule.role)?,
                 i64::try_from(position).unwrap_or(i64::MAX),
                 serde_json::to_string(&SavedQuery {
-                    list: source.list,
-                    query: source.query.clone(),
+                    list: rule.list,
+                    query: rule.query.clone(),
                 })?,
-                word(&source.unit)?,
-                source.limit,
+                word(&rule.unit)?,
+                rule.limit,
                 write.rev(),
             ],
         )?;
@@ -741,19 +774,38 @@ fn close_run(
     write: &Write<'_>,
     run: i64,
     outcome: SyncDeviceOutcome,
-    error: Option<&str>,
+    error: Option<&SyncDeviceRunError>,
+    last_step: Option<SyncDeviceStepName>,
 ) -> Result<(), Error> {
     let connection = write.connection();
+    let skipped_code = match outcome {
+        SyncDeviceOutcome::Stopped => SyncDeviceActionErrorCode::Stopped,
+        _ => SyncDeviceActionErrorCode::CutOff,
+    };
     let outcome = word(&outcome)?;
+    let error_code = error.map(|err| word(&err.code)).transpose()?;
+    let error_detail = error.and_then(|err| err.detail.as_deref());
+    let step = last_step.as_ref().map(word).transpose()?;
     connection.execute(
         "UPDATE sync_action SET state = 'skipped', error_code = ?2, ended_at_ms = ?3, rev = ?4
          WHERE run_id = ?1 AND state = 'planned'",
-        params![run, outcome, write.now_ms(), write.rev()],
+        params![run, word(&skipped_code)?, write.now_ms(), write.rev()],
     )?;
     connection.execute(
-        "UPDATE sync_run SET outcome = ?2, error = ?3, ended_at_ms = ?4, rev = ?5
+        "UPDATE sync_run
+         SET outcome = ?2, error_code = ?3, error_detail = ?4,
+             last_step = coalesce(?5, last_step),
+             ended_at_ms = ?6, rev = ?7
          WHERE id = ?1 AND ended_at_ms IS NULL",
-        params![run, outcome, error, write.now_ms(), write.rev()],
+        params![
+            run,
+            outcome,
+            error_code,
+            error_detail,
+            step,
+            write.now_ms(),
+            write.rev()
+        ],
     )?;
     Ok(())
 }
@@ -842,6 +894,17 @@ impl LibraryStore {
         self.write(asked, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
+            if let Some(expected) = changes.expected_rules_revision {
+                let current: u64 = unsigned(connection.query_row(
+                    "SELECT rules_revision FROM sync_target WHERE id = ?1",
+                    [row],
+                    |found| found.get(0),
+                )?)
+                .unwrap_or(0);
+                if current != expected {
+                    return Err(Error::StaleSyncRules { current });
+                }
+            }
             let rev = write.rev();
             let set = |column: &str, value: &dyn rusqlite::ToSql| -> Result<(), Error> {
                 connection.execute(
@@ -910,8 +973,13 @@ impl LibraryStore {
             if let Some(days) = &changes.remind_after_days {
                 set("remind_after_days", days)?;
             }
-            if let Some(sources) = &changes.sources {
-                put_sources(write, row, sources)?;
+            if let Some(rules) = &changes.rules {
+                put_rules(write, row, rules)?;
+                connection.execute(
+                    "UPDATE sync_target SET rules_revision = rules_revision + 1, rev = ?2
+                     WHERE id = ?1",
+                    [row, rev],
+                )?;
             }
             connection.execute("UPDATE sync_target SET rev = ?2 WHERE id = ?1", [row, rev])?;
             if !rederived {
@@ -1185,8 +1253,9 @@ impl LibraryStore {
             connection.execute(
                 "INSERT INTO sync_run
                    (public_id, target_id, command_id, job_pid, host_server_id, plan_revision,
-                    library_revision, adopt, accept_cut, skip_retags, opened_at_ms, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?12, ?7, ?8, ?9, ?10, ?11)",
+                    library_revision, begin_again, accept_cut, skip_retags, last_step,
+                    opened_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?12, ?7, ?8, ?9, 'read', ?10, ?11)",
                 params![
                     open.run.as_bytes(),
                     row,
@@ -1194,7 +1263,7 @@ impl LibraryStore {
                     open.job.as_bytes(),
                     server_row(connection, open.host)?,
                     sql_bytes(open.plan_revision),
-                    open.adopt,
+                    open.begin_again,
                     open.accept_cut,
                     open.skip_retags,
                     write.now_ms(),
@@ -1208,20 +1277,35 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Whether `target` currently has an open sync run in `library.db`.
+    pub fn has_open_sync_run(&self, target: Id) -> Result<bool, Error> {
+        self.read(move |connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS (
+                   SELECT 1 FROM sync_run r
+                   JOIN sync_target t ON t.id = r.target_id
+                   WHERE t.public_id = ?1 AND r.ended_at_ms IS NULL
+                 )",
+                [target.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// Writes down what a run stands on and every action it has, before any
     /// is asked of the device.
     pub fn freeze_sync_run(&self, run: Id, frozen: FrozenRun) -> Result<(), Error> {
         self.write(request(), move |write| {
             let connection = write.connection();
             let (row, target) = open_run_row(connection, run)?;
-            let adopt: bool = connection.query_row(
-                "SELECT adopt FROM sync_run WHERE id = ?1",
+            let begin_again: bool = connection.query_row(
+                "SELECT begin_again FROM sync_run WHERE id = ?1",
                 [row],
                 |found| found.get(0),
             )?;
-            // One that adopts has no epoch until it begins one.
+            // One that begins again has no epoch until it starts one.
             let epoch = match epoch(connection, target)? {
-                Some((epoch, _, _)) if !adopt => Some(epoch),
+                Some((epoch, _, _)) if !begin_again => Some(epoch),
                 _ => None,
             };
             let done = |action: &&FrozenAction| action.left_out.is_none();
@@ -1239,7 +1323,7 @@ impl LibraryStore {
                 "UPDATE sync_run
                  SET session_pid = ?2, epoch_id = ?3, inventory_pid = ?4, inventory_at_ms = ?5,
                      library_revision = ?6, probe_json = ?7, plays_read = ?8, actions_total = ?9,
-                     bytes_total = ?10, rev = ?11
+                     bytes_total = ?10, last_step = 'plan', rev = ?11
                  WHERE id = ?1",
                 params![
                     row,
@@ -1257,7 +1341,7 @@ impl LibraryStore {
             )?;
             let mut insert = connection.prepare_cached(
                 "INSERT INTO sync_action
-                   (public_id, run_id, target_id, ordinal, kind, reason, source_pid,
+                   (public_id, run_id, target_id, ordinal, kind, reason, rule_pid,
                     appearance_id, source_item_id, source_revision_id, object_id, object_key,
                     projection_key, expect_old_bytes, expect_old_sampled, bytes, choice, state,
                     error_code, detail_json, rev)
@@ -1267,6 +1351,7 @@ impl LibraryStore {
             for (ordinal, action) in frozen.actions.iter().enumerate() {
                 let shown = &action.row;
                 let choice = shown.detail.conflict.as_ref().and_then(|one| one.choice);
+                let left_out = action.left_out.as_ref().map(word).transpose()?;
                 insert.execute(params![
                     run_row_id(run, shown.id).as_bytes(),
                     row,
@@ -1274,7 +1359,7 @@ impl LibraryStore {
                     sql_bytes(ordinal as u64),
                     word(&shown.kind)?,
                     word(&shown.reason)?,
-                    shown.source.as_ref().map(Id::as_bytes),
+                    shown.rule.as_ref().map(Id::as_bytes),
                     action.appearance,
                     action.source.map(|(item, _)| item),
                     action.source.map(|(_, revision)| revision),
@@ -1291,7 +1376,7 @@ impl LibraryStore {
                         (_, Some(_)) => "skipped",
                         _ => "planned",
                     },
-                    action.left_out,
+                    left_out,
                     serde_json::to_string(&shown.detail)?,
                     write.rev(),
                 ])?;
@@ -1322,7 +1407,7 @@ impl LibraryStore {
                 params![target, number, root.0, write.now_ms(), write.rev()],
             )?;
             connection.execute(
-                "UPDATE sync_run SET epoch_id = ?2, rev = ?3 WHERE id = ?1",
+                "UPDATE sync_run SET epoch_id = ?2, last_step = 'begin_again', rev = ?3 WHERE id = ?1",
                 params![row, connection.last_insert_rowid(), write.rev()],
             )?;
             connection.execute(
@@ -1398,7 +1483,7 @@ impl LibraryStore {
                             row,
                             ordinal,
                             state,
-                            code,
+                            word(code)?,
                             detail,
                             write.now_ms(),
                             write.rev()
@@ -1426,6 +1511,10 @@ impl LibraryStore {
                     return Err(Error::Corrupt("an action was issued twice"));
                 }
             }
+            connection.execute(
+                "UPDATE sync_run SET last_step = 'copy', rev = ?2 WHERE id = ?1",
+                params![row, write.rev()],
+            )?;
             super::store::recompute_actions_failed(connection, row, write.rev())?;
             Ok(String::new())
         })?;
@@ -1438,7 +1527,8 @@ impl LibraryStore {
         self.write(request(), move |write| {
             let (row, _) = open_run_row(write.connection(), run)?;
             write.connection().execute(
-                "UPDATE sync_run SET expected_marker = ?2, rev = ?3 WHERE id = ?1",
+                "UPDATE sync_run SET expected_marker = ?2, last_step = 'finish', rev = ?3
+                 WHERE id = ?1",
                 params![row, marker, write.rev()],
             )?;
             Ok(String::new())
@@ -1455,13 +1545,14 @@ impl LibraryStore {
         &self,
         run: Id,
         outcome: SyncDeviceOutcome,
-        error: Option<String>,
+        error: Option<SyncDeviceRunError>,
+        last_step: Option<SyncDeviceStepName>,
         write_bps: Option<u64>,
     ) -> Result<(), Error> {
         self.write(request(), move |write| {
             let connection = write.connection();
             let (row, target) = open_run_row(connection, run)?;
-            close_run(write, row, outcome, error.as_deref())?;
+            close_run(write, row, outcome, error.as_ref(), last_step)?;
             if let Some(bps) = write_bps.filter(|bps| *bps > 0) {
                 connection.execute(
                     "UPDATE sync_target SET write_bps = ?2, rev = ?3 WHERE id = ?1",
@@ -1492,38 +1583,60 @@ impl LibraryStore {
 
     /// Ends every run that is open: each was of a session some earlier run
     /// of the server held, which is gone. `stopped` says whether its job was
-    /// asked to stop. What it left in doubt waits for the next read of its
+    /// asked to stop. Returns the `(target_id, run_id)` pairs of every closed
+    /// run so the caller can also ensure any cached preview in `server.db` is
+    /// marked spent. What a run left in doubt waits for the next read of its
     /// device.
-    pub fn close_open_sync_runs(&self, stopped: impl Fn(Id) -> bool) -> Result<usize, Error> {
-        let open: Vec<(i64, Id)> = self.read(|connection| {
-            let mut statement =
-                connection.prepare("SELECT id, job_pid FROM sync_run WHERE ended_at_ms IS NULL")?;
-            let rows =
-                statement.query_map([], |row| Ok((row.get(0)?, Id::from_bytes(row.get(1)?))))?;
+    pub fn close_open_sync_runs(
+        &self,
+        stopped: impl Fn(Id) -> bool,
+    ) -> Result<Vec<(Id, Id)>, Error> {
+        let open: Vec<(i64, Id, Id, Id)> = self.read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT r.id, r.job_pid, t.public_id, r.public_id
+                 FROM sync_run r
+                 JOIN sync_target t ON t.id = r.target_id
+                 WHERE r.ended_at_ms IS NULL",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    Id::from_bytes(row.get(1)?),
+                    Id::from_bytes(row.get(2)?),
+                    Id::from_bytes(row.get(3)?),
+                ))
+            })?;
             Ok(rows.collect::<Result<_, _>>()?)
         })?;
         if open.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        let ended: Vec<(i64, SyncDeviceOutcome)> = open
+        let ended: Vec<(i64, SyncDeviceOutcome, Id, Id)> = open
             .into_iter()
-            .map(|(row, job)| {
+            .map(|(row, job, target, run)| {
                 let outcome = if stopped(job) {
                     SyncDeviceOutcome::Stopped
                 } else {
                     SyncDeviceOutcome::CutOff
                 };
-                (row, outcome)
+                (row, outcome, target, run)
             })
             .collect();
-        let count = ended.len();
+        let closed: Vec<(Id, Id)> = ended
+            .iter()
+            .map(|(_, _, target, run)| (*target, *run))
+            .collect();
         self.write(request(), move |write| {
-            for (row, outcome) in &ended {
-                close_run(write, *row, *outcome, None)?;
+            for (row, outcome, _, _) in &ended {
+                let err = (*outcome == SyncDeviceOutcome::CutOff).then_some(SyncDeviceRunError {
+                    code: SyncDeviceRunErrorCode::CutOff,
+                    detail: None,
+                });
+                close_run(write, *row, *outcome, err.as_ref(), None)?;
             }
             Ok(String::new())
         })?;
-        Ok(count)
+        Ok(closed)
     }
 
     /// A run of a target.
@@ -1544,7 +1657,8 @@ impl LibraryStore {
         })
     }
 
-    /// How the last run of a target that ended did, and when.
+    /// How the last run of a target that actually started did, and when.
+    /// Preflight refusals (`not_started`) do not overwrite `last_sync`.
     pub fn last_sync(&self, target: Id) -> Result<Option<SyncDeviceLastSync>, Error> {
         self.read(move |connection| {
             let found = connection
@@ -1552,6 +1666,7 @@ impl LibraryStore {
                     &format!(
                         "{RUN} JOIN sync_target t ON t.id = r.target_id
                          WHERE t.public_id = ?1 AND r.ended_at_ms IS NOT NULL
+                           AND r.outcome <> 'not_started'
                          ORDER BY r.ended_at_ms DESC, r.id DESC LIMIT 1"
                     ),
                     [target.as_bytes()],
@@ -1562,7 +1677,7 @@ impl LibraryStore {
                 .transpose()?;
             Ok(found.and_then(|run| {
                 Some(SyncDeviceLastSync {
-                    at: run.ended_at_ms?,
+                    at_ms: run.ended_at_ms?,
                     outcome: run.outcome?,
                     actions_done: run.actions_done,
                     actions_total: run.actions_total,
@@ -1689,7 +1804,7 @@ impl LibraryStore {
             let row = used_row(connection, target)?;
             end_epoch(write, row, "forgotten")?;
             connection.execute("DELETE FROM sync_unmanaged WHERE target_id = ?1", [row])?;
-            connection.execute("DELETE FROM sync_source WHERE target_id = ?1", [row])?;
+            connection.execute("DELETE FROM sync_rule WHERE target_id = ?1", [row])?;
             connection.execute(
                 "UPDATE sync_target SET setup = 'forgotten', forgotten_at_ms = ?2, rev = ?3
                  WHERE id = ?1",
@@ -1708,7 +1823,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
         Option<String>,
     );
     let mut statement = connection.prepare_cached(
-        "SELECT a.public_id, a.kind, a.reason, a.source_pid, ta.public_id, rel.public_id,
+        "SELECT a.public_id, a.kind, a.reason, a.rule_pid, ta.public_id, rel.public_id,
                 a.object_key, a.bytes, a.state, a.error_code, a.error_detail, a.choice,
                 a.detail_json, r.ended_at_ms IS NOT NULL, a.ordinal
          FROM sync_action a
@@ -1724,8 +1839,8 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
             PlanRow {
                 id: Id::from_bytes(row.get(0)?),
                 kind: Kind::Add,
-                reason: Reason::Source,
-                source: id_at(row, 3)?,
+                reason: Reason::Rule,
+                rule: id_at(row, 3)?,
                 appearance: id_at(row, 4)?,
                 album: id_at(row, 5)?,
                 path: row.get(6)?,
@@ -1761,7 +1876,9 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
             }
         }
         one.state = Some(state);
-        one.error = code.map(|code| (code, said));
+        one.error = code
+            .map(|code| Ok::<_, Error>((of_word(code)?, said)))
+            .transpose()?;
         found.push(one);
     }
     Ok(found)
