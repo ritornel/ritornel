@@ -19,12 +19,13 @@ use ritornel_contract::{
     ErrorCode, Event, Filter, Frame, Id, ListKind, Predicate, Query, RecordType, Request, Response,
     RpcError, ServerRole, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
     SyncDeviceActionState, SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionLevel,
-    SyncDeviceAttentionReason, SyncDeviceChange, SyncDeviceChoice, SyncDeviceDelivery,
-    SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer, SyncDeviceGroupBy, SyncDeviceHiRes,
-    SyncDeviceKind, SyncDeviceLossless, SyncDeviceLossy, SyncDeviceMusicTrackRow,
-    SyncDeviceNotSent, SyncDeviceProblem, SyncDeviceProblemReason, SyncDevicePurpose,
-    SyncDeviceRole, SyncDeviceRow, SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup,
-    SyncDeviceSourceSpec, SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, SyncDevicesEvent,
+    SyncDeviceAttentionReason, SyncDeviceChange, SyncDeviceChoice, SyncDeviceClock,
+    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer,
+    SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLossless,
+    SyncDeviceLossy, SyncDeviceMusicTrackRow, SyncDeviceNotSent, SyncDeviceProblem,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRun,
+    SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceTrackRow, SyncDeviceUnit,
+    SyncDeviceWhenFull, SyncDevicesEvent,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1234,7 +1235,9 @@ fn a_sync_that_failed_in_part_says_how_many_and_lists_why_for_each(cx: &mut Test
 }
 
 #[gpui::test]
-fn formats_are_read_ahead_of_their_menu_once_for_each_plan(cx: &mut TestAppContext) {
+fn formats_are_read_ahead_of_their_menu_once_for_each_plan_where_the_menu_is(
+    cx: &mut TestAppContext,
+) {
     let fake = Fake::with(vec![player(1, "Player")]);
     fake.there().formats = vec![offer(V0, true)];
     let net = hub(&fake);
@@ -1245,12 +1248,25 @@ fn formats_are_read_ahead_of_their_menu_once_for_each_plan(cx: &mut TestAppConte
             open.formats().map(<[_]>::len)
         })
     };
-    // As the device is opened, with nothing asked of the person.
+    // Not as the device is opened, nor on any part that has no such menu:
+    // the server makes a plan for each format.
+    assert_eq!(open.view(), Some(View::Changes));
+    for view in [View::History, View::OnDevice, View::Changes] {
+        open.act(|devices, cx| devices.show(view, cx));
+        open.heard(1, &[SyncDeviceChange::Plan], None);
+        open.settle();
+    }
+    assert!(open.fake.asked("devices.formats").is_empty());
+    // As Rules is shown, with nothing asked of the person.
+    open.act(|devices, cx| devices.show(View::Rules, cx));
     assert_eq!(open.fake.asked("devices.formats").len(), 1);
     assert_eq!(known(&open), Some(1));
-    // Another read of the same plan asks for nothing more.
+    // Another read of the same plan asks for nothing more, and nor does
+    // coming back to Rules.
     open.heard(1, &[SyncDeviceChange::State], None);
     open.settle();
+    open.act(|devices, cx| devices.show(View::Changes, cx));
+    open.act(|devices, cx| devices.show(View::Rules, cx));
     assert_eq!(open.fake.asked("devices.formats").len(), 1);
 
     // Their menu opens with what was read, and asks for nothing.
@@ -1294,10 +1310,46 @@ fn formats_are_read_ahead_of_their_menu_once_for_each_plan(cx: &mut TestAppConte
     open.settle();
     assert_eq!(open.fake.asked("devices.formats").len(), 3);
     assert_eq!((known(&open), open.said()), (None, None));
-    open.act(|devices, cx| devices.show(View::Rules, cx));
     open.click("device-format");
     assert_eq!(open.fake.asked("devices.formats").len(), 4);
     assert!(open.said().is_some());
+}
+
+#[gpui::test]
+fn formats_are_not_read_ahead_while_a_sync_runs_and_are_once_it_ends(cx: &mut TestAppContext) {
+    let mut syncing = player(1, "Player");
+    syncing.run = Some(running(4, true));
+    syncing.device.activity = SyncDeviceActivity::Syncing;
+    let fake = Fake::with(vec![syncing.clone()]);
+    fake.there().formats = vec![offer(V0, true)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // On Rules through a run, whatever it says of its plan meanwhile.
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.heard(
+        1,
+        &[SyncDeviceChange::Plan, SyncDeviceChange::Actions],
+        Some(running(4, true)),
+    );
+    open.settle();
+    assert!(open.fake.asked("devices.formats").is_empty());
+    // The menu is still read for when it is asked for.
+    let opened = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&opened);
+    open.act(|devices, cx| {
+        devices.with_formats(cx, move |offers, _| count.set(count.get() + offers.len()));
+    });
+    assert_eq!(opened.get(), 1);
+    assert_eq!(open.fake.asked("devices.formats").len(), 1);
+
+    // The run ends with Rules still shown, and the plan it leaves has its
+    // own read.
+    let mut done = up_to_date(1, "Player");
+    done.device.device_revision = 2;
+    open.fake.change(1, |device| *device = done);
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.fake.asked("devices.formats").len(), 2);
 }
 
 #[gpui::test]
@@ -1305,7 +1357,8 @@ fn a_session_that_may_not_choose_a_format_has_none_read(cx: &mut TestAppContext)
     let fake = Fake::with(vec![player(1, "Player")]);
     let mut net = hub(&fake);
     net.changes_library = false;
-    let open = open(fake, net, cx);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
     assert!(open.fake.asked("devices.formats").is_empty());
 }
 
@@ -1659,6 +1712,7 @@ fn a_satellite_adds_no_folder_and_a_session_that_may_not_changes_nothing(cx: &mu
         "For Another Player…",
         "As a Plain Copy…",
         "Rename",
+        "Icon…",
         "When Connected",
         "Ask to Sync",
         "Ignore",
@@ -1688,7 +1742,7 @@ fn a_satellite_adds_no_folder_and_a_session_that_may_not_changes_nothing(cx: &mu
         entries(&mut reading)
             .iter()
             .filter(|(text, _)| {
-                ["Rename", "Ask to Sync", "Ignore", "Forget…"].contains(&text.as_str())
+                ["Rename", "Icon…", "Ask to Sync", "Ignore", "Forget…"].contains(&text.as_str())
             })
             .all(|(_, enabled)| !enabled)
     );
@@ -2706,7 +2760,8 @@ fn a_menu_of_formats_that_waits_opens_only_where_it_was_asked_for(cx: &mut TestA
                 devices.show(View::Changes, cx);
             }
         });
-        assert!(waits(&open));
+        // One that was left waits no more.
+        assert_eq!(waits(&open), !leaves);
         open.fake.hold("devices.formats", false);
         open.settle();
         assert_eq!(opened.get(), expected, "leaves {leaves}");
@@ -2935,13 +2990,37 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
     let pending = player(1, "Player");
     let tiles = tiles_of(&pending, None);
     let views: Vec<View> = tiles.iter().map(|tile| tile.view).collect();
+    // What is done, what decides it, what came of it, and what is there.
     assert_eq!(
         views,
-        [View::Changes, View::OnDevice, View::Rules, View::History]
+        [View::Changes, View::Rules, View::History, View::OnDevice]
     );
     assert_eq!(
         said_by(&tiles, View::Changes),
-        ("2.6 GB", "to copy, about · 4 min")
+        ("2.6 GB", "to copy · about 4 min")
+    );
+    // What waits to be done is marked on Changes alone.
+    let waits = |tiles: &[Tile]| -> Vec<View> {
+        let waiting = tiles.iter().filter(|tile| tile.waits);
+        waiting.map(|tile| tile.view).collect()
+    };
+    assert_eq!(waits(&tiles), [View::Changes]);
+    // Sizes that are all known are not said to be about anything.
+    let mut exact = pending.clone();
+    if let Some(plan) = &mut exact.plan {
+        plan.figures.exact = true;
+    }
+    assert_eq!(
+        said_by(&tiles_of(&exact, None), View::Changes),
+        ("2.6 GB", "to copy · 4 min")
+    );
+    // How long is not said where it is not known.
+    if let Some(plan) = &mut exact.plan {
+        plan.figures.estimated_ms = 0;
+    }
+    assert_eq!(
+        said_by(&tiles_of(&exact, None), View::Changes),
+        ("2.6 GB", "to copy")
     );
     assert_eq!(
         said_by(&tiles, View::OnDevice),
@@ -2972,6 +3051,7 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
         said_by(&tiles_of(&done, None), View::Changes),
         ("None", "last sync 46 tracks")
     );
+    assert!(waits(&tiles_of(&done, None)).is_empty());
     let mut never = done.clone();
     never.device.last_sync = None;
     assert_eq!(
@@ -2991,6 +3071,15 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
         said_by(&copying, View::Changes),
         ("500 MB", "of 2.6 GB · 7 min left")
     );
+    // A run is doing what waited, and how long is left is said once it is
+    // more than nothing.
+    assert!(waits(&copying).is_empty());
+    let mut ending = running(4, true);
+    ending.eta_ms = Some(0);
+    assert_eq!(
+        said_by(&tiles_of(&pending, Some(ending)), View::Changes),
+        ("500 MB", "of 2.6 GB")
+    );
     let reading = tiles_of(&pending, Some(running(4, false)));
     assert_eq!(said_by(&reading, View::Changes), ("—", "of 2.6 GB"));
     let mut failing = running(4, true);
@@ -3006,9 +3095,10 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
     let mut part = pending.clone();
     ended_as(&mut part, 4, "failed_in_part", 45, 47);
     let part = tiles_of(&part, None);
+    // How long the next would take is still said after it.
     assert_eq!(
         said_by(&part, View::Changes),
-        ("2.6 GB", "2 failed last time")
+        ("2.6 GB", "2 failed last time · about 4 min")
     );
     assert_eq!(
         part.first().and_then(|tile| tile.status),
@@ -3032,18 +3122,30 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
         said_by(&tiles_of(&conflicts, None), View::Changes),
         ("3 files", "need a choice")
     );
+    assert_eq!(waits(&tiles_of(&conflicts, None)), [View::Changes]);
+    assert_eq!(waits(&tiles_of(&removes, None)), [View::Changes]);
+    // Retags left for another day wait on no one.
+    let mut skipped = super::model::Open::for_tests(done.clone());
+    if let Some(plan) = skipped.detail.as_mut().and_then(|it| it.plan.as_mut()) {
+        plan.counts.replace.tags = read!(count(30, 590_000_000));
+    }
+    let retagged = skipped.detail.clone().unwrap_or(done.clone());
+    let retags = tiles::of(&skipped, &retagged, &done.settings, &[], &clock());
+    assert_eq!(said_by(&retags, View::Changes), ("None", "retags skipped"));
+    assert!(waits(&retags).is_empty());
 
     // A device that is away says what was last seen of it, quietly, and
     // one with no plan says there is none.
     let mut away = pending.clone();
     away.device.connection.attached = false;
     let away_tiles = tiles_of(&away, None);
+    // How long it would take is known though it is away.
     assert_eq!(
         said_by(&away_tiles, View::Changes),
-        ("2.6 GB", "to copy, about")
+        ("2.6 GB", "to copy · about 4 min")
     );
     let stale: Vec<bool> = away_tiles.iter().map(|tile| tile.stale).collect();
-    assert_eq!(stale, [true, true, false, false]);
+    assert_eq!(stale, [true, false, false, true]);
     away.plan = None;
     assert_eq!(
         said_by(&tiles_of(&away, None), View::Changes),
@@ -3098,7 +3200,11 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
         ("None", "not imported yet")
     );
     // A folder has none.
-    assert_eq!(tiles_of(&folder(1, "Folder"), None).len(), 3);
+    let of_folder: Vec<View> = tiles_of(&folder(1, "Folder"), None)
+        .iter()
+        .map(|tile| tile.view)
+        .collect();
+    assert_eq!(of_folder, [View::Changes, View::Rules, View::OnDevice]);
 }
 
 #[gpui::test]
@@ -3366,13 +3472,20 @@ fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
     assert_eq!(words::step(&copying), Some(Step::Copy));
     assert_eq!(
         words::progress(&copying),
-        "3 of 47 · 500 MB of 2.6 GB · 5 MB/s · 7 min left"
+        "3 of 47 changes · 500 MB of 2.6 GB · 5 MB/s · 7 min left"
     );
     assert_eq!(super::room::share(&copying), 500. / 2_600.);
     let mut bare = copying.clone();
     (bare.rate_bytes_per_sec, bare.eta_ms, bare.bytes_total) = (None, None, 0);
-    assert_eq!(words::progress(&bare), "3 of 47 · 500 MB of 0 bytes");
+    // What is not known, or is nothing, is left out and never said as zero.
+    assert_eq!(words::progress(&bare), "3 of 47 changes");
     assert_eq!(super::room::share(&bare), 0.);
+    let mut still = copying.clone();
+    (still.rate_bytes_per_sec, still.eta_ms) = (Some(0), Some(0));
+    assert_eq!(
+        words::progress(&still),
+        "3 of 47 changes · 500 MB of 2.6 GB"
+    );
 
     let reading = running(4, false);
     assert_eq!(words::step(&reading), Some(Step::Read));
@@ -4051,7 +4164,7 @@ fn each_delivery_of_a_play_is_said_in_words_and_only_a_refusal_in_red() {
         D::NotSent { why: Why::TooOld },
         D::NotSent { why: Why::Undated },
         D::NotSent {
-            why: Why::ClockUnchecked,
+            why: Why::ClockWrong,
         },
         D::NotSent {
             why: Why::ScrobblingOff,
@@ -4206,6 +4319,7 @@ fn format_offers_refresh_when_settings_or_plan_change_on_the_same_plan_revision(
     fake.there().formats = vec![offer(SyncDeviceLossless::AsIs, true)];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
     assert_eq!(open.fake.asked("devices.formats").len(), 1);
 
     // Changing reserve_bytes on the same planRevision invalidates and re-reads
@@ -4238,7 +4352,6 @@ fn format_offers_refresh_when_settings_or_plan_change_on_the_same_plan_revision(
 
     // A local settings edit defers format-menu reads until the edit settles
     // and the updated device detail has been read back.
-    open.act(|devices, cx| devices.show(View::Rules, cx));
     open.fake.hold("devices.set", true);
     let opened = Rc::new(std::cell::Cell::new(0usize));
     open.devices.update(open.cx, |devices, cx| {
@@ -4463,4 +4576,529 @@ fn tiles_handle_singular_conflict_and_albumless_tracks() {
     let tiles = tiles_of(&device, None);
     assert_eq!(said_by(&tiles, View::Changes), ("1 file", "needs a choice"));
     assert_eq!(said_by(&tiles, View::OnDevice), ("5 tracks", "0 albums"));
+}
+
+#[test]
+fn a_clock_is_said_to_be_off_by_the_hubs_measure_and_never_by_its_face() {
+    let clock = clock();
+    let warned = |device: &SyncDeviceDetail| {
+        super::history::warnings(device, Some(&device.settings), &clock)
+            .into_iter()
+            .find(|(name, ..)| *name == "clock-off")
+            .map(|(_, status, what, then)| (status, what, then))
+    };
+    let read = |device: &mut SyncDeviceDetail, device_ms: i64, skew_ms: Option<i64>| {
+        if let Some(probe) = &mut device.probe {
+            probe.clock = Some(SyncDeviceClock {
+                device_ms,
+                host_ms: NOW,
+                skew_ms,
+            });
+        }
+    };
+    let mut device = player(1, "Player");
+    assert_eq!(warned(&device), None, "it shows no clock");
+    // A clock kept in local time reads hours from the host's by its zone
+    // alone, which the hub has taken out.
+    let face = NOW - 5 * 60 * 60 * 1000;
+    read(&mut device, face, Some(-3_000));
+    assert_eq!(warned(&device), None);
+    // One the hub could not compare says nothing, however far its face is.
+    read(&mut device, face, None);
+    assert_eq!(warned(&device), None);
+
+    // What the hub lets a play's time be out by is not said, and anything
+    // past it is, since the hub then holds its plays back.
+    read(&mut device, NOW, Some(60_000));
+    assert_eq!(warned(&device), None);
+    read(&mut device, NOW, Some(-60_000));
+    assert_eq!(warned(&device), None);
+    read(&mut device, NOW, Some(2 * 60 * 1000));
+    assert!(warned(&device).is_some_and(|(status, what, _)| {
+        status == Status::Need && what == "Its clock is 2 min ahead."
+    }));
+    // However far, with nothing that overflows.
+    read(&mut device, NOW, Some(i64::MIN));
+    assert!(
+        warned(&device).is_some_and(|(status, what, _)| {
+            status == Status::Need && what.ends_with(" behind.")
+        })
+    );
+    read(&mut device, NOW, Some(i64::MAX));
+    assert!(warned(&device).is_some_and(|(_, what, _)| what.ends_with(" ahead.")));
+    read(&mut device, NOW, Some(-7 * 60 * 1000));
+    assert!(warned(&device).is_some_and(|(status, what, then)| {
+        status == Status::Need
+            && what == "Its clock is 7 min behind."
+            && then.contains("on the player")
+            && then.contains("Play log clock")
+    }));
+    read(&mut device, NOW, Some(2 * 60 * 60 * 1000));
+    assert!(warned(&device).is_some_and(|(_, what, _)| what == "Its clock is 2 h ahead."));
+
+    // Plays read while it was wrong are a quiet note once it is right, and
+    // while it is still wrong that is what is said.
+    device.plays = Some(read!(json!({
+        "lastReadMs": NOW, "count": 3,
+        "deliveries": [{ "delivery": { "state": "not_sent", "why": "clock_wrong" }, "count": 3 }],
+    })));
+    assert!(warned(&device).is_some_and(|(status, ..)| status == Status::Need));
+    read(&mut device, NOW, Some(1_000));
+    assert!(warned(&device).is_some_and(|(status, what, then)| {
+        status == Status::Quiet && what.contains("was wrong") && then.contains("aren’t scrobbled")
+    }));
+    device.probe = None;
+    assert!(warned(&device).is_some_and(|(status, ..)| status == Status::Quiet));
+    device.plays = None;
+    assert_eq!(warned(&device), None);
+}
+
+#[gpui::test]
+fn the_clock_a_play_log_is_written_in_is_set_among_its_history_s_settings(cx: &mut TestAppContext) {
+    let mut logs = player(1, "Player");
+    logs.settings.log_clock = Some(SyncDeviceLogClock::Local);
+    // One whose server says nothing of its log's clock has no such setting.
+    let fake = Fake::with(vec![logs, player(2, "Silent")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.click("tile-History");
+    assert!(open.drawn("play-settings") && open.drawn("device-log-clock"));
+    assert_eq!(words::log_clock(SyncDeviceLogClock::Local), "Local time");
+    assert_eq!(words::log_clock(SyncDeviceLogClock::Utc), "UTC");
+
+    // A choice shows at once, and is sent alone.
+    open.fake.hold("devices.set", true);
+    open.devices.update(open.cx, |devices, cx| {
+        devices.set(
+            cx,
+            |settings| settings.log_clock = Some(SyncDeviceLogClock::Utc),
+            |params| params.log_clock = Some(SyncDeviceLogClock::Utc),
+        );
+    });
+    open.until(|fake| !fake.asked("devices.set").is_empty());
+    let shown = |open: &Open| open.look(|devices| devices.settings()?.log_clock);
+    assert_eq!(shown(&open), Some(SyncDeviceLogClock::Utc));
+    let sent = open.fake.last("devices.set");
+    assert_eq!(sent["logClock"], json!("utc"));
+    assert!(sent["readPlays"].is_null() && sent["scrobblePlays"].is_null());
+    open.fake.change(1, |device| {
+        device.settings.log_clock = Some(SyncDeviceLogClock::Utc)
+    });
+    open.fake.hold("devices.set", false);
+    open.settle();
+    assert_eq!(shown(&open), Some(SyncDeviceLogClock::Utc));
+
+    open.choose(2);
+    open.settle();
+    open.click("tile-History");
+    assert!(open.drawn("play-settings") && !open.drawn("device-log-clock"));
+}
+
+#[test]
+fn a_group_of_a_run_says_one_steady_thing_whatever_its_tracks_are_at() {
+    use SyncDeviceActionState as At;
+    let said = super::changes::group_words;
+    assert_eq!(said(At::Waiting), None);
+    // Only that it is being synced, and no share of its bytes: a run's rows
+    // leave out what is done, so the share would fall back as each track
+    // ends.
+    for at in [At::Preparing, At::Copying, At::Verifying] {
+        assert_eq!(said(at), Some("Syncing"), "{at:?}");
+    }
+    assert_eq!(said(At::Done), Some("Done"));
+    assert_eq!(said(At::Failed), Some("Failed"));
+    assert_eq!(said(At::InDoubt), Some("Checked next time"));
+}
+
+#[test]
+fn a_file_that_changed_on_the_device_is_not_said_by_its_signature() {
+    let said = |code: &str, detail: &str| {
+        let error = read!(json!({ "code": code, "detail": detail }));
+        super::changes::error_detail(&error).map(str::to_owned)
+    };
+    assert_eq!(said("changed_on_device", "31000000:0f9a3c"), None);
+    assert_eq!(
+        said("write_failed", " the card refused it ").as_deref(),
+        Some("the card refused it")
+    );
+    assert_eq!(said("write_failed", "write_failed"), None);
+    assert_eq!(said("write_failed", ""), None);
+}
+
+#[gpui::test]
+fn the_tiles_are_tabs_and_changes_says_what_waits_whichever_is_shown(cx: &mut TestAppContext) {
+    let mut device = player(1, "Player");
+    device.sources = vec![ritornel_contract::SyncDeviceSource {
+        spec: spec(11, SyncDeviceRole::Rule, None),
+        amount: SyncDeviceAmount::default(),
+        cut: SyncDeviceAmount::default(),
+    }];
+    let fake = Fake::with(vec![device.clone()]);
+    fake.there().rows = vec![track(1, SyncDeviceActionKind::Add)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // The tile shown has the bar along its foot, and Changes its dot and how
+    // long the copy would take.
+    assert_eq!(open.view(), Some(View::Changes));
+    assert!(open.drawn("tile-Changes-on") && !open.drawn("tile-Rules-on"));
+    assert!(open.drawn("tile-Changes-waits") && open.drawn("changes-time"));
+    for other in [
+        "tile-Rules-waits",
+        "tile-History-waits",
+        "tile-On device-waits",
+    ] {
+        assert!(!open.drawn(other), "{other}");
+    }
+    // In their order, from the left.
+    let lefts = [
+        "tile-Changes",
+        "tile-Rules",
+        "tile-History",
+        "tile-On device",
+    ]
+    .map(|tile| open.cx.debug_bounds(tile).map(|bounds| bounds.left()));
+    assert!(lefts.iter().all(Option::is_some));
+    assert!(lefts.windows(2).all(|pair| pair[0] < pair[1]), "{lefts:?}");
+
+    // On Rules the dot is still there, and Together has the way to them.
+    open.click("tile-Rules");
+    assert!(open.drawn("tile-Rules-on") && !open.drawn("tile-Changes-on"));
+    assert!(open.drawn("tile-Changes-waits") && open.drawn("wanted"));
+    open.click("review-changes");
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // While a sync runs it is being done, and waits on no one.
+    open.click("tile-Rules");
+    let mut syncing = device.clone();
+    syncing.run = Some(running(4, true));
+    syncing.device.activity = SyncDeviceActivity::Syncing;
+    open.fake.change(1, |there| *there = syncing);
+    open.heard(1, &[SyncDeviceChange::State], Some(running(4, true)));
+    open.settle();
+    assert_eq!(open.view(), Some(View::Rules));
+    assert!(open.drawn("wanted"));
+    assert!(!open.drawn("review-changes") && !open.drawn("tile-Changes-waits"));
+    open.click("tile-Changes");
+    assert!(!open.drawn("changes-time"));
+
+    // With nothing to do there is neither.
+    let mut done = up_to_date(1, "Player");
+    done.sources = device.sources;
+    done.device.device_revision = 3;
+    open.fake.change(1, |there| *there = done);
+    open.heard_at(1, 3, None);
+    open.settle();
+    open.click("tile-Rules");
+    assert!(open.drawn("wanted"));
+    assert!(!open.drawn("review-changes") && !open.drawn("tile-Changes-waits"));
+}
+
+#[gpui::test]
+fn rows_grouped_by_artist_are_led_by_a_round_portrait(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().rows = vec![track(1, SyncDeviceActionKind::Add)];
+    fake.there().music = vec![on_it(1)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert!(open.drawn("thumb") && !open.drawn("portrait"));
+    open.act(|devices, cx| devices.group(SyncDeviceGroupBy::Artist, cx));
+    assert!(open.drawn("portrait") && !open.drawn("thumb"));
+    // A round one is as wide as a cover, so the rows line up.
+    let side = open.cx.debug_bounds("portrait").map(|bounds| bounds.size);
+    assert_eq!(side, Some(size(px(30.), px(30.))));
+    open.act(|devices, cx| devices.group(SyncDeviceGroupBy::Source, cx));
+    assert!(open.drawn("thumb") && !open.drawn("portrait"));
+
+    // The music on it is led the same way.
+    open.click("tile-On device");
+    assert!(open.drawn("thumb") && !open.drawn("portrait"));
+    open.act(|devices, cx| devices.group_music(SyncDeviceGroupBy::Artist, cx));
+    assert!(open.drawn("portrait") && !open.drawn("thumb"));
+}
+
+#[gpui::test]
+fn a_drawing_is_chosen_from_a_card_of_them_all(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert!(!open.drawn("icon-card"));
+    let page = open.page.clone();
+    let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
+    assert!(choose(&mut open, entries, "Icon…"), "Icon… is offered");
+    assert!(open.drawn("icon-card") && open.drawn("icon-name"));
+    // Every drawing is there, each under what it is a drawing of.
+    let groups = super::drawings::groups();
+    assert_eq!(groups.len(), 4);
+    let mut count = 0;
+    for (key, _) in groups.iter().flat_map(|(_, group)| group) {
+        let cell: &'static str = Box::leak(format!("icon-{key}").into_boxed_str());
+        assert!(open.drawn(cell), "{cell}");
+        count += 1;
+    }
+    assert!(count >= 20, "{count}");
+
+    // Choosing one sends it and puts the card away.
+    open.click("icon-player.ipod_mini.blue");
+    assert_eq!(
+        open.fake.last("devices.set")["iconKey"],
+        json!("player.ipod_mini.blue")
+    );
+    assert!(!open.drawn("icon-card"));
+    // So does a click anywhere else, with nothing chosen.
+    let sent = open.fake.asked("devices.set").len();
+    let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
+    assert!(choose(&mut open, entries, "Icon…"));
+    assert!(open.drawn("icon-card"));
+    open.click("device-name");
+    assert!(!open.drawn("icon-card"));
+    assert_eq!(open.fake.asked("devices.set").len(), sent);
+}
+
+#[gpui::test]
+fn a_menu_of_formats_that_was_left_is_let_go_and_read_for_no_more(cx: &mut TestAppContext) {
+    for hides in [false, true] {
+        let fake = Fake::with(vec![player(1, "Player")]);
+        fake.there().formats = vec![offer(V0, true)];
+        let net = hub(&fake);
+        let mut open = open(fake, net, cx);
+        open.act(|devices, cx| devices.show(View::Rules, cx));
+        assert_eq!(open.fake.asked("devices.formats").len(), 1);
+        let moves = |open: &mut Open| {
+            open.fake.change(1, |device| {
+                if let Some(plan) = &mut device.plan {
+                    plan.plan_revision += 1;
+                }
+            });
+            open.heard(1, &[SyncDeviceChange::Plan], None);
+        };
+        // The plan moves, and its menu is asked for while its formats are
+        // read.
+        open.fake.hold("devices.formats", true);
+        moves(&mut open);
+        open.until(|fake| fake.asked("devices.formats").len() == 2);
+        let opened = Rc::new(std::cell::Cell::new(0));
+        let count = Rc::clone(&opened);
+        let waits = |open: &Open| {
+            open.look(|devices| {
+                devices
+                    .open
+                    .as_ref()
+                    .is_some_and(super::model::Open::formats_awaited)
+            })
+        };
+        open.devices.update(open.cx, |devices, cx| {
+            devices.with_formats(cx, move |_, _| count.set(count.get() + 1));
+        });
+        assert!(waits(&open), "hides {hides}");
+        // Rules is left, or the page put behind another, and the plan moves
+        // again under the read: the menu is let go, and what was read for it
+        // is not read again.
+        open.devices.update(open.cx, |devices, cx| {
+            if hides {
+                devices.watch(false, cx);
+            } else {
+                devices.show(View::Changes, cx);
+            }
+        });
+        assert!(!waits(&open), "hides {hides}");
+        moves(&mut open);
+        open.fake.hold("devices.formats", false);
+        open.settle();
+        assert_eq!(opened.get(), 0, "hides {hides}");
+        assert_eq!(open.fake.asked("devices.formats").len(), 2, "hides {hides}");
+        // Back on Rules the plan's own are read ahead as ever, and no menu
+        // opens by itself.
+        open.act(|devices, cx| {
+            if hides {
+                devices.watch(true, cx);
+            } else {
+                devices.show(View::Rules, cx);
+            }
+        });
+        assert_eq!(open.fake.asked("devices.formats").len(), 3, "hides {hides}");
+        assert_eq!(opened.get(), 0, "hides {hides}");
+    }
+}
+
+#[gpui::test]
+fn a_menu_of_formats_is_let_go_when_a_sync_moves_off_rules(cx: &mut TestAppContext) {
+    for stale in [false, true] {
+        let fake = Fake::with(vec![player(1, "Player")]);
+        fake.there().formats = vec![offer(V0, true)];
+        let net = hub(&fake);
+        let mut open = open(fake, net, cx);
+        open.act(|devices, cx| devices.show(View::Rules, cx));
+        assert_eq!(open.fake.asked("devices.formats").len(), 1);
+        // Hold formats on a plan move, register a waiting menu, then start a
+        // sync (both Ok and PlanStale paths move off Rules directly).
+        open.fake.hold("devices.formats", true);
+        open.fake.change(1, |device| {
+            if let Some(plan) = &mut device.plan {
+                plan.plan_revision += 1;
+            }
+        });
+        open.heard(1, &[SyncDeviceChange::Plan], None);
+        open.until(|fake| fake.asked("devices.formats").len() == 2);
+        if stale {
+            open.fake
+                .refuse("devices.sync", Some(refusal(ErrorCode::PlanStale, "")));
+        }
+        open.fake.hold("devices.sync", true);
+        let opened = Rc::new(std::cell::Cell::new(0));
+        let count = Rc::clone(&opened);
+        open.devices.update(open.cx, |devices, cx| {
+            devices.with_formats(cx, move |_, _| count.set(count.get() + 1));
+        });
+        open.devices.update(open.cx, |devices, cx| {
+            devices.sync(false, cx);
+        });
+        // Starting sync drops the waiting callback immediately.
+        assert!(!open.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .is_some_and(super::model::Open::formats_awaited)
+        }));
+        // Even if a waiting menu is registered while devices.sync is in flight,
+        // the sync reply that moves off Rules drops it before returning to Rules.
+        open.until(|fake| fake.asked("devices.sync").len() == 1);
+        let count2 = Rc::clone(&opened);
+        open.devices.update(open.cx, |devices, cx| {
+            devices.with_formats(cx, move |_, _| count2.set(count2.get() + 1));
+        });
+        open.fake.hold("devices.sync", false);
+        while open.look(|devices| devices.doing().is_some()) {
+            open.cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert!(!open.look(|devices| {
+            devices
+                .open
+                .as_ref()
+                .is_some_and(super::model::Open::formats_awaited)
+        }));
+        open.fake.hold("devices.formats", false);
+        open.settle();
+        assert_eq!(opened.get(), 0, "stale {stale}");
+    }
+}
+
+#[gpui::test]
+fn formats_are_read_ahead_as_the_page_comes_back_to_rules_with_nothing_missed(
+    cx: &mut TestAppContext,
+) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().formats = vec![offer(V0, true)];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    // Rules is what it shows as the page goes behind another, with its
+    // formats not read yet: nothing is asked while no one looks.
+    open.act(|devices, cx| {
+        devices.watch(false, cx);
+        devices.show(View::Rules, cx);
+    });
+    assert!(open.fake.asked("devices.formats").is_empty());
+    // Nothing was heard meanwhile, so nothing else is read as it comes
+    // back, and the menu still has its formats before it is asked for.
+    let read = open.fake.asked("devices.get").len();
+    open.act(|devices, cx| devices.watch(true, cx));
+    assert_eq!(open.fake.asked("devices.formats").len(), 1);
+    assert_eq!(open.fake.asked("devices.get").len(), read);
+    // Coming back again asks for nothing more.
+    open.act(|devices, cx| devices.watch(false, cx));
+    open.act(|devices, cx| devices.watch(true, cx));
+    assert_eq!(open.fake.asked("devices.formats").len(), 1);
+}
+
+#[gpui::test]
+fn a_menu_opened_on_one_device_changes_no_other(cx: &mut TestAppContext) {
+    let logs = |n: u8, name: &str| {
+        let mut device = player(n, name);
+        device.settings.log_clock = Some(SyncDeviceLogClock::Local);
+        device
+    };
+    let fake = Fake::with(vec![logs(1, "First"), logs(2, "Second")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.chosen(), Some(id(1)));
+    // Its menu is open as another device becomes the one chosen: a choice
+    // made in it then is not the other's.
+    open.choose(2);
+    open.settle();
+    let choose = |open: &mut Open, of: u8| {
+        open.act(|devices, cx| {
+            devices.set_on(
+                id(of),
+                cx,
+                |settings| settings.log_clock = Some(SyncDeviceLogClock::Utc),
+                |params| params.log_clock = Some(SyncDeviceLogClock::Utc),
+            );
+        });
+    };
+    choose(&mut open, 1);
+    assert!(open.fake.asked("devices.set").is_empty());
+    assert_eq!(
+        open.look(|devices| devices.settings()?.log_clock),
+        Some(SyncDeviceLogClock::Local)
+    );
+    // One made in the menu of the device chosen is sent, to it.
+    choose(&mut open, 2);
+    let sent = open.fake.asked("devices.set");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["deviceId"], json!(id(2)));
+    assert_eq!(sent[0]["logClock"], json!("utc"));
+}
+
+#[gpui::test]
+fn the_card_of_drawings_takes_the_keys_while_it_is_open(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let page = open.page.clone();
+    let press = |open: &mut Open, source: &'static str| {
+        let Ok(key) = gpui::Keystroke::parse(source) else {
+            unreachable!("not a key: {source}");
+        };
+        let took = page.update(open.cx, |page, cx| page.key(&key, cx));
+        open.settle();
+        took
+    };
+    let show = |open: &mut Open| {
+        let entries = page.update(open.cx, |page, cx| page.device_entries(cx));
+        assert!(choose(open, entries, "Icon…"), "Icon… is offered");
+        assert!(open.drawn("icon-card") && !open.drawn("icon-marked"));
+    };
+    // With no card open every key is the window's.
+    for key in ["space", "escape", "enter", "right"] {
+        assert!(!press(&mut open, key), "{key}");
+    }
+
+    // The arrows go from the drawing it has, and the one they are on is
+    // ringed. A key held with another, and any other key, is the window's.
+    show(&mut open);
+    assert!(press(&mut open, "right") && open.drawn("icon-marked"));
+    assert!(press(&mut open, "down"));
+    assert!(!press(&mut open, "cmd-right") && !press(&mut open, "a"));
+    assert!(open.fake.asked("devices.set").is_empty());
+    // Space chooses it rather than playing, and puts the card away.
+    assert!(press(&mut open, "space"));
+    assert_eq!(
+        open.fake.last("devices.set")["iconKey"],
+        json!("player.other")
+    );
+    assert!(!open.drawn("icon-card"));
+
+    // Esc puts it away with nothing chosen, before it is anything else's,
+    // and so does Return before the keys have moved.
+    let sent = open.fake.asked("devices.set").len();
+    for key in ["escape", "enter"] {
+        show(&mut open);
+        assert!(press(&mut open, key), "{key}");
+        assert!(!open.drawn("icon-card"), "{key}");
+    }
+    // Moved and then put away, nothing is chosen either.
+    show(&mut open);
+    assert!(press(&mut open, "right"));
+    assert!(press(&mut open, "escape"));
+    assert_eq!(open.fake.asked("devices.set").len(), sent);
 }

@@ -1,8 +1,10 @@
-//! The four tiles of a device's page: Changes, On device, Rules and History,
-//! always in that order and each always about the same thing. A tile says
-//! how its part stands in a figure and a few words, and opens it. Every
-//! figure has one home: how much there is to do is Changes', what is there
-//! On device's, what is wanted Rules', and bytes and room the bar's.
+//! The four tiles of a device's page: Changes, Rules, History and On device,
+//! always in that order and each always about the same thing. They are the
+//! page's tabs: a tile says how its part stands in a figure and a few words,
+//! and opens it. What is done to a device comes first, then what decides
+//! it, then what came of it. Every figure has one home: how much there is to
+//! do is Changes', what is wanted Rules', what is there On device's, and
+//! bytes and room the bar's.
 
 use ritornel_contract::{
     SyncDeviceDetail, SyncDeviceOutcome, SyncDeviceRole, SyncDeviceSettings, SyncDeviceSourceSpec,
@@ -30,6 +32,9 @@ pub(super) struct Tile {
     pub(super) status: Option<Status>,
     /// Whether the figure is as the device was when last seen.
     pub(super) stale: bool,
+    /// Whether its part has something waiting to be done, said by a dot
+    /// beside its label whichever part is shown.
+    pub(super) waits: bool,
 }
 
 impl Tile {
@@ -46,6 +51,7 @@ impl Tile {
             sub: sub.into(),
             status: None,
             stale: false,
+            waits: false,
         }
     }
 
@@ -71,15 +77,15 @@ pub(super) fn of(
             stale,
             ..changes(open, detail)
         },
-        Tile {
-            stale,
-            ..on_device(detail)
-        },
         rules(detail, sources),
     ];
     if detail.capabilities.plays {
         tiles.push(history(detail, settings, clock));
     }
+    tiles.push(Tile {
+        stale,
+        ..on_device(detail)
+    });
     tiles
 }
 
@@ -101,7 +107,7 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
                 ..tile(value, format!("{} failed", thousands(run.actions_failed)))
             };
         }
-        let sub = match run.eta_ms.filter(|_| copying) {
+        let sub = match run.eta_ms.filter(|eta| copying && *eta > 0) {
             Some(eta) => format!("{of} · {} left", span(eta)),
             None => of,
         };
@@ -128,31 +134,46 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         .filter(|last| last.outcome != SyncDeviceOutcome::Complete)
         .map(|last| last.actions_failed)
         .filter(|failed| *failed > 0);
-    let after_failure = |made: Tile| match failed {
-        Some(failed) => Tile {
-            sub: format!("{} failed last time", thousands(failed)),
-            status: Some(Status::Fail),
-            ..made
-        },
+    // Said in place of what the tile would say, and before how long the
+    // next would take, which is still worth knowing.
+    let after_failure = |made: Tile, then: Option<&str>| match failed {
+        Some(failed) => {
+            let failed = format!("{} failed last time", thousands(failed));
+            Tile {
+                sub: match then {
+                    Some(then) => format!("{failed} · {then}"),
+                    None => failed,
+                },
+                status: Some(Status::Fail),
+                ..made
+            }
+        }
         None => made,
     };
+    // Something to copy or remove, or a file that needs a choice or cannot
+    // be sent, waits on the person.
+    let waiting = |made: Tile| Tile {
+        waits: true,
+        ..made
+    };
     if figures.to_copy_bytes > 0 {
-        let to_copy = if figures.exact {
-            "to copy"
-        } else {
-            "to copy, about"
+        // How long it would take is known of a device that is away too.
+        let time = words::copy_time(&figures);
+        let sub = match (&time, figures.exact) {
+            (Some(time), _) => format!("to copy · {time}"),
+            (None, true) => "to copy".to_owned(),
+            (None, false) => "to copy, about".to_owned(),
         };
-        let sub = if detail.device.connection.attached {
-            format!("{to_copy} · {}", span(figures.estimated_ms))
-        } else {
-            to_copy.to_owned()
-        };
-        return after_failure(tile(size(figures.to_copy_bytes), sub));
+        let made = tile(size(figures.to_copy_bytes), sub);
+        return waiting(after_failure(made, time.as_deref()));
     }
     if counts.remove.tracks > 0 {
-        return after_failure(tile(
-            size(counts.remove.bytes),
-            format!("to remove · {}", plural(counts.remove.tracks, "track")),
+        return waiting(after_failure(
+            tile(
+                size(counts.remove.bytes),
+                format!("to remove · {}", plural(counts.remove.tracks, "track")),
+            ),
+            None,
         ));
     }
     if counts.conflict.tracks > 0 {
@@ -161,13 +182,13 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         } else {
             "need a choice"
         };
-        return tile(plural(counts.conflict.tracks, "file"), sub.to_owned());
+        return waiting(tile(plural(counts.conflict.tracks, "file"), sub.to_owned()));
     }
     if counts.blocked.tracks > 0 {
-        return tile(
+        return waiting(tile(
             plural(counts.blocked.tracks, "track"),
             "can’t be sent".to_owned(),
-        );
+        ));
     }
     if changes::all(counts) > 0 {
         // Only what was left for another day.

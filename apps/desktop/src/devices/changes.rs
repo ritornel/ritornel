@@ -8,9 +8,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use ritornel_contract::{
-    Id, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceChoice, SyncDeviceConflict,
-    SyncDeviceConflictSide, SyncDeviceCounts, SyncDeviceDetail, SyncDeviceGroupBy,
-    SyncDeviceGroupRow, SyncDeviceMode, SyncDeviceRow, SyncDeviceTrackRow,
+    Id, SyncDeviceActionError, SyncDeviceActionKind, SyncDeviceActionState, SyncDeviceChoice,
+    SyncDeviceConflict, SyncDeviceConflictSide, SyncDeviceCounts, SyncDeviceDetail,
+    SyncDeviceGroupBy, SyncDeviceGroupRow, SyncDeviceMode, SyncDeviceRow, SyncDeviceTrackRow,
 };
 
 use super::model::{Devices, Open, Rows, Shown, Whose};
@@ -242,9 +242,27 @@ impl DevicesPage {
                 })
                 .child(div().text_color(theme::dim()).child(words::size(bytes)))
         });
+        // How long the copy would take, beside what the tile says of it.
+        let time = detail
+            .plan
+            .as_ref()
+            .filter(|_| !running)
+            .map(|plan| {
+                if open.skips_retags() {
+                    plan.figures_skipping_retags
+                } else {
+                    plan.figures
+                }
+            })
+            .and_then(|figures| words::copy_time(&figures))
+            .map(|time| {
+                label(crate::settings::words::capital(&format!("{time} to copy")))
+                    .debug_selector(|| "changes-time".into())
+                    .mr(px(8.))
+            });
         let rows = open.rows.as_ref();
         let none = rows.is_none_or(|rows| rows.rows.is_empty());
-        if !none || chips.is_some() || skip.is_some() {
+        if !none || chips.is_some() || skip.is_some() || time.is_some() {
             // One kind of change is counted, with nothing to choose between.
             let count = chips.is_none().then(|| {
                 let left = if running { " left" } else { "" };
@@ -257,6 +275,7 @@ impl DevicesPage {
                     .children(chips)
                     .children(count)
                     .child(div().flex_1())
+                    .children(time)
                     .children(skip)
                     .children(groups.filter(|_| !none)),
             );
@@ -413,13 +432,14 @@ impl DevicesPage {
         let id = group.group_id.clone();
         let removes = group.kind == Some(SyncDeviceActionKind::Remove);
         let row = Row::new(title)
-            .lead(self.thumbs.cover(group.art_id))
+            .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
             .pill(pill, tone)
             .size(bytes(group.bytes, removes))
             .chevron(expanded);
         let why = group.reason.and_then(words::reason).unwrap_or_default();
-        let row = match state(run, group.state, group.bytes_done, group.bytes) {
+        let state = run.then(|| group_state(group.state)).flatten();
+        let row = match state {
             Some(state) => row.about_with(state),
             None => row.about(why),
         };
@@ -473,7 +493,6 @@ impl DevicesPage {
         // Why it was not done, in full, under it.
         if let Some(error) = &track.error {
             let why = words::error(&error.code);
-            let detail = error.detail.trim();
             let status = words::action_status(track.state);
             whole = whole.child(
                 rows::under()
@@ -488,13 +507,11 @@ impl DevicesPage {
                             .when(status != Status::Fail, |why| why.text_color(theme::dim()))
                             .child(why),
                     )
-                    .when(!detail.is_empty() && detail != error.code, |lines| {
-                        lines.child(
-                            div()
-                                .text_color(theme::dim())
-                                .child(crate::settings::words::unbroken_paths(detail)),
-                        )
-                    }),
+                    .children(error_detail(error).map(|detail| {
+                        div()
+                            .text_color(theme::dim())
+                            .child(crate::settings::words::unbroken_paths(detail))
+                    })),
             );
         }
         if let Some(conflict) = &track.conflict {
@@ -508,6 +525,15 @@ impl DevicesPage {
         }
         whole.into_any_element()
     }
+}
+
+/// What the server said of why an action was not done, where that says more
+/// than its word does. Of a file that changed on the device it is the file's
+/// signature, which says nothing to a person.
+pub(super) fn error_detail(error: &SyncDeviceActionError) -> Option<&str> {
+    let detail = error.detail.trim();
+    let said = !detail.is_empty() && detail != error.code && error.code != "changed_on_device";
+    said.then_some(detail)
 }
 
 /// What rows can be grouped by, in their menu's order.
@@ -568,7 +594,33 @@ fn state(run: bool, state: SyncDeviceActionState, done: u64, total: u64) -> Opti
         }
         state => words::action_state(state).to_owned(),
     };
-    Some(said(words::action_status(state).into(), words).debug_selector(|| "row-state".into()))
+    Some(stated(state, words))
+}
+
+/// Where a run's group is. Its tracks are each prepared, copied and checked
+/// in turn, so a group says only that it is being synced: one word that
+/// stays, whatever its tracks do. It says no share of its bytes, since a
+/// run's rows leave out what is done, and a group's bytes are then only
+/// those of the tracks still to come: the share would fall back with every
+/// track that ends.
+fn group_state(state: SyncDeviceActionState) -> Option<Div> {
+    let words = group_words(state)?;
+    Some(stated(state, words.to_owned()))
+}
+
+/// The same, in words.
+pub(super) fn group_words(state: SyncDeviceActionState) -> Option<&'static str> {
+    use SyncDeviceActionState::{Copying, Preparing, Verifying, Waiting};
+    match state {
+        Waiting => None,
+        Preparing | Copying | Verifying => Some("Syncing"),
+        state => Some(words::action_state(state)),
+    }
+}
+
+/// A row's state, after its mark.
+fn stated(state: SyncDeviceActionState, words: String) -> Div {
+    said(words::action_status(state).into(), words).debug_selector(|| "row-state".into())
 }
 
 /// The source a group of rows is of. Its ID ends in the source's.

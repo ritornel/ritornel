@@ -28,6 +28,10 @@
 //!   `settings zone`: open the form for a zone; `settings choose <n>`: choose the
 //!   nth zone of the list; `settings focus`: make it the key window, as a
 //!   click on it would; `settings close`: as ⌘W does
+//! - `devices choose <name>`: open that device's page, as its tab in the column does;
+//!   `devices show changes|rules|history|music`: that part of it, as its tile does;
+//!   `devices by album|artist|track|rule`: group the list shown so, as its pop-up does;
+//!   `devices icons`: open the card of drawings, or close it, as Icon… in its dots does
 //! - `lean`: open Lean back, or close it, as the player bar's button does
 //! - `connection`: hold the pointer on the title bar's connection, as hovering it does; `connection leave` lets go
 //! - `upnext`: open or close Up next's card, as ⌥⌘U does; `upnext open` or `upnext close`
@@ -415,6 +419,17 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                             } else if let Some(artist) = artist {
                                 artist.update(cx, |artist, cx| artist.up(cx));
                             }
+                        }
+                    });
+                }
+                "devices" => {
+                    let words: Vec<&str> = rest.split_whitespace().collect();
+                    let _ = window.update(cx, |root, _, cx| {
+                        let Ok(shell) = root.downcast::<Shell>() else {
+                            return;
+                        };
+                        if let Some(devices) = shell.read(cx).devices_page() {
+                            devices.update(cx, |devices, cx| devices.scripted(&words, cx));
                         }
                     });
                 }

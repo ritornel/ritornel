@@ -472,6 +472,14 @@ impl Shell {
         self.album().map(|(album, _)| album.clone())
     }
 
+    /// The devices page open, if it is.
+    pub(crate) fn devices_page(&self) -> Option<Entity<DevicesPage>> {
+        match self.pages.current() {
+            Page::Devices(devices) => Some(devices.clone()),
+            _ => None,
+        }
+    }
+
     /// The artist page open, if one is.
     pub(crate) fn artist_page(&self) -> Option<Entity<Artist>> {
         match self.pages.current() {
@@ -2081,6 +2089,15 @@ impl Render for Shell {
                             cx.stop_propagation();
                             return;
                         }
+                    }
+                    // The keys of a device's card of drawings while it is
+                    // open, before Space plays and Esc puts Up next away.
+                    if shell.lean.is_none()
+                        && let Page::Devices(devices) = shell.pages.current()
+                        && devices.update(cx, |devices, cx| devices.key(&event.keystroke, cx))
+                    {
+                        cx.stop_propagation();
+                        return;
                     }
                     if shell.lean.is_none()
                         && matches!(shell.pages.current(), Page::Library)

@@ -18,7 +18,7 @@ use ritornel_contract::{
     SyncDeviceRole, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
-use super::model::{Devices, Open};
+use super::model::{Devices, Open, View};
 use super::rows::{self, Row};
 use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, words};
 use crate::button::{Button, Role, icon_button};
@@ -374,7 +374,19 @@ impl DevicesPage {
             );
         }
         if let Some(plan) = detail.plan.as_ref().filter(|_| !sources.is_empty()) {
-            view = view.child(wanted(plan));
+            // What the rules now come to is listed on Changes, one click
+            // from here. While a sync runs it is the run's to say.
+            let changes = super::changes::all(&plan.counts);
+            let review = (changes > 0 && open.running().is_none()).then(|| {
+                Button::new(
+                    "review-changes",
+                    format!("Review {} →", plural(changes, "change")),
+                    Role::Quiet,
+                )
+                .compact()
+                .on_click(cx.listener(|page, _, _, cx| page.show(View::Changes, cx)))
+            });
+            view = view.child(wanted(plan, review));
         }
         view.child(self.form(model, open, detail, may_change, cx))
     }
@@ -1201,7 +1213,9 @@ const DOTS: f32 = 28.;
 
 /// What all the sources want together, under them: each album and track
 /// counted once, before anything is cut for room, in line with their sizes.
-fn wanted(plan: &SyncDevicePlan) -> Div {
+/// Beside it, what does not fit, and `review`, the way to what a sync would
+/// now do.
+fn wanted(plan: &SyncDevicePlan, review: Option<Button>) -> Div {
     let wanted = &plan.wanted;
     let row = Row::new("Together")
         .sub(Some(format!(
@@ -1211,19 +1225,29 @@ fn wanted(plan: &SyncDevicePlan) -> Div {
         )))
         .size(words::size(wanted.bytes))
         .end_width(DOTS);
-    let row = if plan.fits {
-        row
-    } else {
+    let cut = (!plan.fits).then(|| {
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(theme::need_text())
+            .child(format!(
+                "{} don’t fit, {}",
+                plural(plan.cut.albums, "album"),
+                words::size(plan.cut.bytes)
+            ))
+    });
+    let row = if cut.is_some() || review.is_some() {
         row.about_with(
             div()
-                .truncate()
-                .text_color(theme::need_text())
-                .child(format!(
-                    "{} don’t fit, {}",
-                    plural(plan.cut.albums, "album"),
-                    words::size(plan.cut.bytes)
-                )),
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .children(cut)
+                .children(review.map(|review| div().flex_none().child(review))),
         )
+    } else {
+        row
     };
     div()
         .debug_selector(|| "wanted".into())

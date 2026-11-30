@@ -9,11 +9,12 @@ use ritornel_contract::{
     Filter, Format, ListKind, Predicate, Query, RecordType, SortKey, SyncDevice,
     SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActivity,
     SyncDeviceAmount, SyncDeviceAttentionLevel, SyncDeviceDelivery, SyncDeviceDetail,
-    SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceKind,
-    SyncDeviceLossless, SyncDeviceMode, SyncDeviceNotSent, SyncDeviceOnConnect,
-    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange, SyncDeviceProblemReason,
-    SyncDevicePurpose, SyncDeviceRun, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSpeed,
-    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceFigures, SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow,
+    SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLossless, SyncDeviceMode, SyncDeviceNotSent,
+    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRun, SyncDeviceSetup,
+    SyncDeviceSourceSpec, SyncDeviceSpeed, SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit,
+    SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
@@ -468,7 +469,7 @@ pub(crate) fn note(word: &str) -> Option<&'static str> {
         // Said as a notice, in red.
         "logging_off" => None,
         "database_manual" => Some(
-            "New music won’t show in Rockbox’s database until it’s updated. On the player, open Settings, General Settings, Database, and update it.",
+            "New music won’t show in Rockbox’s database until it’s updated. On the player, open Settings, General Settings, Database, and update it, or turn on Auto Update there to have it done by itself. Auto Update needs Directory Cache turned on too.",
         ),
         "sidecars_present" => Some(
             "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those Ritornel didn’t cause are left alone.",
@@ -605,24 +606,43 @@ pub(crate) fn step_words(step: Option<SyncDeviceStepName>, stopping: bool) -> &'
     }
 }
 
-/// How far a run's copy has come: its actions, its bytes, and how fast it
-/// goes and how long is left once those are known.
+/// How far a run's copy has come: its changes and its bytes, each as done of
+/// all, and how fast it goes and how long is left once those are known. A
+/// part with nothing to say is left out, so that none is ever a zero.
 pub(crate) fn progress(run: &SyncDeviceRun) -> String {
-    let mut parts = vec![
-        format!(
+    let mut parts = vec![format!(
+        "{} of {}",
+        thousands(run.actions_done),
+        plural(run.actions_total, "change")
+    )];
+    // A run that only removes has no bytes to count.
+    if run.bytes_total > 0 {
+        parts.push(format!(
             "{} of {}",
-            thousands(run.actions_done),
-            thousands(run.actions_total)
-        ),
-        format!("{} of {}", size(run.bytes_done), size(run.bytes_total)),
-    ];
-    if let Some(rate) = run.rate_bytes_per_sec {
+            size(run.bytes_done.min(run.bytes_total)),
+            size(run.bytes_total)
+        ));
+    }
+    if let Some(rate) = run.rate_bytes_per_sec.filter(|rate| *rate > 0) {
         parts.push(format!("{}/s", size(rate)));
     }
-    if let Some(eta) = run.eta_ms {
+    if let Some(eta) = run.eta_ms.filter(|eta| *eta > 0) {
         parts.push(format!("{} left", span(eta)));
     }
     parts.join(" · ")
+}
+
+/// How long a plan's copy would take, where there is one and that is known:
+/// "4 min", or "about 4 min" of figures that are estimated.
+pub(crate) fn copy_time(figures: &SyncDeviceFigures) -> Option<String> {
+    (figures.to_copy_bytes > 0 && figures.estimated_ms > 0).then(|| {
+        let time = span(figures.estimated_ms);
+        if figures.exact {
+            time
+        } else {
+            format!("about {time}")
+        }
+    })
 }
 
 // ------------------------------------------------------------- the settings
@@ -639,6 +659,14 @@ pub(crate) fn on_library_change(choice: SyncDeviceOnLibraryChange) -> &'static s
     match choice {
         SyncDeviceOnLibraryChange::Nothing => "Do nothing",
         SyncDeviceOnLibraryChange::Sync => "Sync",
+    }
+}
+
+/// The clock a player writes its play log in, as its menu has it.
+pub(crate) fn log_clock(clock: SyncDeviceLogClock) -> &'static str {
+    match clock {
+        SyncDeviceLogClock::Local => "Local time",
+        SyncDeviceLogClock::Utc => "UTC",
     }
 }
 
@@ -976,7 +1004,7 @@ pub(crate) fn delivery(delivery: SyncDeviceDelivery) -> (&'static str, Status) {
             match why {
                 SyncDeviceNotSent::TooOld => "History only, too old to send",
                 SyncDeviceNotSent::Undated => "History only, no time to trust",
-                SyncDeviceNotSent::ClockUnchecked => "History only, clock not checked",
+                SyncDeviceNotSent::ClockWrong => "History only, clock was wrong",
                 SyncDeviceNotSent::ScrobblingOff => "History only, scrobbling is off",
                 SyncDeviceNotSent::Unmatched => "Not matched to your library",
             },
@@ -998,7 +1026,7 @@ pub(crate) fn delivered(delivery: SyncDeviceDelivery, count: u64) -> String {
         SyncDeviceDelivery::NotSent { why } => match why {
             SyncDeviceNotSent::TooOld => "too old to send",
             SyncDeviceNotSent::Undated => "with no time to trust",
-            SyncDeviceNotSent::ClockUnchecked => "with the clock not checked",
+            SyncDeviceNotSent::ClockWrong => "with the clock wrong",
             SyncDeviceNotSent::ScrobblingOff => "kept while scrobbling is off",
             SyncDeviceNotSent::Unmatched => "not matched to your library",
         },

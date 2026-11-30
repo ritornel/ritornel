@@ -302,7 +302,7 @@ const BREATH: Duration = Duration::from_millis(1600);
 /// A run's progress, where the bar of room is while nothing runs: the bar
 /// fills as the copy goes, and at a step with no measure of its own
 /// breathes whole. Under it, on the one line, what is being done and how
-/// far it has come.
+/// far it has come, each in its own place so that neither moves the other.
 pub(crate) fn progress(run: &SyncDeviceRun) -> Div {
     let step = words::step(run);
     let copying = step == Some(SyncDeviceStepName::Copy);
@@ -325,20 +325,22 @@ pub(crate) fn progress(run: &SyncDeviceRun) -> Div {
             })
             .into_any_element()
     };
-    // The track being written, and where it is; before and after the copy,
-    // the step.
-    let working = run.working.first().filter(|_| copying && !stopping);
-    let (state, now) = match working {
-        Some(track) => {
+    // What is being done stays put: the step, and after it, while it
+    // copies, the track being written. A track is prepared, copied and
+    // checked in a moment, so its own state is its row's to say, and between
+    // two tracks only the track's name goes.
+    let doing = words::step_words(step, stopping);
+    let track = run
+        .working
+        .first()
+        .filter(|_| copying && !stopping)
+        .map(|track| {
             let title = track.title.clone().unwrap_or_else(|| "Untitled".to_owned());
-            let now = match &track.artist {
+            match &track.artist {
                 Some(artist) => format!("{title} · {artist}"),
                 None => title,
-            };
-            (Some(words::action_state(track.state)), now)
-        }
-        None => (None, words::step_words(step, stopping).to_owned()),
-    };
+            }
+        });
     div()
         .debug_selector(|| "run-progress".into())
         .child(
@@ -354,16 +356,21 @@ pub(crate) fn progress(run: &SyncDeviceRun) -> Div {
             div()
                 .flex()
                 .gap(px(8.))
-                .children(state.map(|state| div().flex_none().child(state)))
                 .child(
                     div()
                         .debug_selector(|| "run-now".into())
+                        .flex_none()
+                        .text_color(theme::ink())
+                        .child(doing),
+                )
+                .children(track.map(|track| {
+                    div()
+                        .debug_selector(|| "run-track".into())
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_color(theme::ink())
-                        .child(now),
-                ),
+                        .child(track)
+                })),
             div()
                 .debug_selector(|| "run-figures".into())
                 .children(copying.then(|| words::progress(run))),

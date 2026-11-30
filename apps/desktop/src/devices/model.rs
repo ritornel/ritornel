@@ -1136,10 +1136,19 @@ impl Devices {
     pub(crate) fn watch(&mut self, watched: bool, cx: &mut Context<Self>) {
         let began = watched && !self.watched;
         self.watched = watched;
+        if !watched {
+            // A menu that waited is not opened over another page.
+            self.drop_formats_menu();
+        }
         if began {
             let unread = self.open.as_ref().is_some_and(|open| open.detail.is_none());
             if self.missed || unread {
                 self.read_open(cx);
+            } else {
+                // Nothing was missed, but what was read while the page was
+                // away read no formats ahead: Rules' menu has them by the
+                // time it is asked for.
+                self.read_formats_ahead(cx);
             }
             if self.list.is_none() {
                 self.read_list(cx);
@@ -1384,7 +1393,6 @@ impl Devices {
         }
         self.read_names(cx);
         self.read_shown(cx);
-        self.read_formats_ahead(cx);
     }
 
     /// Shows a part of the page, as its tile does.
@@ -1399,6 +1407,8 @@ impl Devices {
 
     /// Reads what the part shown lists and has not yet been read.
     fn read_shown(&mut self, cx: &mut Context<Self>) {
+        // Rules' menu of formats, and one that waits wherever it was asked.
+        self.read_formats_ahead(cx);
         let Some(open) = &mut self.open else {
             return;
         };
@@ -1439,6 +1449,7 @@ impl Devices {
             open.view = Some(View::Changes);
             open.shown = shown;
         });
+        self.drop_formats_menu();
     }
 
     pub(crate) fn group(&mut self, by: SyncDeviceGroupBy, cx: &mut Context<Self>) {
@@ -1954,6 +1965,7 @@ impl Devices {
         let id = open.id;
         let (adopt, skip_retags) = (words::needs_adopting(detail), open.skips_retags());
         open.plan_changed = false;
+        open.formats_then = None;
         self.doing.insert(id, Doing::Starting);
         self.send::<DevicesSync>(
             cx,
@@ -1982,6 +1994,7 @@ impl Devices {
                             open.skip_retags = None;
                             open.view = None;
                             open.auto = Some(View::Changes);
+                            open.formats_then = None;
                         }
                     }
                     // What was shown is no longer the plan. The new one is
@@ -1990,6 +2003,7 @@ impl Devices {
                         if let Some(open) = devices.opened(id) {
                             open.plan_changed = true;
                             open.view = Some(View::Changes);
+                            open.formats_then = None;
                         }
                     }
                     Err(error) => devices.say_failed(&error, cx),
@@ -2190,6 +2204,20 @@ impl Devices {
         self.queue(id, change, cx);
     }
 
+    /// The same, of `id` alone: a menu opened on one device changes no
+    /// other, should the one chosen have become another while it was open.
+    pub(crate) fn set_on(
+        &mut self,
+        id: Id,
+        cx: &mut Context<Self>,
+        shown: impl FnOnce(&mut SyncDeviceSettings),
+        change: impl FnOnce(&mut SetSyncDeviceParams),
+    ) {
+        if self.open.as_ref().is_some_and(|open| open.id == id) {
+            self.set(cx, shown, change);
+        }
+    }
+
     /// Changes what goes on the device chosen.
     pub(crate) fn set_sources(
         &mut self,
@@ -2371,20 +2399,39 @@ impl Devices {
     /// Reads what the device's sources come to in each format ahead of their
     /// menu, beside each plan and its room/settings inputs, so that the menu
     /// opens with its sizes at once. The server makes a plan for each, so it
-    /// is asked only by a session that may choose one, and once for each set
-    /// of inputs.
+    /// is asked only by a session that may choose one, once for each set of
+    /// inputs, and only where the menu is: while Rules is on screen and no
+    /// run is under way. A menu that waits for them is read for, run or
+    /// not, for as long as Rules stays on screen.
     fn read_formats_ahead(&mut self, cx: &mut Context<Self>) {
+        self.drop_formats_menu();
         let may_change = self.may_change();
         let Some(open) = &self.open else {
             return;
         };
-        if !self.formats_settled(open.id) {
+        // What is not read is not asked for either.
+        if open.detail.is_none() {
             return;
         }
-        let wanted = open.formats.as_ref().map(|formats| formats.of) != Some(open.format_key())
-            || open.formats_then.is_some();
-        if may_change && wanted {
+        if !may_change || !self.formats_settled(open.id) {
+            return;
+        }
+        let ahead = self.watched && open.view() == View::Rules && open.running().is_none();
+        let stale = open.formats.as_ref().map(|formats| formats.of) != Some(open.format_key());
+        if open.formats_then.is_some() || (ahead && stale) {
             self.read_formats(cx);
+        }
+    }
+
+    /// Lets go of a menu of formats that waits, once Rules is no longer
+    /// what is on screen: it is not opened over another part, and nothing
+    /// is read for it again.
+    fn drop_formats_menu(&mut self) {
+        let watched = self.watched;
+        if let Some(open) = &mut self.open
+            && !(watched && open.view() == View::Rules)
+        {
+            open.formats_then = None;
         }
     }
 
@@ -2450,8 +2497,10 @@ impl Devices {
                 let rerun = devices
                     .opened(id)
                     .is_some_and(|open| open.formats_reading.ends());
-                if rerun && devices.formats_settled(id) {
-                    devices.read_formats(cx);
+                // Only if they are still wanted: the person may have left
+                // Rules, or a run begun, while these were read.
+                if rerun {
+                    devices.read_formats_ahead(cx);
                 }
             })
             .ok();
@@ -2573,6 +2622,7 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
         on_library_change: None,
         read_plays: None,
         scrobble_plays: None,
+        log_clock: None,
         remind_after_days: None,
     }
 }

@@ -1,14 +1,15 @@
-//! The small covers of a device's rows, read as they are first drawn and
-//! kept while the page is, up to a bound.
+//! The small covers of a device's rows, and the portraits of its artists,
+//! read as they are first drawn and kept while the page is, up to a bound.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Context, Div, InteractiveElement, ParentElement, RenderImage, Styled, StyledImage, div, img, px,
+    Context, Div, InteractiveElement, ParentElement, Pixels, RenderImage, Styled, StyledImage, div,
+    img, px,
 };
-use ritornel_contract::Id;
+use ritornel_contract::{Id, SyncDeviceGroupBy};
 
 use super::DevicesPage;
 use crate::net::{Net, NoArt};
@@ -40,16 +41,35 @@ impl Thumbs {
 
     /// A cover, or its ground until it is read.
     pub(crate) fn cover(&mut self, art: Option<Id>) -> Div {
+        self.thumb(art, "thumb", px(4.))
+    }
+
+    /// An artist's portrait, round as on the Artists page, or its ground
+    /// until it is read.
+    pub(crate) fn portrait(&mut self, art: Option<Id>) -> Div {
+        self.thumb(art, "portrait", px(SIDE / 2.))
+    }
+
+    /// What leads a group of rows: an artist's portrait where the rows are
+    /// grouped by artist, and otherwise a cover.
+    pub(crate) fn of_group(&mut self, by: SyncDeviceGroupBy, art: Option<Id>) -> Div {
+        match by {
+            SyncDeviceGroupBy::Artist => self.portrait(art),
+            _ => self.cover(art),
+        }
+    }
+
+    fn thumb(&mut self, art: Option<Id>, name: &'static str, radius: Pixels) -> Div {
         let picture = art.and_then(|art| {
             self.drawn.insert(art);
             self.pictures.get(&art).cloned()
         });
         div()
-            .debug_selector(|| "thumb".into())
+            .debug_selector(move || name.into())
             .relative()
             .flex_none()
             .size(px(SIDE))
-            .rounded(px(4.))
+            .rounded(radius)
             .bg(theme::fill())
             .children(picture.map(|picture| {
                 img(picture)
@@ -57,7 +77,7 @@ impl Thumbs {
                     .top_0()
                     .left_0()
                     .size(px(SIDE))
-                    .rounded(px(4.))
+                    .rounded(radius)
                     .object_fit(gpui::ObjectFit::Cover)
             }))
     }

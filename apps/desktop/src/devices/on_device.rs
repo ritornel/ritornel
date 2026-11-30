@@ -172,7 +172,7 @@ impl DevicesPage {
             .and_then(|pending| words::pending(pending, group.tracks));
         let id = group.group_id.clone();
         let row = Row::new(title)
-            .lead(self.thumbs.cover(group.art_id))
+            .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
             .about(about.unwrap_or_default())
             .size(words::size(group.bytes))

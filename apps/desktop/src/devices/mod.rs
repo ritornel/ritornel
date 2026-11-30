@@ -3,10 +3,10 @@
 //! the one chosen. A device has one page, the same before it is set up and
 //! after. Its header stays put: what it is and how it stands, its buttons,
 //! its room (`room.rs`) and four tiles (`tiles.rs`) that say how each part
-//! stands. Only the part chosen scrolls under them: what a sync would do
-//! (`changes.rs`), what is on it (`on_device.rs`), what goes on it
-//! (`rules.rs`) and what was played on it (`history.rs`), every one in the
-//! same rows (`rows.rs`). What is known of the devices is the window's
+//! stands and are its tabs. Only the part chosen scrolls under them: what a
+//! sync would do (`changes.rs`), what goes on it (`rules.rs`), what was
+//! played on it (`history.rs`) and what is on it (`on_device.rs`), every one
+//! in the same rows (`rows.rs`). What is known of the devices is the window's
 //! (`model.rs`), whatever page is open.
 
 mod changes;
@@ -62,6 +62,14 @@ const TOP: f32 = 24.;
 /// is known of it.
 const STATE_CARD: f32 = 380.;
 const ABOUT_CARD: f32 = 340.;
+/// How big a drawing's square is in the card of drawings, the gap between
+/// two, and how many stand in a row: the card is as wide as that takes.
+const ICON_CELL: f32 = 40.;
+const ICON_GAP: f32 = 4.;
+const ICON_ROW: f32 = 7.;
+const ICON_CARD: f32 = ICON_ROW * ICON_CELL + (ICON_ROW - 1.) * ICON_GAP + 2. * CARD_PAD;
+/// How far a card's content is from its sides.
+const CARD_PAD: f32 = 16.;
 
 /// A card open over the page, from the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +78,8 @@ enum Card {
     State,
     /// What is known of the device, from the mark beside when it last synced.
     About,
+    /// The drawings it can be given, from its dots.
+    Icon,
 }
 
 /// What a field on the page is being typed into for.
@@ -97,6 +107,11 @@ pub(crate) struct DevicesPage {
     card: Option<(Id, Card)>,
     /// Where what opened it is, whose own click puts it away again.
     opener: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The drawing the pointer is on in the card of drawings, which the card
+    /// names.
+    pointed: Option<&'static str>,
+    /// The drawing the keys are on there, once a key has moved among them.
+    marked: Option<&'static str>,
     thumbs: thumbs::Thumbs,
     /// The device and the part of it drawn last: another starts at its top.
     drawn: Option<(Id, View)>,
@@ -145,6 +160,8 @@ impl DevicesPage {
             forgetting: None,
             card: None,
             opener: Rc::new(Cell::new(None)),
+            pointed: None,
+            marked: None,
             thumbs: thumbs::Thumbs::default(),
             drawn: None,
             top: 0.,
@@ -397,20 +414,6 @@ impl DevicesPage {
                 })
             };
         let ignored = detail.device.setup == SyncDeviceSetup::Ignored;
-        let now = drawings::key(&devices.icon(&detail.device), detail.device.kind);
-        let icons = drawings::choices()
-            .map(|(key, name)| {
-                let devices = self.devices.clone();
-                Some(Entry::Action {
-                    text: name.to_owned(),
-                    enabled: change,
-                    checked: key == now,
-                    run: Box::new(move |_, cx| {
-                        devices.update(cx, |devices, cx| devices.set_icon(Some(key), cx));
-                    }),
-                })
-            })
-            .collect();
         // What a player does as it is plugged in. A folder that is always
         // here has no such moment.
         let connected = devices
@@ -447,9 +450,10 @@ impl DevicesPage {
             });
         let mut entries = vec![
             act("Rename", change, |page, window, cx| page.rename(window, cx)),
-            Some(Entry::Sub {
-                text: "Icon".to_owned(),
-                items: icons,
+            // There are too many drawings for a menu, and they are told by
+            // how they look: they open as a card.
+            act("Icon…", change, |page, _, cx| {
+                page.toggle_card(Card::Icon, cx)
             }),
             connected,
             Some(Entry::Separator),
@@ -824,6 +828,14 @@ impl DevicesPage {
                                                     ),
                                                     cx,
                                                 )
+                                            }))
+                                            .children((card == Some(Card::Icon)).then(|| {
+                                                self.card(
+                                                    "icon-card",
+                                                    ICON_CARD,
+                                                    self.icons(detail, cx),
+                                                    cx,
+                                                )
                                             })),
                                     )
                                     .child(
@@ -924,7 +936,172 @@ impl DevicesPage {
         };
         self.card = (self.card != Some((id, card))).then_some((id, card));
         self.opener.set(None);
+        self.pointed = None;
+        self.marked = None;
         cx.notify();
+    }
+
+    /// The drawing the device chosen has, while the card of drawings is
+    /// open on it.
+    fn drawing(&self, cx: &App) -> Option<&'static str> {
+        let (id, Card::Icon) = self.card? else {
+            return None;
+        };
+        let devices = self.devices.read(cx);
+        let open = devices.open.as_ref().filter(|open| open.id == id)?;
+        let device = &open.detail.as_ref()?.device;
+        Some(drawings::key(&devices.icon(device), device.kind))
+    }
+
+    /// Takes a key for the card of drawings while it is open, as a menu
+    /// takes them: the arrows go among the drawings from the one the device
+    /// has, Return and Space choose the one they are on, and Esc puts the
+    /// card away. Returns whether the key was the card's, which is then no
+    /// shortcut of the window's.
+    pub(crate) fn key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(now) = self.drawing(cx) else {
+            return false;
+        };
+        let mods = keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
+            return false;
+        }
+        let step = match keystroke.key.as_str() {
+            "left" => drawings::Step::Left,
+            "right" => drawings::Step::Right,
+            "up" => drawings::Step::Up,
+            "down" => drawings::Step::Down,
+            "enter" | "space" => {
+                // Until the keys have moved, the one it has: nothing to send.
+                match self.marked.filter(|marked| *marked != now) {
+                    Some(marked) => self.choose_drawing(marked, cx),
+                    None => self.toggle_card(Card::Icon, cx),
+                }
+                return true;
+            }
+            "escape" => {
+                self.toggle_card(Card::Icon, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        let from = self.marked.unwrap_or(now);
+        self.marked = Some(drawings::beside(from, step, ICON_ROW as usize));
+        cx.notify();
+        true
+    }
+
+    /// Gives the device the card of drawings is open on that drawing, and
+    /// puts the card away.
+    fn choose_drawing(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let chosen = self.drawing(cx).is_some();
+        self.card = None;
+        self.pointed = None;
+        self.marked = None;
+        if chosen {
+            self.devices
+                .update(cx, |devices, cx| devices.set_icon(Some(key), cx));
+        }
+        cx.notify();
+    }
+
+    /// The drawings a device can be given, each a square under what it is a
+    /// drawing of, with the one it has lit and the one the keys are on in a
+    /// ring of the accent, as a marked tile of the wall is. A drawing is
+    /// told by how it looks, and the line under them names the one the
+    /// pointer is on, or else the one the keys are on, or else the one it
+    /// has.
+    fn icons(&self, detail: &SyncDeviceDetail, cx: &Context<Self>) -> Div {
+        let now = {
+            let devices = self.devices.read(cx);
+            drawings::key(&devices.icon(&detail.device), detail.device.kind)
+        };
+        let marked = self.marked;
+        let named = self.pointed.or(marked).unwrap_or(now);
+        let mut card = div().flex().flex_col().gap(px(10.));
+        let mut name = "";
+        for (heading, group) in drawings::groups() {
+            let cells = group.into_iter().map(|(key, said)| {
+                if key == named {
+                    name = said;
+                }
+                let on = key == now;
+                div()
+                    .id(SharedString::from(format!("icon-{key}")))
+                    .debug_selector(move || format!("icon-{key}"))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(ICON_CELL))
+                    .rounded(px(8.))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(on, |cell| cell.bg(theme::lit()).border_color(lit_edge()))
+                    .when(!on, |cell| {
+                        cell.border_color(gpui::transparent_black())
+                            .hover(theme::hovered)
+                            .active(theme::pressed)
+                    })
+                    .when(marked == Some(key), |cell| {
+                        cell.child(
+                            div()
+                                .debug_selector(|| "icon-marked".into())
+                                .absolute()
+                                .top(px(-1.))
+                                .left(px(-1.))
+                                .size(px(ICON_CELL))
+                                .rounded(px(8.))
+                                .border(px(2.))
+                                .border_color(theme::acc()),
+                        )
+                    })
+                    .on_hover(cx.listener(move |page, over: &bool, _, cx| {
+                        // Leaving one for the next may be heard after
+                        // coming onto it.
+                        if *over {
+                            page.pointed = Some(key);
+                        } else if page.pointed == Some(key) {
+                            page.pointed = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |page, _, _, cx| page.choose_drawing(key, cx)))
+                    .child(drawings::draw_keyed(key, 28.))
+            });
+            card = card.child(
+                div()
+                    .child(
+                        div()
+                            .mb(px(4.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(theme::faint())
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(ICON_GAP))
+                            // The lit square's edge lines up with the heading.
+                            .mx(px(-1.))
+                            .children(cells),
+                    ),
+            );
+        }
+        card.child(
+            div()
+                .debug_selector(|| "icon-name".into())
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(theme::line())
+                .truncate()
+                .text_color(theme::dim())
+                .child(name),
+        )
     }
 
     /// A card over the page, under the line that opened it: it moves
@@ -945,7 +1122,7 @@ impl DevicesPage {
                 .w(px(width))
                 .max_h(px(CARD_MOST))
                 .overflow_y_scroll()
-                .px(px(16.))
+                .px(px(CARD_PAD))
                 .py(px(14.))
                 .whitespace_normal()
                 .text_size(px(13.))
@@ -1156,8 +1333,66 @@ impl DevicesPage {
             .update(cx, |devices, cx| devices.show(view, cx));
     }
 
-    /// The tiles, side by side and as wide as one another. The one whose
-    /// part is shown is lit, as the title bar's tab is.
+    /// What a script asks of the page, as the click it stands for would
+    /// (`script.rs`).
+    pub(crate) fn scripted(&mut self, words: &[&str], cx: &mut Context<Self>) {
+        use ritornel_contract::SyncDeviceGroupBy as By;
+        match words {
+            ["choose", name @ ..] => {
+                let name = name.join(" ");
+                let devices = self.devices.read(cx);
+                let found = devices
+                    .list
+                    .iter()
+                    .flatten()
+                    .find(|device| devices.name(device) == name)
+                    .map(|device| device.device_id);
+                if let Some(id) = found {
+                    self.open(id, cx);
+                }
+            }
+            ["show", part] => {
+                let view = match *part {
+                    "changes" => View::Changes,
+                    "rules" => View::Rules,
+                    "history" => View::History,
+                    "music" => View::OnDevice,
+                    _ => return,
+                };
+                self.show(view, cx);
+            }
+            ["by", by] => {
+                let by = match *by {
+                    "album" => By::Album,
+                    "artist" => By::Artist,
+                    "track" => By::Track,
+                    "rule" => By::Source,
+                    _ => return,
+                };
+                self.top = 0.;
+                self.devices.update(cx, |devices, cx| {
+                    let music = devices
+                        .open
+                        .as_ref()
+                        .is_some_and(|open| open.view() == View::OnDevice);
+                    if music {
+                        devices.group_music(by, cx);
+                    } else {
+                        devices.group(by, cx);
+                    }
+                });
+            }
+            ["icons"] => self.toggle_card(Card::Icon, cx),
+            _ => {}
+        }
+    }
+
+    /// The tiles, side by side and as wide as one another: the page's tabs.
+    /// Each takes the pointer as a link does. The one whose part is shown is
+    /// lit, as the title bar's tab is, within an edge of the accent and over
+    /// a bar of it along its foot; the others rest on `fill`, and under the
+    /// pointer take `fill2` and an edge. A part with something waiting to
+    /// be done has an amber dot beside its name, whichever is shown.
     fn tiles(&self, tiles: Vec<tiles::Tile>, shown: View, cx: &Context<Self>) -> Div {
         div()
             .debug_selector(|| "tiles".into())
@@ -1171,33 +1406,68 @@ impl DevicesPage {
                     Some(status) => said(status.into(), tile.sub),
                     None => div().truncate().child(tile.sub),
                 };
+                let waits = tile.waits.then(|| {
+                    div()
+                        .debug_selector(move || format!("tile-{label}-waits"))
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(theme::need())
+                        .when(tile.stale, |dot| dot.opacity(STALE))
+                });
                 div()
                     .id(label)
                     .debug_selector(move || format!("tile-{label}"))
+                    .relative()
                     .flex_1()
                     .min_w_0()
-                    .px(px(13.))
-                    .pt(px(9.))
-                    .pb(px(10.))
+                    // With its edge, 13 points at its sides, 9 over and 10
+                    // under.
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .pb(px(9.))
                     .rounded(px(10.))
-                    .when(on, |tile| tile.bg(theme::lit()))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(on, |tile| {
+                        tile.bg(theme::lit()).border_color(lit_edge()).child(
+                            div()
+                                .debug_selector(move || format!("tile-{label}-on"))
+                                .absolute()
+                                .bottom_0()
+                                // Clear of the corners, which a clip would
+                                // leave square.
+                                .left(px(12.))
+                                .right(px(12.))
+                                .h(px(TAB_BAR))
+                                .rounded_t(px(TAB_BAR))
+                                .bg(theme::acc()),
+                        )
+                    })
                     .when(!on, |tile| {
                         tile.bg(theme::fill())
-                            .hover(theme::hovered_on_fill)
+                            .border_color(gpui::transparent_black())
+                            .hover(|tile| tile.bg(theme::fill2()).border_color(theme::line()))
                             .active(theme::pressed)
                     })
                     .on_click(cx.listener(move |page, _, _, cx| page.show(view, cx)))
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
                             .text_size(px(12.5))
                             .line_height(px(17.))
                             .when(on, |label| {
                                 label
                                     .text_color(theme::lit_words())
-                                    .font_weight(FontWeight(500.))
+                                    .font_weight(FontWeight(600.))
                             })
-                            .when(!on, |label| label.text_color(theme::faint()))
-                            .child(label),
+                            .when(!on, |label| {
+                                label.text_color(theme::dim()).font_weight(FontWeight(500.))
+                            })
+                            .child(label)
+                            .children(waits),
                     )
                     .child(
                         div()
@@ -1260,6 +1530,17 @@ const AWAY: f32 = 0.4;
 const STALE: f32 = 0.5;
 /// The most a card of the header is tall, before it scrolls.
 const CARD_MOST: f32 = 420.;
+/// How thick the bar along the foot of the tile shown is.
+const TAB_BAR: f32 = 2.5;
+
+/// The edge of what is lit on the page, a tile or a drawing chosen: the
+/// accent, as faint as still tells it from what is beside it.
+fn lit_edge() -> gpui::Rgba {
+    gpui::Rgba {
+        a: 0.38,
+        ..theme::acc()
+    }
+}
 
 /// Whether a device is away, and drawn quietly: not one that was ejected a
 /// moment ago, which is still in the person's hand.
