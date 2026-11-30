@@ -8927,6 +8927,10 @@ export type SyncDevice = {
    */
   toCopyBytes?: number,
   /**
+   * What a sync would do, where a plan says.
+   */
+  counts?: SyncDeviceCounts,
+  /**
    * Its last run.
    */
   lastSync?: SyncDeviceLastSync,
@@ -9447,6 +9451,10 @@ export type SyncDeviceDetail = {
    * What a sync would copy to it, where a plan says.
    */
   toCopyBytes?: number,
+  /**
+   * What a sync would do, where a plan says.
+   */
+  counts?: SyncDeviceCounts,
   /**
    * Its last run.
    */

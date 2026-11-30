@@ -276,6 +276,10 @@ pub struct SyncDevice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub to_copy_bytes: Option<u64>,
+    /// What a sync would do, where a plan says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub counts: Option<SyncDeviceCounts>,
     /// Its last run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -2160,6 +2164,63 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SyncDeviceMusic>(page_wire).unwrap(),
             page
+        );
+
+        let counts = SyncDeviceCounts {
+            remove: SyncDeviceCount {
+                tracks: 3,
+                bytes: 24_000_000,
+            },
+            ..SyncDeviceCounts::default()
+        };
+        let device = SyncDevice {
+            device_id: id,
+            kind: SyncDeviceKind::Player,
+            family: SyncDeviceFamily::Rockbox,
+            name: "Player".to_owned(),
+            icon: SyncDeviceIcon {
+                key: None,
+                default: "player.other".to_owned(),
+            },
+            setup: SyncDeviceSetup::Ready,
+            connection: SyncDeviceConnection {
+                attached: true,
+                host_server_id: Some(id),
+                since_ms: Some(1_700_000_000_000),
+                ejected_at_ms: None,
+                mode: None,
+                speed: None,
+                problem: None,
+            },
+            activity: SyncDeviceActivity::Idle,
+            attention: SyncDeviceAttention {
+                level: SyncDeviceAttentionLevel::None,
+                reasons: Vec::new(),
+            },
+            to_copy_bytes: Some(0),
+            counts: Some(counts),
+            last_sync: None,
+            connect_by_ms: None,
+            device_revision: 4,
+        };
+        let device_wire = serde_json::to_value(&device).unwrap();
+        assert_eq!(device_wire["toCopyBytes"], json!(0));
+        assert_eq!(device_wire["counts"]["remove"]["tracks"], json!(3));
+        assert_eq!(
+            serde_json::from_value::<SyncDevice>(device_wire).unwrap(),
+            device
+        );
+        let without_plan = SyncDevice {
+            to_copy_bytes: None,
+            counts: None,
+            ..device
+        };
+        let without_wire = serde_json::to_value(&without_plan).unwrap();
+        assert!(without_wire.get("toCopyBytes").is_none());
+        assert!(without_wire.get("counts").is_none());
+        assert_eq!(
+            serde_json::from_value::<SyncDevice>(without_wire).unwrap(),
+            without_plan
         );
     }
 }
