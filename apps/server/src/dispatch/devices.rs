@@ -742,6 +742,7 @@ impl Shown<'_> {
             activity: now.activity,
             attention,
             to_copy_bytes: plan.map(|(_, summary)| summary.plan.figures.to_copy_bytes),
+            counts: plan.map(|(_, summary)| summary.plan.counts),
             last_sync: last,
             connect_by_ms,
             device_revision: now.revision,
@@ -957,7 +958,7 @@ impl Shown<'_> {
         // While a spent pre-run plan waits for a fresh post-run replan, keep
         // `room.now` (as `LastSeen`, without stale `after`/`over_bytes`) and
         // `sources[].amount` so the header bar and rules counts do not jump,
-        // while hiding `plan`, `sources[].cut`, `to_copy_bytes`, and plan
+        // while hiding `plan`, `sources[].cut`, `to_copy_bytes`, `counts`, and plan
         // attention reasons.
         let room = plan.as_ref().map(|(stored, summary)| {
             if now.plan_spent {

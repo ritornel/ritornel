@@ -4369,7 +4369,17 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         let (device, _root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
-        let pre_rev = rig.ready(device).await.plan.unwrap().plan_revision;
+        let pre_detail = rig.ready(device).await;
+        let pre_plan = pre_detail.plan.unwrap();
+        let pre_rev = pre_plan.plan_revision;
+        assert_eq!(pre_detail.device.counts, Some(pre_plan.counts));
+        let listed_before = rig
+            .list()
+            .await
+            .into_iter()
+            .find(|one| one.device_id == device)
+            .unwrap();
+        assert_eq!(listed_before.counts, Some(pre_plan.counts));
         let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
         set_soon(&pd).await;
 
@@ -4426,6 +4436,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         // reports `not_read` (not `plan_stale`) since the device has no read.
         assert!(detail_after.plan.is_none());
         assert_eq!(detail_after.device.to_copy_bytes, None);
+        assert_eq!(detail_after.device.counts, None);
         assert_eq!(detail_after.sources[0].cut, SyncDeviceAmount::default());
         let listed_after = rig
             .list()
@@ -4434,6 +4445,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             .find(|one| one.device_id == device)
             .unwrap();
         assert_eq!(listed_after.to_copy_bytes, None);
+        assert_eq!(listed_after.counts, None);
         let actions_err = rig
             .client
             .call::<DevicesActions>(&SyncDeviceActionsParams {
@@ -5170,7 +5182,17 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         let rig = Rig::with(Run::default(), Some(hook)).await;
         let (device, _) = rig.folder("spent").await;
         rig.want_everything(device).await;
-        let pre_rev = rig.ready(device).await.plan.unwrap().plan_revision;
+        let pre_detail = rig.ready(device).await;
+        let pre_plan = pre_detail.plan.unwrap();
+        let pre_rev = pre_plan.plan_revision;
+        assert_eq!(pre_detail.device.counts, Some(pre_plan.counts));
+        let listed_before = rig
+            .list()
+            .await
+            .into_iter()
+            .find(|one| one.device_id == device)
+            .unwrap();
+        assert_eq!(listed_before.counts, Some(pre_plan.counts));
 
         let mut listener = owner(rig.server()).await;
         listener.subscribe(&[Topic::Devices]).await.unwrap();
@@ -5202,6 +5224,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         let during_read = rig.get(device).await;
         assert_eq!(during_read.device.activity, SyncDeviceActivity::Reading);
         assert_eq!(during_read.device.to_copy_bytes, None);
+        assert_eq!(during_read.device.counts, None);
         assert!(during_read.plan.is_none());
         assert_eq!(during_read.sources[0].cut, SyncDeviceAmount::default());
         let room = during_read
@@ -5218,6 +5241,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
             .find(|one| one.device_id == device)
             .unwrap();
         assert_eq!(listed.to_copy_bytes, None);
+        assert_eq!(listed.counts, None);
 
         let err = rig
             .client
@@ -5259,6 +5283,15 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         assert!(plan.plan_revision > pre_rev);
         assert_eq!(plan.counts.add.tracks, 0);
         assert_eq!(after.device.to_copy_bytes, Some(0));
+        assert_eq!(after.device.counts, Some(plan.counts));
+        let listed_after = rig
+            .list()
+            .await
+            .into_iter()
+            .find(|one| one.device_id == device)
+            .unwrap();
+        assert_eq!(listed_after.to_copy_bytes, Some(0));
+        assert_eq!(listed_after.counts, Some(plan.counts));
     })
     .await;
 }
