@@ -60,8 +60,8 @@ pub enum BadAdopt {
 impl std::fmt::Display for BadAdopt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Required => "the device is not this library's yet: adopt is required",
-            Self::Refused => "the device is this library's already: adopt is refused",
+            Self::Required => "the device is not this library's yet: beginAgain is required",
+            Self::Refused => "the device is this library's already: beginAgain is refused",
         })
     }
 }

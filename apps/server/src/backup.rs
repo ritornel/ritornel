@@ -276,9 +276,16 @@ impl Backups {
     /// Held by a write that changes `server.db` and then `library.db`, as
     /// adding a root does, for as long as it writes them: a backup waits for
     /// it, so that no backup holds one database's half of it without the
-    /// other's.
+    /// other's. It is taken before the library's lock, and after the one a
+    /// folder is registered under.
     pub(crate) fn writing_both(&self) -> RwLockReadGuard<'_, ()> {
         self.both.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a backup holds while it is taken.
+    #[cfg(test)]
+    pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.both.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The folder backups go to, if one is named.

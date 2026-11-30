@@ -8,9 +8,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::task::JoinSet;
+use ritornel_contract::{ErrorCode, Frame, Request, Response, RpcError};
+use tokio::sync::Semaphore;
+use tokio::task::{JoinHandle, JoinSet};
 
-use crate::dispatch::{Core, Received};
+use crate::bounds::MAX_SESSION_SLOW_CALLS;
+use crate::dispatch::{Core, Received, is_slow_call};
 use crate::session::Session;
 
 /// A data frame or evidence that the peer is still there.
@@ -58,13 +61,35 @@ pub(crate) trait Wire: Send {
     fn close(&mut self) -> impl Future<Output = ()> + Send;
 }
 
+/// A [`JoinSet`] whose tasks detach instead of aborting on drop, so an
+/// accepted slow call goes on to its end where it is even if the session
+/// closes, disconnects, or times out.
+struct DetachedSet(JoinSet<()>);
+
+impl Drop for DetachedSet {
+    fn drop(&mut self) {
+        self.0.detach_all();
+    }
+}
+
 /// Moves frames between a session and its transport until either side
 /// closes.
 ///
-/// A frame from the client is decoded and answered on the runtime's
-/// blocking threads: a call may read the disk or the database, and an async
-/// worker that waited on either would hold up every other session. Frames
-/// of one session are still answered one at a time, in the order they came.
+/// Frame size checks and JSON decoding ([`Core::receive`]) run on this task
+/// before spawning blocking work, matching `Frame::encode` on send. Requests
+/// are answered on the runtime's blocking threads so disk, device or database
+/// waits never stall async workers.
+///
+/// Ordinary requests on one session run one at a time in arrival order among
+/// themselves, while outbound replies, pushed events and outbound pings keep
+/// flowing. Once a session has greeted, slow calls ([`is_slow_call`]) start
+/// after any earlier ordered call has finished, but later calls may overtake
+/// them and two slow calls have no ordering between them; clients must await a
+/// slow call's reply before sending a dependent call. Slow calls are bounded
+/// per session ([`MAX_SESSION_SLOW_CALLS`]) and across the server
+/// (`MAX_SERVER_SLOW_CALLS`) by owned semaphore permits released before the
+/// reply is queued, and any accepted slow call detaches on session exit while
+/// keeping its server-wide permit until it finishes.
 ///
 /// Whatever this is waiting on, it stops waiting when the session closes.
 /// A write to a client that has stopped reading never finishes by itself,
@@ -76,13 +101,45 @@ pub(crate) async fn pump(core: &Arc<Core>, session: &Arc<Session>, wire: &mut im
     }
 }
 
+async fn finish_serial(serial: &mut Option<JoinHandle<()>>) -> Result<(), tokio::task::JoinError> {
+    match serial.as_mut() {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn exchange(core: &Arc<Core>, session: &Arc<Session>, wire: &mut impl Wire) {
+    exchange_with(
+        core,
+        session,
+        wire,
+        MAX_SESSION_SLOW_CALLS,
+        Arc::clone(core.slow_calls()),
+        Core::dispatch_request,
+    )
+    .await;
+}
+
+async fn exchange_with<W, F>(
+    core: &Arc<Core>,
+    session: &Arc<Session>,
+    wire: &mut W,
+    max_session_slow: usize,
+    server_permits: Arc<Semaphore>,
+    answer: F,
+) where
+    W: Wire,
+    F: Fn(&Core, &Session, Request) -> Frame + Send + Sync + Clone + 'static,
+{
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let presence = session.heartbeat();
     let mut timing = false;
     let closed = session.closed();
     tokio::pin!(closed);
+    let session_permits = Arc::new(Semaphore::new(max_session_slow));
+    let mut serial: Option<JoinHandle<()>> = None;
+    let mut concurrent = DetachedSet(JoinSet::new());
     // Whether the client can still be told that the server is closing.
     let goodbye = loop {
         if !timing && presence.borrow().is_some() {
@@ -94,25 +151,69 @@ async fn exchange(core: &Arc<Core>, session: &Arc<Session>, wire: &mut impl Wire
             _ = ping.tick(), if timing => {
                 tokio::select! {
                     () = &mut closed => break false,
-                    sent = wire.ping() => if !sent {break false;},
+                    sent = wire.ping() => if !sent { break false; },
                 }
             }
-            text = wire.recv() => {
+            // A call that panicked ends its session, and no other.
+            received = finish_serial(&mut serial), if serial.is_some() => {
+                serial = None;
+                if received.is_err() {
+                    break false;
+                }
+            }
+            Some(finished) = concurrent.0.join_next(), if !concurrent.0.is_empty() => {
+                if finished.is_err() {
+                    break false;
+                }
+            }
+            text = wire.recv(), if serial.is_none() => {
                 let Some(message) = text else { break false };
                 session.heard();
                 let Incoming::Text(text) = message else { continue };
-                let (core, session) = (Arc::clone(core), Arc::clone(session));
-                let answering = tokio::task::spawn_blocking(move || core.receive(&session, &text));
-                tokio::select! {
-                    // The call goes on to its end where it is. Closing the
-                    // database waits for it.
-                    () = &mut closed => break true,
-                    // A call that panicked ends its session, and no other.
-                    received = answering => {
-                        if !matches!(received, Ok(Received::Taken)) {
-                            break false;
-                        }
-                    }
+                let request = match core.receive(session, &text) {
+                    Received::Request(request) => request,
+                    Received::Handled => continue,
+                    Received::Refused => break false,
+                };
+                let slow = session.greeted() && is_slow_call(&request.method);
+                let permits = if slow {
+                    let acquired = Arc::clone(&session_permits)
+                        .try_acquire_owned()
+                        .ok()
+                        .and_then(|session_permit| {
+                            Arc::clone(&server_permits)
+                                .try_acquire_owned()
+                                .ok()
+                                .map(|server_permit| (session_permit, server_permit))
+                        });
+                    let Some(permits) = acquired else {
+                        session.reply(Frame::Response(Response {
+                            id: Some(request.id),
+                            outcome: Err(RpcError::new(
+                                ErrorCode::Unavailable,
+                                "too many slow calls are already under way",
+                            )
+                            .with_detail("reason", "too_many_calls")),
+                        }));
+                        continue;
+                    };
+                    Some(permits)
+                } else {
+                    None
+                };
+                let (core, session, answer) =
+                    (Arc::clone(core), Arc::clone(session), answer.clone());
+                let run = move || {
+                    let reply = answer(&core, &session, request);
+                    // Free permits before queuing the reply so the caller can
+                    // reuse the slot as soon as it receives the response.
+                    drop(permits);
+                    session.reply(reply);
+                };
+                if slow {
+                    concurrent.0.spawn_blocking(run);
+                } else {
+                    serial = Some(tokio::task::spawn_blocking(run));
                 }
             }
             frame = session.next() => {
@@ -153,6 +254,12 @@ pub(crate) async fn end_within(tasks: &mut JoinSet<()>, grace: Duration) -> bool
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use ritornel_contract::{Event, RequestId, Topic};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use crate::session::SessionGrant;
+
     use super::*;
 
     /// Says when it has been dropped.
@@ -162,6 +269,53 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    struct ChannelWire {
+        incoming: mpsc::Receiver<Incoming>,
+        outgoing: mpsc::Sender<String>,
+    }
+
+    impl Wire for ChannelWire {
+        async fn recv(&mut self) -> Option<Incoming> {
+            self.incoming.recv().await
+        }
+
+        async fn ping(&mut self) -> bool {
+            true
+        }
+
+        async fn send(&mut self, text: String) -> bool {
+            self.outgoing.send(text).await.is_ok()
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    fn req(id: i64, method: &str) -> Incoming {
+        Incoming::Text(
+            Frame::Request(Request {
+                id: RequestId::Number(id),
+                method: method.to_owned(),
+                params: Some(json!({})),
+            })
+            .encode(),
+        )
+    }
+
+    fn ok_frame(id: RequestId, value: Value) -> Frame {
+        Frame::Response(Response {
+            id: Some(id),
+            outcome: Ok(value),
+        })
+    }
+
+    async fn next_frame(outgoing: &mut mpsc::Receiver<String>) -> Frame {
+        let text = tokio::time::timeout(Duration::from_secs(60), outgoing.recv())
+            .await
+            .expect("frame arrived in time")
+            .expect("wire still open");
+        Frame::decode(&text).unwrap()
     }
 
     #[tokio::test]
@@ -182,5 +336,555 @@ mod tests {
         // It is not left running: it is gone, with what it held.
         assert!(gone.load(Ordering::SeqCst));
         assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordered_calls_run_one_at_a_time_in_arrival_order() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let (first_entered_tx, mut first_entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let events_log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            let events_log = Arc::clone(&events_log);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    2,
+                    Arc::new(Semaphore::new(4)),
+                    move |_, _, request| {
+                        if request.id == RequestId::Number(1) {
+                            events_log.lock().unwrap().push("start-1");
+                            let _ = first_entered_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                            events_log.lock().unwrap().push("end-1");
+                        } else {
+                            events_log.lock().unwrap().push("start-2");
+                            events_log.lock().unwrap().push("end-2");
+                        }
+                        ok_frame(request.id, json!({}))
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "devices.get")).await.unwrap();
+        to_server.send(req(2, "devices.list")).await.unwrap();
+        first_entered_rx.recv().await.unwrap();
+        // While call 1 is blocked, call 2 has not started.
+        assert_eq!(*events_log.lock().unwrap(), ["start-1"]);
+
+        release_tx.send(()).unwrap();
+        let Frame::Response(first) = next_frame(&mut from_server).await else {
+            panic!("expected first response");
+        };
+        assert_eq!(first.id, Some(RequestId::Number(1)));
+        let Frame::Response(second) = next_frame(&mut from_server).await else {
+            panic!("expected second response");
+        };
+        assert_eq!(second.id, Some(RequestId::Number(2)));
+        assert_eq!(
+            *events_log.lock().unwrap(),
+            ["start-1", "end-1", "start-2", "end-2"]
+        );
+
+        drop(to_server);
+        pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_does_not_block_other_calls_or_events_on_the_same_session() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+        session.subscribe(&[Topic::Players]);
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    2,
+                    Arc::new(Semaphore::new(4)),
+                    move |_, _, request| {
+                        if request.method == "devices.eject" {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                        ok_frame(request.id, json!({ "method": request.method }))
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "devices.eject")).await.unwrap();
+        entered_rx.recv().await.unwrap();
+
+        // Ordered calls and pushed events flow while the eject is still blocked.
+        to_server.send(req(2, "devices.get")).await.unwrap();
+        let Frame::Response(reply) = next_frame(&mut from_server).await else {
+            panic!("expected response to devices.get");
+        };
+        assert_eq!(reply.id, Some(RequestId::Number(2)));
+        assert_eq!(reply.outcome.unwrap(), json!({ "method": "devices.get" }));
+
+        session.publish(Event::Players);
+        let Frame::Notification(note) = next_frame(&mut from_server).await else {
+            panic!("expected pushed event during slow call");
+        };
+        assert_eq!(note.method, ritornel_contract::EVENT_METHOD);
+
+        release_tx.send(()).unwrap();
+        let Frame::Response(eject_reply) = next_frame(&mut from_server).await else {
+            panic!("expected response to devices.eject");
+        };
+        assert_eq!(eject_reply.id, Some(RequestId::Number(1)));
+        assert_eq!(
+            eject_reply.outcome.unwrap(),
+            json!({ "method": "devices.eject" })
+        );
+
+        drop(to_server);
+        pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pushed_events_are_sent_while_an_ordered_call_is_running() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+        session.subscribe(&[Topic::Players]);
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    2,
+                    Arc::new(Semaphore::new(4)),
+                    move |_, _, request| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                        ok_frame(request.id, json!({}))
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "devices.get")).await.unwrap();
+        entered_rx.recv().await.unwrap();
+
+        session.publish(Event::Players);
+        let Frame::Notification(note) = next_frame(&mut from_server).await else {
+            panic!("expected pushed event during serial call");
+        };
+        assert_eq!(note.method, ritornel_contract::EVENT_METHOD);
+
+        release_tx.send(()).unwrap();
+        let Frame::Response(reply) = next_frame(&mut from_server).await else {
+            panic!("expected response to serial call");
+        };
+        assert_eq!(reply.id, Some(RequestId::Number(1)));
+
+        drop(to_server);
+        pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_many_concurrent_slow_calls_are_refused_without_blocking_ordered_calls() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    1,
+                    Arc::new(Semaphore::new(4)),
+                    move |_, _, request| {
+                        if request.id == RequestId::Number(1) {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                        ok_frame(request.id, json!({}))
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "devices.eject")).await.unwrap();
+        entered_rx.recv().await.unwrap();
+
+        // Second slow call past the cap is refused immediately.
+        to_server.send(req(2, "devices.forget")).await.unwrap();
+        let Frame::Response(refused) = next_frame(&mut from_server).await else {
+            panic!("expected refusal past concurrent slow-call cap");
+        };
+        assert_eq!(refused.id, Some(RequestId::Number(2)));
+        let error = refused.outcome.unwrap_err();
+        assert_eq!(error.kind(), ErrorCode::Unavailable);
+        assert_eq!(
+            error.data.details.get("reason"),
+            Some(&json!("too_many_calls"))
+        );
+
+        // Ordered calls still go through while the concurrent slot is full.
+        to_server.send(req(3, "devices.get")).await.unwrap();
+        let Frame::Response(ordered) = next_frame(&mut from_server).await else {
+            panic!("expected ordered response");
+        };
+        assert_eq!(ordered.id, Some(RequestId::Number(3)));
+        assert!(ordered.outcome.is_ok());
+
+        // Once the first slow call replies, its permit is already free.
+        release_tx.send(()).unwrap();
+        let Frame::Response(first) = next_frame(&mut from_server).await else {
+            panic!("expected first slow call response");
+        };
+        assert_eq!(first.id, Some(RequestId::Number(1)));
+        assert!(first.outcome.is_ok());
+
+        to_server.send(req(4, "devices.eject")).await.unwrap();
+        let Frame::Response(fourth) = next_frame(&mut from_server).await else {
+            panic!("expected reused slot response");
+        };
+        assert_eq!(fourth.id, Some(RequestId::Number(4)));
+        assert!(fourth.outcome.is_ok());
+
+        drop(to_server);
+        pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_pipelined_after_hello_waits_for_hello() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let (hello_entered_tx, mut hello_entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    2,
+                    Arc::new(Semaphore::new(4)),
+                    move |_, session, request| {
+                        if request.method == "server.hello" {
+                            let _ = hello_entered_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                            session.greet();
+                            ok_frame(request.id, json!({ "greeted": true }))
+                        } else {
+                            ok_frame(request.id, json!({ "greeted": session.greeted() }))
+                        }
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "server.hello")).await.unwrap();
+        to_server.send(req(2, "devices.eject")).await.unwrap();
+        hello_entered_rx.recv().await.unwrap();
+        release_tx.send(()).unwrap();
+
+        let Frame::Response(first) = next_frame(&mut from_server).await else {
+            panic!("expected hello reply first");
+        };
+        assert_eq!(first.id, Some(RequestId::Number(1)));
+        let Frame::Response(second) = next_frame(&mut from_server).await else {
+            panic!("expected slow call reply second");
+        };
+        assert_eq!(second.id, Some(RequestId::Number(2)));
+        assert_eq!(second.outcome.unwrap(), json!({ "greeted": true }));
+
+        drop(to_server);
+        pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_panicking_ordered_call_ends_its_session() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, _from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    2,
+                    Arc::new(Semaphore::new(4)),
+                    |_, _, _| panic!("simulated panic in ordered handler"),
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "devices.get")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), pump)
+            .await
+            .expect("session ended after ordered handler panic")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_panicking_concurrent_call_ends_its_session() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+
+        let (to_server, incoming) = mpsc::channel(16);
+        let (outgoing, _from_server) = mpsc::channel(16);
+        let mut wire = ChannelWire { incoming, outgoing };
+
+        let pump = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire,
+                    2,
+                    Arc::new(Semaphore::new(4)),
+                    |_, _, _| panic!("simulated panic in concurrent handler"),
+                )
+                .await;
+            }
+        });
+
+        to_server.send(req(1, "devices.eject")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), pump)
+            .await
+            .expect("session ended after handler panic")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_close_detach_slow_calls_and_hold_their_server_permit() {
+        let (core, _scratch) = crate::testing::core();
+        let core = Arc::new(core);
+        let server_permits = Arc::new(Semaphore::new(1));
+
+        // 1. Immediate disconnect right after sending a slow call still lets
+        //    the accepted call run to completion and keeps its server permit
+        //    held until it finishes.
+        let session1 = core.open_session(SessionGrant::OWNER).unwrap();
+        session1.greet();
+        let (to_s1, in_s1) = mpsc::channel(16);
+        let (out_s1, _from_s1) = mpsc::channel(16);
+        let mut wire1 = ChannelWire {
+            incoming: in_s1,
+            outgoing: out_s1,
+        };
+        let (entered1_tx, mut entered1_rx) = mpsc::unbounded_channel();
+        let (done1_tx, mut done1_rx) = mpsc::unbounded_channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel::<()>();
+        let release1_rx = Arc::new(std::sync::Mutex::new(release1_rx));
+
+        let pump1 = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session1);
+            let server_permits = Arc::clone(&server_permits);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire1,
+                    2,
+                    server_permits,
+                    move |_, _, request| {
+                        let _ = entered1_tx.send(());
+                        let _ = release1_rx.lock().unwrap().recv();
+                        let _ = done1_tx.send(());
+                        ok_frame(request.id, json!({}))
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_s1.send(req(1, "devices.eject")).await.unwrap();
+        drop(to_s1);
+        tokio::time::timeout(Duration::from_secs(60), pump1)
+            .await
+            .expect("session 1 exited on disconnect")
+            .unwrap();
+        // The detached slow call was not aborted by JoinSet drop.
+        tokio::time::timeout(Duration::from_secs(60), entered1_rx.recv())
+            .await
+            .expect("detached slow call started")
+            .unwrap();
+
+        // 2. While session 1's detached call is still running, session 2 hits
+        //    the shared server-wide permit cap, while its ordered calls still run.
+        let session2 = core.open_session(SessionGrant::OWNER).unwrap();
+        session2.greet();
+        let (to_s2, in_s2) = mpsc::channel(16);
+        let (out_s2, mut from_s2) = mpsc::channel(16);
+        let mut wire2 = ChannelWire {
+            incoming: in_s2,
+            outgoing: out_s2,
+        };
+        let (entered2_tx, mut entered2_rx) = mpsc::unbounded_channel();
+        let (done2_tx, mut done2_rx) = mpsc::unbounded_channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel::<()>();
+        let release2_rx = Arc::new(std::sync::Mutex::new(release2_rx));
+
+        let pump2 = tokio::spawn({
+            let core = Arc::clone(&core);
+            let session = Arc::clone(&session2);
+            let server_permits = Arc::clone(&server_permits);
+            async move {
+                exchange_with(
+                    &core,
+                    &session,
+                    &mut wire2,
+                    2,
+                    server_permits,
+                    move |_, _, request| {
+                        if request.method == "devices.eject" {
+                            let _ = entered2_tx.send(());
+                            let _ = release2_rx.lock().unwrap().recv();
+                            let _ = done2_tx.send(());
+                        }
+                        ok_frame(request.id, json!({}))
+                    },
+                )
+                .await;
+            }
+        });
+
+        to_s2.send(req(10, "devices.eject")).await.unwrap();
+        let Frame::Response(refused) = next_frame(&mut from_s2).await else {
+            panic!("expected server-wide too_many_calls refusal");
+        };
+        assert_eq!(refused.id, Some(RequestId::Number(10)));
+        assert_eq!(refused.outcome.unwrap_err().kind(), ErrorCode::Unavailable);
+
+        to_s2.send(req(11, "devices.get")).await.unwrap();
+        let Frame::Response(ordered) = next_frame(&mut from_s2).await else {
+            panic!("expected ordered call to succeed");
+        };
+        assert_eq!(ordered.id, Some(RequestId::Number(11)));
+        assert!(ordered.outcome.is_ok());
+
+        // Release session 1's detached call; wait for it to release its permit.
+        release1_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), done1_rx.recv())
+            .await
+            .expect("detached call 1 completed")
+            .unwrap();
+        // Wait until the server permit is actually returned (one-shot acquire & drop).
+        drop(
+            tokio::time::timeout(Duration::from_secs(60), server_permits.acquire())
+                .await
+                .expect("server permit returned after detached call 1")
+                .unwrap(),
+        );
+
+        // 3. Session 2 now acquires the freed server permit; closing session 2
+        //    while its slow call is running exits the transport promptly while
+        //    the slow call still finishes and frees the server permit.
+        to_s2.send(req(12, "devices.eject")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), entered2_rx.recv())
+            .await
+            .expect("session 2 slow call started")
+            .unwrap();
+        assert_eq!(server_permits.available_permits(), 0);
+        session2.close();
+        tokio::time::timeout(Duration::from_secs(60), pump2)
+            .await
+            .expect("session 2 exited on close")
+            .unwrap();
+        assert_eq!(server_permits.available_permits(), 0);
+
+        release2_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), done2_rx.recv())
+            .await
+            .expect("detached call 2 completed after session close")
+            .unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_secs(60), server_permits.acquire())
+                .await
+                .expect("server permit returned after detached call 2")
+                .unwrap(),
+        );
     }
 }

@@ -24,6 +24,84 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+pub(crate) fn is_hidden_removable(_: &Path) -> bool {
+    false
+}
+
+/// Every mounted volume that can be taken away.
+pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
+    super::linux_volumes::Places::default().volumes()
+}
+
+/// What tells the disk a volume is on from every other.
+pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
+    super::linux_volumes::Places::default()
+        .on_disk(volume)
+        .map(|(disk, ..)| disk)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+/// Unmounts a volume and powers its disk off.
+pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
+    let places = super::linux_volumes::Places::default();
+    super::linux_volumes::eject(&places, volume, &udisks)
+}
+
+/// Asks udisks, which a user may ask without being root.
+fn udisks(verb: &str, device: &str) -> std::io::Result<()> {
+    let output = Command::new("udisksctl")
+        .args([verb, "--no-user-interaction", "-b", device])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if said.contains("busy") || said.contains("Busy") {
+        std::io::Error::new(std::io::ErrorKind::ResourceBusy, said)
+    } else {
+        std::io::Error::other(said)
+    })
+}
+
+/// Calls `wake` when something is mounted or unmounted: the kernel marks its
+/// list of mounts then.
+pub(crate) fn watch_volumes(wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let mounts = std::fs::File::open("/proc/self/mountinfo").ok()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("ritornel-mounts".to_owned())
+        .spawn(move || {
+            // It looks up this often to see whether it is to end.
+            let second = Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            while !stopped.load(Ordering::SeqCst) {
+                let mut fds = [PollFd::new(&mounts, PollFlags::PRI | PollFlags::ERR)];
+                match poll(&mut fds, Some(&second)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(_) => wake(),
+                    Err(_) => return,
+                }
+            }
+        })
+        .ok()?;
+    Some(Box::new(Stop(stop)))
+}
+
 /// Where systemd looks for a user's own units.
 fn units_dir(env: Env<'_>) -> Result<PathBuf, Error> {
     let config = env("XDG_CONFIG_HOME")

@@ -34,6 +34,11 @@ pub struct Derivative<'a> {
 }
 
 impl Derivative<'_> {
+    /// What the encode is kept by.
+    pub fn key(&self) -> Result<blake3::Hash, Error> {
+        Ok(self.object()?.key)
+    }
+
     pub(super) fn object(&self) -> Result<Object, Error> {
         let codec = match self.profile.target {
             Target::Mp3 { .. } => Codec::Mp3,

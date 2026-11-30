@@ -21,6 +21,16 @@ pub const MAX_SESSIONS: usize = 64;
 /// Maximum number of remote players one client session can watch.
 pub(crate) const MAX_FOLLOWED_PLAYERS: usize = 64;
 
+/// How many slow calls (`dispatch::is_slow_call`) one session may run
+/// concurrently alongside its ordered calls.
+pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
+
+/// How many slow calls (`dispatch::is_slow_call`) may run concurrently across
+/// the whole server, including calls detached when a session closes. Keeps
+/// slow work well below Tokio's blocking thread pool limit even if clients
+/// disconnect and reconnect while slow calls are in flight.
+pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
+
 /// How long a connection has to send the whole head of a request, counted
 /// from when the server starts waiting for one. It is also how long a
 /// connection may sit between requests, so one that says nothing is closed
@@ -56,6 +66,10 @@ pub(crate) const PLAYER_CALL_WAIT: Duration = Duration::from_secs(4);
 /// turn, a second apart, each request with a timeout of its own, so a
 /// lookup can take far longer than any other call.
 pub(crate) const HUB_LOOKUP_WAIT: Duration = Duration::from_secs(600);
+
+/// The longest a satellite waits for its hub to eject or forget a device: a
+/// system writes out what is waiting first, and a slow card takes a while.
+pub(crate) const HUB_DEVICE_WAIT: Duration = Duration::from_secs(90);
 
 /// The bounds one server runs with. [`Default`] is what a server uses. A
 /// test makes them small, so that it reaches one without opening a hundred

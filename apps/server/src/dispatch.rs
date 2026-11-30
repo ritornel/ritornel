@@ -15,27 +15,27 @@ use ritornel_contract::methods::{
     self, AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, CorrectionsAnswer,
     CorrectionsAnswers, CorrectionsConfirm, CorrectionsDecline, CorrectionsDiscs, CorrectionsGet,
     CorrectionsKeepApart, CorrectionsList, CorrectionsLookup, CorrectionsPreview,
-    CorrectionsSummaryCall, CorrectionsUndo, EventsSubscribe, EventsUnsubscribe, HistoryAlbum,
-    HistoryAlbums, HistoryArtist, HistoryArtists, HistoryExport, HistoryOnThisDay, HistoryRebuild,
-    HistoryRecent, HistorySetZones, HistoryStreamCall, HistoryTrack, HistoryZones, IdentityDryRun,
-    IdentityReview, ImportsApply, ImportsDryRun, ImportsGet, ImportsList, ImportsStage,
-    ImportsUndo, InspectConflicts, InspectDbCall, InspectEntity, InspectPlay, InspectRuntime,
-    InspectTable, JobsCancel, JobsGet, JobsList, LastfmReportCall, LastfmSetScrobbling,
-    LastfmSignInFinish, LastfmSignInStart, LastfmSignOut, LastfmStatusCall, LastfmSync,
-    LibraryCreate, LibraryRevisions, LibrarySearch, LibrarySetSettings, LibrarySetWatching,
-    LibrarySettingsCall, LibraryStats, LinkConfirm, LinkCopiesCall, LinkInvite, LinkJoin,
-    LinkListen, LinkPing, LinkRenew, LinkRotate, LinkStatusCall, LinkTracksCall, LinkUnlink,
-    ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, Method,
-    PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
-    PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear, QueueMove, QueueRemove,
-    QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup, ServerHello, ServerLogsCall,
-    ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, SourcesList,
-    SourcesTracks, TracksGet,
+    CorrectionsSummaryCall, CorrectionsUndo, DevicesEject, DevicesForget, DevicesFormats,
+    EventsSubscribe, EventsUnsubscribe, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
+    HistoryExport, HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetZones,
+    HistoryStreamCall, HistoryTrack, HistoryZones, IdentityDryRun, IdentityReview, ImportsApply,
+    ImportsDryRun, ImportsGet, ImportsList, ImportsStage, ImportsUndo, InspectConflicts,
+    InspectDbCall, InspectEntity, InspectPlay, InspectRuntime, InspectTable, JobsCancel, JobsGet,
+    JobsList, LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart,
+    LastfmSignOut, LastfmStatusCall, LastfmSync, LibraryCreate, LibraryRevisions, LibrarySearch,
+    LibrarySetSettings, LibrarySetWatching, LibrarySettingsCall, LibraryStats, LinkConfirm,
+    LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing, LinkRenew, LinkRotate,
+    LinkStatusCall, LinkTracksCall, LinkUnlink, ListClose, ListLocate, ListOpen, ListSectionsCall,
+    ListWindowCall, MediaTokenCall, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay,
+    PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear,
+    QueueMove, QueueRemove, QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup,
+    ServerHello, ServerLogsCall, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
+    SourcesAdd, SourcesList, SourcesTracks, TracksGet,
 };
 use ritornel_contract::{
     ART_SIZES, CONTRACT_VERSION, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams, Id,
     LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT,
-    Permission, PublicDescriptor, Receipt, ReceiptStatus, Response, RpcError, ServerInfo,
+    Permission, PublicDescriptor, Receipt, ReceiptStatus, Request, Response, RpcError, ServerInfo,
     ServerRole, ServersEvent, Versions, capability, descriptor_proof, hex,
 };
 use ritornel_engine::{
@@ -58,6 +58,7 @@ mod backup;
 mod calls;
 mod churn;
 mod corrections;
+mod devices;
 mod export;
 mod external;
 mod handoff;
@@ -85,6 +86,7 @@ pub(crate) use transcode::Transcodes;
 pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
+pub(crate) use devices::track_row;
 pub(crate) use external::{Slot, follow_devices};
 use lists::Fanout;
 pub(crate) use lists::NoCover;
@@ -120,12 +122,32 @@ impl std::fmt::Display for LogText<'_> {
 pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
 /// What became of a frame a transport handed over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Received {
-    /// It was read, and whatever answers it is queued.
-    Taken,
-    /// It was over the limit and was not read. The transport closes.
+    /// A request to answer on a blocking thread with [`Core::dispatch_request`].
+    Request(Request),
+    /// Handled already: a reply to a hub call, a notification, or a
+    /// malformed frame whose error response was queued.
+    Handled,
+    /// Over the limit and not read. The transport closes.
     Refused,
+}
+
+/// Whether a call may run beside a session's ordered calls once the session
+/// has greeted: calls that wait on a device, the disk or the network and would
+/// otherwise stall other screens or playback on the same socket.
+pub(crate) fn is_slow_call(method: &str) -> bool {
+    matches!(
+        method,
+        DevicesEject::NAME
+            | DevicesForget::NAME
+            | DevicesFormats::NAME
+            | CorrectionsLookup::NAME
+            | ServerBackup::NAME
+            | HistoryExport::NAME
+            | InspectRuntime::NAME
+            | ServerLogsCall::NAME
+    )
 }
 
 /// The databases a running server has open.
@@ -133,7 +155,9 @@ pub(crate) enum Received {
 pub(crate) struct Stores {
     /// `server.db`.
     server: Arc<ServerStore>,
-    adding_source: Mutex<()>,
+    /// Held while a folder is registered, as a source or for a device: each
+    /// is checked against every other.
+    registering: Mutex<()>,
     /// `library.db`, on a server that is a hub. Creating a library puts it
     /// here, and holds this for writing while it does, so that of two calls
     /// to create one the second finds the first's.
@@ -144,9 +168,15 @@ impl Stores {
     pub(crate) fn new(server: impl Into<Arc<ServerStore>>, library: Option<LibraryStore>) -> Self {
         Self {
             server: server.into(),
-            adding_source: Mutex::default(),
+            registering: Mutex::default(),
             library: RwLock::new(library),
         }
+    }
+
+    /// Runs `work` with the library, where there is one.
+    fn with_library<T>(&self, work: impl FnOnce(&ServerStore, &LibraryStore) -> T) -> Option<T> {
+        let library = self.library.read().unwrap_or_else(PoisonError::into_inner);
+        library.as_ref().map(|library| work(&self.server, library))
     }
 }
 
@@ -154,6 +184,8 @@ impl Stores {
 #[derive(Debug)]
 pub(crate) struct Core {
     devices: tokio::sync::watch::Sender<crate::external::discovery::Devices>,
+    /// The players and folders the library is synced to.
+    synced: crate::devices::Devices,
     discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
     pub(crate) stream_tokens: crate::external::StreamTokens,
@@ -203,6 +235,9 @@ pub(crate) struct Core {
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     bounds: Bounds,
+    /// Server-wide bound on concurrent slow calls across all sessions,
+    /// including calls detached after a session closes.
+    slow_calls: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<Sessions>,
     /// What wakes the worker that runs jobs.
     jobs: crate::jobs::Wake,
@@ -329,7 +364,8 @@ impl Core {
         entropy: Arc<dyn Entropy>,
         bounds: Bounds,
     ) -> Result<Self, Error> {
-        let fanout = Arc::new(Fanout::default());
+        let synced = crate::devices::Devices::default();
+        let fanout = Arc::new(Fanout::telling(synced.lines()));
         if let Some(library) = stores
             .library
             .read()
@@ -372,6 +408,7 @@ impl Core {
         })?;
         Ok(Self {
             fanout,
+            synced,
             devices: tokio::sync::watch::channel(Default::default()).0,
             discovery_config: Default::default(),
             discovery: Default::default(),
@@ -399,6 +436,9 @@ impl Core {
             clock,
             entropy,
             bounds,
+            slow_calls: Arc::new(tokio::sync::Semaphore::new(
+                crate::bounds::MAX_SERVER_SLOW_CALLS,
+            )),
             server_id: identity.server_id,
             started_at_ms,
             started_at: std::time::Instant::now(),
@@ -440,6 +480,26 @@ impl Core {
 
     pub(crate) fn server_id(&self) -> Id {
         self.server_id
+    }
+
+    /// The players and folders the library is synced to.
+    pub(crate) fn synced(&self) -> &crate::devices::Devices {
+        &self.synced
+    }
+
+    /// A new ID.
+    pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
+        ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
+    }
+
+    /// A new ID, for a device to compare.
+    pub(crate) fn new_token(&self) -> Result<ritornel_device::Token, ritornel_engine::Error> {
+        Ok(ritornel_device::Token(*self.new_id()?.as_bytes()))
+    }
+
+    /// The runtime the server runs on.
+    pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime.clone()
     }
 
     /// This server's public key, as 64 hex digits.
@@ -717,6 +777,7 @@ impl Core {
         // fallback, including before the first connection after startup.
         if matches!(this.role, ServerRole::Hub | ServerRole::Satellite) {
             capabilities.push(capability::PLAYERS.to_owned());
+            capabilities.push(capability::DEVICES.to_owned());
         }
         if self.has_player() {
             capabilities.push(capability::PLAYBACK.to_owned());
@@ -1023,13 +1084,22 @@ impl Core {
         self.stores.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes one frame as text from a session's transport, and queues what
-    /// answers it on the session.
+    /// Server-wide semaphore bounding concurrent slow calls across all
+    /// sessions, including calls detached when a session closes.
+    pub(crate) fn slow_calls(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.slow_calls
+    }
+
+    /// Takes one frame as text from a session's transport.
     ///
     /// A frame over [`MAX_MESSAGE_BYTES`] is not read at all, and the
     /// transport must close. The limit is checked here, before anything is
     /// decoded, so that it holds on every transport. The socket also sets
     /// it on its own codec, so an oversized message is never buffered.
+    ///
+    /// Malformed frames, notifications and replies to hub calls are handled
+    /// immediately; requests are returned to be answered on a blocking thread
+    /// with [`Self::dispatch_request`].
     pub(crate) fn receive(&self, session: &Session, text: &str) -> Received {
         if text.len() > MAX_MESSAGE_BYTES {
             debug!(
@@ -1039,34 +1109,43 @@ impl Core {
             );
             return Received::Refused;
         }
-        let answer = match Frame::decode(text) {
-            Ok(frame) => self.dispatch(session, frame),
-            Err(malformed) => Some(Frame::Response(malformed.into_response())),
-        };
-        if let Some(answer) = answer {
-            session.reply(answer);
+        match Frame::decode(text) {
+            Ok(Frame::Request(request)) => Received::Request(request),
+            Ok(Frame::Response(response)) => {
+                session.answered(response);
+                Received::Handled
+            }
+            Ok(Frame::Notification(_)) => Received::Handled,
+            Err(malformed) => {
+                session.reply(Frame::Response(malformed.into_response()));
+                Received::Handled
+            }
         }
-        Received::Taken
+    }
+
+    /// Answers one decoded request on a blocking thread and returns its
+    /// response frame.
+    pub(crate) fn dispatch_request(&self, session: &Session, request: Request) -> Frame {
+        let outcome = self.call(session, &request.method, request.params);
+        if let Err(failed) = &outcome
+            && failed.kind() == ErrorCode::Internal
+        {
+            error!(session = session.id(), error = %failed.message, "a call failed");
+        }
+        Frame::Response(Response {
+            id: Some(request.id),
+            outcome,
+        })
     }
 
     /// Answers one decoded frame from a session.
     ///
     /// It may read the disk and the database and so may wait. A transport
     /// runs it where waiting is allowed, never on an async worker.
+    #[cfg(test)]
     pub(crate) fn dispatch(&self, session: &Session, frame: Frame) -> Option<Frame> {
         match frame {
-            Frame::Request(request) => {
-                let outcome = self.call(session, &request.method, request.params);
-                if let Err(failed) = &outcome
-                    && failed.kind() == ErrorCode::Internal
-                {
-                    error!(session = session.id(), error = %failed.message, "a call failed");
-                }
-                Some(Frame::Response(Response {
-                    id: Some(request.id),
-                    outcome,
-                }))
-            }
+            Frame::Request(request) => Some(self.dispatch_request(session, request)),
             Frame::Response(response) => {
                 session.answered(response);
                 None
@@ -1289,6 +1368,7 @@ impl Core {
             LibraryCreate::NAME => run::<LibraryCreate>(params, |params| {
                 let created = self.create_library(stores, session, &params);
                 self.wake_watch();
+                self.look_at_devices();
                 created
             }),
             SourcesList::NAME => {
@@ -1312,21 +1392,9 @@ impl Core {
                     || Ok("{}".into()),
                 )
             }),
-            // No device is reached by this build, and the descriptor says so
-            // by leaving the capability out.
-            methods::DevicesList::NAME => run::<methods::DevicesList>(params, no_devices),
-            methods::DevicesGet::NAME => run::<methods::DevicesGet>(params, no_devices),
-            methods::DevicesFormats::NAME => run::<methods::DevicesFormats>(params, no_devices),
-            methods::DevicesActions::NAME => run::<methods::DevicesActions>(params, no_devices),
-            methods::DevicesMusic::NAME => run::<methods::DevicesMusic>(params, no_devices),
-            methods::DevicesUnmanaged::NAME => run::<methods::DevicesUnmanaged>(params, no_devices),
-            methods::DevicesPlays::NAME => run::<methods::DevicesPlays>(params, no_devices),
-            methods::DevicesSet::NAME => run::<methods::DevicesSet>(params, no_devices),
-            methods::DevicesAddFolder::NAME => run::<methods::DevicesAddFolder>(params, no_devices),
-            methods::DevicesResolve::NAME => run::<methods::DevicesResolve>(params, no_devices),
-            methods::DevicesSync::NAME => run::<methods::DevicesSync>(params, no_devices),
-            methods::DevicesEject::NAME => run::<methods::DevicesEject>(params, no_devices),
-            methods::DevicesForget::NAME => run::<methods::DevicesForget>(params, no_devices),
+            name if name.starts_with("devices.") => {
+                self.devices_call(stores, session, name, params)
+            }
             ScanStart::NAME => run::<ScanStart>(params, |params| {
                 self.scan_start(stores, session, &params, show_paths)
             }),
@@ -1966,14 +2034,6 @@ fn run<M: Method>(
     })
 }
 
-/// The answer to every `devices.*` call of a server that syncs no devices.
-fn no_devices<P, R>(_: P) -> Result<R, RpcError> {
-    Err(
-        RpcError::new(ErrorCode::Unsupported, "this server syncs no devices")
-            .with_detail("reason", "no_devices"),
-    )
-}
-
 fn read_params<M: Method>(params: Option<Value>) -> Result<M::Params, RpcError> {
     // Params are by name. A frame may leave out an empty object.
     let params = match params {
@@ -2043,6 +2103,107 @@ mod tests {
         let session = core.open_session(grant).unwrap();
         call(core, &session, "server.hello", Some(hello())).unwrap();
         session
+    }
+
+    #[test]
+    fn folders_are_registered_while_the_library_is_asked_for_to_be_written() {
+        let (core, scratch) = core();
+        let core = Arc::new(core);
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = json!({ "idempotencyKey": Id::from_bytes([9; 16]) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        // Two ways to register one, one that writes both files, what takes
+        // the library to itself, and a backup, which takes both files: each
+        // waits for another, and none for ever.
+        assert!(core.backups.set(crate::backup::Backups::new(None)).is_ok());
+        let (done, over) = std::sync::mpsc::channel();
+        let path = scratch.path().join("invented");
+        let path = path.to_str().unwrap().to_owned();
+        for (kind, method) in [
+            (2_u8, "sources.add"),
+            (3, "devices.addFolder"),
+            (4, "devices.forget"),
+            (1, "library.create"),
+        ] {
+            let (core, session, done) = (Arc::clone(&core), Arc::clone(&session), done.clone());
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for at in 1..=250 {
+                    let mut key = [kind; 16];
+                    key[0] = at;
+                    let key = Id::from_bytes(key);
+                    // A source is added and writes both, and nothing else is
+                    // there: no folder, no device, and a library already.
+                    let path = match kind {
+                        2 => {
+                            let path = format!("{path}/{at}");
+                            std::fs::create_dir_all(&path).unwrap();
+                            path
+                        }
+                        _ => format!("{path}/gone"),
+                    };
+                    let params = match kind {
+                        1 => json!({ "idempotencyKey": key }),
+                        4 => json!({ "idempotencyKey": key, "deviceId": key }),
+                        _ => json!({
+                            "idempotencyKey": key, "path": path, "name": format!("invented {at}"),
+                        }),
+                    };
+                    let answer = call(&core, &session, method, Some(params));
+                    assert_eq!(answer.is_ok(), kind == 2, "{method}: {answer:?}");
+                }
+                done.send(method).unwrap();
+            });
+        }
+        std::thread::spawn(move || {
+            for _ in 1..=250 {
+                drop(core.backups.get().unwrap().alone());
+            }
+            done.send("server.backup").unwrap();
+        });
+        for _ in 0..5 {
+            over.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("each is answered");
+        }
+    }
+
+    #[test]
+    fn a_call_that_waits_for_a_backup_holds_up_nothing_that_writes_the_library() {
+        let (core, scratch) = core();
+        let core = Arc::new(core);
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = |key: u8| json!({ "idempotencyKey": Id::from_bytes([key; 16]) });
+        call(&core, &session, "library.create", Some(create(9))).unwrap();
+        assert!(core.backups.set(crate::backup::Backups::new(None)).is_ok());
+        for (at, method) in [(1, "devices.addFolder"), (2, "devices.forget")] {
+            let backup = core.backups.get().unwrap().alone();
+            let waits = {
+                let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+                let gone = scratch.path().join("gone");
+                std::thread::spawn(move || {
+                    let key = Id::from_bytes([at; 16]);
+                    let params = match method {
+                        "devices.forget" => json!({ "idempotencyKey": key, "deviceId": key }),
+                        _ => json!({ "idempotencyKey": key, "path": gone, "name": "invented" }),
+                    };
+                    assert!(call(&core, &session, method, Some(params)).is_err());
+                })
+            };
+            // Wherever that call has got to, the library may be had.
+            let (done, over) = std::sync::mpsc::channel();
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    assert!(call(&core, &session, "library.create", Some(create(8))).is_err());
+                    std::thread::yield_now();
+                }
+                done.send(()).unwrap();
+            });
+            over.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the library is never had");
+            drop(backup);
+            waits.join().unwrap();
+        }
     }
 
     #[test]
@@ -3336,10 +3497,10 @@ mod tests {
         session.reply(marker());
         assert_eq!(now(session.next()), Some(marker()));
 
-        assert_eq!(
-            core.receive(&session, &frame(MAX_MESSAGE_BYTES)),
-            Received::Taken
-        );
+        let Received::Request(request) = core.receive(&session, &frame(MAX_MESSAGE_BYTES)) else {
+            panic!("a frame at the limit was accepted as a request");
+        };
+        session.reply(core.dispatch_request(&session, request));
         let Some(Frame::Response(response)) = now(session.next()) else {
             panic!("an answer was queued");
         };

@@ -100,6 +100,14 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         audio_pace: None,
         log_level: Some(settings.log_level),
         origins: settings.origins,
+        devices: crate::DevicesRun {
+            // `RITORNEL_TEST_NO_VOLUMES`, for the tests alone, leaves the
+            // machine's own players and cards out of them.
+            host: env("RITORNEL_TEST_NO_VOLUMES")
+                .is_none()
+                .then(|| Arc::new(crate::SystemVolumes) as Arc<dyn crate::VolumeHost>),
+            ..crate::DevicesRun::default()
+        },
     };
     let run = run(held, args, settings, clock, entropy, jobs, out);
     match &run {

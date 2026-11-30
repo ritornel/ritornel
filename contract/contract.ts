@@ -9667,7 +9667,8 @@ export type SyncDeviceGroupRow = {
    */
   artist: string | null,
   /**
-   * The cover.
+   * The cover for album groups, or the artist's portrait (falling back to a
+   * track's cover) for artist groups.
    */
   artId?: string,
   /**
@@ -9840,7 +9841,8 @@ export type SyncDeviceMusicGroupRow = {
    */
   artist: string | null,
   /**
-   * The cover.
+   * The cover for album groups, or the artist's portrait (falling back to a
+   * track's cover) for artist groups.
    */
   artId?: string,
   /**
