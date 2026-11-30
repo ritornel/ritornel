@@ -373,7 +373,9 @@ impl Open {
             .detail
             .as_ref()
             .is_some_and(|detail| detail.capabilities.plays);
-        let auto = self.auto.unwrap_or(View::OnDevice);
+        let auto = self
+            .auto
+            .unwrap_or_else(|| self.detail.as_ref().map_or(View::OnDevice, opens_on));
         match self.view.unwrap_or(auto) {
             View::History if !plays => auto,
             view => view,
@@ -390,6 +392,21 @@ impl Open {
         let running = self.running().is_some();
         if running {
             self.skip_retags = None;
+        }
+        // Right after a run ends, or while a ready device is being read with
+        // no plan yet, hold the automatic view choice until the fresh plan
+        // lands or the device returns to Idle so a stopped or partial run
+        // never bounces to On device and choosing a device mid-read still
+        // settles on Changes once its plan arrives.
+        let waiting_for_plan = !running
+            && detail.plan.is_none()
+            && matches!(
+                detail.device.activity,
+                SyncDeviceActivity::Syncing | SyncDeviceActivity::Reading
+            )
+            && (self.ran || (self.auto.is_none() && detail.device.setup == SyncDeviceSetup::Ready));
+        if waiting_for_plan {
+            return;
         }
         if self.auto.is_none() || running != self.ran {
             self.auto = Some(opens_on(detail));
@@ -539,8 +556,9 @@ impl Open {
 }
 
 /// The part a device opens on, where the work is: Changes while a run is under
-/// way, its rules before it is set up, Changes while anything is to be done or
-/// went wrong, and otherwise what is on it.
+/// way, its rules before it is set up, Changes while anything is to be done,
+/// went wrong, or the plan is absent after an unfinished run, and otherwise
+/// what is on it.
 fn opens_on(detail: &SyncDeviceDetail) -> View {
     let running = detail
         .run
@@ -557,7 +575,12 @@ fn opens_on(detail: &SyncDeviceDetail) -> View {
         .as_ref()
         .is_some_and(|plan| super::changes::all(&plan.counts) > 0);
     let asks = detail.device.attention.level != SyncDeviceAttentionLevel::None;
-    if pending || asks {
+    let unfinished = detail.plan.is_none()
+        && detail
+            .run
+            .as_ref()
+            .is_some_and(|run| run.outcome != Some(SyncDeviceOutcome::Complete));
+    if pending || asks || unfinished {
         View::Changes
     } else {
         View::OnDevice
@@ -727,6 +750,9 @@ pub(crate) struct Devices {
     notices: Entity<Notices>,
     net: Option<Arc<Net>>,
     pub(crate) list: Option<Vec<SyncDevice>>,
+    /// Whether `list` was read through the current session, so its revisions
+    /// can be compared against `devices.get` answers.
+    list_here: bool,
     pub(crate) list_problem: Option<Problem>,
     list_reading: Reading,
     pub(crate) open: Option<Open>,
@@ -779,6 +805,7 @@ impl Devices {
             notices,
             net: None,
             list: None,
+            list_here: false,
             list_problem: None,
             list_reading: Reading::default(),
             open: None,
@@ -958,6 +985,7 @@ impl Devices {
         self.sets.clear();
         self.adding = false;
         // Nothing read through the last session is taken now.
+        self.list_here = false;
         self.list_reading = Reading::default();
         if let Some(open) = &mut self.open {
             open.reading = Reading::default();
@@ -1003,10 +1031,13 @@ impl Devices {
                 let _ = client.subscribe(&[Topic::Devices]).await;
             });
         }
-        if back && let Some(open) = &mut self.open {
+        if back {
             // The hub may have begun again while it was away.
-            open.read_here = false;
-            open.live = None;
+            self.list_here = false;
+            if let Some(open) = &mut self.open {
+                open.read_here = false;
+                open.live = None;
+            }
         }
         if began || back {
             self.read_all(cx);
@@ -1197,6 +1228,7 @@ impl Devices {
 
     /// The devices there are. The one chosen stays, or else the first is.
     fn listed(&mut self, mut list: Vec<SyncDevice>, cx: &mut Context<Self>) {
+        self.list_here = true;
         self.list_problem = None;
         // The one read by itself may be newer than the list has it.
         if let Some(read) = self
@@ -1329,6 +1361,7 @@ impl Devices {
             .iter_mut()
             .flatten()
             .find(|device| device.device_id == id)
+            && (!self.list_here || detail.device.device_revision >= listed.device_revision)
         {
             *listed = detail.device.clone();
         }

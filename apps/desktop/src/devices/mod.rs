@@ -505,9 +505,7 @@ impl DevicesPage {
     // ------------------------------------------------------------ the column
 
     fn column(&self, list: &[SyncDevice], clock: &Clock, cx: &Context<Self>) -> Div {
-        let open = self.devices.read(cx).open.as_ref();
-        let chosen = open.map(|open| open.id);
-        let read = open.and_then(|open| open.detail.as_ref());
+        let chosen = self.devices.read(cx).open.as_ref().map(|open| open.id);
         let ordered = model::in_order(list);
         let group = |device: &SyncDevice| match (device.setup, device.kind) {
             (SyncDeviceSetup::Ignored, _) => "Ignored",
@@ -535,7 +533,7 @@ impl DevicesPage {
             }
             last = Some(of);
             let here = chosen == Some(device.device_id);
-            column = column.child(self.tab(device, here, read.filter(|_| here), clock, cx));
+            column = column.child(self.tab(device, here, clock, cx));
         }
         column.child(
             div()
@@ -562,14 +560,10 @@ impl DevicesPage {
         &self,
         device: &SyncDevice,
         chosen: bool,
-        read: Option<&SyncDeviceDetail>,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let state = match read {
-            Some(detail) => words::state_read(detail, clock),
-            None => words::state(device, clock),
-        };
+        let state = words::state(device, clock);
         let id = device.device_id;
         let (name, icon, percent) = {
             let devices = self.devices.read(cx);

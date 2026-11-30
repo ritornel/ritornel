@@ -88,6 +88,15 @@ fn player(n: u8, name: &str) -> SyncDeviceDetail {
         "activity": "idle",
         "attention": { "level": "none", "reasons": [] },
         "toCopyBytes": 2_600_000_000_u64,
+        "counts": {
+            "add": count(14, 2_000_000_000),
+            "replace": {
+                "tags": count(30, 590_000_000), "cover": count(1, 10_000_000),
+                "audio": count(0, 0), "format": count(0, 0),
+            },
+            "remove": count(2, 600_000_000),
+            "conflict": count(0, 0), "blocked": count(0, 0),
+        },
         "lastSync": last_sync(NOW - DAY, "complete", 46, 46),
         "deviceRevision": 1,
         "facts": {
@@ -3741,28 +3750,67 @@ fn a_devices_state_says_what_it_does_then_what_is_wrong_then_where_it_is() {
         plan.figures.to_copy_bytes = 0;
         plan.counts.add = Default::default();
         plan.counts.replace = Default::default();
+        device.device.counts = Some(plan.counts);
     }
-    // The list cannot say whether anything is to be removed, so it is
-    // neither green nor amber. Where it has been read, it is known.
+    // With `counts` on `SyncDevice`, the list and the read detail agree:
+    // removals-only says how many tracks to remove, and an empty plan is green
+    // "Up to date" whether selected or not.
+    assert_eq!(say(&device), read(&device));
     assert_eq!(
-        column(&say(&device)),
-        (Mark::here(Status::Quiet), "Nothing to copy")
+        (
+            say(&device).mark,
+            say(&device).words.as_str(),
+            say(&device).column()
+        ),
+        (
+            Mark::here(Status::Need),
+            "Changes pending",
+            "2 tracks to remove"
+        )
     );
+    // Retags or conflicts with zero bytes to copy and zero removals say
+    // "Changes pending" in both the column and the pill.
+    let mut retags_only = device.clone();
+    if let Some(plan) = &mut retags_only.plan {
+        plan.counts.remove = Default::default();
+        plan.counts.replace.tags.tracks = 4;
+        retags_only.device.counts = Some(plan.counts);
+    }
+    assert_eq!(say(&retags_only), read(&retags_only));
     assert_eq!(
-        (read(&device).words.as_str(), read(&device).column()),
-        ("Changes pending", "2 tracks to remove")
+        (
+            say(&retags_only).mark,
+            say(&retags_only).words.as_str(),
+            say(&retags_only).column()
+        ),
+        (
+            Mark::here(Status::Need),
+            "Changes pending",
+            "Changes pending"
+        )
+    );
+    // Defensive fallback when a server omits `counts` while sending zero bytes.
+    let mut without_counts = device.clone();
+    without_counts.device.counts = None;
+    assert_eq!(
+        column(&say(&without_counts)),
+        (Mark::here(Status::Quiet), "Nothing to copy")
     );
     if let Some(plan) = &mut device.plan {
         plan.counts.remove.tracks = 0;
+        device.device.counts = Some(plan.counts);
     }
+    assert_eq!(say(&device), read(&device));
     assert_eq!(
-        column(&read(&device)),
+        column(&say(&device)),
         (Mark::here(Status::Ok), "Up to date")
     );
-    // With no plan yet, it is only known to be here.
+    // With no plan yet (or a spent plan), it is only known to be here.
     let mut unplanned = device.clone();
     unplanned.plan = None;
     unplanned.device.to_copy_bytes = None;
+    unplanned.device.counts = None;
+    assert_eq!(say(&unplanned), read(&unplanned));
     assert_eq!(
         column(&read(&unplanned)),
         (Mark::here(Status::Quiet), "Connected")
@@ -5101,4 +5149,272 @@ fn the_card_of_drawings_takes_the_keys_while_it_is_open(cx: &mut TestAppContext)
     assert!(press(&mut open, "right"));
     assert!(press(&mut open, "escape"));
     assert_eq!(open.fake.asked("devices.set").len(), sent);
+}
+
+#[gpui::test]
+fn column_status_does_not_flip_when_selecting_devices(cx: &mut TestAppContext) {
+    let mut clean = player(2, "Up To Date");
+    clean.device.to_copy_bytes = Some(0);
+    if let Some(plan) = &mut clean.plan {
+        plan.figures.to_copy_bytes = 0;
+        plan.counts = Default::default();
+        clean.device.counts = Some(plan.counts);
+    }
+    let mut removes = player(3, "Removals");
+    removes.device.to_copy_bytes = Some(0);
+    if let Some(plan) = &mut removes.plan {
+        plan.figures.to_copy_bytes = 0;
+        plan.counts = Default::default();
+        plan.counts.remove.tracks = 3;
+        removes.device.counts = Some(plan.counts);
+    }
+    let fake = Fake::with(vec![player(1, "Busy"), clean, removes]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    let clock = clock();
+    let column_states = |open: &Open| {
+        open.look(|devices| {
+            devices
+                .list
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|device| {
+                    let state = words::state(device, &clock);
+                    (device.name.clone(), state.mark, state.column().to_owned())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Only the chosen device is fetched via `devices.get`; unselected rows
+    // already carry full `counts` from `devices.list`.
+    assert_eq!(open.fake.asked("devices.get").len(), 1);
+    let expected = vec![
+        (
+            "Busy".to_owned(),
+            Mark::here(Status::Need),
+            "2.6 GB to sync".to_owned(),
+        ),
+        (
+            "Up To Date".to_owned(),
+            Mark::here(Status::Ok),
+            "Up to date".to_owned(),
+        ),
+        (
+            "Removals".to_owned(),
+            Mark::here(Status::Need),
+            "3 tracks to remove".to_owned(),
+        ),
+    ];
+    assert_eq!(column_states(&open), expected);
+
+    // Selecting and deselecting each device keeps every column row identical
+    // and agrees with the chosen device's header state.
+    for chosen in [2_u8, 3, 1] {
+        open.choose(chosen);
+        open.settle();
+        assert_eq!(column_states(&open), expected);
+        let Some(detail) =
+            open.look(|devices| devices.open.as_ref().and_then(|o| o.detail.clone()))
+        else {
+            unreachable!("chosen device detail missing");
+        };
+        assert_eq!(
+            words::state(&detail.device, &clock),
+            words::state_read(&detail, &clock)
+        );
+    }
+}
+
+#[gpui::test]
+fn post_run_settle_holds_changes_until_fresh_plan_or_idle(cx: &mut TestAppContext) {
+    let mut first = player(1, "Player");
+    first.device.activity = SyncDeviceActivity::Syncing;
+    first.run = Some(running(1, true));
+    let Some(pre_plan) = first.plan.clone() else {
+        unreachable!("initial plan missing");
+    };
+    let second = player(2, "Other");
+    let fake = Fake::with(vec![first, second]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // 1. Run ends while the server is still `Syncing` (carry before `turn(Reading)`)
+    // and hides the spent pre-run plan (`plan: None`). The page must stay on
+    // Changes instead of bouncing to On device.
+    let mut stopped_run = running(1, false);
+    stopped_run.state = SyncDeviceRunState::Ended;
+    stopped_run.outcome = Some(ritornel_contract::SyncDeviceOutcome::Stopped);
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Syncing;
+        device.device.device_revision = 2;
+        device.device.to_copy_bytes = None;
+        device.device.counts = None;
+        device.run = Some(stopped_run.clone());
+        device.plan = None;
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // Transitions to `Reading` with `plan: None` -> still holds Changes.
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Reading;
+        device.device.device_revision = 3;
+    });
+    open.heard(1, &[SyncDeviceChange::State], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // 2. Switching away and choosing the device back mid-read must NOT lock
+    // `auto` to On device; it previews Changes and settles on Changes when the
+    // fresh plan with remaining work lands.
+    open.choose(2);
+    open.settle();
+    open.choose(1);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    let mut remaining = pre_plan.clone();
+    remaining.plan_revision = pre_plan.plan_revision + 1;
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Idle;
+        device.device.device_revision = 4;
+        device.device.to_copy_bytes = Some(remaining.figures.to_copy_bytes);
+        device.device.counts = Some(remaining.counts);
+        device.plan = Some(remaining);
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // 3. Another run completes cleanly -> holds Changes during post-run Reading,
+    // then settles on On device once the fresh empty plan arrives.
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Syncing;
+        device.device.device_revision = 5;
+        device.run = Some(running(2, true));
+    });
+    open.heard(1, &[SyncDeviceChange::State], Some(running(2, true)));
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    let mut complete_run = running(2, false);
+    complete_run.state = SyncDeviceRunState::Ended;
+    complete_run.outcome = Some(ritornel_contract::SyncDeviceOutcome::Complete);
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Reading;
+        device.device.device_revision = 6;
+        device.device.to_copy_bytes = None;
+        device.device.counts = None;
+        device.run = Some(complete_run);
+        device.plan = None;
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    let mut empty = pre_plan.clone();
+    empty.plan_revision = pre_plan.plan_revision + 2;
+    empty.figures.to_copy_bytes = 0;
+    empty.counts = Default::default();
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Idle;
+        device.device.device_revision = 7;
+        device.device.to_copy_bytes = Some(0);
+        device.device.counts = Some(empty.counts);
+        device.plan = Some(empty);
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::OnDevice));
+
+    // 4. Failed post-run read (`Idle`, `plan: None`, `read_failed` attention)
+    // settles on Changes instead of stalling.
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Syncing;
+        device.device.device_revision = 8;
+        device.run = Some(running(3, true));
+    });
+    open.heard(1, &[SyncDeviceChange::State], Some(running(3, true)));
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    let mut failed_read_run = running(3, false);
+    failed_read_run.state = SyncDeviceRunState::Ended;
+    failed_read_run.outcome = Some(ritornel_contract::SyncDeviceOutcome::Stopped);
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Idle;
+        device.device.device_revision = 9;
+        device.device.to_copy_bytes = None;
+        device.device.counts = None;
+        device.plan = None;
+        device.run = Some(failed_read_run);
+        asks(device, SyncDeviceAttentionLevel::Failed, &["read_failed"]);
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // 5. Stopped run unplugged during post-run read can briefly report Idle
+    // with `plan: None` and no attention before `attach` marks it Away and
+    // replans (`LastSeen`). It must stay on Changes rather than bouncing to
+    // On device and staying stuck there when the LastSeen plan arrives.
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Syncing;
+        device.device.device_revision = 10;
+        device.device.attention.level = SyncDeviceAttentionLevel::None;
+        device.device.attention.reasons.clear();
+        device.run = Some(running(4, true));
+    });
+    open.heard(1, &[SyncDeviceChange::State], Some(running(4, true)));
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    let mut detached_stopped = running(4, false);
+    detached_stopped.state = SyncDeviceRunState::Ended;
+    detached_stopped.outcome = Some(ritornel_contract::SyncDeviceOutcome::Stopped);
+    open.fake.change(1, |device| {
+        device.device.activity = SyncDeviceActivity::Idle;
+        device.device.device_revision = 11;
+        device.device.to_copy_bytes = None;
+        device.device.counts = None;
+        device.plan = None;
+        device.run = Some(detached_stopped);
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    let mut last_seen = pre_plan.clone();
+    last_seen.plan_revision = pre_plan.plan_revision + 3;
+    last_seen.basis = ritornel_contract::SyncDeviceBasis::LastSeen;
+    open.fake.change(1, |device| {
+        device.device.connection.attached = false;
+        device.device.activity = SyncDeviceActivity::Idle;
+        device.device.device_revision = 12;
+        device.device.to_copy_bytes = Some(last_seen.figures.to_copy_bytes);
+        device.device.counts = Some(last_seen.counts);
+        device.plan = Some(last_seen);
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Changes));
+
+    // 6. A user-chosen tile stays chosen across the post-run hold and settle.
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    assert_eq!(open.view(), Some(View::Rules));
+    open.fake.change(1, |device| {
+        device.device.connection.attached = true;
+        device.device.activity = SyncDeviceActivity::Reading;
+        device.device.device_revision = 13;
+        device.device.to_copy_bytes = None;
+        device.device.counts = None;
+        device.plan = None;
+    });
+    open.heard(1, &[SyncDeviceChange::State, SyncDeviceChange::Plan], None);
+    open.settle();
+    assert_eq!(open.view(), Some(View::Rules));
 }

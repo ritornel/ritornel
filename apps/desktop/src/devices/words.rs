@@ -8,13 +8,13 @@ use ritornel_contract::transcode::{Mp3, Target};
 use ritornel_contract::{
     Filter, Format, ListKind, Predicate, Query, RecordType, SortKey, SyncDevice,
     SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActivity,
-    SyncDeviceAmount, SyncDeviceAttentionLevel, SyncDeviceDelivery, SyncDeviceDetail,
-    SyncDeviceFigures, SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow,
-    SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLossless, SyncDeviceMode, SyncDeviceNotSent,
-    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRun, SyncDeviceSetup,
-    SyncDeviceSourceSpec, SyncDeviceSpeed, SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit,
-    SyncDeviceWhenFull,
+    SyncDeviceAmount, SyncDeviceAttentionLevel, SyncDeviceCounts, SyncDeviceDelivery,
+    SyncDeviceDetail, SyncDeviceFigures, SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes,
+    SyncDeviceHow, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLossless, SyncDeviceMode,
+    SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
+    SyncDevicePendingChange, SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRun,
+    SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSpeed, SyncDeviceStepName,
+    SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
@@ -174,28 +174,17 @@ fn standing(device: &SyncDevice, clock: &Clock) -> Option<State> {
     })
 }
 
-/// A device's state as the column of devices says it, of one known only by
-/// the list. Green is for what is done and amber for what waits, so one
-/// with something to copy is amber, and one whose plan is not known is
-/// neither.
-pub(crate) fn state(device: &SyncDevice, clock: &Clock) -> State {
-    standing(device, clock).unwrap_or_else(|| match device.to_copy_bytes {
-        // There may be something to remove, which the list does not say.
-        Some(0) => State::new(Mark::here(Status::Quiet), "Nothing to copy"),
-        Some(bytes) => State::new(
-            Mark::here(Status::Need),
-            &format!("{} to sync", size(bytes)),
-        ),
-        None => State::new(Mark::here(Status::Quiet), "Connected"),
-    })
-}
-
-/// The same of a device that has been read, as the pill beside its name says
-/// it: a word for how it stands, since the tiles say how much there is to
-/// do. The column has no tiles, and says how much.
-pub(crate) fn state_read(detail: &SyncDeviceDetail, clock: &Clock) -> State {
-    if let Some(said) = standing(&detail.device, clock) {
-        if detail.device.activity == SyncDeviceActivity::Syncing {
+/// A device's state from its standing and plan summary, shared by the column
+/// (`column()`, which says how much there is to do) and the pill beside its
+/// name (`words`, which says a word since the tiles say how much).
+fn state_with(
+    device: &SyncDevice,
+    counts: Option<&SyncDeviceCounts>,
+    to_copy_bytes: Option<u64>,
+    clock: &Clock,
+) -> State {
+    if let Some(said) = standing(device, clock) {
+        if device.activity == SyncDeviceActivity::Syncing {
             return State {
                 column: Some(said.words),
                 ..State::new(said.mark, "Syncing")
@@ -203,15 +192,24 @@ pub(crate) fn state_read(detail: &SyncDeviceDetail, clock: &Clock) -> State {
         }
         return said;
     }
-    let Some(plan) = &detail.plan else {
-        return state(&detail.device, clock);
+    let Some(counts) = counts else {
+        return match to_copy_bytes {
+            // Only when a server omits `counts`, so removals cannot be told
+            // from up to date.
+            Some(0) => State::new(Mark::here(Status::Quiet), "Nothing to copy"),
+            Some(bytes) => State {
+                column: Some(format!("{} to sync", size(bytes))),
+                ..State::new(Mark::here(Status::Need), "Changes pending")
+            },
+            None => State::new(Mark::here(Status::Quiet), "Connected"),
+        };
     };
-    if super::changes::all(&plan.counts) == 0 {
+    if super::changes::all(counts) == 0 {
         return State::new(Mark::here(Status::Ok), "Up to date");
     }
-    let removes = plan.counts.remove.tracks;
-    let column = if plan.figures.to_copy_bytes > 0 {
-        Some(format!("{} to sync", size(plan.figures.to_copy_bytes)))
+    let removes = counts.remove.tracks;
+    let column = if let Some(bytes) = to_copy_bytes.filter(|bytes| *bytes > 0) {
+        Some(format!("{} to sync", size(bytes)))
     } else if removes > 0 {
         Some(format!("{} to remove", plural(removes, "track")))
     } else {
@@ -221,6 +219,28 @@ pub(crate) fn state_read(detail: &SyncDeviceDetail, clock: &Clock) -> State {
         column,
         ..State::new(Mark::here(Status::Need), "Changes pending")
     }
+}
+
+/// A device's state as the column of devices says it, from what `devices.list`
+/// carries (`to_copy_bytes` and `counts`). Green is for what is done and amber
+/// for what waits.
+pub(crate) fn state(device: &SyncDevice, clock: &Clock) -> State {
+    state_with(device, device.counts.as_ref(), device.to_copy_bytes, clock)
+}
+
+/// A device's state once its detail has been read, as the pill beside its name
+/// says it: a word for how it stands, since the tiles say how much there is to
+/// do.
+pub(crate) fn state_read(detail: &SyncDeviceDetail, clock: &Clock) -> State {
+    let Some(plan) = &detail.plan else {
+        return state_with(&detail.device, None, detail.device.to_copy_bytes, clock);
+    };
+    state_with(
+        &detail.device,
+        Some(&plan.counts),
+        Some(plan.figures.to_copy_bytes),
+        clock,
+    )
 }
 
 /// Where a device that is not here went, beside its state: when it was
