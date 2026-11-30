@@ -22,11 +22,11 @@ use ritornel_client::contract::{
     SyncDeviceActions, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
     SyncDeviceChanged, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceConnection,
     SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceDone, SyncDeviceFormat, SyncDeviceFormats,
-    SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLossless, SyncDeviceLossy,
-    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams,
-    SyncDeviceParams, SyncDevicePlays, SyncDevicePurpose, SyncDeviceResolution, SyncDeviceRow,
-    SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceSyncParams,
-    SyncDeviceUnmanaged, SyncDeviceWhenFull, SyncDevicesList,
+    SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLossless,
+    SyncDeviceLossy, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
+    SyncDevicePageParams, SyncDeviceParams, SyncDevicePlays, SyncDevicePurpose,
+    SyncDeviceResolution, SyncDeviceRow, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSourceSpec,
+    SyncDeviceSyncParams, SyncDeviceUnmanaged, SyncDeviceWhenFull, SyncDevicesList,
 };
 use ritornel_client::local;
 use serde::Serialize;
@@ -169,6 +169,9 @@ pub(crate) struct SetArgs {
     pub(crate) read_plays: Option<Switch>,
     #[arg(long, value_enum)]
     pub(crate) scrobble_plays: Option<Switch>,
+    /// local or utc.
+    #[arg(long)]
+    pub(crate) log_clock: Option<String>,
     /// Days, or `never`.
     #[arg(long)]
     pub(crate) remind: Option<String>,
@@ -614,6 +617,11 @@ fn changes(args: &SetArgs) -> Result<SetSyncDeviceParams, Error> {
             .transpose()?,
         read_plays: on(args.read_plays),
         scrobble_plays: on(args.scrobble_plays),
+        log_clock: args
+            .log_clock
+            .as_deref()
+            .map(|clock| word::<SyncDeviceLogClock>(clock, "--log-clock is local or utc"))
+            .transpose()?,
         remind_after_days: args
             .remind
             .as_deref()
@@ -1006,6 +1014,9 @@ fn render(detail: &SyncDeviceDetail) -> String {
     if let Some(plays) = &detail.plays {
         lines.push(("Plays read", plays.count.to_string()));
     }
+    if let Some(clock) = detail.settings.log_clock {
+        lines.push(("Play log clock", said(&clock)));
+    }
     facts(&lines)
 }
 
@@ -1169,6 +1180,7 @@ mod tests {
             icon: Some("default".to_owned()),
             on_connect: Some("sync".to_owned()),
             read_plays: Some(Switch::Off),
+            log_clock: Some("utc".to_owned()),
             ..SetArgs::default()
         };
         let set = changes(&args).unwrap();
@@ -1179,11 +1191,17 @@ mod tests {
         assert_eq!(set.icon_key, Some(None));
         assert_eq!(set.on_connect, Some(SyncDeviceOnConnect::Sync));
         assert_eq!(set.read_plays, Some(false));
+        assert_eq!(set.log_clock, Some(SyncDeviceLogClock::Utc));
         let wrong = SetArgs {
             when_full: Some("burst".to_owned()),
             ..SetArgs::default()
         };
         assert!(matches!(changes(&wrong), Err(Error::Usage(_))));
+        let wrong_clock = SetArgs {
+            log_clock: Some("tai".to_owned()),
+            ..SetArgs::default()
+        };
+        assert!(matches!(changes(&wrong_clock), Err(Error::Usage(_))));
     }
 
     #[test]

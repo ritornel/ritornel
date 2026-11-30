@@ -19,11 +19,11 @@ use ritornel_contract::{
     SyncDeviceChange, SyncDeviceChanged, SyncDeviceClock, SyncDeviceCommandParams,
     SyncDeviceConflict, SyncDeviceConflictSide, SyncDeviceConnection, SyncDeviceDetail,
     SyncDeviceDone, SyncDeviceFacts, SyncDeviceFamily, SyncDeviceFormats, SyncDeviceGroupBy,
-    SyncDeviceGroupRow, SyncDeviceIcon, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogging,
-    SyncDeviceMode, SyncDeviceMusic, SyncDeviceMusicGroupRow, SyncDeviceMusicParams,
-    SyncDeviceMusicRow, SyncDeviceMusicTrackRow, SyncDeviceOnConnect, SyncDeviceOutcome,
-    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDevicePlan,
-    SyncDevicePlays, SyncDeviceProbe, SyncDeviceProblem, SyncDeviceProblemReason,
+    SyncDeviceGroupRow, SyncDeviceIcon, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogClock,
+    SyncDeviceLogging, SyncDeviceMode, SyncDeviceMusic, SyncDeviceMusicGroupRow,
+    SyncDeviceMusicParams, SyncDeviceMusicRow, SyncDeviceMusicTrackRow, SyncDeviceOnConnect,
+    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
+    SyncDevicePlan, SyncDevicePlays, SyncDeviceProbe, SyncDeviceProblem, SyncDeviceProblemReason,
     SyncDevicePurpose, SyncDeviceRoom, SyncDeviceRow, SyncDeviceRun, SyncDeviceRunState,
     SyncDeviceSetup, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceSpeed, SyncDeviceStarted,
     SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnmanaged, SyncDeviceUnmanagedFile,
@@ -227,8 +227,44 @@ fn worst(states: impl Iterator<Item = SyncDeviceActionState>) -> SyncDeviceActio
     states.min_by_key(|state| place(*state)).unwrap_or(Waiting)
 }
 
+/// Chooses the picture shown for a group row: album cover for albums, canonical
+/// artist portrait (falling back to the first track's cover) for artists, none
+/// for source or track groups.
+fn group_art(
+    by: SyncDeviceGroupBy,
+    artist: Option<&str>,
+    first_art: Option<Id>,
+    any_art: impl FnOnce() -> Option<Id>,
+    portraits: &HashMap<String, Id>,
+) -> Option<Id> {
+    match by {
+        SyncDeviceGroupBy::Album => first_art,
+        SyncDeviceGroupBy::Artist => artist
+            .and_then(|name| portraits.get(name).copied())
+            .or_else(any_art),
+        SyncDeviceGroupBy::Source | SyncDeviceGroupBy::Track => None,
+    }
+}
+
+/// Loads artist portraits when building top-level artist group rows.
+fn artist_portraits(
+    at: &Shown<'_>,
+    by: SyncDeviceGroupBy,
+    parent_id: Option<&str>,
+) -> Result<HashMap<String, Id>, RpcError> {
+    if by == SyncDeviceGroupBy::Artist && parent_id.is_none() {
+        at.library.artist_portraits_by_name().map_err(in_library)
+    } else {
+        Ok(HashMap::new())
+    }
+}
+
 /// The rows grouped, in the order each group is first met.
-fn groups(rows: &[(&PlanRow, SyncDeviceTrackRow)], by: SyncDeviceGroupBy) -> Vec<SyncDeviceRow> {
+fn groups(
+    rows: &[(&PlanRow, SyncDeviceTrackRow)],
+    by: SyncDeviceGroupBy,
+    portraits: &HashMap<String, Id>,
+) -> Vec<SyncDeviceRow> {
     let mut order: Vec<String> = Vec::new();
     let mut held: BTreeMap<String, Vec<&(&PlanRow, SyncDeviceTrackRow)>> = BTreeMap::new();
     for pair in rows {
@@ -248,6 +284,13 @@ fn groups(rows: &[(&PlanRow, SyncDeviceTrackRow)], by: SyncDeviceGroupBy) -> Vec
             let (_, title, artist) = group_of(first, by);
             let same_kind = rows.iter().all(|(row, _)| row.kind == first.kind);
             let same_reason = rows.iter().all(|(row, _)| row.reason == first.reason);
+            let art_id = group_art(
+                by,
+                artist.as_deref(),
+                first.detail.art,
+                || rows.iter().find_map(|(row, _)| row.detail.art),
+                portraits,
+            );
             Some(SyncDeviceRow::Group(SyncDeviceGroupRow {
                 group_id,
                 parent_id: None,
@@ -255,7 +298,7 @@ fn groups(rows: &[(&PlanRow, SyncDeviceTrackRow)], by: SyncDeviceGroupBy) -> Vec
                 reason: same_reason.then_some(first.reason),
                 title,
                 artist,
-                art_id: first.detail.art.filter(|_| by == SyncDeviceGroupBy::Album),
+                art_id,
                 tracks: rows.len() as u64,
                 album_tracks: first
                     .detail
@@ -431,6 +474,7 @@ fn music_groups(
     claims: &HashMap<i64, Id>,
     sources: &[SyncDeviceSourceSpec],
     pending_rows: &[PlanRow],
+    portraits: &HashMap<String, Id>,
 ) -> Vec<SyncDeviceMusicRow> {
     let mut held: BTreeMap<String, Vec<&SyncMusicItem>> = BTreeMap::new();
     let mut item_group: HashMap<Id, String> = HashMap::new();
@@ -469,12 +513,19 @@ fn music_groups(
             let pending = pending_by_group
                 .get(&group_id)
                 .and_then(|actions| summarize_pending(actions));
+            let art_id = group_art(
+                by,
+                artist.as_deref(),
+                first.art_id,
+                || rows.iter().find_map(|item| item.art_id),
+                portraits,
+            );
             Some(SyncDeviceMusicGroupRow {
                 group_id,
                 parent_id: None,
                 title,
                 artist,
-                art_id: first.art_id.filter(|_| by == SyncDeviceGroupBy::Album),
+                art_id,
                 tracks: rows.len() as u64,
                 album_tracks: first
                     .album_tracks
@@ -850,6 +901,54 @@ impl Shown<'_> {
             }
         };
         let sidecars = plan.as_ref().map_or(0, |(_, summary)| summary.sidecars);
+        let effective_log_clock = if description.logs_plays {
+            Some(
+                target
+                    .settings
+                    .log_clock
+                    .or_else(|| target.probe.as_ref().and_then(|probe| probe.log_clock))
+                    .unwrap_or(SyncDeviceLogClock::Local),
+            )
+        } else {
+            None
+        };
+        let probe = match target.probe.as_ref() {
+            Some(probe) => {
+                let clock = match probe.device_ms.zip(probe.host_ms) {
+                    Some((device_ms, host_ms)) => {
+                        let skew_ms = self
+                            .library
+                            .device_clock_skew_ms(
+                                target.id,
+                                effective_log_clock.unwrap_or(SyncDeviceLogClock::Local),
+                                device_ms,
+                                host_ms,
+                                probe.host_zone.as_deref(),
+                            )
+                            .map_err(in_library)?;
+                        Some(SyncDeviceClock {
+                            device_ms,
+                            host_ms,
+                            skew_ms,
+                        })
+                    }
+                    None => None,
+                };
+                let mut notes = probe.notes.clone();
+                if sidecars > 0 {
+                    notes.push("sidecars_present".to_owned());
+                }
+                Some(SyncDeviceProbe {
+                    read_at_ms: probe.read_at_ms,
+                    logging: probe.logging,
+                    clock,
+                    notes,
+                })
+            }
+            None => None,
+        };
+        let mut settings = target.settings.clone();
+        settings.log_clock = effective_log_clock;
         Ok(SyncDeviceDetail {
             device: self.with_plan(&now, target, plan.as_ref())?,
             facts: SyncDeviceFacts {
@@ -875,26 +974,12 @@ impl Shown<'_> {
                 eject: target.removable,
                 cover_sizes: description.cover_px,
             },
-            probe: target.probe.as_ref().map(|probe| SyncDeviceProbe {
-                read_at_ms: probe.read_at_ms,
-                logging: probe.logging,
-                clock: probe
-                    .device_ms
-                    .zip(probe.host_ms)
-                    .map(|(device_ms, host_ms)| SyncDeviceClock { device_ms, host_ms }),
-                notes: {
-                    let mut notes = probe.notes.clone();
-                    if sidecars > 0 {
-                        notes.push("sidecars_present".to_owned());
-                    }
-                    notes
-                },
-            }),
+            probe,
             room: plan.as_ref().map(|(plan, summary)| SyncDeviceRoom {
                 basis: basis(plan),
                 ..summary.room
             }),
-            settings: target.settings.clone(),
+            settings,
             sources: target
                 .sources
                 .iter()
@@ -1153,12 +1238,13 @@ impl Core {
             })
             .collect();
         let by = params.group_by.unwrap_or(SyncDeviceGroupBy::Track);
+        let portraits = artist_portraits(at, by, params.parent_id.as_deref())?;
         let found: Vec<SyncDeviceRow> = match (&params.parent_id, by) {
             (None, SyncDeviceGroupBy::Track) => shown
                 .into_iter()
                 .map(|(_, row)| SyncDeviceRow::Track(Box::new(row)))
                 .collect(),
-            (None, by) => groups(&shown, by),
+            (None, by) => groups(&shown, by, &portraits),
             (Some(parent), by) => shown
                 .into_iter()
                 .filter(|(row, _)| group_of(row, by).0 == *parent)
@@ -1245,11 +1331,19 @@ impl Core {
             }))
         };
 
+        let portraits = artist_portraits(at, by, params.parent_id.as_deref())?;
         let found: Vec<SyncDeviceMusicRow> = match (&params.parent_id, by) {
             (None, SyncDeviceGroupBy::Track) => {
                 items.iter().map(|item| to_track(item, None)).collect()
             }
-            (None, by) => music_groups(&items, by, &claims, &target.sources, &pending_rows),
+            (None, by) => music_groups(
+                &items,
+                by,
+                &claims,
+                &target.sources,
+                &pending_rows,
+                &portraits,
+            ),
             (Some(parent), by) => items
                 .iter()
                 .filter(|item| group_of_music(item, by, &claims).0 == *parent)
@@ -1436,14 +1530,24 @@ impl Core {
                 changes.clone(),
             )
             .map_err(in_library)?;
+        let mut kinds = vec![SyncDeviceChange::Settings];
         if changes.sources.is_some() {
-            self.synced().changed(
-                &device,
-                &[SyncDeviceChange::Settings, SyncDeviceChange::Music],
-            );
-        } else {
-            self.synced()
-                .changed(&device, &[SyncDeviceChange::Settings]);
+            kinds.push(SyncDeviceChange::Music);
+        }
+        if changes.log_clock.is_some()
+            || changes.scrobble_plays.is_some()
+            || changes.read_plays.is_some()
+            || changes.setup.is_some()
+        {
+            kinds.push(SyncDeviceChange::Plays);
+        }
+        self.synced().changed(&device, &kinds);
+        if changes.log_clock.is_some()
+            || changes.scrobble_plays == Some(true)
+            || changes.read_plays == Some(true)
+            || changes.setup == Some(SyncDeviceSetup::Ready)
+        {
+            self.wake_scrobbler();
         }
         let mut comes_again = false;
         if changes.setup.is_some() {
@@ -1559,6 +1663,12 @@ impl Core {
         }
         changes.read_plays = params.read_plays;
         changes.scrobble_plays = params.scrobble_plays;
+        if let Some(clock) = params.log_clock {
+            if !description.logs_plays {
+                return Err(invalid("logClock", "the device has no play log"));
+            }
+            changes.log_clock = Some(clock);
+        }
         if let Some(days) = params.remind_after_days {
             if days == Some(0) {
                 return Err(invalid("remindAfterDays", "it is at least one day"));

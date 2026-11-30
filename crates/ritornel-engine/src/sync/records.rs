@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use ritornel_contract::{
     SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceChoice,
-    SyncDeviceFormat, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogging, SyncDeviceOnConnect,
-    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePurpose, SyncDeviceSettings,
-    SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceUnmanagedFile, SyncDeviceWhenFull,
+    SyncDeviceFormat, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogClock, SyncDeviceLogging,
+    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePurpose,
+    SyncDeviceSettings, SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceUnmanagedFile,
+    SyncDeviceWhenFull,
 };
 use ritornel_device::{Expected, Object, Signature, Token, VolumeIdentity};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -80,6 +81,12 @@ pub struct StoredProbe {
     pub device_ms: Option<i64>,
     /// Its host's, at the same moment.
     pub host_ms: Option<i64>,
+    /// Which clock the device reported its play log uses, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_clock: Option<SyncDeviceLogClock>,
+    /// The host's IANA time zone when the probe was read, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_zone: Option<String>,
     /// Anything else to know, each a word.
     pub notes: Vec<String>,
     /// Its filesystem.
@@ -224,6 +231,8 @@ pub struct TargetChanges {
     pub read_plays: Option<bool>,
     /// Whether they are sent.
     pub scrobble_plays: Option<bool>,
+    /// Which clock its play log is written in.
+    pub log_clock: Option<SyncDeviceLogClock>,
     /// After how many days away it is asked for.
     pub remind_after_days: Option<Option<u32>>,
 }
@@ -389,7 +398,7 @@ const TARGET: &str = "SELECT t.id, t.public_id, t.kind, t.family, t.removable, t
         t.setup, t.format_json, t.folder_purpose, t.cover_px, t.id3v1, t.reserve_bytes,
         t.limit_bytes, t.when_full, t.on_connect, t.on_library_change, t.read_plays,
         t.scrobble_plays, t.remind_after_days, t.layout, t.music_root, t.write_bps,
-        t.capacity_bytes, t.free_bytes, t.probe_json, t.created_at_ms
+        t.capacity_bytes, t.free_bytes, t.probe_json, t.created_at_ms, t.log_clock
      FROM sync_target t WHERE t.setup <> 'forgotten'";
 
 const RUN: &str = "SELECT r.public_id, r.job_pid, r.outcome, r.error, r.adopt, r.actions_total,
@@ -439,6 +448,7 @@ struct Words {
     when_full: String,
     on_connect: Option<String>,
     on_library_change: Option<String>,
+    log_clock: Option<String>,
     probe: Option<String>,
 }
 
@@ -475,6 +485,7 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
                 on_library_change: None,
                 read_plays: row.get(17)?,
                 scrobble_plays: row.get(18)?,
+                log_clock: None,
                 remind_after_days: px(19)?,
             },
             layout: row.get(20)?,
@@ -499,6 +510,7 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
             when_full: row.get(14)?,
             on_connect: row.get(15)?,
             on_library_change: row.get(16)?,
+            log_clock: row.get(27)?,
             probe: row.get(25)?,
         },
     })
@@ -518,6 +530,7 @@ impl Bare {
         target.settings.when_full = of_word(words.when_full)?;
         target.settings.on_connect = words.on_connect.map(of_word).transpose()?;
         target.settings.on_library_change = words.on_library_change.map(of_word).transpose()?;
+        target.settings.log_clock = words.log_clock.map(of_word).transpose()?;
         target.probe = words
             .probe
             .map(|probe| serde_json::from_str(&probe))
@@ -879,6 +892,21 @@ impl LibraryStore {
             if let Some(scrobble) = &changes.scrobble_plays {
                 set("scrobble_plays", scrobble)?;
             }
+            let mut rederived = false;
+            if let Some(log_clock) = &changes.log_clock {
+                let (prev_clock, endpoint): (Option<String>, Option<i64>) = connection.query_row(
+                    "SELECT log_clock, endpoint_id FROM sync_target WHERE id = ?1",
+                    [row],
+                    |found| Ok((found.get(0)?, found.get(1)?)),
+                )?;
+                let next_clock = word(log_clock)?;
+                set("log_clock", &next_clock)?;
+                if let Some(endpoint) = endpoint
+                    && prev_clock.as_deref() != Some(next_clock.as_str())
+                {
+                    rederived = crate::history_store::rederive_endpoint_plays(write, endpoint)?;
+                }
+            }
             if let Some(days) = &changes.remind_after_days {
                 set("remind_after_days", days)?;
             }
@@ -886,6 +914,9 @@ impl LibraryStore {
                 put_sources(write, row, sources)?;
             }
             connection.execute("UPDATE sync_target SET rev = ?2 WHERE id = ?1", [row, rev])?;
+            if !rederived {
+                write.changes_nothing_shown();
+            }
             Ok(target.to_string())
         })
     }
@@ -933,8 +964,29 @@ impl LibraryStore {
     }
 
     /// Keeps what a read of a device found.
+    ///
+    /// Preserves the first probe's reported `log_clock` in `probe_json` so
+    /// later probes never overwrite the initial seed, while leaving
+    /// `sync_target.log_clock` untouched so re-adopting a forgotten device can
+    /// still inherit the forgotten endpoint's clock over a probe seed.
     pub fn record_sync_read(&self, target: Id, read: ReadRecord) -> Result<(), Error> {
         self.write(request(), move |write| {
+            let prev_log_clock: Option<SyncDeviceLogClock> = write
+                .connection()
+                .query_row(
+                    "SELECT json_extract(probe_json, '$.logClock')
+                     FROM sync_target WHERE public_id = ?1",
+                    [target.as_bytes()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .map(of_word)
+                .transpose()?;
+            let mut probe = read.probe;
+            if prev_log_clock.is_some() {
+                probe.log_clock = prev_log_clock;
+            }
             write.connection().execute(
                 "UPDATE sync_target
                  SET capacity_bytes = ?2, free_bytes = ?3, probe_json = ?4,
@@ -944,9 +996,9 @@ impl LibraryStore {
                     target.as_bytes(),
                     sql_bytes(read.capacity_bytes),
                     sql_bytes(read.free_bytes),
-                    serde_json::to_string(&read.probe)?,
+                    serde_json::to_string(&probe)?,
                     read.whole,
-                    read.probe.read_at_ms,
+                    probe.read_at_ms,
                     write.rev(),
                 ],
             )?;
@@ -961,6 +1013,46 @@ impl LibraryStore {
             Ok(String::new())
         })?;
         Ok(())
+    }
+
+    /// Computes the hub-resolved signed clock skew (`interpreted_device_ms - host_ms`)
+    /// for `target`'s raw probe reading under the caller-supplied `clock`.
+    /// Returns `None` when `target` is unknown, when `clock` is `local` and no
+    /// time zone is known to interpret `device_ms`, or on integer overflow.
+    pub fn device_clock_skew_ms(
+        &self,
+        target: Id,
+        clock: SyncDeviceLogClock,
+        device_ms: i64,
+        host_ms: i64,
+        host_zone: Option<&str>,
+    ) -> Result<Option<i64>, Error> {
+        let host_zone = host_zone.map(str::to_owned);
+        let clock = match clock {
+            SyncDeviceLogClock::Local => ritornel_domain::history::LogClock::Local,
+            SyncDeviceLogClock::Utc => ritornel_domain::history::LogClock::Utc,
+        };
+        self.read_snapshot(move |connection| {
+            let listener: Option<i64> = connection
+                .prepare_cached(
+                    "SELECT coalesce(listener_id, (SELECT min(id) FROM listener))
+                     FROM sync_target WHERE public_id = ?1",
+                )?
+                .query_row([target.as_bytes()], |row| row.get(0))
+                .optional()?;
+            let Some(listener) = listener else {
+                return Ok(None);
+            };
+            let periods = crate::history_store::zone_periods(connection)?;
+            Ok(ritornel_domain::history::device_clock_skew_ms(
+                listener,
+                clock,
+                device_ms,
+                host_ms,
+                host_zone.as_deref(),
+                &periods,
+            ))
+        })
     }
 
     /// Keeps the files a read found that Ritornel did not write, in place of

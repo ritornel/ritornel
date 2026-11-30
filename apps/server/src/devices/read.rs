@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    SyncDeviceActivity, SyncDeviceChange, SyncDeviceFirstPlays, SyncDeviceLogging,
-    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceSetup,
+    SyncDeviceActivity, SyncDeviceChange, SyncDeviceFirstPlays, SyncDeviceLogClock,
+    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceSetup,
 };
 use ritornel_device::{
     DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object, ObjectKey,
@@ -502,7 +502,11 @@ pub(super) fn first_plays(
         return Ok(None);
     }
     let sending = super::sending(server)?;
-    let zone = SystemTimekeeper.zone();
+    let zone = read
+        .probe
+        .host_zone
+        .clone()
+        .or_else(|| SystemTimekeeper.zone());
     let mut sum = SyncDeviceFirstPlays {
         read: 0,
         matched: 0,
@@ -548,7 +552,7 @@ pub(super) fn ingest(
     probe: &StoredProbe,
     logs: &[NamedLog],
 ) -> Result<u64, Error> {
-    let zone = SystemTimekeeper.zone();
+    let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
     let mut lines = 0;
     for (name, bytes) in logs {
         let read = log_read(core, target, probe, zone.as_deref(), name, bytes);
@@ -583,6 +587,11 @@ fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredP
         },
         device_ms: probe.clock.map(|clock| clock.device_ms),
         host_ms: probe.clock.map(|clock| clock.host_ms),
+        log_clock: probe.log_clock.map(|clock| match clock {
+            ritornel_device::LogClock::Local => SyncDeviceLogClock::Local,
+            ritornel_device::LogClock::Utc => SyncDeviceLogClock::Utc,
+        }),
+        host_zone: SystemTimekeeper.zone(),
         notes: probe.notes.clone(),
         filesystem: here.volume.filesystem.clone(),
         speed: here.volume.usb.as_ref().and_then(|usb| usb.speed.clone()),

@@ -17,16 +17,16 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, JobState,
-    ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
+    LibraryChange, ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
     SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceBasis,
     SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery,
-    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceMusicParams, SyncDeviceMusicRow,
-    SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
-    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDeviceProblemReason,
-    SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup, SyncDeviceSourceSpec,
-    SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit,
-    SyncDeviceWhenFull, TokenRole, Topic,
+    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceMusicParams,
+    SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
+    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup,
+    SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow,
+    SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -2524,15 +2524,28 @@ async fn a_player_is_found_set_up_synced_read_back_and_ejected() {
             .await
             .unwrap();
         assert_eq!(plays.total, 3);
-        assert_eq!(plays.plays[0].title.as_deref(), Some("Paper Kites"));
-        // Nothing on a Rockbox volume shows its clock, so none is sent.
+        // The matched play's start is derived 4 min before `wall_now()`, so it
+        // sorts after the two earlier undated lines whose fallback sort key is
+        // their first-sync `read_at_ms`.
+        let matched = plays
+            .plays
+            .iter()
+            .find(|play| play.title.as_deref() == Some("Paper Kites"))
+            .expect("matched play present");
+        // Scrobbling is off by default on a player, so the matched play is not sent.
         assert!(matches!(
-            plays.plays[0].delivery,
+            matched.delivery,
             SyncDeviceDelivery::NotSent {
-                why: SyncDeviceNotSent::ClockUnchecked
+                why: SyncDeviceNotSent::ScrobblingOff
             }
         ));
-        for (play, path) in plays.plays[1..]
+        let unmatched: Vec<_> = plays
+            .plays
+            .iter()
+            .filter(|play| play.title.is_none())
+            .collect();
+        assert_eq!(unmatched.len(), 2);
+        for (play, path) in unmatched
             .iter()
             .zip([path_of(2, "Moss Arcade"), "Music/Old/Song.mp3".to_owned()])
         {
@@ -4417,6 +4430,7 @@ mod held {
     pub(super) struct Held {
         pub(super) inner: ritornel_device_rockbox::RockboxDriver,
         pub(super) clock: bool,
+        pub(super) clock_utc: bool,
         pub(super) gone: Arc<AtomicBool>,
         /// How many sessions hold it.
         pub(super) held: Arc<AtomicU64>,
@@ -4433,6 +4447,7 @@ mod held {
     struct Session {
         inner: Option<Box<dyn DeviceSession>>,
         clock: bool,
+        clock_utc: bool,
         gone: Arc<AtomicBool>,
         held: Arc<AtomicU64>,
         full: Arc<AtomicBool>,
@@ -4475,6 +4490,7 @@ mod held {
             Ok(Box::new(Session {
                 inner: Some(inner),
                 clock: self.clock,
+                clock_utc: self.clock_utc,
                 gone: Arc::clone(&self.gone),
                 held: Arc::clone(&self.held),
                 full: Arc::clone(&self.full),
@@ -4492,9 +4508,16 @@ mod held {
         fn probe(&mut self) -> Result<Probe> {
             use ritornel_engine::Clock;
             let mut probe = self.there()?.probe()?;
-            probe.clock = self.clock.then(|| ClockPair {
-                device_ms: wall_now() * 1000,
-                host_ms: SystemClock.now_ms(),
+            probe.clock = self.clock.then(|| {
+                let host_ms = SystemClock.now_ms();
+                ClockPair {
+                    device_ms: if self.clock_utc {
+                        host_ms
+                    } else {
+                        wall_now() * 1000
+                    },
+                    host_ms,
+                }
             });
             Ok(probe)
         }
@@ -4631,6 +4654,19 @@ mod scrobbled {
                 )
                 .await
                 .unwrap();
+            // Backdate `scrobble_from_ms` so the 4-minute play logged 1 second
+            // later has a derived start time after scrobbling was enabled.
+            {
+                let db =
+                    rusqlite::Connection::open(rig.scratch.data_dir().join("server.db")).unwrap();
+                db.execute(
+                    "UPDATE service_session
+                     SET scrobble_from_ms = scrobble_from_ms - 600000
+                     WHERE service = 'lastfm'",
+                    [],
+                )
+                .unwrap();
+            }
             let (device, root) = plugged(&rig).await;
             rig.want_everything(device).await;
             rig.set(device, |set| set.scrobble_plays = Some(true)).await;
@@ -4688,4 +4724,375 @@ mod scrobbled {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_plays() {
+    bounded(async {
+        let run = Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(held::Held {
+                    clock: true,
+                    clock_utc: true,
+                    ..held::Held::default()
+                })]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let mut rig = Rig::with(run, None).await;
+        // Fix the listener's zone to UTC-10 (no DST) so Local vs UTC differs
+        // deterministically by 10 hours on every machine and CI runner.
+        {
+            let db =
+                rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            db.execute("DELETE FROM listener_zone_period", []).unwrap();
+            db.execute(
+                "INSERT INTO listener_zone_period (listener_id, zone_name, valid_from_ms, valid_to_ms, rev)
+                 VALUES ((SELECT min(id) FROM listener), 'Pacific/Honolulu', NULL, NULL, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        // Folders carry no log clock and refuse `logClock` updates.
+        let (folder, _) = rig.folder("plain").await;
+        assert_eq!(rig.get(folder).await.settings.log_clock, None);
+        let mut bad = settings(folder);
+        bad.log_clock = Some(SyncDeviceLogClock::Utc);
+        let err = rig.client.call::<DevicesSet>(&bad).await.unwrap_err();
+        assert_eq!(refusal(err).0, ErrorCode::Invalid);
+
+        // Hosted Rockbox build seeds `logClock: utc` on first probe.
+        let root = player(&rig);
+        std::fs::write(
+            root.join(".rockbox/rockbox-info.txt"),
+            "Target: hibyr1\nCPU: hosted\nVersion: 4.0-invented\n",
+        )
+        .unwrap();
+        rig.machine.plug(&root, "1234-ABCD");
+        let device = loop {
+            if let Some(found) = rig
+                .list()
+                .await
+                .into_iter()
+                .find(|one| one.kind == SyncDeviceKind::Player)
+            {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        let first = rig.ready(device).await;
+        assert_eq!(first.settings.log_clock, Some(SyncDeviceLogClock::Utc));
+        let utc_skew = first.probe.as_ref().unwrap().clock.unwrap().skew_ms.unwrap();
+        assert!(utc_skew.abs() < 5_000, "utc skew should be ~0, got {utc_skew}");
+
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Write a UTC-stamped play line and replug to ingest it.
+        next_second().await;
+        let utc_end_s = ritornel_engine::Clock::now_ms(&SystemClock).div_euclid(1000);
+        log_line(&root, utc_end_s, 1);
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        rig.machine.plug(&root, "1234-ABCD");
+        rig.until(device, "play read", |found| {
+            found.plays.as_ref().is_some_and(|plays| plays.count == 1)
+        })
+        .await;
+        let plays_utc = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let expected_start_ms = utc_end_s * 1000 - 240_000;
+        assert_eq!(plays_utc.plays[0].at_ms, Some(expected_start_ms));
+
+        // Subscribe for device + library events, drain any earlier events, then
+        // verify a non-play `devices.set` emits no `library` event while
+        // flipping `logClock` emits BOTH `devices` (`Plays`) and `library` (`Stats`).
+        let mut events = rig.client.take_events();
+        rig.client
+            .subscribe(&[Topic::Devices, Topic::Library])
+            .await
+            .unwrap();
+        while events.try_recv().is_ok() {}
+        rig.set(device, |set| set.name = Some("Hiby Renamed".to_owned()))
+            .await;
+        loop {
+            match events.recv().await.expect("event stream open") {
+                Event::Devices(ev)
+                    if ev.device_id == device && ev.changed.contains(&SyncDeviceChange::Settings) =>
+                {
+                    break;
+                }
+                Event::Library(ev) => {
+                    panic!("renaming a device must not emit a library event: {ev:?}");
+                }
+                _ => {}
+            }
+        }
+        while events.try_recv().is_ok() {}
+
+        rig.set(device, |set| set.log_clock = Some(SyncDeviceLogClock::Local))
+            .await;
+        let (mut saw_plays, mut saw_library_stats) = (false, false);
+        while !(saw_plays && saw_library_stats) {
+            match events.recv().await.expect("event stream open") {
+                Event::Devices(ev)
+                    if ev.device_id == device && ev.changed.contains(&SyncDeviceChange::Plays) =>
+                {
+                    saw_plays = true;
+                }
+                Event::Library(ev) if ev.changed == vec![LibraryChange::Stats] => {
+                    saw_library_stats = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Under `local` (UTC-10), the UTC clock reading is 10 hours ahead, and
+        // the UTC play line now falls 10 hours in the future (undated).
+        let detail_local = rig.get(device).await;
+        assert_eq!(detail_local.settings.log_clock, Some(SyncDeviceLogClock::Local));
+        let local_skew = detail_local
+            .probe
+            .as_ref()
+            .unwrap()
+            .clock
+            .unwrap()
+            .skew_ms
+            .unwrap();
+        assert!(
+            (local_skew - 10 * 3_600_000).abs() < 5_000,
+            "local skew should be +10h, got {local_skew}"
+        );
+        let plays_local = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays_local.plays[0].at_ms, None);
+
+        // Switching back to `utc` restores both skew and derived play time, and
+        // a subsequent non-hosted probe never overwrites stored `log_clock`.
+        rig.set(device, |set| set.log_clock = Some(SyncDeviceLogClock::Utc))
+            .await;
+        let restored = rig.get(device).await;
+        assert_eq!(restored.settings.log_clock, Some(SyncDeviceLogClock::Utc));
+        let restored_skew = restored
+            .probe
+            .as_ref()
+            .unwrap()
+            .clock
+            .unwrap()
+            .skew_ms
+            .unwrap();
+        assert!(restored_skew.abs() < 5_000);
+        let plays_restored = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays_restored.plays[0].at_ms, Some(expected_start_ms));
+
+        std::fs::write(
+            root.join(".rockbox/rockbox-info.txt"),
+            "Target: ipodvideo\nCPU: PP5021C\nVersion: 4.0-invented\n",
+        )
+        .unwrap();
+        rig.machine.unplug();
+        rig.until(device, "away", |found| !found.device.connection.attached)
+            .await;
+        rig.machine.plug(&root, "1234-ABCD");
+        let after_reprobe = rig.ready(device).await;
+        assert_eq!(
+            after_reprobe.settings.log_clock,
+            Some(SyncDeviceLogClock::Utc)
+        );
+
+        // Forgetting the player and re-adopting it when the probe reports
+        // `local` (`CPU: PP5021C`) preserves the forgotten endpoint's `utc`
+        // setting and leaves existing play dates untouched.
+        rig.client
+            .call::<DevicesForget>(&command(device))
+            .await
+            .unwrap();
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        rig.machine.plug(&root, "1234-ABCD");
+        let reborn = loop {
+            if let Some(found) = rig
+                .list()
+                .await
+                .into_iter()
+                .find(|one| one.kind == SyncDeviceKind::Player && one.device_id != device)
+            {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        let _ = rig.ready(reborn).await;
+        rig.want_everything(reborn).await;
+        let (outcome, adopted) = rig.synced(reborn, |ask| ask.adopt = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(adopted.settings.log_clock, Some(SyncDeviceLogClock::Utc));
+        let plays_reborn = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: reborn,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays_reborn.plays[0].at_ms, Some(expected_start_ms));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
+    bounded(async {
+        let rig = Rig::new().await;
+        // Add a second artist with its own album cover and put a cover on Moss Arcade's album.
+        const COVER_A: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 144, 11,
+            232, 1, 0, 1, 138, 0, 251, 147, 186, 122, 255, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        const COVER_B: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 232, 177,
+            145, 3, 0, 2, 62, 0, 231, 111, 44, 64, 195, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        std::fs::write(rig.music().join("Tin Weather/cover.png"), COVER_A).unwrap();
+        let other_dir = rig.music().join("Clear Signal");
+        write_mp3(
+            &other_dir.join("01.mp3"),
+            "a.mp3",
+            "Far Harbor",
+            "Cinder Loop",
+            1,
+        );
+        std::fs::write(other_dir.join("cover.png"), COVER_B).unwrap();
+        rig.scan().await;
+
+        // Attach a portrait to Moss Arcade only; Cinder Loop keeps only its album cover.
+        let portrait_id = Id::from_bytes([0xde; 16]);
+        let cinder_cover_id: Id;
+        {
+            let db =
+                rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            db.execute(
+                "INSERT INTO picture_folder (id, public_id, server_id, name, created_at_ms, rev)
+                 VALUES (1, X'11111111111111111111111111111111', (SELECT min(id) FROM server), 'artists', 1, 1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO picture (id, public_id, content_hash, mime_type, width, height, size_bytes, rev)
+                 VALUES (900, ?1, randomblob(32), 'image/jpeg', 16, 16, 100, 1)",
+                [portrait_id.as_bytes()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
+                 SELECT id, 'portrait', 900, 1, 'moss/portrait.jpg', 'name', 1
+                 FROM artist WHERE display_name = 'Moss Arcade' AND redirect_to_id IS NULL",
+                [],
+            )
+            .unwrap();
+            let raw: [u8; 16] = db
+                .query_row(
+                    "SELECT p.public_id
+                     FROM release r
+                     JOIN picture p ON p.id = r.display_picture_id
+                     JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
+                     WHERE ac.display_text = 'Cinder Loop' AND r.redirect_to_id IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            cinder_cover_id = Id::from_bytes(raw);
+        }
+
+        let (device, _) = rig.folder("art").await;
+        rig.want_everything(device).await;
+        let revision = rig.ready(device).await.plan.unwrap().plan_revision;
+
+        // Planned actions grouped by artist: Moss Arcade -> portrait, Cinder Loop -> album cover.
+        let actions = rig
+            .client
+            .call::<DevicesActions>(&SyncDeviceActionsParams {
+                device_id: device,
+                plan_revision: Some(revision),
+                run_id: None,
+                kind: None,
+                state: None,
+                exclude_done: false,
+                source_id: None,
+                group_by: Some(SyncDeviceGroupBy::Artist),
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        let art_by_title: BTreeMap<_, _> = actions
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                SyncDeviceRow::Group(group) => Some((group.title.clone()?, group.art_id)),
+                SyncDeviceRow::Track(_) => None,
+            })
+            .collect();
+        assert_eq!(art_by_title.get("Moss Arcade"), Some(&Some(portrait_id)));
+        assert_eq!(
+            art_by_title.get("Cinder Loop"),
+            Some(&Some(cinder_cover_id))
+        );
+
+        // Synced on-device music grouped by artist: same portrait + fallback behavior.
+        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        let music = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: device,
+                group_by: Some(SyncDeviceGroupBy::Artist),
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        let music_art: BTreeMap<_, _> = music
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                SyncDeviceMusicRow::Group(group) => Some((group.title.clone()?, group.art_id)),
+                SyncDeviceMusicRow::Track(_) => None,
+            })
+            .collect();
+        assert_eq!(music_art.get("Moss Arcade"), Some(&Some(portrait_id)));
+        assert_eq!(music_art.get("Cinder Loop"), Some(&Some(cinder_cover_id)));
+    })
+    .await;
 }

@@ -671,6 +671,212 @@ fn names(shown: &Shown) -> Names {
     }
 }
 
+struct BuiltTracks {
+    tracks: HashMap<i64, Track>,
+    recipes: HashMap<i64, Recipe>,
+}
+
+fn build_tracks(
+    read: &Read,
+    settings: &SyncSettings,
+    library: Id,
+    plays: &[&str],
+    known: &impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
+) -> Result<BuiltTracks, ListError> {
+    let policy =
+        Policy::of(&settings.format, plays).map_err(|bad| ListError::Invalid(bad.to_string()))?;
+    let mut estimates = Estimates {
+        ratios: HashMap::new(),
+        written: HashMap::new(),
+        cover_px: settings.cover_px,
+    };
+    for baseline in &read.baselines {
+        estimates
+            .written
+            .entry(baseline.appearance)
+            .or_default()
+            .push(baseline);
+    }
+    let mut chosen = Vec::new();
+    let mut tracks = HashMap::new();
+    let mut recipes = HashMap::new();
+    for appearance in read.units.iter().flat_map(|unit| &unit.tracks).copied() {
+        let Some(shown) = read.shown.get(&appearance) else {
+            continue;
+        };
+        let track = |file| Track {
+            appearance,
+            id: shown.id,
+            album: shown.album,
+            names: names(shown),
+            file,
+        };
+        let rows = read
+            .copies
+            .get(&appearance)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let offered: Vec<SourceCopy<'_>> = rows
+            .iter()
+            .map(|copy| SourceCopy {
+                candidate: &copy.candidate,
+                codec: &copy.codec,
+                container: copy.container.as_deref(),
+            })
+            .collect();
+        let accepts = |codec: Codec| plays.contains(&codec.extension());
+        let choice = choose_source(&offered, policy.profile(), accepts).map_err(Error::Io)?;
+        let (candidate, pass) = match choice {
+            SourceChoice::PassThrough(candidate, codec) => (candidate, Some(codec)),
+            SourceChoice::Encode(candidate) => (candidate, None),
+            SourceChoice::Blocked(why) => {
+                use ritornel_contract::transcode::TranscodeBlocked;
+                let why = match why {
+                    TranscodeBlocked::NoFormat => Unmade::NoFormat,
+                    _ => Unmade::NoSource,
+                };
+                tracks.insert(appearance, track(Err(why)));
+                continue;
+            }
+        };
+        let copy = rows
+            .iter()
+            .find(|copy| copy.candidate == *candidate)
+            .ok_or(Error::Corrupt("a source was chosen from no copy"))?;
+        let gain = copy.gain.unwrap_or_default();
+        let (sent, how, codec) = match pass {
+            Some(codec) => (Sent::AsIs(codec), SyncDeviceHow::AsIs, codec),
+            None => {
+                let (sent, how) =
+                    policy.encoded(&copy.codec, candidate.sample_rate_hz, candidate.bit_depth);
+                (sent, how, codec(policy.profile().target))
+            }
+        };
+        let tags = tags(shown, gain, library, copy.item);
+        let picture = shown.art.map(|(_, hash)| hash).zip(settings.cover_px);
+        let id3v1 = settings.id3v1 && codec == Codec::Mp3;
+        let key = projection_key(copy.asset, sent, &tags, picture, id3v1).map_err(Error::Io)?;
+        let known = match sent {
+            Sent::AsIs(_) => None,
+            Sent::Encoded(profile) => known(profile, copy.asset, gain)?,
+        };
+        recipes.insert(
+            appearance,
+            Recipe {
+                place: copy.place.clone(),
+                asset: copy.asset,
+                facts: copy.facts,
+                gain,
+                sent,
+                tags,
+                art: shown
+                    .art
+                    .map(|(art, _)| art)
+                    .filter(|_| settings.cover_px.is_some()),
+            },
+        );
+        let one = Chosen {
+            appearance,
+            copy,
+            codec,
+            sent,
+            how,
+            key,
+            known,
+        };
+        estimates.learn(&one)?;
+        chosen.push((one, track(Err(Unmade::NoSource))));
+    }
+    for (one, mut track) in chosen {
+        let from = master_format(one.copy);
+        track.file = Ok(Made {
+            key: one.key,
+            codec: one.codec,
+            how: one.how,
+            size: estimates.size(&one)?,
+            encode_ms: match (one.sent, one.known) {
+                (Sent::AsIs(_), _) | (_, Some((_, true))) => 0,
+                // At least something, so that it is one to be made.
+                _ => one.copy.duration_ms.max(1),
+            },
+            item: one.copy.candidate.source_item,
+            revision: one.copy.revision,
+            to: match one.sent {
+                Sent::AsIs(_) => from.clone(),
+                Sent::Encoded(profile) => encoded_format(profile, &from),
+            },
+            from,
+        });
+        tracks.insert(one.appearance, track);
+    }
+    Ok(BuiltTracks { tracks, recipes })
+}
+
+/// One library snapshot of a target's sync inputs, reusable across several
+/// candidate formats so only one format's [`SyncInputs`] lives in memory at a
+/// time.
+pub struct SyncSnapshot {
+    library: Id,
+    read: Read,
+    places: HashMap<i64, Vec<Place>>,
+    roots: HashMap<String, PathBuf>,
+}
+
+impl std::fmt::Debug for SyncSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncSnapshot")
+            .field("library", &self.library)
+            .field("revision", &self.read.revision)
+            .field("units", &self.read.units.len())
+            .field("baselines", &self.read.baselines.len())
+            .finish()
+    }
+}
+
+impl SyncSnapshot {
+    /// What was recorded as written on the device in this snapshot.
+    pub fn baselines(&self) -> &[Baseline] {
+        &self.read.baselines
+    }
+
+    /// Builds [`SyncInputs`] for one candidate `format` from this snapshot.
+    pub fn inputs_for(
+        &self,
+        plays: &[&str],
+        format: SyncDeviceFormat,
+        known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
+    ) -> Result<SyncInputs, ListError> {
+        let mut settings = self.read.settings.clone();
+        settings.format = format;
+        let BuiltTracks { tracks, recipes } =
+            build_tracks(&self.read, &settings, self.library, plays, &known)?;
+        Ok(SyncInputs {
+            revision: self.read.revision,
+            settings,
+            epoch: self.read.epoch,
+            units: self.read.units.clone(),
+            tracks,
+            baselines: self.read.baselines.clone(),
+            doubted: self.read.doubted.clone(),
+            recipes,
+            places: self.places.clone(),
+            roots: self.roots.clone(),
+        })
+    }
+}
+
+fn places_of(copies: &HashMap<i64, Vec<CopyRow>>) -> HashMap<i64, Vec<Place>> {
+    copies
+        .iter()
+        .map(|(&appearance, rows)| {
+            (
+                appearance,
+                rows.iter().map(|copy| copy.place.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
 impl LibraryStore {
     /// What a plan of `target` is made from: what its rules want now, each
     /// track's file as it would be written, and what was written before.
@@ -733,164 +939,60 @@ impl LibraryStore {
         }
         let now_ms = self.clock_now_ms();
         let library = self.library_id();
-        let read = self.read_snapshot(move |connection| {
+        let mut read = self.read_snapshot(move |connection| {
             // A query that is wrong is an answer, not a failed read.
             Ok(read_inputs(connection, target, server, now_ms))
-        })?;
-        let Read {
-            revision,
-            mut settings,
-            epoch,
-            units,
-            baselines,
-            doubted,
-            copies,
-            shown,
-        } = read?;
+        })??;
         if let Some(format) = format {
-            settings.format = format;
+            read.settings.format = format;
         }
-        let policy = Policy::of(&settings.format, plays)
-            .map_err(|bad| ListError::Invalid(bad.to_string()))?;
-        let mut estimates = Estimates {
-            ratios: HashMap::new(),
-            written: HashMap::new(),
-            cover_px: settings.cover_px,
-        };
-        for baseline in &baselines {
-            estimates
-                .written
-                .entry(baseline.appearance)
-                .or_default()
-                .push(baseline);
-        }
-        let mut chosen = Vec::new();
-        let mut tracks = HashMap::new();
-        let mut recipes = HashMap::new();
-        for appearance in units.iter().flat_map(|unit| &unit.tracks).copied() {
-            let Some(shown) = shown.get(&appearance) else {
-                continue;
-            };
-            let track = |file| Track {
-                appearance,
-                id: shown.id,
-                album: shown.album,
-                names: names(shown),
-                file,
-            };
-            let rows = copies
-                .get(&appearance)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let offered: Vec<SourceCopy<'_>> = rows
-                .iter()
-                .map(|copy| SourceCopy {
-                    candidate: &copy.candidate,
-                    codec: &copy.codec,
-                    container: copy.container.as_deref(),
-                })
-                .collect();
-            let accepts = |codec: Codec| plays.contains(&codec.extension());
-            let choice = choose_source(&offered, policy.profile(), accepts).map_err(Error::Io)?;
-            let (candidate, pass) = match choice {
-                SourceChoice::PassThrough(candidate, codec) => (candidate, Some(codec)),
-                SourceChoice::Encode(candidate) => (candidate, None),
-                SourceChoice::Blocked(why) => {
-                    use ritornel_contract::transcode::TranscodeBlocked;
-                    let why = match why {
-                        TranscodeBlocked::NoFormat => Unmade::NoFormat,
-                        _ => Unmade::NoMaster,
-                    };
-                    tracks.insert(appearance, track(Err(why)));
-                    continue;
-                }
-            };
-            let copy = rows
-                .iter()
-                .find(|copy| copy.candidate == *candidate)
-                .ok_or(Error::Corrupt("a source was chosen from no copy"))?;
-            let gain = copy.gain.unwrap_or_default();
-            let (sent, how, codec) = match pass {
-                Some(codec) => (Sent::AsIs(codec), SyncDeviceHow::AsIs, codec),
-                None => {
-                    let (sent, how) =
-                        policy.encoded(&copy.codec, candidate.sample_rate_hz, candidate.bit_depth);
-                    (sent, how, codec(policy.profile().target))
-                }
-            };
-            let tags = tags(shown, gain, library, copy.item);
-            let picture = shown.art.map(|(_, hash)| hash).zip(settings.cover_px);
-            let id3v1 = settings.id3v1 && codec == Codec::Mp3;
-            let key = projection_key(copy.asset, sent, &tags, picture, id3v1).map_err(Error::Io)?;
-            let known = match sent {
-                Sent::AsIs(_) => None,
-                Sent::Encoded(profile) => known(profile, copy.asset, gain)?,
-            };
-            recipes.insert(
-                appearance,
-                Recipe {
-                    place: copy.place.clone(),
-                    asset: copy.asset,
-                    facts: copy.facts,
-                    gain,
-                    sent,
-                    tags,
-                    art: shown
-                        .art
-                        .map(|(art, _)| art)
-                        .filter(|_| settings.cover_px.is_some()),
-                },
-            );
-            let one = Chosen {
-                appearance,
-                copy,
-                codec,
-                sent,
-                how,
-                key,
-                known,
-            };
-            estimates.learn(&one)?;
-            chosen.push((one, track(Err(Unmade::NoMaster))));
-        }
-        for (one, mut track) in chosen {
-            let from = master_format(one.copy);
-            track.file = Ok(Made {
-                key: one.key,
-                codec: one.codec,
-                how: one.how,
-                size: estimates.size(&one)?,
-                encode_ms: match (one.sent, one.known) {
-                    (Sent::AsIs(_), _) | (_, Some((_, true))) => 0,
-                    // At least something, so that it is one to be made.
-                    _ => one.copy.duration_ms.max(1),
-                },
-                item: one.copy.candidate.source_item,
-                revision: one.copy.revision,
-                to: match one.sent {
-                    Sent::AsIs(_) => from.clone(),
-                    Sent::Encoded(profile) => encoded_format(profile, &from),
-                },
-                from,
-            });
-            tracks.insert(one.appearance, track);
-        }
-        let places = copies
+        let BuiltTracks { tracks, recipes } =
+            build_tracks(&read, &read.settings, library, plays, &known)?;
+        let places = read
+            .copies
             .into_iter()
-            .map(|(appearance, copies)| {
-                let places = copies.into_iter().map(|copy| copy.place).collect();
+            .map(|(appearance, rows)| {
+                let places = rows.into_iter().map(|copy| copy.place).collect();
                 (appearance, places)
             })
             .collect();
         Ok(SyncInputs {
-            revision,
-            settings,
-            epoch,
-            units,
+            revision: read.revision,
+            settings: read.settings,
+            epoch: read.epoch,
+            units: read.units,
             tracks,
-            baselines,
-            doubted,
+            baselines: read.baselines,
+            doubted: read.doubted,
             recipes,
+            places,
+            roots: roots.clone(),
+        })
+    }
+
+    /// Reads one library snapshot of `target` to evaluate several candidate
+    /// formats without re-querying SQLite or holding every format's
+    /// [`SyncInputs`] in memory at once.
+    pub fn sync_snapshot(
+        &self,
+        target: Id,
+        server: Id,
+        roots: &HashMap<String, PathBuf>,
+    ) -> Result<SyncSnapshot, ListError> {
+        if self.replay_gain_unread()? > 0 {
+            return Err(ListError::Engine(Error::Invalid(
+                "the ReplayGain of every file has not been read yet",
+            )));
+        }
+        let now_ms = self.clock_now_ms();
+        let library = self.library_id();
+        let read = self.read_snapshot(move |connection| {
+            Ok(read_inputs(connection, target, server, now_ms))
+        })??;
+        let places = places_of(&read.copies);
+        Ok(SyncSnapshot {
+            library,
+            read,
             places,
             roots: roots.clone(),
         })

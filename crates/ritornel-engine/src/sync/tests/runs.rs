@@ -106,6 +106,8 @@ fn probe() -> StoredProbe {
         logging: SyncDeviceLogging::Unknown,
         device_ms: None,
         host_ms: None,
+        log_clock: None,
+        host_zone: None,
         notes: Vec::new(),
         filesystem: None,
         speed: None,

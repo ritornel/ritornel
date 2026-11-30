@@ -15,14 +15,14 @@ use ritornel_contract::methods::{
     self, AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, CorrectionsAnswer,
     CorrectionsAnswers, CorrectionsConfirm, CorrectionsDecline, CorrectionsDiscs, CorrectionsGet,
     CorrectionsKeepApart, CorrectionsList, CorrectionsLookup, CorrectionsPreview,
-    CorrectionsSummaryCall, CorrectionsUndo, DevicesEject, DevicesForget, EventsSubscribe,
-    EventsUnsubscribe, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryExport,
-    HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetZones, HistoryStreamCall,
-    HistoryTrack, HistoryZones, IdentityDryRun, IdentityReview, ImportsApply, ImportsDryRun,
-    ImportsGet, ImportsList, ImportsStage, ImportsUndo, InspectConflicts, InspectDbCall,
-    InspectEntity, InspectPlay, InspectRuntime, InspectTable, JobsCancel, JobsGet, JobsList,
-    LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart, LastfmSignOut,
-    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryRevisions, LibrarySearch,
+    CorrectionsSummaryCall, CorrectionsUndo, DevicesEject, DevicesForget, DevicesFormats,
+    EventsSubscribe, EventsUnsubscribe, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
+    HistoryExport, HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetZones,
+    HistoryStreamCall, HistoryTrack, HistoryZones, IdentityDryRun, IdentityReview, ImportsApply,
+    ImportsDryRun, ImportsGet, ImportsList, ImportsStage, ImportsUndo, InspectConflicts,
+    InspectDbCall, InspectEntity, InspectPlay, InspectRuntime, InspectTable, JobsCancel, JobsGet,
+    JobsList, LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart,
+    LastfmSignOut, LastfmStatusCall, LastfmSync, LibraryCreate, LibraryRevisions, LibrarySearch,
     LibrarySetSettings, LibrarySetWatching, LibrarySettingsCall, LibraryStats, LinkConfirm,
     LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing, LinkRenew, LinkRotate,
     LinkStatusCall, LinkTracksCall, LinkUnlink, ListClose, ListLocate, ListOpen, ListSectionsCall,
@@ -141,6 +141,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
         method,
         DevicesEject::NAME
             | DevicesForget::NAME
+            | DevicesFormats::NAME
             | CorrectionsLookup::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME

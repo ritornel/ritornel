@@ -25,7 +25,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::media::{image_size, mime_of};
 use crate::platform::refused;
 use crate::resolve_store::{artist_mbids, rows};
-use crate::{Error, LibraryStore, WriteRequest, Written};
+use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
 /// What an import of a picture folder found and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -632,6 +632,34 @@ impl LibraryStore {
                 return Err(Error::Unchanged);
             }
             Ok(receipt(&counts, rev))
+        })
+    }
+
+    /// Artist portraits keyed by canonical artist `display_name`.
+    /// Any display name shared by more than one canonical artist is omitted so
+    /// callers fall back to album art instead of showing the wrong face.
+    pub fn artist_portraits_by_name(&self) -> Result<HashMap<String, Id>, Error> {
+        self.read_snapshot(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT a.display_name, p.public_id
+                 FROM artist a
+                 LEFT JOIN artist_picture ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
+                 LEFT JOIN picture p ON p.id = ap.picture_id
+                 WHERE a.redirect_to_id IS NULL AND a.display_name IS NOT NULL",
+            )?;
+            let mut seen: HashMap<String, Option<Id>> = HashMap::new();
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                let picture: Option<[u8; 16]> = row.get(1)?;
+                seen.entry(name)
+                    .and_modify(|existing| *existing = None)
+                    .or_insert_with(|| picture.map(Id::from_bytes));
+            }
+            Ok(seen
+                .into_iter()
+                .filter_map(|(name, id)| id.map(|id| (name, id)))
+                .collect())
         })
     }
 }

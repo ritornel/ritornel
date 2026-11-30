@@ -1,6 +1,7 @@
 //! What the next sync of a device would do: the plan, made from what was read
 //! of it or from what it held when last seen, and the preview kept of it.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,8 +15,8 @@ use ritornel_contract::{
 };
 use ritornel_device::{Description, DeviceDriver, Object, ObjectKey, ObjectPath, Storage};
 use ritornel_engine::sync::{
-    Inputs, MarkerState, Naming, Plan, PlanPreview, PlanRow, Seen, Speed, SyncInputs, SyncTarget,
-    breakers, purpose_defaults,
+    Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
+    SyncInputs, SyncTarget, breakers, purpose_defaults,
 };
 use ritornel_engine::transcode::{Derivative, EncoderId, GainTags, Profile, Target};
 use ritornel_engine::{Error, LibraryStore, ListError, ServerStore};
@@ -147,6 +148,44 @@ pub(crate) fn roots(server: &ServerStore) -> Result<HashMap<String, PathBuf>, Er
         .collect())
 }
 
+/// Lazily preloads `TranscodeCache::known_all` on the first encoded-track
+/// lookup so pass-through plans make zero cache queries and encoding plans or
+/// format offers read the cache in one snapshot instead of per track.
+fn lazy_known<'a>(
+    server: &'a ServerStore,
+    transcodes: &'a Option<Arc<Transcodes>>,
+) -> impl Fn(
+    Profile,
+    ritornel_engine::transcode::AudioAsset,
+    GainTags,
+) -> Result<Option<(u64, bool)>, Error>
++ 'a {
+    let loaded = OnceCell::new();
+    move |profile: Profile, asset, gain_tags: GainTags| {
+        let Some(transcodes) = transcodes else {
+            return Ok(None);
+        };
+        let Some(id) = encoder(transcodes, profile.target) else {
+            return Ok(None);
+        };
+        let map = match loaded.get() {
+            Some(map) => map,
+            None => {
+                let all = transcodes.pool.cache().known_all(server)?;
+                loaded.get_or_init(|| all)
+            }
+        };
+        let key = Derivative {
+            asset,
+            encoder: id,
+            profile,
+            gain_tags,
+        }
+        .key()?;
+        Ok(map.get(&key).copied())
+    }
+}
+
 /// What is read of the library for a plan of `target`, in `format` in place
 /// of its own where one is given.
 fn inputs(
@@ -161,22 +200,7 @@ fn inputs(
         return Err(NoPlan::NotYet("replay_gain_unread"));
     }
     let transcodes = core.transcodes();
-    let known = |profile: Profile, asset, gain_tags: GainTags| {
-        let Some(transcodes) = &transcodes else {
-            return Ok(None);
-        };
-        let Some(id) = encoder(transcodes, profile.target) else {
-            return Ok(None);
-        };
-        let key = Derivative {
-            asset,
-            encoder: id,
-            profile,
-            gain_tags,
-        }
-        .key()?;
-        transcodes.pool.cache().known(server, key)
-    };
+    let known = lazy_known(server, &transcodes);
     Ok(library.sync_inputs_in(
         target.id,
         core.server_id(),
@@ -210,7 +234,7 @@ struct Basis {
 fn basis(
     library: &LibraryStore,
     target: &SyncTarget,
-    inputs: &SyncInputs,
+    baselines: &[ritornel_engine::sync::Baseline],
     read: Option<&ReadNow>,
 ) -> Result<Basis, NoPlan> {
     if let Some(read) = read {
@@ -235,7 +259,7 @@ fn basis(
         })
         .collect();
     Ok(Basis {
-        seen: Seen::as_recorded(&inputs.baselines, others),
+        seen: Seen::as_recorded(baselines, others),
         storage,
         state: None,
         basis: SyncDeviceBasis::LastSeen,
@@ -252,6 +276,26 @@ fn plan_of(
     basis: &Basis,
 ) -> Result<Plan, Error> {
     let choices = server.sync_choices(target.id, &inputs.baselines)?;
+    Ok(plan_with(
+        core,
+        target,
+        description,
+        inputs,
+        basis,
+        &choices,
+        &|appearance| inputs.master(appearance),
+    ))
+}
+
+fn plan_with(
+    core: &Core,
+    target: &SyncTarget,
+    description: &Description,
+    inputs: &SyncInputs,
+    basis: &Basis,
+    choices: &[Choice],
+    master: &dyn Fn(i64) -> Master,
+) -> Plan {
     let prefix = target
         .identities
         .first()
@@ -265,7 +309,7 @@ fn plan_of(
         Some(state) => inputs.baselines_for(state),
         None => &inputs.baselines,
     };
-    Ok(Plan::of(&Inputs {
+    Plan::of(&Inputs {
         target: target.id,
         naming: Naming {
             music_root: inputs
@@ -283,13 +327,13 @@ fn plan_of(
         basis: basis.basis,
         storage: basis.storage,
         settings: inputs.settings.room,
-        choices: &choices,
+        choices,
         speed: Speed {
             write_bps: inputs.settings.write_bps.unwrap_or(description.write_bps),
             encode_rate: workers as f64 * ENCODE_RATE,
         },
-        master: &|appearance| inputs.master(appearance),
-    }))
+        master,
+    })
 }
 
 /// Where a device is, and what was read of it there.
@@ -315,7 +359,7 @@ pub(crate) fn make_plan(
         .ok_or(NoPlan::NotYet("forgotten"))?;
     let description = description(core, &target);
     let inputs = inputs(core, server, library, &target, &description.plays, None)?;
-    let basis = basis(library, &target, &inputs, read.as_deref())?;
+    let basis = basis(library, &target, &inputs.baselines, read.as_deref())?;
     let plan = plan_of(core, server, &target, &description, &inputs, &basis)?;
     // What a device held before it was set up is not kept.
     if basis.basis == SyncDeviceBasis::Live && target.setup == SyncDeviceSetup::Ready {
@@ -545,7 +589,7 @@ pub(crate) fn format_offers(
         .ok_or(NoPlan::NotYet("forgotten"))?;
     let description = description(core, &target);
     let transcodes = core.transcodes();
-    let mut offers = Vec::new();
+    let mut candidates = Vec::new();
     for format in offered(&description.plays) {
         let policy = ritornel_engine::sync::Policy::of(&format, &description.plays)
             .map_err(|bad| NoPlan::Wrong(bad.to_string()))?;
@@ -558,21 +602,44 @@ pub(crate) fn format_offers(
         if id.is_none() && (encodes || format.hi_res == SyncDeviceHiRes::Cd) {
             continue;
         }
-        let inputs = inputs(
+        candidates.push((format, id.cloned()));
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if library.replay_gain_unread()? > 0 {
+        return Err(NoPlan::NotYet("replay_gain_unread"));
+    }
+    let snapshot = library.sync_snapshot(target.id, core.server_id(), &roots(server)?)?;
+    let basis = basis(library, &target, snapshot.baselines(), read.as_deref())?;
+    let choices = server.sync_choices(target.id, snapshot.baselines())?;
+    let known = lazy_known(server, &transcodes);
+    let master_cache: RefCell<HashMap<i64, Master>> = RefCell::new(HashMap::new());
+    let mut offers = Vec::with_capacity(candidates.len());
+    for (format, id) in candidates {
+        let inputs = snapshot.inputs_for(&description.plays, format, &known)?;
+        let master = |appearance: i64| -> Master {
+            if let Some(&state) = master_cache.borrow().get(&appearance) {
+                return state;
+            }
+            let state = inputs.master(appearance);
+            master_cache.borrow_mut().insert(appearance, state);
+            state
+        };
+        let plan = plan_with(
             core,
-            server,
-            library,
             &target,
-            &description.plays,
-            Some(format),
-        )?;
-        let basis = basis(library, &target, &inputs, read.as_deref())?;
-        let plan = plan_of(core, server, &target, &description, &inputs, &basis)?;
+            &description,
+            &inputs,
+            &basis,
+            &choices,
+            &master,
+        );
         offers.push(SyncDeviceFormatOffer {
             format,
             encoder: id.map(|id| ritornel_contract::SyncDeviceEncoder {
                 family: id.family.to_owned(),
-                version: id.version.clone(),
+                version: id.version,
             }),
             estimated_bytes: plan.wanted_total.bytes,
             fits: plan.fits,

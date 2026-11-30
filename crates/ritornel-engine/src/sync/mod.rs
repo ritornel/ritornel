@@ -41,7 +41,9 @@ pub use recover::{
     BadAdopt, Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, check_adopt, marker_state,
     settle,
 };
-pub use store::{KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs, SyncSettings};
+pub use store::{
+    KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs, SyncSettings, SyncSnapshot,
+};
 pub use subset::{Rule, Unit, claim};
 
 #[cfg(test)]

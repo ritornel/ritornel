@@ -144,9 +144,10 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         ritornel_engine::FACTS_METHOD,
         LibrarySetSettings::NAME,
         CorrectionsLookup::NAME,
-        // What is synced to a device is no part of the library shown.
+        // What is synced to a device is no part of the library shown (except
+        // `devices.set` when changing `logClock` re-derives plays; otherwise
+        // `change_sync_target` marks the write `nothing_shown`).
         ritornel_engine::sync::SYNC_METHOD,
-        methods::DevicesSet::NAME,
         methods::DevicesAddFolder::NAME,
         methods::DevicesForget::NAME,
     ];
@@ -156,7 +157,10 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         vec![LibraryChange::Membership]
     } else if is_portraits(method) {
         vec![LibraryChange::Metadata]
-    } else if method == ritornel_engine::INGEST_METHOD || method == HistoryRebuild::NAME {
+    } else if method == ritornel_engine::INGEST_METHOD
+        || method == HistoryRebuild::NAME
+        || method == methods::DevicesSet::NAME
+    {
         vec![LibraryChange::Stats]
     } else if method == RatingsSet::NAME {
         vec![LibraryChange::Ratings]
