@@ -34,7 +34,8 @@ pub use policy::{BadFormat, Policy, PurposeDefaults, purpose_defaults};
 pub use preview::{Eject, PlanPreview, PlanRow, RowConflict, RowDetail, StoredPlan, group_key};
 pub use records::{
     FrozenAction, FrozenRun, Issue, NewIdentity, NewTarget, OpenRun, ReadRecord, StoredProbe,
-    SyncLabel, SyncRun, SyncTarget, TargetChanges, TargetIdentity, WindowResult, run_row_id,
+    SyncLabel, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity, WindowResult,
+    run_row_id,
 };
 pub use recover::{
     BadAdopt, Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, check_adopt, marker_state,

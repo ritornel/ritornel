@@ -203,6 +203,10 @@ fn choices_key(target: Id) -> String {
     format!("sync.choices.{target}")
 }
 
+fn ejected_key(target: Id) -> String {
+    format!("sync.ejected.{target}")
+}
+
 /// What a command to eject a device came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "eject")]
@@ -213,6 +217,12 @@ pub enum Eject {
         boot: Id,
         /// Which of the times that run saw the device come.
         arrival: u64,
+        /// Every device on the disk that is being ejected together.
+        #[serde(default)]
+        devices: Vec<Id>,
+        /// When the eject was begun.
+        #[serde(default)]
+        at_ms: i64,
     },
     /// It is ejected.
     Done,
@@ -363,9 +373,14 @@ impl ServerStore {
                 "DELETE FROM sync_plan WHERE target_pid = ?1",
                 [target.as_bytes()],
             )?;
-            for key in [choices_key(target), super::store::moving_key(target)] {
+            for key in [
+                choices_key(target),
+                ejected_key(target),
+                super::store::moving_key(target),
+            ] {
                 tx.execute("DELETE FROM server_setting WHERE key = ?1", [key])?;
             }
+            prune_eject_target(tx, target)?;
             Ok(())
         })
     }
@@ -456,15 +471,27 @@ impl ServerStore {
         method: &'static str,
         boot: Id,
         arrival: u64,
+        devices: Vec<Id>,
     ) -> Result<Eject, Error> {
-        let begun = Eject::Begun { boot, arrival };
         self.transact(move |tx, now, _| {
+            let begun = Eject::Begun {
+                boot,
+                arrival,
+                devices: devices.clone(),
+                at_ms: now,
+            };
             let Some(held) = held_eject(tx, &command)? else {
                 let result = serde_json::to_string(&begun)?;
                 crate::jobs::record_receipt(tx, &command, method, &result, now)?;
                 return Ok(begun);
             };
-            if matches!(held, Eject::Begun { .. }) && held != begun {
+            if let Eject::Begun {
+                boot: in_boot,
+                arrival: at_arrival,
+                ..
+            } = &held
+                && (*in_boot, *at_arrival) != (boot, arrival)
+            {
                 put_eject(tx, &command, &Eject::Refused)?;
                 return Ok(Eject::Refused);
             }
@@ -475,15 +502,34 @@ impl ServerStore {
     /// Says what an eject that was begun came to: `None` where the device was
     /// not ejected, and its command may be sent again. What it came to before
     /// stays, and is the result.
+    ///
+    /// When transitioning from [`Eject::Begun`] to [`Eject::Done`] with
+    /// `stamp_at = Some(at_ms)`, persists `sync.ejected.<id>` for every device
+    /// still listed in `Begun.devices` in the same transaction.
     pub fn end_eject(
         &self,
         command: Command,
         came_to: Option<Eject>,
+        stamp_at: Option<i64>,
     ) -> Result<Option<Eject>, Error> {
         self.transact(move |tx, _, _| match held_eject(tx, &command)? {
-            Some(Eject::Begun { .. }) => {
+            Some(Eject::Begun { devices, .. }) => {
                 match &came_to {
-                    Some(came_to) => put_eject(tx, &command, came_to)?,
+                    Some(came_to) => {
+                        put_eject(tx, &command, came_to)?;
+                        if matches!(came_to, Eject::Done)
+                            && let Some(stamped) = stamp_at
+                        {
+                            let value = serde_json::to_string(&stamped)?;
+                            for target in &devices {
+                                tx.execute(
+                                    "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                                    params![ejected_key(*target), value],
+                                )?;
+                            }
+                        }
+                    }
                     None => {
                         tx.execute(
                             "DELETE FROM command_receipt WHERE command_id = ?1",
@@ -496,6 +542,62 @@ impl ServerStore {
             held => Ok(held),
         })
     }
+
+    /// When `target` was cleanly ejected, if it has not been attached since.
+    pub fn sync_ejected_at(&self, target: Id) -> Result<Option<i64>, Error> {
+        let key = ejected_key(target);
+        self.read(move |db| {
+            let kept: Option<String> = db
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(kept
+                .map(|value| serde_json::from_str::<i64>(&value))
+                .transpose()?)
+        })
+    }
+
+    /// Clears any persisted clean-eject timestamp for `target`, and drops
+    /// `target` from any open `Eject::Begun` receipt so a later crash-retry
+    /// never stamps a device that has since reattached.
+    pub fn clear_sync_ejected_at(&self, target: Id) -> Result<(), Error> {
+        let key = ejected_key(target);
+        self.transact(move |tx, _, _| {
+            tx.execute("DELETE FROM server_setting WHERE key = ?1", [key])?;
+            prune_eject_target(tx, target)?;
+            Ok(())
+        })
+    }
+}
+
+fn prune_eject_target(tx: &rusqlite::Connection, target: Id) -> Result<(), Error> {
+    let mut select = tx.prepare(
+        "SELECT id, result_json FROM command_receipt
+         WHERE method = 'devices.eject' AND result_json LIKE '%\"begun\"%'",
+    )?;
+    let rows: Vec<(i64, String)> = select
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    for (row_id, json) in rows {
+        let Ok(mut eject) = serde_json::from_str::<Eject>(&json) else {
+            continue;
+        };
+        if let Eject::Begun { devices, .. } = &mut eject {
+            let before = devices.len();
+            devices.retain(|one| *one != target);
+            if devices.len() != before {
+                tx.execute(
+                    "UPDATE command_receipt SET result_json = ?2 WHERE id = ?1",
+                    params![row_id, serde_json::to_string(&eject)?],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn held_eject(db: &rusqlite::Connection, command: &Command) -> Result<Option<Eject>, Error> {

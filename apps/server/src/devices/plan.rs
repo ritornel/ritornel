@@ -351,6 +351,7 @@ pub(crate) fn make_plan(
             basis: basis.basis,
             figures: plan.figures,
             figures_skipping_retags: plan.figures_skipping_retags,
+            wanted: plan.wanted_total,
             fits: plan.fits,
             cut: plan.cut,
             counts: plan.counts,
@@ -375,6 +376,7 @@ pub(crate) fn make_plan(
             rows: rows.clone(),
         },
     )?;
+    device.state().plan_spent = false;
     Ok(Planned {
         plan,
         inputs,
@@ -449,6 +451,7 @@ pub(crate) fn replan(
             SyncDeviceChange::State,
             SyncDeviceChange::Plan,
             SyncDeviceChange::Actions,
+            SyncDeviceChange::Music,
         ],
     );
     planned
@@ -571,7 +574,7 @@ pub(crate) fn format_offers(
                 family: id.family.to_owned(),
                 version: id.version.clone(),
             }),
-            estimated_bytes: plan.wanted.iter().map(|(_, amount)| amount.bytes).sum(),
+            estimated_bytes: plan.wanted_total.bytes,
             fits: plan.fits,
             over_bytes: plan.room.over_bytes,
             estimated_ms: plan.figures.estimated_ms,

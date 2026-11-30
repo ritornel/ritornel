@@ -316,6 +316,15 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                 return;
             }
             info!(device = %target.id, name = %target.name, "a device is attached");
+            let _ = core.with_library(|server, _| {
+                if let Err(failed) = server.clear_sync_ejected_at(target.id) {
+                    log_failed(
+                        target.id,
+                        "could not clear eject timestamp on attach",
+                        &failed,
+                    );
+                }
+            });
             devices.changed(&device, &[SyncDeviceChange::State]);
             if wanted {
                 read::start(core, &device, read::Trigger::Attached);

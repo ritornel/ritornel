@@ -262,12 +262,12 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
 /// left open: the next read settles what it was at.
 fn let_go(core: &Core, device: &Device, job: Id) {
     let mut state = device.state();
-    let left = state
-        .run
-        .as_ref()
-        .is_some_and(|live| live.job == job && !live.crashed);
-    if !left {
-        return;
+    let was_frozen = match state.run.as_ref() {
+        Some(live) if live.job == job && !live.crashed => live.frozen,
+        _ => return,
+    };
+    if was_frozen {
+        state.plan_spent = true;
     }
     state.run = None;
     state.read = None;
@@ -275,6 +275,9 @@ fn let_go(core: &Core, device: &Device, job: Id) {
     let _ = core.with_library(|_, library| {
         library.close_sync_run(run_of(job), SyncDeviceOutcome::CutOff, None, None)
     });
+    if was_frozen {
+        core.synced().changed(device, &[SyncDeviceChange::Music]);
+    }
     core.device_idle(device);
     core.look_at_devices();
 }
@@ -361,13 +364,23 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     };
     // What is on the device now is read before the device is let go, so that
     // what the next sync would do is said as soon as this one has ended.
-    let here = device.state().here.is_some();
-    device.state().run = None;
+    let here = {
+        let mut state = device.state();
+        if state.run.as_ref().is_some_and(|live| live.frozen) {
+            state.plan_spent = true;
+        }
+        state.run = None;
+        state.here.is_some()
+    };
     if here && !core.synced().stopping() {
         device.turn(Some(SyncDeviceActivity::Reading));
         core.synced().changed(
             &device,
-            &[SyncDeviceChange::State, SyncDeviceChange::Actions],
+            &[
+                SyncDeviceChange::State,
+                SyncDeviceChange::Actions,
+                SyncDeviceChange::Music,
+            ],
         );
         read::read_and_plan(core, &device);
     } else {
@@ -546,7 +559,14 @@ impl<'a> Run<'a> {
         };
         open.session.clear_partial(&authority)?;
         // Before a file is recorded where one of these was.
-        self.library(|_, library| library.sync_close(self.device.id, planned.plan.close.clone()))?;
+        if !planned.plan.close.is_empty() {
+            self.library(|_, library| {
+                library.sync_close(self.device.id, planned.plan.close.clone())
+            })?;
+            self.core
+                .synced()
+                .changed(self.device, &[SyncDeviceChange::Music]);
+        }
         let transcodes = self.core.transcodes();
         let cluster = read.storage.cluster_bytes;
         let mut copying = Copying::new(self, open, &planned, transcodes, authority, cluster)?;
@@ -711,12 +731,17 @@ impl<'a> Run<'a> {
             )
         })?;
         if let Some(live) = &mut self.device.state().run {
+            live.frozen = true;
             live.actions_total = total;
             live.bytes_total = bytes;
         }
         self.core.synced().changed(
             self.device,
-            &[SyncDeviceChange::State, SyncDeviceChange::Actions],
+            &[
+                SyncDeviceChange::State,
+                SyncDeviceChange::Actions,
+                SyncDeviceChange::Music,
+            ],
         );
         Ok(())
     }
@@ -761,6 +786,10 @@ impl<'a> Run<'a> {
                 Ok((root, epoch))
             });
         let (root, epoch) = begun.ok_or(Ended::CutOff)??;
+        self.core.synced().changed(
+            self.device,
+            &[SyncDeviceChange::State, SyncDeviceChange::Music],
+        );
         self.at(RunPoint::EpochBegun)?;
         if let Some(here) = here {
             self.library(|server, _| server.bind_sync_root(root, &here.volume.root))?;
@@ -1279,6 +1308,36 @@ impl<'r, 'a> Copying<'r, 'a> {
         );
     }
 
+    /// Moves a finished action out of `live.working` into `live.settled`, syncs
+    /// `live.actions_failed`, and emits `State`, `Actions`, and `Music`.
+    fn settle_live(
+        &self,
+        todo: &Todo,
+        state: SyncDeviceActionState,
+        error: Option<(&'static str, Option<String>)>,
+    ) {
+        if let Some(live) = &mut self.run.device.state().run {
+            live.actions_failed = self.copied.failed;
+            let this = ritornel_engine::sync::run_row_id(self.run.run, todo.action.id);
+            live.working.retain(|row| row.action_id != this);
+            live.settled.insert(
+                this,
+                crate::devices::SettledLive {
+                    state,
+                    error: error.map(|(code, detail)| (code.to_owned(), detail)),
+                },
+            );
+        }
+        self.run.core.synced().changed(
+            self.run.device,
+            &[
+                SyncDeviceChange::State,
+                SyncDeviceChange::Actions,
+                SyncDeviceChange::Music,
+            ],
+        );
+    }
+
     fn left_out(
         &mut self,
         todo: &Todo,
@@ -1292,10 +1351,11 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: None,
-            failed: Some((state, code, said)),
+            failed: Some((state, code, said.clone())),
         });
         self.copied.in_part = true;
         self.copied.failed += u64::from(state != "skipped");
+        self.settle_live(todo, live_failed_state(state), Some((code, said)));
     }
 
     /// Writes down what became of the window before, and that this one is
@@ -1313,8 +1373,23 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     fn record(&mut self, issue: Vec<Issue>) -> Result<(), Ended> {
         let results = std::mem::take(&mut self.results);
+        let settled = !results.is_empty();
         self.run
-            .library(|_, library| library.sync_window(self.run.run, results, issue))
+            .library(|_, library| library.sync_window(self.run.run, results, issue))?;
+        if settled {
+            if let Some(live) = &mut self.run.device.state().run {
+                live.settled.clear();
+            }
+            self.run.core.synced().changed(
+                self.run.device,
+                &[
+                    SyncDeviceChange::State,
+                    SyncDeviceChange::Actions,
+                    SyncDeviceChange::Music,
+                ],
+            );
+        }
+        Ok(())
     }
 
     /// Asks the device for each action of a window.
@@ -1359,6 +1434,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             settled: Some(Settled::NotDone),
             failed: Some((state, code, None)),
         });
+        self.settle_live(todo, live_failed_state(state), Some((code, None)));
     }
 
     /// Asks the device for one action, and works out what became of it.
@@ -1372,9 +1448,9 @@ impl<'r, 'a> Copying<'r, 'a> {
         if transfer.is_none()
             && let Some((state, code)) = self.keeps(&todo.action)?
         {
-            self.not_asked(&todo, state, code);
             self.copied.in_part = true;
             self.copied.failed += u64::from(state != "skipped");
+            self.not_asked(&todo, state, code);
             return Ok(());
         }
         let expected = transfer.as_ref().map(PreparedTransfer::expected);
@@ -1509,20 +1585,16 @@ impl<'r, 'a> Copying<'r, 'a> {
         if let Some(live) = &mut self.run.device.state().run {
             live.actions_done = done;
             live.bytes_done = bytes;
-            // What was planned may have been a little less than it came to.
-            live.bytes_total = live
-                .bytes_total
-                .saturating_sub(todo.action.size.bytes.min(new))
-                .saturating_add(new);
+            if expected.is_some() {
+                live.bytes_total = live
+                    .bytes_total
+                    .saturating_sub(todo.action.size.bytes)
+                    .saturating_add(new);
+            }
             live.in_hand = 0;
             live.rate = rate;
-            let this = ritornel_engine::sync::run_row_id(self.run.run, todo.action.id);
-            live.working.retain(|row| row.action_id != this);
         }
-        self.run.core.synced().changed(
-            self.run.device,
-            &[SyncDeviceChange::State, SyncDeviceChange::Actions],
-        );
+        self.settle_live(todo, SyncDeviceActionState::Done, None);
     }
 
     /// Works out what became of an action the device did not say it did, by
@@ -1595,6 +1667,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             failed: Some((state, code, said.clone())),
         });
         if matches!(failed, DeviceError::Cancelled) {
+            self.settle_live(todo, live_failed_state(state), Some((code, said)));
             return match self.run.go_on() {
                 Err(ended) => Err(ended),
                 Ok(()) => Err(Ended::Stopped),
@@ -1602,6 +1675,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         }
         self.copied.in_part = true;
         self.copied.failed += 1;
+        self.settle_live(todo, live_failed_state(state), Some((code, said.clone())));
         warn!(run = %self.run.run, code, error = %failed, "an action was not done");
         match failed {
             DeviceError::NotAuthorised => {
@@ -1688,6 +1762,14 @@ impl DeviceProgress for Telling<'_> {
         self.core
             .synced()
             .changed(self.device, &[SyncDeviceChange::State]);
+    }
+}
+
+fn live_failed_state(state: &'static str) -> SyncDeviceActionState {
+    if state == "skipped" {
+        SyncDeviceActionState::Skipped
+    } else {
+        SyncDeviceActionState::Failed
     }
 }
 

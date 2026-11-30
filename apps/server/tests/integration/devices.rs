@@ -12,7 +12,8 @@ use std::time::Duration;
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
-    DevicesList, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync, DevicesUnmanaged,
+    DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
+    DevicesUnmanaged,
 };
 use ritornel_client::contract::{
     AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, JobState,
@@ -20,11 +21,12 @@ use ritornel_client::contract::{
     SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionKind, SyncDeviceActionReason,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceBasis,
     SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery,
-    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceNotSent, SyncDeviceOnConnect,
-    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup,
-    SyncDeviceSourceSpec, SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow,
-    SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
+    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceMusicParams, SyncDeviceMusicRow,
+    SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
+    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDeviceProblemReason,
+    SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceSetup, SyncDeviceSourceSpec,
+    SyncDeviceStarted, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit,
+    SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -565,6 +567,7 @@ impl Rig {
                 run_id,
                 kind: None,
                 state: None,
+                exclude_done: false,
                 source_id: None,
                 group_by: None,
                 parent_id: None,
@@ -764,6 +767,7 @@ async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
                 run_id: Some(started.run_id),
                 kind: None,
                 state: None,
+                exclude_done: false,
                 source_id: None,
                 group_by: None,
                 parent_id: None,
@@ -1053,6 +1057,7 @@ async fn rows_are_grouped_filtered_and_paged_and_formats_are_on_offer() {
                 run_id: None,
                 kind: None,
                 state: None,
+                exclude_done: false,
                 source_id: None,
                 group_by: None,
                 parent_id: None,
@@ -3154,7 +3159,7 @@ async fn an_eject_cut_short_is_told_by_what_is_there_when_it_is_asked_again() {
                 };
                 let boot = Id::from_bytes([9; 16]);
                 store
-                    .begin_eject(command, "devices.eject", boot, 1)
+                    .begin_eject(command, "devices.eject", boot, 1, vec![eject.device_id])
                     .unwrap();
             }
         };
@@ -3237,7 +3242,13 @@ async fn a_cut_short_eject_is_refused_even_while_its_disk_is_busy() {
                 fingerprint: ritornel_engine::Fingerprint::of("devices.eject", &params),
             };
             rig.store()
-                .begin_eject(command, "devices.eject", Id::from_bytes([9; 16]), 1)
+                .begin_eject(
+                    command,
+                    "devices.eject",
+                    Id::from_bytes([9; 16]),
+                    1,
+                    vec![stale.device_id],
+                )
                 .unwrap();
         }
         rig.begin(Some(hook)).await;
@@ -3290,7 +3301,13 @@ async fn a_cut_short_eject_is_refused_even_while_another_eject_is_in_flight() {
                 fingerprint: ritornel_engine::Fingerprint::of("devices.eject", &params),
             };
             rig.store()
-                .begin_eject(command, "devices.eject", Id::from_bytes([9; 16]), 1)
+                .begin_eject(
+                    command,
+                    "devices.eject",
+                    Id::from_bytes([9; 16]),
+                    1,
+                    vec![stale.device_id],
+                )
                 .unwrap();
         }
         rig.begin(None).await;
@@ -3603,6 +3620,782 @@ async fn a_player_with_a_log_too_long_to_read_is_not_written_to_while_its_plays_
         let (outcome, _) = rig.synced(device, |_| {}).await;
         assert_eq!(outcome, SyncDeviceOutcome::Complete);
         assert_eq!(files(&root), first);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_satellite() {
+    use ritornel_client::contract::methods::{LinkInvite, LinkJoin};
+    use ritornel_client::contract::{LinkInviteParams, LinkJoinParams};
+
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, _) = rig.folder("car").await;
+        let ask = async |client: &Client,
+                         group_by: Option<SyncDeviceGroupBy>,
+                         parent_id: Option<String>,
+                         offset: u64,
+                         limit: u64| {
+            client
+                .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                    device_id: device,
+                    group_by,
+                    parent_id,
+                    offset,
+                    limit,
+                })
+                .await
+        };
+
+        // Empty before sync; invalid params are still rejected.
+        let empty = ask(&rig.client, None, None, 0, 500).await.unwrap();
+        assert_eq!((empty.total, empty.rows.len()), (0, 0));
+        let over_limit = ask(&rig.client, None, None, 0, 501).await.unwrap_err();
+        assert_eq!(refusal(over_limit).0, ErrorCode::Invalid);
+        let orphan_parent = ask(&rig.client, None, Some("album:none".to_owned()), 0, 500)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(orphan_parent).0, ErrorCode::Invalid);
+        let missing = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: Id::from_bytes([0xee; 16]),
+                group_by: None,
+                parent_id: None,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(missing).0, ErrorCode::NotFound);
+
+        // Subscribe for `music` events, sync 3 tracks, confirm event + rows.
+        let mut listener = owner(rig.server()).await;
+        listener.subscribe(&[Topic::Devices]).await.unwrap();
+        let mut events = listener.take_events();
+        while events.try_recv().is_ok() {}
+
+        rig.want_everything(device).await;
+        let (outcome, after) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!((after.facts.tracks, after.facts.albums), (3, 1));
+
+        loop {
+            let Some(event) = events.recv().await else {
+                panic!("event stream closed before SyncDeviceChange::Music");
+            };
+            if let Event::Devices(ev) = event
+                && ev.device_id == device
+                && ev.changed.contains(&SyncDeviceChange::Music)
+            {
+                break;
+            }
+        }
+
+        let settled = rig.ready(device).await;
+        let flat = ask(&rig.client, None, None, 0, 500).await.unwrap();
+        assert_eq!(flat.total, 3);
+        assert_eq!(flat.device_revision, settled.device.device_revision);
+        for row in &flat.rows {
+            let SyncDeviceMusicRow::Track(track) = row else {
+                panic!("expected track row");
+            };
+            assert!(track.bytes > 0);
+            assert!(track.written_at_ms > 0);
+            assert_eq!(track.album.as_deref(), Some("Tin Weather"));
+            assert_eq!(track.pending, None);
+        }
+
+        // Grouping by album, artist, source + parent expansion & paging.
+        for by in [
+            SyncDeviceGroupBy::Album,
+            SyncDeviceGroupBy::Artist,
+            SyncDeviceGroupBy::Source,
+        ] {
+            let grouped = ask(&rig.client, Some(by), None, 0, 500).await.unwrap();
+            assert_eq!(grouped.total, 1);
+            let SyncDeviceMusicRow::Group(group) = &grouped.rows[0] else {
+                panic!("expected group row");
+            };
+            assert_eq!(group.tracks, 3);
+            assert!(group.bytes > 0);
+            assert_eq!(group.pending, None);
+            if by == SyncDeviceGroupBy::Album {
+                assert_eq!(group.title.as_deref(), Some("Tin Weather"));
+                assert_eq!(group.album_tracks, Some(3));
+            }
+            let expanded = ask(&rig.client, Some(by), Some(group.group_id.clone()), 1, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                (expanded.total, expanded.offset, expanded.rows.len()),
+                (3, 1, 1)
+            );
+            let SyncDeviceMusicRow::Track(track) = &expanded.rows[0] else {
+                panic!("expected track row under group");
+            };
+            assert_eq!(track.parent_id.as_deref(), Some(group.group_id.as_str()));
+        }
+
+        // Add a 4th track to the same album: album group gains a pending Add
+        // while the 3 on-device track rows themselves have no pending change.
+        while events.try_recv().is_ok() {}
+        write_mp3(
+            &rig.music().join("Tin Weather/04.mp3"),
+            "a.mp3",
+            "Tide Line",
+            "Moss Arcade",
+            4,
+        );
+        rig.scan().await;
+        rig.until(device, "replanned", |found| {
+            found
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.counts.add.tracks == 1)
+        })
+        .await;
+
+        let by_album = ask(&rig.client, Some(SyncDeviceGroupBy::Album), None, 0, 500)
+            .await
+            .unwrap();
+        let SyncDeviceMusicRow::Group(album) = &by_album.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!((album.tracks, album.album_tracks), (3, Some(4)));
+        assert_eq!(
+            album.pending,
+            Some(SyncDevicePendingChange {
+                kind: Some(SyncDeviceActionKind::Add),
+                reason: Some(SyncDeviceActionReason::Source),
+                tracks: 1,
+            })
+        );
+        let flat_after_add = ask(&rig.client, None, None, 0, 500).await.unwrap();
+        assert!(flat_after_add.rows.iter().all(|row| matches!(
+            row,
+            SyncDeviceMusicRow::Track(t) if t.pending.is_none()
+        )));
+
+        // Remove all sources: every on-device track and group reports pending Remove.
+        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.until(device, "remove planned", |found| {
+            found
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.counts.remove.tracks == 3)
+        })
+        .await;
+        let flat_remove = ask(&rig.client, None, None, 0, 500).await.unwrap();
+        assert_eq!(flat_remove.total, 3);
+        for row in &flat_remove.rows {
+            let SyncDeviceMusicRow::Track(t) = row else {
+                panic!("expected track row");
+            };
+            assert_eq!(
+                t.pending,
+                Some(SyncDevicePendingChange {
+                    kind: Some(SyncDeviceActionKind::Remove),
+                    reason: Some(SyncDeviceActionReason::NotWanted),
+                    tracks: 1,
+                })
+            );
+        }
+        let album_remove = ask(&rig.client, Some(SyncDeviceGroupBy::Album), None, 0, 500)
+            .await
+            .unwrap();
+        let SyncDeviceMusicRow::Group(album) = &album_remove.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!(
+            album.pending,
+            Some(SyncDevicePendingChange {
+                kind: Some(SyncDeviceActionKind::Remove),
+                reason: Some(SyncDeviceActionReason::NotWanted),
+                tracks: 3,
+            })
+        );
+        let source_remove = ask(&rig.client, Some(SyncDeviceGroupBy::Source), None, 0, 500)
+            .await
+            .unwrap();
+        let SyncDeviceMusicRow::Group(unclaimed) = &source_remove.rows[0] else {
+            panic!("expected unclaimed source group");
+        };
+        assert_eq!(unclaimed.tracks, 3);
+        assert_eq!(
+            unclaimed.pending,
+            Some(SyncDevicePendingChange {
+                kind: Some(SyncDeviceActionKind::Remove),
+                reason: Some(SyncDeviceActionReason::NotWanted),
+                tracks: 3,
+            })
+        );
+
+        // Satellite forwards `devices.music` transparently.
+        let desk = Server::start(
+            HeldDir::take(rig.scratch.0.join("desk-music")).unwrap(),
+            Listen::on_port(0),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .await
+        .unwrap();
+        let desk_client = owner(&desk).await;
+        let invite = rig
+            .client
+            .call::<LinkInvite>(&LinkInviteParams {
+                routes: vec![rig.server().endpoint().to_string()],
+                role: Some(TokenRole::Personal),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .link;
+        desk_client
+            .call::<LinkJoin>(&LinkJoinParams {
+                idempotency_key: key(),
+                link: invite,
+            })
+            .await
+            .unwrap();
+        let forwarded = ask(&desk_client, None, None, 0, 500).await.unwrap();
+        assert_eq!(forwarded.total, 3);
+        assert_eq!(forwarded.rows, flat_remove.rows);
+        desk.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn exclude_done_hides_finished_actions_and_counters_report_partial_failures() {
+    bounded(async {
+        let (reached, go) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let folder: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+        let (here, on, at) = (Arc::clone(&reached), Arc::clone(&go), Arc::clone(&folder));
+        let hook = once_at(
+            |point| point == RunPoint::BeforeAction(1),
+            move || {
+                // Put a file in the way of action 1 so it fails after we resume.
+                let path = at.lock().unwrap().clone().unwrap();
+                std::fs::write(path.join(path_of(2, "Moss Arcade")), b"in the way").unwrap();
+                here.store(true, Ordering::SeqCst);
+                while !on.load(Ordering::SeqCst) {
+                    // sleep: the test says when to go on.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                true
+            },
+        );
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, path) = rig.folder("car").await;
+        *folder.lock().unwrap() = Some(path);
+        rig.want_everything(device).await;
+        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        while !reached.load(Ordering::SeqCst) {
+            tick().await;
+        }
+
+        // Action 0 finished inside the current window; actions 1 & 2 remain.
+        let ask = async |state: Option<SyncDeviceActionState>,
+                         exclude_done: bool,
+                         group_by: Option<SyncDeviceGroupBy>| {
+            rig.client
+                .call::<DevicesActions>(&SyncDeviceActionsParams {
+                    device_id: device,
+                    plan_revision: None,
+                    run_id: Some(started.run_id),
+                    kind: None,
+                    state,
+                    exclude_done,
+                    source_id: None,
+                    group_by,
+                    parent_id: None,
+                    offset: 0,
+                    limit: 500,
+                })
+                .await
+                .unwrap()
+        };
+        let all = ask(None, false, None).await;
+        assert_eq!(all.total, 3);
+        let remaining = ask(None, true, None).await;
+        assert_eq!(remaining.total, 2);
+        assert!(remaining.rows.iter().all(|row| matches!(
+            row,
+            SyncDeviceRow::Track(t) if t.state != SyncDeviceActionState::Done
+        )));
+        let remaining_grouped = ask(None, true, Some(SyncDeviceGroupBy::Album)).await;
+        assert_eq!(remaining_grouped.total, 1);
+        let SyncDeviceRow::Group(group) = &remaining_grouped.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!(group.tracks, 2);
+        let empty_intersection = ask(Some(SyncDeviceActionState::Done), true, None).await;
+        assert_eq!(
+            (empty_intersection.total, empty_intersection.rows.len()),
+            (0, 0)
+        );
+
+        // Let the run finish with 2 done and 1 failed.
+        go.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+        let after = rig.ready(device).await;
+        let run = after.run.unwrap();
+        assert_eq!(run.outcome, Some(SyncDeviceOutcome::FailedInPart));
+        assert_eq!(
+            (run.actions_done, run.actions_total, run.actions_failed),
+            (2, 3, 1)
+        );
+        assert!(run.bytes_total > 0);
+        assert!(run.bytes_done > 0 && run.bytes_done < run.bytes_total);
+        let last = after.device.last_sync.unwrap();
+        assert_eq!(last.outcome, SyncDeviceOutcome::FailedInPart);
+        assert_eq!(
+            (last.actions_done, last.actions_total, last.actions_failed),
+            (2, 3, 1)
+        );
+        assert_eq!(
+            (last.bytes_done, last.bytes_total),
+            (run.bytes_done, run.bytes_total)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ejected_at_persists_across_restart_clears_on_reattach_and_is_absent_when_unplugged() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        let attached = rig.ready(device).await;
+        assert!(attached.device.connection.attached);
+        assert_eq!(attached.device.connection.ejected_at_ms, None);
+
+        // Clean eject stamps `ejected_at_ms` on both list and detail.
+        rig.client
+            .call::<DevicesEject>(&command(device))
+            .await
+            .unwrap();
+        let ejected = rig
+            .until(device, "ejected", |found| {
+                !found.device.connection.attached && found.device.connection.ejected_at_ms.is_some()
+            })
+            .await;
+        let stamped = ejected.device.connection.ejected_at_ms.unwrap();
+        assert!(stamped > 0);
+        let listed = rig
+            .list()
+            .await
+            .into_iter()
+            .find(|one| one.device_id == device)
+            .unwrap();
+        assert_eq!(listed.connection.ejected_at_ms, Some(stamped));
+
+        // Survives a hub restart while still away.
+        rig.restart().await;
+        let after_restart = rig.get(device).await;
+        assert!(!after_restart.device.connection.attached);
+        assert_eq!(after_restart.device.connection.ejected_at_ms, Some(stamped));
+
+        // Reattaching clears it.
+        rig.machine.plug(&root, "1234-ABCD");
+        let back = rig.ready(device).await;
+        assert!(back.device.connection.attached);
+        assert_eq!(back.device.connection.ejected_at_ms, None);
+
+        // Unplugging without ejecting leaves `ejected_at_ms` unset.
+        rig.machine.unplug();
+        let pulled = rig
+            .until(device, "unplugged", |found| {
+                !found.device.connection.attached
+            })
+            .await;
+        assert_eq!(pulled.device.connection.ejected_at_ms, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plan_wanted_deduplicates_overlapping_sources_and_precedes_space_cuts() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, _) = rig.folder("small").await;
+        let mut second = everything();
+        second.source_id = Id::from_bytes([0x51; 16]);
+        rig.set(device, |set| set.sources = Some(vec![everything(), second]))
+            .await;
+        let full = rig.ready(device).await;
+        let plan = full.plan.unwrap();
+        assert_eq!((plan.wanted.tracks, plan.wanted.albums), (3, 1));
+        assert!(plan.wanted.bytes > 0);
+        assert_eq!(plan.wanted.bytes, plan.figures.to_copy_bytes);
+
+        // Constrain space so 1 track is cut: `wanted` still reports all 3 tracks.
+        let cluster = full.room.unwrap().after.unwrap().managed_bytes / 3;
+        rig.set(device, |set| set.limit_bytes = Some(Some(cluster * 2 + 1)))
+            .await;
+        let cut_plan = rig.get(device).await.plan.unwrap();
+        assert!(!cut_plan.fits);
+        assert_eq!((cut_plan.counts.add.tracks, cut_plan.cut.tracks), (2, 1));
+        assert_eq!((cut_plan.wanted.tracks, cut_plan.wanted.albums), (3, 1));
+        assert_eq!(cut_plan.wanted.bytes, plan.wanted.bytes);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates_on_busy_source_change()
+ {
+    bounded(async {
+        let pause_claimed = Arc::new(AtomicBool::new(false));
+        let claimed_hit = Arc::new(AtomicBool::new(false));
+        let go_claimed = Arc::new(AtomicBool::new(false));
+        let pause_action1 = Arc::new(AtomicBool::new(false));
+        let action1_hit = Arc::new(AtomicBool::new(false));
+        let go_action1 = Arc::new(AtomicBool::new(false));
+
+        let (pc, ch, gc) = (
+            Arc::clone(&pause_claimed),
+            Arc::clone(&claimed_hit),
+            Arc::clone(&go_claimed),
+        );
+        let (pa, ah, ga) = (
+            Arc::clone(&pause_action1),
+            Arc::clone(&action1_hit),
+            Arc::clone(&go_action1),
+        );
+        let hook: RunHook = Arc::new(move |point| {
+            if point == RunPoint::Claimed && pc.swap(false, Ordering::SeqCst) {
+                ch.store(true, Ordering::SeqCst);
+                while !gc.load(Ordering::SeqCst) {
+                    // sleep: the test says when to go on.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if point == RunPoint::BeforeAction(1) && pa.swap(false, Ordering::SeqCst) {
+                ah.store(true, Ordering::SeqCst);
+                while !ga.load(Ordering::SeqCst) {
+                    // sleep: the test says when to go on.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            true
+        });
+
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        let (device, _) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.adopt = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Clear sources so all 3 tracks on device are planned for removal.
+        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        rig.until(device, "remove planned", |found| {
+            found
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.counts.remove.tracks == 3)
+        })
+        .await;
+
+        let mut listener = owner(rig.server()).await;
+        listener.subscribe(&[Topic::Devices]).await.unwrap();
+        let mut events = listener.take_events();
+        while events.try_recv().is_ok() {}
+
+        // Start a second sync paused at RunPoint::Claimed (before open/freeze)
+        // and then paused again at RunPoint::BeforeAction(1) (after action 0
+        // settles in-window).
+        pause_claimed.store(true, Ordering::SeqCst);
+        pause_action1.store(true, Ordering::SeqCst);
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        set_soon(&claimed_hit).await;
+
+        // Pre-freeze: `devices.music` must succeed (never `not_found`) and
+        // keep showing the plan's pending removes.
+        let pre_freeze = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: device,
+                group_by: Some(SyncDeviceGroupBy::Album),
+                parent_id: None,
+                offset: 0,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pre_freeze.total, 1);
+        let SyncDeviceMusicRow::Group(album) = &pre_freeze.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!(
+            album.pending,
+            Some(SyncDevicePendingChange {
+                kind: Some(SyncDeviceActionKind::Remove),
+                reason: Some(SyncDeviceActionReason::NotWanted),
+                tracks: 3,
+            })
+        );
+
+        // Changing sources while the run is busy emits `SyncDeviceChange::Music`
+        // immediately (without waiting for the deferred replan).
+        while events.try_recv().is_ok() {}
+        rig.set(device, |set| set.sources = Some(Vec::new())).await;
+        loop {
+            let Some(event) = events.recv().await else {
+                panic!("event stream closed before busy devices.set Music event");
+            };
+            if let Event::Devices(ev) = event
+                && ev.device_id == device
+                && ev.changed.contains(&SyncDeviceChange::Music)
+            {
+                break;
+            }
+        }
+
+        // Release Claimed -> run freezes and finishes action 0 in-window, then
+        // pauses at BeforeAction(1).
+        go_claimed.store(true, Ordering::SeqCst);
+        set_soon(&action1_hit).await;
+
+        // In-window: `devices.actions(excludeDone: true)` and `devices.music`
+        // `pending` must agree that only 2 tracks remain pending.
+        let remaining = rig
+            .client
+            .call::<DevicesActions>(&SyncDeviceActionsParams {
+                device_id: device,
+                plan_revision: None,
+                run_id: Some(started.run_id),
+                kind: None,
+                state: None,
+                exclude_done: true,
+                source_id: None,
+                group_by: None,
+                parent_id: None,
+                offset: 0,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining.total, 2);
+
+        let mid_run_album = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: device,
+                group_by: Some(SyncDeviceGroupBy::Album),
+                parent_id: None,
+                offset: 0,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        let SyncDeviceMusicRow::Group(album) = &mid_run_album.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!(
+            album.pending,
+            Some(SyncDevicePendingChange {
+                kind: Some(SyncDeviceActionKind::Remove),
+                reason: Some(SyncDeviceActionReason::NotWanted),
+                tracks: 2,
+            })
+        );
+
+        let mid_run_flat = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: device,
+                group_by: None,
+                parent_id: None,
+                offset: 0,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        let pending_tracks = mid_run_flat
+            .rows
+            .iter()
+            .filter(|row| matches!(row, SyncDeviceMusicRow::Track(t) if t.pending.is_some()))
+            .count();
+        assert_eq!(pending_tracks, 2);
+
+        go_action1.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ejected_at_stamps_disk_siblings_skips_reattached_pullout_and_clears_on_forget() {
+    bounded(async {
+        let mut rig = Rig::new().await;
+        let card_a = rig.scratch.0.join("card-a");
+        let card_b = rig.scratch.0.join("card-b");
+        std::fs::create_dir_all(card_a.join("Sync")).unwrap();
+        std::fs::create_dir_all(card_b.join("Sync")).unwrap();
+        rig.machine.plug(&card_a, "DISK-A");
+        rig.machine.plug(&card_b, "DISK-B");
+        rig.machine.one_disk.store(true, Ordering::SeqCst);
+        let one = rig.add(&card_a.join("Sync"), "One").await;
+        let two = rig.add(&card_b.join("Sync"), "Two").await;
+        rig.ready(one).await;
+        rig.ready(two).await;
+
+        // Ejecting `one` stamps both `one` and sibling `two` atomically.
+        rig.client
+            .call::<DevicesEject>(&command(one))
+            .await
+            .unwrap();
+        let got_one = rig
+            .until(one, "one ejected", |found| {
+                !found.device.connection.attached
+            })
+            .await;
+        let got_two = rig
+            .until(two, "two ejected", |found| {
+                !found.device.connection.attached
+            })
+            .await;
+        let stamped = got_one.device.connection.ejected_at_ms.unwrap();
+        assert_eq!(got_two.device.connection.ejected_at_ms, Some(stamped));
+
+        // Forgetting `two` deletes its persisted eject timestamp from server.db.
+        rig.client
+            .call::<DevicesForget>(&command(two))
+            .await
+            .unwrap();
+        assert_eq!(rig.store().sync_ejected_at(two).unwrap(), None);
+
+        // Crash-retried eject when device reattached in a new boot (`arrivals > 0`)
+        // and was then pulled out without ejecting must NOT stamp `ejected_at_ms`.
+        rig.machine.plug(&card_a, "DISK-A");
+        rig.ready(one).await;
+        let stale = command(one);
+        rig.stop().await;
+        let params = serde_json::to_vec(&stale).unwrap();
+        let cmd = ritornel_engine::Command {
+            id: stale.idempotency_key,
+            fingerprint: ritornel_engine::Fingerprint::of("devices.eject", &params),
+        };
+        rig.store()
+            .begin_eject(cmd, "devices.eject", Id::from_bytes([9; 16]), 1, vec![one])
+            .unwrap();
+        rig.begin(None).await;
+        // Device attaches in the new boot (arrivals == 1), then is pulled out.
+        rig.ready(one).await;
+        rig.machine.unplug();
+        rig.until(one, "pulled", |found| !found.device.connection.attached)
+            .await;
+        rig.client.call::<DevicesEject>(&stale).await.unwrap();
+        assert_eq!(rig.get(one).await.device.connection.ejected_at_ms, None);
+
+        // Positive crash-retry case: eject began while attached, hub restarted
+        // with device continuously absent -> retrying stamps `Begun.at_ms`.
+        let absent_cmd = command(one);
+        rig.stop().await;
+        let params = serde_json::to_vec(&absent_cmd).unwrap();
+        let cmd = ritornel_engine::Command {
+            id: absent_cmd.idempotency_key,
+            fingerprint: ritornel_engine::Fingerprint::of("devices.eject", &params),
+        };
+        let begun = rig
+            .store()
+            .begin_eject(cmd, "devices.eject", Id::from_bytes([8; 16]), 1, vec![one])
+            .unwrap();
+        let ritornel_engine::sync::Eject::Begun { at_ms, .. } = begun else {
+            panic!("expected Eject::Begun");
+        };
+        rig.begin(None).await;
+        rig.machine.looked().await;
+        rig.client.call::<DevicesEject>(&absent_cmd).await.unwrap();
+        assert_eq!(
+            rig.get(one).await.device.connection.ejected_at_ms,
+            Some(at_ms)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
+    bounded(async {
+        let pause = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let gone = Arc::new(AtomicBool::new(false));
+        let (p, pd, g) = (Arc::clone(&pause), Arc::clone(&paused), Arc::clone(&gone));
+        // Hold the post-run inventory right after the run finishes writing its marker.
+        let hook = once_at(
+            |point| point == RunPoint::MarkerWritten,
+            move || {
+                p.store(true, Ordering::SeqCst);
+                true
+            },
+        );
+        let run = Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(held::Held {
+                    pause: Arc::clone(&pause),
+                    paused: Arc::clone(&paused),
+                    gone: Arc::clone(&gone),
+                    ..held::Held::default()
+                })]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let rig = Rig::with(run, Some(hook)).await;
+        let (device, _root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let started = rig.sync(device, |ask| ask.adopt = true).await.unwrap();
+        set_soon(&pd).await;
+
+        // While the post-run read is held, `state.run` is None and the stored
+        // plan is still the pre-run plan (3 adds). `devices.music` must NOT
+        // flash those just-synced tracks as pending adds.
+        let during_read = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: device,
+                group_by: Some(SyncDeviceGroupBy::Album),
+                parent_id: None,
+                offset: 0,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        assert_eq!(during_read.total, 1);
+        let SyncDeviceMusicRow::Group(album) = &during_read.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!(album.tracks, 3);
+        assert_eq!(album.pending, None);
+
+        // Fail the post-run read (detached / I/O error before replan) and verify
+        // the spent plan still does not leak stale pending badges.
+        g.store(true, Ordering::SeqCst);
+        pause.store(false, Ordering::SeqCst);
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Succeeded);
+        let after_failed_read = rig
+            .client
+            .call::<DevicesMusic>(&SyncDeviceMusicParams {
+                device_id: device,
+                group_by: Some(SyncDeviceGroupBy::Album),
+                parent_id: None,
+                offset: 0,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        let SyncDeviceMusicRow::Group(album) = &after_failed_read.rows[0] else {
+            panic!("expected album group");
+        };
+        assert_eq!(album.tracks, 3);
+        assert_eq!(album.pending, None);
     })
     .await;
 }

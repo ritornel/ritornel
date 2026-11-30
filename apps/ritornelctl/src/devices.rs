@@ -508,6 +508,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
                 run_id,
                 kind,
                 state,
+                exclude_done: false,
                 source_id: None,
                 group_by,
                 parent_id: args.parent.clone(),
@@ -656,6 +657,7 @@ async fn conflicts(
                 run_id: None,
                 kind: Some(SyncDeviceActionKind::Conflict),
                 state: None,
+                exclude_done: false,
                 source_id: None,
                 group_by: None,
                 parent_id: None,
@@ -832,12 +834,14 @@ fn connected(connection: &SyncDeviceConnection) -> String {
     match (
         connection.attached,
         &connection.problem,
+        connection.ejected_at_ms,
         connection.since_ms,
     ) {
         (true, ..) => "attached".to_owned(),
-        (false, Some(problem), _) => said(&problem.reason),
-        (false, None, Some(since)) => format!("away since {}", crate::lastfm::utc(since)),
-        (false, None, None) => "away".to_owned(),
+        (false, Some(problem), _, _) => said(&problem.reason),
+        (false, None, Some(ejected), _) => format!("ejected at {}", crate::lastfm::utc(ejected)),
+        (false, None, None, Some(since)) => format!("away since {}", crate::lastfm::utc(since)),
+        (false, None, None, None) => "away".to_owned(),
     }
 }
 
@@ -951,6 +955,17 @@ fn render(detail: &SyncDeviceDetail) -> String {
                 took(plan.figures.estimated_ms)
             ),
         ));
+        if plan.wanted.tracks > 0 {
+            lines.push((
+                "Wanted",
+                format!(
+                    "{} tracks ({} albums), {}",
+                    plan.wanted.tracks,
+                    plan.wanted.albums,
+                    size(plan.wanted.bytes)
+                ),
+            ));
+        }
         if !plan.fits {
             lines.push((
                 "Does not fit",
@@ -973,10 +988,15 @@ fn render(detail: &SyncDeviceDetail) -> String {
             None if run.state == SyncDeviceRunState::Stopping => "stopping".to_owned(),
             None => "under way".to_owned(),
         };
+        let failed = if run.actions_failed > 0 {
+            format!(", {} failed", run.actions_failed)
+        } else {
+            String::new()
+        };
         lines.push((
             "Last sync",
             format!(
-                "{how}, {} of {} tracks, {}",
+                "{how}, {} of {} tracks{failed}, {}",
                 run.actions_done,
                 run.actions_total,
                 size(run.bytes_done)

@@ -156,29 +156,35 @@ impl Rig {
     /// As [`Self::frozen`], each action replacing `old` where one is given.
     fn frozen_to(&self, n: u8, count: u8, adopt: bool, old: Option<(i64, Signature)>) {
         self.open(n, adopt).unwrap();
-        let (appearance, item, revision) = self
+        let tracks: Vec<(i64, i64, i64)> = self
             .library
             .read(|connection| {
-                Ok(connection.query_row(
-                    "SELECT (SELECT min(id) FROM track_appearance), si.id, si.current_revision_id
-                     FROM source_item si ORDER BY si.id LIMIT 1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?)
+                let mut statement = connection.prepare(
+                    "SELECT ta.id, si.id, si.current_revision_id
+                     FROM track_appearance ta
+                     JOIN source_item si ON si.current_recording_id = ta.recording_id
+                     ORDER BY ta.id",
+                )?;
+                let rows =
+                    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
             })
             .unwrap();
         let actions = (0..count)
-            .map(|at| FrozenAction {
-                row: match old {
-                    Some(_) => row(at, Kind::Replace, Reason::Tags),
-                    None => row(at, Kind::Add, Reason::Source),
-                },
-                appearance: Some(appearance),
-                source: Some((item, revision)),
-                object: old.map(|(object, _)| object),
-                key: Some(ProjectionKey::from_bytes([7; 32])),
-                expect_old: old.map(|(_, signature)| signature),
-                left_out: None,
+            .map(|at| {
+                let (appearance, item, revision) = tracks[usize::from(at) % tracks.len()];
+                FrozenAction {
+                    row: match old {
+                        Some(_) => row(at, Kind::Replace, Reason::Tags),
+                        None => row(at, Kind::Add, Reason::Source),
+                    },
+                    appearance: Some(appearance),
+                    source: Some((item, revision)),
+                    object: old.map(|(object, _)| object),
+                    key: Some(ProjectionKey::from_bytes([7; 32])),
+                    expect_old: old.map(|(_, signature)| signature),
+                    left_out: None,
+                }
             })
             .collect();
         self.library
@@ -320,17 +326,15 @@ fn a_target_has_one_run_at_a_time_and_a_command_opens_one() {
     assert!(matches!(at.open(2, false), Err(Error::Invalid(_))));
     let closed = at.library.close_open_sync_runs(|_| false).unwrap();
     assert_eq!(closed, 1);
-    assert_eq!(
-        at.library.last_sync(at.target).unwrap(),
-        Some((T0, SyncDeviceOutcome::CutOff))
-    );
+    let last = at.library.last_sync(at.target).unwrap().unwrap();
+    assert_eq!((last.at, last.outcome), (T0, SyncDeviceOutcome::CutOff));
     // Sent again after it has ended, it opens nothing.
     assert!(at.open(1, true).is_err());
     at.open(2, true).unwrap();
     let asked = run_id(0x42);
     at.library.close_open_sync_runs(|job| job == asked).unwrap();
     assert_eq!(
-        at.library.last_sync(at.target).unwrap().unwrap().1,
+        at.library.last_sync(at.target).unwrap().unwrap().outcome,
         SyncDeviceOutcome::Stopped
     );
     assert_eq!(at.library.close_open_sync_runs(|_| true).unwrap(), 0);
@@ -397,7 +401,7 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
     let state = || at.library.sync_marker(at.target, Some(&marker)).unwrap();
     assert_eq!(state(), MarkerState::Current);
     assert_eq!(
-        at.library.last_sync(at.target).unwrap().unwrap().1,
+        at.library.last_sync(at.target).unwrap().unwrap().outcome,
         SyncDeviceOutcome::FailedInPart
     );
     // One that crashed as it finished is what its actions say it was.
@@ -418,9 +422,11 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
         at.library.sync_marker(at.target, Some(&marker)).unwrap(),
         MarkerState::Finished(_)
     ));
+    let last = at.library.last_sync(at.target).unwrap().unwrap();
+    assert_eq!(last.outcome, SyncDeviceOutcome::FailedInPart);
     assert_eq!(
-        at.library.last_sync(at.target).unwrap().unwrap().1,
-        SyncDeviceOutcome::FailedInPart
+        (last.actions_total, last.actions_done, last.actions_failed),
+        (1, 0, 1)
     );
 }
 
@@ -608,25 +614,36 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
     let of = |n: u8| at.servers.eject(&command(n)).unwrap();
     let begin = |n: u8, arrival| {
         at.servers
-            .begin_eject(command(n), "devices.eject", run_id(9), arrival)
+            .begin_eject(
+                command(n),
+                "devices.eject",
+                run_id(9),
+                arrival,
+                vec![at.target],
+            )
             .unwrap()
     };
     let begun = |arrival| {
         Some(Eject::Begun {
             boot: run_id(9),
             arrival,
+            devices: vec![at.target],
+            at_ms: T0,
         })
     };
     assert_eq!(of(1), None);
     begin(1, 3);
     assert_eq!(of(1), begun(3));
     // One that was not ejected may be asked for again.
-    at.servers.end_eject(command(1), None).unwrap();
+    at.servers.end_eject(command(1), None, None).unwrap();
     assert_eq!(of(1), None);
     begin(1, 4);
     begin(2, 4);
-    at.servers.end_eject(command(2), Some(Eject::Done)).unwrap();
+    at.servers
+        .end_eject(command(2), Some(Eject::Done), Some(T0))
+        .unwrap();
     assert_eq!((of(1), of(2)), (begun(4), Some(Eject::Done)));
+    assert_eq!(at.servers.sync_ejected_at(at.target).unwrap(), Some(T0));
     // Asked again at the arrival it was begun at, it goes on.
     assert_eq!(Some(begin(1, 4)), begun(4));
     // At another, what it was asked of may have gone and come again.
@@ -638,7 +655,7 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
             assert_eq!(begin(n, arrival), came_to);
         }
         for said in [None, Some(Eject::Done), Some(Eject::Refused)] {
-            let held = at.servers.end_eject(command(n), said).unwrap();
+            let held = at.servers.end_eject(command(n), said, None).unwrap();
             assert_eq!(held, Some(came_to.clone()));
         }
         assert_eq!(of(n), Some(came_to));
@@ -652,4 +669,55 @@ fn an_eject_is_begun_before_it_is_asked_and_no_other_command_changes_what_it_cam
         at.servers.eject(&other),
         Err(Error::CommandMismatch { .. })
     ));
+}
+
+#[test]
+fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
+    let at = rig();
+    // Freeze two actions pointing at two distinct appearances, then redirect
+    // the second appearance onto the first so both live sync_objects resolve
+    // to the same canonical appearance.
+    at.clock.set(T0);
+    at.frozen(1, 2, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.clock.set(T0 + 1_000);
+    at.issue(1, vec![done(0)], &[1]).unwrap();
+    at.clock.set(T0 + 2_000);
+    at.issue(1, vec![done(1)], &[]).unwrap();
+    at.library
+        .close_sync_run(run_id(1), SyncDeviceOutcome::Complete, None, None)
+        .unwrap();
+
+    // Two distinct tracks before redirect.
+    let before = at.library.sync_music(at.target, true).unwrap();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].album_tracks, Some(4));
+    let target_before = at.library.sync_target(at.target).unwrap().unwrap();
+    assert_eq!((target_before.tracks, target_before.albums), (2, 1));
+
+    // Point the second track_appearance at the first via canonical_id / redirect_to_id.
+    at.library
+        .write(request(), |write| {
+            let mut ids = write
+                .connection()
+                .prepare("SELECT id FROM track_appearance ORDER BY id LIMIT 2")?;
+            let pair: Vec<i64> = ids.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            write.connection().execute(
+                "UPDATE track_appearance SET redirect_to_id = ?1, canonical_id = ?1 WHERE id = ?2",
+                (pair[0], pair[1]),
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+
+    // Both sync_music and target.tracks collapse to one canonical track whose
+    // size is the sum of the two live objects (1 + 2 = 3) and written_at_ms is
+    // the later write (action 1 was issued at T0 + 1_000, action 0 at T0).
+    let after = at.library.sync_music(at.target, false).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].bytes, 3);
+    assert_eq!(after[0].written_at_ms, T0 + 1_000);
+    assert_eq!(after[0].album_tracks, None);
+    let target_after = at.library.sync_target(at.target).unwrap().unwrap();
+    assert_eq!((target_after.tracks, target_after.albums), (1, 1));
 }

@@ -689,6 +689,31 @@ impl LibraryStore {
         self.sync_inputs_in(target, server, roots, plays, None, known)
     }
 
+    /// Which current source claims each appearance for `target`, in claim
+    /// order (`always` before `rule`, after `leave_out` exclusions). If any
+    /// saved source query is invalid, returns an empty map so tracks degrade
+    /// cleanly to the unclaimed group instead of misattributing across rules.
+    pub fn sync_source_claims(&self, target: Id) -> Result<HashMap<i64, Id>, Error> {
+        let now_ms = self.clock_now_ms();
+        let found = self.read_snapshot(move |connection| {
+            let row = target_row(connection, target)?;
+            Ok(sources(connection, row, now_ms))
+        })?;
+        let found = match found {
+            Ok(sources) => sources,
+            Err(ListError::Invalid(_) | ListError::Unsupported(_)) => return Ok(HashMap::new()),
+            Err(ListError::Engine(error)) => return Err(error),
+        };
+        let units = claim(&found);
+        let mut claims = HashMap::new();
+        for unit in units {
+            for track in unit.tracks {
+                claims.entry(track).or_insert(unit.source);
+            }
+        }
+        Ok(claims)
+    }
+
     /// As [`sync_inputs`](Self::sync_inputs), in another format than the
     /// target's own where one is given.
     pub fn sync_inputs_in(
@@ -1001,6 +1026,7 @@ impl LibraryStore {
         let written = self.write(request(), move |write| {
             let row = target_row(write.connection(), target)?;
             let mut settled = SettledRun::default();
+            let mut runs = BTreeSet::new();
             for action in issued(write.connection(), row, None)? {
                 let at = |path: &Option<String>| -> Result<Option<Expected>, Error> {
                     match path {
@@ -1014,7 +1040,11 @@ impl LibraryStore {
                     new: at(&Some(action.path.clone()))?,
                     old: at(&action.old_path)?,
                 };
+                runs.insert(action.run);
                 action.record(write, settle(&action.issued, shown), &mut settled)?;
+            }
+            for run_row in runs {
+                recompute_actions_failed(write.connection(), run_row, write.rev())?;
             }
             Ok(serde_json::to_string(&(
                 settled.done,
@@ -1104,6 +1134,23 @@ fn end(
         .query_row((object, target), |row| row.get(0))?)
 }
 
+/// Recomputes `sync_run.actions_failed` from its `sync_action` rows.
+pub(super) fn recompute_actions_failed(
+    connection: &Connection,
+    run_row: i64,
+    rev: i64,
+) -> Result<(), Error> {
+    connection.execute(
+        "UPDATE sync_run
+         SET actions_failed = (SELECT count(*) FROM sync_action
+                               WHERE run_id = ?1 AND kind IN ('add', 'replace', 'remove')
+                                 AND state IN ('failed', 'conflict')), rev = ?2
+         WHERE id = ?1",
+        [run_row, rev],
+    )?;
+    Ok(())
+}
+
 /// An action that was issued, as it was frozen.
 pub(super) struct InDoubt {
     pub(super) row: i64,
@@ -1118,6 +1165,7 @@ pub(super) struct InDoubt {
     old_path: Option<String>,
     key: Option<[u8; 32]>,
     issued_at_ms: i64,
+    planned_bytes: u64,
     /// The master it was made from, and the revision of it.
     source: Option<(i64, i64)>,
     issued: Issued,
@@ -1135,7 +1183,7 @@ pub(super) fn issued(
                 a.appearance_id, a.object_id, a.object_key, so.object_key, a.projection_key,
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
-                a.source_revision_id, a.ordinal
+                a.source_revision_id, a.ordinal, a.bytes
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
           AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
@@ -1186,6 +1234,7 @@ pub(super) fn issued(
             old_path: old_path.or_else(|| (kind != IssuedKind::Add).then(|| path.clone())),
             path,
             issued_at_ms: row.get(15)?,
+            planned_bytes: u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
             source: item.zip(revision),
         })
     })?;
@@ -1288,13 +1337,21 @@ impl InDoubt {
                 ],
             )?;
         }
+        let delta_total = if self.issued.kind == IssuedKind::Remove {
+            0_i64
+        } else {
+            i64::try_from(bytes)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(self.planned_bytes).unwrap_or(i64::MAX))
+        };
         connection.execute(
             "UPDATE sync_run SET actions_done = actions_done + 1, bytes_done = bytes_done + ?2,
-                    rev = ?3
+                    bytes_total = max(0, bytes_total + ?3), rev = ?4
              WHERE id = ?1",
             (
                 self.run,
                 i64::try_from(bytes).unwrap_or(i64::MAX),
+                delta_total,
                 write.rev(),
             ),
         )?;

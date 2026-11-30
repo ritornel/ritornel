@@ -286,6 +286,9 @@ fn read_session(
         let settled = core
             .with_library(|_, library| library.sync_settle(target.id, found))
             .ok_or(ReadFailed::Closed)??;
+        if settled.done > 0 || settled.not_done > 0 || settled.conflicts > 0 {
+            core.synced().changed(device, &[SyncDeviceChange::Music]);
+        }
         info!(
             device = %target.id,
             done = settled.done,

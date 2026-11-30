@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use ritornel_contract::{
     SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceChoice,
-    SyncDeviceFormat, SyncDeviceKind, SyncDeviceLogging, SyncDeviceOnConnect,
+    SyncDeviceFormat, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogging, SyncDeviceOnConnect,
     SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePurpose, SyncDeviceSettings,
     SyncDeviceSetup, SyncDeviceSourceSpec, SyncDeviceUnmanagedFile, SyncDeviceWhenFull,
 };
@@ -343,6 +343,37 @@ pub struct SyncLabel {
     pub album_tracks: Option<u64>,
 }
 
+/// One track currently on a synced device, aggregated per canonical appearance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncMusicItem {
+    /// The canonical appearance's row ID.
+    pub appearance_row: i64,
+    /// The canonical appearance's public ID.
+    pub appearance_id: Id,
+    /// The canonical release's public ID, if on an album.
+    pub album_id: Option<Id>,
+    /// The track's title.
+    pub title: Option<String>,
+    /// The track's artist.
+    pub artist: Option<String>,
+    /// The album's title.
+    pub album: Option<String>,
+    /// The album's artist.
+    pub album_artist: Option<String>,
+    /// The cover.
+    pub art_id: Option<Id>,
+    /// The disc number.
+    pub disc_number: Option<u32>,
+    /// The track number.
+    pub track_number: Option<u32>,
+    /// How many tracks the album has in the library.
+    pub album_tracks: Option<u64>,
+    /// Total bytes across live objects for this appearance on the device.
+    pub bytes: u64,
+    /// Newest write timestamp across live objects for this appearance.
+    pub written_at_ms: i64,
+}
+
 /// The ID of an action's row in a run: the action is the same in every plan
 /// it is in, and the rows of two runs are not.
 pub fn run_row_id(run: Id, action: Id) -> Id {
@@ -495,11 +526,13 @@ impl Bare {
         target.epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
         target.sources = sources(connection, row)?;
         (target.tracks, target.albums) = connection.query_row(
-            "SELECT count(*), count(DISTINCT rel.canonical_id)
+            "SELECT count(DISTINCT now.id), count(DISTINCT rel.id)
              FROM sync_object so
+             JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
              JOIN track_appearance ta ON ta.id = so.appearance_id
              JOIN track_appearance now ON now.id = ta.canonical_id
-             LEFT JOIN release rel ON rel.id = now.release_id
+             LEFT JOIN release own ON own.id = now.release_id
+             LEFT JOIN release rel ON rel.id = own.canonical_id
              WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL",
             [row],
             |counts| {
@@ -1301,14 +1334,7 @@ impl LibraryStore {
                     return Err(Error::Corrupt("an action was issued twice"));
                 }
             }
-            connection.execute(
-                "UPDATE sync_run
-                 SET actions_failed = (SELECT count(*) FROM sync_action
-                                       WHERE run_id = ?1 AND kind IN ('add', 'replace', 'remove')
-                                         AND state IN ('failed', 'conflict')), rev = ?2
-                 WHERE id = ?1",
-                [row, write.rev()],
-            )?;
+            super::store::recompute_actions_failed(connection, row, write.rev())?;
             Ok(String::new())
         })?;
         Ok(())
@@ -1427,20 +1453,119 @@ impl LibraryStore {
     }
 
     /// How the last run of a target that ended did, and when.
-    pub fn last_sync(&self, target: Id) -> Result<Option<(i64, SyncDeviceOutcome)>, Error> {
+    pub fn last_sync(&self, target: Id) -> Result<Option<SyncDeviceLastSync>, Error> {
         self.read(move |connection| {
-            connection
+            let found = connection
                 .query_row(
-                    "SELECT r.ended_at_ms, r.outcome FROM sync_run r
-                     JOIN sync_target t ON t.id = r.target_id
-                     WHERE t.public_id = ?1 AND r.ended_at_ms IS NOT NULL
-                     ORDER BY r.ended_at_ms DESC, r.id DESC LIMIT 1",
+                    &format!(
+                        "{RUN} JOIN sync_target t ON t.id = r.target_id
+                         WHERE t.public_id = ?1 AND r.ended_at_ms IS NOT NULL
+                         ORDER BY r.ended_at_ms DESC, r.id DESC LIMIT 1"
+                    ),
                     [target.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+                    run,
                 )
                 .optional()?
-                .map(|(at, outcome)| Ok((at, of_word(outcome)?)))
-                .transpose()
+                .map(with_outcome)
+                .transpose()?;
+            Ok(found.and_then(|run| {
+                Some(SyncDeviceLastSync {
+                    at: run.ended_at_ms?,
+                    outcome: run.outcome?,
+                    actions_done: run.actions_done,
+                    actions_total: run.actions_total,
+                    actions_failed: run.actions_failed,
+                    bytes_done: run.bytes_done,
+                    bytes_total: run.bytes_total,
+                })
+            }))
+        })
+    }
+
+    /// Every track Ritornel wrote that is currently on a target (open epoch,
+    /// live `sync_object` rows), aggregated to one row per canonical
+    /// appearance. Pass `with_album_counts = true` only when album totals are
+    /// needed (album grouping).
+    pub fn sync_music(
+        &self,
+        target: Id,
+        with_album_counts: bool,
+    ) -> Result<Vec<SyncMusicItem>, Error> {
+        self.read_snapshot(move |connection| {
+            let row = target_row(connection, target)?;
+            let album_counts: HashMap<i64, u64> = if with_album_counts {
+                let mut count_stmt = connection.prepare_cached(
+                    "SELECT rel.canonical_id, count(*)
+                     FROM track_appearance ta
+                     JOIN release rel ON rel.id = ta.release_id
+                     WHERE ta.redirect_to_id IS NULL
+                       AND rel.canonical_id IN (
+                           SELECT DISTINCT own.canonical_id
+                           FROM sync_object so
+                           JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
+                           JOIN track_appearance sta ON sta.id = so.appearance_id
+                           JOIN track_appearance snow ON snow.id = sta.canonical_id
+                           JOIN release own ON own.id = snow.release_id
+                           WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL
+                       )
+                     GROUP BY rel.canonical_id",
+                )?;
+                let rows = count_stmt.query_map([row], |r| {
+                    Ok((r.get::<_, i64>(0)?, unsigned(r.get(1)?).unwrap_or(0)))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            } else {
+                HashMap::new()
+            };
+            let mut stmt = connection.prepare_cached(
+                "SELECT now.id, now.public_id, rel.id, rel.public_id,
+                        coalesce(now.display_title, rec.display_title),
+                        ac.display_text,
+                        rel.display_title,
+                        rac.display_text,
+                        pic.public_id,
+                        now.display_disc_number,
+                        now.display_track_number,
+                        sum(so.size_bytes),
+                        max(so.written_at_ms)
+                 FROM sync_object so
+                 JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
+                 JOIN track_appearance ta ON ta.id = so.appearance_id
+                 JOIN track_appearance now ON now.id = ta.canonical_id
+                 JOIN recording rec
+                   ON rec.id = (SELECT canonical_id FROM recording WHERE id = now.recording_id)
+                 LEFT JOIN release own ON own.id = now.release_id
+                 LEFT JOIN release rel ON rel.id = own.canonical_id
+                 LEFT JOIN artist_credit ac
+                   ON ac.id = coalesce(now.display_artist_credit_id, rec.display_artist_credit_id)
+                 LEFT JOIN artist_credit rac ON rac.id = rel.display_artist_credit_id
+                 LEFT JOIN picture pic ON pic.id = rel.display_picture_id
+                 WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL
+                 GROUP BY now.id",
+            )?;
+            let number = |r: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
+                Ok(r.get::<_, Option<i64>>(at)?
+                    .and_then(|n| u32::try_from(n).ok()))
+            };
+            let rows = stmt.query_map([row], |r| {
+                let rel_row: Option<i64> = r.get(2)?;
+                Ok(SyncMusicItem {
+                    appearance_row: r.get(0)?,
+                    appearance_id: Id::from_bytes(r.get(1)?),
+                    album_id: id_at(r, 3)?,
+                    title: r.get(4)?,
+                    artist: r.get(5)?,
+                    album: r.get(6)?,
+                    album_artist: r.get(7)?,
+                    art_id: id_at(r, 8)?,
+                    disc_number: number(r, 9)?,
+                    track_number: number(r, 10)?,
+                    album_tracks: rel_row.and_then(|id| album_counts.get(&id).copied()),
+                    bytes: unsigned(r.get(11)?).unwrap_or(0),
+                    written_at_ms: r.get(12)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
         })
     }
 

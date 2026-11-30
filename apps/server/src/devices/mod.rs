@@ -19,7 +19,7 @@ mod plan;
 mod read;
 mod run;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +28,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{
-    Event, Id, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind, SyncDeviceProblemReason,
-    SyncDeviceRun, SyncDeviceRunState, SyncDeviceStep, SyncDeviceStepName, SyncDeviceStepState,
-    SyncDeviceTrackRow, SyncDevicesEvent,
+    Event, Id, SyncDeviceActionState, SyncDeviceActivity, SyncDeviceChange, SyncDeviceKind,
+    SyncDeviceProblemReason, SyncDeviceRun, SyncDeviceRunState, SyncDeviceStep, SyncDeviceStepName,
+    SyncDeviceStepState, SyncDeviceTrackRow, SyncDevicesEvent,
 };
 use ritornel_device::mounted::Eject;
 use ritornel_device::{DeviceDriver, DeviceSession, Token, Volume, VolumeIdentity};
@@ -204,24 +204,38 @@ pub(crate) struct Open {
     pub(crate) id: Token,
 }
 
+/// An action settled inside the current sync window before `sync_window`
+/// commits it to the library database.
+#[derive(Debug, Clone)]
+pub(crate) struct SettledLive {
+    pub(crate) state: SyncDeviceActionState,
+    pub(crate) error: Option<(String, Option<String>)>,
+}
+
 /// A run under way, or asked for.
 #[derive(Debug, Clone)]
 pub(crate) struct Live {
     pub(crate) run: Id,
     pub(crate) job: Id,
     pub(crate) adopt: bool,
+    /// Whether `freeze_sync_run` has recorded this run's actions yet.
+    pub(crate) frozen: bool,
     pub(crate) step: Option<SyncDeviceStepName>,
     pub(crate) stopping: bool,
     /// Whether a test ended it as a crash would: nothing lets go of it.
     pub(crate) crashed: bool,
     pub(crate) actions_done: u64,
     pub(crate) actions_total: u64,
+    pub(crate) actions_failed: u64,
     pub(crate) bytes_done: u64,
     pub(crate) bytes_total: u64,
     /// The bytes of the object being written.
     pub(crate) in_hand: u64,
     pub(crate) rate: Option<u64>,
     pub(crate) working: Vec<SyncDeviceTrackRow>,
+    /// Actions settled within the current window before `sync_window` commits
+    /// them to the library database.
+    pub(crate) settled: HashMap<Id, SettledLive>,
 }
 
 impl Live {
@@ -230,16 +244,19 @@ impl Live {
             run,
             job,
             adopt,
+            frozen: false,
             step: None,
             stopping: false,
             crashed: false,
             actions_done: 0,
             actions_total: 0,
+            actions_failed: 0,
             bytes_done: 0,
             bytes_total: 0,
             in_hand: 0,
             rate: None,
             working: Vec::new(),
+            settled: HashMap::new(),
         }
     }
 
@@ -258,6 +275,7 @@ impl Live {
             outcome: None,
             actions_done: self.actions_done,
             actions_total: self.actions_total,
+            actions_failed: self.actions_failed,
             bytes_done,
             bytes_total: self.bytes_total,
             rate_bytes_per_sec: self.rate,
@@ -316,6 +334,10 @@ pub(crate) struct State {
     pub(crate) trouble: Option<(&'static str, i64)>,
     /// The run under way, or asked for.
     pub(crate) run: Option<Live>,
+    /// Set when a frozen run ends until a fresh plan preview replaces the
+    /// spent pre-run plan, so `devices.music` does not flash stale pending
+    /// changes during the post-run read (or after a failed post-run read).
+    pub(crate) plan_spent: bool,
     /// Whether this run has looked for it.
     pub(crate) looked: bool,
     /// Whether the library changed while something was being done with it.

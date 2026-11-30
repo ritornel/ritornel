@@ -1,13 +1,14 @@
 //! The `devices.*` calls: the players and folders the library is synced to.
 //! See "Devices" in docs/internals/contract.md.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{MutexGuard, RwLockReadGuard};
 
 use ritornel_contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
-    DevicesList, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync, DevicesUnmanaged, Method,
+    DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
+    DevicesUnmanaged, Method,
 };
 use ritornel_contract::{
     AddSyncFolderParams, ErrorCode, Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt,
@@ -19,8 +20,10 @@ use ritornel_contract::{
     SyncDeviceConflict, SyncDeviceConflictSide, SyncDeviceConnection, SyncDeviceDetail,
     SyncDeviceDone, SyncDeviceFacts, SyncDeviceFamily, SyncDeviceFormats, SyncDeviceGroupBy,
     SyncDeviceGroupRow, SyncDeviceIcon, SyncDeviceKind, SyncDeviceLastSync, SyncDeviceLogging,
-    SyncDeviceMode, SyncDeviceOnConnect, SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams,
-    SyncDevicePlan, SyncDevicePlays, SyncDeviceProbe, SyncDeviceProblem, SyncDeviceProblemReason,
+    SyncDeviceMode, SyncDeviceMusic, SyncDeviceMusicGroupRow, SyncDeviceMusicParams,
+    SyncDeviceMusicRow, SyncDeviceMusicTrackRow, SyncDeviceOnConnect, SyncDeviceOutcome,
+    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDevicePlan,
+    SyncDevicePlays, SyncDeviceProbe, SyncDeviceProblem, SyncDeviceProblemReason,
     SyncDevicePurpose, SyncDeviceRoom, SyncDeviceRow, SyncDeviceRun, SyncDeviceRunState,
     SyncDeviceSetup, SyncDeviceSource, SyncDeviceSourceSpec, SyncDeviceSpeed, SyncDeviceStarted,
     SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnmanaged, SyncDeviceUnmanagedFile,
@@ -28,8 +31,8 @@ use ritornel_contract::{
 };
 use ritornel_device::{Authority, Close, InventoryScope, Marker, ObjectPath, Token, Volume};
 use ritornel_engine::sync::{
-    Choice, Eject, FolderRefused, NewTarget, Overlaps, PlanRow, Policy, StoredPlan, SyncRun,
-    SyncTarget, TargetChanges, TargetIdentity, check_adopt, check_folder, folders_overlap,
+    Choice, Eject, FolderRefused, NewTarget, Overlaps, PlanRow, Policy, StoredPlan, SyncMusicItem,
+    SyncRun, SyncTarget, TargetChanges, TargetIdentity, check_adopt, check_folder, folders_overlap,
     purpose_defaults,
 };
 use ritornel_engine::{Command, LibraryStore, ServerStore, WriteRequest, Written};
@@ -39,7 +42,9 @@ use tracing::warn;
 use super::{Core, Stores, failed, fingerprint, lock, revision, run};
 use crate::Error;
 use crate::backup::Backups;
-use crate::devices::{Device, DiskHeld, Here, Logs, RunParams, Summary, description, steps};
+use crate::devices::{
+    Device, DiskHeld, Here, Logs, RunParams, SettledLive, Summary, description, steps,
+};
 use crate::session::Session;
 
 /// The longest a device's name may be, in characters.
@@ -276,6 +281,236 @@ fn page<T>(rows: Vec<T>, offset: u64, limit: u64) -> (u64, Vec<T>) {
     )
 }
 
+/// Case-insensitive sort key for an optional display label, sorting `Some`
+/// before `None`.
+fn opt_text_key(text: Option<&str>) -> (bool, String) {
+    match text {
+        Some(text) => (false, text.to_lowercase()),
+        None => (true, String::new()),
+    }
+}
+
+/// Snapshot of a run's live in-memory overlay taken under `device.state()`.
+struct LiveOverlay {
+    run_id: Id,
+    frozen: bool,
+    working: Vec<SyncDeviceTrackRow>,
+    settled: HashMap<Id, SettledLive>,
+}
+
+impl LiveOverlay {
+    fn of(live: &crate::devices::Live) -> Self {
+        Self {
+            run_id: live.run,
+            frozen: live.frozen,
+            working: live.working.clone(),
+            settled: live.settled.clone(),
+        }
+    }
+
+    /// Applies any live in-window working or settled overlay onto `shown`,
+    /// returning the resulting action state.
+    fn apply(&self, row: &PlanRow, shown: &mut SyncDeviceTrackRow, show_paths: bool) {
+        if let Some(now) = self.working.iter().find(|one| one.action_id == row.id) {
+            shown.state = now.state;
+            shown.bytes_done = now.bytes_done;
+        } else if let Some(done) = self.settled.get(&row.id) {
+            shown.state = done.state;
+            shown.bytes_done = if done.state == SyncDeviceActionState::Done {
+                row.bytes
+            } else {
+                0
+            };
+            if let Some((code, said)) = &done.error {
+                shown.error = Some(SyncDeviceActionError {
+                    code: code.clone(),
+                    detail: said.clone().filter(|_| show_paths).unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    /// Effective action state for `row` under this overlay (matches [`Self::apply`]).
+    fn state(&self, row: &PlanRow) -> SyncDeviceActionState {
+        if let Some(now) = self.working.iter().find(|one| one.action_id == row.id) {
+            return now.state;
+        }
+        if let Some(done) = self.settled.get(&row.id) {
+            return done.state;
+        }
+        state_of(row)
+    }
+}
+
+/// Stable alphabetical + disc/track ordering key for tracks on a device.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MusicSortKey {
+    artist: (bool, String),
+    album: (bool, String),
+    album_id: Option<[u8; 16]>,
+    disc_number: u32,
+    track_number: u32,
+    title: (bool, String),
+    appearance_id: [u8; 16],
+}
+
+fn music_sort_key(item: &SyncMusicItem) -> MusicSortKey {
+    let artist = item.album_artist.as_deref().or(item.artist.as_deref());
+    MusicSortKey {
+        artist: opt_text_key(artist),
+        album: opt_text_key(item.album.as_deref()),
+        album_id: item.album_id.map(|id| *id.as_bytes()),
+        disc_number: item.disc_number.unwrap_or(u32::MAX),
+        track_number: item.track_number.unwrap_or(u32::MAX),
+        title: opt_text_key(item.title.as_deref()),
+        appearance_id: *item.appearance_id.as_bytes(),
+    }
+}
+
+/// The group a music item belongs to, using the same identifiers as
+/// `devices.actions`.
+fn group_of_music(
+    item: &SyncMusicItem,
+    by: SyncDeviceGroupBy,
+    claims: &HashMap<i64, Id>,
+) -> (String, Option<String>, Option<String>) {
+    let of = |kind: &str, id: Option<Id>| match id {
+        Some(id) => format!("{kind}:{id}"),
+        None => format!("{kind}:none"),
+    };
+    let artist = item.album_artist.clone().or_else(|| item.artist.clone());
+    match by {
+        SyncDeviceGroupBy::Album => (
+            of("album", item.album_id),
+            item.album.clone().filter(|_| item.album_id.is_some()),
+            artist.filter(|_| item.album_id.is_some()),
+        ),
+        SyncDeviceGroupBy::Artist => (
+            match &artist {
+                Some(name) => format!("artist:{}", ritornel_engine::sync::group_key(name)),
+                None => "artist:none".to_owned(),
+            },
+            artist.clone(),
+            artist,
+        ),
+        SyncDeviceGroupBy::Source => (
+            of("source", claims.get(&item.appearance_row).copied()),
+            None,
+            None,
+        ),
+        SyncDeviceGroupBy::Track => ("track".to_owned(), None, None),
+    }
+}
+
+/// Summarizes pending `add`/`replace`/`remove` actions for a track or group.
+fn summarize_pending(actions: &[&PlanRow]) -> Option<SyncDevicePendingChange> {
+    let first = actions.first()?;
+    let same_kind = actions.iter().all(|row| row.kind == first.kind);
+    let same_reason = actions.iter().all(|row| row.reason == first.reason);
+    let mut seen: HashSet<Id> = HashSet::new();
+    let mut tracks: u64 = 0;
+    for row in actions {
+        match row.appearance {
+            Some(id) if seen.insert(id) => tracks += 1,
+            Some(_) => {}
+            None => tracks += 1,
+        }
+    }
+    Some(SyncDevicePendingChange {
+        kind: same_kind.then_some(first.kind),
+        reason: same_reason.then_some(first.reason),
+        tracks,
+    })
+}
+
+/// Groups music items by `by`, annotating each group with pending changes
+/// matching that group (including pending adds for tracks not yet on device).
+fn music_groups(
+    items: &[SyncMusicItem],
+    by: SyncDeviceGroupBy,
+    claims: &HashMap<i64, Id>,
+    sources: &[SyncDeviceSourceSpec],
+    pending_rows: &[PlanRow],
+) -> Vec<SyncDeviceMusicRow> {
+    let mut held: BTreeMap<String, Vec<&SyncMusicItem>> = BTreeMap::new();
+    let mut item_group: HashMap<Id, String> = HashMap::new();
+    for item in items {
+        let (group_id, ..) = group_of_music(item, by, claims);
+        item_group.insert(item.appearance_id, group_id.clone());
+        held.entry(group_id).or_default().push(item);
+    }
+    let mut pending_by_group: HashMap<String, Vec<&PlanRow>> = HashMap::new();
+    for row in pending_rows {
+        let group_id = row
+            .appearance
+            .and_then(|id| item_group.get(&id).cloned())
+            .unwrap_or_else(|| group_of(row, by).0);
+        pending_by_group.entry(group_id).or_default().push(row);
+    }
+
+    let source_rank: HashMap<String, usize> = if by == SyncDeviceGroupBy::Source {
+        use ritornel_contract::SyncDeviceRole::{Always, Rule};
+        sources
+            .iter()
+            .filter(|spec| spec.role == Always)
+            .chain(sources.iter().filter(|spec| spec.role == Rule))
+            .enumerate()
+            .map(|(idx, spec)| (format!("source:{}", spec.source_id), idx))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut built: Vec<SyncDeviceMusicGroupRow> = held
+        .into_iter()
+        .filter_map(|(group_id, rows)| {
+            let first = rows.first()?;
+            let (_, title, artist) = group_of_music(first, by, claims);
+            let pending = pending_by_group
+                .get(&group_id)
+                .and_then(|actions| summarize_pending(actions));
+            Some(SyncDeviceMusicGroupRow {
+                group_id,
+                parent_id: None,
+                title,
+                artist,
+                art_id: first.art_id.filter(|_| by == SyncDeviceGroupBy::Album),
+                tracks: rows.len() as u64,
+                album_tracks: first
+                    .album_tracks
+                    .filter(|_| by == SyncDeviceGroupBy::Album && first.album_id.is_some()),
+                bytes: rows.iter().map(|item| item.bytes).sum(),
+                pending,
+            })
+        })
+        .collect();
+
+    match by {
+        SyncDeviceGroupBy::Album => built.sort_by(|a, b| {
+            opt_text_key(a.artist.as_deref())
+                .cmp(&opt_text_key(b.artist.as_deref()))
+                .then_with(|| {
+                    opt_text_key(a.title.as_deref()).cmp(&opt_text_key(b.title.as_deref()))
+                })
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        }),
+        SyncDeviceGroupBy::Artist => built.sort_by(|a, b| {
+            opt_text_key(a.title.as_deref())
+                .cmp(&opt_text_key(b.title.as_deref()))
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        }),
+        SyncDeviceGroupBy::Source => built.sort_by(|a, b| {
+            let rank = |id: &str| source_rank.get(id).copied().unwrap_or(usize::MAX);
+            rank(&a.group_id)
+                .cmp(&rank(&b.group_id))
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        }),
+        SyncDeviceGroupBy::Track => {}
+    }
+
+    built.into_iter().map(SyncDeviceMusicRow::Group).collect()
+}
+
 fn limited(limit: u64) -> Result<(), RpcError> {
     if limit > MAX_SYNC_DEVICE_ROWS {
         return Err(
@@ -433,6 +668,11 @@ impl Shown<'_> {
                 attached,
                 host_server_id: host,
                 since_ms: now.since_ms,
+                ejected_at_ms: if attached {
+                    None
+                } else {
+                    self.server.sync_ejected_at(target.id).map_err(stored)?
+                },
                 mode: probe
                     .and_then(|probe| probe.mode.as_deref())
                     .and_then(|mode| match mode {
@@ -446,7 +686,7 @@ impl Shown<'_> {
             activity: now.activity,
             attention,
             to_copy_bytes: plan.map(|(_, summary)| summary.plan.figures.to_copy_bytes),
-            last_sync: last.map(|(at, outcome)| SyncDeviceLastSync { at, outcome }),
+            last_sync: last,
             connect_by_ms,
             device_revision: now.revision,
         })
@@ -458,7 +698,7 @@ impl Shown<'_> {
         now: &Now,
         target: &SyncTarget,
         plan: Option<&(StoredPlan, Summary)>,
-        last: Option<(i64, SyncDeviceOutcome)>,
+        last: Option<SyncDeviceLastSync>,
     ) -> SyncDeviceAttention {
         use SyncDeviceAttentionLevel::{Failed, NeedsYou, None as Nothing};
         let (mut went_wrong, mut asks) = (Vec::new(), Vec::new());
@@ -473,20 +713,20 @@ impl Shown<'_> {
             };
         }
         if now.run.is_none()
-            && let Some((at, outcome)) = last
+            && let Some(last) = last
             // One that was asked for as it changed is asked for again.
             && target
                 .last_run
                 .as_ref()
                 .is_none_or(|run| run.error.as_deref() != Some("plan_stale"))
         {
-            let reason = match outcome {
+            let reason = match last.outcome {
                 SyncDeviceOutcome::CutOff => Some("sync_cut_off"),
                 SyncDeviceOutcome::FailedInPart => Some("sync_failed_in_part"),
                 SyncDeviceOutcome::Failed => Some("sync_failed"),
                 SyncDeviceOutcome::Complete | SyncDeviceOutcome::Stopped => None,
             };
-            went_wrong.extend(reason.map(|reason| word(reason, Some(at))));
+            went_wrong.extend(reason.map(|reason| word(reason, Some(last.at))));
         }
         if let Some((why, since)) = now.trouble {
             if why == "replay_gain_unread" {
@@ -706,6 +946,7 @@ fn ended_run(run: &SyncRun) -> SyncDeviceRun {
         outcome: run.outcome,
         actions_done: run.actions_done,
         actions_total: run.actions_total,
+        actions_failed: run.actions_failed,
         bytes_done: run.bytes_done,
         bytes_total: run.bytes_total,
         rate_bytes_per_sec: None,
@@ -763,6 +1004,9 @@ impl Core {
             DevicesActions::NAME => self.on_the_hub::<DevicesActions>(stores, params, |at, p| {
                 self.devices_actions(at, &p, show_paths)
             }),
+            DevicesMusic::NAME => {
+                self.on_the_hub::<DevicesMusic>(stores, params, |at, p| self.devices_music(at, &p))
+            }
             DevicesUnmanaged::NAME => {
                 self.on_the_hub::<DevicesUnmanaged>(stores, params, |at, p| {
                     self.devices_unmanaged(at, p)
@@ -854,7 +1098,7 @@ impl Core {
     ) -> Result<SyncDeviceActions, RpcError> {
         limited(params.limit)?;
         let target = self.target(at, params.device_id)?;
-        let mut working = Vec::new();
+        let mut overlay = None;
         let rows = match (params.plan_revision, params.run_id) {
             (Some(plan), None) => at
                 .server
@@ -876,7 +1120,7 @@ impl Core {
                 if let Some(live) = &self.synced().known(target.id).state().run
                     && live.run == run
                 {
-                    working.clone_from(&live.working);
+                    overlay = Some(LiveOverlay::of(live));
                 }
                 at.library
                     .sync_run_rows(run)
@@ -894,15 +1138,15 @@ impl Core {
             .iter()
             .map(|row| {
                 let mut shown = track_row(row, show_paths);
-                if let Some(now) = working.iter().find(|one| one.action_id == row.id) {
-                    shown.state = now.state;
-                    shown.bytes_done = now.bytes_done;
+                if let Some(overlay) = overlay.as_ref() {
+                    overlay.apply(row, &mut shown, show_paths);
                 }
                 (row, shown)
             })
             .filter(|(row, shown)| {
                 params.kind.is_none_or(|kind| row.kind == kind)
                     && params.state.is_none_or(|state| shown.state == state)
+                    && (!params.exclude_done || shown.state != SyncDeviceActionState::Done)
                     && params
                         .source_id
                         .is_none_or(|source| row.source == Some(source))
@@ -930,6 +1174,148 @@ impl Core {
             offset: params.offset,
             rows,
         })
+    }
+
+    fn devices_music(
+        &self,
+        at: &Shown<'_>,
+        params: &SyncDeviceMusicParams,
+    ) -> Result<SyncDeviceMusic, RpcError> {
+        limited(params.limit)?;
+        let by = params.group_by.unwrap_or(SyncDeviceGroupBy::Track);
+        if params.parent_id.is_some() && by == SyncDeviceGroupBy::Track {
+            return Err(invalid("parentId", "parentId requires groupBy"));
+        }
+        let target = self.target(at, params.device_id)?;
+        let (device_revision, overlay, plan_spent) = {
+            let device = self.synced().known(target.id);
+            let state = device.state();
+            (
+                state.revision(),
+                state.run.as_ref().map(LiveOverlay::of),
+                state.plan_spent,
+            )
+        };
+        let with_album_counts = by == SyncDeviceGroupBy::Album && params.parent_id.is_none();
+        let mut items = at
+            .library
+            .sync_music(target.id, with_album_counts)
+            .map_err(in_library)?;
+        if items.is_empty() {
+            return Ok(SyncDeviceMusic {
+                device_revision,
+                total: 0,
+                offset: params.offset,
+                rows: Vec::new(),
+            });
+        }
+        items.sort_by_cached_key(music_sort_key);
+
+        let pending_rows = self.pending_for_music(at, overlay.as_ref(), plan_spent, target.id)?;
+        let claims = if by == SyncDeviceGroupBy::Source {
+            at.library
+                .sync_source_claims(target.id)
+                .map_err(in_library)?
+        } else {
+            HashMap::new()
+        };
+
+        let mut pending_by_track: HashMap<Id, Vec<&PlanRow>> = HashMap::new();
+        for row in &pending_rows {
+            if let Some(appearance) = row.appearance {
+                pending_by_track.entry(appearance).or_default().push(row);
+            }
+        }
+        let to_track = |item: &SyncMusicItem, parent_id: Option<String>| {
+            let pending = pending_by_track
+                .get(&item.appearance_id)
+                .and_then(|rows| summarize_pending(rows));
+            SyncDeviceMusicRow::Track(Box::new(SyncDeviceMusicTrackRow {
+                appearance_id: item.appearance_id,
+                parent_id,
+                title: item.title.clone(),
+                artist: item.artist.clone().or_else(|| item.album_artist.clone()),
+                album: item.album.clone(),
+                art_id: item.art_id,
+                disc_number: item.disc_number,
+                track_number: item.track_number,
+                bytes: item.bytes,
+                written_at_ms: item.written_at_ms,
+                pending,
+            }))
+        };
+
+        let found: Vec<SyncDeviceMusicRow> = match (&params.parent_id, by) {
+            (None, SyncDeviceGroupBy::Track) => {
+                items.iter().map(|item| to_track(item, None)).collect()
+            }
+            (None, by) => music_groups(&items, by, &claims, &target.sources, &pending_rows),
+            (Some(parent), by) => items
+                .iter()
+                .filter(|item| group_of_music(item, by, &claims).0 == *parent)
+                .map(|item| to_track(item, Some(parent.clone())))
+                .collect(),
+        };
+        let (total, rows) = page(found, params.offset, params.limit);
+        Ok(SyncDeviceMusic {
+            device_revision,
+            total,
+            offset: params.offset,
+            rows,
+        })
+    }
+
+    /// Pending `add`, `replace` or `remove` actions from the frozen run under
+    /// way, or from the current plan when no frozen run is under way and the
+    /// stored plan has not just been spent by an ended run.
+    fn pending_for_music(
+        &self,
+        at: &Shown<'_>,
+        overlay: Option<&LiveOverlay>,
+        plan_spent: bool,
+        target: Id,
+    ) -> Result<Vec<PlanRow>, RpcError> {
+        let is_change = |kind: SyncDeviceActionKind| {
+            matches!(
+                kind,
+                SyncDeviceActionKind::Add
+                    | SyncDeviceActionKind::Replace
+                    | SyncDeviceActionKind::Remove
+            )
+        };
+        if let Some(live) = overlay.filter(|live| live.frozen) {
+            match at.library.sync_run_rows(live.run_id) {
+                Ok(Some(rows)) => {
+                    return Ok(rows
+                        .into_iter()
+                        .filter(|row| {
+                            is_change(row.kind)
+                                && matches!(
+                                    live.state(row),
+                                    SyncDeviceActionState::Waiting
+                                        | SyncDeviceActionState::Preparing
+                                        | SyncDeviceActionState::Copying
+                                        | SyncDeviceActionState::Verifying
+                                )
+                        })
+                        .collect());
+                }
+                Ok(None) | Err(ritornel_engine::Error::NotFound(_)) => {}
+                Err(error) => return Err(in_library(error)),
+            }
+        }
+        if plan_spent {
+            return Ok(Vec::new());
+        }
+        let Some((plan, _)) = at.plan(target)? else {
+            return Ok(Vec::new());
+        };
+        let rows = at
+            .server
+            .sync_plan_rows(target, plan.revision)
+            .map_err(stored)?
+            .unwrap_or_default();
+        Ok(rows.into_iter().filter(|row| is_change(row.kind)).collect())
     }
 
     fn devices_unmanaged(
@@ -1050,8 +1436,15 @@ impl Core {
                 changes.clone(),
             )
             .map_err(in_library)?;
-        self.synced()
-            .changed(&device, &[SyncDeviceChange::Settings]);
+        if changes.sources.is_some() {
+            self.synced().changed(
+                &device,
+                &[SyncDeviceChange::Settings, SyncDeviceChange::Music],
+            );
+        } else {
+            self.synced()
+                .changed(&device, &[SyncDeviceChange::Settings]);
+        }
         let mut comes_again = false;
         if changes.setup.is_some() {
             // It is looked at as if it had just come, and is read and planned
@@ -1588,7 +1981,7 @@ impl Core {
         let refuse = |fallback: fn() -> RpcError| -> Result<SyncDeviceDone, RpcError> {
             let held = at
                 .server
-                .end_eject(command, Some(Eject::Refused))
+                .end_eject(command, Some(Eject::Refused), None)
                 .map_err(stored)?;
             held.as_ref()
                 .and_then(over)
@@ -1627,6 +2020,7 @@ impl Core {
                 && let Some(Eject::Begun {
                     boot: in_boot,
                     arrival: at_arrival,
+                    ..
                 }) = at.server.eject(&command).map_err(stored)?
                 && (in_boot != boot || at_arrival < arrival)
             {
@@ -1647,11 +2041,16 @@ impl Core {
         let Some(here) = here else {
             // Begun before, and cut short before it was known to be over:
             // where the device has been looked for and is away, it was
-            // ejected.
-            if before.is_some() && looked {
+            // ejected. Any device that reattached or was forgotten since
+            // `Begun` has already been pruned from `Begun.devices`, so only
+            // devices continuously absent since the eject are stamped.
+            if let Some(Eject::Begun { at_ms, .. }) = &before
+                && looked
+            {
+                let stamp_at = (*at_ms > 0).then_some(*at_ms);
                 let held = at
                     .server
-                    .end_eject(command, Some(Eject::Done))
+                    .end_eject(command, Some(Eject::Done), stamp_at)
                     .map_err(stored)?;
                 return held
                     .as_ref()
@@ -1666,6 +2065,7 @@ impl Core {
         if let Some(Eject::Begun {
             boot: in_boot,
             arrival: at_arrival,
+            ..
         }) = before
             && (in_boot, at_arrival) != (boot, arrival)
         {
@@ -1697,23 +2097,25 @@ impl Core {
         }
         // Another that was sent with this one may be over, or have been begun
         // at another arrival: this one ejects what it was asked of alone.
+        let on_disk: Vec<Id> = disk.devices.iter().map(|one| one.id).collect();
         let begun = at
             .server
-            .begin_eject(command, DevicesEject::NAME, boot, arrival)
+            .begin_eject(command, DevicesEject::NAME, boot, arrival, on_disk)
             .map_err(stored)?;
         if let Some(over) = over(&begun) {
             return over;
         }
         let ejected = Self::eject_claimed(&device, &here);
-        let ended = at
-            .server
-            .end_eject(command, ejected.is_ok().then_some(Eject::Done));
-        if ejected.is_ok() {
+        let ejected_at = ejected.is_ok().then(|| self.now_ms());
+        let ended =
+            at.server
+                .end_eject(command, ejected.is_ok().then_some(Eject::Done), ejected_at);
+        if let Some(ejected_at) = ejected_at {
             for one in &disk.devices {
                 let mut state = one.state();
                 state.here = None;
                 state.read = None;
-                state.since_ms = Some(self.now_ms());
+                state.since_ms = Some(ejected_at);
             }
         }
         drop(disk);
@@ -1793,7 +2195,7 @@ impl Core {
         self.publish(&Event::Devices(Box::new(SyncDevicesEvent {
             device_id: target.id,
             device_revision,
-            changed: vec![SyncDeviceChange::State],
+            changed: vec![SyncDeviceChange::State, SyncDeviceChange::Music],
             run: None,
         })));
         self.look_at_devices();
