@@ -6,7 +6,8 @@
 //! manifest.json        what this is: its format and version, the library, and
 //!                      the endpoints, listeners and sources the lines name
 //! observations.jsonl   every observation, oldest first: a listen, an import
-//!                      record or a correction, with the record as it was received
+//!                      record, a line of a player's log or a correction, with
+//!                      the record as it was received
 //! ratings.jsonl        every rating and love as it was said, a clearing included
 //! deliveries.jsonl     every play sent, or to be sent, to a service such as
 //!                      Last.fm: what was sent and what became of it
@@ -19,6 +20,15 @@
 //! A stream is an import whose line has a `stream` object: what only a
 //! stream knows. It is in force while a run that held it is: one whose
 //! newest ledger entry in runs.jsonl is `applied`.
+//!
+//! A line of a player's log has a `deviceLog` object. One whose `file` is
+//! `null` resolved to no file Ritornel wrote, and makes no play. Another's
+//! play ended at `endedAtWall`, interpreted under `logClock` (`local` in the
+//! listener's zone then or else `clock.hostZone` / `record.hostZone`, or
+//! `utc` directly), when that end is no earlier than `file.writtenAt` and no
+//! later than `readAt` or `file.endedAt`. Otherwise it is undated. Its play
+//! instant is `end - min(positionMs, trackDurationMs)`. It counts by
+//! `positionMs` of `trackDurationMs`, unless it may repeat a line held before.
 //!
 //! An observation is named by its endpoint and its source key, never by
 //! the ID of a play, which a rebuild can change. The observations and the ratings are the record; the plays are derived
@@ -72,8 +82,9 @@ pub const EXPORT_FORMAT: &str = "ritornel-record";
 
 /// The format's version. A change a reader of one version would misread is
 /// the next. Version 2 added `deliveries.jsonl`, and version 3 streams,
-/// `runs.jsonl` and `run_streams.jsonl`.
-pub const EXPORT_VERSION: u32 = 3;
+/// `runs.jsonl` and `run_streams.jsonl`. Version 4 added the lines of
+/// players' logs.
+pub const EXPORT_VERSION: u32 = 4;
 
 /// How many of each were written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -281,6 +292,7 @@ fn record(text: &str) -> Value {
 
 fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
     let mut file = create(path)?;
+    let periods = crate::history_store::zone_periods(connection)?;
     let mut statement = connection.prepare(
         "SELECT o.id, e.public_id, o.source_key, o.kind, l.public_id,
                 o.captured_at_utc_ms, o.received_at_utc_ms, o.sent_at_utc_ms, o.clock_skew_ms,
@@ -347,6 +359,11 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "listen" => put(&mut value, "listen", listen(connection, id)?),
             "import" => put(&mut value, "import", import(connection, id)?),
             "correction" => put(&mut value, "correction", correction(connection, id)?),
+            "device_log" => put(
+                &mut value,
+                "deviceLog",
+                device_log(connection, id, &periods)?,
+            ),
             _ => {}
         }
         line(&mut file, &value)?;
@@ -452,6 +469,88 @@ fn import(connection: &Connection, observation: i64) -> Result<Value, Error> {
             );
         }
         Ok(import)
+    })?)
+}
+
+/// A line of a player's log: what it says, the read that brought it in and
+/// the file it resolved to.
+fn device_log(
+    connection: &Connection,
+    observation: i64,
+    periods: &[ritornel_domain::history::ZonePeriod],
+) -> Result<Value, Error> {
+    let mut statement = connection.prepare_cached(concat!(
+        "SELECT d.log_name, d.generation, d.byte_offset, d.device_ended_at, d.position_ms,
+                d.track_length_ms, d.device_path, d.possible_repeat, r.read_at_ms, s.public_id,
+                r.device_clock_ms, r.host_clock_ms,
+                coalesce(r.host_zone, json_extract(o.payload_json, '$.hostZone')),
+                o.listener_id, ",
+        crate::history_store::endpoint_log_clock_sql!("o.endpoint_id"),
+        ", held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
+         FROM observation_device_log d
+         JOIN history_observation o ON o.id = d.observation_id
+         JOIN device_log_read r ON r.id = d.read_id
+         JOIN server s ON s.id = r.host_server_id
+         LEFT JOIN sync_object held ON held.id = d.sync_object_id
+         LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
+         WHERE d.observation_id = ?1"
+    ))?;
+    Ok(statement.query_row([observation], |row| {
+        let wall = |seconds: Option<i64>| {
+            let text = seconds
+                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+                .map(|at| at.to_string());
+            // A wall clock's, so no zone.
+            text.map_or(Value::Null, |text| {
+                Value::String(text.trim_end_matches('Z').to_owned())
+            })
+        };
+        let device_ms: Option<i64> = row.get(10)?;
+        let host_ms: Option<i64> = row.get(11)?;
+        let host_zone: Option<String> = row.get(12)?;
+        let listener: i64 = row.get(13)?;
+        let log_clock_text: String = row.get(14)?;
+        let log_clock = ritornel_domain::history::LogClock::parse(&log_clock_text)
+            .unwrap_or(ritornel_domain::history::LogClock::Local);
+        let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
+            ritornel_domain::history::clock_agrees(
+                listener,
+                log_clock,
+                device_ms,
+                host_ms,
+                host_zone.as_deref(),
+                periods,
+            )
+        });
+        let file: Option<String> = row.get(15)?;
+        Ok(json!({
+            "log": row.get::<_, String>(0)?,
+            "generation": row.get::<_, i64>(1)?,
+            "offset": row.get::<_, i64>(2)?,
+            "endedAtWall": wall(row.get(3)?),
+            "logClock": log_clock.as_str(),
+            "positionMs": row.get::<_, Option<i64>>(4)?,
+            "trackDurationMs": row.get::<_, Option<i64>>(5)?,
+            "path": row.get::<_, String>(6)?,
+            "possibleRepeat": row.get::<_, bool>(7)?,
+            "readAt": utc(row.get(8)?),
+            "readBy": key(row.get(9)?),
+            "clock": {
+                "deviceMs": device_ms,
+                "hostMs": host_ms,
+                "hostZone": host_zone,
+                "agreed": agreed,
+            },
+            "file": match file {
+                None => Value::Null,
+                Some(path) => json!({
+                    "path": path,
+                    "writtenAt": utc(row.get(16)?),
+                    "endedAt": utc(row.get(17)?),
+                    "appearance": key(row.get(18)?),
+                }),
+            },
+        }))
     })?)
 }
 
@@ -762,11 +861,14 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
          LEFT JOIN history_endpoint e ON e.id = o.endpoint_id
          LEFT JOIN observation_import imported ON imported.observation_id = o.id
          -- The track as the library shows it: the play's own appearance,
-         -- or for one not bound, the appearance its listen queued, before
-         -- the recording's own title and credit.
+         -- or for one not bound, the appearance its listen queued or its
+         -- player's file was of, before the recording's own title and credit.
          LEFT JOIN observation_listen heard ON heard.observation_id = o.id
+         LEFT JOIN observation_device_log line ON line.observation_id = o.id
+         LEFT JOIN sync_object held ON held.id = line.sync_object_id
          LEFT JOIN track_appearance queued
-           ON p.recording_id IS NULL AND queued.id = heard.queued_appearance_id
+           ON p.recording_id IS NULL
+          AND queued.id = coalesce(heard.queued_appearance_id, held.appearance_id)
          LEFT JOIN release queued_release ON queued_release.id = queued.release_id
          LEFT JOIN recording rec ON rec.id = p.recording_id
          LEFT JOIN track_appearance ta ON ta.id = p.appearance_id

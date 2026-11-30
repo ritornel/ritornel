@@ -65,6 +65,7 @@ The server reads the file when it starts, so start it again: quit and reopen the
 | `crates/ritornel-engine` | The databases, the scan and the audio pipeline |
 | `crates/ritornel-source`, `crates/ritornel-lastfm`, `crates/ritornel-musicbrainz` | The plugin traits, Last.fm, and MusicBrainz |
 | `crates/ritornel-device` | The traits a kind of portable player or synced folder implements |
+| `crates/ritornel-device-rockbox` | Players running Rockbox |
 | `contract/contract.ts` | The contract as TypeScript, generated from the Rust |
 | `schema/` | The databases' schemas, generated from the migrations |
 | `fixtures/` | Small synthetic audio files for the tests |

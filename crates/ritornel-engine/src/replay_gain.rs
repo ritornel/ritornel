@@ -100,7 +100,7 @@ pub(crate) fn keep(write: &Write<'_>, revision: i64, tags: &[Tag]) -> Result<(),
 }
 
 /// The four columns of `revision_replay_gain`, from the one at `first`.
-fn columns(row: &Row<'_>, first: usize) -> rusqlite::Result<GainTags> {
+pub(crate) fn columns(row: &Row<'_>, first: usize) -> rusqlite::Result<GainTags> {
     let number = |at: usize| -> rusqlite::Result<Option<f32>> {
         Ok(row.get::<_, Option<f64>>(first + at)?.map(|n| n as f32))
     };

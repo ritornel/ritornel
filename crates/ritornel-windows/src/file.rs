@@ -12,8 +12,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FileAttributeTagInfo, FileIdInfo, GetDiskFreeSpaceExW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FileAttributeTagInfo, FileIdInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     VOLUME_NAME_DOS,
 };
 
@@ -151,15 +152,55 @@ pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
     Ok((available, total))
 }
 
+/// The size of a cluster, what a file's length is rounded up to, on the disk
+/// that holds `path`.
+pub fn cluster_bytes(path: &Path) -> io::Result<u64> {
+    let wide = crate::wide_absolute(path)?;
+    // The volume's mount point is no longer than the path that leads to it,
+    // with a separator.
+    let mut volume = vec![0u16; wide.len() + 4];
+    let length = u32::try_from(volume.len()).unwrap_or(u32::MAX);
+    // SAFETY: `wide` ends in a NUL, and `volume` is writable for `length`.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (mut sectors, mut bytes, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: `volume` was filled with a name that ends in a NUL, and the
+    // four output pointers are valid.
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            volume.as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(sectors) * u64::from(bytes)).max(1))
+}
+
 /// Renames the file or folder at `from` to `to`, on the same volume, and
 /// asks for the rename to be written through to the disk before this
 /// returns (`MOVEFILE_WRITE_THROUGH`), where Unix would sync the folder that
 /// holds it: a folder cannot be flushed everywhere a rename works. It fails
 /// if something is at `to` already. A path may be longer than `MAX_PATH`.
 pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
+/// Renames the file at `from` to `to`, in place of a file that is there, as
+/// [`rename_through`] does where none is.
+pub fn replace_through(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)
+}
+
+fn move_file(from: &Path, to: &Path, how: u32) -> io::Result<()> {
     let (from, to) = (crate::wide_absolute(from)?, crate::wide_absolute(to)?);
     // SAFETY: both names end in their only NUL.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), how) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

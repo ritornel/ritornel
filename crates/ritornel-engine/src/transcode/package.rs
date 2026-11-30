@@ -60,7 +60,14 @@ pub enum Codec {
 }
 
 impl Codec {
-    pub(super) fn extension(self) -> &'static str {
+    /// The codec a file with this name's end holds.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [Self::Mp3, Self::Opus, Self::Flac]
+            .into_iter()
+            .find(|codec| codec.extension() == name)
+    }
+
+    pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
             Self::Opus => "opus",
@@ -340,32 +347,106 @@ fn frame_order<'a>(frame: &'a Frame<'_>) -> (&'a str, &'a str) {
 }
 
 /// What a file on a device is told by: the master's audio, the format it is
-/// sent in, the tags, the picture and how they are written. It is worked out
-/// from the library alone. The encoder's build and Ritornel's own tag are
+/// sent in, the tags and how they are written, and the picture. It is worked
+/// out from the library alone. The encoder's build and Ritornel's own tag are
 /// left out of it, so a newer encoder or a regrouped record sends no file
 /// again by itself.
+///
+/// It is a digest of each of the four, side by side, so that two keys say
+/// what changed between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProjectionKey([u8; 32]);
+
+/// What a file would be written again for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Changed {
+    /// The master's audio.
+    Audio,
+    /// The format it is sent in.
+    Format,
+    /// The tags, or how they are written.
+    Tags,
+    /// The picture.
+    Cover,
+}
+
+impl ProjectionKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// What changed most since `old`. Audio and format are more than tags,
+    /// and tags more than a picture: only a file whose tags or picture alone
+    /// changed may wait.
+    pub fn changed_since(&self, old: &Self) -> Option<Changed> {
+        let order = [
+            Changed::Audio,
+            Changed::Format,
+            Changed::Tags,
+            Changed::Cover,
+        ];
+        self.0
+            .chunks(PART)
+            .zip(old.0.chunks(PART))
+            .zip(order)
+            .find_map(|((new, old), what)| (new != old).then_some(what))
+    }
+
+    /// Whether the audio written is the same, whatever is written around it.
+    pub fn same_audio(&self, other: &Self) -> bool {
+        !matches!(
+            self.changed_since(other),
+            Some(Changed::Audio | Changed::Format)
+        )
+    }
+}
+
+/// The bytes of a projection's key each of its four parts has.
+const PART: usize = 8;
+
+/// The key of what a master is written as.
 pub fn projection_key(
     asset: AudioAsset,
     sent: Sent,
     tags: &Tags,
     picture: Option<(blake3::Hash, u32)>,
     id3v1: bool,
-) -> io::Result<blake3::Hash> {
+) -> io::Result<ProjectionKey> {
     let sent = match sent {
         Sent::AsIs(codec) => (Some(codec), None),
         Sent::Encoded(profile) => (None, Some(profile.canonical_json()?)),
     };
-    let bytes = serde_json::to_vec(&(
-        "ritornel-projection-v1",
-        TAGGING_VERSION,
-        asset.scheme,
-        asset.hash.to_hex().as_str(),
-        sent,
-        tags,
-        picture.map(|(hash, side)| (hash.to_hex().to_string(), side)),
-        id3v1,
-    ))?;
-    Ok(blake3::hash(&bytes))
+    let part = |name: &str, of: Vec<u8>| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ritornel-projection-v1 ");
+        hasher.update(name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&of);
+        hasher.finalize()
+    };
+    let parts = [
+        part(
+            "audio",
+            serde_json::to_vec(&(asset.scheme, asset.hash.to_hex().as_str()))?,
+        ),
+        part("format", serde_json::to_vec(&sent)?),
+        part("tags", serde_json::to_vec(&(TAGGING_VERSION, tags, id3v1))?),
+        part(
+            "cover",
+            serde_json::to_vec(&picture.map(|(hash, side)| (hash.to_hex().to_string(), side)))?,
+        ),
+    ];
+    let mut key = [0; 32];
+    for (to, part) in key.chunks_mut(PART).zip(&parts) {
+        for (to, from) in to.iter_mut().zip(part.as_bytes()) {
+            *to = *from;
+        }
+    }
+    Ok(ProjectionKey(key))
 }
 
 /// How a file's audio is made, by value.

@@ -2201,6 +2201,23 @@ dependencies = [
 [[package]]
 name = "ritornel-device"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ritornel-windows",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "ritornel-device-rockbox"
+version = "0.1.0"
+dependencies = [
+ "ritornel-device",
+ "tempfile",
+]
 
 [[package]]
 name = "ritornel-domain"
@@ -2229,6 +2246,7 @@ dependencies = [
  "lofty",
  "ritornel-contract",
  "ritornel-device",
+ "ritornel-device-rockbox",
  "ritornel-domain",
  "ritornel-source",
  "ritornel-windows",

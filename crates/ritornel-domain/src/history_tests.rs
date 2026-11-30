@@ -65,6 +65,7 @@ fn derive_with(
     derive(&Inputs {
         listens,
         imports: &[],
+        device_lines: &[],
         bindings: &bound(),
         corrections,
         zone_periods: periods,
@@ -653,6 +654,7 @@ fn derive_all(
     derive(&Inputs {
         listens,
         imports,
+        device_lines: &[],
         bindings: &bound(),
         corrections,
         zone_periods: periods,
@@ -943,6 +945,7 @@ fn a_recording_correction_by_date_range_moves_only_matching_observations() {
     let plays = derive(&Inputs {
         listens: &[],
         imports: &[early, in_range, other_item, at_end],
+        device_lines: &[],
         bindings: &bindings,
         corrections: &[range],
         zone_periods: &[],
@@ -1053,6 +1056,7 @@ fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
         derive(&Inputs {
             listens: &[],
             imports,
+            device_lines: &[],
             bindings: &bound(),
             corrections: &[],
             zone_periods: &[],
@@ -1199,4 +1203,585 @@ fn a_move_and_a_local_restart_use_different_ends_of_a_listen_held_through_shutdo
     assert_eq!(chains(&[source.clone(), after_shutdown.clone()]).len(), 2);
     after_shutdown.endpoint = source.endpoint;
     assert_eq!(chains(&[source, after_shutdown]).len(), 1);
+}
+
+/// 1 June 2026, 12:00:00 UTC, as Unix seconds.
+const WALL: i64 = 1_780_315_200;
+
+/// A line of endpoint 70's log, whose file was written a day before and
+/// which was read an hour after.
+fn line(observation: i64) -> DeviceLine {
+    DeviceLine {
+        observation,
+        endpoint: 70,
+        listener: 1,
+        source_item: 100,
+        ended_wall_s: Some(WALL),
+        position_ms: Some(200_000),
+        length_ms: Some(200_000),
+        written_at_ms: (WALL - 86_400) * 1000,
+        read_at_ms: (WALL + 3_600) * 1000,
+        log_clock: LogClock::Local,
+        read_clock: Some((WALL * 1000, WALL * 1000)),
+        possible_repeat: false,
+        host_zone: Some("Etc/UTC".to_owned()),
+    }
+}
+
+fn derive_lines_of(lines: &[DeviceLine], periods: &[ZonePeriod]) -> Vec<Play> {
+    derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: lines,
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: periods,
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    })
+}
+
+#[test]
+fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
+    let utc = &derive_lines_of(&[line(1)], &[])[0];
+    assert_eq!(utc.time.event_at_ms, Some(WALL * 1000 - 200_000));
+    assert_eq!(utc.time.anchor, TimeAnchor::End);
+    assert_eq!(utc.time.clock_basis, ClockBasis::DeviceWall);
+    assert_eq!(utc.time.calendar_basis, CalendarBasis::DeviceWall);
+    assert_eq!(utc.time.precision_ms, Some(DEVICE_CLOCK_TOLERANCE_MS));
+    assert_eq!(
+        (utc.counts, utc.outcome, utc.count_basis, utc.ms_played),
+        (true, Outcome::Listened, CountBasis::DevicePosition, None)
+    );
+    // Five hours behind, the same wall clock is five hours later, which is
+    // after a read an hour on: it is not believed.
+    let chicago = [ZonePeriod {
+        listener: 1,
+        zone: "America/Chicago".to_owned(),
+        from_ms: None,
+        to_ms: None,
+    }];
+    let late = &derive_lines_of(&[line(1)], &chicago)[0];
+    assert_eq!(late.time.event_at_ms, None);
+    assert_eq!(
+        late.time.bounds_ms,
+        Some(((WALL - 86_400) * 1000, (WALL + 3_600) * 1000))
+    );
+    // Read later, it is, and its local start time is 11:56:40 (end minus 200 s).
+    let read_later = DeviceLine {
+        read_at_ms: (WALL + 6 * 3_600) * 1000,
+        read_clock: Some((WALL * 1000, (WALL + 5 * 3_600) * 1000)),
+        ..line(1)
+    };
+    let play = &derive_lines_of(&[read_later], &chicago)[0];
+    assert_eq!(
+        play.time.event_at_ms,
+        Some((WALL + 5 * 3_600) * 1000 - 200_000)
+    );
+    assert_eq!(play.time.local.map(|local| local.hour), Some(11));
+    assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
+    assert_eq!(play.time.precision_ms, Some(DEVICE_CLOCK_TOLERANCE_MS));
+    // With no zone at all, a local clock's instant is not known.
+    let nowhere = DeviceLine {
+        host_zone: None,
+        ..line(1)
+    };
+    assert_eq!(derive_lines_of(&[nowhere], &[])[0].time.event_at_ms, None);
+}
+
+#[test]
+fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
+    let chicago = [ZonePeriod {
+        listener: 1,
+        zone: "America/Chicago".to_owned(),
+        from_ms: None,
+        to_ms: None,
+    }];
+    // WALL is 2026-06-01 12:00:00 UTC -> 07:00:00 CDT, minus 200s -> 06:56:40 CDT.
+    let utc_line = DeviceLine {
+        log_clock: LogClock::Utc,
+        read_clock: None,
+        ..line(1)
+    };
+    let play = &derive_lines_of(std::slice::from_ref(&utc_line), &chicago)[0];
+    assert_eq!(play.time.event_at_ms, Some(WALL * 1000 - 200_000));
+    assert_eq!(play.time.anchor, TimeAnchor::End);
+    assert_eq!(play.time.clock_basis, ClockBasis::DeviceWall);
+    assert_eq!(play.time.calendar_basis, CalendarBasis::Zone);
+    assert_eq!(play.time.zone.as_deref(), Some("America/Chicago"));
+    assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
+    assert_eq!(play.time.local.map(|local| local.hour), Some(6));
+    assert_eq!(play.time.precision_ms, Some(DEVICE_WALL_PRECISION_MS));
+
+    // Even with no zone at all, a UTC log still produces a dated instant.
+    let zoneless = DeviceLine {
+        host_zone: None,
+        ..utc_line
+    };
+    let play = &derive_lines_of(&[zoneless], &[])[0];
+    assert_eq!(play.time.event_at_ms, Some(WALL * 1000 - 200_000));
+    assert_eq!(play.time.zone, None);
+    assert_eq!(play.time.zone_basis, ZoneBasis::None);
+    assert_eq!(play.time.calendar_basis, CalendarBasis::None);
+    assert_eq!(play.time.local, None);
+}
+
+#[test]
+fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
+    // Position exceeding track length clamps to length; end is checked against
+    // written_at_ms even if start falls slightly earlier.
+    let end_ms = WALL * 1000;
+    let clamped = DeviceLine {
+        position_ms: Some(300_000),
+        length_ms: Some(200_000),
+        written_at_ms: end_ms - 50_000,
+        read_at_ms: end_ms + 50_000,
+        ..line(1)
+    };
+    let play = &derive_lines_of(&[clamped], &[])[0];
+    assert_eq!(play.time.event_at_ms, Some(end_ms - 200_000));
+    assert_eq!(play.time.anchor, TimeAnchor::End);
+
+    // Checked clock skew & agreement under both local and UTC.
+    let chicago = [ZonePeriod {
+        listener: 1,
+        zone: "America/Chicago".to_owned(),
+        from_ms: None,
+        to_ms: None,
+    }];
+    // Local 12:00:00 CDT == 17:00:00 UTC -> 0 ms skew against 17:00:00 UTC host.
+    assert_eq!(
+        device_clock_skew_ms(
+            1,
+            LogClock::Local,
+            WALL * 1000,
+            (WALL + 5 * 3_600) * 1000,
+            None,
+            &chicago,
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        clock_agrees(
+            1,
+            LogClock::Local,
+            WALL * 1000,
+            (WALL + 5 * 3_600) * 1000,
+            None,
+            &chicago,
+        ),
+        Some(true)
+    );
+    // Same pair interpreted as UTC is 5 hours behind -> disagrees.
+    assert_eq!(
+        device_clock_skew_ms(
+            1,
+            LogClock::Utc,
+            WALL * 1000,
+            (WALL + 5 * 3_600) * 1000,
+            None,
+            &chicago,
+        ),
+        Some(-5 * 3_600 * 1000)
+    );
+    assert_eq!(
+        clock_agrees(
+            1,
+            LogClock::Utc,
+            WALL * 1000,
+            (WALL + 5 * 3_600) * 1000,
+            None,
+            &chicago,
+        ),
+        Some(false)
+    );
+    // Local with no zone cannot be resolved.
+    assert_eq!(
+        clock_agrees(1, LogClock::Local, WALL * 1000, WALL * 1000, None, &[]),
+        None
+    );
+}
+
+#[test]
+fn a_time_outside_what_the_hub_knows_makes_an_undated_play_that_still_counts() {
+    for wall_s in [
+        // A clock that fell back, one that never ran, and one ahead.
+        Some(946_685_416),
+        Some(0),
+        Some(WALL + 3_601),
+        Some(WALL - 86_401),
+        Some(i64::MAX),
+        None,
+    ] {
+        let play = &derive_lines_of(
+            &[DeviceLine {
+                ended_wall_s: wall_s,
+                ..line(1)
+            }],
+            &[],
+        )[0];
+        assert_eq!(play.time.event_at_ms, None, "{wall_s:?}");
+        assert_eq!(play.time.clock_basis, ClockBasis::None);
+        assert_eq!(play.time.local, None);
+        assert!(play.counts);
+    }
+    for (at, read_clock) in [
+        (WALL + 3_600, None),
+        (WALL - 86_400, Some((WALL * 1000 + 300_000, WALL * 1000))),
+    ] {
+        let play = &derive_lines_of(
+            &[DeviceLine {
+                ended_wall_s: Some(at),
+                read_clock,
+                ..line(1)
+            }],
+            &[],
+        )[0];
+        assert_eq!(play.time.event_at_ms, Some(at * 1000 - 200_000));
+        assert_eq!(play.time.precision_ms, Some(DEVICE_WALL_PRECISION_MS));
+    }
+}
+
+#[test]
+fn a_line_is_judged_by_its_position_and_a_possible_repeat_by_nothing() {
+    let of = |position_ms, length_ms, possible_repeat| {
+        let plays = derive_lines_of(
+            &[DeviceLine {
+                position_ms,
+                length_ms,
+                possible_repeat,
+                ..line(1)
+            }],
+            &[],
+        );
+        (plays[0].counts, plays[0].outcome)
+    };
+    assert_eq!(
+        of(Some(100_000), Some(200_000), false),
+        (true, Outcome::Listened)
+    );
+    assert_eq!(
+        of(Some(99_999), Some(200_000), false),
+        (false, Outcome::Partial)
+    );
+    assert_eq!(
+        of(Some(20_000), Some(20_000), false),
+        (false, Outcome::Partial)
+    );
+    assert_eq!(of(None, Some(200_000), false), (false, Outcome::Unknown));
+    assert_eq!(
+        of(Some(200_000), Some(200_000), true),
+        (false, Outcome::Unknown)
+    );
+}
+
+#[test]
+fn the_same_line_in_another_log_joins_the_first_and_one_in_the_same_log_does_not() {
+    let elsewhere = DeviceLine {
+        endpoint: 71,
+        ..line(2)
+    };
+    let plays = derive_lines_of(&[elsewhere.clone(), line(1)], &[]);
+    assert_eq!(plays.len(), 1);
+    assert_eq!(
+        plays[0].observations,
+        [(1, Role::Primary), (2, Role::Corroborating)]
+    );
+    assert_eq!(plays[0].joined, [(2, Joined::Repeat)]);
+    for other in [
+        line(2),
+        DeviceLine {
+            position_ms: Some(199_999),
+            ..elsewhere.clone()
+        },
+        DeviceLine {
+            ended_wall_s: Some(WALL + 1),
+            ..elsewhere.clone()
+        },
+        DeviceLine {
+            listener: 2,
+            ..elsewhere.clone()
+        },
+        // One with no time that can be trusted is compared with nothing.
+        DeviceLine {
+            read_at_ms: (WALL - 1) * 1000,
+            ..elsewhere.clone()
+        },
+        DeviceLine {
+            possible_repeat: true,
+            ..elsewhere
+        },
+    ] {
+        assert_eq!(derive_lines_of(&[line(1), other], &[]).len(), 2);
+    }
+}
+
+#[test]
+fn lines_are_alike_by_their_instant_and_joined_one_to_one() {
+    // The same wall clock in two zones is two instants, hours apart.
+    let in_zone = |observation, endpoint, zone: &str, wall_s| DeviceLine {
+        endpoint,
+        ended_wall_s: Some(wall_s),
+        host_zone: Some(zone.to_owned()),
+        read_at_ms: (WALL + 10 * 3_600) * 1000,
+        ..line(observation)
+    };
+    let apart = [
+        in_zone(1, 70, "Etc/UTC", WALL),
+        in_zone(2, 71, "America/Chicago", WALL),
+    ];
+    assert_eq!(derive_lines_of(&apart, &[]).len(), 2);
+    // Two wall clocks that show one instant are one play.
+    let one = [
+        in_zone(1, 70, "Etc/UTC", WALL),
+        in_zone(2, 71, "America/Chicago", WALL - 5 * 3_600),
+    ];
+    assert_eq!(derive_lines_of(&one, &[]).len(), 1);
+    // Two lines alike in each of two logs are two plays, each with one of
+    // each, however they are interleaved.
+    for order in [[70, 70, 71, 71], [70, 71, 70, 71], [70, 71, 71, 70]] {
+        let lines: Vec<DeviceLine> = (1..)
+            .zip(order)
+            .map(|(observation, endpoint)| DeviceLine {
+                endpoint,
+                ..line(observation)
+            })
+            .collect();
+        let plays = derive_lines_of(&lines, &[]);
+        assert_eq!(plays.len(), 2, "{order:?}");
+        assert!(plays.iter().all(|play| play.observations.len() == 2));
+    }
+    // A third in one log is a play of its own.
+    let mut lines = vec![line(1), line(2), line(3)];
+    lines.push(DeviceLine {
+        endpoint: 71,
+        ..line(4)
+    });
+    assert_eq!(derive_lines_of(&lines, &[]).len(), 3);
+}
+
+#[test]
+fn a_window_takes_a_line_by_its_instant_and_an_undated_one_only_if_it_is_open() {
+    let window = |from_ms, to_ms| {
+        let correction = Correction {
+            observation: 50,
+            verb: Verb::SetRecording,
+            targets: Vec::new(),
+            window: Some(Window {
+                endpoint: 70,
+                from_ms,
+                to_ms,
+                source_item: None,
+            }),
+            recording: Some(RecordingOverride { binding: None }),
+        };
+        let chicago = DeviceLine {
+            host_zone: Some("America/Chicago".to_owned()),
+            read_at_ms: (WALL + 10 * 3_600) * 1000,
+            ..line(1)
+        };
+        let undated = DeviceLine {
+            ended_wall_s: Some(946_685_416),
+            ..line(2)
+        };
+        derive(&Inputs {
+            listens: &[],
+            imports: &[],
+            device_lines: &[chicago, undated],
+            bindings: &bound(),
+            corrections: &[correction],
+            zone_periods: &[],
+            rule: PlayRule::V1,
+            streams: &[],
+            lengths: &HashMap::new(),
+        })
+        .iter()
+        .map(|play| play.recording.is_none())
+        .collect::<Vec<_>>()
+    };
+    // Its wall clock says noon, and it was five in the afternoon by UTC.
+    let at = |hours: i64| Some((WALL + hours * 3_600) * 1000);
+    assert_eq!(window(at(-1), at(1)), [false, false]);
+    assert_eq!(window(at(4), at(6)), [true, false]);
+    assert_eq!(window(None, at(6)), [true, false]);
+    assert_eq!(window(None, None), [true, true]);
+}
+
+#[test]
+fn the_echo_of_a_scrobbled_line_joins_its_play() {
+    let mut echo = import(5, WALL * 1000);
+    echo.echo_of = vec![1];
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[echo],
+        device_lines: &[line(1)],
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].joined, [(5, Joined::Echo)]);
+}
+
+#[test]
+fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
+    // Listener moved from Los Angeles to New York at 2026-11-15T18:00:00Z.
+    // A local wall clock reading of 13:30 on 2026-11-15 is 18:30Z in New York
+    // (>= 18:00Z), whereas interpreting it as LA gives 21:30Z which falls
+    // outside the LA period.
+    let boundary_ms = 1_794_765_600_000; // 2026-11-15T18:00:00Z
+    let wall_1330_s = 1_794_749_400; // 2026-11-15T13:30:00 as wall seconds
+    let periods = vec![
+        ZonePeriod {
+            listener: 1,
+            zone: "America/Los_Angeles".to_owned(),
+            from_ms: None,
+            to_ms: Some(boundary_ms),
+        },
+        ZonePeriod {
+            listener: 1,
+            zone: "America/New_York".to_owned(),
+            from_ms: Some(boundary_ms),
+            to_ms: None,
+        },
+    ];
+    let (instant_ms, zone_name) =
+        device_instant(1, LogClock::Local, wall_1330_s, None, &periods).unwrap();
+    assert_eq!(instant_ms, boundary_ms + 30 * 60 * 1000); // 18:30Z
+    assert_eq!(zone_name.as_deref(), Some("America/New_York"));
+
+    // DST fall-back repeated hour: 2026-11-01 01:30 in America/New_York occurs
+    // twice: 05:30Z (EDT, UTC-4) and 06:30Z (EST, UTC-5).
+    let wall_0130_ms = 1_793_496_600_000; // 2026-11-01T01:30:00Z raw face value
+    let first_0130_utc = 1_793_511_000_000; // 2026-11-01T05:30:00Z
+    let second_0130_utc = 1_793_514_600_000; // 2026-11-01T06:30:00Z
+    assert_eq!(
+        clock_agrees(
+            1,
+            LogClock::Local,
+            wall_0130_ms,
+            first_0130_utc,
+            Some("America/New_York"),
+            &[],
+        ),
+        Some(true),
+    );
+    assert_eq!(
+        clock_agrees(
+            1,
+            LogClock::Local,
+            wall_0130_ms,
+            second_0130_utc,
+            Some("America/New_York"),
+            &[],
+        ),
+        Some(true),
+    );
+    assert_eq!(
+        device_clock_skew_ms(
+            1,
+            LogClock::Local,
+            wall_0130_ms,
+            second_0130_utc + 15_000,
+            Some("America/New_York"),
+            &[],
+        ),
+        Some(-15_000),
+    );
+
+    // Fall-back period starting between the two occurrences of 01:30 must accept
+    // the second occurrence (06:30Z) instead of discarding the period after
+    // testing only 05:30Z.
+    let fold_periods = vec![ZonePeriod {
+        listener: 1,
+        zone: "America/New_York".to_owned(),
+        from_ms: Some(1_793_512_800_000), // 2026-11-01T06:00:00Z
+        to_ms: None,
+    }];
+    let (fold_at, fold_zone) =
+        device_instant(1, LogClock::Local, wall_0130_ms / 1000, None, &fold_periods).unwrap();
+    assert_eq!(fold_at, second_0130_utc);
+    assert_eq!(fold_zone.as_deref(), Some("America/New_York"));
+
+    // Spring-forward gap: 2026-03-08 02:30 does not exist in America/New_York
+    // (clocks jump 01:59:59 EST -> 03:00:00 EDT at 07:00Z). Neither a host at
+    // 06:30Z (01:30 EST) nor 07:30Z (03:30 EDT) may agree with a device stuck
+    // showing 02:30.
+    let gap_0230_ms = 1_772_937_000_000; // 2026-03-08T02:30:00Z raw face value
+    let host_0130_est = 1_772_951_400_000; // 2026-03-08T06:30:00Z (01:30 EST)
+    let host_0330_edt = 1_772_955_000_000; // 2026-03-08T07:30:00Z (03:30 EDT)
+    assert_eq!(
+        clock_agrees(
+            1,
+            LogClock::Local,
+            gap_0230_ms,
+            host_0130_est,
+            Some("America/New_York"),
+            &[],
+        ),
+        Some(false),
+    );
+    assert_eq!(
+        clock_agrees(
+            1,
+            LogClock::Local,
+            gap_0230_ms,
+            host_0330_edt,
+            Some("America/New_York"),
+            &[],
+        ),
+        Some(false),
+    );
+}
+
+#[test]
+fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
+    // End is 2 minutes after the boundary; a 4-minute track started 2 minutes
+    // before the boundary, so its calendar zone must come from the start time.
+    let boundary_ms = WALL * 1000 - 120_000;
+    let periods = vec![
+        ZonePeriod {
+            listener: 1,
+            zone: "America/Los_Angeles".to_owned(),
+            from_ms: None,
+            to_ms: Some(boundary_ms),
+        },
+        ZonePeriod {
+            listener: 1,
+            zone: "America/New_York".to_owned(),
+            from_ms: Some(boundary_ms),
+            to_ms: None,
+        },
+    ];
+    let utc_line = DeviceLine {
+        log_clock: LogClock::Utc,
+        host_zone: Some("America/New_York".to_owned()),
+        ..line(1)
+    };
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: &[utc_line],
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: &periods,
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].time.zone.as_deref(), Some("America/Los_Angeles"));
+    assert_eq!(plays[0].time.event_at_ms, Some(WALL * 1000 - 200_000));
+
+    // Omitting length_ms leaves end unchanged; huge durations cap at 24 hours.
+    let end = WALL * 1000;
+    assert_eq!(device_start_ms(end, Some(120_000), None), end);
+    assert_eq!(
+        device_start_ms(end, Some(100_000_000), Some(100_000_000)),
+        end - 24 * 3_600 * 1000,
+    );
 }

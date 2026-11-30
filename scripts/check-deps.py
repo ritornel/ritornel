@@ -80,8 +80,12 @@ only("ritornel-musicbrainz", "ritornel-source")
 forbid("ritornel-musicbrainz", "rusqlite")
 forbid("ritornel-engine", "ritornel-musicbrainz", "reqwest")
 
-# A device family builds on these traits and on nothing of the core's.
-only("ritornel-device")
+# A device family builds on these traits and on nothing of the core's, and
+# the core builds on no family but the folder, which it holds itself.
+only("ritornel-device", "ritornel-windows")
+only("ritornel-device-rockbox", "ritornel-device", "ritornel-windows")
+forbid("ritornel-device-rockbox", "rusqlite")
+forbid("ritornel-engine", "ritornel-device-rockbox")
 
 # What Windows asks for that takes unsafe code stands beside the core: it
 # builds on no crate of the workspace, and the engine, the server and the

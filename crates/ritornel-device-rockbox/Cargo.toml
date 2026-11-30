@@ -1,0 +1,16 @@
+[package]
+name = "ritornel-device-rockbox"
+description = "Players running Rockbox as a device family: what one is recognised by, what it says of itself, and its play log."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-device.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
