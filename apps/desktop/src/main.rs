@@ -18,6 +18,7 @@ mod button;
 mod carry;
 mod controls;
 mod covers;
+mod devices;
 mod drawn;
 mod elastic;
 mod find;

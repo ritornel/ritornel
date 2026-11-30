@@ -22,7 +22,7 @@ use crate::tracked::{Tracked, tracked};
 pub(crate) fn segmented<V: 'static>(
     id: impl Into<ElementId>,
     choices: &[(&'static str, bool)],
-    cx: &mut Context<V>,
+    cx: &Context<V>,
     on_choose: impl Fn(&mut V, usize, &mut Context<V>) + Clone + 'static,
 ) -> Stateful<gpui::Div> {
     let id = id.into();
@@ -77,6 +77,7 @@ pub(crate) fn pop_up(
         .id(id)
         .relative()
         .flex()
+        .flex_none()
         .items_center()
         .w(px(width))
         .h(px(30.))
@@ -120,7 +121,18 @@ pub(crate) fn notice(
     then: impl Into<gpui::SharedString>,
     action: Option<Button>,
 ) -> gpui::Div {
+    notice_with(status, what, then, action)
+}
+
+/// The same with the several ways out of what it says, side by side.
+pub(crate) fn notice_with(
+    status: Status,
+    what: impl Into<gpui::SharedString>,
+    then: impl Into<gpui::SharedString>,
+    actions: impl IntoIterator<Item = Button>,
+) -> gpui::Div {
     debug_assert!(status.tint().is_some(), "{status:?} has no box");
+    let actions: Vec<Button> = actions.into_iter().map(Button::compact).collect();
     div()
         .debug_selector(|| "notice".into())
         .max_w(px(NOTICE))
@@ -133,6 +145,7 @@ pub(crate) fn notice(
         .when_some(status.tint(), |notice, tint| notice.bg(tint))
         .child(
             div()
+                .debug_selector(|| "notice-words".into())
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -160,7 +173,58 @@ pub(crate) fn notice(
                         ),
                 ),
         )
-        .children(action.map(Button::compact))
+        .when(!actions.is_empty(), |notice| {
+            notice.child(div().flex().flex_none().gap(px(8.)).children(actions))
+        })
+}
+
+/// A switch, with its label before it: a capsule 34 points by 20, in the
+/// accent while it is on, with a knob that stands at its side of it. A
+/// click anywhere on the two turns it. One that cannot be turned is faded.
+pub(crate) fn toggle(
+    id: impl Into<ElementId>,
+    label: impl Into<gpui::SharedString>,
+    on: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<gpui::Div> {
+    let id = id.into();
+    let selector = id.to_string();
+    let track = if on { theme::acc() } else { theme::fill2() };
+    // Off, the edge is what shows the switch on its ground.
+    let edge = if on { theme::acc() } else { theme::faint() };
+    let knob = if on { theme::on_accent() } else { theme::dim() };
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(9.))
+        .when(!enabled, |toggle| toggle.opacity(theme::DISABLED))
+        .when(enabled, |toggle| {
+            toggle.active(theme::pressed).on_click(on_click)
+        })
+        .child(div().text_color(theme::ink()).child(label.into()))
+        .child(
+            div()
+                .relative()
+                .w(px(34.))
+                .h(px(20.))
+                .rounded_full()
+                .border_1()
+                .border_color(edge)
+                .bg(track)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(if on { 16. } else { 2. }))
+                        .size(px(14.))
+                        .rounded_full()
+                        .bg(knob),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -284,6 +348,18 @@ mod tests {
                 let tint = status.tint().map(gpui::Hsla::from);
                 assert!(tint.is_some_and(|tint| quads.contains(&tint)), "{status:?}");
                 assert!(quads.contains(&status.text().into()), "{status:?}");
+
+                // With no button its words run to its own edge, and no gap
+                // is kept for one.
+                let words = cx.debug_bounds("notice-words");
+                let (Some(notice), Some(words)) = (bounds, words) else {
+                    unreachable!("the box and its words are drawn");
+                };
+                assert_eq!(
+                    words.right() == notice.right() - px(14.),
+                    !action,
+                    "{notice:?} {words:?}"
+                );
 
                 let button = cx.debug_bounds("again");
                 assert_eq!(button.is_some(), action, "{status:?}");

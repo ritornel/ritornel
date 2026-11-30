@@ -171,6 +171,13 @@ pub(crate) struct Server {
     pub on_hover: OnHover,
 }
 
+/// The Devices tab: whether the server syncs any, and the worst of what they
+/// ask for.
+pub(crate) struct DevicesTab {
+    pub offered: bool,
+    pub badge: Option<Status>,
+}
+
 /// Told whether the pointer is on something.
 pub(crate) type OnHover = Rc<dyn Fn(bool, &mut gpui::Window, &mut App)>;
 
@@ -189,6 +196,7 @@ pub(crate) fn title_bar(
     // server is looked for or prepares, failed when there is none to reach.
     unconnected: (&'static str, Status),
     search: gpui::AnyElement,
+    devices: DevicesTab,
     on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     on_tab: OnTab,
 ) -> impl IntoElement {
@@ -201,12 +209,14 @@ pub(crate) fn title_bar(
     } else {
         (theme::lit(), theme::lit_words())
     };
+    let DevicesTab { offered, badge } = devices;
     // Each tab keeps room for its name at the lit weight, so lighting one
     // does not nudge the others: the name at 600, unseen, sets the width.
     let tab = |tab: Tab| {
         let (label, on, go) = (tab.label(), tab == lit, on_tab.clone());
         let base = div()
             .id(label)
+            .debug_selector(move || format!("tab-{label}"))
             .relative()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| go(tab, window, cx))
@@ -234,7 +244,21 @@ pub(crate) fn title_bar(
                     .when(on, |label| label.text_color(lit_words))
                     .child(label),
             )
+            // What its devices ask for, in its corner: a dot that needs no
+            // room of its own, so it moves nothing as it comes and goes.
+            .children(badge.filter(|_| tab == Tab::Devices).map(|status| {
+                div()
+                    .debug_selector(|| "devices-badge".into())
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(3.))
+                    .child(Mark::here(status).draw(6.))
+            }))
     };
+    let tabs = Tab::ALL
+        .into_iter()
+        .filter(|tab| offered || *tab != Tab::Devices || *tab == lit)
+        .map(tab);
     div()
         .id("title-bar")
         // On Windows the area answers the system's hit test as the caption.
@@ -289,7 +313,7 @@ pub(crate) fn title_bar(
                         .on_click(on_back)
                         .child(icon("back", 16., theme::dim())),
                 )
-                .child(div().flex().gap(px(2.)).children(Tab::ALL.map(tab))),
+                .child(div().flex().gap(px(2.)).children(tabs)),
         )
         .child(
             div()
@@ -482,5 +506,65 @@ mod tests {
             connection_mark(None, Status::Fail),
             Mark::here(Status::Fail)
         );
+    }
+
+    struct Bar {
+        offered: bool,
+        badge: Option<Status>,
+        lit: Tab,
+    }
+
+    impl gpui::Render for Bar {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            title_bar(
+                false,
+                self.lit,
+                false,
+                None,
+                ("Connecting…", Status::Working),
+                div().into_any_element(),
+                DevicesTab {
+                    offered: self.offered,
+                    badge: self.badge,
+                },
+                |_, _, _| {},
+                Rc::new(|_, _, _| {}),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_devices_tab_is_there_where_devices_are_synced_and_wears_what_they_ask_for(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bar, cx) = cx.add_window_view(|_, _| Bar {
+            offered: true,
+            badge: None,
+            lit: Tab::Library,
+        });
+        let mut drawn = |offered, badge, lit| {
+            bar.update(cx, |bar, cx| {
+                (bar.offered, bar.badge, bar.lit) = (offered, badge, lit);
+                cx.notify();
+            });
+            assert!(cx.refresh().is_ok());
+            (
+                cx.debug_bounds("tab-Devices"),
+                cx.debug_bounds("devices-badge").is_some(),
+            )
+        };
+        let (plain, badged) = drawn(true, None, Tab::Library);
+        assert!(plain.is_some() && !badged);
+        for status in [Status::Need, Status::Fail] {
+            // It takes no room, so the tab does not move as it comes.
+            assert_eq!(drawn(true, Some(status), Tab::Library), (plain, true));
+        }
+        assert_eq!(drawn(false, None, Tab::Library), (None, false));
+        // The page open keeps its tab.
+        assert!(drawn(false, None, Tab::Devices).0.is_some());
     }
 }

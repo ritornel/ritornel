@@ -105,10 +105,12 @@ pub(crate) fn faint() -> Rgba {
 /// Fine: here, and nothing to do.
 const OK: Token = (0x3aae86ff, 0x1f8f64ff);
 const OK_TEXT: Token = (0x3aae86ff, 0x17704eff);
-/// Waiting on you, with nothing lost yet.
+const OK_TINT: Token = (0x3aae8621, 0x1f8f641a);
+/// Waiting on you, with nothing lost yet. The light tint is as strong as
+/// keeps amber's own words at 4.5:1 on it, for a pill that says it.
 const NEED: Token = (0xe0ad48ff, 0xc2820aff);
 const NEED_TEXT: Token = (0xe0ad48ff, 0x8f6207ff);
-const NEED_TINT: Token = (0xd9a44121, 0xc2820a1f);
+const NEED_TINT: Token = (0xd9a44121, 0xc2820a1a);
 /// Failed, or losing something until something changes.
 const FAIL: Token = (0xee6a5fff, 0xd23f32ff);
 const FAIL_TEXT: Token = (0xf47c72ff, 0xb52b20ff);
@@ -116,6 +118,9 @@ const FAIL_TINT: Token = (0xee6a5f1f, 0xd23f3217);
 /// Being done now: the app's own accent, kept when `acc` follows the
 /// system's, so that a red or green accent never reads as a status.
 const WORKING: Token = ACC;
+/// The same in words on its own tint, where the light palette's accent
+/// would fall short of 4.5:1.
+const WORKING_TEXT: Token = (ACC.0, 0x4a51c8ff);
 
 /// A fine status's mark.
 pub(crate) fn ok() -> Rgba {
@@ -124,6 +129,10 @@ pub(crate) fn ok() -> Rgba {
 /// A fine status in words.
 pub(crate) fn ok_text() -> Rgba {
     pick(OK_TEXT)
+}
+/// The ground of a pill that says a fine status (`Status::pill`).
+pub(crate) fn ok_tint() -> Rgba {
+    pick(OK_TINT)
 }
 /// The mark of what waits on you.
 pub(crate) fn need() -> Rgba {
@@ -152,6 +161,18 @@ pub(crate) fn fail_tint() -> Rgba {
 /// What is being done now: the open arc that turns (`marks::Mark`).
 pub(crate) fn working() -> Rgba {
     pick(WORKING)
+}
+/// What is being done now, in words on its tint.
+pub(crate) fn working_text() -> Rgba {
+    pick(WORKING_TEXT)
+}
+/// The ground of a pill that says what is being done: the app's own accent
+/// at `LIT_TINT`, whatever the system's.
+pub(crate) fn working_tint() -> Rgba {
+    Rgba {
+        a: LIT_TINT,
+        ..working()
+    }
 }
 
 // ---- Buttons that carry colour (`button.rs`). Each keeps its words at 4.5:1
@@ -230,6 +251,19 @@ impl Status {
             Self::Quiet | Self::Ok | Self::Working => None,
             Self::Need => Some(need_tint()),
             Self::Fail => Some(fail_tint()),
+        }
+    }
+
+    /// A pill that says it in a word or two, as a device's state is said
+    /// beside its name: its ground and its words. Every status has one, and
+    /// what needs nothing is on the neutral `fill`.
+    pub(crate) fn pill(self) -> (Rgba, Rgba) {
+        match self {
+            Self::Quiet => (fill(), dim()),
+            Self::Ok => (ok_tint(), ok_text()),
+            Self::Working => (working_tint(), working_text()),
+            Self::Need => (need_tint(), need_text()),
+            Self::Fail => (fail_tint(), fail_text()),
         }
     }
 
@@ -387,6 +421,39 @@ pub(crate) const DISABLED: f32 = 0.35;
 const _: () = assert!(DISABLED < PRESSED);
 // A press shows past a hover.
 const _: () = assert!(SOLID_HOVER > PRESSED);
+
+/// How much contrast each stretch of a device's bar of room has with the
+/// empty bar, `fill` over the page.
+const ROOM_CONTRAST: f32 = 3.;
+
+/// `color` as quiet as it may be on `bg` and still show on the empty bar
+/// there: part way from the page to it.
+fn quieted(bg: Rgba, bar: Rgba, color: Rgba) -> Rgba {
+    (60..100)
+        .map(|share| mix(bg, color, share as f32 / 100.))
+        .find(|quiet| accent::contrast(*quiet, bar) >= ROOM_CONTRAST)
+        .unwrap_or(color)
+}
+
+/// `fill` as it looks over the page.
+fn empty_bar(bg: Rgba, fill: Rgba) -> Rgba {
+    Rgba {
+        a: 1.,
+        ..mix(bg, Rgba { a: 1., ..fill }, fill.a)
+    }
+}
+
+/// What a sync would add, on a device's bar of room: the accent, quieter
+/// than what is on it, which is in the accent itself.
+pub(crate) fn room_adding() -> Rgba {
+    quieted(bg(), empty_bar(bg(), fill()), acc())
+}
+
+/// What is left alone there, neither Ritornel's nor free: quieter than what
+/// is Ritornel's, since on a shared disk it is most of the bar.
+pub(crate) fn room_left() -> Rgba {
+    quieted(bg(), empty_bar(bg(), fill()), faint())
+}
 /// How far a cover rises under the pointer, in points.
 const LIFT: f32 = 2.;
 
@@ -782,6 +849,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_device_s_bar_of_room_shows_each_stretch_on_the_empty_bar_whatever_the_accent() {
+        for (dark, look) in [(true, DARK_LOOK), (false, LIGHT_LOOK)] {
+            let bg = side(BG, dark);
+            let bar = empty_bar(bg, side(FILL, dark));
+            let system = [
+                0x007affff, 0xff5257ff, 0xffc600ff, 0x62ba46ff, 0x8c8c8cff, 0xffff00ff, 0xffffffff,
+                0x000000ff,
+            ];
+            let accents = system
+                .map(|accent| accent::derive(rgba(accent), &look))
+                .into_iter()
+                .chain([side(ACC, dark)]);
+            for acc in accents {
+                let adding = quieted(bg, bar, acc);
+                for color in [acc, adding] {
+                    let ratio = accent::contrast(color, bar);
+                    assert!(ratio >= ROOM_CONTRAST, "dark {dark}, {acc:?}: {ratio:.2}");
+                }
+                // Beside one another, they are told apart without the hue.
+                let ratio = accent::contrast(acc, adding);
+                assert!(ratio >= 1.25, "dark {dark}, {acc:?}: {ratio:.2}");
+            }
+            for other in [quieted(bg, bar, side(FAINT, dark)), side(NEED_TEXT, dark)] {
+                let ratio = accent::contrast(other, bar);
+                assert!(ratio >= ROOM_CONTRAST, "dark {dark}, {other:?}: {ratio:.2}");
+            }
+        }
+    }
+
     /// A token's colour in one appearance.
     fn side(token: Token, dark: bool) -> Rgba {
         rgba(if dark { token.0 } else { token.1 })
@@ -837,6 +934,29 @@ mod tests {
                 }
                 let ratio = accent::contrast(side(mark, dark), on);
                 assert!(ratio >= 3., "dark {dark}: {mark:08x?}: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pill_s_words_read_on_its_ground_over_the_page() {
+        // A pill lies on the page, beside a name or in a row of a list.
+        for dark in [true, false] {
+            let page = side(BG, dark);
+            let working = Rgba {
+                a: LIT_TINT,
+                ..side(WORKING, dark)
+            };
+            for (name, words, tint) in [
+                ("quiet", DIM, side(FILL, dark)),
+                ("ok", OK_TEXT, side(OK_TINT, dark)),
+                ("working", WORKING_TEXT, working),
+                ("need", NEED_TEXT, side(NEED_TINT, dark)),
+                ("fail", FAIL_TEXT, side(FAIL_TINT, dark)),
+            ] {
+                let on = mix(page, Rgba { a: 1., ..tint }, tint.a);
+                let ratio = accent::contrast(side(words, dark), on);
+                assert!(ratio >= 4.5, "dark {dark}, {name}: {ratio:.2}");
             }
         }
     }

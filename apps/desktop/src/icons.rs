@@ -57,10 +57,29 @@ const ICONS: &[(&str, &str, bool)] = &[
         "M2 2h5v1.6H4.7l3 3-1.1 1.1-3-3V7H2zm12 12H9v-1.6h2.3l-3-3 1.1-1.1 3 3V9H14z",
         false,
     ),
+    // Moves a row up or down its list.
+    ("up", "M4 9.8 8 5.8l4 4", true),
+    ("down", "M4 6.2 8 10.2l4-4", true),
+    // A closed group of rows, which turns down as it opens.
+    ("right", "M6.2 4 10.2 8l-4 4", true),
     // The sort menu's chevron.
     ("chevron", "M4 6.2 8 10.2l4-4", true),
     ("chevronRight", "M6.2 4l4 4-4 4", true),
     ("menu", "M2.5 4h11M2.5 8h11M2.5 12h11", true),
+    // A device that was ejected, and may be unplugged.
+    (
+        "eject",
+        "M8 2.6 13.4 9.4H2.6zM2.6 11.2h10.8v2.2H2.6z",
+        false,
+    ),
+    // What is known of a thing, behind it.
+    (
+        "info",
+        "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 7.4v3.4M8 5.1v.1",
+        true,
+    ),
+    // A file that is no track of the library's.
+    ("file", "M4 1.8h5l3 3v9.4H4zM9 2v3h3", true),
     // A place to play: a speaker's cabinet, its cone and its tweeter.
     (
         "speaker",
@@ -122,6 +141,9 @@ impl AssetSource for Icons {
         if let Some((_, svg)) = PICTURES.iter().find(|(picture, _)| Some(*picture) == name) {
             return Ok(Some(Cow::Borrowed(svg.as_bytes())));
         }
+        if let Some(svg) = name.and_then(crate::devices::drawings::picture) {
+            return Ok(Some(Cow::Owned(svg.into_bytes())));
+        }
         let Some((_, d, stroke)) = ICONS.iter().find(|(icon, _, _)| Some(*icon) == name) else {
             return Ok(None);
         };
@@ -141,6 +163,8 @@ impl AssetSource for Icons {
             .iter()
             .map(|(name, _, _)| *name)
             .chain(PICTURES.iter().map(|(name, _)| *name))
+            .map(str::to_owned)
+            .chain(crate::devices::drawings::pictures())
             .map(|name| SharedString::from(format!("icons/{name}.svg")))
             .collect())
     }
