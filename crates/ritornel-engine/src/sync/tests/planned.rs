@@ -708,6 +708,28 @@ fn the_cut_is_a_strict_prefix_and_what_is_cut_is_removed() {
             }
         )]
     );
+    assert_eq!(
+        plan.wanted_total,
+        ritornel_contract::SyncDeviceAmount {
+            albums: 1,
+            tracks: 5,
+            bytes: 27_000,
+        }
+    );
+    // Two sources claiming tracks from the same album count that album once in wanted_total.
+    let second_source = Id::from_bytes([9; 16]);
+    states.units[0].source = second_source;
+    let split = states.plan();
+    assert_eq!(split.wanted.len(), 2);
+    assert_eq!(split.wanted[0].1.albums + split.wanted[1].1.albums, 2);
+    assert_eq!(
+        split.wanted_total,
+        ritornel_contract::SyncDeviceAmount {
+            albums: 1,
+            tracks: 5,
+            bytes: 27_000,
+        }
+    );
     assert_eq!(plan.room.over_bytes, Some(29_000 - 15_000));
     assert_eq!(breakers(&plan, &states.settings), [Breaker::DoesNotFit]);
     states.settings.when_full = SyncDeviceWhenFull::Fill;

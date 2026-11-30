@@ -319,6 +319,9 @@ pub struct Plan {
     pub by_source: Vec<SyncDeviceBySource>,
     /// What each source comes to, cut or not.
     pub wanted: Vec<(Id, SyncDeviceAmount)>,
+    /// What all sources want together before any space cut, each album and
+    /// track counted once.
+    pub wanted_total: SyncDeviceAmount,
     /// How many tracks are to be encoded.
     pub encodes_needed: u64,
     /// How many that are to be sent are encoded already.
@@ -1252,7 +1255,7 @@ impl Making<'_> {
                 .filter(|file| encoded(file) && (file.encode_ms == 0) == made)
                 .count() as u64
         };
-        let (by_source, wanted, cut_amount) = self.amounts(&actions, cut);
+        let (by_source, wanted, wanted_total, cut_amount) = self.amounts(&actions, cut);
         let (gained, spent) = space_after(false);
         let unmanaged_bytes: u64 = unmanaged
             .iter()
@@ -1289,6 +1292,7 @@ impl Making<'_> {
             figures_skipping_retags: figures(true),
             by_source,
             wanted,
+            wanted_total,
             encodes_needed: encodes(false),
             encodes_cached: encodes(true),
             unmanaged: {
@@ -1315,8 +1319,8 @@ impl Making<'_> {
         }
     }
 
-    /// What is copied and cut for each source, what each wants, and what is
-    /// cut in all.
+    /// What is copied and cut for each source, what each wants, what all want
+    /// together, and what is cut in all.
     fn amounts(
         &self,
         actions: &[Action],
@@ -1324,6 +1328,7 @@ impl Making<'_> {
     ) -> (
         Vec<SyncDeviceBySource>,
         Vec<(Id, SyncDeviceAmount)>,
+        SyncDeviceAmount,
         SyncDeviceAmount,
     ) {
         #[derive(Default)]
@@ -1348,6 +1353,7 @@ impl Making<'_> {
         }
         let mut order = Vec::new();
         let mut wanted: HashMap<Id, Amount> = HashMap::new();
+        let mut wanted_in_all = Amount::default();
         let mut copied: HashMap<Id, Amount> = HashMap::new();
         let mut left: HashMap<Id, Amount> = HashMap::new();
         let mut left_in_all = Amount::default();
@@ -1365,6 +1371,7 @@ impl Making<'_> {
                     .entry(unit.source)
                     .or_default()
                     .add(track.album, bytes);
+                wanted_in_all.add(track.album, bytes);
                 if at >= cut.units {
                     left.entry(unit.source).or_default().add(track.album, bytes);
                     left_in_all.add(track.album, bytes);
@@ -1398,6 +1405,7 @@ impl Making<'_> {
                 .iter()
                 .map(|source| (*source, amount(&wanted, source)))
                 .collect(),
+            wanted_in_all.amount(),
             left_in_all.amount(),
         )
     }
