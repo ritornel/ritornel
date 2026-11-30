@@ -284,12 +284,14 @@ pub(crate) fn bar(
         ))
 }
 
-/// How far a run's copy has come, as a share of its bytes.
+/// How far a run's copy has come, as a share of its bytes, or of its actions
+/// on a zero-byte run (removals or in-place retags).
 pub(crate) fn share(run: &SyncDeviceRun) -> f32 {
-    if run.bytes_total == 0 {
+    let (done, total) = words::run_progress(run);
+    if total == 0 {
         0.
     } else {
-        (run.bytes_done as f64 / run.bytes_total as f64).clamp(0., 1.) as f32
+        (done as f64 / total as f64).clamp(0., 1.) as f32
     }
 }
 

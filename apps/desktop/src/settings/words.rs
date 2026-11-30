@@ -139,6 +139,69 @@ pub(crate) fn when_capital(ms: i64, clock: &Clock) -> String {
     capital(&when(ms, clock))
 }
 
+/// A span of days, collapsed when both ends share a year or month:
+/// "Today", "28–30 Nov", "28–30 Nov 2025", "Nov 28–30, 2025",
+/// "28 Nov – 2 Dec 2025", "28 Nov – today".
+pub(crate) fn day_range(from_ms: i64, to_ms: i64, clock: &Clock) -> String {
+    let (start_ms, end_ms) = if from_ms <= to_ms {
+        (from_ms, to_ms)
+    } else {
+        (to_ms, from_ms)
+    };
+    let (Some(from), Some(to)) = (clock.date(start_ms), clock.date(end_ms)) else {
+        return String::new();
+    };
+    let today = clock.date(clock.now).unwrap_or(to);
+    let relative = |date: Date| match today.until(date).map_or(99, |span| span.get_days()) {
+        0 => Some("today"),
+        -1 => Some("yesterday"),
+        1 => Some("tomorrow"),
+        _ => None,
+    };
+    let word = |date: Date, year: bool| {
+        relative(date)
+            .map(str::to_owned)
+            .unwrap_or_else(|| written_day(date, year, clock.style))
+    };
+    if from == to {
+        return capital(&word(from, from.year() != today.year()));
+    }
+    let (rel_from, rel_to) = (relative(from), relative(to));
+    if rel_from.is_none() && rel_to.is_none() && from.year() == to.year() {
+        let year = from.year() != today.year();
+        if from.month() == to.month() {
+            return match (clock.style.month_first, year) {
+                (true, true) => {
+                    format!(
+                        "{} {}–{}, {}",
+                        month(from),
+                        from.day(),
+                        to.day(),
+                        from.year()
+                    )
+                }
+                (true, false) => format!("{} {}–{}", month(from), from.day(), to.day()),
+                (false, true) => {
+                    format!(
+                        "{}–{} {} {}",
+                        from.day(),
+                        to.day(),
+                        month(from),
+                        from.year()
+                    )
+                }
+                (false, false) => format!("{}–{} {}", from.day(), to.day(), month(from)),
+            };
+        }
+        let a = written_day(from, false, clock.style);
+        let b = written_day(to, year, clock.style);
+        return format!("{a} – {b}");
+    }
+    let a = word(from, from.year() != today.year());
+    let b = word(to, to.year() != today.year());
+    format!("{} – {b}", capital(&a))
+}
+
 pub(crate) fn capital(said: &str) -> String {
     let mut chars = said.chars();
     match chars.next() {

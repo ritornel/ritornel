@@ -14,12 +14,12 @@ use super::rows::{self, Row};
 use super::{DevicesPage, choice, label, more, words};
 use crate::controls;
 use crate::marks::said;
-use crate::settings::words::{Clock, when_capital};
+use crate::settings::words::Clock;
 use crate::theme::{self, Status};
 use crate::words::plural;
 
 /// How wide the column of when a play was made is.
-const WHEN: f32 = 128.;
+const WHEN: f32 = 148.;
 
 /// After how many days away a player can be asked for.
 const REMIND: [Option<u32>; 5] = [None, Some(7), Some(10), Some(13), Some(30)];
@@ -181,11 +181,27 @@ impl DevicesPage {
                     may_change,
                 )),
         );
+        let scrobble_capable = detail.capabilities.scrobble;
+        if !scrobble_capable && import {
+            view = view.child(
+                rows::line(
+                    "This player keeps play counts without times, so its plays go to your history and aren’t scrobbled.",
+                )
+                .debug_selector(|| "counter-plays-note".into()),
+            );
+        }
         let counts: Vec<Div> = detail
             .plays
             .iter()
             .flat_map(|plays| &plays.deliveries)
-            .filter(|one| one.count > 0)
+            .filter(|one| {
+                one.count > 0
+                    && (scrobble_capable
+                        || one.delivery
+                            != SyncDeviceDelivery::NotSent {
+                                why: SyncDeviceNotSent::Undated,
+                            })
+            })
             .map(|one| {
                 let (_, status) = words::delivery(one.delivery);
                 said(status.into(), words::delivered(one.delivery, one.count)).flex_none()
@@ -232,7 +248,7 @@ impl DevicesPage {
         }
         let mut list = div().flex().flex_col();
         for play in plays {
-            list = list.child(self.play_row(play, clock));
+            list = list.child(self.play_row(play, scrobble_capable, clock));
         }
         let left = total.saturating_sub(plays.len() as u64);
         if left > 0 {
@@ -246,7 +262,7 @@ impl DevicesPage {
         view.child(list)
     }
 
-    fn play_row(&mut self, play: &SyncDevicePlay, clock: &Clock) -> Div {
+    fn play_row(&mut self, play: &SyncDevicePlay, scrobble_capable: bool, clock: &Clock) -> Div {
         let title = play
             .title
             .clone()
@@ -256,23 +272,28 @@ impl DevicesPage {
                     .map(|path| words::file_name(path).to_owned())
             })
             .unwrap_or_else(|| "Unknown".to_owned());
-        // One that matched nothing is told by where it was on the device.
+        // One that matched nothing is told by where it was on the device,
+        // unless its path has no folder to add past the title.
         let under = play.artist.clone().or_else(|| {
             play.path
                 .as_deref()
-                .filter(|_| play.title.is_none())
+                .filter(|path| play.title.is_none() && words::file_name(path) != *path)
                 .map(str::to_owned)
         });
-        let at = play
-            .at_ms
-            .map_or_else(|| "No time".to_owned(), |at| when_capital(at, clock));
+        let at = words::play_when(play, clock);
         let (delivery, status) = words::delivery(play.delivery);
         let row = Row::new(title)
             .lead(self.thumbs.cover(play.art_id))
             .sub(under);
-        // A play says what became of it only where it was not sent as it
-        // should be: the counts above say the rest.
-        let row = if play.delivery == SyncDeviceDelivery::Accepted {
+        // Only exceptions are said on a row: undated plays are normal on a
+        // counter player, and accepted plays are counted above the list.
+        let expected = play.delivery == SyncDeviceDelivery::Accepted
+            || (!scrobble_capable
+                && play.delivery
+                    == SyncDeviceDelivery::NotSent {
+                        why: SyncDeviceNotSent::Undated,
+                    });
+        let row = if expected {
             row
         } else {
             row.about_with(said(status.into(), delivery))

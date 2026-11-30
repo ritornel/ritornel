@@ -820,9 +820,10 @@ impl DevicesPage {
         if !sizes.contains(&cover) {
             sizes.push(cover);
         }
+        let embedded_art = detail.capabilities.embedded_cover;
         let covers = controls::pop_up(
             "device-covers",
-            words::cover(cover),
+            words::cover(cover, embedded_art),
             172.,
             cx.listener(move |page, event: &ClickEvent, window, cx| {
                 if !may_change {
@@ -832,15 +833,19 @@ impl DevicesPage {
                     .iter()
                     .map(|size| {
                         let (devices, size) = (page.devices.clone(), *size);
-                        choice(words::cover(size), size == cover, move |_, cx| {
-                            devices.update(cx, |devices, cx| {
-                                devices.set(
-                                    cx,
-                                    |settings| settings.cover_px = size,
-                                    |params| params.cover_px = Some(size),
-                                );
-                            });
-                        })
+                        choice(
+                            words::cover(size, embedded_art),
+                            size == cover,
+                            move |_, cx| {
+                                devices.update(cx, |devices, cx| {
+                                    devices.set(
+                                        cx,
+                                        |settings| settings.cover_px = size,
+                                        |params| params.cover_px = Some(size),
+                                    );
+                                });
+                            },
+                        )
                     })
                     .collect();
                 crate::menu::popup(

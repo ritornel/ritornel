@@ -2916,6 +2916,13 @@ fn an_eject_that_is_refused_says_what_else_it_would_have_taken(cx: &mut TestAppC
             "{reason}"
         );
     }
+    assert_eq!(
+        words::eject_refusal(
+            "Zune",
+            &ritornel_client::Error::Call(refusal(ErrorCode::Invalid, "not_ejectable")),
+        ),
+        "Zune doesn’t need ejecting. Unplug it once it’s idle."
+    );
 }
 
 // ------------------------------------------------- the page's four parts
@@ -3504,9 +3511,13 @@ fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
     assert_eq!(super::room::share(&copying), 500. / 2_600.);
     let mut bare = copying.clone();
     (bare.rate_bytes_per_sec, bare.eta_ms, bare.bytes_total) = (None, None, 0);
-    // What is not known, or is nothing, is left out and never said as zero.
+    // A zero-byte copy run (removals or in-place retags) omits bytes from its
+    // line and measures the bar by actions instead.
     assert_eq!(words::progress(&bare), "3 of 47 changes");
-    assert_eq!(super::room::share(&bare), 0.);
+    assert_eq!(super::room::share(&bare), 3. / 47.);
+    let mut empty = bare.clone();
+    empty.actions_total = 0;
+    assert_eq!(super::room::share(&empty), 0.);
     let mut still = copying.clone();
     (still.rate_bytes_per_sec, still.eta_ms) = (Some(0), Some(0));
     assert_eq!(
@@ -4066,6 +4077,7 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
         ErrCode::NoEncoder,
         ErrCode::CoverUnavailable,
         ErrCode::PrepareFailed,
+        ErrCode::ReadFailed,
         ErrCode::WriteFailed,
         ErrCode::DigestMismatch,
         ErrCode::Stopped,
@@ -5636,4 +5648,372 @@ fn state_card_clears_when_last_attention_item_vanishes(cx: &mut TestAppContext) 
     };
     let consumed = open.page.update(open.cx, |page, cx| page.key(&esc, cx));
     assert!(!consumed);
+}
+
+/// An invented Zune over MTPZ: counter-based plays (no Last.fm scrobbling),
+/// out-of-band metadata (no ID3v1), non-ejectable USB, device-managed layout.
+fn zune(n: u8, name: &str) -> SyncDeviceDetail {
+    let mut device = player(n, name);
+    device.device.family = ritornel_contract::SyncDeviceFamily::Zune;
+    device.device.icon.default = "player.zune".to_owned();
+    device.device.connection.mode = Some(ritornel_contract::SyncDeviceMode::Mtpz);
+    device.facts.model = Some("Zune".to_owned());
+    device.facts.firmware = Some("03.30".to_owned());
+    device.facts.filesystem = None;
+    device.facts.music_root = String::new();
+    device.capabilities.plays = true;
+    device.capabilities.scrobble = false;
+    device.capabilities.id3v1 = false;
+    device.capabilities.embedded_cover = false;
+    device.capabilities.removable = true;
+    device.capabilities.eject = false;
+    device.settings.format = SyncDeviceFormat::Encode {
+        target: SyncDeviceLossyTarget::Mp3 { mode: Mp3::V0 },
+    };
+    device.settings.cover_px = Some(300);
+    device.settings.id3v1 = false;
+    device.settings.scrobble_plays = false;
+    device.settings.log_clock = None;
+    device.device.to_copy_bytes = Some(0);
+    device.device.counts = Some(read!(json!({
+        "add": count(0, 0),
+        "replace": {
+            "tags": count(0, 0), "cover": count(0, 0),
+            "audio": count(0, 0), "format": count(0, 0),
+        },
+        "remove": count(0, 0),
+        "retag": count(4, 0),
+        "conflict": count(0, 0), "blocked": count(0, 0),
+    })));
+    if let Some(plan) = &mut device.plan {
+        plan.figures = read!(figures(0));
+        plan.figures_skipping_retags = read!(figures(0));
+        plan.counts = device.device.counts.unwrap_or_default();
+    }
+    device.plays = Some(read!(json!({
+        "lastReadMs": NOW,
+        "count": 3,
+        "deliveries": [
+            { "delivery": { "state": "not_sent", "why": "undated" }, "count": 3 },
+        ],
+    })));
+    device
+}
+
+#[test]
+fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
+    let device = zune(1, "Brown Zune");
+
+    // Capabilities and facts behind its name.
+    assert_eq!(may_eject(&device, None), None);
+    assert_eq!(
+        super::drawings::key(&device.device.icon, device.device.kind),
+        "player.zune"
+    );
+    assert_eq!(
+        words::layout(ritornel_contract::SyncDeviceFamily::Zune, ""),
+        "Managed by the device"
+    );
+    assert_eq!(words::cover(Some(300), false), "300 px");
+    assert_eq!(words::cover(Some(300), true), "Embedded, 300 px");
+    assert_eq!(words::cover(None, false), "None");
+    assert_eq!(
+        words::error(SyncDeviceActionErrorCode::ReadFailed),
+        "Its play count couldn’t be read, so it was left as it was."
+    );
+    let about = words::about(&device, Some("Hub"));
+    assert!(
+        about
+            .iter()
+            .any(|(k, v)| *k == "Layout" && v == "Managed by the device")
+    );
+    assert!(
+        about
+            .iter()
+            .any(|(k, v)| *k == "Connection" && v == "USB 2.0 · MTP")
+    );
+
+    // A plan with only in-place retags waits on the person, counts tracks in
+    // the tile and column, omits zero-byte row sizes, and never collides a
+    // second "Retag" chip if Replace was selected before a replan.
+    let state = words::state(&device.device, &clock());
+    assert_eq!(state.words, "Changes pending");
+    assert_eq!(state.column(), "4 tracks to retag");
+    let mut open = super::model::Open::for_tests(device.clone());
+    let tiles = tiles::of(&open, &device, &device.settings, &[], &clock());
+    let changes_tile = tiles
+        .iter()
+        .find(|t| t.view == View::Changes)
+        .map(|t| (t.value.as_str(), t.sub.as_str(), t.waits));
+    assert_eq!(changes_tile, Some(("4 tracks", "to retag", true)));
+    open.shown = Shown::Kind(SyncDeviceActionKind::Replace);
+    let filter_labels: Vec<&str> = super::changes::filters(&open, &device)
+        .into_iter()
+        .map(|(_, label, _)| label)
+        .collect();
+    assert_eq!(filter_labels, vec!["All", "Replace", "Retag"]);
+    assert_eq!(
+        super::changes::bytes(0, Some(SyncDeviceActionKind::Retag)),
+        None
+    );
+    assert_eq!(
+        super::changes::bytes(4_000_000, Some(SyncDeviceActionKind::Remove)).as_deref(),
+        Some("−4 MB")
+    );
+    let partial_retag: ritornel_contract::SyncDevicePendingChange = read!(json!({
+        "kind": "retag", "reason": "tags", "tracks": 2,
+    }));
+    assert_eq!(
+        words::pending(&partial_retag, 5).as_deref(),
+        Some("2 to retag")
+    );
+
+    // When both removals and in-place retags are planned, removals lead the
+    // tile and column while both kinds keep their filter chips.
+    let mut remove_and_retag = device.clone();
+    if let Some(counts) = &mut remove_and_retag.device.counts {
+        counts.remove = read!(count(2, 6_000_000));
+    }
+    if let Some(plan) = &mut remove_and_retag.plan {
+        plan.counts.remove = read!(count(2, 6_000_000));
+    }
+    assert_eq!(
+        words::state(&remove_and_retag.device, &clock()).column(),
+        "2 tracks to remove"
+    );
+    let mixed_open = super::model::Open::for_tests(remove_and_retag.clone());
+    let mixed_tiles = tiles::of(
+        &mixed_open,
+        &remove_and_retag,
+        &remove_and_retag.settings,
+        &[],
+        &clock(),
+    );
+    assert_eq!(
+        mixed_tiles
+            .iter()
+            .find(|t| t.view == View::Changes)
+            .map(|t| (t.value.as_str(), t.sub.as_str(), t.waits)),
+        Some(("6 MB", "to remove · 2 tracks", true))
+    );
+    let mixed_labels: Vec<&str> = super::changes::filters(&mixed_open, &remove_and_retag)
+        .into_iter()
+        .map(|(_, label, _)| label)
+        .collect();
+    assert_eq!(mixed_labels, vec!["All", "Remove", "Retag"]);
+
+    // A zero-byte retag run counts changes with a unit in the tile, keeps
+    // that unit on failure, and drives the progress bar by actions.
+    let mut retag_run = running(4, true);
+    retag_run.actions_done = 2;
+    retag_run.actions_total = 4;
+    retag_run.bytes_done = 0;
+    retag_run.bytes_total = 0;
+    retag_run.eta_ms = None;
+    assert_eq!(super::room::share(&retag_run), 0.5);
+    let mut running_device = device.clone();
+    running_device.run = Some(retag_run.clone());
+    let running_open = super::model::Open::for_tests(running_device.clone());
+    let running_tiles = tiles::of(
+        &running_open,
+        &running_device,
+        &running_device.settings,
+        &[],
+        &clock(),
+    );
+    assert_eq!(
+        running_tiles
+            .iter()
+            .find(|t| t.view == View::Changes)
+            .map(|t| (t.value.as_str(), t.sub.as_str(), t.status)),
+        Some(("2 changes", "of 4", None))
+    );
+    retag_run.actions_failed = 1;
+    running_device.run = Some(retag_run);
+    let failed_open = super::model::Open::for_tests(running_device.clone());
+    let failed_tiles = tiles::of(
+        &failed_open,
+        &running_device,
+        &running_device.settings,
+        &[],
+        &clock(),
+    );
+    assert_eq!(
+        failed_tiles
+            .iter()
+            .find(|t| t.view == View::Changes)
+            .map(|t| (t.value.as_str(), t.sub.as_str(), t.status)),
+        Some(("2 changes", "1 failed", Some(Status::Fail)))
+    );
+
+    // An unsupported USB driver surfaces an amber problem state.
+    let mut blocked = device.clone();
+    blocked.device.connection.problem = Some(SyncDeviceProblem {
+        reason: SyncDeviceProblemReason::UnsupportedDriver,
+    });
+    assert_eq!(
+        words::state(&blocked.device, &clock()).words,
+        "Needs a USB driver"
+    );
+    assert_eq!(
+        words::attention_id(SyncDeviceAttentionCode::UnsupportedDriver),
+        "unsupported_driver"
+    );
+    assert_eq!(
+        words::attention_status(SyncDeviceAttentionLevel::NeedsYou),
+        Status::Need
+    );
+
+    // Counter play windows collapse shared months and years across British and
+    // American styles, handle reversed bounds, one-sided bounds, and undated
+    // rows cleanly.
+    let play_with = |from: Option<i64>, to: Option<i64>| -> ritornel_contract::SyncDevicePlay {
+        read!(json!({
+            "playId": id(10),
+            "atMs": null,
+            "notBeforeMs": from,
+            "notAfterMs": to,
+            "title": "Song",
+            "artist": "Artist",
+            "delivery": { "state": "not_sent", "why": "undated" },
+        }))
+    };
+    let uk = clock();
+    let us = Clock {
+        style: Style {
+            hour12: true,
+            month_first: true,
+        },
+        ..clock()
+    };
+    assert_eq!(
+        words::play_when(&play_with(Some(NOW - 2 * DAY), Some(NOW)), &uk),
+        "28 Nov – today"
+    );
+    assert_eq!(
+        words::play_when(&play_with(Some(NOW - 60_000), Some(NOW)), &uk),
+        "Today"
+    );
+    // Prior-year windows collapse the shared month/year so they fit the column.
+    let nov_28_2025 = NOW - 367 * DAY;
+    let nov_30_2025 = NOW - 365 * DAY;
+    let dec_02_2025 = NOW - 363 * DAY;
+    assert_eq!(
+        words::play_when(&play_with(Some(nov_28_2025), Some(nov_30_2025)), &uk),
+        "28–30 Nov 2025"
+    );
+    assert_eq!(
+        words::play_when(&play_with(Some(nov_28_2025), Some(nov_30_2025)), &us),
+        "Nov 28–30, 2025"
+    );
+    assert_eq!(
+        words::play_when(&play_with(Some(nov_28_2025), Some(dec_02_2025)), &uk),
+        "28 Nov – 2 Dec 2025"
+    );
+    assert_eq!(
+        words::play_when(&play_with(Some(nov_28_2025), Some(dec_02_2025)), &us),
+        "Nov 28 – Dec 2, 2025"
+    );
+    // Reversed bounds still format in chronological order.
+    assert_eq!(
+        words::play_when(&play_with(Some(nov_30_2025), Some(nov_28_2025)), &uk),
+        "28–30 Nov 2025"
+    );
+    // One-sided and unbounded windows.
+    assert_eq!(
+        words::play_when(&play_with(None, Some(NOW)), &uk),
+        "Up to today"
+    );
+    assert_eq!(
+        words::play_when(&play_with(Some(NOW - 2 * DAY), None), &uk),
+        "Since 28 Nov"
+    );
+    assert_eq!(words::play_when(&play_with(None, None), &uk), "No time");
+
+    // Even if `scrobble_plays` were true, `!capabilities.scrobble` alone blocks
+    // any Last.fm connect-by warning.
+    let mut away = device;
+    away.device.connection.attached = false;
+    away.capabilities.scrobble = false;
+    away.settings.scrobble_plays = true;
+    away.device.connect_by_ms = Some(NOW + 2 * DAY);
+    assert_eq!(super::history::connect_by(&away, &clock()), None);
+}
+
+#[gpui::test]
+fn a_zune_hides_unsupported_controls_omits_retag_sizes_and_keeps_counter_history_quiet(
+    cx: &mut TestAppContext,
+) {
+    let mut device = zune(1, "Brown Zune");
+    device.device.connection.attached = true;
+    let fake = Fake::with(vec![device, player(2, "Rockbox")]);
+    let mut retag_row = track(1, SyncDeviceActionKind::Retag);
+    retag_row.reason = SyncDeviceActionReason::Tags;
+    retag_row.bytes = 0;
+    fake.there().rows = vec![retag_row];
+    fake.there().plays = vec![read!(json!({
+        "playId": id(20),
+        "atMs": null,
+        "notBeforeMs": NOW - 2 * DAY,
+        "notAfterMs": NOW,
+        "title": "Harbor Light",
+        "artist": "Invented Artist",
+        "delivery": { "state": "not_sent", "why": "undated" },
+    }))];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+
+    // Header: a non-ejectable Zune has no Eject button.
+    assert!(!open.drawn("device-eject"));
+    // Changes: fast in-place retags hide "Skip retags" and omit "0 bytes" from the row.
+    assert_eq!(open.view(), Some(View::Changes));
+    assert!(!open.drawn("skip-retags"));
+    open.act(|devices, cx| devices.group(SyncDeviceGroupBy::Track, cx));
+    assert!(!open.drawn("row-size"));
+
+    // Column percent tracks a zero-byte retag run once copying begins.
+    open.fake.change(2, |other| {
+        other.device.activity = SyncDeviceActivity::Syncing;
+    });
+    let mut zero_byte_run = running(9, true);
+    zero_byte_run.actions_done = 2;
+    zero_byte_run.actions_total = 4;
+    zero_byte_run.bytes_done = 0;
+    zero_byte_run.bytes_total = 0;
+    open.heard(2, &[SyncDeviceChange::State], Some(zero_byte_run));
+    open.settle();
+    assert_eq!(open.look(|devices| devices.percent(id(2))), Some(50));
+
+    // Rules: MP3 V0 is chosen, yet ID3v1 stays hidden because metadata is out-of-band.
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    assert!(open.drawn("format-and-storage"));
+    assert!(!open.drawn("device-id3v1"));
+
+    // History: Import plays and the counter-player note show; Scrobble, Play
+    // log clock, the undated count bar and per-row undated badge stay hidden.
+    open.act(|devices, cx| devices.show(View::History, cx));
+    assert!(open.drawn("read-plays"));
+    assert!(open.drawn("counter-plays-note"));
+    assert!(!open.drawn("scrobble-plays"));
+    assert!(!open.drawn("device-log-clock"));
+    assert!(!open.drawn("play-counts"));
+    assert!(open.drawn("play-row"));
+    assert!(!open.drawn("row-about"));
+
+    // If an unexpected delivery (such as unmatched) arrives alongside undated
+    // plays on a counter player, the counts bar still surfaces it.
+    open.fake.change(1, |zune| {
+        zune.device.device_revision = 3;
+        zune.plays = Some(read!(json!({
+            "lastReadMs": NOW,
+            "count": 4,
+            "deliveries": [
+                { "delivery": { "state": "not_sent", "why": "undated" }, "count": 3 },
+                { "delivery": { "state": "not_sent", "why": "unmatched" }, "count": 1 },
+            ],
+        })));
+    });
+    open.heard(1, &[SyncDeviceChange::Plays], None);
+    open.settle();
+    assert!(open.drawn("play-counts"));
 }

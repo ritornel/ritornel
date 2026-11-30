@@ -940,11 +940,11 @@ impl Devices {
     }
 
     /// How far a device's sync has come, from 0 to 100, once it is known how
-    /// much there is to write.
+    /// much there is to write or change.
     pub(crate) fn percent(&self, device: Id) -> Option<u64> {
         let open = self.open.as_ref().filter(|open| open.id == device);
         let (done, total) = match open.and_then(Open::running) {
-            Some(run) => (run.bytes_done, run.bytes_total),
+            Some(run) => words::run_progress(run),
             None => self.progress.get(&device).copied()?,
         };
         (total > 0).then(|| (done.min(total) as f64 / total as f64 * 100.).floor() as u64)
@@ -1084,7 +1084,7 @@ impl Devices {
             .filter(|run| run.state != SyncDeviceRunState::Ended)
         {
             Some(run) => {
-                let progress = (run.bytes_done, run.bytes_total);
+                let progress = words::run_progress(run);
                 self.progress.insert(event.device_id, progress);
             }
             None => drop(self.progress.remove(&event.device_id)),

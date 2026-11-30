@@ -7,17 +7,17 @@ use ritornel_contract::{
     Filter, Format, ListKind, Predicate, Query, RecordType, SortKey, SyncDevice,
     SyncDeviceActionErrorCode, SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState,
     SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceAttentionLevel,
-    SyncDeviceCounts, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFigures, SyncDeviceFormat,
-    SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceKind, SyncDeviceLogClock,
-    SyncDeviceLossyTarget, SyncDeviceMode, SyncDeviceNotSent, SyncDeviceOnConnect,
-    SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange, SyncDeviceProbeNote,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRuleSpec, SyncDeviceRun,
-    SyncDeviceRunErrorCode, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSpeed,
-    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceCounts, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFamily, SyncDeviceFigures,
+    SyncDeviceFormat, SyncDeviceGroupBy, SyncDeviceHiRes, SyncDeviceHow, SyncDeviceKind,
+    SyncDeviceLogClock, SyncDeviceLossyTarget, SyncDeviceMode, SyncDeviceNotSent,
+    SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange,
+    SyncDevicePlay, SyncDeviceProbeNote, SyncDeviceProblemReason, SyncDevicePurpose,
+    SyncDeviceRuleSpec, SyncDeviceRun, SyncDeviceRunErrorCode, SyncDeviceRunState, SyncDeviceSetup,
+    SyncDeviceSpeed, SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
-use crate::settings::words::{Clock, when};
+use crate::settings::words::{Clock, day_range, when, when_capital};
 use crate::theme::Status;
 use crate::words::{plural, thousands};
 
@@ -238,10 +238,13 @@ fn state_with(
         return State::new(Mark::here(Status::Quiet), "Retags skipped");
     }
     let removes = counts.remove.tracks;
+    let retags = counts.retag.tracks;
     let column = if let Some(bytes) = to_copy_bytes.filter(|bytes| *bytes > 0) {
         Some(format!("{} to sync", size(bytes)))
     } else if removes > 0 {
         Some(format!("{} to remove", plural(removes, "track")))
+    } else if retags > 0 {
+        Some(format!("{} to retag", plural(retags, "track")))
     } else {
         None
     };
@@ -322,9 +325,13 @@ pub(crate) fn syncing(percent: Option<u64>) -> String {
 fn problem_state(reason: SyncDeviceProblemReason) -> &'static str {
     match reason {
         SyncDeviceProblemReason::RootUnbound => "Folder not found",
-        SyncDeviceProblemReason::UnsupportedDriver => "Needs USB driver",
+        SyncDeviceProblemReason::UnsupportedDriver => "Needs a USB driver",
     }
 }
+
+/// Shared remediation copy for Windows WinUSB driver conflicts on MTP devices.
+const WINUSB_DRIVER_HELP: &str =
+    "Install a WinUSB driver for it (for example with Zadig), then unplug it and plug it in again.";
 
 /// A problem of the connection on the page: what it is, and what to do.
 pub(crate) fn problem(
@@ -344,7 +351,7 @@ pub(crate) fn problem(
         },
         SyncDeviceProblemReason::UnsupportedDriver => (
             "It is connected, but the system driver blocks direct USB access.",
-            "Install a WinUSB driver for this device (for example with Zadig), then unplug it and plug it in again.",
+            WINUSB_DRIVER_HELP,
         ),
     }
 }
@@ -389,7 +396,7 @@ fn attention_state(reason: SyncDeviceAttentionCode) -> &'static str {
         Code::AskToSync => "Ready to sync",
         Code::Connect => "Time to connect it",
         Code::RootUnbound => "Folder not found",
-        Code::UnsupportedDriver => "Needs USB driver",
+        Code::UnsupportedDriver => "Needs a USB driver",
         Code::ReplayGainUnread => "Waiting for the library",
         Code::LogTooLong => "Play log is too long",
         Code::SyncFailed => "Last sync failed",
@@ -447,7 +454,7 @@ pub(crate) fn attention(reason: SyncDeviceAttentionCode) -> (&'static str, &'sta
         ),
         Code::UnsupportedDriver => (
             "The system USB driver blocks direct access to this device.",
-            "Install a WinUSB driver for it (for example with Zadig), then unplug it and plug it in again.",
+            WINUSB_DRIVER_HELP,
         ),
         Code::LogTooLong => (
             "Its play log is too long to read.",
@@ -508,7 +515,7 @@ pub(crate) fn error(code: SyncDeviceActionErrorCode) -> &'static str {
         Code::NoEncoder => "The hub has no encoder for this format.",
         Code::CoverUnavailable => "Its cover couldn’t be read.",
         Code::PrepareFailed => "It couldn’t be made.",
-        Code::ReadFailed => "Its plays couldn’t be read from the device first.",
+        Code::ReadFailed => "Its play count couldn’t be read, so it was left as it was.",
         Code::WriteFailed => "It couldn’t be written.",
         Code::DigestMismatch => "What was written didn’t match, so it was discarded.",
         Code::Stopped => "The sync was stopped first.",
@@ -546,7 +553,7 @@ fn mode(mode: SyncDeviceMode) -> &'static str {
     match mode {
         SyncDeviceMode::RockboxUsb => "Rockbox USB mode",
         SyncDeviceMode::DiskMode => "Disk Mode",
-        SyncDeviceMode::Mtpz => "MTPZ",
+        SyncDeviceMode::Mtpz => "MTP",
     }
 }
 
@@ -569,7 +576,10 @@ pub(crate) fn about(detail: &SyncDeviceDetail, host: Option<&str>) -> Vec<(&'sta
     add("Folder", facts.path.clone());
     add("File system", facts.filesystem.clone());
     add("Capacity", facts.capacity_bytes.map(size));
-    add("Layout", Some(layout(&facts.music_root)));
+    add(
+        "Layout",
+        Some(layout(detail.device.family, &facts.music_root)),
+    );
     let how: Vec<&str> = connection
         .speed
         .map(speed)
@@ -690,6 +700,23 @@ pub(crate) fn progress(run: &SyncDeviceRun) -> String {
     parts.join(" · ")
 }
 
+/// How far a run has come as `(done, total)`: bytes when the run writes
+/// bytes, or actions once its copy step begins on a zero-byte run (removals
+/// or in-place retags).
+pub(crate) fn run_progress(run: &SyncDeviceRun) -> (u64, u64) {
+    if run.bytes_total > 0 {
+        (run.bytes_done, run.bytes_total)
+    } else if matches!(
+        step(run),
+        Some(SyncDeviceStepName::Copy | SyncDeviceStepName::Finish)
+    ) && run.actions_total > 0
+    {
+        (run.actions_done, run.actions_total)
+    } else {
+        (0, 0)
+    }
+}
+
 /// How long a plan's copy would take, where there is one and that is known:
 /// "4 min", or "about 4 min" of figures that are estimated.
 pub(crate) fn copy_time(figures: &SyncDeviceFigures) -> Option<String> {
@@ -787,14 +814,21 @@ pub(crate) fn makes_mp3(format: &SyncDeviceFormat) -> bool {
     )
 }
 
-/// A picture's size in a file, as its menu has it.
-pub(crate) fn cover(px: Option<u32>) -> String {
-    px.map_or_else(|| "None".to_owned(), |px| format!("Embedded, {px} px"))
+/// A picture's size in a file or on a device, as its menu has it.
+pub(crate) fn cover(px: Option<u32>, embedded: bool) -> String {
+    match (px, embedded) {
+        (None, _) => "None".to_owned(),
+        (Some(px), true) => format!("Embedded, {px} px"),
+        (Some(px), false) => format!("{px} px"),
+    }
 }
 
 /// How files are laid out on a device.
-pub(crate) fn layout(music_root: &str) -> String {
-    let said = "Artist / Album / 01 Title";
+pub(crate) fn layout(family: SyncDeviceFamily, music_root: &str) -> String {
+    let said = match family {
+        SyncDeviceFamily::Zune => "Managed by the device",
+        SyncDeviceFamily::Folder | SyncDeviceFamily::Rockbox => "Artist / Album / 01 Title",
+    };
     match music_root.trim_matches('/') {
         "" => said.to_owned(),
         root => format!("{said}, in {root}"),
@@ -993,6 +1027,9 @@ pub(crate) fn pending(pending: &SyncDevicePendingChange, tracks: u64) -> Option<
                 if retag { "retag" } else { "replace" }
             ))
         }
+        Some(SyncDeviceActionKind::Retag) if pending.tracks < tracks => {
+            Some(format!("{some} to retag"))
+        }
         None => Some(format!("{} to change", plural(pending.tracks, "track"))),
         Some(_) => pending.reason.and_then(reason).map(str::to_owned),
     }
@@ -1063,6 +1100,20 @@ pub(crate) fn made(
 }
 
 // ------------------------------------------------------------------- plays
+
+/// When a play happened: its timestamp, the window it fell within for a
+/// counter-based player, or "No time".
+pub(crate) fn play_when(play: &SyncDevicePlay, clock: &Clock) -> String {
+    if let Some(at) = play.at_ms {
+        return when_capital(at, clock);
+    }
+    match (play.not_before_ms, play.not_after_ms) {
+        (Some(from), Some(to)) => day_range(from, to, clock),
+        (None, Some(to)) => format!("Up to {}", day(to, clock)),
+        (Some(from), None) => format!("Since {}", day(from, clock)),
+        (None, None) => "No time".to_owned(),
+    }
+}
 
 /// What became of sending a play, and its status.
 pub(crate) fn delivery(delivery: SyncDeviceDelivery) -> (&'static str, Status) {
