@@ -498,6 +498,22 @@ impl Renderer for UpnpRenderer {
         if let Some(m) = muted {
             s.muted.command(m, until);
         }
+        // A poll can finish between the player's last drain and this command.
+        // Its other control still counts, but it cannot undo the new setting.
+        for event in &mut s.events {
+            if let Event::RemoteVolume {
+                volume: old_volume,
+                muted: old_mute,
+            } = event
+            {
+                if let Some(value) = volume {
+                    *old_volume = f32::from(value) / 100.;
+                }
+                if let Some(value) = muted {
+                    *old_mute = value;
+                }
+            }
+        }
         // What waits to be sent is sent with this: the latest of each.
         let waiting = s.pending_volume;
         let (v, m) = waiting.unwrap_or_default();

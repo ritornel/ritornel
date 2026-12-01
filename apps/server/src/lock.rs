@@ -26,6 +26,9 @@ use crate::{Error, platform};
 /// is never reached by anything but a fault.
 const LOOK_PATIENCE: Duration = Duration::from_secs(2);
 
+/// An exclusive lock may briefly outlive its server during a concurrent spawn.
+const HOLDER_PATIENCE: Duration = Duration::from_millis(100);
+
 /// How long it waits between two tries.
 const LOOK_PAUSE: Duration = Duration::from_millis(1);
 
@@ -44,13 +47,12 @@ impl DirLock {
     /// whose `server.json` it is reading.
     ///
     /// A server that has the lock is the only thing that refuses it for
-    /// good, and it is refused at once. A client that is looking holds the
-    /// lock shared for an instant, and that is waited out.
+    /// good. Wait briefly for a transient holder and longer for shared probes.
     pub(crate) fn acquire(dir: &Path, path: &Path) -> Result<Self, Error> {
         Self::acquire_waiting_for_look(dir, path, || std::thread::sleep(LOOK_PAUSE))
     }
 
-    /// Calls `wait_for_look` before retrying a lock that clients can share.
+    /// Calls `wait_for_look` between attempts to take the lock.
     fn acquire_waiting_for_look(
         dir: &Path,
         path: &Path,
@@ -61,6 +63,7 @@ impl DirLock {
         platform::create_owner_only(&mut options);
         let mut file = options.open(path).map_err(io_error("open", path))?;
         let started = Instant::now();
+        let mut exclusive_since = None;
         loop {
             if platform::take_lock(&file).map_err(io_error("lock", path))? {
                 break;
@@ -68,17 +71,17 @@ impl DirLock {
             // Something has it. A server has it to itself, and shares it
             // with nobody. If it can be shared, there is no server, only
             // clients looking.
-            if !platform::lock_shareable(&file).map_err(io_error("lock", path))? {
+            let shared = platform::lock_shareable(&file).map_err(io_error("lock", path))?;
+            let held = if shared {
+                exclusive_since = None;
+                false
+            } else {
+                exclusive_since.get_or_insert_with(Instant::now).elapsed() >= HOLDER_PATIENCE
+            };
+            if held || started.elapsed() >= LOOK_PATIENCE {
                 return Err(Error::InUse {
                     dir: dir.to_owned(),
-                    pid: holder(&mut file),
-                    endpoint: None,
-                });
-            }
-            if started.elapsed() >= LOOK_PATIENCE {
-                return Err(Error::InUse {
-                    dir: dir.to_owned(),
-                    pid: None,
+                    pid: if shared { None } else { holder(&mut file) },
                     endpoint: None,
                 });
             }
@@ -173,6 +176,18 @@ mod tests {
             matches!(refused, Err(Error::InUse { pid: Some(_), .. })),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn a_restart_waits_out_a_transient_exclusive_holder() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("server.lock");
+        let mut previous = Some(DirLock::acquire(scratch.path(), &path).unwrap());
+        let _next = DirLock::acquire_waiting_for_look(scratch.path(), &path, || {
+            drop(previous.take().unwrap());
+        })
+        .unwrap();
+        assert!(previous.is_none());
     }
 
     #[test]
