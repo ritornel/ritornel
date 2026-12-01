@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use ritornel_device::mounted::{Eject, Family, Files, MountedSession};
 use ritornel_device::{
-    Description, DeviceDriver, DeviceError, DeviceSession, Marker, ObjectKeyKind, ObjectPath,
-    Probe, RootMarker, Token, Volume, VolumeIdentity,
+    Description, DeviceDriver, DeviceError, DeviceSession, Marker, MetadataMode, ObjectKeyKind,
+    ObjectPath, PlaySource, Probe, RootMarker, Token, Volume, VolumeIdentity,
 };
 
 use crate::transcode::COVER_SIZES;
@@ -51,9 +51,10 @@ impl DeviceDriver for FolderDriver {
             family: "folder",
             icon: "folder",
             key_kind: ObjectKeyKind::Path,
+            metadata_mode: MetadataMode::Embedded,
             plays: self.plays.clone(),
             cover_px: COVER_SIZES.to_vec(),
-            logs_plays: false,
+            play_source: PlaySource::None,
             max_path_bytes: Some(250),
             write_bps: 25_000_000,
         }

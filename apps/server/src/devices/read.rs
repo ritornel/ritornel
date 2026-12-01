@@ -243,7 +243,7 @@ fn read_session(
     let inventory_at_ms = core.now_ms();
     let description = here.driver.description();
     let key_kind = description.key_kind;
-    let logs_plays = description.logs_plays;
+    let logs_plays = description.has_play_log();
     let probe = stored(here, &probe, &storage, inventory_at_ms);
 
     let (state, in_doubt, live_keys) = core

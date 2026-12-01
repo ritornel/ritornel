@@ -1,0 +1,33 @@
+[package]
+name = "ritornel-device-zune"
+description = "Microsoft Zune players over MTPZ as a device family: MTPZ session handshake, persistent object keys, out-of-band album metadata, and play/rating counters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["bundled-mtpz-keys"]
+# Embed the standalone 5-line `assets/mtpz-data` file for zero-config Zune
+# handshakes. Disable to require an external `.mtpz-data` file at runtime
+# (`RITORNEL_MTPZ_DATA` or `~/.mtpz-data`).
+bundled-mtpz-keys = []
+
+[dependencies]
+ritornel-device.workspace = true
+mtp-rs.workspace = true
+# The digest a file on a device is told by. Pinned as `ritornel-device` pins it.
+blake3 = "=1.8.7"
+# Streaming upload chunks for `mtp-rs`.
+bytes = "1.12.1"
+# Executor for driving `mtp-rs`'s runtime-agnostic futures behind synchronous
+# `DeviceSession` verbs without spawning a background runtime.
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+# Pure-Rust MTPZ session handshake primitives (AES-128, RSA-1024, SHA-1, CSPRNG).
+aes = "0.8.4"
+getrandom = "0.4.3"
+num-bigint = "0.4.6"
+sha1 = "0.10.7"
+
+[lints]
+workspace = true

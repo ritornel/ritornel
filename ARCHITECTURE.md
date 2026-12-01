@@ -19,7 +19,7 @@ The server can also be built with MusicBrainz, portable sync and the full set of
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds eleven library crates and two binaries. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
+The main Cargo workspace (`Cargo.toml`) holds twelve library crates and two binaries. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
 
 | Path | Role |
 |---|---|
@@ -31,6 +31,7 @@ The main Cargo workspace (`Cargo.toml`) holds eleven library crates and two bina
 | `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
 | `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`), and the session every mounted volume shares. |
 | `crates/ritornel-device-rockbox` | Players running Rockbox as a device family, implementing `ritornel-device`. |
+| `crates/ritornel-device-zune` | Microsoft Zune players over MTPZ as a device family, implementing `ritornel-device`. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
 | `crates/ritornel-windows` | Safe wrappers around the few Win32 calls the standard library cannot make (byte-range locks, file identity, interrupt clock, hidden shutdown window, and, with its `media` feature, the system media transport controls). Empty on non-Windows. |
@@ -46,6 +47,7 @@ ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desk
 ritornel-source   ◄── ritornel-engine
 ritornel-device   ◄── ritornel-engine
 ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-server
+ritornel-device   ◄── ritornel-device-zune
 ritornel-source   ◄── ritornel-lastfm ◄── ritornel-server (optional feature)
 ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (optional feature)
 ```
@@ -54,7 +56,7 @@ Key boundary rules:
 
 - No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`) links `ritornel-engine` or `rusqlite`.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
-- The core engine never depends on any plugin crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox`, `scrobl`, `reqwest`), and among workspace crates a plugin depends only on `ritornel-source`, and a device family only on `ritornel-device`.
+- The core engine never depends on any plugin crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox`, `ritornel-device-zune`, `scrobl`, `reqwest`), and among workspace crates a plugin depends only on `ritornel-source`, and a device family only on `ritornel-device` (plus `ritornel-windows` transitively on Windows).
 - Every crate in the main workspace forbids `unsafe_code` except `ritornel-windows`.
 - OS-specific code sits in a `platform` module per crate (one file per OS behind identical plain functions); no OS `cfg` appears outside it except in platform-specific tests. See [`docs/internals/platforms.md`](docs/internals/platforms.md).
 
@@ -94,7 +96,7 @@ Detailed guides for shipped subsystems live under `docs/internals/`:
 - [`docs/internals/platforms.md`](docs/internals/platforms.md) — macOS, Linux, Windows, and headless hub support, OS boundaries, and platform decisions.
 - [`docs/internals/contract.md`](docs/internals/contract.md) — wire schema, TypeScript generation, HTTP routes and tickets, JSON-RPC framing, list views, events, commands, and cover media.
 - [`docs/internals/schema.md`](docs/internals/schema.md) — two-database split, durable vs. rebuildable tables, immutability triggers, ratings, revision stamping, and migrations.
-- [`docs/internals/plugins.md`](docs/internals/plugins.md) — compiled-in plugin boundary (`ritornel-source`), `ritornel-lastfm`, `ritornel-musicbrainz`, device families (`ritornel-device`, the folder, `ritornel-device-rockbox`), and Cargo feature gating.
+- [`docs/internals/plugins.md`](docs/internals/plugins.md) — compiled-in plugin boundary (`ritornel-source`), `ritornel-lastfm`, `ritornel-musicbrainz`, device families (`ritornel-device`, the folder, `ritornel-device-rockbox`, `ritornel-device-zune`), and Cargo feature gating.
 - [`docs/internals/playback.md`](docs/internals/playback.md) — audio pipeline, gapless transitions, copy selection, persisted queue, frame-counted listen recording, OS media sessions, and how a portable sync is planned.
 - [`docs/internals/history.md`](docs/internals/history.md) — immutable observations, play derivation, monotonic timekeeping, indexed queries, play logs read from portable players, Last.fm sync/scrobbling, and portable export.
 - [`docs/internals/corrections.md`](docs/internals/corrections.md) — sidecars kept with the audio, CD layouts and disc IDs read from them, MusicBrainz lookups behind the library's switch, the album and edition proposals worked out from them, and the answers that say yes or no to one, keep two albums apart, or undo another.

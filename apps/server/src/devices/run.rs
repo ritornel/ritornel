@@ -1709,6 +1709,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                             expected.signature.bytes,
                         ),
                     }),
+                    metadata: None,
                     reader: &mut reader,
                 },
                 &telling,

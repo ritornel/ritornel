@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use ritornel_device::mounted::{Eject, Family, Files, MountedSession};
 use ritornel_device::{
-    Description, DeviceDriver, DeviceSession, LogClock, Logging, ObjectKeyKind, PlayLine, Probe,
-    Result, Volume,
+    Description, DeviceDriver, DeviceSession, LogClock, Logging, MetadataMode, ObjectKeyKind,
+    PlayLine, PlaySource, Probe, Result, Volume,
 };
 
 mod log;
@@ -66,11 +66,12 @@ impl DeviceDriver for RockboxDriver {
             family: "rockbox",
             icon: "player.ipod_video",
             key_kind: ObjectKeyKind::Path,
+            metadata_mode: MetadataMode::Embedded,
             // Opus is left out: what decoding it costs a player's processor
             // is not known.
             plays: vec!["flac", "mp3"],
             cover_px: vec![300, 500],
-            logs_plays: true,
+            play_source: PlaySource::Log,
             max_path_bytes: Some(250),
             write_bps: 5_000_000,
         }
