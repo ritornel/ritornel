@@ -17,7 +17,8 @@ use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
 
-use super::support::{Scratch, album, bounded, key, token_in};
+use super::launch::long_track;
+use super::support::{Scratch, bounded, key, token_in};
 
 async fn connect_owner(server: &Server, data_dir: &std::path::Path) -> Client {
     let mut endpoint = server.endpoint();
@@ -76,8 +77,11 @@ async fn connect_permissions(server: &Server, permissions: PermissionSet) -> Cli
     client
 }
 
-async fn scan_album(scratch: &Scratch, hub: &mut Client) -> ritornel_client::contract::Id {
-    let folder = album(scratch);
+/// Scans a track long enough to be playing still whenever a test looks.
+async fn scan_track(scratch: &Scratch, hub: &mut Client) -> ritornel_client::contract::Id {
+    let folder = scratch.0.join("music");
+    long_track(&folder);
+    let folder = folder.canonicalize().unwrap();
     let source = hub
         .add_source(key(), "music", folder.to_str().unwrap())
         .await
@@ -143,7 +147,7 @@ async fn inspect_runtime_reports_process_outbox_and_active_audio_output() {
         .unwrap();
         let mut client = connect_owner(&server, &dir).await;
         client.create_library(key()).await.unwrap();
-        let track = scan_album(&scratch, &mut client).await;
+        let track = scan_track(&scratch, &mut client).await;
 
         // Before playing: output is closed, audio counters start at zero, link is None.
         let before = client
@@ -406,7 +410,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
 
         let hub = Server::start_run(
             HeldDir::take(hub_dir.clone()).unwrap(),
-            Listen::private_on_port(0),
+            Listen::on_port(0),
             Arc::new(SystemClock),
             Arc::new(OsEntropy),
             Bounds::default(),
@@ -419,7 +423,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         .unwrap();
         let mut hub_client = connect_owner(&hub, &hub_dir).await;
         hub_client.create_library(key()).await.unwrap();
-        let track = scan_album(&scratch, &mut hub_client).await;
+        let track = scan_track(&scratch, &mut hub_client).await;
 
         let sat = Server::start_run(
             HeldDir::take(sat_dir.clone()).unwrap(),

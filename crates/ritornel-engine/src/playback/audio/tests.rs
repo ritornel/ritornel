@@ -1813,9 +1813,9 @@ impl Pipeline {
 fn an_album_played_through_the_real_pipeline_is_its_samples_and_each_listen_begins_as_the_last_ended()
  {
     use crate::playback::Status;
-    // Three tracks of a few seconds, played at four times real time: each
-    // is joined in time, as in use.
-    let (renderer, tap) = AudioRenderer::tapped(AS_IS, 4).unwrap();
+    // Three tracks of a few seconds, played in real time, so that each is
+    // joined in time, as in use.
+    let (renderer, tap) = AudioRenderer::tapped(AS_IS, 1).unwrap();
     let mut rig = Pipeline::new(&[2_000, 1_500, 2_500], Box::new(renderer));
     rig.play();
     rig.until(|state| state.status == Status::Stopped);
