@@ -520,7 +520,9 @@ fn continues(
     raw: &[u8],
 ) -> Result<Continues, Error> {
     let (newest, held) = held(connection, endpoint, log)?;
-    if newest == 0 || !raw.starts_with(&held) {
+    // One that has held nothing yet is as one not seen; one that was emptied
+    // is another generation.
+    if newest == 0 || (newest == 1 && held.is_empty()) || !raw.starts_with(&held) {
         let mut moved: Option<Continues> = None;
         for (other, generation) in generations(connection, endpoint)? {
             if other == log {
@@ -620,6 +622,62 @@ impl ToIngest {
         Ok(done)
     }
 
+    /// Records that this read found `generation` of `log`.
+    fn record_read(
+        &self,
+        write: &Write<'_>,
+        endpoint: i64,
+        log: &str,
+        generation: i64,
+    ) -> Result<i64, Error> {
+        let connection = write.connection();
+        let host: i64 = connection
+            .query_row(
+                "SELECT id FROM server WHERE public_id = ?1",
+                [self.host.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound("the server that read the log"))?;
+        connection.execute(
+            "INSERT INTO device_log_read
+               (endpoint_id, log_name, generation, file_hash, file_bytes,
+                read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
+                host_zone, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                endpoint,
+                log,
+                generation,
+                self.file_hash.as_bytes(),
+                sql_int(self.file_bytes),
+                self.read_at_ms,
+                host,
+                self.clock.map(|clock| clock.device_ms),
+                self.clock.map(|clock| clock.host_ms),
+                self.host_zone.as_deref().filter(|zone| !zone.is_empty()),
+                write.rev(),
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    /// Records a log that has no whole line yet and is there beside others of
+    /// the player, once those are stored: what it holds next is then new.
+    fn store_empty(&self, write: &Write<'_>) -> Result<(), Error> {
+        let connection = write.connection();
+        let target = target_of(connection, self.target)?;
+        let Some(endpoint) = target.endpoint.filter(|_| self.whole.is_empty()) else {
+            return Ok(());
+        };
+        if held(connection, endpoint, &self.log)?.0 == 0
+            && !generations(connection, endpoint)?.is_empty()
+        {
+            self.record_read(write, endpoint, &self.log, 1)?;
+        }
+        Ok(())
+    }
+
     /// Stores one ordinary raw-byte baseline `device_log_read` + segment with
     /// zero observations, regardless of `read_plays`, so pre-existing log
     /// bytes (including an unterminated trailing line) cannot leak into a new
@@ -640,36 +698,7 @@ impl ToIngest {
         } = continues(connection, endpoint, &self.log, &self.raw)?;
         let added = self.raw.get(from..).unwrap_or_default();
         if newest == 0 || starts_over || !added.is_empty() {
-            let host: i64 = connection
-                .query_row(
-                    "SELECT id FROM server WHERE public_id = ?1",
-                    [self.host.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound("the server that read the log"))?;
-            let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
-            connection.execute(
-                "INSERT INTO device_log_read
-                   (endpoint_id, log_name, generation, file_hash, file_bytes,
-                    read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
-                    host_zone, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                rusqlite::params![
-                    endpoint,
-                    log,
-                    generation,
-                    self.file_hash.as_bytes(),
-                    sql_int(self.file_bytes),
-                    self.read_at_ms,
-                    host,
-                    self.clock.map(|clock| clock.device_ms),
-                    self.clock.map(|clock| clock.host_ms),
-                    host_zone,
-                    write.rev(),
-                ],
-            )?;
-            let read = connection.last_insert_rowid();
+            let read = self.record_read(write, endpoint, &log, generation)?;
             if !added.is_empty() {
                 connection.execute(
                     "INSERT INTO device_log_segment
@@ -718,38 +747,10 @@ impl ToIngest {
         if added.is_empty() && !starts_over {
             return Ok(());
         }
-        let host: i64 = connection
-            .query_row(
-                "SELECT id FROM server WHERE public_id = ?1",
-                [self.host.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(Error::NotFound("the server that read the log"))?;
         let periods = crate::history_store::zone_periods(connection)?;
         let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
         let epoch_id = open_epoch_of(connection, target.row)?;
-        connection.execute(
-            "INSERT INTO device_log_read
-               (endpoint_id, log_name, generation, file_hash, file_bytes,
-                read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
-                host_zone, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            rusqlite::params![
-                endpoint,
-                log,
-                generation,
-                self.file_hash.as_bytes(),
-                sql_int(self.file_bytes),
-                self.read_at_ms,
-                host,
-                self.clock.map(|clock| clock.device_ms),
-                self.clock.map(|clock| clock.host_ms),
-                host_zone,
-                write.rev(),
-            ],
-        )?;
-        let read = connection.last_insert_rowid();
+        let read = self.record_read(write, endpoint, &log, generation)?;
         if added.is_empty() {
             return Ok(());
         }
@@ -1126,6 +1127,9 @@ impl LibraryStore {
                 for one in &to_ingest {
                     let done = one.store(write, &mut before)?;
                     all.push((done.lines, done.matched, done.possible_repeats, done.copies));
+                }
+                for one in &to_ingest {
+                    one.store_empty(write)?;
                 }
                 Ok(serde_json::to_string(&all)?)
             },
