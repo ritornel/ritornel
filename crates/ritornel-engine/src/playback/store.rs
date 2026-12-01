@@ -976,6 +976,31 @@ impl ServerStore {
         })
     }
 
+    /// The closed listens still staged here that a resume would continue.
+    pub(crate) fn staged_resumes(&self) -> Result<Vec<Staged>, Error> {
+        self.read(|connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {STAGED_COLUMNS} FROM listen_staging
+                 WHERE ended_at_utc_ms IS NOT NULL
+                   AND listen_id IN (SELECT resume_listen_pid FROM playback_session)
+                 ORDER BY id"
+            ))?;
+            Ok(statement.query_map([], staged)?.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// No resume continues this listen, whichever player's it is.
+    pub(crate) fn forget_resume(&self, listen_id: Id) -> Result<(), Error> {
+        self.transact(move |transaction, now_ms, _| {
+            transaction.execute(
+                "UPDATE playback_session SET resume_listen_pid = NULL, updated_at_ms = ?2
+                 WHERE resume_listen_pid = ?1",
+                (listen_id.as_bytes(), now_ms),
+            )?;
+            Ok(())
+        })
+    }
+
     /// The staged listen with this ID.
     pub(crate) fn staged_listen(&self, listen_id: Id) -> Result<Option<Staged>, Error> {
         self.read(|connection| {

@@ -15,7 +15,9 @@ use rusqlite::OptionalExtension;
 use super::player::{Direction, PlayTracks, Player, PlayerSetup, Request, Status};
 use super::renderer::fake::Fake;
 use super::store::Staged;
-use super::{Destination, SendStamps, deliver_listens, deliver_listens_to};
+use super::{
+    Destination, SendStamps, deliver_listens, deliver_listens_to, forget_superseded_resumes,
+};
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::timekeeping::fixed::FixedTimekeeper;
 use crate::{
@@ -307,11 +309,22 @@ fn setup(
 
 impl Rig {
     fn new() -> Self {
+        Self::with_server(|clock, entropy| ServerStore::open_in_memory(clock, entropy))
+    }
+
+    /// With `server.db` at `path`, which a backup can copy.
+    fn on_disk(path: &std::path::Path) -> Self {
+        Self::with_server(|clock, entropy| ServerStore::open(path, clock, entropy))
+    }
+
+    fn with_server(
+        open: impl FnOnce(Arc<FixedClock>, Arc<CountingEntropy>) -> Result<ServerStore, crate::Error>,
+    ) -> Self {
         let clock = Arc::new(FixedClock::at(T0));
         let hub_clock = Arc::new(FixedClock::at(T0));
         let keeper = Arc::new(FixedTimekeeper::new(1_000_000, Some("America/New_York")));
         let entropy = Arc::new(CountingEntropy::default());
-        let server = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+        let server = open(clock.clone(), entropy.clone()).unwrap();
         let (identity, _) = server.ensure_identity("desk").unwrap();
         let (library, _) = LibraryStore::create_in_memory(
             &identity,
@@ -798,6 +811,117 @@ fn a_crash_at_2_40_with_a_checkpoint_at_2_35_is_closed_as_a_crash_and_resumed_as
             .iter()
             .all(|other| other.play_id == play.play_id || other.listens.len() == 1)
     );
+}
+
+impl Rig {
+    /// The server restarts on `copy` beside the library as it now is, as a
+    /// hub restored from a backup does. Returns the resumes forgotten.
+    fn restore(&mut self, copy: &std::path::Path, run: u8) -> Vec<Id> {
+        self.server = ServerStore::open(copy, self.clock.clone(), self.entropy.clone()).unwrap();
+        self.server.close_crashed_listens().unwrap();
+        let forgotten = forget_superseded_resumes(&self.server, &self.library).unwrap();
+        self.restart(run);
+        forgotten
+    }
+}
+
+#[test]
+fn a_listen_finished_between_the_snapshots_of_a_backup_takes_no_play_after_a_restore() {
+    // `server.db` is copied ten seconds into a 4:00 track. It then plays to
+    // its end and is delivered, and `library.db` is copied.
+    let scratch = tempfile::Builder::new()
+        .prefix("ritornel-engine-restore-")
+        .tempdir()
+        .unwrap();
+    let (path, copy) = (
+        scratch.path().join("server.db"),
+        scratch.path().join("copy.db"),
+    );
+    let mut rig = Rig::on_disk(&path);
+    rig.play(0);
+    rig.pass(10_000);
+    crate::backup::copy_database(&path, &copy).unwrap();
+    let finished = rig.staged()[0].started.listen_id;
+    rig.pass(230_000);
+    assert_eq!(rig.deliver().delivered, [finished]);
+    let before = rig.plays();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].ms_played, Some(240_000));
+
+    // Restored, the copy closes the listen as a crash, and no resume
+    // continues it. Its entry is resumed and played to its end.
+    assert_eq!(rig.restore(&copy, 0xb1), [finished]);
+    assert_eq!(rig.staged()[0].started.listen_id, finished);
+    assert_eq!(rig.player.state().position_ms, 10_000);
+    rig.resume();
+    rig.pass(1_000);
+    let again = rig.staged().last().unwrap().clone();
+    assert_eq!(again.started.continues, None);
+    rig.pass(229_000);
+    rig.deliver();
+
+    // Two plays, and the first is as it was.
+    let plays = rig.plays();
+    let of_the_track: Vec<_> = plays
+        .iter()
+        .filter(|play| {
+            play.listens
+                .iter()
+                .any(|listen| [finished, again.started.listen_id].contains(&listen.listen_id))
+        })
+        .collect();
+    assert_eq!(of_the_track.len(), 2);
+    assert_eq!(of_the_track[0], &before[0]);
+    assert_eq!(of_the_track[1].ms_played, Some(230_000));
+}
+
+#[test]
+fn a_listen_the_library_has_not_got_is_continued_after_a_restore() {
+    let scratch = tempfile::Builder::new()
+        .prefix("ritornel-engine-restore-")
+        .tempdir()
+        .unwrap();
+    let (path, copy) = (
+        scratch.path().join("server.db"),
+        scratch.path().join("copy.db"),
+    );
+    let mut rig = Rig::on_disk(&path);
+    rig.play(0);
+    rig.pass(10_000);
+    crate::backup::copy_database(&path, &copy).unwrap();
+    let open = rig.staged()[0].started.listen_id;
+    assert!(rig.restore(&copy, 0xb1).is_empty());
+    rig.resume();
+    rig.pass(1_000);
+    let resumed = rig.staged().last().unwrap().clone();
+    assert_eq!(resumed.started.continues, Some(open));
+}
+
+#[test]
+fn a_crash_delivered_and_not_yet_removed_is_continued_at_the_next_start() {
+    // The run ends between the library's commit and the removal here, so
+    // the next finds the listen staged and the library holding that record.
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    let open = rig.staged()[0].started.listen_id;
+    rig.restart(0xb1);
+    let stamps = rig.stamps();
+    let cut_off = deliver_listens(&rig.server, &rig.library, &*rig.clock, &|| stamps, &|| {
+        Err(crate::Error::Invalid("injected"))
+    });
+    assert!(cut_off.is_err());
+    assert_eq!(rig.plays().len(), 1);
+    assert!(
+        forget_superseded_resumes(&rig.server, &rig.library)
+            .unwrap()
+            .is_empty()
+    );
+    rig.restart(0xb2);
+    rig.resume();
+    rig.pass(1_000);
+    let resumed = rig.staged().last().unwrap().clone();
+    assert_eq!(resumed.started.continues, Some(open));
 }
 
 #[test]
