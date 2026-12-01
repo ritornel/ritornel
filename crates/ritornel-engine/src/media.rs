@@ -853,8 +853,11 @@ mod tests {
         for format in [
             ImageFormat::Png,
             ImageFormat::Jpeg,
+            #[cfg(feature = "extra-image-formats")]
             ImageFormat::Gif,
+            #[cfg(feature = "extra-image-formats")]
             ImageFormat::WebP,
+            #[cfg(feature = "extra-image-formats")]
             ImageFormat::Bmp,
         ] {
             let mut written = std::io::Cursor::new(Vec::new());

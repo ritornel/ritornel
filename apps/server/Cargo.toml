@@ -7,20 +7,24 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "lastfm", "media-session", "musicbrainz"]
-# The system's audio output, through the engine: CoreAudio on macOS,
+default = ["audio-output", "lastfm", "media-session", "musicbrainz", "portable-sync", "extra-image-formats"]
+# The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
 # headless hub is built without it, links no audio library, and has no
 # player unless `--output null` asks for one. See docs/internals/platforms.md.
 audio-output = ["ritornel-engine/audio-output"]
+# Mounted players and folder targets, including their platform volume watchers.
+portable-sync = ["dep:ritornel-device", "dep:ritornel-device-rockbox", "ritornel-engine/portable-sync"]
+# Additional cover formats for collections with BMP, GIF or WebP artwork.
+extra-image-formats = ["ritornel-engine/extra-image-formats"]
 # Last.fm: the import of a history, loved tracks, and scrobbling, through
 # `ritornel-lastfm`. A server built without it links no Last.fm code, and
 # CI builds it both ways. See docs/internals/plugins.md.
 lastfm = ["dep:ritornel-lastfm"]
 # MusicBrainz: asking it about the library's discs, through
 # `ritornel-musicbrainz`, once the library's switch allows it. The hub is
-# built with it and without the other default features, and still links no
+# built with it, portable sync and all cover formats, and still links no
 # system library. See "MusicBrainz lookups" in docs/internals/corrections.md.
 musicbrainz = ["dep:ritornel-musicbrainz"]
 # The system's media session: Now Playing and the media keys on macOS,
@@ -39,8 +43,8 @@ ritornel-client.workspace = true
 ritornel-contract.workspace = true
 # The players and folders the library is synced to. A mounted volume needs no
 # system library, so the hub links none for it.
-ritornel-device.workspace = true
-ritornel-device-rockbox.workspace = true
+ritornel-device = { workspace = true, optional = true }
+ritornel-device-rockbox = { workspace = true, optional = true }
 ritornel-engine = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }

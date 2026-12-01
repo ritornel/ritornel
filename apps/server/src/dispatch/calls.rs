@@ -58,7 +58,7 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
         // A device's job names no source or server it changes.
         target: job
             .target
-            .filter(|_| job.kind != crate::devices::JOB)
+            .filter(|_| job.kind != ritornel_contract::methods::DevicesSync::NAME)
             .map(|id| {
                 if job.target_kind.as_deref() == Some("account")
                     || job.kind == crate::lastfm::SYNC_JOB
@@ -201,7 +201,7 @@ fn stored(error: ritornel_engine::Error) -> RpcError {
     failed(Error::Store(error))
 }
 
-fn in_library(error: ritornel_engine::Error) -> RpcError {
+pub(super) fn in_library(error: ritornel_engine::Error) -> RpcError {
     failed(Error::Library(error))
 }
 
@@ -237,6 +237,7 @@ impl Core {
     /// As [`Self::with_library`], for work that writes both files: a backup
     /// waits for it. That is taken before the library, as every call that
     /// does so takes the two.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn writing_both<T>(
         &self,
         work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
@@ -408,17 +409,9 @@ impl Core {
             )
             .with_detail("field", "path"));
         }
-        let on_a_device = Self::library(stores, |library| {
-            self.on_a_device(stores.server(), library, &resolved)
+        Self::library(stores, |library| {
+            self.check_source_folder(stores.server(), library, &resolved)
         })?;
-        if on_a_device {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "This folder overlaps a device the library is synced to. Choose a separate music \
-                 folder.",
-            )
-            .with_detail("field", "path"));
-        }
         let request = WriteRequest {
             method: SourcesAdd::NAME,
             command: Some(command),
@@ -684,6 +677,7 @@ impl Core {
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         self.publish_stored_job(stores, &asked);
+        #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
             if asked.state == ritornel_engine::JobState::Cancelled {
                 crate::devices::cancelled_unclaimed(self, &asked);

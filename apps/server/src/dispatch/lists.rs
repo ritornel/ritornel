@@ -26,25 +26,41 @@ use crate::views::MAX_WINDOW_ROWS;
 /// The largest cover a satellite takes from its hub.
 const MAX_COVER_BYTES: usize = 16 << 20;
 
-/// Why a satellite's hub gave it no cover.
+/// Why the server could not return a cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NoCover {
+pub enum NoCover {
     /// There is none.
     NotFound,
-    /// The hub did not answer, or refused.
+    /// The server is stopping or its hub could not serve the request.
     Unavailable,
+    /// The cover could not be rendered.
+    RenderFailed,
 }
+
+impl std::fmt::Display for NoCover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "no cover at this size",
+            Self::Unavailable => "the cover is unavailable",
+            Self::RenderFailed => "the cover could not be rendered",
+        })
+    }
+}
+
+impl std::error::Error for NoCover {}
 
 /// The sessions a library write is told to, without holding the server.
 #[derive(Debug, Default)]
 pub(crate) struct Fanout {
     sessions: std::sync::Mutex<std::collections::HashMap<u64, Weak<Session>>>,
     /// What works out again what a sync of each device would do.
+    #[cfg(feature = "portable-sync")]
     devices: Arc<crate::devices::Lines>,
 }
 
 impl Fanout {
     /// One that tells `devices` as well.
+    #[cfg(feature = "portable-sync")]
     pub(super) fn telling(devices: Arc<crate::devices::Lines>) -> Self {
         Self {
             devices,
@@ -88,6 +104,7 @@ impl Fanout {
         if changed.is_empty() {
             return;
         }
+        #[cfg(feature = "portable-sync")]
         self.devices.library_changed();
         // Plays and ratings show only on songs, portraits only on artists.
         // A view that says when is chosen or ordered by one of the first two.
@@ -147,6 +164,7 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         // What is synced to a device is no part of the library shown (except
         // `devices.set` when changing `logClock` re-derives plays; otherwise
         // `change_sync_target` marks the write `nothing_shown`).
+        #[cfg(feature = "portable-sync")]
         ritornel_engine::sync::SYNC_METHOD,
         methods::DevicesAddFolder::NAME,
         methods::DevicesForget::NAME,
@@ -364,6 +382,31 @@ impl Core {
         self.media_tokens.accepts(token)
     }
 
+    /// The JPEG from the cache, the satellite's hub, or the local renderer.
+    pub(crate) async fn cover(self: &Arc<Self>, art: Id, size: u32) -> Result<Vec<u8>, NoCover> {
+        if !ritornel_contract::ART_SIZES.contains(&size) {
+            return Err(NoCover::NotFound);
+        }
+        if let Ok(bytes) = tokio::fs::read(self.cover_path(art, size)).await {
+            return Ok(bytes);
+        }
+        if let Some(uplink) = self.uplink() {
+            return self.cover_from_hub(&uplink, art, size).await;
+        }
+        let (send, made) = tokio::sync::oneshot::channel();
+        let worker = Arc::clone(self);
+        // Dropping the request cancels work that is still in the queue.
+        let _wanted = self.submit_cover(move || {
+            let _ = send.send(worker.render_cover(art, size));
+        });
+        match made.await {
+            Ok(Ok(rendered)) => Ok(rendered.bytes),
+            Ok(Err(CoverError::NotFound | CoverError::BadSize)) => Err(NoCover::NotFound),
+            Ok(Err(_)) => Err(NoCover::RenderFailed),
+            Err(_) => Err(NoCover::Unavailable),
+        }
+    }
+
     /// The cover `art` at `size`, if the cache has it. Reading the file is
     /// the caller's: this only says where it is.
     pub(crate) fn cover_path(&self, art: Id, size: u32) -> std::path::PathBuf {
@@ -430,7 +473,7 @@ impl Core {
 
     /// Makes the cover `art` at `size`. It reads the database, a file and
     /// works the processor, so it runs on a cover thread.
-    pub(crate) fn render_cover(&self, art: Id, size: u32) -> Result<Rendered, CoverError> {
+    fn render_cover(&self, art: Id, size: u32) -> Result<Rendered, CoverError> {
         // Another request may have made it while this one waited.
         if let Some(bytes) = self.covers.cached(art, size) {
             return Ok(Rendered {

@@ -1892,13 +1892,13 @@ impl Core {
         self.changed_device(at, command.id, Some(written.revision), id)
     }
 
-    /// Whether a folder is, holds or lies inside one that a device is on now.
-    pub(super) fn on_a_device(
+    /// Checks that a new music source is separate from every device folder.
+    pub(super) fn check_source_folder(
         &self,
         server: &ServerStore,
         library: &LibraryStore,
         folder: &std::path::Path,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<(), RpcError> {
         let at = Shown {
             core: self,
             server,
@@ -1909,10 +1909,13 @@ impl Core {
             if let Some(path) = at.occupied_by(&target, &volumes)?
                 && folders_overlap(folder, &path)
             {
-                return Ok(true);
+                return Err(invalid(
+                    "path",
+                    "This folder overlaps a device the library is synced to. Choose a separate music folder.",
+                ));
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// How a folder is known again: by its volume and its place on it, where

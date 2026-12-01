@@ -18,6 +18,7 @@ pub(crate) use super::fallback::run_service;
 pub(crate) use super::fallback::wait;
 #[cfg(feature = "media-session")]
 pub(crate) use super::mac_now_playing::{Controls as MediaControls, wait};
+#[cfg(feature = "portable-sync")]
 pub(crate) use super::mac_volumes::{
     disk_of, eject_volume, is_hidden_removable, volumes, watch_volumes,
 };

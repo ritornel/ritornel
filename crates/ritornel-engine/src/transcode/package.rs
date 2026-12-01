@@ -64,6 +64,7 @@ pub enum Codec {
 
 impl Codec {
     /// The codec a file with this name's end holds.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn named(name: &str) -> Option<Self> {
         [Self::Mp3, Self::Opus, Self::Flac]
             .into_iter()
