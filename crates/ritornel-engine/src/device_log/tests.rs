@@ -400,6 +400,60 @@ fn a_line_is_of_the_file_that_held_its_path_then_and_an_undated_one_of_the_only_
 }
 
 #[test]
+fn a_line_is_of_its_file_however_the_players_music_folder_was_spelled() {
+    for spelled in ["music", "MUSIC", "mUsIc"] {
+        let at = rig();
+        let logged = KITES.replacen("Music", spelled, 1);
+        let read = at.read(&line(T0 - HOUR, 240_000, &logged));
+        assert_eq!((read.lines, read.matched), (1, 1), "{spelled}");
+        // It is dated and sent as any other, and its line is kept as it was.
+        assert_eq!(
+            at.plays(),
+            [format!("{} 1 device_wall listened", T0 - HOUR - 240_000)]
+        );
+        assert_eq!(
+            at.rows("SELECT CAST(bytes AS TEXT) FROM device_log_segment"),
+            [line(T0 - HOUR, 240_000, &logged)]
+        );
+        at.stands();
+    }
+}
+
+#[test]
+fn only_the_music_folder_is_matched_in_another_case() {
+    let at = rig();
+    let lower = KITES.to_lowercase();
+    let log = [
+        // Below the music folder a path is as it was recorded.
+        line(T0 - HOUR, 240_000, &lower),
+        // A folder whose name only begins alike, one inside another, and a
+        // file of that name.
+        line(T0 - HOUR, 240_000, &KITES.replacen("Music", "music2", 1)),
+        line(T0 - HOUR, 240_000, &format!("music/{KITES}")),
+        line(T0 - HOUR, 240_000, "music"),
+    ]
+    .concat();
+    let read = at.read(&log);
+    assert_eq!((read.lines, read.matched), (4, 0));
+    assert_eq!(at.plays(), [""; 0]);
+}
+
+#[test]
+fn a_path_is_put_under_the_music_root_as_it_is_set() {
+    for (path, root, under) in [
+        ("music/A/b.mp3", "Music", "Music/A/b.mp3"),
+        ("Music/A/b.mp3", "Music", "Music/A/b.mp3"),
+        ("sd/MUSIC/A/b.mp3", "SD/Music", "SD/Music/A/b.mp3"),
+        ("MUSIC/A/b.mp3", "SD/Music", "MUSIC/A/b.mp3"),
+        ("m\u{fc}sik/a.mp3", "M\u{dc}SIK", "M\u{dc}SIK/a.mp3"),
+        ("a/B.mp3", "", "a/B.mp3"),
+        ("music", "Music", "music"),
+    ] {
+        assert_eq!(super::under_music_root(path, root), under, "{path}");
+    }
+}
+
+#[test]
 fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
     let at = rig();
     let reset = 946_685_416_000;
