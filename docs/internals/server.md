@@ -330,7 +330,7 @@ Cargo watches all four build inputs. When Git supplies the inputs, Cargo also wa
 - **In-memory engine & pure domain tests:** `ritornel-domain` runs pure unit and property tests with no I/O; `ritornel-engine` opens `ServerStore` and `LibraryStore` in SQLite's shared `memdb` VFS with injected `Clock` and `Entropy`.
 - **In-process contract & process tests:** `apps/server/tests/` exercises the real HTTP/WebSocket listener in-process and spawns the real `ritornel-server` binary to test lock contention, crash/kill recovery, and owned shutdown.
 - **Tests that do not depend on timing:** a test waits on an event or a condition, with a deadline only as a backstop; the rules are in `AGENTS.md`, and `scripts/check-test-sleeps.py` (`mise run sleeps`) fails a sleep in test code that has no `// sleep:` comment saying why no event will do. Scratch folders come from `tempfile`, and nextest's `ci` profile ends a test still running after five minutes, so a stuck test fails with its output.
-- **Schema & contract snapshots:** `mise run schema` and `mise run contract` regenerate `schema/{library,server}.sql` and `contract/contract.ts`; tests in `mise run test` fail if either snapshot drifts. Saved database dumps under `crates/ritornel-engine/saved/` test forward migrations.
+- **Schema & contract snapshots:** `mise run schema` and `mise run contract` regenerate `schema/{library,server}.sql` and `contract/contract.{ts,json}`; tests in `mise run test` fail if either snapshot drifts. Saved database dumps under `crates/ritornel-engine/saved/` test forward migrations.
 
 The GitHub Actions workflows that run these checks are described in the comments of `.github/workflows/` and summarised in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 

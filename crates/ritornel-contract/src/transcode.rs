@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Which ReplayGain tag a track plays at. See "Audio pipeline" in
 /// docs/internals/playback.md.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReplayGain {
     /// None: the samples as they are.
@@ -19,7 +19,7 @@ pub enum ReplayGain {
 
 /// Sample processing applied before encoding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Dsp {
     /// Gain tag applied to the samples.
@@ -33,7 +33,7 @@ pub struct Dsp {
 
 /// Opus rate control mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Vbr {
     Variable,
@@ -43,7 +43,7 @@ pub enum Vbr {
 
 /// LAME quality preset or constant bitrate in kbps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Mp3 {
     V0,
@@ -53,7 +53,7 @@ pub enum Mp3 {
 
 /// Output codec and its encoder options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "codec", rename_all = "snake_case")]
 pub enum Target {
     Mp3 {
@@ -75,7 +75,7 @@ pub enum Target {
 
 /// An effective profile as reported by the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct Profile {
     /// Output codec and encoder options.
     pub target: Target,
@@ -86,7 +86,7 @@ pub struct Profile {
 
 /// An external encoder detected at server startup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct EncoderCapability {
     /// Encoder program name.
     pub family: String,
@@ -98,7 +98,7 @@ pub struct EncoderCapability {
 
 /// Effective encoder settings and the local cache index at the time of the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeStatus {
     /// Available external encoders. A master sent as it is needs no program.
@@ -117,7 +117,7 @@ pub struct TranscodeStatus {
 
 /// Encode a batch into the hub's cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeParams {
     /// Client-generated command ID, reused on retry.
@@ -130,7 +130,7 @@ pub struct TranscodeParams {
 
 /// Evict all currently unpinned entries on the hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodePruneParams {
     /// Client-generated command ID, reused on retry.
@@ -139,7 +139,7 @@ pub struct TranscodePruneParams {
 
 /// Receipt and durable job for an encode or prune request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobStarted {
     /// Receipt for the submitted command.
@@ -151,7 +151,7 @@ pub struct JobStarted {
 
 /// What came of one appearance of a batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeItem {
     /// Appearance requested by the caller.
@@ -164,7 +164,7 @@ pub struct TranscodeItem {
 /// What came of encoding one appearance. One that could not be encoded says
 /// nothing of the others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TranscodeOutcome {
     /// An encode is in the cache. The job keeps the key after eviction, so a later download can return 404.
@@ -195,7 +195,7 @@ pub enum TranscodeOutcome {
 
 /// Why no copy of an appearance can be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TranscodeBlocked {
     /// The library has no such track, or no copy of it on this server.

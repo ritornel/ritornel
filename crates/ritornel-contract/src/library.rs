@@ -12,7 +12,7 @@ use crate::{Id, Receipt};
 
 /// What kind of place a source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     /// A folder of master files: the whole of one named root.
@@ -21,7 +21,7 @@ pub enum SourceKind {
 
 /// One place the library's items come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
     /// The source's ID.
@@ -39,7 +39,7 @@ pub struct Source {
 
 /// The result of `sources.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SourcesList {
     /// Every folder source, in the order they were added.
@@ -48,7 +48,7 @@ pub struct SourcesList {
 
 /// The params of `sources.add`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SourcesAddParams {
     /// The command's ID, made by the client.
@@ -63,7 +63,7 @@ pub struct SourcesAddParams {
 /// The result of `sources.add`: the receipt, and the source that now
 /// exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SourceAdded {
     /// The receipt.
@@ -75,7 +75,7 @@ pub struct SourceAdded {
 
 /// The params of `scan.start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStartParams {
     /// The command's ID, made by the client.
@@ -88,7 +88,7 @@ pub struct ScanStartParams {
 /// and the job. Starting a scan of a source that is being scanned returns
 /// the job that is running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStarted {
     /// The receipt.
@@ -100,7 +100,7 @@ pub struct ScanStarted {
 
 /// The params of `artists.importPictures`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPicturesParams {
     /// The command's ID, made by the client.
@@ -116,7 +116,7 @@ pub struct ImportPicturesParams {
 /// The result of `artists.importPictures`: the receipt, and what the
 /// import found among the artists with a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PicturesImported {
     /// The receipt.
@@ -143,7 +143,7 @@ pub struct PicturesImported {
 
 /// One picture folder the library takes artists' portraits from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PictureFolder {
     /// Its name, as a root's.
@@ -160,7 +160,7 @@ pub struct PictureFolder {
 /// The result of `artists.pictureFolders`: the picture folders, and the
 /// last import of one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PictureFolders {
     /// Every picture folder, in the order they were first imported.
@@ -179,7 +179,7 @@ pub struct PictureFolders {
 
 /// Where a job is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     /// Waiting to start.
@@ -217,7 +217,7 @@ impl JobState {
 
 /// What a job works on, and so what its events invalidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JobTarget {
     /// The server whose cache the job changes.
@@ -245,7 +245,7 @@ pub enum JobTarget {
 /// One job: a durable resource, readable after clients disconnect and
 /// after it ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     /// The job's ID.
@@ -301,7 +301,7 @@ pub struct Job {
 
 /// What a scan found and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScanSummary {
     /// Audio files found under the root.
@@ -337,7 +337,7 @@ pub struct ScanSummary {
 
 /// The result of `jobs.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobsList {
     /// The newest jobs, newest first.
@@ -346,7 +346,7 @@ pub struct JobsList {
 
 /// The params of `jobs.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobGetParams {
     /// The job.
@@ -355,7 +355,7 @@ pub struct JobGetParams {
 
 /// One item of a job that failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobItem {
     /// What the item was. For a scan, a path relative to the root.
@@ -366,7 +366,7 @@ pub struct JobItem {
 
 /// The result of `jobs.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobDetail {
     /// What came of each appearance of an encode batch, in request order. Job history pins no file.
@@ -380,7 +380,7 @@ pub struct JobDetail {
 
 /// The params of `jobs.cancel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobCancelParams {
     /// The command's ID, made by the client.
@@ -392,7 +392,7 @@ pub struct JobCancelParams {
 /// The result of `jobs.cancel`: the receipt, and the job as it then is.
 /// Cancel is a request: a running job stops after the step in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobCancelled {
     /// The receipt.
@@ -404,7 +404,7 @@ pub struct JobCancelled {
 
 /// One named count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Count {
     /// What was counted.
@@ -416,7 +416,7 @@ pub struct Count {
 /// The result of `library.stats`: what the library holds, and what the
 /// scans made of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryStats {
     /// The library revision the counts were read at.

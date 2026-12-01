@@ -35,8 +35,8 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     ART_SIZES, CONTRACT_VERSION, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams, Id,
     LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT,
-    Permission, PublicDescriptor, Receipt, ReceiptStatus, Request, Response, RpcError, ServerInfo,
-    ServerRole, ServersEvent, Versions, capability, descriptor_proof, hex,
+    OnSatellite, Permission, PublicDescriptor, Receipt, ReceiptStatus, Request, Response, RpcError,
+    ServerInfo, ServerRole, ServersEvent, Versions, capability, descriptor_proof, hex,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION, ServerIdentity,
@@ -1247,7 +1247,7 @@ impl Core {
         // A satellite's link carries only what a satellite sends, whatever
         // its permissions. Checked before anything it asks is acted on, or
         // keeps this hub awake.
-        if session.peer().is_some() && !link::from_a_link(row.name, params.as_ref()) {
+        if session.peer().is_some() && !link::from_a_link(row, params.as_ref()) {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 format!("{} is not a call a satellite's link carries", row.name),
@@ -1314,14 +1314,16 @@ impl Core {
             }
         }
         if let Some(uplink) = self.uplink() {
-            match link::on_a_satellite(row.name) {
-                link::Route::Here => {}
-                link::Route::Hub => {
+            match row.on_satellite {
+                OnSatellite::Local => {}
+                OnSatellite::Forward => {
                     return self.forward_session(&uplink, session, method, params);
                 }
-                link::Route::Refused(why) => {
-                    return Err(RpcError::new(ErrorCode::Unsupported, why)
-                        .with_detail("reason", "on_the_hub"));
+                OnSatellite::Refused(what) => {
+                    return Err(
+                        RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
+                            .with_detail("reason", "on_the_hub"),
+                    );
                 }
             }
         }

@@ -133,6 +133,27 @@ impl ts_rs::TS for Id {
     }
 }
 
+/// In JSON Schema an ID is one definition, a string, that every field
+/// holding one refers to.
+#[cfg(test)]
+impl schemars::JsonSchema for Id {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Id".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        concat!(module_path!(), "::Id").into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. \
+                            A client treats it as opaque and only compares it.",
+            "type": "string",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

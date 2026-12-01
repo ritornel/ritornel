@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// A move of one current queue entry between two places from `players.list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackMoveParams {
     /// Retry this move using the same key.
@@ -20,7 +20,7 @@ pub struct PlaybackMoveParams {
 
 /// An entry in queue order. Shuffle positions preserve the separate play order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffEntry {
     /// Stable ID of the current entry.
@@ -35,7 +35,7 @@ pub struct HandoffEntry {
 
 /// The source at the instant it paused. The listen key follows the music.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffSnapshot {
     /// All entries in ordinary queue order.
@@ -60,7 +60,7 @@ pub struct HandoffSnapshot {
 
 /// A request on the player's authenticated connection to its hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "step", rename_all = "camelCase", deny_unknown_fields)]
 pub enum LinkHandoffParams {
     Take {
@@ -79,7 +79,7 @@ pub enum LinkHandoffParams {
 
 /// The durable outcome of a step, or a load whose receipt is still absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "step", rename_all = "camelCase")]
 pub enum HandoffResult {
     /// The source is paused and still owns the queue.

@@ -13,7 +13,7 @@ pub const MAX_INSPECT_ROWS: u32 = 200;
 
 /// Which SQLite database an inspection call addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InspectDb {
     /// The portable library database (`library.db`).
@@ -34,7 +34,7 @@ impl InspectDb {
 
 /// Whether a schema object is a regular table or a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TableObjectKind {
     /// A regular SQLite table.
@@ -45,7 +45,7 @@ pub enum TableObjectKind {
 
 /// The durability and architectural role of a database table or view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TableLayer {
     /// Immutable or raw facts captured from files, sidecars, lookups, or history sources.
@@ -60,7 +60,7 @@ pub enum TableLayer {
 
 /// Row sort order for `inspect.table`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InspectOrder {
     /// Ascending by primary key / rowid.
@@ -72,7 +72,7 @@ pub enum InspectOrder {
 
 /// One applied migration recorded in `schema_migration`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationSummary {
     /// The migration's monotonic version number.
@@ -87,7 +87,7 @@ pub struct MigrationSummary {
 
 /// One column in a SQLite table or view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnSchema {
     /// The column's name.
@@ -114,7 +114,7 @@ pub struct ColumnSchema {
 
 /// One index on a SQLite table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct IndexSchema {
     /// The index's name.
@@ -129,7 +129,7 @@ pub struct IndexSchema {
 
 /// Schema and row summary for one table or view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TableSchema {
     /// The table or view's name.
@@ -154,7 +154,7 @@ pub struct TableSchema {
 
 /// Storage, migration, and schema summary for one SQLite database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DbSummary {
     /// Which database this describes.
@@ -183,7 +183,7 @@ pub struct DbSummary {
 
 /// Operational queue depths across `server.db` and (on a hub) `library.db`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueDepths {
     /// Rows waiting in `server.db`'s `outbox`.
@@ -204,7 +204,7 @@ pub struct QueueDepths {
 
 /// The result of `inspect.db`: schema, sizes, migrations, and queue depths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DbInspection {
     /// This server's `server.db` summary.
@@ -223,7 +223,7 @@ pub struct DbInspection {
 
 /// The params of `inspect.table`: paged read of one allowlisted table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectTableParams {
     /// Which database holds the table.
@@ -253,7 +253,7 @@ pub struct InspectTableParams {
 
 /// The result of `inspect.table`: one page of redacted rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TablePage {
     /// Database queried.
@@ -279,7 +279,7 @@ pub struct TablePage {
 
 /// Which entity kind `inspect.entity` resolves provenance for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InspectEntityKind {
     /// A canonical or redirected recording (`recording.public_id`).
@@ -296,7 +296,7 @@ pub enum InspectEntityKind {
 
 /// The params of `inspect.entity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectEntityParams {
     /// The kind of entity `id` names.
@@ -307,7 +307,7 @@ pub struct InspectEntityParams {
 
 /// One immutable snapshot in `source_item_revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedSourceRevision {
     /// Monotonic revision number within the source item.
@@ -324,7 +324,7 @@ pub struct InspectedSourceRevision {
 
 /// Hashed audio stream properties from `audio_asset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedAudioAsset {
     /// Public UUID of the audio asset.
@@ -359,7 +359,7 @@ pub struct InspectedAudioAsset {
 
 /// One extracted identifier claim from `identifier_claim`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIdentifierClaim {
     /// Claim scope (`recording`, `release`, `artist`, ...).
@@ -374,7 +374,7 @@ pub struct InspectedIdentifierClaim {
 
 /// One extracted metadata claim from `metadata_claim`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedMetadataClaim {
     /// Claim scope (`recording`, `release`, `artist`, ...).
@@ -389,7 +389,7 @@ pub struct InspectedMetadataClaim {
 
 /// One insert-only binding row from `assignment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedAssignment {
     /// Internal assignment row ID.
@@ -414,7 +414,7 @@ pub struct InspectedAssignment {
 
 /// One immutable audit row from `identity_decision`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIdentityDecision {
     /// Internal decision row ID.
@@ -453,7 +453,7 @@ pub struct InspectedIdentityDecision {
 
 /// One exclusion preventing a source item from binding to a recording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIdentityExclusion {
     /// Internal exclusion row ID.
@@ -477,7 +477,7 @@ pub struct InspectedIdentityExclusion {
 
 /// Full provenance chain for one `source_item`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedSourceItem {
     /// Public UUID of the source item.
@@ -545,7 +545,7 @@ pub struct InspectedSourceItem {
 
 /// The result of `inspect.entity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EntityProvenance {
     /// Requested entity kind.
@@ -573,7 +573,7 @@ pub struct EntityProvenance {
 
 /// The params of `inspect.play`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectPlayParams {
     /// Public ID of the `play_event` to inspect.
@@ -582,7 +582,7 @@ pub struct InspectPlayParams {
 
 /// One raw `history_observation` attached to a derived `play_event`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedObservation {
     /// Internal observation row ID.
@@ -635,7 +635,7 @@ pub struct InspectedObservation {
 
 /// One outbound delivery row from `history_delivery`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedDelivery {
     /// Internal delivery row ID.
@@ -684,7 +684,7 @@ pub struct InspectedDelivery {
 
 /// One `observation_correction` targeting an observation of a play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedPlayCorrection {
     /// Correction's `history_observation.id`.
@@ -713,7 +713,7 @@ pub struct InspectedPlayCorrection {
 
 /// The result of `inspect.play`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayProvenance {
     /// Public ID of the derived `play_event`.
@@ -790,7 +790,7 @@ pub struct PlayProvenance {
 
 /// The params of `inspect.conflicts`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectConflictsParams {
     /// Offset into each list (defaults to 0).
@@ -804,7 +804,7 @@ pub struct InspectConflictsParams {
 
 /// One row from `history_ingest_conflict`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIngestConflict {
     /// Internal conflict row ID.
@@ -827,7 +827,7 @@ pub struct InspectedIngestConflict {
 
 /// One waiting row from `server.db`'s `outbox`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectedOutboxItem {
     /// Internal outbox row ID.
@@ -850,7 +850,7 @@ pub struct InspectedOutboxItem {
 
 /// The result of `inspect.conflicts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictsReport {
     /// Total rows in `history_ingest_conflict`.
@@ -869,7 +869,7 @@ pub struct ConflictsReport {
 
 /// The params of `library.revisions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryRevisionsParams {
     /// Offset from the newest revision (defaults to 0).
@@ -883,7 +883,7 @@ pub struct LibraryRevisionsParams {
 
 /// One row from `library_revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryRevisionEntry {
     /// Monotonic library revision number.
@@ -908,7 +908,7 @@ pub struct LibraryRevisionEntry {
 
 /// The result of `library.revisions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryRevisionsPage {
     /// Current `library_meta.rev`.
@@ -921,7 +921,7 @@ pub struct LibraryRevisionsPage {
 
 /// The params of `inspect.runtime`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InspectRuntimeParams {
     /// Target satellite server ID when asking a hub to inspect a linked
@@ -933,7 +933,7 @@ pub struct InspectRuntimeParams {
 
 /// Outbox row counts by delivery readiness.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OutboxDepths {
     /// Non-quarantined outbox rows awaiting delivery (both ready and backed off).
@@ -947,7 +947,7 @@ pub struct OutboxDepths {
 /// A since-boot diagnostic counter with the Unix millisecond timestamp when it
 /// was last incremented.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeCounter {
     /// Cumulative count since this server process started.
@@ -963,7 +963,7 @@ pub struct RuntimeCounter {
 /// `inspect.runtime`. Only inspects the server's own data directory paths,
 /// never music roots.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct StorageStatus {
     /// Bytes available to this server on the data directory's filesystem.
@@ -995,7 +995,7 @@ pub struct StorageStatus {
 
 /// Live audio output specification and ring fill when an output is open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveOutputRuntime {
     /// Output name (`default`, `null`, or the hardware device name).
@@ -1014,7 +1014,7 @@ pub struct ActiveOutputRuntime {
 
 /// Audio pipeline since-boot diagnostic counters and active output state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AudioRuntime {
     /// Ring buffer underrun callbacks since boot.
@@ -1042,7 +1042,7 @@ pub struct AudioRuntime {
 
 /// One completed master audio pull's size and transfer duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MasterPullSample {
     /// Bytes transferred from the hub.
@@ -1053,7 +1053,7 @@ pub struct MasterPullSample {
 
 /// Satellite uplink and master-pull telemetry (`inspect.runtime`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRuntime {
     /// Most recently completed master pull from the hub, if any.
@@ -1087,7 +1087,7 @@ pub struct LinkRuntime {
 /// On-demand runtime, storage, audio pipeline, link, and outbox telemetry
 /// (`inspect.runtime`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
     /// Server ID of the server that produced this snapshot.

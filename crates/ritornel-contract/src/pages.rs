@@ -25,7 +25,7 @@ use crate::{AlbumRef, AlbumTile, ArtistRow, Id, Quality, Shelf, SongRow};
 /// light one alike. `null` where it is given is a picture that is close to
 /// grey all over, or one that could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtColor {
     /// The hue, in degrees from 0 to 359.
@@ -36,7 +36,7 @@ pub struct ArtColor {
 
 /// The params of `artist.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistGetParams {
     /// The artist.
@@ -46,7 +46,7 @@ pub struct ArtistGetParams {
 /// The result of `artist.get`: one artist, as the Artists list has them,
 /// and the colour of their picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistPage {
     /// The artist's row. Their `artId` is what their page is drawn from.
@@ -61,7 +61,7 @@ pub struct ArtistPage {
 
 /// The params of `album.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumGetParams {
     /// The album: a release group, which gives the release the group is
@@ -73,7 +73,7 @@ pub struct AlbumGetParams {
 /// What kind of record a release group is, as a release-type tag writes it
 /// (MusicBrainz's primary type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecordType {
     /// An album.
@@ -90,7 +90,7 @@ pub enum RecordType {
 
 /// One version of a record: a release of its group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumVersion {
     /// The release, for `album.get`.
@@ -111,7 +111,7 @@ pub struct AlbumVersion {
 /// The result of `album.get`: one release, with what an album's page
 /// shows of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumPage {
     /// What an Albums tile says of it. Its `ref` is what was asked for: a

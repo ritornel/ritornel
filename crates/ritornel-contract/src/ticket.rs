@@ -30,7 +30,7 @@ pub const TICKET_PARAM: &str = "ticket";
 /// The body of [`route::TICKET`](crate::route::TICKET): a ticket that opens
 /// one socket.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SocketTicket {
     /// The ticket: what goes in the query string of the socket's URL. It

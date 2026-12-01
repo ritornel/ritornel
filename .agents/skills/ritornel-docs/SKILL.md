@@ -18,7 +18,7 @@ Every kind of documentation in this repository has one clear home. Do not mix sh
 | `ARCHITECTURE.md` | Contributors and agents | Bird's-eye workspace map, crate boundaries, one-way dependency rules, core invariants, and shared vocabulary. |
 | `docs/internals/<area>.md` | Contributors and agents | How a shipped subsystem works today, why its key choices were made, and any deliberate architectural hooks kept in code. |
 | `rustdoc` (`//!`, `///`) | Contributors and crate users | Local invariants for a crate, module, type, enum, or trait. Checked with `mise run docs`. |
-| `schema/*.sql`, `contract/contract.ts` | Contributors and client authors | Generated reference snapshots, never edited by hand (`mise run schema`, `mise run contract`). |
+| `schema/*.sql`, `contract/contract.ts`, `contract/contract.json` | Contributors and client authors | Generated reference snapshots, never edited by hand (`mise run schema`, `mise run contract`). |
 | `docs/guide/` *(future)* | Listeners and self-hosters | User-facing documentation organized by Diátaxis (tutorials, how-to guides, concepts, reference). |
 | GitHub Issues | Maintainer and contributors | Bugs, platform gaps, flaky tests, and grounded upcoming features (epics with sub-issues). |
 

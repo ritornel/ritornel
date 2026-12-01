@@ -107,8 +107,8 @@ run = "cargo test --locked --package ritornel-engine schema_snapshot"
 env = { RITORNEL_BLESS = "1" }
 
 [tasks.contract]
-description = "Write contract/contract.ts again from the Rust contract"
-run = "cargo test --locked --package ritornel-contract typescript"
+description = "Write contract/contract.ts and contract/contract.json again from the Rust contract"
+run = "cargo test --locked --package ritornel-contract -- typescript json_schema"
 env = { RITORNEL_BLESS = "1" }
 
 # The desktop app, in GPUI, is a Cargo workspace of its own in apps/desktop,

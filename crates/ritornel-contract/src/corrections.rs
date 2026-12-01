@@ -10,7 +10,7 @@ use crate::{Id, Receipt};
 
 /// The params of `corrections.discs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DiscsParams {
     /// One folder, by its path under its root, with `/` between its parts.
@@ -23,7 +23,7 @@ pub struct DiscsParams {
 
 /// How a disc's layout was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutMethod {
     /// A drive's table of sectors in a rip log.
@@ -43,7 +43,7 @@ pub enum LayoutMethod {
 
 /// One file at one position of a disc.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DiscFile {
     /// The track's position on the disc, from 1, or 0 for a file that holds
@@ -55,7 +55,7 @@ pub struct DiscFile {
 
 /// One layout of one folder's files: one CD, as its sidecars give it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Disc {
     /// The root the folder is in, by its name.
@@ -84,7 +84,7 @@ pub struct Disc {
 
 /// The result of `corrections.discs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DiscList {
     /// The library revision it read.
@@ -100,7 +100,7 @@ pub struct DiscList {
 /// The params of `corrections.lookup`. It names one album: a release, or a
 /// folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LookupParams {
     /// The command's ID, made by the client.
@@ -125,7 +125,7 @@ pub struct LookupParams {
 
 /// What became of one disc a lookup was about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LookupOutcome {
     /// It was asked about, and the reply names releases.
@@ -140,7 +140,7 @@ pub enum LookupOutcome {
 
 /// One album a reply names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogueAlbum {
     /// Its MusicBrainz release group ID.
@@ -159,7 +159,7 @@ pub struct CatalogueAlbum {
 
 /// One disc a lookup was about, and what its current reply says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DiscLookup {
     /// The disc ID asked about.
@@ -176,7 +176,7 @@ pub struct DiscLookup {
 
 /// The result of `corrections.lookup`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LookupDone {
     /// The receipt.
@@ -189,7 +189,7 @@ pub struct LookupDone {
 /// What a yes to a candidate would change, worked out cheaply. A preview
 /// says exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalChange {
     /// Only an ID.
@@ -202,7 +202,7 @@ pub enum ProposalChange {
 
 /// The result of `corrections.summary`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CorrectionsSummary {
     /// The library revision it read.
@@ -223,7 +223,7 @@ pub struct CorrectionsSummary {
 
 /// An album a proposal's disc may be on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalCandidate {
     /// Its MusicBrainz release group ID: the album.
@@ -266,7 +266,7 @@ pub struct ProposalCandidate {
 
 /// One tag value a yes would put on one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FileValue {
     /// The file's ID.
@@ -294,7 +294,7 @@ pub struct FileValue {
 
 /// What a proposal rests on: one disc, by its layout and the reply about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalEvidence {
     /// The disc ID.
@@ -310,7 +310,7 @@ pub struct ProposalEvidence {
 /// One proposal: that a disc of the library is one album, or that discs
 /// of one album are one release of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
     /// Its ID. Worked out again, the same proposal keeps it.
@@ -339,7 +339,7 @@ pub struct Proposal {
 /// The result of `corrections.list`: every open proposal, by group, then
 /// root and folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalList {
     /// The library revision it read.
@@ -350,7 +350,7 @@ pub struct ProposalList {
 
 /// The params of `corrections.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalGetParams {
     /// The proposal.
@@ -359,7 +359,7 @@ pub struct ProposalGetParams {
 
 /// The result of `corrections.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalGot {
     /// The library revision it read.
@@ -370,7 +370,7 @@ pub struct ProposalGot {
 
 /// One proposal with the candidate to preview it with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Choice {
     /// The proposal.
@@ -388,7 +388,7 @@ pub struct Choice {
 
 /// The params of `corrections.preview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewParams {
     /// The proposals, each once with its candidate, previewed together as
@@ -405,7 +405,7 @@ pub struct PreviewParams {
 
 /// One album as a preview shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumShape {
     /// The title its tile shows.
@@ -436,7 +436,7 @@ pub struct AlbumShape {
 /// with everything else on them, and the albums they would be on. Nothing
 /// is written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewShown {
     /// The library revision it read.
@@ -460,7 +460,7 @@ pub struct PreviewShown {
 
 /// A yes to one proposal's candidate, naming the proposal as it was shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Confirmation {
     /// The proposal.
@@ -478,7 +478,7 @@ pub struct Confirmation {
 
 /// The params of `corrections.confirm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmParams {
     /// The command's ID, made by the client.
@@ -489,7 +489,7 @@ pub struct ConfirmParams {
 
 /// One answer a command wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerWritten {
     /// The answer's ID.
@@ -507,7 +507,7 @@ pub struct AnswerWritten {
 /// The result of `corrections.confirm`, `corrections.undo`,
 /// `corrections.decline` and `corrections.keepApart`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Answered {
     /// The receipt. Every answer is at its revision.
@@ -521,7 +521,7 @@ pub struct Answered {
 
 /// The params of `corrections.decline`: no to a proposal, as it was shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeclineParams {
     /// The command's ID, made by the client.
@@ -548,7 +548,7 @@ pub struct DeclineParams {
 
 /// The params of `corrections.keepApart`: two albums never to be one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct KeepApartParams {
     /// The command's ID, made by the client.
@@ -560,7 +560,7 @@ pub struct KeepApartParams {
 
 /// The params of `corrections.undo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct UndoParams {
     /// The command's ID, made by the client.
@@ -571,7 +571,7 @@ pub struct UndoParams {
 
 /// What an answer said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerVerb {
     /// Yes to a proposal's candidate.
@@ -588,7 +588,7 @@ pub enum AnswerVerb {
 
 /// One answer in the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Answer {
     /// Its ID.
@@ -633,7 +633,7 @@ pub struct Answer {
 
 /// The params of `corrections.answers`: one page of the ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswersParams {
     /// The answers older than this one; from the newest when left out.
@@ -649,7 +649,7 @@ pub struct AnswersParams {
 /// The result of `corrections.answers`: one page of the ledger, newest
 /// first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerList {
     /// The library revision it read.
@@ -664,7 +664,7 @@ pub struct AnswerList {
 
 /// The params of `corrections.answer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerParams {
     /// The answer.
@@ -674,7 +674,7 @@ pub struct AnswerParams {
 /// An album a yes was given among, as it was shown: all of it for the one
 /// said yes to, its ID and title for the others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredCandidate {
     /// Its release group ID.
@@ -708,7 +708,7 @@ pub struct AnsweredCandidate {
 /// A disc a yes rested on: its disc ID, and when the reply it was read
 /// from came.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredReply {
     /// The disc ID.
@@ -719,7 +719,7 @@ pub struct AnsweredReply {
 
 /// A layout of a disc a yes rested on, as it was then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredLayout {
     /// The disc ID it gives.
@@ -734,7 +734,7 @@ pub struct AnsweredLayout {
 
 /// What an answer rested on and said, kept by value when it was given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerEvidence {
     /// For a yes or a no to a candidate: the candidate, as it was shown.
@@ -757,7 +757,7 @@ pub struct AnswerEvidence {
 
 /// The result of `corrections.answer`: one answer, and what it rested on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerGot {
     /// The library revision it read.

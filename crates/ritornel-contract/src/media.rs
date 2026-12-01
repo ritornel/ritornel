@@ -34,7 +34,7 @@ pub const ART_SIZES: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024];
 /// The result of `media.token`: what a page puts in the query string of a
 /// media URL.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MediaToken {
     /// The token. It reads media and nothing else, and works until the

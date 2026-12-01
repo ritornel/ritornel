@@ -1,0 +1,424 @@
+//! The contract as JSON Schema: `contract/contract.json` at the repository
+//! root, which a client in any language can be typed by or checked against.
+//! A test here fails when that file and the Rust types disagree, as one
+//! does for `contract/contract.ts`. See "Schema definition and code
+//! generation" in docs/internals/contract.md.
+//!
+//! To write the file again after changing a wire type or the method table:
+//! `mise run contract`.
+//!
+//! schemars writes each type from its serde attributes, and is built only
+//! for this crate's tests. What a server reads and what it writes are not
+//! one schema: a field with a `default` may be left out of what it reads
+//! and is always in what it writes. So the file holds two sets of
+//! definitions, [`TO_SERVER`] and [`FROM_SERVER`], and a type that travels
+//! both ways is in both.
+
+use schemars::generate::{Contract, SchemaSettings};
+use schemars::transform::{Transform, transform_subschemas};
+use schemars::{Schema, SchemaGenerator};
+use serde_json::{Map, Value, json};
+
+use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
+use crate::typescript::{CAPABILITIES, ROUTES, committed_is};
+use crate::{
+    ART_SIZES, CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, LinkGranted, LinkRequest,
+    MAX_CLIENT_TEXT, MEDIA_TOKEN_PARAM, Permission, PublicDescriptor, Receipt, RpcError,
+    SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
+};
+
+/// The file, from the repository root.
+const FILE: &str = "contract/contract.json";
+
+/// The definitions of what a client sends a server: the params of a call
+/// and the body of a `POST`. Each is the type as serde reads it.
+const TO_SERVER: &str = "toServer";
+
+/// The definitions of what a server sends a client: the result of a call,
+/// an event, an error and the body of a response. Each is the type as
+/// serde writes it.
+const FROM_SERVER: &str = "fromServer";
+
+/// What the file says of itself.
+const DESCRIPTION: &str = "The Ritornel contract as JSON Schema: every call, event, error and \
+    route a client uses to talk to a server. Generated from the Rust types and the method table \
+    in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. \
+    Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and \
+    durations are milliseconds. Every integer fits in 53 bits, whatever its format says.";
+
+/// Writes each description as its paragraphs, each on one line. schemars
+/// takes one from a doc comment with the comment's line breaks, which say
+/// only where the Rust source wraps.
+#[derive(Debug, Clone)]
+struct Unwrapped;
+
+impl Transform for Unwrapped {
+    fn transform(&mut self, schema: &mut Schema) {
+        if let Some(Value::String(description)) = schema.get_mut("description") {
+            *description = unwrapped(description);
+        }
+        transform_subschemas(self, schema);
+    }
+}
+
+/// `text` with the lines of each paragraph joined by a space.
+fn unwrapped(text: &str) -> String {
+    let paragraphs: Vec<_> = text
+        .split("\n\n")
+        .map(|paragraph| {
+            let lines: Vec<_> = paragraph.lines().map(str::trim).collect();
+            lines.join(" ")
+        })
+        .collect();
+    paragraphs.join("\n\n")
+}
+
+/// The definitions of both directions, as they are gathered.
+struct Sides {
+    to_server: SchemaGenerator,
+    from_server: SchemaGenerator,
+}
+
+impl Sides {
+    fn new() -> Self {
+        let generator = |side: &str, contract| {
+            SchemaSettings::draft2020_12()
+                .with(|settings| {
+                    settings.definitions_path = format!("/$defs/{side}/$defs").into();
+                    settings.contract = contract;
+                    settings.transforms.push(Box::new(Unwrapped));
+                })
+                .into_generator()
+        };
+        Self {
+            to_server: generator(TO_SERVER, Contract::Deserialize),
+            from_server: generator(FROM_SERVER, Contract::Serialize),
+        }
+    }
+}
+
+/// Adds a method's params and result to the definitions, and answers with a
+/// reference to each.
+type Define = fn(&mut Sides) -> (Schema, Schema);
+
+/// The method table: each method's name, what its row says but its types,
+/// and how to define those.
+#[derive(Default)]
+struct Table(Vec<(&'static str, Value, Define)>);
+
+impl MethodVisitor for Table {
+    fn visit<M: Method>(&mut self) {
+        let kind = match M::KIND {
+            MethodKind::Session => "session",
+            MethodKind::Query => "query",
+            MethodKind::Command => "command",
+        };
+        let on_satellite = match M::ON_SATELLITE {
+            OnSatellite::Local => "local",
+            OnSatellite::Forward => "forward",
+            OnSatellite::Refused(_) => "refused",
+        };
+        let row = json!({
+            "kind": kind,
+            "needs": names(M::NEEDS),
+            "linkOnly": M::LINK_ONLY,
+            "onSatellite": on_satellite,
+        });
+        self.0.push((M::NAME, row, |sides| {
+            (
+                sides.to_server.subschema_for::<M::Params>(),
+                sides.from_server.subschema_for::<M::Result>(),
+            )
+        }));
+    }
+}
+
+/// Permissions as they are written on the wire.
+fn names(permissions: &[Permission]) -> Vec<&'static str> {
+    permissions
+        .iter()
+        .map(|permission| permission.as_str())
+        .collect()
+}
+
+/// Constants by the name each has in the file.
+fn constants(constants: &[(&str, &str)]) -> Value {
+    constants
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), json!(value)))
+        .collect::<Map<_, _>>()
+        .into()
+}
+
+/// `value` with the members of every object in the order of their names.
+/// serde_json keeps them so unless its `preserve_order` feature is on,
+/// which a crate built beside this one may turn on.
+fn in_name_order(value: Value) -> Value {
+    match value {
+        Value::Object(members) => {
+            let mut members: Vec<_> = members.into_iter().collect();
+            members.sort_by(|(a, _), (b, _)| a.cmp(b));
+            members
+                .into_iter()
+                .map(|(name, value)| (name, in_name_order(value)))
+                .collect::<Map<_, _>>()
+                .into()
+        }
+        Value::Array(values) => values.into_iter().map(in_name_order).collect(),
+        value => value,
+    }
+}
+
+/// `contract/contract.json`, whole, as a JSON value.
+///
+/// The same contract gives the same file on every machine and in every
+/// build: the members of every object, the methods and a type's fields
+/// among them, are in the order of their names, and nothing depends on the
+/// time or the place. `backwards` defines the methods' types in the table's
+/// order reversed, which a test uses to show that no name depends on the
+/// order.
+fn document(backwards: bool) -> Value {
+    let mut table = Table::default();
+    visit_methods(&mut table);
+    let mut sides = Sides::new();
+
+    if backwards {
+        table.0.reverse();
+    }
+    let methods: Map<String, Value> = table
+        .0
+        .into_iter()
+        .map(|(name, mut row, define)| {
+            let (params, result) = define(&mut sides);
+            row["params"] = params.into();
+            row["result"] = result.into();
+            (name.to_owned(), row)
+        })
+        .collect();
+
+    // What no method names: an event, an error, the body of a route, and
+    // the receipt, which each command's result holds as fields of its own.
+    let event = sides.from_server.subschema_for::<Event>();
+    let error = sides.from_server.subschema_for::<RpcError>();
+    sides.from_server.subschema_for::<Receipt>();
+    sides.from_server.subschema_for::<Topic>();
+    sides.from_server.subschema_for::<Permission>();
+    sides.from_server.subschema_for::<TokenRole>();
+    sides.from_server.subschema_for::<PublicDescriptor>();
+    sides.from_server.subschema_for::<route::Health>();
+    sides.from_server.subschema_for::<SocketTicket>();
+    sides.from_server.subschema_for::<LinkGranted>();
+    sides.to_server.subschema_for::<LinkRequest>();
+
+    let topics: Map<String, Value> = Topic::ALL
+        .iter()
+        .map(|topic| {
+            let row = json!({
+                "needsAny": names(topic.any_permission()),
+                "perPlayer": topic.is_per_player(),
+            });
+            (topic.as_str().to_owned(), row)
+        })
+        .collect();
+    let token_roles: Map<String, Value> = TokenRole::ALL
+        .iter()
+        .map(|role| (role.as_str().to_owned(), json!(names(role.permissions()))))
+        .collect();
+
+    in_name_order(json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": DESCRIPTION,
+        "contractVersion": CONTRACT_VERSION,
+        "routes": constants(ROUTES),
+        "ticketParam": TICKET_PARAM,
+        "mediaTokenParam": MEDIA_TOKEN_PARAM,
+        "capabilities": constants(CAPABILITIES),
+        "eventMethod": EVENT_METHOD,
+        "maxClientText": MAX_CLIENT_TEXT,
+        "artSizes": ART_SIZES,
+        "filterVersion": FILTER_VERSION,
+        "permissions": names(Permission::ALL),
+        "tokenRoles": token_roles,
+        "methods": methods,
+        "topics": topics,
+        "event": event,
+        "error": error,
+        "$defs": {
+            TO_SERVER: { "$defs": sides.to_server.take_definitions(true) },
+            FROM_SERVER: { "$defs": sides.from_server.take_definitions(true) },
+        },
+    }))
+}
+
+/// The file's text.
+fn generate() -> String {
+    let mut text = serde_json::to_string_pretty(&document(false)).unwrap();
+    text.push('\n');
+    text
+}
+
+#[test]
+fn the_committed_json_schema_is_what_the_contract_generates() {
+    committed_is(FILE, &generate());
+}
+
+/// schemars gives two types of one name a number each, in the order it
+/// meets them, so a method added to the table could rename the types of
+/// another. Every name here is one type's alone, and so stays.
+#[test]
+fn no_name_depends_on_the_order_the_types_are_met_in() {
+    let written = |backwards| serde_json::to_string(&document(backwards)).unwrap();
+    assert_eq!(written(false), written(true));
+    let document = document(false);
+    let settings: Vec<_> = definition(&document, FROM_SERVER, "")
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|name| name.starts_with("Setting"))
+        .collect();
+    assert!(settings.contains(&&"Setting_of_boolean".to_owned()));
+    assert!(settings.iter().all(|name| name.starts_with("Setting_of_")));
+}
+
+/// One direction's definition of `name`, or all of them for no name.
+fn definition<'a>(document: &'a Value, side: &str, name: &str) -> &'a Value {
+    let pointer = format!("/$defs/{side}/$defs/{name}");
+    document
+        .pointer(pointer.trim_end_matches('/'))
+        .unwrap_or_else(|| panic!("{side} has no definition of {name}"))
+}
+
+/// Whether a definition's field must be there, and the field's schema.
+fn field<'a>(definition: &'a Value, name: &str) -> (bool, &'a Value) {
+    let required = definition["required"]
+        .as_array()
+        .is_some_and(|required| required.iter().any(|field| field == name));
+    (required, &definition["properties"][name])
+}
+
+#[test]
+fn every_reference_names_a_definition() {
+    fn check(document: &Value, value: &Value, seen: &mut usize) {
+        match value {
+            Value::Object(members) => {
+                for (key, value) in members {
+                    match (key.as_str(), value) {
+                        ("$ref", Value::String(reference)) => {
+                            let pointer = reference.strip_prefix('#').unwrap();
+                            assert!(document.pointer(pointer).is_some(), "{reference}");
+                            *seen += 1;
+                        }
+                        _ => check(document, value, seen),
+                    }
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|value| check(document, value, seen)),
+            _ => {}
+        }
+    }
+    let document = document(false);
+    let mut seen = 0;
+    check(&document, &document, &mut seen);
+    // Two for each method, at least: the test is finding them.
+    assert!(seen >= 2 * crate::METHODS.len());
+}
+
+#[test]
+fn the_rows_follow_the_method_table_and_the_topics() {
+    let document = document(false);
+    let methods = document["methods"].as_object().unwrap();
+    let names: Vec<_> = methods.keys().map(String::as_str).collect();
+    let mut table: Vec<_> = crate::METHODS.iter().map(|method| method.name).collect();
+    table.sort_unstable();
+    assert_eq!(names, table);
+    assert_eq!(
+        methods["devices.addFolder"],
+        json!({
+            "kind": "command",
+            "needs": ["library:write", "folders:manage"],
+            "linkOnly": false,
+            "onSatellite": "refused",
+            "params": { "$ref": "#/$defs/toServer/$defs/AddSyncFolderParams" },
+            "result": { "$ref": "#/$defs/fromServer/$defs/SyncDeviceUpdated" },
+        })
+    );
+    assert_eq!(methods["list.open"]["onSatellite"], "forward");
+    assert_eq!(methods["link.tracks"]["onSatellite"], "local");
+    assert_eq!(methods["link.tracks"]["linkOnly"], true);
+    let topics: Vec<_> = document["topics"].as_object().unwrap().keys().collect();
+    let mut all: Vec<_> = Topic::ALL.iter().map(|topic| topic.as_str()).collect();
+    all.sort_unstable();
+    assert_eq!(topics, all);
+    assert_eq!(
+        document["topics"]["queue"],
+        json!({ "needsAny": ["playback:control"], "perPlayer": true })
+    );
+}
+
+/// What serde reads and what it writes, where the two differ or a type
+/// says more than its fields do.
+#[test]
+fn each_direction_is_the_type_as_serde_has_it_that_way() {
+    let document = document(false);
+    for side in [TO_SERVER, FROM_SERVER] {
+        assert_eq!(definition(&document, side, "Id")["type"], "string");
+    }
+
+    // A field with a default may be left out of what a server reads.
+    let sync = definition(&document, TO_SERVER, "SyncDeviceSyncParams");
+    let (required, begin_again) = field(sync, "beginAgain");
+    assert!(!required);
+    assert_eq!(begin_again["type"], "boolean");
+    assert_eq!(begin_again["default"], false);
+    assert!(field(sync, "planRevision").0);
+
+    // A field that is told from one left out when it is `null` is both.
+    let set = definition(&document, TO_SERVER, "SetSyncDeviceParams");
+    let (required, icon_key) = field(set, "iconKey");
+    assert!(!required);
+    assert_eq!(icon_key["type"], json!(["string", "null"]));
+
+    // A field a server leaves out when it is nothing is not required of
+    // what it writes, and one it always writes is.
+    let player = definition(&document, FROM_SERVER, "PlayerInfo");
+    let (required, fixed_volume) = field(player, "fixedVolume");
+    assert!(!required);
+    assert_eq!(fixed_volume["type"], "boolean");
+    assert!(!field(player, "title").0);
+    assert!(field(player, "name").0);
+
+    // An enum flattened into a struct is the struct's fields and one of
+    // the enum's variants.
+    let item = definition(&document, FROM_SERVER, "TranscodeItem");
+    assert!(field(item, "appearanceId").0);
+    let outcomes: Vec<_> = item["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| &variant["properties"]["outcome"]["const"])
+        .collect();
+    assert_eq!(outcomes, ["encoded", "passed_through", "blocked", "failed"]);
+}
+
+#[test]
+fn the_members_of_an_object_are_in_the_order_of_their_names() {
+    let ordered = in_name_order(json!({ "b": [{ "d": 1, "c": 2 }], "a": 3 }));
+    assert_eq!(
+        serde_json::to_string(&ordered).unwrap(),
+        r#"{"a":3,"b":[{"c":2,"d":1}]}"#
+    );
+}
+
+#[test]
+fn a_description_is_its_paragraphs_each_on_one_line() {
+    assert_eq!(
+        unwrapped("One\nline.\n\nAnd\n  another."),
+        "One line.\n\nAnd another."
+    );
+    let document = document(false);
+    let described =
+        definition(&document, FROM_SERVER, "RpcError")["properties"]["code"]["description"]
+            .as_str()
+            .unwrap();
+    assert!(!described.contains('\n'), "{described}");
+}
