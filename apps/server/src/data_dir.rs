@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ritornel_contract::local;
-use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
+use ritornel_engine::{OsEntropy, ScrobblingPlace, ServerStore, SystemClock};
 
 use crate::error::io_error;
 use crate::lock::DirLock;
@@ -54,13 +54,28 @@ pub(crate) fn resolve(flag: Option<&Path>, env: Env<'_>) -> Result<PathBuf, Erro
 #[derive(Debug, Clone)]
 pub(crate) struct DataDir {
     root: PathBuf,
+    /// Reads the identity of the machine it is on, if it has one.
+    machine_id: fn() -> Option<String>,
 }
 
 impl DataDir {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            machine_id: crate::platform::machine_id,
+        }
+    }
+
+    /// As though it were on the machine `machine_id` reads the identity of.
+    #[cfg(test)]
+    pub(crate) fn on_machine(self, machine_id: fn() -> Option<String>) -> Self {
+        Self { machine_id, ..self }
+    }
+
     /// The service manager needs the log directory before it can launch the
     /// server. Only the server holding the lock prepares the databases.
     pub(crate) fn prepare_logs(root: PathBuf) -> Result<Self, Error> {
-        let dir = Self { root };
+        let dir = Self::new(root);
         create_private_dir(&dir.logs())?;
         Ok(dir)
     }
@@ -72,7 +87,8 @@ impl DataDir {
 
     #[cfg(test)]
     pub(crate) fn prepare(root: PathBuf) -> Result<Self, Error> {
-        Ok(HeldDir::take(root)?.dir)
+        let dir = HeldDir::take(root)?.dir;
+        Ok(dir.on_machine(|| Some("a test's machine".to_owned())))
     }
 
     /// Makes sure there is a file for a new library that only the OS user
@@ -88,14 +104,18 @@ impl DataDir {
         &self.root
     }
 
+    /// This machine and this directory: what scrobbling turned on here is
+    /// bound to. `None` on a machine whose identity cannot be read.
+    pub(crate) fn place(&self) -> Option<ScrobblingPlace> {
+        let machine_id = (self.machine_id)()?;
+        Some(ScrobblingPlace::new(&machine_id, self.resolved()))
+    }
+
     /// The directory as the system resolves it now, links followed, as
-    /// text: what scrobbling turned on here is bound to, so that a copy of
-    /// the directory, or the directory moved, is told apart from it. See
-    /// "Copied and restored data directories" in docs/internals/history.md.
-    /// A path that is not UTF-8 is given by its bytes in hex, after
+    /// text. A path that is not UTF-8 is given by its bytes in hex, after
     /// `bytes:`, which no absolute path begins with, so no two paths are
-    /// one place.
-    pub(crate) fn place(&self) -> String {
+    /// one directory.
+    fn resolved(&self) -> String {
         let resolved = crate::backup::resolved(&self.root);
         // Asked before it is made plain, which on Windows reads it lossily.
         if resolved.to_str().is_some() {
@@ -232,7 +252,7 @@ impl HeldDir {
                 "data directory does not exist",
             )));
         }
-        let dir = DataDir { root };
+        let dir = DataDir::new(root);
         let lock = DirLock::acquire(dir.root(), &dir.lock_file()).map_err(|error| match error {
             Error::InUse {
                 dir: root,
@@ -246,6 +266,15 @@ impl HeldDir {
             other => other,
         })?;
         Ok(Self { dir, _lock: lock })
+    }
+
+    /// As [`DataDir::on_machine`].
+    #[cfg(test)]
+    pub(crate) fn on_machine(self, machine_id: fn() -> Option<String>) -> Self {
+        Self {
+            dir: self.dir.on_machine(machine_id),
+            ..self
+        }
     }
 
     pub(crate) fn dir(&self) -> &DataDir {

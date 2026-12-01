@@ -168,6 +168,9 @@ pub enum Error {
     /// A job of the same kind and key has not ended, and is not what is asked
     /// for. The command is kept for none.
     JobUnderWay,
+    /// Scrobbling was to be turned on on a machine whose identity, which it
+    /// is bound to, cannot be read.
+    NoMachineId,
 }
 
 impl fmt::Display for Error {
@@ -282,6 +285,9 @@ impl fmt::Display for Error {
                 f.write_str("a job like this one is being cancelled: ask again once it has ended")
             }
             Self::JobUnderWay => f.write_str("a job like this one has not ended"),
+            Self::NoMachineId => {
+                f.write_str("this machine's identity, which scrobbling is bound to, cannot be read")
+            }
         }
     }
 }
