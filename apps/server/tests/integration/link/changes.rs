@@ -363,6 +363,7 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
         delivered(&scratch).await;
         kept_masters(&scratch, &ids).await;
+        assert!(!cached(&scratch).is_empty());
         let port = hub.endpoint().port();
         drop(hub_client);
         hub.stop().await.unwrap();
