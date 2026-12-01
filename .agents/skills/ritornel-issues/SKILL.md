@@ -14,7 +14,7 @@ GitHub Issues and the [Ritornel Roadmap](https://github.com/orgs/ritornel/projec
 
 Every issue across the `ritornel` organization carries **one** native GitHub Issue Type (`--type` in `gh issue create`):
 
-- **`Epic`** — Multi-slice product capability tracked through linked sub-issues once shaped (an unshaped epic may sit in `Needs Design` with no sub-issues—do not invent premature sub-tasks).
+- **`Epic`** — Multi-slice product capability tracked through linked sub-issues once shaped (an unshaped epic may have no sub-issues yet—do not invent premature sub-tasks).
 - **`Feature`** — User-visible new capability, enhancement, or feature slice.
 - **`Bug`** — Defect or missing/broken behavior in shipped code (including accessibility defects and flaky tests).
 - **`Task`** — Work with no user-visible product change (CI, tooling, docs-only updates, research spikes, measurements).
@@ -55,10 +55,12 @@ Link concrete feature slices to their parent epic using GitHub's native sub-issu
 
 ## Project board tracking
 
-Add durable issues and epics to [Ritornel Roadmap](https://github.com/orgs/ritornel/projects/1) using two fields:
+Add durable issues and epics to [Ritornel Roadmap](https://github.com/orgs/ritornel/projects/1) with these fields:
 
-- **`Status`:** `Needs Design` (coarse / unshaped), `Needs Call` (waiting on a concrete decision), `Ready` (shaped and ready to pick up), `In Flight` (active branch/PR), or `Done`.
+- **`Status`** *(concrete issues only — `Feature`, `Bug`, `Task`)*: `Needs Design` (coarse / unshaped), `Needs Call` (waiting on a concrete decision), `Ready` (shaped and ready to pick up), `In Flight` (active branch/PR), or `Done`.
 - **`Horizon`:** `Now` (active priority), `Next` (queued), or `Later` (parked out of daily view).
+
+Leave `Status` blank on open `Epic` issues; they rely on `Horizon` and `Sub-issues progress`, and closing an epic sets `Done`.
 
 When work lands, update `docs/internals/<area>.md` in the same PR and ensure the closed issue's board status is `Done`.
 
