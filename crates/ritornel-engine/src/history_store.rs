@@ -1290,16 +1290,12 @@ fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
 /// Builds a SQL `WHERE` predicate and parameter list for a window target on
 /// one observation table, omitting unconstrained clauses so SQLite can use
 /// indexes on `(endpoint_id, ...)`, `source_item_id`, and timestamps.
-fn window_where(
-    window: Window,
-    source_item_column: &str,
-    time_column: &str,
-) -> (String, Vec<rusqlite::types::Value>) {
+fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     let mut clauses = vec!["o.endpoint_id = ?".to_owned()];
     let mut params = vec![Value::Integer(window.endpoint)];
     if let Some(item) = window.source_item {
-        clauses.push(format!("{source_item_column} = ?"));
+        clauses.push("o.source_item_id = ?".to_owned());
         params.push(Value::Integer(item));
     }
     if let Some(from) = window.from_ms {
@@ -1316,8 +1312,7 @@ fn window_where(
 /// The observations matched by a window target on one endpoint.
 fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i64>, Error> {
     let mut found = Vec::new();
-    let (import_where, import_params) =
-        window_where(window, "o.source_item_id", "i.played_at_utc_ms");
+    let (import_where, import_params) = window_where(window, "i.played_at_utc_ms");
     let mut imports = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_import i ON i.observation_id = o.id
@@ -1328,8 +1323,7 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     })? {
         found.push(id?);
     }
-    let (listen_where, listen_params) =
-        window_where(window, "o.source_item_id", "l.started_at_utc_ms");
+    let (listen_where, listen_params) = window_where(window, "l.started_at_utc_ms");
     let mut listens = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_listen l ON l.observation_id = o.id
@@ -1342,7 +1336,7 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     }
     // A line is at the instant its play is dated at, which is not what its
     // clock shows, and one that is not dated is at none.
-    let (line_where, line_params) = window_where(window, "o.source_item_id", "pe.event_at_utc_ms");
+    let (line_where, line_params) = window_where(window, "pe.event_at_utc_ms");
     let mut lines = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
          JOIN observation_device_log d ON d.observation_id = o.id

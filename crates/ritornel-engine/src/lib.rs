@@ -114,7 +114,7 @@ pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, SEND_WITHIN_MS, Settled,
 };
-pub use device_log::{DeviceLogIngested, DeviceLogRead, SendingTo};
+pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
 pub use evidence_store::{LAYOUTS_METHOD, SIDECARS_METHOD};

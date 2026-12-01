@@ -586,8 +586,8 @@ impl<'a> Run<'a> {
         self.go_on()?;
         self.step(SyncDeviceStepName::Plan);
         let planned = self.planned()?;
-        let plays_read = self.set_up(&read, &planned)?;
-        self.freeze(&read, &planned, plays_read)?;
+        self.set_up(&planned)?;
+        self.freeze(&read, &planned)?;
         let (root, epoch) = match planned.inputs.epoch {
             Some((epoch, root)) if !self.params.begin_again => (root, epoch),
             _ => {
@@ -626,7 +626,9 @@ impl<'a> Run<'a> {
     /// What is on the device now: every write stands on what its own session
     /// read.
     fn read(&self) -> Result<(Arc<ReadNow>, Open), Ended> {
-        let read = read::read(self.core, self.device, &|| self.go_on().is_err());
+        let read = read::read(self.core, self.device, Some(self.run), &|| {
+            self.go_on().is_err()
+        });
         if matches!(read, Err(read::ReadFailed::Stopped)) {
             self.go_on()?;
         }
@@ -651,9 +653,9 @@ impl<'a> Run<'a> {
     /// unmanaged files before anything on it changes. Pre-existing play logs
     /// are baselined when `begin_again` starts the first epoch immediately
     /// afterward.
-    fn set_up(&self, read: &ReadNow, planned: &plan::Planned) -> Result<u64, Ended> {
+    fn set_up(&self, planned: &plan::Planned) -> Result<(), Ended> {
         if planned.target.setup == SyncDeviceSetup::Ready {
-            return Ok(read.plays_read);
+            return Ok(());
         }
         self.library(|_, library| {
             library.sync_set_up(self.run)?;
@@ -663,7 +665,7 @@ impl<'a> Run<'a> {
         self.core
             .synced()
             .changed(self.device, &[SyncDeviceChange::Settings]);
-        Ok(read.plays_read)
+        Ok(())
     }
 
     /// The plan, if it is the one that was asked for and may be carried out.
@@ -751,12 +753,7 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn freeze(
-        &self,
-        read: &ReadNow,
-        planned: &plan::Planned,
-        plays_read: u64,
-    ) -> Result<(), Ended> {
+    fn freeze(&self, read: &ReadNow, planned: &plan::Planned) -> Result<(), Ended> {
         let retag = |action: &Action| {
             self.params.skip_retags
                 && action.kind == Kind::Replace
@@ -804,7 +801,6 @@ impl<'a> Run<'a> {
                     inventory_at_ms: read.inventory_at_ms,
                     library_revision: planned.inputs.revision,
                     probe: read.probe.clone(),
-                    plays_read,
                     actions,
                 },
             )

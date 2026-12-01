@@ -48,6 +48,15 @@ pub struct DeviceLogRead<'a> {
     pub host_zone: Option<&'a str>,
 }
 
+/// What the live inventory established before the hub reads the log.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceLogInventory {
+    /// Open sync_object rows whose file has changed on the player.
+    pub changed_objects: BTreeSet<i64>,
+    /// The sync run that read this log, when its preflight triggered the read.
+    pub run: Option<Id>,
+}
+
 /// What a read of a log brought in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeviceLogIngested {
@@ -293,6 +302,7 @@ struct Reading<'a> {
     /// may attribute against. `None` matches no lifetime.
     epoch_id: Option<i64>,
     music_root: &'a str,
+    changed_objects: &'a BTreeSet<i64>,
     listener: i64,
     log_clock: derive::LogClock,
     read_at_ms: i64,
@@ -416,10 +426,16 @@ impl Reading<'_> {
                 continue;
             }
             let held_before = before.contains(&line.text);
-            let resolved = self.resolve(line, held_before)?;
+            let mut resolved = self.resolve(line, held_before)?;
             if held_before && resolved.at_ms.is_some() {
                 copies += 1;
                 continue;
+            }
+            if resolved
+                .lifetime
+                .is_some_and(|file| self.changed_objects.contains(&file.object))
+            {
+                resolved = Resolved::default();
             }
             new.push(NewLine {
                 line,
@@ -480,6 +496,7 @@ fn continues(
 
 /// What a write of a read is given.
 struct ToIngest {
+    inventory: DeviceLogInventory,
     target: Id,
     log: String,
     raw: Vec<u8>,
@@ -507,6 +524,18 @@ impl ToIngest {
         if target.endpoint.is_some() || !self.whole.is_empty() {
             let endpoint = ensure_endpoint(write, &mut target)?;
             self.store_lines(write, &target, endpoint, &mut done)?;
+            if let Some(run) = self.inventory.run
+                && done.lines > 0
+            {
+                let updated = connection.execute(
+                    "UPDATE sync_run SET plays_read = plays_read + ?3, rev = ?4
+                     WHERE public_id = ?1 AND target_id = ?2 AND ended_at_ms IS NULL",
+                    (run.as_bytes(), target.row, sql_int(done.lines), write.rev()),
+                )?;
+                if updated != 1 {
+                    return Err(Error::Invalid("the log's sync run is not open"));
+                }
+            }
         }
         write.connection().execute(
             "UPDATE sync_target SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
@@ -664,6 +693,7 @@ impl ToIngest {
             connection,
             epoch_id,
             music_root: &target.music_root,
+            changed_objects: &self.inventory.changed_objects,
             listener: target.listener,
             log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
@@ -939,11 +969,13 @@ impl LibraryStore {
     /// reads: archives what is new of it, keeps each new line as an
     /// observation and derives its play, in one transaction. What was read
     /// before adds nothing. A device that is not set up, or whose plays are
-    /// not read, is refused, and nothing is written.
+    /// not read, is refused, and nothing is written. The inventory must be
+    /// from the same read as the log.
     pub fn ingest_device_log(
         &self,
         read: &DeviceLogRead<'_>,
         driver: &dyn DeviceDriver,
+        inventory: &DeviceLogInventory,
     ) -> Result<DeviceLogIngested, Error> {
         // Refused before anything is worked out, and again in the write.
         let target = read.target;
@@ -955,6 +987,7 @@ impl LibraryStore {
         }
         let whole = whole_lines(read.bytes);
         let to_ingest = ToIngest {
+            inventory: inventory.clone(),
             target: read.target,
             log: read.log.to_owned(),
             raw: read.bytes.to_vec(),
@@ -999,6 +1032,7 @@ impl LibraryStore {
     /// match or leak in as plays afterward.
     pub fn baseline_device_log(&self, read: &DeviceLogRead<'_>) -> Result<(), Error> {
         let to_ingest = ToIngest {
+            inventory: DeviceLogInventory::default(),
             target: read.target,
             log: read.log.to_owned(),
             raw: read.bytes.to_vec(),
