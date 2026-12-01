@@ -97,6 +97,7 @@ pub struct Server {
     /// The thread that watches the hub's folders.
     watcher: crate::watch::Watcher,
     /// The threads that tend the players and folders synced from here.
+    #[cfg(feature = "portable-sync")]
     synced: crate::devices::Tending,
     /// What follows a satellite's hub and tells its clients when the hub
     /// is away, or back.
@@ -239,6 +240,11 @@ impl Server {
             Some(boot_id) => boot_id,
             None => ritornel_engine::new_id(clock.now_ms(), &*entropy)?,
         };
+        #[cfg(not(feature = "portable-sync"))]
+        store.fail_jobs_left(
+            <ritornel_contract::methods::DevicesSync as ritornel_contract::methods::Method>::NAME,
+            "this server was built without portable sync",
+        )?;
         let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
         if requeued > 0 {
             info!(requeued, "jobs that an earlier run left are queued again");
@@ -400,6 +406,7 @@ impl Server {
         }
         // Before any job is claimed: a run of a device that an earlier run of
         // the server left open is closed first.
+        #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Tending::start(Arc::clone(&core), run.devices, boot_id)
             .map_err(Error::Runtime)?;
         let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
@@ -429,6 +436,7 @@ impl Server {
             playback,
             scrobbler,
             watcher,
+            #[cfg(feature = "portable-sync")]
             synced,
             hub,
             devices,
@@ -481,14 +489,22 @@ impl Server {
 
     /// Opens a session on the in-memory transport with a named role's
     /// permissions and returns its two ends: where a client sends frames,
-    /// as text, and where it receives them. It is for tests, which join
-    /// `ritornel-client` to it.
+    /// as text, and where it receives them. Pass both ends to
+    /// [`ritornel_client::Client::over_memory`] for typed RPCs and events.
+    /// Call this from within a Tokio runtime so it can spawn the session.
     pub fn connect_in_memory(&self, role: TokenRole) -> (Sender<String>, Receiver<String>) {
         memory::attach(
             &self.core,
             self.core
                 .as_owner(crate::session::SessionGrant::for_role(role)),
         )
+    }
+
+    /// Fetches a cover as JPEG bytes for the trusted app hosting this server.
+    /// Uses the same sizes, cache and renderer as the artwork route.
+    /// Poll this future on a Tokio runtime.
+    pub async fn cover(&self, art: Id, size: u32) -> Result<Vec<u8>, crate::NoCover> {
+        self.core.cover(art, size).await
     }
 
     /// Opens a session on the in-memory transport with an arbitrary set of
@@ -596,6 +612,7 @@ impl Server {
         // grace: a hub that does not answer holds neither the player, nor
         // a call, nor the outbox, past it. A listen not sent by then stays
         // staged for the next run.
+        #[cfg(feature = "portable-sync")]
         self.synced.signal();
         self.core.stop_hub_within(self.bounds.stop_grace);
         drop(self.hub);
@@ -656,8 +673,8 @@ impl Server {
             .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
         // A read or a sync of a device ends after the block it is writing,
         // and no job begins another.
-        let synced = self.synced;
-        tokio::task::spawn_blocking(move || synced.stop())
+        #[cfg(feature = "portable-sync")]
+        tokio::task::spawn_blocking(move || self.synced.stop())
             .await
             .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
         // The scrobbler ends after the batch it is sending.

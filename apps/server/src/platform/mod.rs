@@ -44,11 +44,11 @@ mod systemd;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_machine;
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(all(feature = "portable-sync", any(target_os = "linux", all(test, unix))))]
 mod linux_volumes;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "portable-sync"))]
 mod mac_volumes;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "portable-sync"))]
 mod plist;
 
 #[cfg(target_os = "macos")]
@@ -81,11 +81,12 @@ use other_unix as system;
 pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER};
 pub(crate) use system::{
     check_secret, check_secret_files, close_to_others, create_new_private_dir, create_owner_only,
-    create_private_dir, create_private_file, disk_of, disk_space, eject_volume, install_service,
-    is_hidden_removable, lock_shareable, no_hard_links, plain_path, rename_dir, rename_new_file,
-    run_service, service_status, stay_awake, sync_dir, take_lock, uninstall_service, volumes, wait,
-    watch_signals, watch_volumes,
+    create_private_dir, create_private_file, disk_space, install_service, lock_shareable,
+    no_hard_links, plain_path, rename_dir, rename_new_file, run_service, service_status,
+    stay_awake, sync_dir, take_lock, uninstall_service, wait, watch_signals,
 };
+#[cfg(feature = "portable-sync")]
+pub(crate) use system::{disk_of, eject_volume, is_hidden_removable, volumes, watch_volumes};
 
 /// The computer's name, as the person who set it up named it: what a server
 /// is called by default. `None` when it cannot be read.
@@ -167,9 +168,12 @@ mod other_unix {
         HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER,
     };
     pub(crate) use super::fallback::{
-        computer_name, disk_of, eject_volume, install_service, is_hidden_removable,
-        legacy_computer_name, machine_id, mdns_host, run_service, service_status, stay_awake,
-        uninstall_service, volumes, wait, watch_volumes,
+        computer_name, install_service, legacy_computer_name, machine_id, mdns_host, run_service,
+        service_status, stay_awake, uninstall_service, wait,
+    };
+    #[cfg(feature = "portable-sync")]
+    pub(crate) use super::fallback::{
+        disk_of, eject_volume, is_hidden_removable, volumes, watch_volumes,
     };
     pub(crate) use super::unix::*;
 }
@@ -246,19 +250,23 @@ mod fallback {
         ))
     }
 
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn is_hidden_removable(_: &std::path::Path) -> bool {
         false
     }
 
     /// No volume is looked for here.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
         Vec::new()
     }
 
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn disk_of(_: &ritornel_device::Volume) -> std::io::Result<String> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn eject_volume(_: &ritornel_device::Volume) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -266,6 +274,7 @@ mod fallback {
         ))
     }
 
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn watch_volumes(_: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
         None
     }

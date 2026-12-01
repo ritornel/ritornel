@@ -14,11 +14,14 @@ mod support;
 
 mod attribution;
 mod contract;
+#[cfg(feature = "portable-sync")]
 mod devices;
 mod external_players;
 mod launch;
 mod link;
 mod lists;
+#[cfg(not(feature = "portable-sync"))]
+mod no_devices;
 mod observability;
 mod pages;
 mod playback;

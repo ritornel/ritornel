@@ -14,6 +14,12 @@ By default the server tries `127.0.0.1:4747` and falls back to an OS-assigned lo
 
 `ritornelctl` only finds a running server; if none answers, it exits with an error rather than starting one that would die when the command finishes. `ritornelctl server stop` stops the server on a data directory as the system does at shutdown, and waits up to 15 seconds for it to let the lock go (`local::stop` in `ritornel-client`). It sends SIGTERM through `/bin/kill` on Unix, and a polite `taskkill /PID` from the system's own folder on Windows. So it reaches only a server on this machine, and the system lets only the server's own user, or an administrator, ask. It asks a server of any contract version alike, so an old server can be stopped before it is replaced. A server already gone, or one started in its place, as by an open desktop app, counts as stopped. A server still stopping when the wait ends is a failure, so a script does not go on to find it there. `ritornelctl stop` only stops playback.
 
+### Embedded clients
+
+An app that holds a `Server` passes the channels from `Server::connect_in_memory(role)` to `ritornel_client::Client::over_memory` and greets the server as usual. Opening the session and polling a cover request both require a Tokio runtime. RPCs and events use the same dispatcher, permissions and session bounds as WebSocket clients. For artwork, the trusted host calls `Server::cover(art_id, size)` directly. It gets JPEG bytes from the same cache, local render queue or satellite uplink as the HTTP route. The server still binds its configured listener at startup.
+
+The default `portable-sync` feature builds the portable-device workers and volume drivers. A satellite can forward device calls to its hub with this feature disabled. It advertises `devices` until the hub answers hello, then follows the capability in the hub’s descriptor. A hub built without it omits the devices capability. If its library already contains registered devices, adding a source needs a build that can check for overlapping folders. The default `extra-image-formats` feature adds BMP, GIF and WebP decoding to JPEG and PNG.
+
 ### Owned and detached launches
 
 - **Owned (`--owned`):** The parent holds the server's standard-input pipe open; when stdin closes, the server shuts down cleanly so a crashed parent does not leave an orphan holding the lock.

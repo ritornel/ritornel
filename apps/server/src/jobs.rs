@@ -110,6 +110,7 @@ pub struct Run {
     /// instant, another server's lock among them.
     pub keep_awake: bool,
     /// How this run reaches the players and folders the library is synced to.
+    #[cfg(feature = "portable-sync")]
     pub devices: crate::devices::DevicesRun,
 }
 
@@ -246,6 +247,7 @@ fn run(
     settings: ScanSettings,
     shutdown: &Arc<AtomicBool>,
 ) {
+    #[cfg(feature = "portable-sync")]
     if job.kind == crate::devices::JOB {
         // It goes on on a thread of its own, and this one takes the next.
         return crate::devices::start_run(core, job, shutdown);

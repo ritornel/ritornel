@@ -55,7 +55,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ritornel_contract::route::{self, Health, HealthStatus};
 use ritornel_contract::{
-    ART_SIZES, Id, MEDIA_TOKEN_PARAM, NONCE_PARAM, Permission, PermissionSet, TICKET_PARAM, hex,
+    Id, MEDIA_TOKEN_PARAM, NONCE_PARAM, Permission, PermissionSet, TICKET_PARAM, hex,
 };
 use ritornel_engine::SessionToken;
 use ritornel_engine::playback::FileFacts;
@@ -969,15 +969,12 @@ async fn art(
     let (Ok(art), Ok(size)) = (art.parse::<Id>(), size.parse::<u32>()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !ART_SIZES.contains(&size) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     cover(core, art, size).await
 }
 
 async fn cover(core: Arc<Core>, art: Id, size: u32) -> Response {
-    let jpeg = |bytes: Vec<u8>| {
-        (
+    match core.cover(art, size).await {
+        Ok(bytes) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (
@@ -987,38 +984,10 @@ async fn cover(core: Arc<Core>, art: Id, size: u32) -> Response {
             ],
             bytes,
         )
-            .into_response()
-    };
-    // Reading a file waits on the disk, so it is not done on an async
-    // worker either.
-    let cached = core.cover_path(art, size);
-    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(cached)).await {
-        return jpeg(bytes);
-    }
-    // A satellite has no pictures: it asks its hub, and keeps what it is
-    // given.
-    if let Some(uplink) = core.uplink() {
-        return match core.cover_from_hub(&uplink, art, size).await {
-            Ok(bytes) => jpeg(bytes),
-            Err(NoCover::NotFound) => StatusCode::NOT_FOUND.into_response(),
-            Err(NoCover::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-    }
-    let (send, made) = tokio::sync::oneshot::channel();
-    let worker = Arc::clone(&core);
-    // Dropped with this request, which drops the work if it has not begun.
-    let _wanted = core.submit_cover(move || {
-        let _ = send.send(worker.render_cover(art, size));
-    });
-    match made.await {
-        Ok(Ok(rendered)) => jpeg(rendered.bytes),
-        Ok(Err(
-            ritornel_engine::covers::CoverError::NotFound
-            | ritornel_engine::covers::CoverError::BadSize,
-        )) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        // The server is stopping, or making the cover panicked.
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            .into_response(),
+        Err(NoCover::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(NoCover::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(NoCover::RenderFailed) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

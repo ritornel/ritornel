@@ -21,7 +21,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
-- `ritornel-server --no-default-features --features musicbrainz`, the hub, links none of `ritornel-lastfm`, `scrobl`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
+- `ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats`, the hub, links none of `ritornel-lastfm`, `scrobl`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
 ## Traits and storage boundary
 
@@ -91,7 +91,7 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 
 `Lastfm` inside `ritornel-lastfm` creates its own multi-thread Tokio runtime with one worker thread (`"ritornel-lastfm"`) to drive `scrobl`'s async HTTP client behind synchronous calls, shutting it down in the background on `Drop` so callers can drop it safely from any thread. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
-Alongside `lastfm` and `musicbrainz`, `ritornel-server` gates `audio-output` and `media-session` as default features so a headless hub (`--no-default-features --features musicbrainz`) builds with no audio, D-Bus, or Last.fm dependencies. `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
+Alongside `lastfm` and `musicbrainz`, `ritornel-server` gates `audio-output` and `media-session` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, or Last.fm dependencies. `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 
 ## Decisions
 

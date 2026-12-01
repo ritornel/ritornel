@@ -59,7 +59,7 @@ pub(crate) struct DataDir {
 }
 
 impl DataDir {
-    fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         Self {
             root,
             machine_id: crate::platform::machine_id,
@@ -74,10 +74,8 @@ impl DataDir {
 
     /// The service manager needs the log directory before it can launch the
     /// server. Only the server holding the lock prepares the databases.
-    pub(crate) fn prepare_logs(root: PathBuf) -> Result<Self, Error> {
-        let dir = Self::new(root);
-        create_private_dir(&dir.logs())?;
-        Ok(dir)
+    pub(crate) fn prepare_logs(&self) -> Result<(), Error> {
+        create_private_dir(&self.logs())
     }
 
     fn prepare_databases(&self) -> Result<(), Error> {
@@ -236,7 +234,7 @@ impl HeldDir {
         server_json::remove(&dir.server_json())?;
         server_json::remove(&dir.preparing_json())?;
         crate::platform::check_secret_files(dir.root())?;
-        create_private_dir(&dir.logs())?;
+        dir.prepare_logs()?;
         dir.prepare_databases()?;
         Ok(held)
     }
@@ -444,7 +442,8 @@ mod tests {
     fn prepare_logs_creates_only_the_log_directory_without_touching_databases() {
         let scratch = Scratch::new();
         let root = scratch.path().join("deep/service-data");
-        let dir = DataDir::prepare_logs(root.clone()).unwrap();
+        let dir = DataDir::new(root.clone());
+        dir.prepare_logs().unwrap();
         assert!(dir.logs().is_dir());
         assert!(!dir.server_db().exists());
         assert!(!dir.library_db().exists());

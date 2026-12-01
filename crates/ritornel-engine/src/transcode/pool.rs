@@ -508,6 +508,7 @@ impl PreparedTransfer {
         self.codec
     }
     /// What must be on the device once it is written.
+    #[cfg(feature = "portable-sync")]
     pub fn expected(&self) -> ritornel_device::Expected {
         use ritornel_device::{Digest, Expected, Signature};
         Expected {
@@ -597,6 +598,7 @@ impl fmt::Debug for PreparedTransfer {
             .field("codec", &self.codec)
             .field("bytes", &self.bytes)
             .field("digest", &self.digest)
+            .field("sampled", &self.sampled)
             .finish_non_exhaustive()
     }
 }

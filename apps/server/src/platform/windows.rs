@@ -33,11 +33,13 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+#[cfg(feature = "portable-sync")]
 pub(crate) fn is_hidden_removable(_: &Path) -> bool {
     false
 }
 
 /// Every drive that can be taken away and holds a volume.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
     use ritornel_windows::volume;
     volume::letters_of(volume::letters())
@@ -64,6 +66,7 @@ pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
 }
 
 /// The letter a volume is at.
+#[cfg(feature = "portable-sync")]
 fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
     let root = plain_path(&volume.root);
     let mut name = root.to_str()?.chars();
@@ -72,6 +75,7 @@ fn letter_of(volume: &ritornel_device::Volume) -> Option<char> {
 }
 
 /// What tells the disk a volume is on from every other.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
     let letter =
         letter_of(volume).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
@@ -80,6 +84,7 @@ pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<Strin
 }
 
 /// Dismounts every volume of the disk a drive is on and ejects it.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
     let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
     let letter = letter_of(volume).ok_or_else(gone)?;
@@ -93,6 +98,7 @@ pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<
 
 /// Calls `wake` when a drive's letter comes or goes. Windows tells only a
 /// window of it, so the letters are looked at, which costs next to nothing.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn watch_volumes(wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -331,7 +337,7 @@ pub(crate) fn assert_private_mode(path: &Path) {
     assert!(path.exists(), "{}", path.display());
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "portable-sync"))]
 mod tests {
     use super::*;
 

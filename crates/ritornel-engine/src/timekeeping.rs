@@ -4,15 +4,12 @@
 //! listen and every send records them. See "Clocks and monotonic age dating"
 //! in docs/internals/history.md.
 //!
-//! The monotonic clock is the machine's, and two readings of it compare
-//! only within one boot of the machine. So the boot ID that goes with each
-//! reading is the kernel's: a listen closed when the server stopped or
-//! crashed, and sent by its next run, is still dated by its age as long as
-//! the machine has not restarted in between. Where the kernel's boot ID
-//! cannot be read, this run of the server stands in for it ([`clock_boot`]),
-//! which is always correct and only less often of use: readings from two
-//! runs never compare. A container reads its host's boot ID, whose clock it
-//! shares.
+//! Monotonic readings compare within one boot. A platform identifier lets a
+//! new server run date a crash-interrupted listen by its age. On iOS, the
+//! app recognizes the kernel boot timestamp and stamps listens with a random
+//! ID kept in its sandbox. A container uses its host's boot ID and clock.
+//! When the platform cannot identify the boot, [`clock_boot`] uses the
+//! server run ID, so only readings from the same run compare.
 
 use std::fmt::Debug;
 use std::sync::OnceLock;
@@ -24,8 +21,7 @@ pub trait Timekeeper: Debug + Send + Sync {
     /// Milliseconds on a clock that only goes forward and keeps counting
     /// while the machine sleeps.
     fn mono_ms(&self) -> i64;
-    /// The boot that clock counts from: the machine's, as its kernel names
-    /// it. `None` when the system does not say.
+    /// An identifier shared by readings from this boot, when available.
     fn boot(&self) -> Option<Id>;
     /// The IANA name of the zone the machine is in now. `None` when the
     /// system does not say.
@@ -38,15 +34,14 @@ pub fn clock_boot(timekeeper: &dyn Timekeeper, run: Id) -> Id {
     timekeeper.boot().unwrap_or(run)
 }
 
-/// The system's clocks: `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on
-/// macOS and the precise interrupt time on Windows, all of which count
-/// through sleep (the standard library's `Instant` stops on macOS), the
-/// kernel's boot ID, and the system's zone.
+/// The system's monotonic clock, boot identifier and time zone. The clock
+/// counts through sleep using `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC`
+/// on macOS and iOS, and precise interrupt time on Windows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemTimekeeper;
 
-/// The kernel's ID for this boot of the machine, read once.
-fn kernel_boot() -> Option<Id> {
+/// The platform's identifier for this boot, read once.
+fn platform_boot() -> Option<Id> {
     static BOOT: OnceLock<Option<Id>> = OnceLock::new();
     *BOOT.get_or_init(crate::platform::read_boot)
 }
@@ -57,7 +52,7 @@ impl Timekeeper for SystemTimekeeper {
     }
 
     fn boot(&self) -> Option<Id> {
-        kernel_boot()
+        platform_boot()
     }
 
     fn zone(&self) -> Option<String> {

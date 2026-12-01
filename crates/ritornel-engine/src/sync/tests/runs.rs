@@ -550,7 +550,9 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
         1
     );
     at.library.close_open_sync_runs(|_| false).unwrap();
+    assert!(at.library.has_sync_targets().unwrap());
     at.library.forget_sync_target(request(), at.target).unwrap();
+    assert!(!at.library.has_sync_targets().unwrap());
     assert!(at.library.sync_targets().unwrap().is_empty());
     assert!(matches!(
         at.library.forget_sync_target(request(), at.target),

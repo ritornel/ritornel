@@ -196,6 +196,7 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
 }
 
 #[test]
+#[cfg(feature = "extra-image-formats")]
 fn a_cover_of_any_format_read_is_embedded_as_a_jpeg() {
     let dir = tempfile::tempdir().unwrap();
     for format in [
@@ -238,7 +239,7 @@ fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
     let dir = tempfile::tempdir().unwrap();
     let whole = picture(9);
     let too_wide = encoded(8_193, 1, 9, image::ImageFormat::Png);
-    let too_tall = encoded(1, 8_193, 9, image::ImageFormat::Gif);
+    let too_tall = encoded(1, 8_193, 9, image::ImageFormat::Png);
     let tags = tags();
     for codec in ALL {
         let master = fixture(codec);

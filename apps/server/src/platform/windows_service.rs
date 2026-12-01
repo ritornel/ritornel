@@ -448,7 +448,8 @@ enum Heard {
 /// inheriting access from the data directory. Its window opens once all
 /// that is ready, so that `install` knows it started.
 pub(crate) fn run_service(data_dir: &Path, env: Env<'_>) -> Result<(), Error> {
-    let dir = DataDir::prepare_logs(data_dir::resolve(Some(data_dir), env)?)?;
+    let dir = DataDir::new(data_dir::resolve(Some(data_dir), env)?);
+    dir.prepare_logs()?;
     let program = std::env::current_exe()
         .map_err(|error| Error::Service(format!("cannot find this program: {error}")))?;
     let log_path = dir.logs().join("service.log");

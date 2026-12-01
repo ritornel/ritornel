@@ -135,8 +135,8 @@ impl Client {
 
     /// Joins the client to a server in the same process through a pair of
     /// channels: where the client sends frames, as text, and where it
-    /// receives them. Tests use it. Every frame is still encoded and
-    /// decoded.
+    /// receives them. Embedded clients and tests use the same encoded frames
+    /// as a client connected over a socket.
     ///
     /// It must be called on a Tokio runtime.
     pub fn over_memory(outgoing: mpsc::Sender<String>, incoming: mpsc::Receiver<String>) -> Self {

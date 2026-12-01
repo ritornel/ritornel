@@ -11,7 +11,7 @@
 //!
 //! The dispatcher (`dispatch`) takes a decoded frame and a session and knows
 //! nothing of transports. The socket (`listener`) and the in-memory
-//! transport that tests use (`memory`) are thin codecs over it.
+//! transport for embedded clients and tests (`memory`) are thin codecs over it.
 
 // Tests may unwrap and index. Everything else is held to the workspace's
 // lints, which CI denies.
@@ -32,6 +32,7 @@ mod cli;
 mod config;
 mod credential;
 mod data_dir;
+#[cfg(feature = "portable-sync")]
 pub(crate) mod devices;
 mod dispatch;
 mod error;
@@ -74,7 +75,9 @@ pub use bounds::{
 pub use cli::run;
 pub use config::{ConfigError, Listen, Origin, Origins, TranscodeConfig};
 pub use data_dir::HeldDir;
+#[cfg(feature = "portable-sync")]
 pub use devices::{DevicesRun, RunHook, RunPoint, SystemVolumes, VolumeHost};
+pub use dispatch::NoCover;
 pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;
 pub use lastfm::LastfmRun;
