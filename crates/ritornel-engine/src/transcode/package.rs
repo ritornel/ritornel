@@ -202,11 +202,20 @@ impl PackageSource<'_> {
             Self::Master { codec, .. } => codec,
         }
     }
+    fn input_error(self, error: io::Error) -> io::Error {
+        match self {
+            Self::Master { .. } => io::Error::new(io::ErrorKind::InvalidData, error),
+            Self::Derivative(_) => error,
+        }
+    }
     fn verify(self, input: &File) -> io::Result<()> {
         if let Self::Master { facts, .. } = self
-            && FileFacts::of(&input.metadata()?) != facts
+            && FileFacts::of(&input.metadata().map_err(|e| self.input_error(e))?) != facts
         {
-            return Err(io::Error::other("master changed since the scan"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "master changed since the scan",
+            ));
         }
         Ok(())
     }
@@ -237,7 +246,7 @@ impl Package<'_> {
     ) -> io::Result<()> {
         let codec = source.codec();
         self.check(codec)?;
-        let mut input = File::open(source.path())?;
+        let mut input = File::open(source.path()).map_err(|e| source.input_error(e))?;
         source.verify(&input)?;
         let expected = match codec {
             Codec::Mp3 => FileType::Mpeg,
@@ -245,13 +254,16 @@ impl Package<'_> {
             Codec::Flac => FileType::Flac,
         };
         if Probe::new(std::io::BufReader::new(&mut input))
-            .guess_file_type()?
+            .guess_file_type()
+            .map_err(|e| source.input_error(e))?
             .file_type()
             != Some(expected)
         {
-            return Err(io::Error::other("package source does not match its codec"));
+            return Err(
+                source.input_error(io::Error::other("package source does not match its codec"))
+            );
         }
-        input.rewind()?;
+        input.rewind().map_err(|e| source.input_error(e))?;
         let mut output = OpenOptions::new()
             .read(true)
             .write(true)
@@ -260,9 +272,10 @@ impl Package<'_> {
         // Trailing ID3v1, APE or lyrics may exist even on FLAC masters.
         // The projection owns these tags. Copy only through the audio end.
         let end = match codec {
-            Codec::Mp3 | Codec::Flac => crate::media::audio_end(&mut input)?,
-            Codec::Opus => input.metadata()?.len(),
-        };
+            Codec::Mp3 | Codec::Flac => crate::media::audio_end(&mut input),
+            Codec::Opus => input.metadata().map(|facts| facts.len()),
+        }
+        .map_err(|e| source.input_error(e))?;
         super::copy(&mut (&mut input).take(end), &mut output, cancel)?;
         source.verify(&input)?;
         output.rewind()?;

@@ -1483,20 +1483,79 @@ async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
     }
 }
 
+async fn extend_album(rig: &Rig, last: u32) {
+    for number in 4..=last {
+        write_mp3(
+            &rig.music().join(format!("Tin Weather/{number:02}.mp3")),
+            "a.mp3",
+            &format!("Song {number}"),
+            "Moss Arcade",
+            number,
+        );
+    }
+    rig.scan().await;
+}
+
+#[tokio::test]
+async fn five_bad_masters_leave_the_next_transfer_to_run() {
+    bounded(async {
+        let album = Arc::new(std::sync::OnceLock::<PathBuf>::new());
+        let at = Arc::clone(&album);
+        let hook = once_at(
+            |point| point == RunPoint::EpochBegun,
+            move || {
+                let dir = at.get().unwrap();
+                for number in 1..=2 {
+                    std::fs::remove_file(dir.join(format!("{number:02}.mp3"))).unwrap();
+                }
+                for number in 3..=4 {
+                    std::fs::write(dir.join(format!("{number:02}.mp3")), b"changed").unwrap();
+                }
+                // The last bad file still matches its scan facts, but its codec is wrong.
+                let path = dir.join("05.mp3");
+                let facts = path.metadata().unwrap();
+                std::fs::write(&path, vec![0; usize::try_from(facts.len()).unwrap()]).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(facts.modified().unwrap())
+                    .unwrap();
+                true
+            },
+        );
+        let rig = Rig::with(Run::default(), Some(hook)).await;
+        album.set(rig.music().join("Tin Weather")).unwrap();
+        extend_album(&rig, 6).await;
+        let (device, path) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let (outcome, detail) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
+        let run = detail.run.unwrap();
+        assert_eq!((run.actions_failed, run.actions_done), (5, 1));
+        let rows = rig.rows(device, Of::Run(run.run_id)).await;
+        let errors: Vec<_> = rows.iter().filter_map(|row| row.error.as_ref()).collect();
+        assert_eq!(errors.len(), 5);
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.code == SyncDeviceActionErrorCode::PrepareFailed)
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.detail.contains("does not match its codec"))
+        );
+        assert!(files(&path).contains_key("Music/Moss Arcade/Tin Weather/06 Song 6.mp3"));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn five_consecutive_prepare_failures_stop_the_sync() {
     bounded(async {
         let rig = Rig::new().await;
-        for number in 4..=8 {
-            write_mp3(
-                &rig.music().join(format!("Tin Weather/{number:02}.mp3")),
-                "a.mp3",
-                &format!("Song {number}"),
-                "Moss Arcade",
-                number,
-            );
-        }
-        rig.scan().await;
+        extend_album(&rig, 8).await;
         let (device, _) = rig.folder("car").await;
         rig.want_everything(device).await;
         let tmp = rig.scratch.data_dir().join("cache/tmp");

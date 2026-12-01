@@ -3875,6 +3875,26 @@ fn an_undecodable_satellite_master_is_retried_once_then_the_next_entry_plays() {
 }
 
 #[test]
+fn a_playable_replacement_for_a_damaged_prefetch_joins_gaplessly() {
+    let mut rig = Rig::new();
+    rig.fake.gapless();
+    rig.elsewhere(&[1]);
+    rig.fake.broken(file(1), "unsupported_format");
+    rig.play(0);
+    rig.pass(1_000);
+    let first = rig.player.wanted().unwrap();
+    rig.hand_back(first, Ok(()));
+    let retry = rig.player.wanted().unwrap();
+    assert_eq!(retry.appearance, rig.tracks[1]);
+    rig.fake.track(file(1), ALBUM[1].length_ms.unsigned_abs());
+    rig.hand_back(retry, Ok(()));
+    assert_eq!(rig.player.wanted(), None);
+    rig.pass(239_000);
+    assert_eq!(rig.entry(), rig.entry_at(1));
+    assert_eq!(rig.fake.loads(), [(file(0), 0)]);
+}
+
+#[test]
 fn an_undecodable_prefetch_waits_for_its_turn_after_one_replacement() {
     let mut rig = Rig::new();
     rig.fake.gapless();

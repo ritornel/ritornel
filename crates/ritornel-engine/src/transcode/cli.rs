@@ -297,7 +297,7 @@ fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
     let until = Instant::now() + Duration::from_secs(2);
     let (send, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = send.send(diagnostic(banner));
+        let _ = send.send(probe_banner(banner));
     });
     let status = wait(&mut child, || {
         if Instant::now() >= until {
@@ -323,6 +323,12 @@ fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
             )
         })??;
     version(family, &banner).map(Some)
+}
+
+fn probe_banner(mut pipe: impl Read) -> io::Result<String> {
+    let banner = diagnostic(&mut pipe)?;
+    io::copy(&mut pipe, &mut io::sink())?;
+    Ok(banner)
 }
 
 fn diagnostic(file: impl Read) -> io::Result<String> {
@@ -364,7 +370,10 @@ pub(super) fn encode(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?);
-    let mut child = crate::platform::spawn_in_background(cmd)?;
+    let child = crate::platform::spawn_in_background(cmd);
+    // Release the command's handle too, so Windows can remove the diagnostic file.
+    cmd.stderr(Stdio::null());
+    let mut child = child?;
     let mut input = child
         .stdin
         .take()
@@ -578,6 +587,14 @@ mod tests {
         let nice = std::fs::read_to_string(output).unwrap();
         assert!(nice.trim().parse::<i32>().unwrap() >= 10, "{nice}");
     }
+
+    #[test]
+    fn a_long_encoder_banner_is_drained_but_only_its_prefix_is_kept() {
+        let mut banner = io::Cursor::new(vec![b'x'; 128 * 1024]);
+        assert_eq!(probe_banner(&mut banner).unwrap().len(), 4096);
+        assert_eq!(banner.position(), 128 * 1024);
+    }
+
     #[test]
     fn encoder_diagnostics_work_without_a_system_temp_directory() {
         const ATTEMPT: &str = "RITORNEL_TEST_ENCODER_ATTEMPT";
@@ -610,11 +627,9 @@ mod tests {
             .env("TEMP", &missing)
             .output()
             .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stdout)
-        );
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{stdout}");
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
     }
 
     #[test]

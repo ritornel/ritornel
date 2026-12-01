@@ -86,7 +86,8 @@ pub trait Catalog: Send + Sync {
     /// first.
     fn copies(&self, appearance: Id, server: Id) -> Result<Vec<Copy>, Error>;
 
-    /// Discards a pulled master that the renderer could not open.
+    /// Discards the fetched file if the cache still holds that copy and its
+    /// bytes could not be opened for playback.
     fn discard_fetched(&self, _copy: &Copy) {}
 
     /// The listener a new player plays for: the library's first.

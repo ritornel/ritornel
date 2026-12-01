@@ -51,7 +51,7 @@ pub(crate) const JOB: &str = DevicesSync::NAME;
 /// The most removes in one window: they need no transfer.
 const REMOVES: usize = 32;
 
-/// How many writes in a row may fail before a run gives up on its device.
+/// Stop the run at this many consecutive systemic prepare or device write failures.
 const FAILED_IN_A_ROW: u32 = 5;
 
 /// The least written for its speed to be worth keeping.
@@ -1005,7 +1005,7 @@ struct Asked {
 }
 
 /// A failed prepare stays in action order with the writes for the failure cutoff.
-type WindowAction = Result<Asked, (Todo, String)>;
+type WindowAction = Result<Asked, (Todo, Arc<Error>)>;
 
 /// The Copy step.
 struct Copying<'r, 'a> {
@@ -1219,7 +1219,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                     todo,
                     transfer: Some(transfer),
                 })),
-                Some(Err(failed)) => window.push(Err((todo, failed.to_string()))),
+                Some(Err(failed)) => window.push(Err((todo, failed))),
                 None => rest.push(todo),
             }
         }
@@ -1507,14 +1507,18 @@ impl<'r, 'a> Copying<'r, 'a> {
                 Err(ended) => Err(ended),
                 Ok(()) => match window.next() {
                     None => return Ok(()),
-                    Some(Err((todo, detail))) => {
+                    Some(Err((todo, failed))) => {
+                        let detail = failed.to_string();
                         self.left_out(
                             &todo,
                             "failed",
                             SyncDeviceActionErrorCode::PrepareFailed,
                             Some(detail.clone()),
                         );
-                        self.count_failure(SyncDeviceRunErrorCode::Engine, Some(detail))
+                        match failed.as_ref() {
+                            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(()),
+                            _ => self.count_failure(SyncDeviceRunErrorCode::Engine, Some(detail)),
+                        }
                     }
                     Some(Ok(next)) if self.full && next.todo.action.kind == Kind::Add => {
                         self.not_asked(&next.todo, "skipped", SyncDeviceActionErrorCode::NoSpace);

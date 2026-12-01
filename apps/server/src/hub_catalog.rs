@@ -737,13 +737,11 @@ fn link_over() -> Error {
     Error::HubUnreachable("the link to the hub has ended".to_owned())
 }
 
-/// Removes what a pull that did not finish wrote. One that cannot be
-/// removed is said in the log: the next start removes it, as it does
-/// what a crash leaves.
-fn discard(part: &Path) {
-    match std::fs::remove_file(part) {
+/// Removes a partial download or a cached master that failed to open.
+fn discard(path: &Path) {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            warn!(%error, path = %part.display(), "a cached audio file could not be removed");
+            warn!(%error, path = %path.display(), "a cached audio file could not be removed");
         }
         _ => {}
     }

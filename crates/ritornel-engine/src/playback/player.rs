@@ -2339,16 +2339,6 @@ impl Player {
         let (mut opened, mut declined) = (None, false);
         let mut retry = false;
         for copy in &copies {
-            // A replacement gets its definitive load when the entry plays.
-            // Keep it for open(), which can mark a failure and advance.
-            if self
-                .fetched
-                .iter()
-                .any(|(fetch, kept)| fetch.retry && kept == copy)
-            {
-                declined = true;
-                break;
-            }
             let Some(path) = copy.path(&roots) else {
                 continue;
             };
@@ -2390,6 +2380,15 @@ impl Player {
                     break;
                 }
                 Err(_) => {
+                    // Keep a failed replacement for open(), which can mark the entry.
+                    if self
+                        .fetched
+                        .iter()
+                        .any(|(fetch, kept)| fetch.retry && kept == copy)
+                    {
+                        declined = true;
+                        break;
+                    }
                     if self.take_fetched(copy).is_some() {
                         library.discard_fetched(copy);
                         retry = true;

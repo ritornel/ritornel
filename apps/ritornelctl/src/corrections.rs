@@ -326,10 +326,7 @@ pub(crate) fn confirm(
                 release_group: chosen
                     .map(|one| one.release_group.clone())
                     .or_else(|| candidate.clone())
-                    .ok_or_else(|| ritornel_client::Error::Call(RpcError::new(
-                        ErrorCode::Invalid,
-                        format!("proposal {proposal_id} has no matching candidate; specify --candidate <release group>"),
-                    )))?,
+                    .ok_or_else(|| no_matching_candidate(proposal_id))?,
                 release: chosen
                     .and_then(|one| one.release.clone())
                     .or_else(|| release.clone()),
@@ -350,6 +347,15 @@ pub(crate) fn confirm(
         serde_json::to_string_pretty,
         render_answered,
     )
+}
+
+fn no_matching_candidate(proposal: Id) -> ritornel_client::Error {
+    ritornel_client::Error::Call(RpcError::new(
+        ErrorCode::Invalid,
+        format!(
+            "proposal {proposal} has no matching candidate; confirm it alone with --candidate <release group>"
+        ),
+    ))
 }
 
 /// Answer IDs, as typed.
