@@ -189,6 +189,66 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
 }
 
 #[tokio::test]
+async fn only_successful_renderer_track_gets_carry_the_write_exemption() {
+    use axum::{
+        Extension,
+        extract::{Path, State},
+        http::HeaderMap,
+    };
+    let (core, scratch) = core();
+    let core = Arc::new(core);
+    let peer: SocketAddr = "127.0.0.1:3333".parse().unwrap();
+    let other: SocketAddr = "127.0.0.2:3333".parse().unwrap();
+    let path = scratch.path().join("track.flac");
+    std::fs::write(&path, b"track").unwrap();
+    let art = ritornel_contract::Id::from_bytes([7; 16]);
+    let cover = core.cover_path(art, 768);
+    std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    std::fs::write(cover, b"cached JPEG").unwrap();
+    let lease = core.stream_tokens.reserve().unwrap();
+    lease
+        .publish(Arc::new(StreamFile {
+            path: path.clone(),
+            facts: FileFacts::of(&path.metadata().unwrap()),
+            mime: "audio/flac".into(),
+            allowed_audio_ip: peer.ip(),
+            art_id: Some(art),
+            audio_hits: Default::default(),
+        }))
+        .unwrap();
+    let url = lease.url(peer, "track.flac");
+    let token = url.rsplit('/').nth(1).unwrap();
+    let check = async |method, peer, name: &str, range: Option<&str>, expected| {
+        let mut headers = HeaderMap::new();
+        if let Some(range) = range {
+            headers.insert(header::RANGE, range.parse().unwrap());
+        }
+        let response = listener::stream_file(
+            State(core.clone()),
+            Extension(peer),
+            Path((token.into(), name.into())),
+            method,
+            headers,
+        )
+        .await;
+        let exempt = response
+            .extensions()
+            .get::<listener::RendererAudio>()
+            .is_some();
+        assert_eq!((response.status().as_u16(), exempt), expected, "{name}");
+    };
+    let track = "track.flac";
+    check(Method::GET, peer, track, None, (200, true)).await;
+    check(Method::GET, peer, track, Some("bytes=1-"), (206, true)).await;
+    check(Method::HEAD, peer, track, None, (200, false)).await;
+    check(Method::GET, other, track, None, (403, false)).await;
+    check(Method::GET, peer, track, Some("bytes=999-"), (416, false)).await;
+    check(Method::GET, peer, "cover.jpg", None, (200, false)).await;
+    std::fs::write(path, b"replacement track").unwrap();
+    check(Method::GET, peer, track, None, (409, false)).await;
+}
+
+#[tokio::test]
 async fn revocation_and_shutdown_cut_off_an_open_response_between_chunks() {
     use axum::{
         Extension,
