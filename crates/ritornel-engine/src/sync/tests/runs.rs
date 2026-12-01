@@ -197,7 +197,6 @@ impl Rig {
                     inventory_at_ms: T0,
                     library_revision: 1,
                     probe: probe(),
-                    plays_read: 0,
                     actions,
                 },
             )

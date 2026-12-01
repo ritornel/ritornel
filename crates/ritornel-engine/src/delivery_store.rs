@@ -219,19 +219,6 @@ fn already_scrobbled(
     artist: &str,
     title: &str,
 ) -> Result<bool, Error> {
-    scrobbled_besides(connection, endpoint, seconds, artist, title, &[])
-}
-
-/// As [`already_scrobbled`], where plays of this track at the seconds
-/// `claimed` have claimed a scrobble each too, and no row says so.
-fn scrobbled_besides(
-    connection: &Connection,
-    endpoint: i64,
-    seconds: i64,
-    artist: &str,
-    title: &str,
-    claimed: &[i64],
-) -> Result<bool, Error> {
     if foreign_scrobbles(
         connection,
         endpoint,
@@ -249,8 +236,7 @@ fn scrobbled_besides(
     let (mut lo, mut hi) = (seconds, seconds);
     let (scrobbled, mut plays) = loop {
         let scrobbled = foreign_scrobbles(connection, endpoint, lo - 1, hi + 1, artist, title)?;
-        let mut plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
-        plays.extend(claimed.iter().filter(|at| (lo - 1..=hi + 1).contains(*at)));
+        let plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
         let (wide_lo, wide_hi) = scrobbled
             .iter()
             .chain(&plays)
