@@ -95,11 +95,24 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
         let step = words::step(run);
         let copying = step == Some(SyncDeviceStepName::Copy);
         let written = copying || step == Some(SyncDeviceStepName::Finish);
-        let of = format!("of {}", size(run.bytes_total));
-        let value = if written {
-            size(run.bytes_done)
+        let (value, of) = if run.bytes_total == 0 && run.actions_total > 0 {
+            (
+                if written {
+                    plural(run.actions_done, "change")
+                } else {
+                    DASH.to_owned()
+                },
+                format!("of {}", thousands(run.actions_total)),
+            )
         } else {
-            DASH.to_owned()
+            (
+                if written {
+                    size(run.bytes_done)
+                } else {
+                    DASH.to_owned()
+                },
+                format!("of {}", size(run.bytes_total)),
+            )
         };
         if run.actions_failed > 0 {
             return Tile {
@@ -173,6 +186,12 @@ fn changes(open: &Open, detail: &SyncDeviceDetail) -> Tile {
                 size(counts.remove.bytes),
                 format!("to remove · {}", plural(counts.remove.tracks, "track")),
             ),
+            None,
+        ));
+    }
+    if counts.retag.tracks > 0 {
+        return waiting(after_failure(
+            tile(plural(counts.retag.tracks, "track"), "to retag".to_owned()),
             None,
         ));
     }

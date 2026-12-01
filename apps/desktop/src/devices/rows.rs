@@ -236,7 +236,9 @@ impl Row {
             )
             .child(
                 div()
-                    .debug_selector(|| "row-size".into())
+                    .when(self.size.is_some(), |size| {
+                        size.debug_selector(|| "row-size".into())
+                    })
                     .flex_none()
                     .w(px(SIZE))
                     .text_right()
