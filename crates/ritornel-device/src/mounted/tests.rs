@@ -12,8 +12,11 @@ impl Family for Plain {
     fn probe(&self, _: &Files) -> Result<Probe> {
         Ok(Probe::default())
     }
-    fn logs(&self) -> &'static [(&'static str, &'static str)] {
-        &[("plays.log", ".player/plays.log")]
+    fn logs(&self, _: &Files) -> Result<Vec<(String, String)>> {
+        Ok(vec![(
+            "plays.log".to_owned(),
+            ".player/plays.log".to_owned(),
+        )])
     }
 }
 

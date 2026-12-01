@@ -33,6 +33,10 @@ const INFO: &str = ".rockbox/rockbox-info.txt";
 const CONFIG: &str = ".rockbox/config.cfg";
 /// The log of what was played.
 const LOG: &str = "playback.log";
+/// The folder PodBox keeps its logs in, under Rockbox's. They are named with
+/// it. Rockbox's own log is not moved there where PodBox has one, and then
+/// PodBox writes only its own.
+const PODBOX_FOLDER: &str = "library/user";
 /// The most that is read of either text.
 const TEXT_BYTES: usize = 256 * 1024;
 
@@ -88,7 +92,11 @@ impl DeviceDriver for RockboxDriver {
     }
 
     fn play_lines(&self, name: &str, bytes: &[u8]) -> Vec<PlayLine> {
-        if name == LOG {
+        let name = name
+            .strip_prefix(PODBOX_FOLDER)
+            .and_then(|name| name.strip_prefix('/'))
+            .unwrap_or(name);
+        if name == LOG || closed_number(name).is_some() {
             log::lines(bytes)
         } else {
             Vec::new()
@@ -121,6 +129,21 @@ fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         let (name, value) = line.split_once(':')?;
         (name.trim().eq_ignore_ascii_case(key)).then(|| value.trim())
     })
+}
+
+/// The number of a log PodBox closed, as `playback_0001.log`.
+fn closed_number(name: &str) -> Option<u32> {
+    let name = name.to_ascii_lowercase();
+    let number = name.strip_prefix("playback_")?.strip_suffix(".log")?;
+    number
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| number.parse().ok())?
+}
+
+/// The path of a log under the storage root.
+fn under(name: &str) -> String {
+    format!(".rockbox/{name}")
 }
 
 impl Family for Rockbox {
@@ -179,8 +202,28 @@ impl Family for Rockbox {
         })
     }
 
-    fn logs(&self) -> &'static [(&'static str, &'static str)] {
-        &[(LOG, ".rockbox/playback.log")]
+    /// Rockbox's log, then PodBox's: those it closed as they grew, by their
+    /// numbers, and the one it writes. A moved or a closed log is told by what
+    /// it holds, not its name.
+    fn logs(&self, files: &Files) -> Result<Vec<(String, String)>> {
+        let mut closed: Vec<(u32, String)> = files
+            .names(&under(PODBOX_FOLDER))?
+            .into_iter()
+            .filter_map(|name| Some((closed_number(&name)?, name)))
+            .collect();
+        closed.sort();
+        let closed = closed.into_iter().map(|(_, name)| name);
+        Ok(std::iter::once(LOG.to_owned())
+            .chain(
+                closed
+                    .chain([LOG.to_owned()])
+                    .map(|name| format!("{PODBOX_FOLDER}/{name}")),
+            )
+            .map(|name| {
+                let path = under(&name);
+                (name, path)
+            })
+            .collect())
     }
 }
 
@@ -328,5 +371,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(page.objects.len(), 1);
+    }
+    #[test]
+    fn podboxs_logs_are_read_beside_rockboxs_and_one_that_cannot_be_read_is_said() {
+        let dir = player();
+        let open = || {
+            RockboxDriver::default()
+                .open(&volume(dir.path(), None))
+                .unwrap()
+        };
+        let names = || -> Vec<String> {
+            let logs = open().play_logs().unwrap();
+            logs.into_iter().map(|log| log.name).collect()
+        };
+        assert!(names().is_empty());
+        let line = |n: u8| format!("17947764{n:02}:200000:240000:/<HDD0>/Music/a.mp3\n");
+        fs::create_dir_all(dir.path().join(".rockbox/library/user")).unwrap();
+        // A log it kept from moving, three it closed, one past a gap, and the
+        // one it writes. What else is there is no log.
+        for (n, path) in [
+            (1, ".rockbox/playback.log"),
+            (2, ".rockbox/library/user/playback_0001.log"),
+            (3, ".rockbox/library/user/playback_0002.log"),
+            (4, ".rockbox/library/user/playback_0004.log"),
+            (5, ".rockbox/library/user/playback.log"),
+            (6, ".rockbox/library/user/playback_0010.log"),
+            (7, ".rockbox/library/user/playback_old.log"),
+            (8, ".rockbox/library/user/playback_0003.txt"),
+        ] {
+            write(dir.path(), path, &line(n));
+        }
+        let found = names();
+        assert_eq!(
+            found,
+            [
+                "playback.log",
+                "library/user/playback_0001.log",
+                "library/user/playback_0002.log",
+                "library/user/playback_0004.log",
+                "library/user/playback_0010.log",
+                "library/user/playback.log"
+            ]
+        );
+        let driver = RockboxDriver::default();
+        for (name, n) in found.iter().zip([1, 2, 3, 4, 6, 5]) {
+            let bytes = open().read_play_log(name, 0, 100).unwrap();
+            assert_eq!(bytes, line(n).as_bytes(), "{name}");
+            assert_eq!(driver.play_lines(name, &bytes).len(), 1, "{name}");
+        }
+        assert!(
+            driver
+                .play_lines("config.cfg", line(1).as_bytes())
+                .is_empty()
+        );
+        // Not a file that can be read: an error, and not no log, whichever of
+        // them it is.
+        for log in [
+            ".rockbox/playback.log",
+            ".rockbox/library/user/playback.log",
+            ".rockbox/library/user/playback_0004.log",
+        ] {
+            let path = dir.path().join(log);
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(open().play_logs().is_err(), "{log}");
+            fs::remove_dir(&path).unwrap();
+            write(dir.path(), log, &line(1));
+        }
+        assert_eq!(names(), found);
+        // A file where PodBox's folder would be leaves Rockbox's log alone.
+        fs::remove_dir_all(dir.path().join(".rockbox/library")).unwrap();
+        write(dir.path(), ".rockbox/library", "a file");
+        assert_eq!(names(), ["playback.log"]);
     }
 }
