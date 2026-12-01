@@ -164,12 +164,9 @@ mod enabled {
         .with_detail("reason", "not_signed_in")
     }
 
-    fn no_machine_id() -> RpcError {
-        RpcError::new(
-            ErrorCode::Unavailable,
-            "this machine's identity, which scrobbling is bound to, cannot be read",
-        )
-        .with_detail("reason", "no_machine_id")
+    fn no_machine_id(error: &ritornel_engine::Error) -> RpcError {
+        RpcError::new(ErrorCode::Unavailable, error.to_string())
+            .with_detail("reason", "no_machine_id")
     }
 
     fn unsigned(number: i64) -> u64 {
@@ -559,11 +556,7 @@ mod enabled {
                 id: params.idempotency_key,
                 fingerprint: fingerprint::<LastfmSetScrobbling>(params)?,
             };
-            let on_in = if params.on {
-                Some(self.dir.place().ok_or_else(no_machine_id)?)
-            } else {
-                None
-            };
+            let place = params.on.then(|| self.dir.place()).flatten();
             // Turned off, nothing more is sent once this answers. Sent again
             // after a newer change, a sign-out included, it changes nothing,
             // and answers with scrobbling as it is.
@@ -580,11 +573,13 @@ mod enabled {
                     LastfmSetScrobbling::NAME,
                     SettingChange::Scrobbling {
                         service: SERVICE.to_owned(),
-                        on_in,
+                        on: params.on,
+                        place,
                     },
                 )
                 .map_err(|error| match error {
                     ritornel_engine::Error::NotFound(_) => not_signed_in(),
+                    ritornel_engine::Error::NoMachineId => no_machine_id(&error),
                     other => refused(other),
                 })?;
             if changed.now
@@ -799,6 +794,53 @@ mod tests {
                 .unwrap();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn scrobbling_is_not_turned_on_where_the_machine_cannot_be_told() {
+        let clock = Arc::new(SetClock::at(T0));
+        let (mut core, _scratch, _) = hub(&clock);
+        let scrobbling = |core: &Core, byte: u8, on: bool| {
+            let session = hello(core, "cli");
+            let mut params = key(byte);
+            params["on"] = json!(on);
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: "lastfm.setScrobbling".to_owned(),
+                params: Some(params),
+            });
+            let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+                panic!("a request gets a response");
+            };
+            response.outcome.map_err(|error| {
+                let reason = error.data.details["reason"].as_str().unwrap().to_owned();
+                (error.data.code, reason)
+            })
+        };
+        let since = |core: &Core| {
+            core.with_stores(|stores| stores.server().service_session(SERVICE).unwrap())
+                .unwrap()
+                .and_then(|session| session.scrobble_from_ms)
+        };
+        scrobbling(&core, 0xa1, true).unwrap();
+        scrobbling(&core, 0xa2, false).unwrap();
+        core.dir = core.dir.clone().on_machine(|| None);
+        // Sent again, what was done answers as it did. A new one is refused,
+        // with nothing kept of it, and turning it off is not.
+        assert!(scrobbling(&core, 0xa1, true).is_ok());
+        let no_machine = (ErrorCode::Unavailable, "no_machine_id".to_owned());
+        assert_eq!(scrobbling(&core, 0xa3, true), Err(no_machine));
+        assert_eq!(since(&core), None);
+        scrobbling(&core, 0xa4, false).unwrap();
+        // Signed out, that is what it says.
+        core.with_stores(|stores| stores.server().remove_service_session(SERVICE).unwrap());
+        let signed_out = (ErrorCode::Unavailable, "not_signed_in".to_owned());
+        assert_eq!(scrobbling(&core, 0xa3, true), Err(signed_out));
+        // The machine told again, the same command turns it on.
+        sign_in(&core);
+        core.dir = core.dir.clone().on_machine(|| Some("a machine".to_owned()));
+        scrobbling(&core, 0xa3, true).unwrap();
+        assert!(since(&core).is_some());
     }
 
     fn schedule(core: &Core, session: &Session) -> Value {

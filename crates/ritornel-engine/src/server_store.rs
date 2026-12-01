@@ -44,9 +44,11 @@ pub enum SettingChange {
     Scrobbling {
         /// The service.
         service: String,
-        /// Where this server runs, which scrobbling turned on is bound to,
-        /// or `None` to turn it off.
-        on_in: Option<crate::ScrobblingPlace>,
+        /// On or off.
+        on: bool,
+        /// Where this server runs, which scrobbling turned on is bound to.
+        /// `None` where that cannot be told, and it is not turned on.
+        place: Option<crate::ScrobblingPlace>,
     },
     /// Signing out of a service.
     SignOut {
@@ -424,7 +426,8 @@ impl ServerStore {
     /// again changes nothing, so a retry that arrives after a newer command
     /// never undoes it; the same ID with other params is refused. Scrobbling
     /// with no session to turn it on or off for is refused as
-    /// [`Error::NotFound`], and nothing is kept of the command.
+    /// [`Error::NotFound`], and turned on with no place to bind it to as
+    /// [`Error::NoMachineId`], and nothing is kept of the command.
     pub fn change_once(
         &self,
         command: crate::Command,
@@ -441,14 +444,17 @@ impl ServerStore {
             let found = match &change {
                 SettingChange::Watching(on) => set_watching(transaction, *on).map(|()| true)?,
                 SettingChange::Awake(awake) => set_awake(transaction, *awake).map(|()| true)?,
-                SettingChange::Scrobbling { service, on_in } => {
+                SettingChange::Scrobbling { service, on, place } => {
                     if !crate::service_session::set_scrobbling(
                         transaction,
                         service,
-                        on_in.as_ref(),
+                        place.as_ref().filter(|_| *on),
                         now_ms,
                     )? {
                         return Err(Error::NotFound("no session at the service"));
+                    }
+                    if *on && place.is_none() {
+                        return Err(Error::NoMachineId);
                     }
                     true
                 }

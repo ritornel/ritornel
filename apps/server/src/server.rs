@@ -976,49 +976,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_raw_copy_at_the_same_path_on_another_machine_starts_with_scrobbling_off() {
-        let scratch = Scratch::new();
-        let root = scratch.path().join("data");
-        let store = || {
-            ServerStore::open(
-                &root.join("server.db"),
-                Arc::new(SystemClock),
-                Arc::new(OsEntropy),
-            )
-            .unwrap()
-        };
-        let since = || {
-            let session = store().service_session("lastfm").unwrap().unwrap();
-            session.scrobble_from_ms
-        };
-        start(&scratch).await.stop().await.unwrap();
-        let place = crate::data_dir::DataDir::prepare(root.clone())
-            .unwrap()
-            .place()
-            .unwrap();
-        let account = ritornel_contract::Id::from_bytes([7; 16]);
-        let key = ritornel_engine::ServiceKey::new("KEY");
-        store()
-            .save_service_session("lastfm", account, "someone", &key, false)
-            .unwrap();
-        store().set_scrobbling("lastfm", Some(&place)).unwrap();
-        start(&scratch).await.stop().await.unwrap();
-        assert!(since().is_some(), "where it was turned on, it goes on");
+    async fn scrobbling_goes_on_only_on_the_machine_it_was_turned_on_on() {
+        // As a raw copy at the same path on another machine starts, and on
+        // one whose identity cannot be read.
+        let elsewhere: [fn() -> Option<String>; 2] =
+            [|| Some("another machine".to_owned()), || None];
+        for elsewhere in elsewhere {
+            let here: fn() -> Option<String> = || Some("this machine".to_owned());
+            let scratch = Scratch::new();
+            let root = scratch.path().join("data");
+            let start_on = async |machine_id| {
+                let server = Server::start(
+                    HeldDir::take(root.clone()).unwrap().on_machine(machine_id),
+                    Listen::on_port(0),
+                    Arc::new(SystemClock),
+                    Arc::new(OsEntropy),
+                )
+                .await
+                .unwrap();
+                server.stop().await.unwrap();
+            };
+            let store = || {
+                ServerStore::open(
+                    &root.join("server.db"),
+                    Arc::new(SystemClock),
+                    Arc::new(OsEntropy),
+                )
+                .unwrap()
+            };
+            let since = || {
+                let session = store().service_session("lastfm").unwrap().unwrap();
+                session.scrobble_from_ms
+            };
+            start_on(here).await;
+            let place = crate::data_dir::DataDir::prepare(root.clone())
+                .unwrap()
+                .on_machine(here)
+                .place()
+                .unwrap();
+            let account = ritornel_contract::Id::from_bytes([7; 16]);
+            let key = ritornel_engine::ServiceKey::new("KEY");
+            store()
+                .save_service_session("lastfm", account, "someone", &key, false)
+                .unwrap();
+            store().set_scrobbling("lastfm", Some(&place)).unwrap();
+            start_on(here).await;
+            assert!(since().is_some(), "where it was turned on, it goes on");
 
-        // As a copy made on another machine has it: the same path, and that
-        // machine's identity.
-        let mut on_another = serde_json::to_value(&place).unwrap();
-        on_another["machine"] = json!("another machine");
-        let on_another = serde_json::from_value(on_another).unwrap();
-        store().set_scrobbling("lastfm", Some(&on_another)).unwrap();
-        for _ in 0..2 {
-            start(&scratch).await.stop().await.unwrap();
+            start_on(elsewhere).await;
             assert_eq!(since(), None);
+            // And stays off, where it was turned on as well, until it is
+            // turned on again.
+            for machine in [elsewhere, here] {
+                start_on(machine).await;
+                assert_eq!(since(), None);
+            }
+            store().set_scrobbling("lastfm", Some(&place)).unwrap();
+            start_on(here).await;
+            assert!(since().is_some());
         }
-        // Until it is turned on here.
-        store().set_scrobbling("lastfm", Some(&place)).unwrap();
-        start(&scratch).await.stop().await.unwrap();
-        assert!(since().is_some());
     }
 
     async fn start_with(scratch: &Scratch, bounds: Bounds) -> Server {

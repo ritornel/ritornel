@@ -8,9 +8,9 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::w;
 
-/// The most UTF-16 units a GUID is read into: 36, the NUL, and room for
-/// braces.
-const UNITS: usize = 40;
+/// The UTF-16 units a GUID is read into, which is 36 and the NUL: more than
+/// enough.
+const UNITS: usize = 64;
 
 /// `MachineGuid`, from the registry's 64-bit view.
 pub fn guid() -> io::Result<String> {

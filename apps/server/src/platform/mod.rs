@@ -43,6 +43,8 @@ mod service;
 mod systemd;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
+mod linux_machine;
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_volumes;
 #[cfg(target_os = "macos")]
 mod mac_volumes;
@@ -335,9 +337,13 @@ mod tests {
 
     #[test]
     fn the_machines_identity_is_the_same_each_time_it_is_read() {
-        let id = machine_id().unwrap();
-        assert_eq!(id.trim(), id);
-        assert_eq!(machine_id().unwrap(), id);
+        // A container may have none.
+        let id = machine_id();
+        assert!(
+            id.as_ref()
+                .is_none_or(|id| !id.is_empty() && id.trim() == id)
+        );
+        assert_eq!(machine_id(), id);
     }
 
     #[test]

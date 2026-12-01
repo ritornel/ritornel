@@ -88,6 +88,9 @@ pub(crate) fn machine_id() -> Option<String> {
         .args(["-r", "-d", "1", "-c", "IOPlatformExpertDevice"])
         .output()
         .ok()?;
+    if !found.status.success() {
+        return None;
+    }
     let listed = String::from_utf8_lossy(&found.stdout);
     let (_, rest) = listed.split_once("\"IOPlatformUUID\" = \"")?;
     let (uuid, _) = rest.split_once('"')?;
