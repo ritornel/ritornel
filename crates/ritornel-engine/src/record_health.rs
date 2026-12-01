@@ -232,7 +232,8 @@ pub struct LostScrobbles {
 
 impl LibraryStore {
     /// The scrobbles that ended unknown, withdrawn or refused after the
-    /// library revision `after`, and whose echo has not come back. Those
+    /// library revision `after`, whose echo has not come back and that do
+    /// not wait to be sent again. Those
     /// refused are only of the account `signed_in`, the one there is to put
     /// right; with none signed in there are none.
     pub fn lost_scrobbles(
@@ -246,11 +247,16 @@ impl LibraryStore {
                 "WITH lost AS (
                    SELECT d.id, d.updated_at_ms, d.detail FROM history_delivery d
                    LEFT JOIN (
-                     -- The last each account took, found once and not for each row.
+                     -- The last each account took, found once and not for each row. One
+                     -- an import found there says why it is accepted, and is no answer
+                     -- since the refusal.
                      SELECT endpoint_id, max(rev) AS rev FROM history_delivery
-                     WHERE ?1 = 'refused' AND state = 'accepted' GROUP BY endpoint_id) taken
+                     WHERE ?1 = 'refused' AND state = 'accepted' AND detail IS NULL
+                     GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
                    WHERE d.state = ?1 AND d.rev > ?2 AND coalesce(d.detail, '') <> ?3
+                     -- One an import found missing waits to be sent again.
+                     AND NOT (d.state = 'unknown' AND coalesce(d.detail, '') = ?5)
                      -- A refusal is the signed-in account's, since the last it
                      -- took; another account's is not its to put right.
                      AND (d.state <> 'refused' OR (
@@ -276,6 +282,7 @@ impl LibraryStore {
                         after,
                         crate::delivery_store::ALREADY_SCROBBLED,
                         signed_in.as_deref(),
+                        crate::delivery_store::SEND_AGAIN,
                     ),
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;

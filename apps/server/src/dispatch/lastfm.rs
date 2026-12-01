@@ -654,6 +654,7 @@ mod enabled {
 #[cfg(all(test, feature = "lastfm"))]
 mod tests {
     mod now_playing;
+    mod resend;
 
     use std::sync::Arc;
 

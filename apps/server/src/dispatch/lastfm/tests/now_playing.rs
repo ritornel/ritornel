@@ -15,18 +15,20 @@ use super::{Core, Scratch, Session, SetClock, T0, call, hello, key, server_at};
 use crate::lastfm::show_settled;
 use crate::session::SessionGrant;
 
-struct Hub {
-    core: Core,
+pub(super) struct Hub {
+    pub(super) core: Core,
     dir: Scratch,
-    cli: Arc<Session>,
-    fake: FakeLastfm,
-    songs: Vec<Value>,
+    pub(super) clock: Arc<SetClock>,
+    pub(super) cli: Arc<Session>,
+    pub(super) fake: FakeLastfm,
+    pub(super) songs: Vec<Value>,
 }
 
 impl Hub {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let fake = FakeLastfm::start("someone", vec![]);
-        let (core, dir) = server_at(&Arc::new(SetClock::at(T0)), fake.base_url());
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, dir) = server_at(&clock, fake.base_url());
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(1)).unwrap();
         let folder = dir.path().join("music");
@@ -65,13 +67,14 @@ impl Hub {
         Self {
             core,
             dir,
+            clock,
             cli,
             fake,
             songs,
         }
     }
 
-    fn sign_in(&self) {
+    pub(super) fn sign_in(&self) {
         self.fake.approve_after(0);
         let start = call(&self.core, &self.cli, "lastfm.signInStart", json!({})).unwrap();
         let mut finish = key(5);
@@ -80,13 +83,13 @@ impl Hub {
         assert_eq!(done["account"], "someone");
     }
 
-    fn switch(&self, byte: u8, on: bool) {
+    pub(super) fn switch(&self, byte: u8, on: bool) {
         let mut params = key(byte);
         params["on"] = json!(on);
         call(&self.core, &self.cli, "lastfm.setScrobbling", params).unwrap();
     }
 
-    fn peer(&self, byte: u8, own: bool) -> Arc<Session> {
+    pub(super) fn peer(&self, byte: u8, own: bool) -> Arc<Session> {
         let peer = self
             .core
             .open_link(

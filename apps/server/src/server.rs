@@ -305,8 +305,8 @@ impl Server {
                     "the ReplayGain of files scanned before could not be read"
                 ),
             }
-            // A scrobble a dead run was sending may have arrived: it is
-            // never sent again.
+            // A scrobble a dead run was sending may have arrived: only an
+            // import can say.
             let abandoned = library.abandon_sending()?;
             if abandoned > 0 {
                 warn!(

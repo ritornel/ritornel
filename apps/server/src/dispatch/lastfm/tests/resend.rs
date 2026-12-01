@@ -1,0 +1,176 @@
+//! A scrobble that was never answered, through the hub's real import and
+//! sender against a loopback Last.fm.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use ritornel_contract::Id;
+use ritornel_engine::{LISTEN_RECORD_VERSION, ListenRecord, Observations, SendStamps};
+use ritornel_lastfm::fake::FakeScrobble;
+use serde_json::json;
+
+use super::now_playing::Hub;
+use super::{MINUTE, SERVICE, T0, call, key, set_zone};
+use crate::lastfm::{run_sync, scrobble_once};
+
+const BOOT: Id = Id::from_bytes([0xb0; 16]);
+
+/// Ingests a listen of the hub's first song, played whole from `start`.
+fn listen(hub: &Hub, start: i64) {
+    let appearance = hub.songs[0]["appearanceId"].clone();
+    let peer = hub.peer(0x70, false);
+    let copies = call(
+        &hub.core,
+        &peer,
+        "link.copies",
+        json!({ "appearance": appearance }),
+    )
+    .unwrap();
+    let copy = &copies["copies"][0];
+    let id = |value: &serde_json::Value| value.as_str().unwrap().parse::<Id>().unwrap();
+    let played = 43_000;
+    hub.core
+        .with_library(|_, library| {
+            let record = ListenRecord {
+                v: LISTEN_RECORD_VERSION,
+                listen_id: Id::from_bytes([0x71; 16]),
+                listener: library.default_listener().unwrap().unwrap(),
+                actor_session: None,
+                played_on_server: hub.core.server_id(),
+                appearance: id(&appearance),
+                asset: id(&copy["assetId"]),
+                copy_kind: "master".to_owned(),
+                player: None,
+                device_kind: None,
+                via: None,
+                source_item: id(&copy["sourceItemId"]),
+                source_revision: copy["revision"].as_i64().unwrap(),
+                started_at_ms: start,
+                zone: Some("Europe/Helsinki".to_owned()),
+                started_mono_ms: start - T0,
+                boot: BOOT,
+                start_reason: "user_pick".to_owned(),
+                continues: None,
+                start_position_ms: 0,
+                track_duration_ms: 43_100,
+                ms_played: played,
+                heard_ranges: vec![[0, played]],
+                heard_ranges_approximate: false,
+                max_position_ms: played,
+                seek_count: 0,
+                pause_count: 0,
+                end_position_ms: played,
+                end_reason: "finished".to_owned(),
+                ended_at_ms: start + played,
+                handoff_mono_ms: None,
+                ended_mono_ms: Some(start - T0 + played),
+                context_kind: "album".to_owned(),
+                context_ref: None,
+                shuffle: false,
+            };
+            library
+                .ingest(Observations::Listen {
+                    record: &record,
+                    stamps: SendStamps {
+                        sent_at_ms: start + MINUTE,
+                        sent_mono_ms: start - T0 + MINUTE,
+                        sent_boot: BOOT,
+                    },
+                })
+                .unwrap();
+        })
+        .unwrap();
+}
+
+/// Runs an import of the whole history, asked for by hand, to its end. The
+/// hub's clock is set in the past, so the last fortnight is not enough.
+fn import(hub: &Hub, byte: u8) {
+    let mut full = key(byte);
+    full["full"] = json!(true);
+    call(&hub.core, &hub.cli, "lastfm.sync", full).unwrap();
+    let job = hub
+        .core
+        .with_stores(|stores| stores.server().claim_job(Id::from_bytes([byte; 16])))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    run_sync(&hub.core, job, &Arc::new(AtomicBool::new(false)));
+}
+
+fn counts(hub: &Hub) -> Vec<(String, i64)> {
+    let account = hub
+        .core
+        .with_stores(|stores| stores.server().service_session(SERVICE))
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .account;
+    hub.core
+        .with_library(|_, library| library.delivery_counts(account).unwrap())
+        .unwrap()
+}
+
+fn scrobble(hub: &Hub) {
+    scrobble_once(
+        &hub.core,
+        hub.core.lastfm().unwrap(),
+        &AtomicBool::new(false),
+    );
+}
+
+#[test]
+fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_without_it() {
+    let hub = Hub::new();
+    hub.sign_in();
+    hub.switch(0x60, true);
+    set_zone(&hub.core, &hub.cli);
+    let start = T0 + MINUTE;
+    hub.clock.set(start + MINUTE);
+    listen(&hub, start);
+    // Taken to be sent, and lost with the run that took it.
+    hub.core
+        .with_library(|server, library| {
+            let session = server.service_session(SERVICE).unwrap().unwrap();
+            let from = session.scrobble_from_ms.unwrap();
+            assert_eq!(library.plan_deliveries(session.account, from).unwrap(), 1);
+            let due = library
+                .take_due_deliveries(session.account, from, 50)
+                .unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!(library.abandon_sending().unwrap(), 1);
+        })
+        .unwrap();
+    scrobble(&hub);
+    // An import that lists nothing at all shows nothing.
+    import(&hub, 0x61);
+    scrobble(&hub);
+    assert!(hub.fake.scrobbled().is_empty());
+    assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
+
+    let before = u64::try_from(T0 / 1000).unwrap() - 3_600;
+    hub.fake.add([FakeScrobble::new(
+        before,
+        "Calla Brandt",
+        "Glasshouse",
+        "Low Tide",
+    )]);
+    import(&hub, 0x62);
+    scrobble(&hub);
+    assert_eq!(
+        hub.fake
+            .scrobbled()
+            .iter()
+            .map(|sent| i64::try_from(sent.at_s).unwrap())
+            .collect::<Vec<_>>(),
+        [start / 1000]
+    );
+    assert_eq!(counts(&hub), [("accepted".to_owned(), 1)]);
+
+    // Its echo joins its play, and nothing more is sent.
+    import(&hub, 0x63);
+    scrobble(&hub);
+    assert_eq!(hub.fake.scrobbled().len(), 1);
+    assert_eq!(counts(&hub), [("accepted".to_owned(), 1)]);
+    let plays = call(&hub.core, &hub.cli, "lastfm.report", json!({})).unwrap();
+    assert_eq!(plays["echoes"], 1, "{plays}");
+}
