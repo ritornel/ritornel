@@ -721,7 +721,23 @@ async fn a_satellite_reads_the_hubs_library_through_its_link() {
 async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_offline() {
     bounded(async {
         let scratch = Scratch::new();
-        let (hub, _hub_client, satellite, _desk_client) = linked(&scratch).await;
+        support::invent(
+            &scratch.data_dir("hub"),
+            &scratch.data_dir("music"),
+            &[
+                "--albums",
+                "3",
+                "--seed",
+                "3",
+                "--cover-min",
+                "200",
+                "--cover-max",
+                "300",
+            ],
+        );
+        let hub = start(&scratch, "hub").await;
+        let hub_client = client(&scratch, "hub", &hub).await;
+        let satellite = start(&scratch, "desk").await;
         let (tx, rx) = satellite.connect_in_memory(TokenRole::Owner);
         let client = Client::over_memory(tx, rx);
         client
@@ -732,6 +748,9 @@ async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_o
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
             })
+            .await
+            .unwrap();
+        join(&client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
         let albums = client
