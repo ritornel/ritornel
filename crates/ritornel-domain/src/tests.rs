@@ -2559,6 +2559,72 @@ fn an_album_title_one_files_disc_tag_contradicts_is_left_as_it_is_for_all() {
 }
 
 #[test]
+fn tied_release_fields_follow_first_seen_order_across_folders_and_pins() {
+    let mut world = World::default();
+    for (index, (folder, title, year)) in [
+        ("Disc 1/01.flac", "Long Field", "2001"),
+        ("Bonus/02.flac", "LONG FIELD", "2002"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let track = index as i64 + 1;
+        world.add(
+            file(folder, track)
+                .song(folder, "Ninefold", 200)
+                .on(title, None, track)
+                .with(|facts| facts.date = Some(year.into())),
+        );
+        world.library.items[index].cover = Some(track);
+    }
+    for pinned in [false, true] {
+        if pinned {
+            let current = world.library.items[0].current.as_mut().unwrap();
+            current.by_user = true;
+            current.method = Method::User;
+        }
+        let resolution = world.settle();
+        assert_eq!(resolution.releases.len(), 1);
+        let release = &resolution.releases[0];
+        assert_eq!(
+            (release.title.as_deref(), release.year, release.picture),
+            (Some("Long Field"), Some(2001), Some(1)),
+            "pinned={pinned}"
+        );
+    }
+}
+
+#[test]
+fn a_retired_files_disc_tag_cannot_veto_title_or_folder_inference() {
+    for from_title in [false, true] {
+        let mut world = World::under(Policy::v2());
+        let albums = if from_title {
+            ["Field CD1", "Field CD2"]
+        } else {
+            ["Field"; 2]
+        };
+        two_folders(&mut world, ["Artist/CD1", "Artist/CD2"], albums, false);
+        world.add(
+            file("Artist/CD2/old.flac", 5)
+                .song("Earlier", "Ninefold", 200)
+                .on(albums[1], Some(3), 1),
+        );
+        world.library.items.last_mut().unwrap().retired = true;
+        let result = world.settle();
+        assert_eq!(result.releases.len(), 1);
+        assert_eq!(result.releases[0].title.as_deref(), Some("Field"));
+        assert_eq!(
+            result
+                .appearances
+                .iter()
+                .map(|a| a.disc)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(1), Some(2), Some(2)]
+        );
+    }
+}
+
+#[test]
 fn sibling_folders_that_collide_and_share_no_title_can_be_discs_of_one_release() {
     let on = Policy {
         discs_from_folders: true,

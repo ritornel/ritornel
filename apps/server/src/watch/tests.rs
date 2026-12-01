@@ -491,6 +491,10 @@ fn hidden_files_and_other_folders_are_not_changes() {
     rig.at(T0 + 20 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 1);
+    rig.changed(&[rig.music().join("...Lanterns/...Intro.flac")]);
+    rig.at(T0 + 30 * SECOND);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2);
 }
 
 #[test]

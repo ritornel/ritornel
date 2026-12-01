@@ -1922,6 +1922,27 @@ fn scrobbles_that_arrive_after_their_streams_join_them_as_a_rebuild_would() {
 }
 
 #[test]
+fn a_scrobble_just_after_a_long_stream_joins_it_as_a_rebuild_would() {
+    let rig = rig();
+    apply(
+        &rig,
+        1,
+        vec![stream(T0 - 3 * HOUR, 2 * HOUR, "Night Ferry")],
+    );
+    rig.ingest(&batch(
+        vec![record(T0 - HOUR + 5000, "Moss Arcade", "Night Ferry", 0)],
+        T0 - 3 * HOUR,
+        T0,
+    ));
+    assert_eq!(
+        rig.one("SELECT count(*) FROM play_event_observation WHERE joined_by = 'during'"),
+        "1"
+    );
+    assert_eq!(rig.one("SELECT count(*) FROM play_event"), "1");
+    assert_eq!(rebuild_changes(&rig), "0");
+}
+
+#[test]
 fn a_correction_by_time_finds_a_joined_scrobble_by_its_own_stamp() {
     let rig = rig();
     // The stream began eight seconds before its scrobble was stamped.
