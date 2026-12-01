@@ -357,7 +357,8 @@ impl Core {
         self.note_sounding(on, player);
         let (done, events) = worked.map_err(refused)?;
         let state = player.state();
-        let wants = player.wanted().is_some() || (hub.is_some() && player.unshown().is_some());
+        // On a satellite, a master it may have left is let go of too.
+        let wants = player.wanted().is_some() || hub.is_some();
         drop(library);
         self.publish_player(on, events, Some(state));
         if wants {
@@ -396,7 +397,9 @@ impl Core {
             }
             let events = ticked?;
             let state = (!events.is_empty()).then(|| player.state());
-            let wants = player.wanted().is_some();
+            // On a satellite, a master it may have left is let go of too.
+            let wants = player.wanted().is_some()
+                || (hub.is_some() && events.contains(&PlayerEvent::State));
             drop(library);
             self.publish_player(on, events, state);
             if wants {
@@ -517,9 +520,52 @@ impl Core {
         Some((fetch, hub))
     }
 
-    /// Hands the player a master pulled for it, or why it could not be.
-    /// The cache is trimmed here, with the player held, so that nothing it
-    /// is opening can be let go meanwhile.
+    /// Whether the player still waits for `fetch`.
+    pub(crate) fn awaits(&self, fetch: Fetch) -> bool {
+        self.own
+            .lock()
+            .as_ref()
+            .is_some_and(|player| player.awaits(fetch))
+    }
+
+    /// The masters on their way from the hub.
+    pub(crate) fn masters(&self) -> &crate::masters::Masters {
+        &self.masters
+    }
+
+    /// Lets go of the masters the player has left, goes on with those that were
+    /// cut off, where the hub may answer, and brings the cache within its limit, if a master has come whole since
+    /// it last was: with the player held, so that nothing it is opening can be
+    /// let go meanwhile.
+    pub(crate) fn tend_masters(&self) {
+        let awaited = self
+            .own
+            .lock()
+            .as_ref()
+            .map_or_else(Vec::new, Player::awaited);
+        self.masters.let_go_left(&awaited);
+        self.masters.go_on(&self.hub_cache);
+        let whole = self.masters.take_whole();
+        if whole.is_empty() {
+            return;
+        }
+        {
+            let player = self.own.lock();
+            let mut keep = whole;
+            if let Some(player) = player.as_ref() {
+                keep.extend(self.playing_masters(player));
+            }
+            let limit = self
+                .cache_bytes
+                .get()
+                .copied()
+                .unwrap_or(DEFAULT_CACHE_BYTES);
+            crate::hub_catalog::trim(&self.audio_cache(), limit, &keep);
+        }
+        self.hub_cache.prune_missing(&self.audio_cache());
+    }
+
+    /// Hands the player a master fetched for it, or why it could not be.
     ///
     /// One pulled through a link that has ended or been made again meanwhile
     /// is not handed over: the player, if it waits for it still, asks for it
@@ -531,33 +577,18 @@ impl Core {
         outcome: Result<engine::Copy, String>,
     ) {
         let failure_kind = self.hub_cache.take_fetch_failure(fetch.appearance);
-        let mut trimmed_cache = false;
         let handed = self.with_stores(|stores| {
             self.with_player(stores, &self.own, |player, server, library| match outcome {
                 _ if !self.uplink().is_some_and(|held| through.is_through(&held)) => {
                     Ok(((), Vec::new()))
                 }
-                Ok(copy) => {
-                    let limit = self
-                        .cache_bytes
-                        .get()
-                        .copied()
-                        .unwrap_or(DEFAULT_CACHE_BYTES);
-                    let mut keep = self.playing_masters(player);
-                    keep.extend(copy.path(&std::collections::HashMap::new()));
-                    crate::hub_catalog::trim(&self.audio_cache(), limit, &keep);
-                    trimmed_cache = true;
-                    Ok(((), player.fetched(fetch, Ok(copy), server, library)?))
-                }
+                Ok(copy) => Ok(((), player.fetched(fetch, Ok(copy), server, library)?)),
                 Err(why) if failure_kind == Some(FetchFailure::Unreachable) => {
                     Ok(((), player.fetched_unreachable(fetch, why, server)?))
                 }
                 Err(why) => Ok(((), player.fetched(fetch, Err(why), server, library)?)),
             })
         });
-        if trimmed_cache {
-            self.hub_cache.prune_missing(&self.audio_cache());
-        }
         if let Some(Err(error)) = handed {
             error!(%error, "a pulled master could not be handed to the player");
             // What it came to is said all the same.
@@ -573,7 +604,12 @@ impl Core {
     }
 
     fn catalog_through(&self, uplink: Arc<crate::uplink::Uplink>) -> HubCatalog {
-        HubCatalog::new(uplink, self.audio_cache(), Arc::clone(&self.hub_cache))
+        HubCatalog::new(
+            uplink,
+            self.audio_cache(),
+            Arc::clone(&self.hub_cache),
+            Arc::clone(&self.masters),
+        )
     }
 
     /// Whether `uplink` is this server's link to its hub still.
@@ -725,6 +761,7 @@ impl Core {
     /// Lets go of what is kept here of a hub's library: the masters pulled,
     /// their index, and its covers.
     pub(super) fn forget_hub_library(&self) {
+        self.masters.let_go_unlinked();
         self.hub_cache.clear();
         crate::hub_catalog::empty(&self.audio_cache());
         if let Err(error) = self.covers.clear() {

@@ -45,6 +45,7 @@ use std::sync::Arc;
 use ritornel_contract::{DeviceKind, OutputMode, OutputProblemReason, PlayedVia};
 use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 
+use crate::playback::arriving::Arriving;
 use crate::playback::catalog::{Catalog, Copy, TrackDisplay};
 use crate::playback::listen::{Recorder, Span};
 use crate::playback::queue::{Queue, Random, Repeat};
@@ -128,6 +129,10 @@ pub struct Fetch {
     attempt: u64,
     /// A replacement for a fetched copy that failed to open.
     retry: bool,
+    /// Where it is to play from.
+    pub position_ms: i64,
+    /// Whether it is the entry after the one that plays.
+    pub next: bool,
 }
 
 /// What opening an entry came to.
@@ -356,6 +361,9 @@ struct Loaded {
     /// where it was once a closed output is opened again.
     path: PathBuf,
     facts: FileFacts,
+    /// The master the file is read from as it arrives, where it did when it
+    /// was opened.
+    arriving: Option<Arc<Arriving>>,
     meta: TrackMeta,
     format: Format,
     duration_ms: i64,
@@ -462,7 +470,7 @@ fn no_library() -> Error {
 }
 
 /// This server's roots, by name.
-fn roots(server: &ServerStore) -> Result<HashMap<String, PathBuf>, Error> {
+pub(super) fn roots(server: &ServerStore) -> Result<HashMap<String, PathBuf>, Error> {
     Ok(server
         .roots()?
         .into_iter()
@@ -738,7 +746,11 @@ impl Player {
         });
         PlayerState {
             revision: self.revision,
-            status: self.status,
+            status: if self.starved() {
+                Status::Buffering
+            } else {
+                self.status
+            },
             current,
             position_ms: self.position(),
             duration_ms: match &self.loaded {
@@ -809,6 +821,16 @@ impl Player {
                 .is_some_and(|loaded| self.progress.span == loaded.span && self.progress.waiting)
     }
 
+    /// Whether the track that plays waits for more of its master to arrive.
+    /// Its place and its listen are kept, and it goes on by itself.
+    fn starved(&self) -> bool {
+        self.status == Status::Playing
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| self.progress.span == loaded.span && self.progress.starved)
+    }
+
     fn push_progress(&mut self, entry: Id, mono: i64, events: &mut Vec<PlayerEvent>) {
         let position_ms = self.position();
         let playing = self.progress_playing();
@@ -850,6 +872,7 @@ impl Player {
     /// makes that the current entry, and one whose audio ran out is moved
     /// on from by the tick.
     fn take_in(&mut self, events: &mut Vec<PlayerEvent>) {
+        let starved = self.starved();
         let waiting_span = self
             .loaded
             .as_ref()
@@ -896,6 +919,9 @@ impl Player {
             && self.last_progress_sent != Some((entry, self.position(), true))
         {
             self.push_progress(entry, mono, events);
+        }
+        if self.starved() != starved {
+            self.changed(events);
         }
     }
 
@@ -1184,7 +1210,7 @@ impl Player {
                 Opened::Elsewhere { retry } => {
                     // It plays once its master is here: the fetch is done
                     // off the player, which answers meanwhile.
-                    self.fetching = Some(self.ask(&entry, retry));
+                    self.fetching = Some(self.ask(&entry, retry, Some(self.position_ms)));
                     self.status = Status::Buffering;
                     return server.save_place(self.setup.player_id, self.waits_at());
                 }
@@ -1340,7 +1366,14 @@ impl Player {
             let meta = meta(self.display.as_ref(), &copy, &path);
             // A load opens the output, should the player have closed it.
             self.output_closed = false;
-            match self.renderer.load(&path, copy.facts, &meta, start, span) {
+            let arriving = copy.arriving().cloned();
+            let loaded = match &arriving {
+                Some(arriving) => self
+                    .renderer
+                    .load_arriving(&path, arriving, &meta, start, span),
+                None => self.renderer.load(&path, copy.facts, &meta, start, span),
+            };
+            match loaded {
                 Ok(format) => {
                     let duration_ms = duration_of(&copy, &format);
                     let listen = Started {
@@ -1374,11 +1407,18 @@ impl Player {
                         rate: self.renderer.rate().max(1),
                         path,
                         facts: copy.facts,
+                        arriving,
                         meta,
                     })));
                 }
                 // No other copy opens on an output that does not.
                 Err(error) if error.is_output() => return Ok(Opened::Failed(error)),
+                // Fetched for another place in it: what this takes is not here
+                // yet, and is fetched first.
+                Err(error) if error.is_not_arrived() => {
+                    elsewhere = true;
+                    retry |= self.take_fetched(&copy).is_some_and(|fetch| fetch.retry);
+                }
                 Err(error) => {
                     if let Some(fetch) = self.take_fetched(&copy) {
                         library.discard_fetched(&copy);
@@ -1767,6 +1807,7 @@ impl Player {
                 .and_then(|track| track.duration_ms)
                 .unwrap_or(i64::MAX);
             self.position_ms = position_ms.clamp(0, end.max(0));
+            self.fetch_from_here();
             // A listen held while its track is opened afresh moves too.
             self.recorder.seek_held(self.position_ms);
             self.sync(server, events);
@@ -1800,6 +1841,9 @@ impl Player {
         self.recorder.note(cut);
         let to = u64::try_from(target).unwrap_or(0);
         if let Err(failure) = self.renderer.seek(loaded.span, to, span) {
+            if failure.is_not_arrived() {
+                return self.wait_for_more(&loaded, Some(target), server, library, events);
+            }
             return self.fail_track(server, library, &failure, events);
         }
         let continues = self.recorder.open().map(|open| open.started.listen_id);
@@ -1817,6 +1861,58 @@ impl Player {
         self.ran_out = None;
         self.sync(server, events);
         self.prepare_next(server, library)
+    }
+
+    /// The current entry, waiting for its master, is to play from another place
+    /// in it: that is fetched, and no longer the place it was to.
+    fn fetch_from_here(&mut self) {
+        let Some(fetch) = self
+            .fetching
+            .filter(|fetch| self.awaits(*fetch) && fetch.position_ms != self.position_ms)
+        else {
+            return;
+        };
+        if let Some(entry) = self.entry().cloned() {
+            self.fetching = Some(self.ask(&entry, fetch.retry, Some(self.position_ms)));
+        }
+    }
+
+    /// The current entry, loaded, is to play from where nothing of its master
+    /// has arrived, at `sought`, or where it stands: it is let go and waited
+    /// for as an entry not fetched yet is, at that place and with its listen
+    /// carrying on. Paused, it waits until it is played.
+    fn wait_for_more(
+        &mut self,
+        loaded: &Loaded,
+        sought: Option<i64>,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<(), Error> {
+        let library = library.ok_or(no_library())?;
+        self.recorder.hold();
+        self.renderer.unload();
+        self.take_in(events);
+        self.position_ms = sought.unwrap_or_else(|| self.position());
+        if let Some(sought) = sought {
+            self.recorder.seek_held(sought);
+        }
+        self.loaded = None;
+        self.prepared = None;
+        self.fetching_next = None;
+        self.ran_out = None;
+        self.save(server, events);
+        self.start_reason = loaded.listen.start_reason;
+        // What it continues is the listen held, if any.
+        if self.open_listen().is_some() {
+            self.resume_listen = None;
+        }
+        if self.status.wants_sound() {
+            self.start_entry(server, library, events, false)
+        } else {
+            self.paused_buffering = true;
+            server.save_place(self.setup.player_id, self.waits_at())
+        }
     }
 
     /// Skips from the entry named. A skip that names another entry than
@@ -1921,6 +2017,16 @@ impl Player {
             && let Some(lost) = self.renderer.lost()
         {
             self.lose_output(server, &lost, &mut events)?;
+            self.changed(&mut events);
+            return Ok(events);
+        }
+        // Nothing more of its master is coming: whether the hub has it still is
+        // asked again, and the player pauses where it is if it does not answer.
+        if self.starved()
+            && let Some(loaded) = self.loaded.clone()
+            && self.renderer.cut_off().is_some()
+        {
+            self.wait_for_more(&loaded, None, server, library, &mut events)?;
             self.changed(&mut events);
             return Ok(events);
         }
@@ -2087,19 +2193,26 @@ impl Player {
         let span = self.next_span();
         let start = u64::try_from(from_ms).unwrap_or(0);
         self.output_closed = false;
-        let opened = self
-            .renderer
-            .load(&loaded.path, loaded.facts, &loaded.meta, start, span);
+        let opened = match &loaded.arriving {
+            Some(arriving) => {
+                self.renderer
+                    .load_arriving(&loaded.path, arriving, &loaded.meta, start, span)
+            }
+            None => self
+                .renderer
+                .load(&loaded.path, loaded.facts, &loaded.meta, start, span),
+        };
         match opened {
             Ok(_) => {}
             Err(failure) if failure.is_output() => {
                 self.lose_output(server, &failure, events)?;
                 return Ok(false);
             }
-            // Gone, as a master a satellite kept and has let go is: the
-            // entry is opened afresh. A file changed is never played under
-            // the listen of the one it replaced.
-            Err(failure) if failure.reason == "missing" => {
+            // Gone, as a master a satellite kept and has let go is, or still
+            // arriving where it is to play from: the entry is opened afresh. A
+            // file changed is never played under the listen of the one it
+            // replaced.
+            Err(failure) if failure.reason == "missing" || failure.is_not_arrived() => {
                 self.position_ms = from_ms;
                 self.loaded = None;
                 let library = library.ok_or(no_library())?;
@@ -2380,7 +2493,7 @@ impl Player {
             && copies.iter().all(|copy| copy.path(&roots).is_none())
         {
             // Fetched once the current track is heard, and joined then.
-            self.fetching_next = Some(self.ask(&entry, false));
+            self.fetching_next = Some(self.ask(&entry, false, None));
             return Ok(());
         }
         let display = library.track(entry.appearance)?;
@@ -2394,7 +2507,14 @@ impl Player {
             let listen = self.facts(&entry, copy, reason)?;
             let span = self.next_span();
             let meta = meta(display.as_ref(), copy, &path);
-            match self.renderer.queue_next(&path, copy.facts, &meta, span) {
+            let arriving = copy.arriving().cloned();
+            let queued = match &arriving {
+                Some(arriving) => self
+                    .renderer
+                    .queue_next_arriving(&path, arriving, &meta, span),
+                None => self.renderer.queue_next(&path, copy.facts, &meta, span),
+            };
+            match queued {
                 Ok(Some(format)) => {
                     self.take_fetched(copy);
                     let duration_ms = duration_of(copy, &format);
@@ -2414,6 +2534,7 @@ impl Player {
                         rate: self.renderer.rate().max(1),
                         path,
                         facts: copy.facts,
+                        arriving,
                         meta,
                     });
                     break;
@@ -2427,6 +2548,9 @@ impl Player {
                 Err(error) if error.is_output() => {
                     declined = true;
                     break;
+                }
+                Err(error) if error.is_not_arrived() => {
+                    retry |= self.take_fetched(copy).is_some_and(|fetch| fetch.retry);
                 }
                 Err(_) => {
                     // Keep a failed replacement for open(), which can mark the entry.
@@ -2448,7 +2572,7 @@ impl Player {
         // What was here is gone, as a copy fetched and since let go of is,
         // and the hub has it: it is fetched, to be joined.
         if opened.is_none() && !declined && copies.iter().any(Copy::is_elsewhere) {
-            self.fetching_next = Some(self.ask(&entry, retry));
+            self.fetching_next = Some(self.ask(&entry, retry, None));
             return Ok(());
         }
         self.prepared = Some(Prepared {
@@ -2490,6 +2614,34 @@ impl Player {
         }
     }
 
+    /// Whether the current entry waits for its master, to play or paused
+    /// before it could.
+    fn waits_for_master(&self) -> bool {
+        match self.status {
+            Status::Buffering => true,
+            Status::Paused => self.paused_buffering && self.loaded.is_none(),
+            Status::Playing | Status::Stopped => false,
+        }
+    }
+
+    /// Whether the player still waits for `fetch`, playing or paused.
+    pub fn awaits(&self, fetch: Fetch) -> bool {
+        let current = self
+            .fetching
+            .filter(|_| self.waits_for_master())
+            .filter(|fetching| self.entry().is_some_and(|on| on.entry_id == fetching.entry));
+        current == Some(fetch) || self.fetching_next == Some(fetch)
+    }
+
+    /// The tracks whose masters the player waits for, and reads nothing of yet.
+    pub fn awaited(&self) -> Vec<Id> {
+        let current = self
+            .current_appearance()
+            .filter(|_| self.waits_for_master());
+        let next = self.fetching_next.map(|fetch| fetch.appearance);
+        current.into_iter().chain(next).collect()
+    }
+
     /// Whether the output has handed over any of the loaded track.
     fn heard(&self) -> bool {
         self.loaded
@@ -2528,6 +2680,15 @@ impl Player {
         // A copy fetched answers whatever asked for its track; a failure only
         // the attempt that asked.
         let asked_next = self.fetching_next == Some(fetch);
+        // Still arriving, for a track left since it was fetched: kept, it would
+        // go on arriving for nothing.
+        let left = !(waiting || joins || self.awaits(fetch));
+        if outcome
+            .as_ref()
+            .is_ok_and(|copy| left && copy.arriving().is_some())
+        {
+            return Ok(events);
+        }
         if asked_next
             || (outcome.is_ok()
                 && self
@@ -2649,14 +2810,17 @@ impl Player {
             .retain(|(fetch, _)| fetch.appearance != appearance);
     }
 
-    /// A fetch of the master `entry` plays, as an attempt of its own.
-    fn ask(&mut self, entry: &Entry, retry: bool) -> Fetch {
+    /// A fetch of the master `entry` plays, as an attempt of its own: to play
+    /// from `at`, or after the current entry, from its beginning.
+    fn ask(&mut self, entry: &Entry, retry: bool, at: Option<i64>) -> Fetch {
         self.attempts += 1;
         Fetch {
             entry: entry.entry_id,
             appearance: entry.appearance,
             attempt: self.attempts,
             retry,
+            position_ms: at.unwrap_or(0).max(0),
+            next: at.is_none(),
         }
     }
 

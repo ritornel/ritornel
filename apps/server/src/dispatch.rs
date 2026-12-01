@@ -268,7 +268,9 @@ pub(crate) struct Core {
     /// What wakes the thread that delivers finished listens.
     deliveries: crate::playback::Wake,
     /// What wakes the pulling of a master a satellite's player waits for.
-    pulls: crate::playback::Wake,
+    pulls: Arc<crate::playback::Wake>,
+    /// On a satellite, the masters on their way from its hub.
+    masters: Arc<crate::masters::Masters>,
     /// What wakes the control loop of a server that had no player.
     ticks: crate::playback::Wake,
     /// For the tests alone: how long the audio route waits before each
@@ -408,6 +410,7 @@ impl Core {
         };
         let staging = crate::imports::Staging::start(dir.imports())?;
         let cache = dir.cache()?;
+        let pulls = Arc::<crate::playback::Wake>::default();
         let hub_cache = Arc::new(crate::hub_catalog::HubCache::open(Some(
             cache.join("audio-index.json"),
         )));
@@ -468,7 +471,8 @@ impl Core {
             audio_telemetry: std::sync::OnceLock::new(),
             has_player: std::sync::atomic::AtomicBool::new(false),
             deliveries: crate::playback::Wake::default(),
-            pulls: crate::playback::Wake::default(),
+            masters: Arc::new(crate::masters::Masters::new(Arc::clone(&pulls))),
+            pulls,
             ticks: crate::playback::Wake::default(),
             audio_pace: std::sync::OnceLock::new(),
             lastfm: std::sync::OnceLock::new(),

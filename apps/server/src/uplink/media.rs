@@ -1,11 +1,12 @@
 //! The connections a satellite keeps open to its hub for media, so that a
-//! wall of covers does not pay for a TLS handshake each. See "Hub and
+//! wall of covers does not pay for a TLS handshake each, nor a master for one
+//! for each part of it. See "Hub and
 //! satellites" in docs/internals/linking.md.
 
 use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use ritornel_client::{Answer, Connection, Error};
+use ritornel_client::{Answer, Connection, Error, Ranged};
 
 use super::Uplink;
 
@@ -82,6 +83,14 @@ impl Pool {
     }
 }
 
+/// Part of a master, its bytes still to be read, and the connection it comes
+/// on.
+#[derive(Debug)]
+pub(crate) struct MediaRange {
+    pub(crate) body: Ranged,
+    on: Lent,
+}
+
 impl Uplink {
     /// Fetches `GET <path>` from the hub on a connection kept open from an
     /// earlier request, or on a new one, over TLS pinned to the hub's key at
@@ -103,6 +112,32 @@ impl Uplink {
         let answer = answer?;
         self.media.keep(on);
         Ok(answer)
+    }
+
+    /// As [`get_media`](Self::get_media), for the bytes `range` of a master,
+    /// which are read from what it returns. Its connection is kept once they
+    /// have been, with [`done_with`](Self::done_with).
+    pub(crate) async fn get_media_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<MediaRange, Error> {
+        let mut on = self.media_connection().await?;
+        let credential = self.credential();
+        let mut body = on
+            .connection
+            .get_range(path, &credential, range.clone())
+            .await;
+        if self.was_stale(&on, &body) {
+            on = self.media_connection().await?;
+            body = on.connection.get_range(path, &credential, range).await;
+        }
+        Ok(MediaRange { body: body?, on })
+    }
+
+    /// Keeps the connection of a range read to its end.
+    pub(crate) fn done_with(&self, range: MediaRange) {
+        self.media.keep(range.on);
     }
 
     /// Where media is asked for now. The route is changed and the pool emptied

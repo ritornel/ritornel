@@ -18,8 +18,11 @@
 
 use std::fmt::Debug;
 use std::path::Path;
+use std::sync::Arc;
 
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
+
+use crate::playback::arriving::Arriving;
 
 /// What a loaded track is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +241,9 @@ pub struct Progress {
     /// external player loading a stream or completing a seek) so the playhead
     /// is not yet advancing.
     pub waiting: bool,
+    /// Whether it waits for more of its file to arrive, with all that has
+    /// handed over.
+    pub starved: bool,
     /// Why the output can play no more, where it cannot: a device
     /// unplugged or taken by the system, or one that stopped taking sound
     /// while playing. Nothing more is heard through it, and the next load
@@ -273,7 +279,8 @@ pub struct OutputFault {
 pub struct RenderError {
     /// What the queue entry is marked with: `unsupported_format`,
     /// `unreadable`, `missing` or `file_changed`; or `output`, where the
-    /// output failed and no track is to blame, which marks nothing.
+    /// output failed, or `not_arrived`, where the file is still arriving: no
+    /// track is to blame then, and neither marks anything.
     pub reason: &'static str,
     /// What happened, for the log.
     pub message: String,
@@ -301,6 +308,11 @@ impl RenderError {
             fault: Some(OutputFault { reason, source }),
             ..Self::new("output", message)
         }
+    }
+
+    /// Whether what it needs of the file has not arrived yet.
+    pub(crate) fn is_not_arrived(&self) -> bool {
+        self.reason == super::audio::NOT_ARRIVED
     }
 
     /// Whether the output failed, rather than the track.
@@ -358,6 +370,24 @@ pub trait Renderer: Debug + Send {
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError>;
+    /// As [`load`](Self::load), from a master still arriving that is to be
+    /// kept at `path`. It is not waited for: one whose start, or whose place
+    /// to start from, is not here yet is refused as `not_arrived`. The track
+    /// then plays as more arrives, and waits where it must
+    /// ([`Progress::starved`]).
+    fn load_arriving(
+        &mut self,
+        path: &Path,
+        _arriving: &Arc<Arriving>,
+        _meta: &TrackMeta,
+        _start_ms: u64,
+        _span: u64,
+    ) -> Result<Format, RenderError> {
+        Err(RenderError::new(
+            "unreadable",
+            format!("{} is still arriving", path.display()),
+        ))
+    }
     /// Plays the loaded track.
     fn play(&mut self);
     /// Pauses it. The frames already on their way are faded out and
@@ -431,6 +461,23 @@ pub trait Renderer: Debug + Send {
         _span: u64,
     ) -> Result<Option<Format>, RenderError> {
         Ok(None)
+    }
+
+    /// As [`queue_next`](Self::queue_next), from a master still arriving, held
+    /// to be here as [`load_arriving`](Self::load_arriving) is.
+    fn queue_next_arriving(
+        &mut self,
+        _path: &Path,
+        _arriving: &Arc<Arriving>,
+        _meta: &TrackMeta,
+        _span: u64,
+    ) -> Result<Option<Format>, RenderError> {
+        Ok(None)
+    }
+
+    /// Why no more of the file is arriving, while the track waits for it.
+    fn cut_off(&self) -> Option<String> {
+        None
     }
 
     /// Lets the queued track go, even once its decoder has it. `false` only
@@ -592,6 +639,10 @@ pub(crate) mod fake {
         output_volume: Option<(f32, bool)>,
         /// Whether the device is waiting to start or settle.
         waiting: bool,
+        /// How far into its track a file still arriving has come, if one is,
+        /// and why no more of it is coming.
+        arrived: Option<u64>,
+        cut_off: Option<String>,
     }
 
     impl std::fmt::Debug for State {
@@ -622,6 +673,13 @@ pub(crate) mod fake {
                 since
             };
             Some(self.now_ms() - since)
+        }
+
+        /// Whether the track in hand waits for more of its file.
+        fn starved(&self) -> bool {
+            let span = self.loaded.as_ref().filter(|span| !span.ended);
+            span.zip(self.arrived)
+                .is_some_and(|(span, arrived)| span.at_ms >= arrived && arrived < span.end)
         }
 
         fn say(&mut self, event: Event) {
@@ -854,6 +912,28 @@ pub(crate) mod fake {
             self.state().lengths.insert(path.into(), Err(reason));
         }
 
+        /// The file loaded, or loaded next, has come this far into its track.
+        pub(crate) fn arrived(&self, ms: u64) {
+            let mut state = self.state();
+            (state.arrived, state.cut_off) = (Some(ms), None);
+        }
+
+        /// No more of the file that is arriving is coming.
+        pub(crate) fn cut_off(&self, why: &str) {
+            self.state().cut_off = Some(why.to_owned());
+        }
+
+        /// Refuses a place in a track that has not come as far.
+        fn has_arrived(state: &State, at_ms: u64) -> Result<(), RenderError> {
+            match state.arrived {
+                Some(arrived) if at_ms >= arrived => Err(RenderError::new(
+                    crate::playback::audio::NOT_ARRIVED,
+                    "the fake says so",
+                )),
+                _ => Ok(()),
+            }
+        }
+
         /// Lets `ms` of time pass from the clock's now: a playing track is
         /// heard for that long, up to its end, and on into a queued track
         /// joined to it.
@@ -866,7 +946,8 @@ pub(crate) mod fake {
                 let Some(mut span) = state.loaded.clone().filter(|span| !span.ended) else {
                     break;
                 };
-                let heard = (ms - elapsed).min(span.end.saturating_sub(span.at_ms));
+                let here = span.end.min(state.arrived.unwrap_or(u64::MAX));
+                let heard = (ms - elapsed).min(here.saturating_sub(span.at_ms));
                 if heard > 0 && !span.began {
                     span.began = true;
                     state.say(Event::Began {
@@ -1027,6 +1108,23 @@ pub(crate) mod fake {
             Ok(format(length))
         }
 
+        fn load_arriving(
+            &mut self,
+            path: &Path,
+            _: &Arc<super::Arriving>,
+            meta: &TrackMeta,
+            start_ms: u64,
+            span: u64,
+        ) -> Result<Format, RenderError> {
+            Self::has_arrived(&self.state(), start_ms)?;
+            self.load(path, FACTS, meta, start_ms, span)
+        }
+
+        fn cut_off(&self) -> Option<String> {
+            let state = self.state();
+            state.cut_off.clone().filter(|_| state.starved())
+        }
+
         fn play(&mut self) {
             self.plays_on();
             let mut state = self.state();
@@ -1060,6 +1158,7 @@ pub(crate) mod fake {
                 return Err(RenderError::new("output", "no such span"));
             };
             let path = track.path.clone();
+            Self::has_arrived(&state, position_ms)?;
             let (now, playing) = (stamp(state.now_ms()), state.playing);
             state.let_go(now);
             state.give(span, &path, position_ms, Some(of));
@@ -1149,7 +1248,8 @@ pub(crate) mod fake {
             Progress {
                 span,
                 frames,
-                waiting: span != 0 && state.waiting,
+                waiting: span != 0 && (state.waiting || state.starved()),
+                starved: state.starved(),
                 lost: if state.lost && state.taken_over.is_some() {
                     Some("something else plays on the device")
                 } else if state.lost {

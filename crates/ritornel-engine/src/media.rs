@@ -175,7 +175,7 @@ impl MediaSource for Bounded {
 }
 
 /// The last `count` bytes before `end`.
-fn tail(file: &mut File, end: u64, count: u64) -> std::io::Result<Option<Vec<u8>>> {
+fn tail(file: &mut (impl Read + Seek), end: u64, count: u64) -> std::io::Result<Option<Vec<u8>>> {
     if end < count {
         return Ok(None);
     }
@@ -188,8 +188,8 @@ fn tail(file: &mut File, end: u64, count: u64) -> std::io::Result<Option<Vec<u8>
 /// Where the audio ends: the file's length with the trailing ID3v1,
 /// Lyrics3v2 and APEv2 tags removed, repeatedly. These are the three kinds
 /// of tag that sit after the last frame of an MP3 or a FLAC.
-pub(crate) fn audio_end(file: &mut File) -> std::io::Result<u64> {
-    let mut end = file.metadata()?.len();
+pub(crate) fn audio_end(file: &mut (impl Read + Seek)) -> std::io::Result<u64> {
+    let mut end = file.seek(SeekFrom::End(0))?;
     loop {
         let before = end;
         if tail(file, end, 128)?.is_some_and(|bytes| bytes.starts_with(b"TAG")) {

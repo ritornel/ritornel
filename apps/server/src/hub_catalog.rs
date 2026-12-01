@@ -1,8 +1,9 @@
 //! What a satellite's player reads of the library: the hub's, through the
-//! link. A track's master is pulled whole from the hub into the satellite's
-//! own cache before it plays, and kept there for the next time. The pull is
-//! done off the player ([`HubCatalog::fetch`]), which answers meanwhile.
-//! See "Hub and satellites" in docs/internals/linking.md.
+//! link. A track's master is pulled from the hub into the satellite's own
+//! cache ([`crate::masters`]), plays as it comes, and is kept there for the
+//! next time. What it takes to begin is waited for off the player
+//! ([`HubCatalog::fetch`]), which answers meanwhile. See "Hub and satellites"
+//! in docs/internals/linking.md.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -11,16 +12,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use ritornel_client::Credential;
 use ritornel_contract::methods::{LinkCopiesCall, LinkTracksCall, Method};
 use ritornel_contract::{
     ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams,
-    MasterPullSample, RpcError, TrackSummary, route,
+    MasterPullSample, RpcError, TrackSummary,
 };
-use ritornel_engine::playback::{Catalog, Copy, FileFacts, TrackDisplay};
-use ritornel_engine::{Error, SessionToken};
-use tracing::{info, warn};
+use ritornel_engine::Error;
+use ritornel_engine::playback::{Catalog, Copy, Fetch, FileFacts, Readied, TrackDisplay, ready};
+use tracing::warn;
 
+use crate::masters::{CutOff, Master, Masters};
 use crate::uplink::Uplink;
 
 /// The most tracks one `link.tracks` asks for.
@@ -34,6 +35,13 @@ const MAX_MEMORY_TRACKS: usize = 4_096;
 /// `cache_size` setting says otherwise. The oldest go first once it holds
 /// more.
 pub(crate) const DEFAULT_CACHE_BYTES: u64 = 2 << 30;
+
+/// How much of a track is to be here before it begins, so that a link that
+/// brings it no faster than it plays is not heard to stop at once.
+const AHEAD_MS: u64 = 2_000;
+
+/// Whether the player still waits for what is being fetched.
+pub(crate) type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Why a background pull of an appearance failed, so the player can tell a
 /// silent hub apart from a missing copy without changing the pull thread's
@@ -99,14 +107,14 @@ impl Checked {
 }
 
 /// What the bytes of the file at `path` hash to.
-fn digest_of(path: &Path) -> std::io::Result<String> {
+pub(crate) fn digest_of(path: &Path) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(std::fs::File::open(path)?)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// The name of a kept master's file, which its digest is kept by.
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -503,6 +511,8 @@ pub(crate) struct HubCatalog {
     cache: PathBuf,
     /// Offline fallback index of cached copies and track summaries.
     index: Arc<HubCache>,
+    /// The masters on their way.
+    masters: Arc<Masters>,
 }
 
 /// A non-blocking view of [`HubCatalog`] used while the player lock is held:
@@ -513,6 +523,7 @@ pub(crate) struct HubCatalog {
 pub(crate) struct LocalHubCatalog {
     cache: PathBuf,
     index: Arc<HubCache>,
+    masters: Arc<Masters>,
 }
 
 /// What asking the hub for an appearance's copies came to.
@@ -584,16 +595,22 @@ fn display(summary: &TrackSummary) -> TrackDisplay {
 
 /// What a file now is: its size and modification time, as the player
 /// checks them.
-fn facts_of(path: &Path) -> Option<FileFacts> {
+pub(crate) fn facts_of(path: &Path) -> Option<FileFacts> {
     Some(FileFacts::of(&std::fs::metadata(path).ok()?))
 }
 
 impl HubCatalog {
-    pub(crate) fn new(uplink: Arc<Uplink>, cache: PathBuf, index: Arc<HubCache>) -> Self {
+    pub(crate) fn new(
+        uplink: Arc<Uplink>,
+        cache: PathBuf,
+        index: Arc<HubCache>,
+        masters: Arc<Masters>,
+    ) -> Self {
         Self {
             uplink,
             cache,
             index,
+            masters,
         }
     }
 
@@ -615,6 +632,7 @@ impl HubCatalog {
         LocalHubCatalog {
             cache: self.cache.clone(),
             index: Arc::clone(&self.index),
+            masters: Arc::clone(&self.masters),
         }
     }
 
@@ -629,12 +647,6 @@ impl HubCatalog {
 
     fn read(&self, params: &LinkTracksParams) -> Result<LinkTracks, Error> {
         self.call::<LinkTracksCall>(params)
-    }
-
-    /// Where a master is kept once pulled: one file per revision, named so
-    /// that a decoder that goes by the extension finds it.
-    fn kept(&self, copy: &HubCopy) -> PathBuf {
-        kept_path(&self.cache, copy)
     }
 
     /// The copies the hub offers of an appearance, best first, distinguishing
@@ -653,22 +665,19 @@ impl HubCatalog {
         }
     }
 
-    /// Pulls the first of the hub's copies of an appearance that can be
-    /// pulled into the cache, unless one is kept already, and returns it as
-    /// the player opens it. While the hub is known not to answer, a kept one
-    /// is returned without asking it again. It may take as long as the master takes to
-    /// cross the network, so it is done off the player. Once `cancel` says
-    /// so, or its sender has gone, a pull under way ends and its partial
-    /// file is removed before this returns.
-    pub(crate) fn fetch(
-        &self,
-        appearance: Id,
-        cancel: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Copy, Error> {
+    /// Brings the first of the hub's copies of the track that `fetch` asks for
+    /// that can be had, until it can be opened where it is to play and played
+    /// for [`AHEAD_MS`], unless one is kept already, and returns it as the
+    /// player opens it. The rest of it goes on coming. While the hub is known
+    /// not to answer, a kept one is returned without asking it again.
+    ///
+    /// It may take as long as that much takes to cross the network, so it is
+    /// done off the player, and it ends once the fetch is no longer `wanted`.
+    pub(crate) fn fetch(&self, fetch: Fetch, wanted: &Wanted) -> Result<Copy, Error> {
+        let appearance = fetch.appearance;
         if self.uplink.away()
-            && let Some(copy) = self.index.cached_copy(appearance, &self.cache)
+            && let Some(copy) = self.at_hand(fetch, wanted)
         {
-            self.index.record_cache_hit();
             return Ok(copy);
         }
         let mut copies = match self.offered(appearance) {
@@ -679,8 +688,7 @@ impl HubCatalog {
                 copies
             }
             Offered::Unreachable(why) => {
-                if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
-                    self.index.record_cache_hit();
+                if let Some(copy) = self.at_hand(fetch, wanted) {
                     return Ok(copy);
                 }
                 self.learn(|index| {
@@ -706,22 +714,12 @@ impl HubCatalog {
         let mut last = Error::Playback("the hub has no copy of this track".to_owned());
         let mut all_unreachable = true;
         for copy in &copies {
-            if *cancel.borrow() {
-                return Err(stopping());
-            }
-            match self.pull(appearance, copy, cancel) {
-                Ok(pulled) => {
-                    let Pulled {
-                        path,
-                        facts,
-                        digest,
-                    } = pulled;
-                    self.learn(|index| {
-                        index.record_cached_copy(appearance, copy.clone(), digest);
-                    });
-                    return Ok(fetched(copy, path, facts));
-                }
+            match self.bring(fetch, copy, wanted) {
+                Ok(copy) => return Ok(copy),
                 Err(error) => {
+                    if !wanted() {
+                        return Err(error);
+                    }
                     if !matches!(error, Error::HubUnreachable(_)) {
                         all_unreachable = false;
                     }
@@ -730,8 +728,7 @@ impl HubCatalog {
             }
         }
         // The hub went as it was asked for them.
-        if all_unreachable && let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
-            self.index.record_cache_hit();
+        if all_unreachable && let Some(copy) = self.at_hand(fetch, wanted) {
             return Ok(copy);
         }
         let failure = if all_unreachable {
@@ -743,163 +740,92 @@ impl HubCatalog {
         Err(last)
     }
 
-    /// The master, pulled from the hub if it is not kept here already. A
-    /// pull cut off by the link's token being replaced, which ends what the
-    /// old one had open, is made again with the new one.
-    fn pull(
-        &self,
-        appearance: Id,
-        copy: &HubCopy,
-        cancel: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Pulled, Error> {
-        let token = self.uplink.token();
-        let pulled = self.pull_once(appearance, copy, &token, cancel);
-        let now = self.uplink.token();
-        if pulled.is_err() && now.hash() != token.hash() && !*cancel.borrow() {
-            return self.pull_once(appearance, copy, &now, cancel);
+    /// What plays of the track without the hub: a kept master, or one cut off
+    /// on its way that has come as far as it is to play from.
+    fn at_hand(&self, fetch: Fetch, wanted: &Wanted) -> Option<Copy> {
+        if let Some(copy) = self.index.cached_copy(fetch.appearance, &self.cache) {
+            self.index.record_cache_hit();
+            return Some(copy);
         }
-        pulled
+        let master = self.masters.of(fetch.appearance, &self.uplink)?;
+        master.cut_off()?;
+        let readied = self.ready(fetch, &master, wanted);
+        (readied == Readied::Ready).then(|| fetching(&master))
     }
 
-    fn pull_once(
-        &self,
-        appearance: Id,
-        copy: &HubCopy,
-        token: &SessionToken,
-        cancel: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Pulled, Error> {
-        let kept = self.kept(copy);
+    /// The master, kept here already, or on its way and come as far as the
+    /// player needs to open it.
+    fn bring(&self, fetch: Fetch, copy: &HubCopy, wanted: &Wanted) -> Result<Copy, Error> {
+        let kept = kept_path(&self.cache, copy);
+        if !fetch.next {
+            self.masters.let_go_unread(&kept);
+        }
         // Kept already, as it was pulled. A kept master's time is never
         // changed: the player may have it open, and a file whose time changes
         // is one it no longer plays. So the cache lets go of the oldest pulled
         // first.
         if let Some(Checked::Sound(facts)) = self.index.check(&kept, copy) {
             self.index.record_cache_hit();
-            return Ok(Pulled {
-                path: kept,
-                facts,
-                digest: None,
-            });
+            self.learn(|index| index.record_cached_copy(fetch.appearance, copy.clone(), None));
+            return Ok(fetched(copy, kept, facts));
         }
-        self.index.record_cache_miss();
-        let route_to = self.uplink.route().ok_or(Error::HubUnreachable(
-            "the link has no route to the hub".to_owned(),
-        ))?;
-        std::fs::create_dir_all(&self.cache).map_err(Error::Io)?;
-        let part = kept.with_extension("part");
-        let path = format!(
-            "{}/{appearance}/{}/{}",
-            route::AUDIO,
-            copy.source_item_id,
-            copy.revision
-        );
-        let credential = Credential::new(token.expose());
-        let started = std::time::Instant::now();
-        let mut cancel = cancel.clone();
-        let pulled = self.uplink.block_on(async {
-            // Over TLS pinned to the hub's key, as everything of the link is.
-            let pull = async {
-                let stream = self
-                    .uplink
-                    .dial(route_to)
-                    .await
-                    .map_err(|error| (true, error))?;
-                ritornel_client::download_over(
-                    stream,
-                    route_to,
-                    &path,
-                    &credential,
-                    &part,
-                    copy.size_bytes,
-                )
-                .await
-                .map_err(|error| {
-                    let transient = matches!(error, ritornel_client::Error::Transport(_));
-                    (transient, error.to_string())
-                })
-            };
-            tokio::select! {
-                pulled = pull => Some(pulled),
-                _ = cancel.wait_for(|cancelled| *cancelled) => None,
-            }
-        });
-        // Cancelled, or cut short by the stop: the download, and the file
-        // it wrote to, are dropped by now.
-        let Some(pulled) = pulled.flatten() else {
-            discard(&part);
-            return Err(if self.uplink.ended() {
-                link_over()
-            } else {
-                stopping()
-            });
-        };
-        match pulled {
-            Ok(bytes) if bytes == copy.size_bytes => {
-                // Of what the file holds, so that a kept master is held to
-                // what was written.
-                let digest = digest_of(&part)
-                    .inspect_err(|_| discard(&part))
-                    .map_err(Error::Io)?;
-                let Some(renamed) = self.uplink.while_linked(|| std::fs::rename(&part, &kept))
-                else {
-                    discard(&part);
-                    return Err(link_over());
-                };
-                renamed
-                    .inspect_err(|_| {
-                        discard(&part);
-                    })
-                    .map_err(Error::Io)?;
-                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                self.index.record_pull(bytes, duration_ms);
-                info!(
-                    source_item = %copy.source_item_id,
-                    bytes,
-                    ms = duration_ms,
-                    "a master was pulled from the hub"
-                );
-                Ok(Pulled {
-                    facts: facts_of(&kept).ok_or_else(|| {
-                        Error::Playback("the master pulled is no longer here".to_owned())
-                    })?,
-                    digest: Some((file_name(&kept), digest)),
-                    path: kept,
-                })
-            }
-            Ok(bytes) => {
-                discard(&part);
-                Err(Error::Playback(format!(
-                    "the hub sent {bytes} bytes of a master of {}",
-                    copy.size_bytes
-                )))
-            }
-            Err((true, error)) => {
-                discard(&part);
-                Err(Error::HubUnreachable(format!(
-                    "the master could not be pulled from the hub: {error}"
-                )))
-            }
-            Err((false, error)) => {
-                discard(&part);
-                Err(Error::Playback(format!(
-                    "the master could not be pulled from the hub: {error}"
-                )))
-            }
+        if fetch.next && !self.masters.wait_for_others(&kept, &**wanted) {
+            return Err(self.unwanted());
+        }
+        let master = self
+            .uplink
+            .while_linked(|| {
+                let (uplink, index) = (&self.uplink, &self.index);
+                self.masters
+                    .pull(fetch.appearance, copy, &kept, uplink, index)
+            })
+            .ok_or_else(link_over)?
+            .map_err(Error::Io)?;
+        let pulled = "the master could not be pulled from the hub";
+        match self.ready(fetch, &master, wanted) {
+            // One that cannot be played is the player's to say so of.
+            Readied::Ready | Readied::Unplayable => Ok(fetching(&master)),
+            Readied::Unwanted => Err(self.unwanted()),
+            Readied::CutOff(why) => Err(match master.cut_off() {
+                Some(CutOff::Gone(why)) => Error::Playback(format!("{pulled}: {why}")),
+                _ if self.uplink.ended() => link_over(),
+                _ => Error::HubUnreachable(format!("{pulled}: {why}")),
+            }),
+        }
+    }
+
+    fn ready(&self, fetch: Fetch, master: &Master, wanted: &Wanted) -> Readied {
+        let (wanted, uplink) = (Arc::clone(wanted), Arc::clone(&self.uplink));
+        let from_ms = u64::try_from(fetch.position_ms).unwrap_or(0);
+        ready(
+            master.kept(),
+            master.arriving(),
+            (from_ms, AHEAD_MS),
+            move || wanted() && !uplink.stopped(),
+        )
+    }
+
+    /// What a fetch that ended early says.
+    fn unwanted(&self) -> Error {
+        if self.uplink.ended() {
+            link_over()
+        } else {
+            Error::HubUnreachable("the master is no longer waited for".to_owned())
         }
     }
 }
 
-/// A master kept in the cache, checked or just pulled.
-struct Pulled {
-    path: PathBuf,
-    facts: FileFacts,
-    /// Its file's name and what its bytes hash to, where it was just pulled.
-    digest: Option<(String, String)>,
-}
-
-/// What a pull the server's stop ended says.
-fn stopping() -> Error {
-    Error::Playback("the server is stopping".to_owned())
+/// A master on its way, as the player opens it.
+fn fetching(master: &Master) -> Copy {
+    let copy = master.copy();
+    Copy::fetching(
+        copy.source_item_id,
+        copy.revision,
+        copy.asset_id,
+        copy.duration_ms,
+        master.kept().to_owned(),
+        Arc::clone(master.arriving()),
+    )
 }
 
 /// What a pull cut short by its link ending says: nothing is known of the
@@ -909,7 +835,7 @@ fn link_over() -> Error {
 }
 
 /// Removes a partial download or a cached master that failed to open.
-fn discard(path: &Path) {
+pub(crate) fn discard(path: &Path) {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             warn!(%error, path = %path.display(), "a cached audio file could not be removed");
@@ -1138,7 +1064,12 @@ impl Catalog for LocalHubCatalog {
 
     fn discard_fetched(&self, copy: &Copy) {
         self.could_not_play(copy.source_item(), copy.revision_no());
-        if let Some(path) = copy.path(&HashMap::new())
+        let path = copy.path(&HashMap::new());
+        if let (Some(arriving), Some(path)) = (copy.arriving(), &path) {
+            self.masters.let_go_of(arriving, path);
+            return;
+        }
+        if let Some(path) = path
             && path.parent() == Some(self.cache.as_path())
             && facts_of(&path) == Some(copy.facts())
         {
@@ -1271,6 +1202,7 @@ mod tests {
         let local = LocalHubCatalog {
             cache: std::path::PathBuf::new(),
             index: std::sync::Arc::new(cache),
+            masters: std::sync::Arc::default(),
         };
         local.could_not_play(copies[0].source_item_id, 1);
         local.index.put_undecodable_last(&mut copies);

@@ -232,6 +232,7 @@ impl State {
             span,
             frames,
             waiting,
+            starved: false,
             lost: self
                 .lost
                 .is_some()

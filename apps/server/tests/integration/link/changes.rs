@@ -60,7 +60,7 @@ async fn unlink_as(
         .await
 }
 
-async fn unlink(
+pub(super) async fn unlink(
     client: &Client,
     server_id: Option<Id>,
 ) -> Result<LinkStatus, ritornel_client::Error> {
@@ -362,6 +362,7 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
         delivered(&scratch).await;
+        kept_masters(&scratch, &ids).await;
         assert!(!cached(&scratch).is_empty());
         let port = hub.endpoint().port();
         drop(hub_client);
@@ -628,6 +629,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
         // Pulled, so that it plays with the hub away.
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: ids.clone() }).await;
+        kept_masters(&scratch, &ids).await;
         delivered(&scratch).await;
         let before = at_hub(&scratch, desk.server_id()).len();
         let port = hub.endpoint().port();

@@ -493,15 +493,10 @@ impl Rig {
     fn seek(&mut self, position_ms: i64) {
         let request = self.request("playback.seek");
         let entry = self.entry();
+        let catalog = Away::new(&self.library, &self.away);
         let done = self
             .player
-            .seek(
-                request,
-                entry,
-                position_ms,
-                &self.server,
-                Some(&self.library),
-            )
+            .seek(request, entry, position_ms, &self.server, Some(&catalog))
             .unwrap();
         self.note(&done.events);
     }
@@ -3938,6 +3933,43 @@ impl Rig {
         self.note(&events);
     }
 
+    /// Hands back the master the player waits for while it still arrives,
+    /// come as far as `arrived` milliseconds into its track.
+    /// What is left of it once the player has been handed it.
+    fn hand_back_arriving(
+        &mut self,
+        fetch: super::Fetch,
+        arrived: u64,
+    ) -> std::sync::Weak<super::arriving::Arriving> {
+        let scratch = crate::testing::Scratch::new();
+        let part = scratch.path().join("master.part");
+        let arriving = super::arriving::Arriving::made(&part, 1_000, 1, 512);
+        let arriving = Arc::new(arriving);
+        let held = Arc::downgrade(&arriving);
+        let mut copies = self
+            .library
+            .copies(fetch.appearance, self.identity.server_id)
+            .unwrap();
+        let whole = copies.remove(0);
+        let roots = super::player::roots(&self.server).unwrap();
+        let copy = super::Copy::fetching(
+            whole.source_item(),
+            whole.revision_no(),
+            whole.asset(),
+            whole.duration_ms(),
+            whole.path(&roots).unwrap(),
+            arriving,
+        );
+        self.fake.arrived(arrived);
+        let catalog = Away::new(&self.library, &self.away);
+        let events = self
+            .player
+            .fetched(fetch, Ok(copy), &self.server, Some(&catalog))
+            .unwrap();
+        self.note(&events);
+        held
+    }
+
     /// The tracks at `at` in the album are elsewhere.
     fn elsewhere(&mut self, at: &[usize]) {
         self.away.extend(at.iter().map(|at| self.tracks[*at]));
@@ -4993,4 +5025,242 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
             .as_deref(),
         Some("file_changed")
     );
+}
+
+/// A player that plays the first track as it arrives, a minute of it here and
+/// five seconds heard.
+fn playing_as_it_arrives() -> Rig {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0, 1, 2]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!((wanted.position_ms, wanted.next), (0, false));
+    rig.hand_back_arriving(wanted, 60_000);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    rig.pass(5_000);
+    rig
+}
+
+#[test]
+fn a_seek_past_what_has_arrived_buffers_and_carries_the_listen_on_from_there() {
+    let mut rig = playing_as_it_arrives();
+    // Within what is here it is a seek like any other.
+    rig.seek(30_000);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    rig.pass(1_000);
+    let before = rig.began.len();
+    rig.seek(120_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.position_ms),
+        (Status::Buffering, 120_000)
+    );
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!(
+        (wanted.appearance, wanted.position_ms, wanted.next),
+        (rig.tracks[0], 120_000, false)
+    );
+    assert!(rig.player.awaits(wanted));
+    // Sought again meanwhile: what was fetched for the first place is not
+    // here for the second, which is asked for, and nothing is blamed.
+    rig.seek(200_000);
+    rig.hand_back_arriving(wanted, 130_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.position_ms),
+        (Status::Buffering, 200_000)
+    );
+    let again = rig.player.wanted().unwrap();
+    assert_eq!(again.position_ms, 200_000);
+    assert!(!rig.player.awaits(wanted));
+    rig.hand_back_arriving(again, 240_000);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    rig.pass(10_000);
+    assert_eq!(rig.player.state().position_ms, 210_000);
+    assert_eq!(rig.began.len(), before + 1);
+    rig.pause();
+    let [listen] = rig.staged().try_into().unwrap();
+    assert_eq!(listen.heard.ms_played, 16_000);
+    assert_eq!(listen.heard.seek_count, 3);
+    assert_eq!(listen.ended, None);
+    assert_eq!(rig.queue()[0].2, None);
+}
+
+#[test]
+fn a_paused_seek_past_what_has_arrived_waits_for_it_once_played() {
+    let mut rig = playing_as_it_arrives();
+    rig.pause();
+    rig.seek(120_000);
+    let state = rig.player.state();
+    assert_eq!((state.status, state.position_ms), (Status::Paused, 120_000));
+    assert_eq!(rig.player.wanted(), None);
+    rig.wait(60_000);
+    rig.resume();
+    assert_eq!(rig.player.state().status, Status::Buffering);
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!(wanted.position_ms, 120_000);
+    rig.hand_back_arriving(wanted, 240_000);
+    rig.pass(5_000);
+    let [listen] = rig.staged().try_into().unwrap();
+    assert_eq!(listen.heard.ms_played, 10_000);
+    assert_eq!(listen.heard.pause_count, 1);
+    assert_eq!(listen.ended, None);
+}
+
+#[test]
+fn a_track_that_outruns_its_arrival_buffers_where_it_is_and_goes_on_by_itself() {
+    let mut rig = playing_as_it_arrives();
+    rig.pass(60_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.position_ms),
+        (Status::Buffering, 60_000)
+    );
+    // It is loaded still, and waits for nothing to be fetched.
+    assert!(state.current.unwrap().format.is_some());
+    assert!(!rig.player.progress_playing());
+    assert_eq!(rig.player.wanted().map(|fetch| fetch.next), Some(true));
+    rig.fake.arrived(120_000);
+    rig.pass(10_000);
+    let state = rig.player.state();
+    assert_eq!((state.status, state.position_ms), (Status::Playing, 70_000));
+    rig.pause();
+    let [listen] = rig.staged().try_into().unwrap();
+    assert_eq!(listen.heard.ms_played, 70_000);
+    assert_eq!(rig.began.len(), 1);
+}
+
+#[test]
+fn a_hub_lost_as_a_track_waits_for_more_pauses_it_there_and_blames_nothing() {
+    let mut rig = playing_as_it_arrives();
+    rig.fake.cut_off("the hub has gone");
+    // What has come plays on.
+    rig.pass(50_000);
+    assert_eq!(rig.player.state().status, Status::Playing);
+    rig.pass(10_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.position_ms),
+        (Status::Buffering, 60_000)
+    );
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!((wanted.position_ms, wanted.next), (60_000, false));
+    let events = rig
+        .player
+        .fetched_unreachable(wanted, "the hub does not answer".to_owned(), &rig.server)
+        .unwrap();
+    rig.note(&events);
+    let state = rig.player.state();
+    assert_eq!((state.status, state.position_ms), (Status::Paused, 60_000));
+    assert_eq!(rig.queue()[0].2, None);
+    assert_eq!(rig.staged()[0].ended, None);
+
+    // Played on once it is back, as the listen it was.
+    rig.resume();
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!(wanted.position_ms, 60_000);
+    rig.hand_back_arriving(wanted, 240_000);
+    rig.pass(10_000);
+    let state = rig.player.state();
+    assert_eq!((state.status, state.position_ms), (Status::Playing, 70_000));
+    rig.pause();
+    let [listen] = rig.staged().try_into().unwrap();
+    assert_eq!(listen.heard.ms_played, 70_000);
+    assert_eq!(listen.ended, None);
+}
+
+#[test]
+fn a_seek_while_another_is_waited_for_is_fetched_in_its_place() {
+    let mut rig = playing_as_it_arrives();
+    rig.seek(200_000);
+    let far = rig.player.wanted().unwrap();
+    assert_eq!(far.position_ms, 200_000);
+    // Back to what is here, before anything came of the first.
+    rig.seek(30_000);
+    assert!(!rig.player.awaits(far));
+    let back = rig.player.wanted().unwrap();
+    assert_eq!((back.position_ms, back.entry), (30_000, far.entry));
+    assert!(rig.player.awaits(back));
+    // What comes of the first says nothing of this one.
+    rig.fetched(far, Err("no longer waited for".to_owned()));
+    assert_eq!(rig.player.state().status, Status::Buffering);
+    rig.hand_back_arriving(back, 60_000);
+    rig.pass(1_000);
+    let state = rig.player.state();
+    assert_eq!((state.status, state.position_ms), (Status::Playing, 31_000));
+    assert_eq!(rig.queue()[0].2, None);
+
+    // Paused as it waits, too.
+    rig.seek(200_000);
+    rig.pause();
+    let far = rig.player.state().position_ms;
+    assert_eq!(far, 200_000);
+    rig.seek(20_000);
+    rig.resume();
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!(wanted.position_ms, 20_000);
+}
+
+#[test]
+fn a_master_is_awaited_until_it_is_played_or_left() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0, 1, 2]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    let tracks = rig.tracks.clone();
+    assert_eq!(rig.player.awaited(), tracks[..1]);
+    rig.pause();
+    // A pause goes on waiting for it.
+    assert!(rig.player.awaits(wanted));
+    assert_eq!(rig.player.awaited(), tracks[..1]);
+    rig.stop();
+    assert!(!rig.player.awaits(wanted));
+    assert_eq!(rig.player.awaited(), []);
+
+    rig.resume();
+    let wanted = rig.player.wanted().unwrap();
+    rig.skip(Direction::Next);
+    assert!(!rig.player.awaits(wanted));
+    assert_eq!(rig.player.awaited(), tracks[1..2]);
+    let wanted = rig.player.wanted().unwrap();
+    rig.hand_back_arriving(wanted, 240_000);
+    assert!(!rig.player.awaits(wanted));
+    rig.pass(1_000);
+    // And the one after it, once this is heard.
+    let next = rig.player.wanted().unwrap();
+    assert!(rig.player.awaits(next));
+    assert_eq!(rig.player.awaited(), tracks[2..3]);
+    rig.stop();
+    assert!(!rig.player.awaits(next));
+    assert_eq!(rig.player.awaited(), []);
+}
+
+#[test]
+fn a_master_fetched_as_its_track_is_left_is_not_held_when_it_is_handed_over() {
+    for leave in [Rig::stop as fn(&mut Rig), |rig: &mut Rig| {
+        rig.skip(Direction::Next);
+    }] {
+        // The one to play, fetched and not handed over yet.
+        let mut rig = Rig::new();
+        rig.elsewhere(&[0, 1, 2]);
+        rig.play(0);
+        let wanted = rig.player.wanted().unwrap();
+        leave(&mut rig);
+        assert!(rig.hand_back_arriving(wanted, 60_000).upgrade().is_none());
+        // And the one after it.
+        let mut rig = playing_as_it_arrives();
+        let next = rig.player.wanted().unwrap();
+        assert!(next.next);
+        rig.stop();
+        assert!(rig.hand_back_arriving(next, 60_000).upgrade().is_none());
+    }
+    // One paused as it waits is held for when it plays.
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    rig.pause();
+    assert!(rig.hand_back_arriving(wanted, 60_000).upgrade().is_some());
+    rig.resume();
+    assert_eq!(rig.player.state().status, Status::Playing);
 }

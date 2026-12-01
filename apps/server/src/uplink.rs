@@ -238,7 +238,7 @@ impl Uplink {
 
     /// Resolves once the time a stop gave the hub has run out, and never
     /// while the server is not stopping.
-    async fn stop_passed(&self) {
+    pub(crate) async fn stop_passed(&self) {
         let mut stop_by = self.stop_by.subscribe();
         let by = match stop_by.wait_for(Option::is_some).await {
             Ok(by) => *by,
@@ -857,12 +857,10 @@ impl Uplink {
         }
     }
 
-    /// Runs `work` on the server's runtime and waits for it, for what goes
-    /// to the hub other than calls, such as a master pulled: never past a
-    /// stop's deadline. `None` if that ran out first, and `work` was
-    /// dropped.
-    pub(crate) fn block_on<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
-        self.wait_on(None, work)
+    /// Runs `work`, for what goes to the hub other than calls, such as a master
+    /// pulled, on the server's runtime.
+    pub(crate) fn spawn(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(work);
     }
 
     /// Tells the hub that the session no longer follows these topics, on
