@@ -40,6 +40,7 @@ pub mod backup;
 mod clock;
 pub mod covers;
 mod delivery_store;
+#[cfg(feature = "portable-sync")]
 mod device_log;
 mod entropy;
 mod error;
@@ -92,6 +93,7 @@ mod service_session;
 mod sqlite;
 mod stats;
 mod stream_import;
+#[cfg(feature = "portable-sync")]
 pub mod sync;
 #[cfg(test)]
 mod sync_schema_tests;
@@ -114,6 +116,7 @@ pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, SEND_WITHIN_MS, Settled,
 };
+#[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;

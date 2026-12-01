@@ -362,17 +362,16 @@ async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
         };
         let (one, two, ()) = tokio::join!(one, two, control);
         let (one, two) = (one.unwrap(), two.unwrap());
-        assert_ne!(one.expected().digest, two.expected().digest);
+        assert_ne!(one.digest, two.digest);
         assert_ne!(one.id(), two.id());
         assert!(started.try_recv().is_err());
         for copy in [&one, &two] {
             let bytes = bytes_of(copy).await;
-            let expected = copy.expected();
-            assert_eq!(expected.signature.bytes, bytes.len() as u64);
-            assert_eq!(expected.digest.0, *blake3::hash(&bytes).as_bytes());
+            assert_eq!(copy.bytes, bytes.len() as u64);
+            assert_eq!(copy.digest, blake3::hash(&bytes));
             assert_eq!(copy.codec(), Codec::Mp3);
             // A short file's sample is all of it.
-            assert_eq!(expected.signature.sampled, expected.digest);
+            assert_eq!(copy.sampled, copy.digest);
         }
         // Made again later, the copy is the same bytes.
         let again = setup
@@ -380,7 +379,7 @@ async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
             .prepare(transfer(0, encode(), titled("One")))
             .await
             .unwrap();
-        assert_eq!(again.expected(), one.expected());
+        assert_eq!(again.digest, one.digest);
     };
     tokio::time::timeout(WAIT, work).await.unwrap();
 }

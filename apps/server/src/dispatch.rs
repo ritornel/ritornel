@@ -58,6 +58,10 @@ mod backup;
 mod calls;
 mod churn;
 mod corrections;
+#[cfg(feature = "portable-sync")]
+mod devices;
+#[cfg(not(feature = "portable-sync"))]
+#[path = "dispatch/no_devices.rs"]
 mod devices;
 mod export;
 mod external;
@@ -86,10 +90,11 @@ pub(crate) use transcode::Transcodes;
 pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
+#[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
 pub(crate) use external::{Slot, follow_devices};
 use lists::Fanout;
-pub(crate) use lists::NoCover;
+pub use lists::NoCover;
 #[cfg(feature = "media-session")]
 pub(crate) use media_target::run as follow_player;
 #[cfg(feature = "media-session")]
@@ -185,6 +190,7 @@ impl Stores {
 pub(crate) struct Core {
     devices: tokio::sync::watch::Sender<crate::external::discovery::Devices>,
     /// The players and folders the library is synced to.
+    #[cfg(feature = "portable-sync")]
     synced: crate::devices::Devices,
     discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
@@ -364,8 +370,12 @@ impl Core {
         entropy: Arc<dyn Entropy>,
         bounds: Bounds,
     ) -> Result<Self, Error> {
+        #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Devices::default();
+        #[cfg(feature = "portable-sync")]
         let fanout = Arc::new(Fanout::telling(synced.lines()));
+        #[cfg(not(feature = "portable-sync"))]
+        let fanout = Arc::new(Fanout::default());
         if let Some(library) = stores
             .library
             .read()
@@ -408,6 +418,7 @@ impl Core {
         })?;
         Ok(Self {
             fanout,
+            #[cfg(feature = "portable-sync")]
             synced,
             devices: tokio::sync::watch::channel(Default::default()).0,
             discovery_config: Default::default(),
@@ -483,21 +494,25 @@ impl Core {
     }
 
     /// The players and folders the library is synced to.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn synced(&self) -> &crate::devices::Devices {
         &self.synced
     }
 
     /// A new ID.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
         ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
     }
 
     /// A new ID, for a device to compare.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn new_token(&self) -> Result<ritornel_device::Token, ritornel_engine::Error> {
         Ok(ritornel_device::Token(*self.new_id()?.as_bytes()))
     }
 
     /// The runtime the server runs on.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }
@@ -777,6 +792,13 @@ impl Core {
         // fallback, including before the first connection after startup.
         if matches!(this.role, ServerRole::Hub | ServerRole::Satellite) {
             capabilities.push(capability::PLAYERS.to_owned());
+        }
+        let syncs_devices = match this.role {
+            ServerRole::Hub => cfg!(feature = "portable-sync"),
+            ServerRole::Satellite => self.uplink().is_some_and(|link| link.hub_syncs_devices()),
+            ServerRole::Unassigned => false,
+        };
+        if syncs_devices {
             capabilities.push(capability::DEVICES.to_owned());
         }
         if self.has_player() {
@@ -1368,6 +1390,7 @@ impl Core {
             LibraryCreate::NAME => run::<LibraryCreate>(params, |params| {
                 let created = self.create_library(stores, session, &params);
                 self.wake_watch();
+                #[cfg(feature = "portable-sync")]
                 self.look_at_devices();
                 created
             }),

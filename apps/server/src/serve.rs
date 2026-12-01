@@ -100,6 +100,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         audio_pace: None,
         log_level: Some(settings.log_level),
         origins: settings.origins,
+        #[cfg(feature = "portable-sync")]
         devices: crate::DevicesRun {
             // `RITORNEL_TEST_NO_VOLUMES`, for the tests alone, leaves the
             // machine's own players and cards out of them.

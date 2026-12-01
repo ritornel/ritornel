@@ -289,6 +289,19 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
             ServerRole::Satellite
         );
 
+        // Device calls are served at the hub, including when reached through a satellite.
+        assert_eq!(
+            descriptor.has(capability::DEVICES),
+            cfg!(feature = "portable-sync")
+        );
+        assert_eq!(
+            ritornel_client::descriptor(desk.endpoint())
+                .await
+                .unwrap()
+                .has(capability::DEVICES),
+            descriptor.has(capability::DEVICES)
+        );
+
         // The hub knows it, and has it in the library's registry.
         let at_hub = hub_client
             .call::<LinkStatusCall>(&NoParams {})
@@ -700,6 +713,55 @@ async fn a_satellite_reads_the_hubs_library_through_its_link() {
         let hub = status.hub.unwrap();
         assert_eq!(hub.answers, Some(true));
         assert!(hub.since_ms.is_some() && hub.problem.is_none());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_offline() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, _hub_client, satellite, _desk_client) = linked(&scratch).await;
+        let (tx, rx) = satellite.connect_in_memory(TokenRole::Owner);
+        let client = Client::over_memory(tx, rx);
+        client
+            .hello(&HelloParams {
+                presence: None,
+                name: "embedded player".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1".to_owned(),
+                contract_version: CONTRACT_VERSION,
+            })
+            .await
+            .unwrap();
+        let albums = client
+            .list_open(&ListOpenParams {
+                kind: ListKind::Albums,
+                ..songs()
+            })
+            .await
+            .unwrap();
+        let art = albums
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Album(album) => album.art_id,
+                _ => None,
+            })
+            .unwrap();
+        let jpeg = satellite.cover(art, 128).await.unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        assert_eq!(jpeg, hub.cover(art, 128).await.unwrap());
+        hub.stop().await.unwrap();
+        assert_eq!(satellite.cover(art, 128).await.unwrap(), jpeg);
+        assert_eq!(
+            satellite.cover(art, 100).await,
+            Err(ritornel_server::NoCover::NotFound)
+        );
+        assert_eq!(
+            satellite.cover(art, 96).await,
+            Err(ritornel_server::NoCover::Unavailable)
+        );
     })
     .await;
 }
@@ -5162,6 +5224,7 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
 }
 
 #[tokio::test]
+#[cfg(feature = "portable-sync")]
 async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_a_folder() {
     use ritornel_client::contract::SyncDeviceActivity;
     use ritornel_client::contract::methods::{

@@ -14,6 +14,7 @@ mod support;
 
 mod attribution;
 mod contract;
+#[cfg(feature = "portable-sync")]
 mod devices;
 mod external_players;
 mod launch;

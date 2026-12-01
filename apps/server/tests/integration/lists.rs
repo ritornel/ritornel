@@ -5,7 +5,7 @@
 //! Each test of a call runs twice, joined to the dispatcher by channels in
 //! memory and over a real socket ("Transport-neutral dispatcher" in
 //! docs/internals/contract.md).
-//! Covers are plain HTTP, so their tests run over the socket's listener.
+//! These cover tests exercise the HTTP artwork route.
 
 use std::net::SocketAddr;
 use std::path::Path;

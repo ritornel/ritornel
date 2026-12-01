@@ -58,7 +58,7 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
         // A device's job names no source or server it changes.
         target: job
             .target
-            .filter(|_| job.kind != crate::devices::JOB)
+            .filter(|_| job.kind != ritornel_contract::methods::DevicesSync::NAME)
             .map(|id| {
                 if job.target_kind.as_deref() == Some("account")
                     || job.kind == crate::lastfm::SYNC_JOB
@@ -237,6 +237,7 @@ impl Core {
     /// As [`Self::with_library`], for work that writes both files: a backup
     /// waits for it. That is taken before the library, as every call that
     /// does so takes the two.
+    #[cfg(feature = "portable-sync")]
     pub(crate) fn writing_both<T>(
         &self,
         work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
@@ -408,9 +409,23 @@ impl Core {
             )
             .with_detail("field", "path"));
         }
+        // A reduced build may reopen a hub that already knows portable
+        // devices. Only a build that can resolve their volumes can check
+        // a new source for overlap.
+        #[cfg(not(feature = "portable-sync"))]
+        if Self::library(stores, |library| {
+            library.has_sync_targets().map_err(in_library)
+        })? {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "checking this folder against registered devices requires portable sync",
+            ));
+        }
+        #[cfg(feature = "portable-sync")]
         let on_a_device = Self::library(stores, |library| {
             self.on_a_device(stores.server(), library, &resolved)
         })?;
+        #[cfg(feature = "portable-sync")]
         if on_a_device {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
@@ -684,6 +699,7 @@ impl Core {
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         self.publish_stored_job(stores, &asked);
+        #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
             if asked.state == ritornel_engine::JobState::Cancelled {
                 crate::devices::cancelled_unclaimed(self, &asked);

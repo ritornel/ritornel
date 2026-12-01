@@ -11,8 +11,6 @@
 use std::fs::File;
 use std::path::Path;
 
-use crate::Id;
-
 #[cfg(unix)]
 mod unix;
 
@@ -20,6 +18,9 @@ mod unix;
 mod mac;
 #[cfg(target_os = "macos")]
 use mac as system;
+
+#[cfg(any(target_os = "ios", test))]
+mod ios;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
@@ -78,7 +79,7 @@ pub(crate) struct Described {
     pub(crate) mtime_ms: i64,
 }
 
-/// Any other Unix: its monotonic clock, and no boot ID.
+/// Other Unix systems share the monotonic clock. iOS also identifies its boot.
 #[cfg(all(
     unix,
     not(any(target_os = "macos", target_os = "linux", target_os = "android"))
@@ -86,33 +87,35 @@ pub(crate) struct Described {
 mod other_unix {
     pub(crate) use super::unix::*;
 
-    use crate::Id;
+    #[cfg(target_os = "ios")]
+    pub(crate) use super::ios::read_boot;
 
     pub(crate) fn mono_ms() -> i64 {
         super::unix::clock_ms(rustix::time::ClockId::Monotonic)
     }
 
-    pub(crate) fn read_boot() -> Option<Id> {
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn read_boot() -> Option<crate::Id> {
         None
     }
 }
 
 /// A boot ID as the kernel writes it: a UUID, in either case.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
-fn boot_id(text: &str) -> Option<Id> {
+fn boot_id(text: &str) -> Option<crate::Id> {
     text.trim().to_ascii_lowercase().parse().ok()
 }
 
 /// The boot ID made from a Windows machine's GUID and its count of boots.
 #[cfg(any(windows, test))]
-fn windows_boot_id(machine: &str, boot: &str) -> Id {
+fn windows_boot_id(machine: &str, boot: &str) -> crate::Id {
     let mut hasher = blake3::Hasher::new();
     for part in ["ritornel windows boot", machine.trim(), boot.trim()] {
         hasher.update(part.as_bytes());
         hasher.update(&[0]);
     }
     let hash = hasher.finalize();
-    Id::from_bytes(hash.as_bytes().first_chunk().copied().unwrap_or_default())
+    crate::Id::from_bytes(hash.as_bytes().first_chunk().copied().unwrap_or_default())
 }
 
 /// The value on the line of `reg query`'s output that names `name`:
@@ -130,9 +133,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn macos_linux_and_windows_name_the_boot() {
-        assert!(read_boot().is_some());
+    #[cfg(any(target_os = "ios", target_os = "linux", target_os = "macos", windows))]
+    fn the_platform_names_the_boot() {
+        let boot = read_boot().expect("the kernel identifies this boot");
+        assert_eq!(read_boot(), Some(boot));
     }
 
     #[test]

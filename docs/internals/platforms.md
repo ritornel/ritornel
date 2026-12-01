@@ -24,13 +24,19 @@ Ritornel was built on macOS first. Linux and Windows came early, while the code 
 | Touchpad scrolling that coasts | AppKit's momentum | On Wayland, GTK 4's coast in patched GPUI; not on X11 | Direct Manipulation's inertia | None |
 | Data directory | `~/Library/Application Support/Ritornel` | `$XDG_DATA_HOME/ritornel` | `%LOCALAPPDATA%\Ritornel` | As Linux |
 
-The headless hub is the server built for Linux with `--no-default-features --features musicbrainz`: no sound, no media session, no Last.fm, and no system library beyond libc. MusicBrainz is reached over rustls.
+The headless hub is the server built for Linux with `--no-default-features --features musicbrainz,portable-sync,extra-image-formats`: no sound, no media session, no Last.fm, and no system library beyond libc. MusicBrainz is reached over rustls.
 
 A private-network hub discovers external renderers with mDNS and SSDP multicast. The browser and SOAP client use Rust networking code on all platforms, including headless Linux. A loopback-only listener leaves multicast discovery off and probes only the devices in its settings.
 
 The headless player is the server built for Linux with `--no-default-features --features audio-output`: sound through ALSA's `default` device, and no media session or Last.fm. It links `libasound` and libc. It is meant for a small board such as a Raspberry Pi, with `--name` saying what the speakers are called. `scripts/player-footprint.sh` reports its size and its memory at idle on the machine it runs on.
 
 Sound goes through `cpal` everywhere, and media keys go through `souvlaki` on macOS, `zbus` on Linux, and the `windows` crate's WinRT bindings in `ritornel-windows` on Windows.
+
+### Embedded iOS player
+
+An app can build `ritornel-server` for `aarch64-apple-ios` with `--no-default-features --features audio-output`. Set `IPHONEOS_DEPLOYMENT_TARGET` to the host app’s deployment target when building so the Rust linker and native dependencies use the same minimum OS version. The host configures and activates its audio session before playback. The engine opens the default Core Audio output through CPAL. The app exchanges RPCs, events and JPEG covers in process while the satellite uses its network link to reach the hub.
+
+The engine pairs the kernel’s `kern.boottime` timestamp with a random ID in the app’s temporary directory. Only the random ID accompanies listens. A relaunch on the same boot can date a crash-interrupted listen by monotonic age. If the timestamp changes or the system clears the marker, the next launch gets a new ID.
 
 ## Code organization
 

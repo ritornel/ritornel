@@ -24,16 +24,19 @@ pub(crate) const HAS_MEDIA_SESSION: bool = true;
 #[cfg(feature = "media-session")]
 pub(crate) const STOP_MEDIA_SESSION_WITH_SERVER: bool = true;
 
+#[cfg(feature = "portable-sync")]
 pub(crate) fn is_hidden_removable(_: &Path) -> bool {
     false
 }
 
 /// Every mounted volume that can be taken away.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn volumes() -> Vec<ritornel_device::Volume> {
     super::linux_volumes::Places::default().volumes()
 }
 
 /// What tells the disk a volume is on from every other.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<String> {
     super::linux_volumes::Places::default()
         .on_disk(volume)
@@ -42,12 +45,14 @@ pub(crate) fn disk_of(volume: &ritornel_device::Volume) -> std::io::Result<Strin
 }
 
 /// Unmounts a volume and powers its disk off.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn eject_volume(volume: &ritornel_device::Volume) -> std::io::Result<()> {
     let places = super::linux_volumes::Places::default();
     super::linux_volumes::eject(&places, volume, &udisks)
 }
 
 /// Asks udisks, which a user may ask without being root.
+#[cfg(feature = "portable-sync")]
 fn udisks(verb: &str, device: &str) -> std::io::Result<()> {
     let output = Command::new("udisksctl")
         .args([verb, "--no-user-interaction", "-b", device])
@@ -66,6 +71,7 @@ fn udisks(verb: &str, device: &str) -> std::io::Result<()> {
 
 /// Calls `wake` when something is mounted or unmounted: the kernel marks its
 /// list of mounts then.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn watch_volumes(wake: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send>> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

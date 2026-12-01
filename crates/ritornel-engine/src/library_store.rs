@@ -592,6 +592,17 @@ impl LibraryStore {
             .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
+    /// Whether adding a music folder needs to check it against portable devices.
+    pub fn has_sync_targets(&self) -> Result<bool, Error> {
+        self.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_target WHERE setup <> 'forgotten')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// Where the database is.
     pub(crate) fn location(&self) -> &Location {
         &self.location

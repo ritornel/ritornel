@@ -1130,6 +1130,7 @@ pub(crate) fn rederive_delivery_by(
 /// sharing an observation or repeat with it), used when a target's `log_clock`
 /// setting is updated. Returns `true` when at least one observation was
 /// re-derived.
+#[cfg(feature = "portable-sync")]
 pub(crate) fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool, Error> {
     let observations: BTreeSet<i64> = write
         .connection()

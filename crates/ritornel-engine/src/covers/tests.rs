@@ -188,6 +188,7 @@ fn rendered(rig: &mut Rig, name: &str, image: &[u8]) -> Result<super::Rendered, 
 }
 
 #[test]
+#[cfg(feature = "extra-image-formats")]
 fn a_picture_of_any_format_read_is_served_as_a_jpeg() {
     use image::ImageFormat;
     for format in [ImageFormat::Gif, ImageFormat::WebP, ImageFormat::Bmp] {
@@ -212,7 +213,12 @@ fn a_picture_of_any_format_read_is_served_as_a_jpeg() {
 #[test]
 fn a_picture_too_large_to_be_a_cover_is_refused() {
     use image::ImageFormat;
-    for (format, width, height) in [(ImageFormat::Png, 8_193, 1), (ImageFormat::Gif, 1, 8_193)] {
+    for (format, width, height) in [
+        (ImageFormat::Png, 8_193, 1),
+        (ImageFormat::Png, 1, 8_193),
+        #[cfg(feature = "extra-image-formats")]
+        (ImageFormat::Gif, 1, 8_193),
+    ] {
         let bytes = picture(width, height, format);
         let mut rig = Rig::new();
         let name = format!("cover.{}", format.extensions_str()[0]);
@@ -225,6 +231,12 @@ fn a_picture_too_large_to_be_a_cover_is_refused() {
     }
     // The largest sides are decoded.
     assert!(super::decode(&picture(8_192, 1, ImageFormat::Png)).is_ok());
+}
+
+#[test]
+#[cfg(feature = "extra-image-formats")]
+fn large_bmp_and_webp_headers_are_refused_before_decoding_pixels() {
+    use image::ImageFormat;
     // Both at once are more than is held in memory, and a header that claims
     // them is refused with no pixel read.
     let mut claims = picture(1, 1, ImageFormat::Bmp);

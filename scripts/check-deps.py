@@ -102,10 +102,9 @@ def server_built_with(*features: str) -> list[str]:
     )
 
 
-# A server built without its default features but MusicBrainz, as the hub
-# is, has no Last.fm code, no media session and no audio output in it, so
+# The headless hub has no Last.fm code, no media session and no audio output, so
 # on Linux it builds with no ALSA or D-Bus library installed.
-hub = server_built_with("--features", "musicbrainz")
+hub = server_built_with("--features", "musicbrainz,portable-sync,extra-image-formats")
 for crate in ("ritornel-lastfm", "scrobl", "souvlaki", "zbus", "windows", "cpal", "alsa", "alsa-sys"):
     if crate in hub:
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
@@ -114,7 +113,7 @@ for crate in ("ritornel-lastfm", "scrobl", "souvlaki", "zbus", "windows", "cpal"
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # MusicBrainz plugin brings.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "reqwest"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "reqwest", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True

@@ -15,7 +15,7 @@ ritornelctl        ──┘                                                ├�
 
 Every client uses the same wire contract. The desktop app starts a bundled `ritornel-server` as a separate process (or connects to one already running) and has no in-process shortcut into the engine or database.
 
-The server can also be built without its default features but MusicBrainz (`--no-default-features --features musicbrainz`) as a headless Linux hub: no audio output, no media session, no Last.fm plugin, and no system library beyond libc. `library.db` and `server.db` already include a server identity, hub pointer/epoch, server registry, and delivery outbox so a library can be owned by one server while listens originate elsewhere.
+The server can also be built with MusicBrainz, portable sync and the full set of image formats (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) as a headless Linux hub: no audio output, no media session, no Last.fm plugin, and no system library beyond libc. `library.db` and `server.db` already include a server identity, hub pointer/epoch, server registry, and delivery outbox so a library can be owned by one server while listens originate elsewhere.
 
 ## Workspace and dependency direction
 
