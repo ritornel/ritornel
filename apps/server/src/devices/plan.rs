@@ -14,7 +14,9 @@ use ritornel_contract::{
     SyncDeviceLossyTarget, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDevicePlan,
     SyncDevicePurpose, SyncDeviceRoom, SyncDeviceSetup,
 };
-use ritornel_device::{Description, DeviceDriver, ObjectKeyKind, ObjectPath, Storage};
+use ritornel_device::{
+    Description, DeviceDriver, MetadataMode, ObjectKeyKind, ObjectPath, Storage,
+};
 use ritornel_engine::sync::{
     Breaker, Choice, Inputs, MarkerState, Master, Naming, Plan, PlanPreview, PlanRow, Seen, Speed,
     SyncInputs, SyncTarget, TargetCache, breakers, purpose_defaults,
@@ -120,8 +122,27 @@ pub(crate) fn folder_plays(target: &SyncTarget) -> Vec<&'static str> {
     .plays
 }
 
-/// What a registered family can do, and what its devices play. `None` when the
-/// target names a player family not registered in this build.
+/// Static capability description for Zune targets when the server is compiled
+/// without the optional `mtp` USB feature (for example, a headless hub), so
+/// read-only views and settings validation still reflect Zune's real rules.
+fn zune_fallback_description() -> Description {
+    Description {
+        family: "zune",
+        icon: "player.zune",
+        key_kind: ritornel_device::ObjectKeyKind::Persistent,
+        metadata_mode: MetadataMode::OutOfBand,
+        plays: vec!["mp3"],
+        cover_px: vec![300, 500],
+        play_source: ritornel_device::PlaySource::Counters {
+            heart_rating: std::num::NonZeroU16::new(8),
+        },
+        max_path_bytes: None,
+        write_bps: 8_000_000,
+    }
+}
+
+/// What a registered or built-in family can do, and what its devices play.
+/// `None` only when the target names a family unknown to this build.
 pub(crate) fn known_description(core: &Core, target: &SyncTarget) -> Option<Description> {
     if target.kind == SyncDeviceKind::Folder {
         return Some(
@@ -133,11 +154,12 @@ pub(crate) fn known_description(core: &Core, target: &SyncTarget) -> Option<Desc
         .iter()
         .map(|family| family.description())
         .find(|description| description.family == target.family)
+        .or_else(|| (target.family == "zune").then(zune_fallback_description))
 }
 
 /// What a target's family can do, and what its devices play, falling back to
-/// Rockbox's display description only for read-only views of an unregistered
-/// player family.
+/// Rockbox's display description only for read-only views of an unknown player
+/// family.
 pub(crate) fn description(core: &Core, target: &SyncTarget) -> Description {
     known_description(core, target)
         .unwrap_or_else(|| ritornel_device_rockbox::RockboxDriver::default().description())
@@ -210,7 +232,7 @@ fn inputs(
     description: &Description,
     format: Option<SyncDeviceFormat>,
 ) -> Result<SyncInputs, NoPlan> {
-    if library.replay_gain_unread()? > 0 {
+    if description.metadata_mode != MetadataMode::OutOfBand && library.replay_gain_unread()? > 0 {
         return Err(NoPlan::NotYet("replay_gain_unread"));
     }
     let transcodes = core.transcodes();
@@ -261,8 +283,7 @@ fn basis(
         });
     }
     let storage = storage_seen(target).ok_or(NoPlan::NotYet("never_read"))?;
-    let (_, others) = library.sync_unmanaged(target.id, 0, u64::MAX)?;
-    let others = Seen::unmanaged_objects(key_kind, others);
+    let others = library.sync_unmanaged_objects(target.id, key_kind)?;
     Ok(Basis {
         seen: Seen::as_recorded(baselines, others),
         storage,
@@ -317,6 +338,7 @@ fn plan_with(
     Plan::of(&Inputs {
         target: target.id,
         key_kind: description.key_kind,
+        metadata_mode: description.metadata_mode,
         naming: Naming {
             music_root: inputs
                 .settings
@@ -764,15 +786,11 @@ pub(crate) fn format_offers(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    if library.replay_gain_unread()? > 0 {
+    if description.metadata_mode != MetadataMode::OutOfBand && library.replay_gain_unread()? > 0 {
         return Err(NoPlan::NotYet("replay_gain_unread"));
     }
-    let snapshot = library.sync_snapshot(
-        target.id,
-        core.server_id(),
-        &roots(server)?,
-        description.key_kind,
-    )?;
+    let snapshot =
+        library.sync_snapshot(target.id, core.server_id(), &roots(server)?, &description)?;
     let basis = basis(
         library,
         &target,
@@ -832,5 +850,15 @@ mod tests {
             }
         }
         assert_eq!(offered(&["mp3"]).len(), 3);
+    }
+
+    #[cfg(feature = "mtp")]
+    #[test]
+    fn zune_fallback_description_matches_driver_description() {
+        use ritornel_device::DeviceDriver;
+        assert_eq!(
+            zune_fallback_description(),
+            ritornel_device_zune::ZuneDriver.description()
+        );
     }
 }

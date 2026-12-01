@@ -134,6 +134,11 @@ pub(crate) const LIBRARY: &[Migration] = &[
         name: "0012_portable_sync",
         sql: include_str!("../migrations/library/0012_portable_sync.sql"),
     },
+    Migration {
+        version: 13,
+        name: "0013_mtp_zune_sync",
+        sql: include_str!("../migrations/library/0013_mtp_zune_sync.sql"),
+    },
 ];
 
 /// What a run did.

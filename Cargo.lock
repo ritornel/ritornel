@@ -2513,6 +2513,7 @@ dependencies = [
  "ritornel-contract",
  "ritornel-device",
  "ritornel-device-rockbox",
+ "ritornel-device-zune",
  "ritornel-engine",
  "ritornel-lastfm",
  "ritornel-musicbrainz",

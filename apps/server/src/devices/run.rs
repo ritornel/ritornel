@@ -21,8 +21,9 @@ use ritornel_contract::{
     SyncDeviceWhenFull,
 };
 use ritornel_device::{
-    Authority, DeviceError, Expected, Marker, Object, ObjectKey, ObjectKeyKind,
-    Progress as DeviceProgress, Put, Replaces, RootMarker, Token, mounted,
+    Authority, CarryUsage, DeviceError, Expected, Marker, MetadataMode, Object, ObjectKey,
+    ObjectKeyKind, PlaySource, Progress as DeviceProgress, Put, Replaces, RootMarker, Token,
+    TrackMetadata, mounted,
 };
 use ritornel_engine::sync::{
     Action, Destination, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun,
@@ -30,6 +31,7 @@ use ritornel_engine::sync::{
 };
 use ritornel_engine::transcode::{
     Cover, EncodeItem, Encoding, PreparedTransfer, SYNC_WINDOW, Sent, TransferAudio, TransferItem,
+    encode_cover_jpeg,
 };
 use ritornel_engine::{
     Command, Error, Fingerprint, Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command,
@@ -613,16 +615,7 @@ impl<'a> Run<'a> {
                 .changed(self.device, &[SyncDeviceChange::Music]);
         }
         let transcodes = self.core.transcodes();
-        let cluster = read.storage.cluster_bytes;
-        let mut copying = Copying::new(
-            self,
-            open,
-            &planned,
-            &read.seen.objects,
-            transcodes,
-            authority,
-            cluster,
-        )?;
+        let mut copying = Copying::new(self, open, &planned, &read, transcodes, authority)?;
         let copied = copying.all();
         let done = copying.ended();
         self.write_bps = done.write_bps;
@@ -778,7 +771,7 @@ impl<'a> Run<'a> {
                 source: action
                     .file
                     .as_ref()
-                    .filter(|_| matches!(action.kind, Kind::Add | Kind::Replace))
+                    .filter(|_| matches!(action.kind, Kind::Add | Kind::Replace | Kind::Retag))
                     .map(|file| (file.item, file.revision)),
                 object: action.old.as_ref().map(|(object, _)| *object),
                 key: action.file.as_ref().map(|file| file.key),
@@ -884,8 +877,10 @@ impl<'a> Run<'a> {
             &[SyncDeviceChange::State, SyncDeviceChange::Music],
         );
         self.at(RunPoint::EpochBegun)?;
-        if let Some(here) = here {
-            self.library(|server, _| server.bind_sync_root(root, &here.volume.root))?;
+        if let Some(here) = here
+            && let Some(volume) = here.volume()
+        {
+            self.library(|server, _| server.bind_sync_root(root, &volume.root))?;
         }
         let authority = Authority {
             inventory: read.inventory,
@@ -1006,6 +1001,16 @@ struct Todo {
 struct Asked {
     todo: Todo,
     transfer: Option<PreparedTransfer>,
+    metadata: Option<TrackMetadata>,
+}
+
+/// Outcome of looking up carried usage counters for a counter-based player.
+enum CarryLookup {
+    /// Known carried values (or `None` when none apply, such as a normal `Add`).
+    Value(Option<CarryUsage>),
+    /// Live counters could not be read before a `Replace`; fail the action
+    /// safely instead of overwriting the device object with zeroed counters.
+    Unavailable(String),
 }
 
 /// A failed prepare stays in action order with the writes for the failure cutoff.
@@ -1026,6 +1031,10 @@ struct Copying<'r, 'a> {
     open: &'r mut Open,
     authority: Authority,
     key_kind: ObjectKeyKind,
+    metadata_mode: MetadataMode,
+    play_source: PlaySource,
+    /// Whether this run's pre-sync read already read the device's plays/counters.
+    counters_read: bool,
     inputs: &'r SyncInputs,
     /// Objects already on the device before this run started writing.
     pre_objects: &'r [Object],
@@ -1039,6 +1048,11 @@ struct Copying<'r, 'a> {
     copied: Copied,
     /// The cover written last: the tracks of an album share one.
     cover: Option<(Id, Option<Arc<[u8]>>)>,
+    /// The JPEG-encoded cover written last for out-of-band album objects.
+    encoded_cover: Option<(Id, u32, Option<Vec<u8>>)>,
+    /// Lazily fetched live usage counters for carrying counts/ratings across
+    /// replacements on counter-based players.
+    live_usage: Option<Option<HashMap<ObjectKey, CarryUsage>>>,
     warming: Option<Warming<EncodeItem>>,
     warm_boost: usize,
     warmed_windows: usize,
@@ -1081,10 +1095,9 @@ impl<'r, 'a> Copying<'r, 'a> {
         run: &'r mut Run<'a>,
         open: &'r mut Open,
         planned: &'r plan::Planned,
-        pre_objects: &'r [Object],
+        read: &'r ReadNow,
         transcodes: Option<Arc<Transcodes>>,
         authority: Authority,
-        cluster: u64,
     ) -> Result<Self, Ended> {
         let todo = planned
             .plan
@@ -1092,10 +1105,12 @@ impl<'r, 'a> Copying<'r, 'a> {
             .iter()
             .enumerate()
             .filter(|(_, action)| {
-                matches!(action.kind, Kind::Add | Kind::Replace | Kind::Remove)
-                    && !(run.params.skip_retags
-                        && action.kind == Kind::Replace
-                        && matches!(action.reason, Reason::Tags | Reason::Cover))
+                matches!(
+                    action.kind,
+                    Kind::Add | Kind::Replace | Kind::Remove | Kind::Retag
+                ) && !(run.params.skip_retags
+                    && action.kind == Kind::Replace
+                    && matches!(action.reason, Reason::Tags | Reason::Cover))
             })
             .map(|(ordinal, action)| Todo {
                 ordinal: ordinal as u64,
@@ -1112,8 +1127,11 @@ impl<'r, 'a> Copying<'r, 'a> {
             open,
             authority,
             key_kind: description.key_kind,
+            metadata_mode: description.metadata_mode,
+            play_source: description.play_source,
+            counters_read: read.logs_read == Logs::Read,
             inputs: &planned.inputs,
-            pre_objects,
+            pre_objects: &read.seen.objects,
             roots,
             transcodes,
             runtime,
@@ -1122,13 +1140,15 @@ impl<'r, 'a> Copying<'r, 'a> {
             results: Vec::new(),
             copied: Copied::default(),
             cover: None,
+            encoded_cover: None,
+            live_usage: read.live_usage.clone().map(Some),
             warming: None,
             warm_boost: 0,
             warmed_windows: 0,
             in_a_row: 0,
             full: false,
             managed: planned.plan.room.now.managed_bytes,
-            cluster,
+            cluster: read.storage.cluster_bytes,
             writes,
         })
     }
@@ -1178,14 +1198,49 @@ impl<'r, 'a> Copying<'r, 'a> {
         if matches!(self.todo.front(), Some(one) if one.action.kind == Kind::Remove) {
             return self.removes();
         }
+        if matches!(self.todo.front(), Some(one) if one.action.kind == Kind::Retag) {
+            return self.retags();
+        }
         let base_limit = self.warm();
-        let mut picked: Vec<(Todo, TransferItem)> = Vec::new();
+        let mut picked: Vec<(Todo, TransferItem, Option<TrackMetadata>)> = Vec::new();
         while picked.len() < SYNC_WINDOW {
+            if !matches!(
+                self.todo.front(),
+                Some(one) if matches!(one.action.kind, Kind::Add | Kind::Replace)
+            ) {
+                break;
+            }
             let Some(next) = self.todo.pop_front() else {
                 break;
             };
+            let carry = match self.carry_for(&next.action)? {
+                CarryLookup::Value(carry) => carry,
+                CarryLookup::Unavailable(why) => {
+                    self.left_out(
+                        &next,
+                        "failed",
+                        SyncDeviceActionErrorCode::ReadFailed,
+                        Some(why),
+                    );
+                    continue;
+                }
+            };
+            let metadata = if self.metadata_mode == MetadataMode::OutOfBand {
+                match self.metadata(&next.action, true) {
+                    Ok(mut meta) => {
+                        meta.carry = carry;
+                        Some(meta)
+                    }
+                    Err((code, said)) => {
+                        self.left_out(&next, "failed", code, said);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             match self.item(&next.action) {
-                Ok(item) => picked.push((next, item)),
+                Ok(item) => picked.push((next, item, metadata)),
                 Err((code, said)) => self.left_out(&next, "failed", code, said),
             }
         }
@@ -1193,7 +1248,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             return Ok(Vec::new());
         }
         self.working(
-            picked.iter().map(|(todo, _)| todo.ordinal),
+            picked.iter().map(|(todo, ..)| todo.ordinal),
             SyncDeviceActionState::Preparing,
         );
         let Some(transcodes) = self.transcodes.clone() else {
@@ -1201,14 +1256,14 @@ impl<'r, 'a> Copying<'r, 'a> {
         };
         if self.warmed_windows > 0
             && let Some(warming) = &self.warming
-            && warming.waiting_for(picked.iter().map(|(todo, _)| todo.ordinal))
+            && warming.waiting_for(picked.iter().map(|(todo, ..)| todo.ordinal))
         {
             let workers = transcodes.config.workers.get();
             self.warm_boost = self.warm_boost.saturating_add(1).min(workers);
             warming.set_budget(base_limit.saturating_add(self.warm_boost).min(workers));
         }
         self.warmed_windows += 1;
-        let items: Vec<TransferItem> = picked.iter().map(|(_, item)| item.clone()).collect();
+        let items: Vec<TransferItem> = picked.iter().map(|(_, item, _)| item.clone()).collect();
         let run = &self.run;
         let prepared = self.runtime.block_on(async {
             let mut prepare = std::pin::pin!(transcodes.pool.prepare_window(items));
@@ -1222,7 +1277,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(ended) => {
-                for (todo, _) in picked.into_iter().rev() {
+                for (todo, ..) in picked.into_iter().rev() {
                     self.todo.push_front(todo);
                 }
                 return Err(ended);
@@ -1231,11 +1286,12 @@ impl<'r, 'a> Copying<'r, 'a> {
         let mut window = Vec::new();
         let mut made = prepared.into_iter();
         let mut rest = Vec::new();
-        for (todo, _) in picked {
+        for (todo, _, metadata) in picked {
             match made.next() {
                 Some(Ok(transfer)) => window.push(Ok(Asked {
                     todo,
                     transfer: Some(transfer),
+                    metadata,
                 })),
                 Some(Err(failed)) => window.push(Err((todo, failed))),
                 None => rest.push(todo),
@@ -1262,7 +1318,29 @@ impl<'r, 'a> Copying<'r, 'a> {
                 None => window.push(Ok(Asked {
                     todo: next,
                     transfer: None,
+                    metadata: None,
                 })),
+            }
+        }
+        Ok(window)
+    }
+
+    /// The next in-place out-of-band metadata retags: they need no transfer.
+    fn retags(&mut self) -> Result<Vec<WindowAction>, Ended> {
+        let mut window = Vec::new();
+        while window.len() < REMOVES
+            && matches!(self.todo.front(), Some(one) if one.action.kind == Kind::Retag)
+        {
+            let Some(next) = self.todo.pop_front() else {
+                break;
+            };
+            match self.metadata(&next.action, false) {
+                Ok(meta) => window.push(Ok(Asked {
+                    todo: next,
+                    transfer: None,
+                    metadata: Some(meta),
+                })),
+                Err((code, said)) => self.left_out(&next, "failed", code, said),
             }
         }
         Ok(window)
@@ -1278,9 +1356,22 @@ impl<'r, 'a> Copying<'r, 'a> {
             return Ok(Some(("failed", SyncDeviceActionErrorCode::NoTrack)));
         };
         let (server_id, roots) = (self.run.core.server_id(), &self.roots);
-        let master = self
-            .run
-            .library(|_, library| library.sync_master(appearance, server_id, roots))?;
+        let check_counters = self.play_source.is_counters() && !self.counters_read;
+        let device_id = self.run.device.id;
+        let (master, read_plays_enabled) = self.run.library(|_, library| {
+            let read_plays_enabled = check_counters
+                && library.sync_target(device_id)?.is_some_and(|target| {
+                    target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
+                });
+            let master = library.sync_master(appearance, server_id, roots)?;
+            Ok((master, read_plays_enabled))
+        })?;
+        if read_plays_enabled {
+            return Err(Ended::Failed(
+                SyncDeviceRunErrorCode::PlanStale,
+                Some("play reading was enabled before unread tracks were removed".to_owned()),
+            ));
+        }
         let chosen = matches!(action.reason, Reason::MasterGone | Reason::ChangedOnDevice);
         Ok(match master {
             Master::Here => None,
@@ -1306,14 +1397,19 @@ impl<'r, 'a> Copying<'r, 'a> {
             .file
             .as_ref()
             .ok_or((SyncDeviceActionErrorCode::NoTrack, None))?;
-        let cover = match (art, self.inputs.settings.cover_px) {
-            (Some(art), Some(px)) => Some(
-                self.cover_of(art)
-                    .map(|bytes| Cover::new(bytes, px))
-                    // Its key is of the picture, so it is not sent without.
-                    .ok_or((SyncDeviceActionErrorCode::CoverUnavailable, None))?,
-            ),
-            _ => None,
+        let out_of_band = self.metadata_mode == MetadataMode::OutOfBand;
+        let cover = if out_of_band {
+            None
+        } else {
+            match (art, self.inputs.settings.cover_px) {
+                (Some(art), Some(px)) => Some(
+                    self.cover_of(art)
+                        .map(|bytes| Cover::new(bytes, px))
+                        // Its key is of the picture, so it is not sent without.
+                        .ok_or((SyncDeviceActionErrorCode::CoverUnavailable, None))?,
+                ),
+                _ => None,
+            }
         };
         let audio = match sent {
             Sent::AsIs(codec) => TransferAudio::PassThrough(codec),
@@ -1336,10 +1432,63 @@ impl<'r, 'a> Copying<'r, 'a> {
             packaging: Arc::new(ritornel_engine::transcode::Packaging {
                 tags,
                 cover,
-                id3v1: self.inputs.settings.id3v1
+                id3v1: !out_of_band
+                    && self.inputs.settings.id3v1
                     && file.codec == ritornel_engine::transcode::Codec::Mp3,
+                minimal_id3: out_of_band,
             }),
         })
+    }
+
+    /// Out-of-band track metadata and optional album JPEG cover for devices
+    /// whose metadata lives outside the audio file.
+    fn metadata(
+        &mut self,
+        action: &Action,
+        include_duration: bool,
+    ) -> Result<TrackMetadata, (SyncDeviceActionErrorCode, Option<String>)> {
+        let appearance = action
+            .appearance
+            .ok_or((SyncDeviceActionErrorCode::NoTrack, None))?;
+        let recipe = self
+            .inputs
+            .metadata(appearance)
+            .ok_or((SyncDeviceActionErrorCode::MasterUnavailable, None))?;
+        let cover_jpeg = match (recipe.art, self.inputs.settings.cover_px) {
+            (Some(art), Some(px)) => Some(
+                self.encoded_cover_of(art, px)
+                    .ok_or((SyncDeviceActionErrorCode::CoverUnavailable, None))?,
+            ),
+            _ => None,
+        };
+        Ok(TrackMetadata {
+            title: recipe.tags.title,
+            artist: recipe.tags.artist,
+            album: recipe.tags.album,
+            album_artist: recipe.tags.album_artist,
+            track: recipe.tags.track,
+            disc: recipe.tags.disc,
+            year: recipe.tags.year,
+            genre: recipe.tags.genre,
+            duration_ms: include_duration.then_some(recipe.duration_ms),
+            cover_jpeg,
+            album_token: recipe.album.map(|id| Token(*id.as_bytes())),
+            carry: None,
+        })
+    }
+
+    fn encoded_cover_of(&mut self, art: Id, px: u32) -> Option<Vec<u8>> {
+        if let Some((held_art, held_px, bytes)) = &self.encoded_cover
+            && *held_art == art
+            && *held_px == px
+        {
+            return bytes.clone();
+        }
+        let encoded = self
+            .cover_of(art)
+            .and_then(|raw| encode_cover_jpeg(&raw, px).ok());
+        self.encoded_cover = Some((art, px, encoded.clone()));
+        encoded
     }
 
     fn cover_of(&mut self, art: Id) -> Option<Arc<[u8]>> {
@@ -1479,42 +1628,110 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.settle_live(todo, live_failed_state(state), Some((code, said)));
     }
 
+    /// Looks up the live play count and rating of the object being replaced on
+    /// a counter-based player, or recovers persisted carry for a retry `Add`
+    /// after an interrupted delete-first `Replace` (`Settled::OldGone`).
+    ///
+    /// Returns [`CarryLookup::Unavailable`] when a `Replace` cannot observe
+    /// the old object's live counters so the runner leaves the old track
+    /// untouched rather than overwriting it with zeroed counters.
+    fn carry_for(&mut self, action: &Action) -> Result<CarryLookup, Ended> {
+        if !self.play_source.is_counters() {
+            return Ok(CarryLookup::Value(None));
+        }
+        if action.kind == Kind::Add {
+            let Some(appearance) = action.appearance_id else {
+                return Ok(CarryLookup::Value(None));
+            };
+            let target_id = self.run.device.id;
+            let pending = self
+                .run
+                .library(|_, library| library.pending_replace_carry(target_id, appearance))?;
+            return Ok(CarryLookup::Value(
+                pending.map(|(play_count, rating)| CarryUsage { play_count, rating }),
+            ));
+        }
+        if action.kind != Kind::Replace {
+            return Ok(CarryLookup::Value(None));
+        }
+        let Some((_, old_key)) = action.old.as_ref() else {
+            return Ok(CarryLookup::Unavailable(
+                "missing replaced object key".to_owned(),
+            ));
+        };
+        if self.live_usage.is_none() {
+            let fetched = match self.open.session.read_usage() {
+                Ok(list) => Some(
+                    list.into_iter()
+                        .map(|usage| {
+                            (
+                                usage.key,
+                                CarryUsage {
+                                    play_count: usage.play_count,
+                                    rating: usage.rating,
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+                Err(DeviceError::Detached) => return Err(Ended::CutOff),
+                Err(failed) => {
+                    warn!(
+                        run = %self.run.run,
+                        error = %failed,
+                        "could not read live usage counters before replacing; skipping replace to preserve device state"
+                    );
+                    None
+                }
+            };
+            self.live_usage = Some(fetched);
+        }
+        if let Some(Some(live)) = &self.live_usage
+            && let Some(usage) = live.get(old_key)
+        {
+            return Ok(CarryLookup::Value(Some(*usage)));
+        }
+        Ok(CarryLookup::Unavailable(
+            "could not read device play count and rating before replacing".to_owned(),
+        ))
+    }
+
     /// Writes down what became of the window before, and that this one is
     /// asked for.
     fn issue(&mut self, window: &[WindowAction]) -> Result<(), Ended> {
-        let issue = window
-            .iter()
-            .flatten()
-            .map(|asked| {
-                let expect_new = asked.transfer.as_ref().map(PreparedTransfer::expected);
-                let mut exclude_keys: Vec<ObjectKey> =
-                    match (&asked.todo.action.destination, expect_new) {
-                        (Some(Destination::Assigned(_)), Some(expected)) => self
-                            .pre_objects
-                            .iter()
-                            .filter(|object| object.bytes == expected.signature.bytes)
-                            .map(|object| object.key.clone())
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                exclude_keys.sort();
-                exclude_keys.dedup();
-                Issue {
-                    ordinal: asked.todo.ordinal,
-                    expect_new,
-                    exclude_keys,
-                }
-            })
-            .collect();
+        let mut issue = Vec::with_capacity(window.len());
+        for asked in window.iter().flatten() {
+            let carry = asked.metadata.as_ref().and_then(|meta| meta.carry);
+            let expect_new = asked.transfer.as_ref().map(PreparedTransfer::expected);
+            let mut exclude_keys: Vec<ObjectKey> =
+                match (&asked.todo.action.destination, expect_new) {
+                    (Some(Destination::Assigned(_)), Some(expected)) => self
+                        .pre_objects
+                        .iter()
+                        .filter(|object| object.bytes == expected.signature.bytes)
+                        .map(|object| object.key.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+            exclude_keys.sort();
+            exclude_keys.dedup();
+            issue.push(Issue {
+                ordinal: asked.todo.ordinal,
+                expect_new,
+                exclude_keys,
+                carry: carry.map(|c| (c.play_count, c.rating)),
+            });
+        }
         self.record(issue)
     }
 
     fn record(&mut self, issue: Vec<Issue>) -> Result<(), Ended> {
         let results = std::mem::take(&mut self.results);
         let settled = !results.is_empty();
-        let key_kind = self.key_kind;
-        self.run
-            .library(|_, library| library.sync_window(self.run.run, key_kind, results, issue))?;
+        let (key_kind, play_source) = (self.key_kind, self.play_source);
+        self.run.library(|_, library| {
+            library.sync_window(self.run.run, key_kind, play_source, results, issue)
+        })?;
         if settled {
             if let Some(live) = &mut self.run.device.state().run {
                 live.settled.clear();
@@ -1590,10 +1807,14 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// Asks the device for one action, and works out what became of it.
     fn one(&mut self, asked: Asked) -> Result<(), Ended> {
-        let Asked { todo, transfer } = asked;
+        let Asked {
+            todo,
+            transfer,
+            metadata,
+        } = asked;
         self.run.at(RunPoint::BeforeAction(todo.ordinal))?;
         // A master may have gone since its window was made.
-        if transfer.is_none()
+        if todo.action.kind == Kind::Remove
             && let Some((state, code)) = self.keeps(&todo.action)?
         {
             self.copied.in_part = true;
@@ -1603,12 +1824,19 @@ impl<'r, 'a> Copying<'r, 'a> {
         }
         let expected = transfer.as_ref().map(PreparedTransfer::expected);
         let began = Instant::now();
-        let done: Result<Option<ObjectKey>, PutError> = match &transfer {
-            None => self
+        let done: Result<Option<ObjectKey>, PutError> = match todo.action.kind {
+            Kind::Remove => self
                 .remove(&todo.action)
                 .map(|()| None)
                 .map_err(PutError::Session),
-            Some(transfer) => self.put(&todo, transfer).map(|object| Some(object.key)),
+            Kind::Retag => self.retag(&todo.action, metadata.as_ref()).map(Some),
+            Kind::Add | Kind::Replace => match &transfer {
+                Some(transfer) => self
+                    .put(&todo, transfer, metadata.as_ref())
+                    .map(|object| Some(object.key)),
+                None => Err(PutError::PreCall(DeviceError::NotAuthorised)),
+            },
+            _ => Err(PutError::PreCall(DeviceError::NotAuthorised)),
         };
         drop(transfer);
         self.run.at(RunPoint::AfterAction(todo.ordinal))?;
@@ -1641,7 +1869,33 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.open.session.delete(&self.authority, key, old)
     }
 
-    fn put(&mut self, todo: &Todo, transfer: &PreparedTransfer) -> Result<Object, PutError> {
+    fn retag(
+        &mut self,
+        action: &Action,
+        metadata: Option<&TrackMetadata>,
+    ) -> Result<ObjectKey, PutError> {
+        let Some(old) = action.expect_old else {
+            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+        };
+        let Some((_, key)) = action.old.as_ref() else {
+            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+        };
+        let Some(metadata) = metadata else {
+            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+        };
+        self.open
+            .session
+            .retag(&self.authority, key, old, metadata)
+            .map_err(PutError::Session)?;
+        Ok(key.clone())
+    }
+
+    fn put(
+        &mut self,
+        todo: &Todo,
+        transfer: &PreparedTransfer,
+        metadata: Option<&TrackMetadata>,
+    ) -> Result<Object, PutError> {
         let action = &todo.action;
         let Some(path) = action
             .destination
@@ -1709,7 +1963,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                             expected.signature.bytes,
                         ),
                     }),
-                    metadata: None,
+                    metadata,
                     reader: &mut reader,
                 },
                 &telling,
@@ -1733,12 +1987,14 @@ impl<'r, 'a> Copying<'r, 'a> {
             failed: None,
         });
         let new = expected.map_or(0, |expected| expected.signature.bytes);
-        let old = todo.action.expect_old.map_or(0, |old| old.bytes);
-        let takes = |bytes| mounted::on_disk(bytes, self.cluster);
-        self.managed = self
-            .managed
-            .saturating_sub(takes(old))
-            .saturating_add(takes(new));
+        if todo.action.kind != Kind::Retag {
+            let old = todo.action.expect_old.map_or(0, |old| old.bytes);
+            let takes = |bytes| mounted::on_disk(bytes, self.cluster);
+            self.managed = self
+                .managed
+                .saturating_sub(takes(old))
+                .saturating_add(takes(new));
+        }
         self.copied.done += 1;
         self.copied.bytes += new;
         if let Some(key) = written_key {
@@ -1778,7 +2034,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             return Err(Ended::CutOff);
         }
         let action = &todo.action;
-        let device_assigned = action.kind != Kind::Remove
+        let device_assigned = matches!(action.kind, Kind::Add | Kind::Replace)
             && matches!(action.destination, Some(Destination::Assigned(_)));
         // On a persistent-key write, only errors guaranteed strictly
         // pre-publish by `DeviceSession::put` prove nothing landed. Every
@@ -1832,44 +2088,46 @@ impl<'r, 'a> Copying<'r, 'a> {
         let how = if pre_call {
             Settled::NotDone
         } else {
-            let looked: Result<(Option<Expected>, Option<Expected>, bool), DeviceError> = if action
-                .kind
-                == Kind::Remove
-            {
-                let Some((_, old_key)) = action.old.as_ref() else {
-                    return Err(Ended::CutOff);
-                };
-                self.look(old_key, None).map(|old| (None, old, true))
-            } else if device_assigned {
-                // `NotAuthorised`, `NoSpace`, and `Unsupported` are
-                // guaranteed strictly pre-publish by `DeviceSession::put`.
-                let old = match &action.old {
-                    Some((_, old_key)) => self.look(old_key, None),
-                    None => Ok(None),
-                };
-                old.map(|old| (None, old, false))
-            } else {
-                let Some(dest_key) = action.destination.as_ref().and_then(Destination::key) else {
-                    return Err(Ended::CutOff);
-                };
-                self.look(dest_key, expected).and_then(|new| {
-                    let old = match &action.old {
-                        Some((_, old_key)) if old_key != dest_key => self.look(old_key, None)?,
-                        _ => new,
+            let looked: Result<(Option<Expected>, Option<Expected>, bool), DeviceError> =
+                if matches!(action.kind, Kind::Remove | Kind::Retag) {
+                    let Some((_, old_key)) = action.old.as_ref() else {
+                        return Err(Ended::CutOff);
                     };
-                    let same_key = action
-                        .old
-                        .as_ref()
-                        .is_none_or(|(_, old_key)| old_key == dest_key);
-                    Ok((new, old, same_key))
-                })
-            };
+                    self.look(old_key, None).map(|old| (None, old, true))
+                } else if device_assigned {
+                    // `NotAuthorised`, `NoSpace`, and `Unsupported` are
+                    // guaranteed strictly pre-publish by `DeviceSession::put`.
+                    let old = match &action.old {
+                        Some((_, old_key)) => self.look(old_key, None),
+                        None => Ok(None),
+                    };
+                    old.map(|old| (None, old, false))
+                } else {
+                    let Some(dest_key) = action.destination.as_ref().and_then(Destination::key)
+                    else {
+                        return Err(Ended::CutOff);
+                    };
+                    self.look(dest_key, expected).and_then(|new| {
+                        let old = match &action.old {
+                            Some((_, old_key)) if old_key != dest_key => {
+                                self.look(old_key, None)?
+                            }
+                            _ => new,
+                        };
+                        let same_key = action
+                            .old
+                            .as_ref()
+                            .is_none_or(|(_, old_key)| old_key == dest_key);
+                        Ok((new, old, same_key))
+                    })
+                };
             let Ok((new, old, same_key)) = looked else {
                 return Err(Ended::CutOff);
             };
             let issued = Issued {
                 kind: match action.kind {
                     Kind::Remove => IssuedKind::Remove,
+                    Kind::Retag => IssuedKind::Retag,
                     Kind::Replace => IssuedKind::Replace,
                     _ => IssuedKind::Add,
                 },

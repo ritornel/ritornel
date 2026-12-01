@@ -545,6 +545,23 @@ pub struct DeviceLine {
     pub host_zone: Option<String>,
 }
 
+/// One play counted by a device's play counter, as derivation reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCounter {
+    /// The observation's row.
+    pub observation: i64,
+    /// The endpoint of the device.
+    pub endpoint: i64,
+    /// Whose play it is.
+    pub listener: i64,
+    /// The source item of the master the file was made from.
+    pub source_item: i64,
+    /// Earliest instant the play could have happened, in UTC milliseconds.
+    pub not_before_ms: i64,
+    /// Latest instant the play could have happened, in UTC milliseconds.
+    pub not_after_ms: i64,
+}
+
 /// What a source item is bound to now: its current assignment, with the
 /// recording read through its redirects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,6 +657,9 @@ pub struct Inputs<'a> {
     /// The lines of play logs to derive plays from. One joins the same play
     /// in another log only if both are here.
     pub device_lines: &'a [DeviceLine],
+    /// Plays counted by a device's play counters. Each makes one undated play
+    /// bounded by `[not_before_ms, not_after_ms]`.
+    pub device_counters: &'a [DeviceCounter],
     /// The current binding of each source item that has one.
     pub bindings: &'a HashMap<i64, Binding>,
     /// Every correction.
@@ -1596,6 +1616,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
     let overrides = RecordingOverrides::build(inputs.corrections);
     let (mut plays, mut override_ids) = derive_listens(inputs, &excluded, &overrides);
     derive_lines(inputs, &excluded, &overrides, &mut plays, &mut override_ids);
+    derive_counters(inputs, &excluded, &overrides, &mut plays, &mut override_ids);
     let by_listen: HashMap<i64, usize> = plays
         .iter()
         .enumerate()
@@ -1972,6 +1993,64 @@ fn derive_lines(
             play_rule_version: inputs.rule.version,
             grouper_version: GROUPER_VERSION,
             excluded: excluded.contains(&line.observation),
+            context_kind: None,
+            context_ref: None,
+            shuffle: None,
+            joined: Vec::new(),
+        });
+        override_ids.push(chosen.map(|(corr_id, _)| corr_id));
+    }
+}
+
+/// The plays counted by a device's play counters: each is one undated play
+/// bounded by `[not_before_ms, not_after_ms]`, counting by the device's own
+/// verdict.
+fn derive_counters(
+    inputs: &Inputs<'_>,
+    excluded: &BTreeSet<i64>,
+    overrides: &RecordingOverrides<'_>,
+    plays: &mut Vec<Play>,
+    override_ids: &mut Vec<Option<i64>>,
+) {
+    let mut counters: Vec<&DeviceCounter> = inputs.device_counters.iter().collect();
+    counters.sort_by_key(|counter| counter.observation);
+    for counter in counters {
+        let chosen = overrides.for_observation(
+            counter.observation,
+            counter.endpoint,
+            counter.source_item,
+            None,
+        );
+        let binding = match chosen {
+            Some((_, chosen)) => chosen.binding,
+            None => inputs.bindings.get(&counter.source_item).copied(),
+        };
+        let end = counter.not_after_ms.max(counter.not_before_ms);
+        plays.push(Play {
+            observations: vec![(counter.observation, Role::Primary)],
+            listener: counter.listener,
+            recording: binding.map(|binding| binding.recording),
+            appearance: binding.and_then(|binding| binding.appearance),
+            source_item: counter.source_item,
+            time: PlayTime {
+                event_at_ms: None,
+                anchor: TimeAnchor::None,
+                clock_basis: ClockBasis::None,
+                precision_ms: None,
+                zone: None,
+                zone_basis: ZoneBasis::None,
+                local: None,
+                calendar_basis: CalendarBasis::None,
+                bounds_ms: Some((counter.not_before_ms, end)),
+            },
+            ms_played: None,
+            track_duration_ms: None,
+            outcome: Outcome::Listened,
+            counts: true,
+            count_basis: CountBasis::SourceVerdict,
+            play_rule_version: inputs.rule.version,
+            grouper_version: GROUPER_VERSION,
+            excluded: excluded.contains(&counter.observation),
             context_kind: None,
             context_ref: None,
             shuffle: None,

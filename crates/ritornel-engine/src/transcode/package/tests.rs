@@ -95,6 +95,7 @@ fn a_recognizable_flac_with_a_truncated_metadata_block_fails_only_its_master() {
         tags: &tags(),
         artwork: None,
         id3v1: false,
+        minimal_id3: false,
     }
     .write(
         source(Codec::Flac, &master),
@@ -122,6 +123,7 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
                 max_side: 10,
             }),
             id3v1: codec == Codec::Mp3,
+            minimal_id3: false,
         };
         let path = dir.path().join(format!("copy.{}", codec.extension()));
         package.write(source(codec, &master), &path, &not).unwrap();
@@ -183,6 +185,7 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
             tags: &Tags::default(),
             artwork: None,
             id3v1: false,
+            minimal_id3: false,
         };
         let bare = dir.path().join(format!("bare.{}", codec.extension()));
         removed.write(source(codec, &master), &bare, &not).unwrap();
@@ -214,6 +217,7 @@ fn a_cover_of_any_format_read_is_embedded_as_a_jpeg() {
                     max_side: 10,
                 }),
                 id3v1: false,
+                minimal_id3: false,
             }
             .write(
                 source(codec, &fixture(codec)),
@@ -252,6 +256,7 @@ fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
                     max_side: 10,
                 }),
                 id3v1: codec == Codec::Mp3,
+                minimal_id3: false,
             }
             .write(source(codec, &master), &path, &AtomicBool::new(false))
             .unwrap();
@@ -291,6 +296,7 @@ fn a_copy_is_the_same_bytes_every_time_it_is_made() {
                         max_side: 10,
                     }),
                     id3v1: codec == Codec::Mp3,
+                    minimal_id3: false,
                 }
                 .write(source(codec, &master), &path, &AtomicBool::new(false))
                 .unwrap();
@@ -334,6 +340,7 @@ fn mp3_writes_text_frames_before_a_latin1_apic_frame() {
             max_side: 10,
         }),
         id3v1: false,
+        minimal_id3: false,
     }
     .write(
         source(Codec::Mp3, &fixture(Codec::Mp3)),
@@ -482,6 +489,7 @@ fn what_a_format_cannot_carry_is_refused() {
                 max_side,
             }),
             id3v1,
+            minimal_id3: false,
         };
         let path = dir.path().join("refused");
         assert!(
@@ -512,4 +520,79 @@ fn projection_key_without_metadata_preserves_audio_and_triggers_tag_update() {
     assert!(key.same_audio(&unasserted));
     assert_eq!(key.changed_since(&unasserted), Some(Changed::Tags));
     assert_eq!(unasserted.without_metadata(), unasserted);
+}
+
+#[test]
+fn minimal_id3_writes_only_ritornel_id_and_rejects_incompatible_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = fixture(Codec::Mp3);
+    let tags = tags();
+    let path = dir.path().join("minimal.mp3");
+    Package {
+        tags: &tags,
+        artwork: None,
+        id3v1: false,
+        minimal_id3: true,
+    }
+    .write(source(Codec::Mp3, &master), &path, &AtomicBool::new(false))
+    .unwrap();
+
+    assert_eq!(audio_hash(&path), audio_hash(&master));
+    let mut file = File::open(&path).unwrap();
+    let read = MpegFile::read_from(&mut file, Default::default()).unwrap();
+    assert!(read.id3v1().is_none());
+    assert!(read.ape().is_none());
+    let tag = read.id3v2().unwrap();
+    assert_eq!(tag.original_version(), Id3v2Version::V3);
+    let frames: Vec<_> = tag.into_iter().collect();
+    assert_eq!(frames.len(), 1);
+    match &frames[0] {
+        Frame::UserText(text) => {
+            assert_eq!(text.description, RITORNEL_ID);
+            assert_eq!(text.content, format!("1/{}/{}/{}", id(1), id(2), id(3)));
+        }
+        other => panic!("expected only TXXX:RITORNEL_ID, got {other:?}"),
+    }
+
+    // Incompatible combinations are refused cleanly.
+    let cover = picture(5);
+    for (codec, artwork, id3v1) in [
+        (Codec::Flac, None, false),
+        (Codec::Opus, None, false),
+        (Codec::Mp3, None, true),
+        (
+            Codec::Mp3,
+            Some(Artwork {
+                bytes: &cover,
+                max_side: 10,
+            }),
+            false,
+        ),
+    ] {
+        let bad = dir.path().join("bad");
+        assert!(
+            Package {
+                tags: &tags,
+                artwork,
+                id3v1,
+                minimal_id3: true,
+            }
+            .write(
+                source(codec, &fixture(codec)),
+                &bad,
+                &AtomicBool::new(false),
+            )
+            .is_err()
+        );
+        assert!(!bad.exists());
+    }
+
+    // Standalone cover JPEG encoding matches embedded scaling.
+    let jpeg = encode_cover_jpeg(&cover, 10).unwrap();
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    assert_eq!(
+        image::load_from_memory(&jpeg).unwrap().dimensions(),
+        (10, 5)
+    );
+    assert!(encode_cover_jpeg(&cover, 0).is_err());
 }

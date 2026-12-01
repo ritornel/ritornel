@@ -42,6 +42,8 @@ pub enum SyncDeviceFamily {
     Folder,
     /// A player running Rockbox.
     Rockbox,
+    /// A Microsoft Zune player over MTPZ.
+    Zune,
 }
 
 /// A device's picture. A key is a short lowercase word path, such as
@@ -79,6 +81,8 @@ pub enum SyncDeviceMode {
     RockboxUsb,
     /// Apple's disk mode.
     DiskMode,
+    /// Microsoft Zune's MTPZ USB protocol.
+    Mtpz,
 }
 
 /// How fast a device's connection is.
@@ -102,6 +106,8 @@ pub enum SyncDeviceProblemReason {
     /// A folder whose place on its server is not known: `devices.addFolder`
     /// is given it again.
     RootUnbound,
+    /// Its USB device is bound to a driver Ritornel cannot speak to.
+    UnsupportedDriver,
 }
 
 /// What keeps a device that is there from being reached.
@@ -203,6 +209,8 @@ pub enum SyncDeviceAttentionCode {
     Connect,
     /// A folder target's path is not bound on this server.
     RootUnbound,
+    /// The device's USB interface is bound to a system driver Ritornel cannot speak to.
+    UnsupportedDriver,
     /// The library's ReplayGain tags are still being read; needs nothing from
     /// the user (`level: "none"`).
     ReplayGainUnread,
@@ -396,6 +404,13 @@ pub struct SyncDeviceFacts {
 pub struct SyncDeviceCapabilities {
     /// Whether it has plays to read.
     pub plays: bool,
+    /// Whether the plays read from it can be scrobbled.
+    pub scrobble: bool,
+    /// Whether it accepts embedded ID3v1 tags alongside ID3v2 on MP3 transfers.
+    pub id3v1: bool,
+    /// Whether album art is embedded inside each audio file rather than stored
+    /// out of band beside the tracks.
+    pub embedded_cover: bool,
     /// Whether its storage can be taken away.
     pub removable: bool,
     /// Whether it can be ejected.
@@ -822,6 +837,8 @@ pub struct SyncDeviceCounts {
     pub add: SyncDeviceCount,
     /// What it replaces.
     pub replace: SyncDeviceReplaceCounts,
+    /// What it retags in place without copying audio.
+    pub retag: SyncDeviceCount,
     /// What it removes.
     pub remove: SyncDeviceCount,
     /// What waits for a choice.
@@ -1203,6 +1220,8 @@ pub enum SyncDeviceActionKind {
     Add,
     /// Replaces a file.
     Replace,
+    /// Updates a track's metadata or cover in place without copying audio.
+    Retag,
     /// Removes a file.
     Remove,
     /// Waits for a choice.
@@ -1305,6 +1324,8 @@ pub enum SyncDeviceActionErrorCode {
     CoverUnavailable,
     /// Preparing (encoding or packaging) the file failed.
     PrepareFailed,
+    /// Reading live usage counters from the device before replacing a track failed.
+    ReadFailed,
     /// Writing or deleting on the device failed.
     WriteFailed,
     /// The written file's digest did not match what was expected.
@@ -1579,12 +1600,12 @@ pub struct SyncDeviceActions {
 /// What is still to be done to a row of `devices.music` by the run under way,
 /// or by the current plan when no run is under way (never an ended run).
 ///
-/// Counts actions of kind `add`, `replace` or `remove`; during a run under way,
-/// counts only those still in `waiting`, `preparing`, `copying` or `verifying`.
-/// Conflicts, blocked actions, cut tracks, and run actions that are `done`,
-/// `failed`, `in_doubt` or `skipped` are excluded. On a group row, pending
-/// `add` actions for tracks belonging to the same group that are not yet on
-/// the device are included, so `tracks` may count tracks not yet in the
+/// Counts actions of kind `add`, `replace`, `retag` or `remove`; during a run
+/// under way, counts only those still in `waiting`, `preparing`, `copying` or
+/// `verifying`. Conflicts, blocked actions, cut tracks, and run actions that
+/// are `done`, `failed`, `in_doubt` or `skipped` are excluded. On a group row,
+/// pending `add` actions for tracks belonging to the same group that are not
+/// yet on the device are included, so `tracks` may count tracks not yet in the
 /// group's `tracks` total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1806,6 +1827,14 @@ pub struct SyncDevicePlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub at_ms: Option<i64>,
+    /// Earliest instant the play could have happened, where it is undated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub not_before_ms: Option<i64>,
+    /// Latest instant the play could have happened, where it is undated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub not_after_ms: Option<i64>,
     /// What became of sending it.
     pub delivery: SyncDeviceDelivery,
 }
@@ -2435,6 +2464,91 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SyncDevice>(without_wire).unwrap(),
             without_plan
+        );
+    }
+
+    #[test]
+    fn v12_zune_and_retag_fields_round_trip() {
+        let key = "0190d5a4-1c2b-7000-8000-000000000001";
+        let id: Id = key.parse().unwrap();
+
+        assert_eq!(
+            serde_json::to_value(SyncDeviceFamily::Zune).unwrap(),
+            json!("zune")
+        );
+        assert_eq!(
+            serde_json::to_value(SyncDeviceMode::Mtpz).unwrap(),
+            json!("mtpz")
+        );
+        assert_eq!(
+            serde_json::to_value(SyncDeviceProblemReason::UnsupportedDriver).unwrap(),
+            json!("unsupported_driver")
+        );
+        assert_eq!(
+            serde_json::to_value(SyncDeviceAttentionCode::UnsupportedDriver).unwrap(),
+            json!("unsupported_driver")
+        );
+        assert_eq!(
+            serde_json::to_value(SyncDeviceActionErrorCode::ReadFailed).unwrap(),
+            json!("read_failed")
+        );
+        assert_eq!(
+            serde_json::to_value(SyncDeviceActionKind::Retag).unwrap(),
+            json!("retag")
+        );
+
+        let caps = SyncDeviceCapabilities {
+            plays: true,
+            scrobble: false,
+            id3v1: false,
+            embedded_cover: false,
+            removable: true,
+            eject: false,
+            cover_sizes: vec![300, 500],
+        };
+        let caps_wire = serde_json::to_value(&caps).unwrap();
+        assert_eq!(caps_wire["scrobble"], json!(false));
+        assert_eq!(caps_wire["id3v1"], json!(false));
+        assert_eq!(caps_wire["embeddedCover"], json!(false));
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceCapabilities>(caps_wire).unwrap(),
+            caps
+        );
+
+        let counts = SyncDeviceCounts {
+            retag: SyncDeviceCount {
+                tracks: 4,
+                bytes: 0,
+            },
+            ..SyncDeviceCounts::default()
+        };
+        let counts_wire = serde_json::to_value(counts).unwrap();
+        assert_eq!(counts_wire["retag"], json!({ "tracks": 4, "bytes": 0 }));
+        assert_eq!(
+            serde_json::from_value::<SyncDeviceCounts>(counts_wire).unwrap(),
+            counts
+        );
+
+        let play = SyncDevicePlay {
+            appearance_id: Some(id),
+            title: Some("Signal".to_owned()),
+            artist: Some("North".to_owned()),
+            path: None,
+            art_id: None,
+            at_ms: None,
+            not_before_ms: Some(1_700_000_000_000),
+            not_after_ms: Some(1_700_003_600_000),
+            delivery: SyncDeviceDelivery::NotSent {
+                why: SyncDeviceNotSent::Undated,
+            },
+        };
+        let play_wire = serde_json::to_value(&play).unwrap();
+        assert!(play_wire.get("atMs").is_none());
+        assert_eq!(play_wire["notBeforeMs"], json!(1_700_000_000_000_i64));
+        assert_eq!(play_wire["notAfterMs"], json!(1_700_003_600_000_i64));
+        assert_eq!(
+            serde_json::from_value::<SyncDevicePlay>(play_wire).unwrap(),
+            play
         );
     }
 }

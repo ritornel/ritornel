@@ -41,6 +41,8 @@ mod clock;
 pub mod covers;
 mod delivery_store;
 #[cfg(feature = "portable-sync")]
+mod device_counter;
+#[cfg(feature = "portable-sync")]
 mod device_log;
 mod entropy;
 mod error;
@@ -116,6 +118,11 @@ pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
     Settled,
+};
+#[cfg(feature = "portable-sync")]
+pub use device_counter::{
+    COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead, LatestCounter,
+    MAX_PLAUSIBLE_DELTA,
 };
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};

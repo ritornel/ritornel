@@ -324,6 +324,7 @@ fn titled(title: &str) -> Packaging {
         },
         cover: None,
         id3v1: false,
+        minimal_id3: false,
     }
 }
 

@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{DeviceKind, PlayedVia};
 use ritornel_domain::history::{
-    self as derive, Binding, ContextKind, CopyKind, Correction, DeviceLine, EndReason, Import,
-    Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason, Verb, Window,
-    ZonePeriod,
+    self as derive, Binding, ContextKind, CopyKind, Correction, DeviceCounter, DeviceLine,
+    EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
+    Verb, Window, ZonePeriod,
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -482,6 +482,42 @@ fn device_lines(
     let mut found = Vec::new();
     for observation in only {
         found.extend(one.query_row([observation], device_line).optional()?);
+    }
+    Ok(found)
+}
+
+const COUNTER_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id,
+    c.not_before_ms, c.not_after_ms
+    FROM history_observation o
+    JOIN observation_device_counter c ON c.observation_id = o.id
+    WHERE o.source_item_id IS NOT NULL";
+
+fn device_counter(row: &Row<'_>) -> rusqlite::Result<DeviceCounter> {
+    Ok(DeviceCounter {
+        observation: row.get(0)?,
+        endpoint: row.get(1)?,
+        listener: row.get(2)?,
+        source_item: row.get(3)?,
+        not_before_ms: row.get(4)?,
+        not_after_ms: row.get(5)?,
+    })
+}
+
+/// The device-counter plays with these observation IDs, or every one.
+fn device_counters(
+    connection: &Connection,
+    only: Option<&BTreeSet<i64>>,
+) -> Result<Vec<DeviceCounter>, Error> {
+    let Some(only) = only else {
+        let mut statement =
+            connection.prepare_cached(&format!("SELECT {COUNTER_COLUMNS} ORDER BY o.id"))?;
+        let all = statement.query_map([], device_counter)?;
+        return Ok(all.collect::<Result<_, _>>()?);
+    };
+    let mut one = connection.prepare_cached(&format!("SELECT {COUNTER_COLUMNS} AND o.id = ?1"))?;
+    let mut found = Vec::new();
+    for observation in only {
+        found.extend(one.query_row([observation], device_counter).optional()?);
     }
     Ok(found)
 }
@@ -1189,12 +1225,14 @@ pub(crate) fn rederive(
     let listens = listens(connection, Some(&around))?;
     let imports = imports(connection, Some(&around))?;
     let lines = device_lines(connection, Some(&around))?;
+    let counters = device_counters(connection, Some(&around))?;
     let streams = crate::history_streams::streams(connection, Some(&around))?;
     let items: BTreeSet<i64> = listens
         .iter()
         .map(|listen| listen.source_item)
         .chain(imports.iter().map(|import| import.source_item))
         .chain(lines.iter().map(|line| line.source_item))
+        .chain(counters.iter().map(|counter| counter.source_item))
         .chain(streams.iter().map(|stream| stream.source_item))
         .collect();
     let tracks: BTreeSet<i64> = streams.iter().map(|stream| stream.source_item).collect();
@@ -1202,6 +1240,7 @@ pub(crate) fn rederive(
         listens: &listens,
         imports: &imports,
         device_lines: &lines,
+        device_counters: &counters,
         bindings: &bindings(connection, Some(&items))?,
         corrections: &corrections(connection)?,
         zone_periods: &zone_periods(connection)?,
@@ -1222,6 +1261,7 @@ pub(crate) fn derive_all(connection: &Connection, rule: PlayRule) -> Result<Vec<
         listens: &listens,
         imports: &imports,
         device_lines: &device_lines(connection, None)?,
+        device_counters: &device_counters(connection, None)?,
         bindings: &bindings(connection, None)?,
         corrections: &corrections(connection)?,
         zone_periods: &zone_periods(connection)?,
@@ -1346,6 +1386,20 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
          WHERE {line_where}"
     ))?;
     for id in lines.query_map(rusqlite::params_from_iter(line_params), |row| {
+        row.get::<_, i64>(0)
+    })? {
+        found.push(id?);
+    }
+    // A counter play is undated, so only an open window matches it.
+    let (counter_where, counter_params) = window_where(window, "pe.event_at_utc_ms");
+    let mut counters = connection.prepare(&format!(
+        "SELECT o.id FROM history_observation o
+         JOIN observation_device_counter c ON c.observation_id = o.id
+         JOIN play_event_observation peo ON peo.observation_id = o.id
+         JOIN play_event pe ON pe.id = peo.play_event_id
+         WHERE {counter_where}"
+    ))?;
+    for id in counters.query_map(rusqlite::params_from_iter(counter_params), |row| {
         row.get::<_, i64>(0)
     })? {
         found.push(id?);
@@ -1616,6 +1670,18 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
                ON o.endpoint_id = w.endpoint_id
               AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
              JOIN observation_device_log d ON d.observation_id = o.id
+             JOIN play_event_observation peo ON peo.observation_id = o.id
+             JOIN play_event pe
+               ON pe.id = peo.play_event_id
+              AND (w.from_ms IS NULL OR pe.event_at_utc_ms >= w.from_ms)
+              AND (w.to_ms IS NULL OR pe.event_at_utc_ms < w.to_ms)
+             UNION ALL
+             SELECT peo.play_event_id, w.corr_id, w.want_rec, w.want_app
+             FROM active_win w
+             JOIN history_observation o
+               ON o.endpoint_id = w.endpoint_id
+              AND (w.source_item_id IS NULL OR o.source_item_id = w.source_item_id)
+             JOIN observation_device_counter c ON c.observation_id = o.id
              JOIN play_event_observation peo ON peo.observation_id = o.id
              JOIN play_event pe
                ON pe.id = peo.play_event_id
@@ -1937,6 +2003,11 @@ fn play_rows(
               SELECT held.appearance_id FROM play_event_observation peo
               JOIN observation_device_log d ON d.observation_id = peo.observation_id
               JOIN sync_object held ON held.id = d.sync_object_id
+              WHERE peo.play_event_id = pe.id AND peo.role = 'primary'
+              UNION ALL
+              SELECT held.appearance_id FROM play_event_observation peo
+              JOIN observation_device_counter c ON c.observation_id = peo.observation_id
+              JOIN sync_object held ON held.id = c.sync_object_id
               WHERE peo.play_event_id = pe.id AND peo.role = 'primary')
            END)
          LEFT JOIN artist_credit ac

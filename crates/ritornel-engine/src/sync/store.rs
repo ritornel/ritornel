@@ -9,7 +9,8 @@ use ritornel_contract::{
     SyncDeviceWhenFull,
 };
 use ritornel_device::{
-    Description, Digest, Expected, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Token,
+    Description, Digest, Expected, MetadataMode, ObjectKey, ObjectKeyKind, ObjectPath, PlaySource,
+    Signature, Token,
 };
 use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::Candidate;
@@ -33,7 +34,7 @@ use crate::list::{ListError, row_tracks};
 use crate::playback::FileFacts;
 use crate::transcode::{
     AudioAsset, Codec, GainTags, Mp3, Profile, ProjectionKey, RitornelId, Sent, SourceChoice,
-    SourceCopy, Tags, Target, choose_source, projection_key,
+    SourceCopy, Tags, Target, choose_source, out_of_band_projection_key, projection_key,
 };
 use crate::{Error, Id, LibraryStore, ServerStore, WriteRequest};
 
@@ -89,6 +90,22 @@ struct Recipe {
     sent: Sent,
     tags: Tags,
     art: Option<Id>,
+    album: Option<Id>,
+    duration_ms: u32,
+}
+
+/// Out-of-band track metadata and cover reference for a wanted track, available
+/// without reading the audio master file on disk.
+#[derive(Debug, Clone)]
+pub struct TrackMetadataRecipe {
+    /// Display tags (already masked for the device's metadata mode).
+    pub tags: Tags,
+    /// Cover picture ID when covers are enabled and the album has one.
+    pub art: Option<Id>,
+    /// Canonical release ID used to correlate tracks of one album on device.
+    pub album: Option<Id>,
+    /// Audio duration in milliseconds.
+    pub duration_ms: u32,
 }
 
 /// What [`super::Plan::of`] is given of the library, and what its actions are
@@ -159,6 +176,18 @@ impl SyncInputs {
                 recipe.tags.clone(),
                 recipe.art,
             )
+        })
+    }
+
+    /// Out-of-band track metadata, cover art reference, release ID, and
+    /// duration for `appearance`, without requiring the audio master on disk.
+    pub fn metadata(&self, appearance: i64) -> Option<TrackMetadataRecipe> {
+        let recipe = self.recipes.get(&appearance)?;
+        Some(TrackMetadataRecipe {
+            tags: recipe.tags.clone(),
+            art: recipe.art,
+            album: recipe.album,
+            duration_ms: recipe.duration_ms,
         })
     }
 }
@@ -612,6 +641,7 @@ struct Estimates<'a> {
     ratios: HashMap<String, NominalRatio>,
     written: HashMap<i64, Vec<&'a Baseline>>,
     cover_px: Option<u32>,
+    metadata_mode: MetadataMode,
 }
 
 impl Estimates<'_> {
@@ -646,8 +676,9 @@ impl Estimates<'_> {
         {
             return Ok(FileSize {
                 bytes: baseline.signature.bytes,
-                // Other tags or another picture come to another length.
-                exact: baseline.key == chosen.key,
+                // Out-of-band tags/cover do not change the audio file's bytes;
+                // embedded tags or pictures come to another length.
+                exact: self.metadata_mode == MetadataMode::OutOfBand || baseline.key == chosen.key,
             });
         }
         let around = around(self.cover_px);
@@ -713,6 +744,7 @@ fn build_tracks(
     settings: &SyncSettings,
     library: Id,
     plays: &[&str],
+    metadata_mode: MetadataMode,
     known: &impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
 ) -> Result<BuiltTracks, ListError> {
     let policy =
@@ -720,7 +752,11 @@ fn build_tracks(
     let mut estimates = Estimates {
         ratios: HashMap::new(),
         written: HashMap::new(),
-        cover_px: settings.cover_px,
+        cover_px: match metadata_mode {
+            MetadataMode::Embedded => settings.cover_px,
+            MetadataMode::OutOfBand => None,
+        },
+        metadata_mode,
     };
     for baseline in &read.baselines {
         estimates
@@ -784,10 +820,25 @@ fn build_tracks(
                 (sent, how, codec(policy.profile().target))
             }
         };
-        let tags = tags(shown, gain, library, copy.item);
+        let mut tags = tags(shown, gain, library, copy.item);
         let picture = shown.art.map(|(_, hash)| hash).zip(settings.cover_px);
-        let id3v1 = settings.id3v1 && codec == Codec::Mp3;
-        let key = projection_key(copy.asset, sent, &tags, picture, id3v1).map_err(Error::Io)?;
+        let key = match metadata_mode {
+            MetadataMode::Embedded => {
+                let id3v1 = settings.id3v1 && codec == Codec::Mp3;
+                projection_key(copy.asset, sent, &tags, picture, id3v1)
+            }
+            MetadataMode::OutOfBand => {
+                // Out-of-band MTP metadata carries title, artist, album,
+                // album_artist, track, genre, album identity, and cover art;
+                // mask out fields the device ignores so edits to them never
+                // cause spurious retags.
+                tags.disc = None;
+                tags.year = None;
+                tags.replay_gain = GainTags::default();
+                out_of_band_projection_key(copy.asset, sent, &tags, picture, shown.album)
+            }
+        }
+        .map_err(Error::Io)?;
         let known = match sent {
             Sent::AsIs(_) => None,
             Sent::Encoded(profile) => known(profile, copy.asset, gain)?,
@@ -805,6 +856,8 @@ fn build_tracks(
                     .art
                     .map(|(art, _)| art)
                     .filter(|_| settings.cover_px.is_some()),
+                album: shown.album,
+                duration_ms: u32::try_from(copy.duration_ms).unwrap_or(u32::MAX),
             },
         );
         let one = Chosen {
@@ -849,6 +902,7 @@ fn build_tracks(
 /// time.
 pub struct SyncSnapshot {
     library: Id,
+    metadata_mode: MetadataMode,
     read: Read,
     places: HashMap<i64, Vec<Place>>,
     roots: HashMap<String, PathBuf>,
@@ -880,8 +934,14 @@ impl SyncSnapshot {
     ) -> Result<SyncInputs, ListError> {
         let mut settings = self.read.settings.clone();
         settings.format = format;
-        let BuiltTracks { tracks, recipes } =
-            build_tracks(&self.read, &settings, self.library, plays, &known)?;
+        let BuiltTracks { tracks, recipes } = build_tracks(
+            &self.read,
+            &settings,
+            self.library,
+            plays,
+            self.metadata_mode,
+            &known,
+        )?;
         Ok(SyncInputs {
             revision: self.read.revision,
             settings,
@@ -964,7 +1024,7 @@ impl LibraryStore {
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
         // A figure that came later would change the tags of every file sent.
-        if self.replay_gain_unread()? > 0 {
+        if device.metadata_mode == MetadataMode::Embedded && self.replay_gain_unread()? > 0 {
             return Err(ListError::Engine(Error::Invalid(
                 "the ReplayGain of every file has not been read yet",
             )));
@@ -979,8 +1039,14 @@ impl LibraryStore {
         if let Some(format) = format {
             read.settings.format = format;
         }
-        let BuiltTracks { tracks, recipes } =
-            build_tracks(&read, &read.settings, library, &device.plays, &known)?;
+        let BuiltTracks { tracks, recipes } = build_tracks(
+            &read,
+            &read.settings,
+            library,
+            &device.plays,
+            device.metadata_mode,
+            &known,
+        )?;
         let places = read
             .copies
             .into_iter()
@@ -1011,21 +1077,23 @@ impl LibraryStore {
         target: Id,
         server: Id,
         roots: &HashMap<String, PathBuf>,
-        key_kind: ObjectKeyKind,
+        device: &Description,
     ) -> Result<SyncSnapshot, ListError> {
-        if self.replay_gain_unread()? > 0 {
+        if device.metadata_mode == MetadataMode::Embedded && self.replay_gain_unread()? > 0 {
             return Err(ListError::Engine(Error::Invalid(
                 "the ReplayGain of every file has not been read yet",
             )));
         }
         let now_ms = self.clock_now_ms();
         let library = self.library_id();
+        let key_kind = device.key_kind;
         let read = self.read_snapshot(move |connection| {
             Ok(read_inputs(connection, target, server, key_kind, now_ms))
         })??;
         let places = places_of(&read.copies);
         Ok(SyncSnapshot {
             library,
+            metadata_mode: device.metadata_mode,
             read,
             places,
             roots: roots.clone(),
@@ -1115,9 +1183,9 @@ impl LibraryStore {
                            WHERE a.run_id = sync_run.id
                              AND (a.state = 'failed'
                                   OR (a.state = 'conflict'
-                                      AND a.kind IN ('add', 'replace', 'remove'))
+                                      AND a.kind IN ('add', 'replace', 'retag', 'remove'))
                                   OR (a.state = 'skipped'
-                                      AND a.kind IN ('add', 'replace', 'remove')
+                                      AND a.kind IN ('add', 'replace', 'retag', 'remove')
                                       AND coalesce(a.error_code, '') <> 'skip_retags')))
                          THEN 'failed_in_part' ELSE 'complete' END,
                          error_code = NULL,
@@ -1140,37 +1208,38 @@ impl LibraryStore {
             let mut doubts = Vec::new();
             for action in issued(connection, row, None)? {
                 let (target, old_key) = if action.epoch_open {
-                    let target = if action.issued.kind == IssuedKind::Remove {
-                        DoubtTarget::None
-                    } else if key_kind == ObjectKeyKind::Persistent
-                        && is_pending_object_key(&action.object_key)
-                    {
-                        let expected = action.issued.expect_new.ok_or(Error::Corrupt(
-                            "an issued write is missing its expected digest",
-                        ))?;
-                        let exclude_keys = action
-                            .exclude_keys
-                            .iter()
-                            .map(|text| {
-                                ObjectKey::from_storage(ObjectKeyKind::Persistent, text).ok_or(
-                                    Error::Corrupt(
-                                        "sync action holds an invalid excluded persistent key",
-                                    ),
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        DoubtTarget::ByContent {
-                            expected,
-                            exclude_keys,
-                        }
-                    } else {
-                        let key = ObjectKey::from_storage(key_kind, &action.object_key).ok_or(
-                            Error::Corrupt(
-                                "sync action holds a key that does not match its device kind",
-                            ),
-                        )?;
-                        DoubtTarget::Key(key)
-                    };
+                    let target =
+                        if matches!(action.issued.kind, IssuedKind::Remove | IssuedKind::Retag) {
+                            DoubtTarget::None
+                        } else if key_kind == ObjectKeyKind::Persistent
+                            && is_pending_object_key(&action.object_key)
+                        {
+                            let expected = action.issued.expect_new.ok_or(Error::Corrupt(
+                                "an issued write is missing its expected digest",
+                            ))?;
+                            let exclude_keys = action
+                                .exclude_keys
+                                .iter()
+                                .map(|text| {
+                                    ObjectKey::from_storage(ObjectKeyKind::Persistent, text).ok_or(
+                                        Error::Corrupt(
+                                            "sync action holds an invalid excluded persistent key",
+                                        ),
+                                    )
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            DoubtTarget::ByContent {
+                                expected,
+                                exclude_keys,
+                            }
+                        } else {
+                            let key = ObjectKey::from_storage(key_kind, &action.object_key).ok_or(
+                                Error::Corrupt(
+                                    "sync action holds a key that does not match its device kind",
+                                ),
+                            )?;
+                            DoubtTarget::Key(key)
+                        };
                     let old_key = match action.old_key.as_deref() {
                         Some(text) => Some(ObjectKey::from_storage(key_kind, text).ok_or(
                             Error::Corrupt(
@@ -1207,6 +1276,7 @@ impl LibraryStore {
         &self,
         target: Id,
         key_kind: ObjectKeyKind,
+        play_source: PlaySource,
         found: Vec<DoubtFound>,
     ) -> Result<SettledRun, Error> {
         if self.sync_in_doubt(target, key_kind)?.is_empty() {
@@ -1234,6 +1304,7 @@ impl LibraryStore {
                         written_key: entry.new.as_ref().map(|(key, _)| key),
                         metadata_unverified: entry.metadata_unverified,
                         key_kind,
+                        play_source,
                     },
                     &mut settled,
                 )?;
@@ -1286,6 +1357,85 @@ impl LibraryStore {
             Ok(String::new())
         })?;
         Ok(())
+    }
+
+    /// Returns carried `(play_count, rating)` for a retry `Add` in the current
+    /// open epoch when the appearance's previous `Replace` was cut off after
+    /// deleting its old object (`Settled::OldGone`), or when an earlier retry
+    /// `Add` carrying those values failed before completing.
+    pub fn pending_replace_carry(
+        &self,
+        target: Id,
+        appearance: Id,
+    ) -> Result<Option<(u32, u16)>, Error> {
+        struct PendingCarryRow {
+            kind: String,
+            state: String,
+            error_code: Option<String>,
+            play_count: Option<i64>,
+            rating: Option<i64>,
+            end_reason: Option<String>,
+        }
+
+        self.read_snapshot(move |connection| {
+            let row = connection
+                .query_row(
+                    "SELECT sa.kind, sa.state, sa.error_code,
+                                sa.carry_play_count, sa.carry_rating, so.end_reason
+                         FROM sync_action sa
+                         JOIN sync_run sr ON sr.id = sa.run_id
+                         JOIN sync_target st ON st.id = sr.target_id
+                         JOIN sync_target_epoch se
+                           ON se.id = sr.epoch_id
+                          AND se.target_id = st.id
+                          AND se.ended_at_ms IS NULL
+                         JOIN track_appearance ta ON ta.id = sa.appearance_id
+                         JOIN track_appearance wanted ON wanted.public_id = ?2
+                         LEFT JOIN sync_object so ON so.id = sa.object_id
+                         WHERE st.public_id = ?1
+                           AND ta.canonical_id = wanted.canonical_id
+                           AND sa.kind IN ('add', 'replace', 'remove')
+                           AND sa.state IN ('done', 'failed')
+                           AND NOT (
+                               sa.kind = 'add'
+                               AND sa.state = 'failed'
+                               AND sa.issued_at_ms IS NULL
+                           )
+                         ORDER BY sa.id DESC
+                         LIMIT 1",
+                    (target.as_bytes(), appearance.as_bytes()),
+                    |row| {
+                        Ok(PendingCarryRow {
+                            kind: row.get(0)?,
+                            state: row.get(1)?,
+                            error_code: row.get(2)?,
+                            play_count: row.get(3)?,
+                            rating: row.get(4)?,
+                            end_reason: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let retryable = match row.kind.as_str() {
+                "replace" => {
+                    row.state == "failed"
+                        && row.error_code.as_deref() == Some("cut_off")
+                        && row.end_reason.as_deref() == Some("missing")
+                }
+                "add" => row.state == "failed",
+                _ => false,
+            };
+            if !retryable {
+                return Ok(None);
+            }
+            Ok(row
+                .play_count
+                .and_then(|count| u32::try_from(count).ok())
+                .zip(row.rating.and_then(|value| u16::try_from(value).ok())))
+        })
     }
 }
 
@@ -1392,7 +1542,7 @@ pub(super) fn recompute_actions_failed(
     connection.execute(
         "UPDATE sync_run
          SET actions_failed = (SELECT count(*) FROM sync_action
-                               WHERE run_id = ?1 AND kind IN ('add', 'replace', 'remove')
+                               WHERE run_id = ?1 AND kind IN ('add', 'replace', 'retag', 'remove')
                                  AND state IN ('failed', 'conflict')), rev = ?2
          WHERE id = ?1",
         [run_row, rev],
@@ -1407,6 +1557,7 @@ pub(super) struct RecordOutcome<'a> {
     pub(super) written_key: Option<&'a ObjectKey>,
     pub(super) metadata_unverified: bool,
     pub(super) key_kind: ObjectKeyKind,
+    pub(super) play_source: PlaySource,
 }
 
 /// An action that was issued, as it was frozen.
@@ -1427,6 +1578,8 @@ pub(super) struct InDoubt {
     planned_bytes: u64,
     /// The master it was made from, and the revision of it.
     source: Option<(i64, i64)>,
+    /// Carried `(play_count, rating)` for a `Replace` on a counter-based player.
+    carry: Option<(u32, u16)>,
     issued: Issued,
 }
 
@@ -1442,7 +1595,8 @@ pub(super) fn issued(
                 a.appearance_id, a.object_id, a.object_key, so.object_key, a.projection_key,
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
-                a.source_revision_id, a.ordinal, a.bytes, a.detail_json
+                a.source_revision_id, a.ordinal, a.bytes, a.detail_json,
+                a.carry_play_count, a.carry_rating
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
           AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
@@ -1464,8 +1618,14 @@ pub(super) fn issued(
         let item: Option<i64> = row.get(16)?;
         let revision: Option<i64> = row.get(17)?;
         let detail_json: String = row.get(20)?;
+        let carry_play_count: Option<i64> = row.get(21)?;
+        let carry_rating: Option<i64> = row.get(22)?;
+        let carry = carry_play_count
+            .and_then(|count| u32::try_from(count).ok())
+            .zip(carry_rating.and_then(|rating| u16::try_from(rating).ok()));
         let kind = match kind.as_str() {
             "replace" => IssuedKind::Replace,
+            "retag" => IssuedKind::Retag,
             "remove" => IssuedKind::Remove,
             _ => IssuedKind::Add,
         };
@@ -1491,13 +1651,14 @@ pub(super) fn issued(
                         },
                     ),
                 },
-                // A remove names what it removes.
+                // A remove or retag names what it acts on.
                 old_key: old_key.or_else(|| (kind != IssuedKind::Add).then(|| object_key.clone())),
                 object_key,
                 exclude_keys: Vec::new(),
                 issued_at_ms: row.get(15)?,
                 planned_bytes: u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
                 source: item.zip(revision),
+                carry,
             },
             detail_json,
         ))
@@ -1595,7 +1756,69 @@ impl InDoubt {
         }
         let mut bytes = 0;
         let mut recorded_key = None;
-        if self.issued.kind != IssuedKind::Remove {
+        if self.issued.kind == IssuedKind::Retag {
+            let (Some(old_object), Some(key), Some((item, revision))) =
+                (self.object, self.key, self.source)
+            else {
+                return Err(Error::Corrupt(
+                    "a retag action was issued without its object, key, or source",
+                ));
+            };
+            let (object_key, size_bytes, sampled_hash, file_hash, observed_at_ms): (
+                String,
+                i64,
+                [u8; 32],
+                [u8; 32],
+                Option<i64>,
+            ) = connection.query_row(
+                "SELECT so.object_key, so.size_bytes, so.sampled_hash, so.file_hash,
+                        dco.observed_at_ms
+                 FROM sync_object so
+                 LEFT JOIN device_counter_observed dco ON dco.sync_object_id = so.id
+                 WHERE so.id = ?1 AND so.target_id = ?2",
+                (old_object, self.target),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+            let projection_key = ProjectionKey::from_bytes(key);
+            connection.execute(
+                "INSERT INTO sync_object
+                   (target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+                    object_key, projection_key, size_bytes, sampled_hash, file_hash,
+                    written_at_ms, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    self.target,
+                    self.epoch,
+                    self.appearance,
+                    item,
+                    revision,
+                    &object_key,
+                    projection_key.as_bytes(),
+                    size_bytes,
+                    sampled_hash,
+                    file_hash,
+                    at_ms,
+                    write.rev(),
+                ],
+            )?;
+            if let Some(observed_at_ms) = observed_at_ms {
+                let new_object_id = connection.last_insert_rowid();
+                connection.execute(
+                    "INSERT INTO device_counter_observed (sync_object_id, observed_at_ms, rev)
+                     VALUES (?1, ?2, ?3)",
+                    (new_object_id, observed_at_ms, write.rev()),
+                )?;
+            }
+            recorded_key = Some(object_key);
+        } else if self.issued.kind != IssuedKind::Remove {
             let (Some(new), Some(key), Some((item, revision))) =
                 (self.issued.expect_new, self.key, self.source)
             else {
@@ -1641,9 +1864,20 @@ impl InDoubt {
                     write.rev(),
                 ],
             )?;
+            let new_object_id = connection.last_insert_rowid();
+            if outcome.play_source.is_counters() {
+                crate::device_counter::seed_written_snapshot(
+                    write,
+                    self.target,
+                    new_object_id,
+                    &object_key,
+                    at_ms,
+                    self.carry,
+                )?;
+            }
             recorded_key = Some(object_key);
         }
-        let delta_total = if self.issued.kind == IssuedKind::Remove {
+        let delta_total = if matches!(self.issued.kind, IssuedKind::Remove | IssuedKind::Retag) {
             0_i64
         } else {
             i64::try_from(bytes)

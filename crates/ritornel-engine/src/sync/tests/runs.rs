@@ -66,9 +66,11 @@ fn rig() -> Rig {
                 },
                 purpose: None,
                 cover_px: Some(500),
+                layout: "artist_album".to_owned(),
                 music_root: "Music".to_owned(),
                 identity: TargetIdentity {
                     volume: VolumeIdentity::default(),
+                    mtp: None,
                     host: Some(server.server_id),
                     root: Some(ROOT),
                     relative_path: None,
@@ -214,6 +216,7 @@ impl Rig {
         self.library.sync_window(
             run_id(n),
             ObjectKeyKind::Path,
+            ritornel_device::PlaySource::None,
             results,
             ordinals
                 .iter()
@@ -221,6 +224,7 @@ impl Rig {
                     ordinal: *ordinal,
                     expect_new: Some(expected(u8::try_from(*ordinal).unwrap() + 1)),
                     exclude_keys: Vec::new(),
+                    carry: None,
                 })
                 .collect(),
         )
@@ -446,6 +450,7 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
         .sync_settle(
             at.target,
             ObjectKeyKind::Path,
+            ritornel_device::PlaySource::None,
             vec![DoubtFound {
                 row: doubts[0].row,
                 new: None,
@@ -1098,11 +1103,13 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
         .sync_window(
             run_id(1),
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             Vec::new(),
             vec![Issue {
                 ordinal: 0,
                 expect_new: Some(expected(1)),
                 exclude_keys: Vec::new(),
+                carry: None,
             }],
         )
         .unwrap();
@@ -1111,6 +1118,7 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
     let missing_key = at.library.sync_window(
         run_id(1),
         ObjectKeyKind::Persistent,
+        ritornel_device::PlaySource::None,
         vec![WindowResult {
             ordinal: 0,
             settled: Some(Settled::Done { old_remains: false }),
@@ -1128,6 +1136,7 @@ fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
         .sync_window(
             run_id(1),
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             vec![WindowResult {
                 ordinal: 0,
                 settled: Some(Settled::Done { old_remains: false }),
@@ -1206,11 +1215,13 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
         .sync_window(
             run_id(1),
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             Vec::new(),
             vec![Issue {
                 ordinal: 0,
                 expect_new: Some(expected(1)),
                 exclude_keys: vec![pre_existing.clone()],
+                carry: None,
             }],
         )
         .unwrap();
@@ -1237,6 +1248,7 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
         .sync_settle(
             at.target,
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             vec![DoubtFound {
                 row: doubts[0].row,
                 new: Some((first_key.clone(), expected(1))),
@@ -1290,11 +1302,13 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
         .sync_window(
             run_id(2),
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             Vec::new(),
             vec![Issue {
                 ordinal: 0,
                 expect_new: Some(expected(2)),
                 exclude_keys: Vec::new(),
+                carry: None,
             }],
         )
         .unwrap();
@@ -1320,6 +1334,7 @@ fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_rem
         .sync_settle(
             at.target,
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             vec![DoubtFound {
                 row: doubts[0].row,
                 new: Some((second_key.clone(), expected(2))),
@@ -1383,17 +1398,24 @@ fn sync_in_doubt_rejects_corrupt_stored_keys_instead_of_settling_silently() {
         .unwrap();
     at.library.begin_sync_epoch(run_id(1), 1, ROOT).unwrap();
     at.library
-        .sync_settle(at.target, ObjectKeyKind::Persistent, Vec::new())
+        .sync_settle(
+            at.target,
+            ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
+            Vec::new(),
+        )
         .unwrap();
     at.library
         .sync_window(
             run_id(1),
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             Vec::new(),
             vec![Issue {
                 ordinal: 0,
                 expect_new: None,
                 exclude_keys: Vec::new(),
+                carry: None,
             }],
         )
         .unwrap();
@@ -1435,11 +1457,13 @@ fn sync_in_doubt_rejects_corrupt_stored_keys_instead_of_settling_silently() {
         .sync_window(
             run_id(2),
             ObjectKeyKind::Persistent,
+            ritornel_device::PlaySource::None,
             Vec::new(),
             vec![Issue {
                 ordinal: 0,
                 expect_new: Some(expected(1)),
                 exclude_keys: Vec::new(),
+                carry: None,
             }],
         )
         .unwrap();
@@ -1473,4 +1497,12 @@ fn record_sync_unmanaged_with_duplicate_names_is_idempotent() {
     at.library.record_sync_unmanaged(at.target, &dup).unwrap();
     let rev_after_second = at.count("SELECT rev FROM library_meta");
     assert_eq!(rev_after_first, rev_after_second);
+    let stored = at
+        .library
+        .sync_unmanaged_objects(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    assert_eq!(stored, dup);
+    let (total, files) = at.library.sync_unmanaged(at.target, 0, 10).unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(files.len(), 2);
 }

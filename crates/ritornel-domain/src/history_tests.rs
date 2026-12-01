@@ -66,6 +66,7 @@ fn derive_with(
         listens,
         imports: &[],
         device_lines: &[],
+        device_counters: &[],
         bindings: &bound(),
         corrections,
         zone_periods: periods,
@@ -655,6 +656,7 @@ fn derive_all(
         listens,
         imports,
         device_lines: &[],
+        device_counters: &[],
         bindings: &bound(),
         corrections,
         zone_periods: periods,
@@ -946,6 +948,7 @@ fn a_recording_correction_by_date_range_moves_only_matching_observations() {
         listens: &[],
         imports: &[early, in_range, other_item, at_end],
         device_lines: &[],
+        device_counters: &[],
         bindings: &bindings,
         corrections: &[range],
         zone_periods: &[],
@@ -1057,6 +1060,7 @@ fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
             listens: &[],
             imports,
             device_lines: &[],
+            device_counters: &[],
             bindings: &bound(),
             corrections: &[],
             zone_periods: &[],
@@ -1233,6 +1237,7 @@ fn derive_lines_of(lines: &[DeviceLine], periods: &[ZonePeriod]) -> Vec<Play> {
         listens: &[],
         imports: &[],
         device_lines: lines,
+        device_counters: &[],
         bindings: &bound(),
         corrections: &[],
         zone_periods: periods,
@@ -1589,6 +1594,7 @@ fn a_window_takes_a_line_by_its_instant_and_an_undated_one_only_if_it_is_open() 
             listens: &[],
             imports: &[],
             device_lines: &[chicago, undated],
+            device_counters: &[],
             bindings: &bound(),
             corrections: &[correction],
             zone_periods: &[],
@@ -1616,6 +1622,7 @@ fn the_echo_of_a_scrobbled_line_joins_its_play() {
         listens: &[],
         imports: &[echo],
         device_lines: &[line(1)],
+        device_counters: &[],
         bindings: &bound(),
         corrections: &[],
         zone_periods: &[],
@@ -1766,6 +1773,7 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
         listens: &[],
         imports: &[],
         device_lines: &[utc_line],
+        device_counters: &[],
         bindings: &bound(),
         corrections: &[],
         zone_periods: &periods,
@@ -1784,4 +1792,113 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
         device_start_ms(end, Some(100_000_000), Some(100_000_000)),
         end - 24 * 3_600 * 1000,
     );
+}
+
+#[test]
+fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
+    let counter = DeviceCounter {
+        observation: 101,
+        endpoint: 80,
+        listener: 1,
+        source_item: 100,
+        not_before_ms: 1_700_000_000_000,
+        not_after_ms: 1_700_003_600_000,
+    };
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: &[],
+        device_counters: &[counter],
+        bindings: &bound(),
+        corrections: &[],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays.len(), 1);
+    let play = &plays[0];
+    assert_eq!(play.observations, [(101, Role::Primary)]);
+    assert_eq!(play.recording, Some(7));
+    assert_eq!(play.appearance, Some(70));
+    assert_eq!(play.time.event_at_ms, None);
+    assert_eq!(play.time.anchor, TimeAnchor::None);
+    assert_eq!(play.time.clock_basis, ClockBasis::None);
+    assert_eq!(play.time.zone_basis, ZoneBasis::None);
+    assert_eq!(play.time.calendar_basis, CalendarBasis::None);
+    assert_eq!(
+        play.time.bounds_ms,
+        Some((1_700_000_000_000, 1_700_003_600_000))
+    );
+    assert!(play.counts);
+    assert_eq!(play.outcome, Outcome::Listened);
+    assert_eq!(play.count_basis, CountBasis::SourceVerdict);
+    assert!(!play.excluded);
+
+    // Open-window set_recording and direct exclude both apply; bounded windows do not.
+    let bounded_window = Correction {
+        observation: 200,
+        verb: Verb::SetRecording,
+        targets: Vec::new(),
+        window: Some(Window {
+            endpoint: 80,
+            from_ms: Some(1_700_000_000_000),
+            to_ms: None,
+            source_item: None,
+        }),
+        recording: Some(RecordingOverride { binding: None }),
+    };
+    let open_window = Correction {
+        observation: 201,
+        verb: Verb::SetRecording,
+        targets: Vec::new(),
+        window: Some(Window {
+            endpoint: 80,
+            from_ms: None,
+            to_ms: None,
+            source_item: Some(100),
+        }),
+        recording: Some(RecordingOverride {
+            binding: Some(Binding {
+                recording: 555,
+                appearance: None,
+            }),
+        }),
+    };
+    let exclude = Correction {
+        observation: 202,
+        verb: Verb::Exclude,
+        targets: vec![101],
+        window: None,
+        recording: None,
+    };
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: &[],
+        device_counters: &[counter],
+        bindings: &bound(),
+        corrections: &[bounded_window],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays[0].recording, Some(7));
+
+    let plays = derive(&Inputs {
+        listens: &[],
+        imports: &[],
+        device_lines: &[],
+        device_counters: &[counter],
+        bindings: &bound(),
+        corrections: &[open_window, exclude],
+        zone_periods: &[],
+        rule: PlayRule::V1,
+        streams: &[],
+        lengths: &HashMap::new(),
+    });
+    assert_eq!(plays[0].recording, Some(555));
+    assert_eq!(plays[0].appearance, None);
+    assert!(plays[0].excluded);
 }

@@ -21,7 +21,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
-- `ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats`, the hub, links none of `ritornel-lastfm`, `scrobl`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
+- `ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats`, the hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
 ## Traits and storage boundary
 
@@ -35,7 +35,7 @@ Plugins do no database storage of their own. A history source parses its externa
 
 Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind` (`Source` or `Sink`) and a single-line log-safe message that never contains credentials.
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins implement them, and those in `ritornel-device` until a family reached over MTP has used them.
+Traits in `ritornel-source` are treated as unstable until at least two plugins implement them. `ritornel-device` now serves both mounted-volume families and USB MTP families.
 
 ## Devices
 
@@ -91,16 +91,17 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 |---|---|
 | `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Question`, `Reply`, `Error`). Zero workspace dependencies. |
 | `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, and data types (`Description`, `ObjectKeyKind`, `MetadataMode`, `PlaySource`, `Attachment`, `MtpEndpoint`, `TrackMetadata`, `CarryUsage`, `ObjectUsage`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `PlayLine`, `RootMarker`, `DeviceError`), and the session every mounted volume shares (`mounted`). No workspace dependency but `ritornel-windows`, on Windows. |
-| `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. Always built into the server, since a mounted volume needs no system library. |
+| `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. Enabled with `portable-sync` (included in default and headless hub builds), since a mounted volume needs no system library. |
 | `crates/ritornel-device-zune` | Microsoft Zune as an MTPZ device family: `ZuneDriver`, `ZuneSession`, bundled MTPZ session handshake, out-of-band `0xBA03` album/cover management, and `UseCount`/`Rating` counter reads on `mtp-rs`. |
 | `crates/ritornel-lastfm` | Last.fm plugin built on `scrobl`. Implements `HistorySource` (`LastfmSource`) for chunked, page-checked history import and loved tracks, plus sign-in (`SignIn`, `Account`), Now Playing, and scrobbling (`scrobble` module). Exposes a `fake` feature providing a loopback mock server for integration tests. |
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue`, on `reqwest` with rustls and a runtime of its own: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, at most one request a second. Exposes a `fake` feature providing a loopback mock server for tests. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `corrections.lookup`. The hub is built with it. Without it, `corrections.lookup` answers `unavailable` with the reason `no_catalogue`. |
 | `ritornel-server` feature `lastfm` | Default-on feature (`dep:ritornel-lastfm`) that wires Last.fm sign-in, sync jobs, Now Playing, and scrobbling into `apps/server`. Disabling it removes all Last.fm and `scrobl` code from the binary. |
+| `ritornel-server` feature `mtp` | Default-on feature (`portable-sync`, `dep:ritornel-device-zune`) that wires USB MTP discovery (`SystemMtp`), hotplug watching, and `ZuneDriver` into `apps/server`. Disabling it removes all `ritornel-device-zune` and `mtp-rs` code from the binary. |
 
 `Lastfm` inside `ritornel-lastfm` creates its own multi-thread Tokio runtime with one worker thread (`"ritornel-lastfm"`) to drive `scrobl`'s async HTTP client behind synchronous calls, shutting it down in the background on `Drop` so callers can drop it safely from any thread. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
-Alongside `lastfm` and `musicbrainz`, `ritornel-server` gates `audio-output` and `media-session` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, or Last.fm dependencies. `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
+Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, and `extra-image-formats` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, or Last.fm dependencies. `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 
 ## Decisions
 

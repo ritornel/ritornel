@@ -107,6 +107,10 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
             host: env("RITORNEL_TEST_NO_VOLUMES")
                 .is_none()
                 .then(|| Arc::new(crate::SystemVolumes) as Arc<dyn crate::VolumeHost>),
+            #[cfg(feature = "mtp")]
+            mtp: env("RITORNEL_TEST_NO_VOLUMES")
+                .is_none()
+                .then(|| Arc::new(crate::SystemMtp) as Arc<dyn crate::MtpHost>),
             ..crate::DevicesRun::default()
         },
     };

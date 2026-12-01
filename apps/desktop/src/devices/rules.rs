@@ -984,7 +984,7 @@ impl DevicesPage {
             )
             .debug_selector(|| "device-purpose".into())
         });
-        let id3 = (id3v1 || words::makes_mp3(&format)).then(|| {
+        let id3 = (detail.capabilities.id3v1 && (id3v1 || words::makes_mp3(&format))).then(|| {
             controls::toggle(
                 "device-id3v1",
                 "ID3v1 tags too, for older players",

@@ -104,6 +104,7 @@ pub struct Packaging {
     pub tags: Tags,
     pub cover: Option<Cover>,
     pub id3v1: bool,
+    pub minimal_id3: bool,
 }
 
 impl Packaging {
@@ -115,6 +116,7 @@ impl Packaging {
                 max_side: c.max_side,
             }),
             id3v1: self.id3v1,
+            minimal_id3: self.minimal_id3,
         }
     }
 }

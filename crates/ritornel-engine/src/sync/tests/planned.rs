@@ -187,9 +187,18 @@ impl States {
     }
 
     fn plan_with_kind(&self, key_kind: ObjectKeyKind) -> Plan {
+        self.plan_with_mode(key_kind, ritornel_device::MetadataMode::Embedded)
+    }
+
+    fn plan_with_mode(
+        &self,
+        key_kind: ObjectKeyKind,
+        metadata_mode: ritornel_device::MetadataMode,
+    ) -> Plan {
         Plan::of(&Inputs {
             target: id(1),
             key_kind,
+            metadata_mode,
             naming: Naming {
                 music_root: "Music",
                 prefix_bytes: 0,
@@ -1270,4 +1279,78 @@ fn persistent_key_conflicts_resolve_by_key_and_drop_without_path_taken() {
         }]
     );
     assert_eq!(keep_dev.unmanaged.len(), 1);
+}
+
+#[test]
+fn out_of_band_metadata_plans_zero_byte_retag_for_tags_and_cover_and_replace_for_audio() {
+    let mut states = States::new();
+    let mp3 = |n: i64, title: &str, cover: u8, bytes: u64, encode_ms: u64| Made {
+        key: key(n, title, Codec::Mp3, cover),
+        codec: Codec::Mp3,
+        how: SyncDeviceHow::AsIs,
+        size: FileSize { bytes, exact: true },
+        encode_ms,
+        item: n,
+        revision: n,
+        from: format(Codec::Mp3),
+        to: format(Codec::Mp3),
+    };
+    // Track 1: tags changed; Track 2: cover changed; Track 3: audio changed; Track 4: new add.
+    // Give Track 1 & Track 2 non-zero encode_ms to verify Retag never adds encode_ms.
+    states.want(1, Ok(mp3(1, "Kites Updated", 1, 5_000, 5_000)));
+    states.want(2, Ok(mp3(2, "Lantern", 2, 5_000, 5_000)));
+    states.want(3, Ok(mp3(3, "Harbor", 3, 6_000, 0)));
+    states.want(4, Ok(mp3(4, "Signal", 4, 4_000, 0)));
+
+    for (obj, app, title, cover, audio_seed) in [
+        (101, 1_i64, "Kites", 1_u8, 1_i64),
+        (102, 2_i64, "Lantern", 99_u8, 2_i64),
+        (103, 3_i64, "Harbor", 3_u8, 99_i64),
+    ] {
+        let puoid = ObjectKey::Persistent(obj as u128);
+        states.baselines.push(Baseline {
+            object: obj,
+            appearance: app,
+            id: id(app),
+            album: Some(id(99)),
+            object_key: puoid.clone(),
+            key: key(audio_seed, title, Codec::Mp3, cover),
+            signature: sig(5_000, app as u8),
+        });
+        states.seen.objects.push(Object {
+            key: puoid,
+            path: format!("0{app} {title}.mp3"),
+            bytes: 5_000,
+            modified_ms: None,
+        });
+    }
+
+    let plan = states.plan_with_mode(
+        ObjectKeyKind::Persistent,
+        ritornel_device::MetadataMode::OutOfBand,
+    );
+    // Sorted: Retag (1, 2) before Replace (3) before Add (4).
+    assert_eq!(
+        told(&plan),
+        [
+            (Kind::Retag, Reason::Tags, 1),
+            (Kind::Retag, Reason::Cover, 2),
+            (Kind::Replace, Reason::Audio, 3),
+            (Kind::Add, Reason::Rule, 4),
+        ]
+    );
+    assert_eq!(plan.counts.retag.tracks, 2);
+    assert_eq!(plan.counts.retag.bytes, 0);
+    assert_eq!(plan.counts.replace.audio.tracks, 1);
+    assert_eq!(plan.counts.add.tracks, 1);
+    // In-place retags copy 0 bytes and are not skipped by skip_retags.
+    assert_eq!(plan.figures.to_copy_bytes, 6_000 + 4_000);
+    assert_eq!(plan.figures, plan.figures_skipping_retags);
+    assert_eq!(plan.to_do(true).count(), 4);
+    // Retag destinations point directly at the existing persistent key.
+    assert_eq!(
+        plan.actions[0].destination,
+        Some(Destination::Key(ObjectKey::Persistent(101)))
+    );
+    assert_eq!(plan.actions[0].size.bytes, 0);
 }

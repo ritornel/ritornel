@@ -9,7 +9,9 @@ use ritornel_contract::{
     SyncDeviceWhenFull,
 };
 use ritornel_device::mounted::folded;
-use ritornel_device::{Object, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Storage};
+use ritornel_device::{
+    MetadataMode, Object, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Storage,
+};
 use unicode_normalization::UnicodeNormalization;
 
 use super::estimate::{FileSize, Speed, takes};
@@ -138,6 +140,34 @@ impl Seen {
             .collect()
     }
 
+    /// Keys of present baselines verified unchanged by this inventory and its
+    /// signatures. A doubted key is verified only when its signature matched.
+    pub fn verified_keys<'a>(
+        &self,
+        baselines: &'a [Baseline],
+        doubted: &BTreeSet<ObjectKey>,
+    ) -> HashSet<&'a ObjectKey> {
+        let listed = Listed::of(&self.objects);
+        baselines
+            .iter()
+            .filter(|baseline| {
+                let Some(object) = listed
+                    .at(&baseline.object_key)
+                    .or_else(|| self.asked.get(&baseline.object_key)?.as_ref())
+                else {
+                    return false;
+                };
+                if doubted.contains(&baseline.object_key)
+                    && !self.signed.contains_key(&baseline.object_key)
+                {
+                    return false;
+                }
+                self.matches(baseline, object)
+            })
+            .map(|baseline| &baseline.object_key)
+            .collect()
+    }
+
     fn matches(&self, baseline: &Baseline, object: &Object) -> bool {
         object.bytes == baseline.signature.bytes
             && self
@@ -160,44 +190,6 @@ impl Seen {
             objects: written.chain(others).collect(),
             ..Self::default()
         }
-    }
-
-    /// Reconstructs unmanaged [`Object`] entries from their stored summary rows
-    /// for offline planning when a device is away. Until `sync_unmanaged`
-    /// records persistent keys directly, persistent-key entries receive
-    /// deterministic placeholder IDs for offline sizing only.
-    pub fn unmanaged_objects(
-        key_kind: ObjectKeyKind,
-        files: Vec<ritornel_contract::SyncDeviceUnmanagedFile>,
-    ) -> Vec<Object> {
-        files
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, file)| {
-                let key = match key_kind {
-                    ObjectKeyKind::Path => ObjectKey::Path(ObjectPath::new(&file.path)?),
-                    ObjectKeyKind::Persistent => {
-                        let mut hasher = blake3::Hasher::new();
-                        hasher.update(b"ritornel-sync-unmanaged-offline");
-                        hasher.update(&(index as u64).to_le_bytes());
-                        hasher.update(file.path.as_bytes());
-                        let bytes = hasher
-                            .finalize()
-                            .as_bytes()
-                            .first_chunk::<16>()
-                            .copied()
-                            .unwrap_or_default();
-                        ObjectKey::Persistent(u128::from_be_bytes(bytes))
-                    }
-                };
-                Some(Object {
-                    key,
-                    path: file.path,
-                    bytes: file.bytes,
-                    modified_ms: file.modified_ms,
-                })
-            })
-            .collect()
     }
 }
 
@@ -240,6 +232,8 @@ pub struct Inputs<'a> {
     pub target: Id,
     /// How the device names its objects across sessions.
     pub key_kind: ObjectKeyKind,
+    /// Where the device reads track tags and cover art from.
+    pub metadata_mode: MetadataMode,
     /// What its paths are held to.
     pub naming: Naming<'a>,
     /// What is wanted, in claim order.
@@ -491,8 +485,10 @@ impl Plan {
     /// without replaces for tags or a picture alone where `skip_retags`.
     pub fn to_do(&self, skip_retags: bool) -> impl Iterator<Item = &Action> {
         self.actions.iter().filter(move |action| {
-            matches!(action.kind, Kind::Add | Kind::Replace | Kind::Remove)
-                && !(skip_retags && is_retag(action))
+            matches!(
+                action.kind,
+                Kind::Add | Kind::Replace | Kind::Retag | Kind::Remove
+            ) && !(skip_retags && is_retag(action))
         })
     }
 }
@@ -612,6 +608,10 @@ enum Wanted {
     Replace {
         reason: Reason,
         destination: Destination,
+        expect_old: Signature,
+    },
+    Retag {
+        reason: Reason,
         expect_old: Signature,
     },
     Blocked(Reason),
@@ -930,15 +930,24 @@ impl<'a> Making<'a> {
             Standing::Overruled(found) => replace(Reason::ChangedOnDevice, *found),
             Standing::Same => match file.key.changed_since(&baseline.key) {
                 None => Wanted::Nothing,
-                Some(changed) => replace(
-                    match changed {
+                Some(changed) => {
+                    let reason = match changed {
                         Changed::Audio => Reason::Audio,
                         Changed::Format => Reason::Format,
                         Changed::Tags => Reason::Tags,
                         Changed::Cover => Reason::Cover,
-                    },
-                    baseline.signature,
-                ),
+                    };
+                    if self.inputs.metadata_mode == MetadataMode::OutOfBand
+                        && matches!(changed, Changed::Tags | Changed::Cover)
+                    {
+                        Wanted::Retag {
+                            reason,
+                            expect_old: baseline.signature,
+                        }
+                    } else {
+                        replace(reason, baseline.signature)
+                    }
+                }
             },
             // It goes back where it was, unless it has another name now.
             Standing::Absent | Standing::Dropped => {
@@ -973,9 +982,11 @@ impl<'a> Making<'a> {
         };
         match self.wanted.get(&appearance) {
             Some(Wanted::Add(_) | Wanted::Replace { .. }) => new(),
-            Some(Wanted::Nothing) => self.baseline(appearance).map_or(0, |(baseline, _)| {
-                takes(baseline.signature.bytes, self.cluster())
-            }),
+            Some(Wanted::Nothing | Wanted::Retag { .. }) => {
+                self.baseline(appearance).map_or(0, |(baseline, _)| {
+                    takes(baseline.signature.bytes, self.cluster())
+                })
+            }
             _ => 0,
         }
     }
@@ -1227,11 +1238,12 @@ impl Making<'_> {
         }
         actions.sort_by_key(|action| match (action.kind, &action.expect_old) {
             (Kind::Remove, _) => 0,
-            (Kind::Replace, Some(old)) if action.size.bytes <= old.bytes => 1,
-            (Kind::Replace, _) => 2,
-            (Kind::Add, _) => 3,
-            (Kind::Conflict, _) => 4,
-            (Kind::Blocked, _) => 5,
+            (Kind::Retag, _) => 1,
+            (Kind::Replace, Some(old)) if action.size.bytes <= old.bytes => 2,
+            (Kind::Replace, _) => 3,
+            (Kind::Add, _) => 4,
+            (Kind::Conflict, _) => 5,
+            (Kind::Blocked, _) => 6,
         });
         self.figured(
             actions,
@@ -1287,6 +1299,21 @@ impl Making<'_> {
                     expect_old: Some(*expect_old),
                     file: file.cloned(),
                     ..base(Kind::Replace, *reason, &old_text)
+                })
+            }
+            Wanted::Retag { reason, expect_old } => {
+                let (old, _) = baseline?;
+                let old_text = old.object_key.to_storage();
+                Some(Action {
+                    destination: Some(Destination::Key(old.object_key.clone())),
+                    old: Some((old.object, old.object_key.clone())),
+                    expect_old: Some(*expect_old),
+                    file: file.cloned(),
+                    size: FileSize {
+                        bytes: 0,
+                        exact: true,
+                    },
+                    ..base(Kind::Retag, *reason, &old_text)
                 })
             }
             Wanted::Blocked(reason) => Some(Action {
@@ -1374,6 +1401,7 @@ impl Making<'_> {
                 (Kind::Replace, Reason::Format) => &mut counts.replace.format,
                 // The device's file was changed: its audio may have been.
                 (Kind::Replace, _) => &mut counts.replace.audio,
+                (Kind::Retag, _) => &mut counts.retag,
                 (Kind::Remove, _) => &mut counts.remove,
                 (Kind::Conflict, _) => &mut counts.conflict,
                 (Kind::Blocked, _) => &mut counts.blocked,
@@ -1403,7 +1431,12 @@ impl Making<'_> {
         let figures = |skip_retags: bool| {
             let done: Vec<&Action> = actions
                 .iter()
-                .filter(|action| matches!(action.kind, Kind::Add | Kind::Replace | Kind::Remove))
+                .filter(|action| {
+                    matches!(
+                        action.kind,
+                        Kind::Add | Kind::Replace | Kind::Retag | Kind::Remove
+                    )
+                })
                 .filter(|action| !(skip_retags && is_retag(action)))
                 .collect();
             let bytes = |exact: Option<bool>| -> u64 {
@@ -1418,6 +1451,8 @@ impl Making<'_> {
             let estimated = bytes(Some(false));
             let encode_ms: u64 = done
                 .iter()
+                .copied()
+                .filter(writes)
                 .filter_map(|action| action.file.as_ref())
                 .map(|file| file.encode_ms)
                 .sum();
