@@ -408,6 +408,13 @@ pub(super) fn encode(
         )
     });
     check_cancel(cancel)?;
+    // A child can also fail after the decoder stops feeding it a damaged master.
+    if sent
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+    {
+        return sent;
+    }
     if let Ok(status) = status
         && !status.success()
     {

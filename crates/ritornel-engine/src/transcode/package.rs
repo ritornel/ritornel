@@ -2,6 +2,9 @@
 
 use lofty::TextEncoding;
 use lofty::config::WriteOptions;
+use lofty::error::{
+    FileEncodingError, FileParseError, SizeMismatchError, TagParseError, UnknownFormatError,
+};
 use lofty::file::FileType;
 use lofty::id3::v2::{AttachedPictureFrame, ExtendedTextFrame, Frame, Id3v2Tag};
 use lofty::ogg::tag::VorbisComments;
@@ -208,16 +211,54 @@ impl PackageSource<'_> {
             Self::Derivative(_) => error,
         }
     }
+    // The tag writer parses the staged audio before it writes. A malformed
+    // master belongs to this track; a write failure can affect every transfer.
+    fn tag_error(self, error: FileEncodingError) -> io::Error {
+        use std::error::Error;
+        let malformed = error.source().is_some_and(|cause| {
+            cause.is::<FileParseError>()
+                || cause.is::<TagParseError>()
+                || cause.is::<UnknownFormatError>()
+                || cause.is::<SizeMismatchError>()
+                || cause.downcast_ref::<io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    )
+                })
+        });
+        let error = io::Error::other(error);
+        if malformed {
+            self.input_error(error)
+        } else {
+            error
+        }
+    }
     fn verify(self, input: &File) -> io::Result<()> {
         if let Self::Master { facts, .. } = self
-            && FileFacts::of(&input.metadata().map_err(|e| self.input_error(e))?) != facts
+            && FileFacts::of(&input.metadata()?) != facts
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "master changed since the scan",
-            ));
+            return Err(io::Error::other("master changed since the scan"));
         }
         Ok(())
+    }
+    fn open(self, expected: FileType) -> io::Result<(File, u64)> {
+        let mut input = File::open(self.path())?;
+        self.verify(&input)?;
+        if Probe::new(std::io::BufReader::new(&mut input))
+            .guess_file_type()?
+            .file_type()
+            != Some(expected)
+        {
+            return Err(io::Error::other("package source does not match its codec"));
+        }
+        input.rewind()?;
+        // The projection replaces any trailing ID3v1, APE or lyrics tags.
+        let end = match self.codec() {
+            Codec::Mp3 | Codec::Flac => crate::media::audio_end(&mut input)?,
+            Codec::Opus => input.metadata()?.len(),
+        };
+        Ok((input, end))
     }
     fn path(&self) -> &Path {
         match self {
@@ -246,38 +287,21 @@ impl Package<'_> {
     ) -> io::Result<()> {
         let codec = source.codec();
         self.check(codec)?;
-        let mut input = File::open(source.path()).map_err(|e| source.input_error(e))?;
-        source.verify(&input)?;
         let expected = match codec {
             Codec::Mp3 => FileType::Mpeg,
             Codec::Opus => FileType::Opus,
             Codec::Flac => FileType::Flac,
         };
-        if Probe::new(std::io::BufReader::new(&mut input))
-            .guess_file_type()
-            .map_err(|e| source.input_error(e))?
-            .file_type()
-            != Some(expected)
-        {
-            return Err(
-                source.input_error(io::Error::other("package source does not match its codec"))
-            );
-        }
-        input.rewind().map_err(|e| source.input_error(e))?;
+        let (mut input, end) = source.open(expected).map_err(|e| source.input_error(e))?;
         let mut output = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(staged)?;
-        // Trailing ID3v1, APE or lyrics may exist even on FLAC masters.
-        // The projection owns these tags. Copy only through the audio end.
-        let end = match codec {
-            Codec::Mp3 | Codec::Flac => crate::media::audio_end(&mut input),
-            Codec::Opus => input.metadata().map(|facts| facts.len()),
-        }
-        .map_err(|e| source.input_error(e))?;
-        super::copy(&mut (&mut input).take(end), &mut output, cancel)?;
-        source.verify(&input)?;
+        super::copy(&mut (&mut input).take(end), &mut output, cancel, |e| {
+            source.input_error(e)
+        })?;
+        source.verify(&input).map_err(|e| source.input_error(e))?;
         output.rewind()?;
         let mut tag = self.tags.tag(expected.primary_tag_type());
         let cover = self.artwork.and_then(|art| match art.jpeg() {
@@ -337,13 +361,13 @@ impl Package<'_> {
             }
             comments.save_to(&mut output, options.remove_others(true))
         }
-        .map_err(io::Error::other)?;
+        .map_err(|e| source.tag_error(e))?;
         if self.id3v1 {
             output.rewind()?;
             self.tags
                 .tag(TagType::Id3v1)
                 .save_to(&mut output, options)
-                .map_err(io::Error::other)?;
+                .map_err(|e| source.tag_error(e))?;
         }
         Ok(())
     }

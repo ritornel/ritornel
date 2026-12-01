@@ -147,6 +147,7 @@ fn copy(
     reader: &mut impl io::Read,
     writer: &mut impl Write,
     cancel: &AtomicBool,
+    read_error: impl FnOnce(io::Error) -> io::Error,
 ) -> io::Result<()> {
     use io::BufRead;
     let mut input = io::BufReader::with_capacity(64 * 1024, reader);
@@ -156,7 +157,7 @@ fn copy(
             Ok([]) => return Ok(()),
             Ok(block) => block,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(read_error(error)),
         };
         writer.write_all(block)?;
         let count = block.len();
