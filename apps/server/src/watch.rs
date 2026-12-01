@@ -413,9 +413,9 @@ impl Watched {
     fn covers(&self, path: &Path) -> bool {
         [&self.folder.path, &self.real].iter().any(|root| {
             path.strip_prefix(root).is_ok_and(|rest| {
-                !rest
-                    .components()
-                    .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+                !rest.components().any(|part| {
+                    ritornel_engine::is_hidden_name(&part.as_os_str().to_string_lossy())
+                })
             })
         })
     }
