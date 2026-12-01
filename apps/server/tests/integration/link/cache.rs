@@ -129,9 +129,22 @@ pub(super) fn kept(scratch: &Scratch) -> Vec<(PathBuf, Vec<u8>)> {
     kept
 }
 
-/// What the kept masters hold, once there are `count` and no other is coming.
+/// How many masters the index holds to a digest.
+fn held_to_digests(scratch: &Scratch) -> usize {
+    std::fs::read(scratch.data_dir("desk").join("cache/audio-index.json"))
+        .ok()
+        .and_then(|index| serde_json::from_slice::<serde_json::Value>(&index).ok())
+        .and_then(|index| Some(index["digests"].as_object()?.len()))
+        .unwrap_or(0)
+}
+
+/// What the kept masters hold, once there are `count`, as the index says too,
+/// and no other is coming.
 async fn kept_whole(scratch: &Scratch, count: usize) -> Vec<(PathBuf, Vec<u8>)> {
-    while !partial(scratch).is_empty() || kept(scratch).len() != count {
+    while !partial(scratch).is_empty()
+        || kept(scratch).len() != count
+        || held_to_digests(scratch) < count
+    {
         // sleep: between looks; the test's WAIT bounds them.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

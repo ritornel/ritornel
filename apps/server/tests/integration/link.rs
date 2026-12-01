@@ -1211,6 +1211,23 @@ fn partial(scratch: &Scratch) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Waits until a satellite keeps the masters of these tracks, as its index
+/// says: a track begins before its master is whole.
+async fn kept_masters(scratch: &Scratch, ids: &[ritornel_client::contract::Id]) {
+    let index = scratch.data_dir("desk").join("cache/audio-index.json");
+    loop {
+        let copies = std::fs::read(&index)
+            .ok()
+            .and_then(|index| serde_json::from_slice::<serde_json::Value>(&index).ok())
+            .map_or(serde_json::Value::Null, |index| index["copies"].clone());
+        if ids.iter().all(|id| copies[id.to_string()].is_array()) {
+            return;
+        }
+        // sleep: between looks; the test's WAIT bounds them.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A satellite's stop ends a pull under way and waits for it to remove
 /// what it wrote: once the stop has returned, nothing of that server
 /// writes to its data directory, which the same process may open again.
@@ -1364,6 +1381,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
         assert!(buffered);
 
         // Each master was pulled whole into the satellite's own cache.
+        kept_masters(&scratch, &ids).await;
         let kept = std::fs::read_dir(scratch.data_dir("desk").join("cache").join("audio"))
             .unwrap()
             .count();
@@ -1615,6 +1633,7 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
                 break event.state.entry_id;
             }
         };
+        kept_masters(&scratch, &ids[..1]).await;
         let port = hub.endpoint().port();
         drop(hub_client);
         hub.stop().await.unwrap();
@@ -4437,6 +4456,7 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
             first_title
         );
 
+        kept_masters(&scratch, &[first]).await;
         // Pause before track 1 is prefetched/cached, stop hub, and restart the
         // satellite while the hub stays completely offline.
         desk_client
@@ -4677,6 +4697,9 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             }
             tokio::task::yield_now().await;
         }
+
+        // All of it is here, so that it plays on while the hub is stalled.
+        kept_masters(&scratch, &[first]).await;
 
         // Freeze the proxy so the next `playback.play`'s `link.tracks` validation
         // RPC stalls in flight.
