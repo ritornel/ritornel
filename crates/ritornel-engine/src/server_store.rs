@@ -44,11 +44,9 @@ pub enum SettingChange {
     Scrobbling {
         /// The service.
         service: String,
-        /// On or off.
-        on: bool,
-        /// The data directory this server runs in, which scrobbling
-        /// turned on is bound to.
-        place: String,
+        /// Where this server runs, which scrobbling turned on is bound to,
+        /// or `None` to turn it off.
+        on_in: Option<crate::ScrobblingPlace>,
     },
     /// Signing out of a service.
     SignOut {
@@ -443,13 +441,12 @@ impl ServerStore {
             let found = match &change {
                 SettingChange::Watching(on) => set_watching(transaction, *on).map(|()| true)?,
                 SettingChange::Awake(awake) => set_awake(transaction, *awake).map(|()| true)?,
-                SettingChange::Scrobbling { service, on, place } => {
+                SettingChange::Scrobbling { service, on_in } => {
                     if !crate::service_session::set_scrobbling(
                         transaction,
                         service,
-                        *on,
+                        on_in.as_ref(),
                         now_ms,
-                        place,
                     )? {
                         return Err(Error::NotFound("no session at the service"));
                     }

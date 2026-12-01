@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ritornel_contract::local;
-use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
+use ritornel_engine::{OsEntropy, ScrobblingPlace, ServerStore, SystemClock};
 
 use crate::error::io_error;
 use crate::lock::DirLock;
@@ -88,14 +88,18 @@ impl DataDir {
         &self.root
     }
 
+    /// This machine and this directory: what scrobbling turned on here is
+    /// bound to. `None` on a machine whose identity cannot be read.
+    pub(crate) fn place(&self) -> Option<ScrobblingPlace> {
+        let machine_id = crate::platform::machine_id()?;
+        Some(ScrobblingPlace::new(&machine_id, self.resolved()))
+    }
+
     /// The directory as the system resolves it now, links followed, as
-    /// text: what scrobbling turned on here is bound to, so that a copy of
-    /// the directory, or the directory moved, is told apart from it. See
-    /// "Copied and restored data directories" in docs/internals/history.md.
-    /// A path that is not UTF-8 is given by its bytes in hex, after
+    /// text. A path that is not UTF-8 is given by its bytes in hex, after
     /// `bytes:`, which no absolute path begins with, so no two paths are
-    /// one place.
-    pub(crate) fn place(&self) -> String {
+    /// one directory.
+    fn resolved(&self) -> String {
         let resolved = crate::backup::resolved(&self.root);
         // Asked before it is made plain, which on Windows reads it lossily.
         if resolved.to_str().is_some() {

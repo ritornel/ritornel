@@ -164,6 +164,14 @@ mod enabled {
         .with_detail("reason", "not_signed_in")
     }
 
+    fn no_machine_id() -> RpcError {
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "this machine's identity, which scrobbling is bound to, cannot be read",
+        )
+        .with_detail("reason", "no_machine_id")
+    }
+
     fn unsigned(number: i64) -> u64 {
         u64::try_from(number).unwrap_or(0)
     }
@@ -551,6 +559,11 @@ mod enabled {
                 id: params.idempotency_key,
                 fingerprint: fingerprint::<LastfmSetScrobbling>(params)?,
             };
+            let on_in = if params.on {
+                Some(self.dir.place().ok_or_else(no_machine_id)?)
+            } else {
+                None
+            };
             // Turned off, nothing more is sent once this answers. Sent again
             // after a newer change, a sign-out included, it changes nothing,
             // and answers with scrobbling as it is.
@@ -567,8 +580,7 @@ mod enabled {
                     LastfmSetScrobbling::NAME,
                     SettingChange::Scrobbling {
                         service: SERVICE.to_owned(),
-                        on: params.on,
-                        place: self.dir.place(),
+                        on_in,
                     },
                 )
                 .map_err(|error| match error {

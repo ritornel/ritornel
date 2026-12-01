@@ -139,6 +139,11 @@ pub(crate) fn computer_name() -> Option<String> {
     host_name()
 }
 
+/// The GUID Windows gave the machine when it was installed.
+pub(crate) fn machine_id() -> Option<String> {
+    ritornel_windows::machine::guid().ok()
+}
+
 /// The machine's DNS host name, as it was set (`Studio-PC`), or else
 /// `COMPUTERNAME`, the NetBIOS name, which Windows upper-cases and cuts to
 /// 15 characters.

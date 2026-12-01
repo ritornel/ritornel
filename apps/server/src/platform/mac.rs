@@ -82,6 +82,18 @@ pub(crate) fn computer_name() -> Option<String> {
         .then(|| String::from_utf8_lossy(&found.stdout).into_owned())
 }
 
+/// The hardware's UUID, as System Information shows it.
+pub(crate) fn machine_id() -> Option<String> {
+    let found = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-d", "1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    let listed = String::from_utf8_lossy(&found.stdout);
+    let (_, rest) = listed.split_once("\"IOPlatformUUID\" = \"")?;
+    let (uuid, _) = rest.split_once('"')?;
+    Some(uuid.to_owned())
+}
+
 /// Holds the system's assertion against idle sleep, which lets the display
 /// sleep, through `caffeinate`, which holds it for as long as this server's
 /// process lives and no longer.

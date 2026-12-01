@@ -7,6 +7,7 @@
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Id, ServerStore};
 
@@ -55,10 +56,35 @@ pub struct ServiceSession {
     pub sign_in_again: bool,
 }
 
-/// The `server_setting` row that names the data directory scrobbling to
-/// `service` was turned on in: a JSON string, or JSON `null` in a backup's
-/// copy, which no data directory is. See "Copied and restored data
-/// directories" in docs/internals/history.md.
+/// Where a server runs: its machine and its data directory. Scrobbling is
+/// bound to the one it was turned on in, so that a copy of the directory,
+/// elsewhere on this machine or at the same path on another, is told apart
+/// from it. See "Copied and restored data directories" in
+/// docs/internals/history.md.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrobblingPlace {
+    machine: String,
+    data_dir: String,
+}
+
+impl ScrobblingPlace {
+    /// The data directory `data_dir`, as the system resolves it, on the
+    /// machine the system knows by `machine_id`. Only a hash of the ID is
+    /// kept: it is the same for every program on the machine.
+    pub fn new(machine_id: &str, data_dir: String) -> Self {
+        let machine =
+            blake3::derive_key("ritornel scrobbling place machine", machine_id.as_bytes());
+        Self {
+            machine: blake3::Hash::from_bytes(machine).to_hex().to_string(),
+            data_dir,
+        }
+    }
+}
+
+/// The `server_setting` row that holds the [`ScrobblingPlace`] scrobbling to
+/// `service` was turned on in, or JSON `null` in a backup's copy, which is
+/// bound to none. An older build kept the data directory alone, as a JSON
+/// string.
 fn place_key(service: &str) -> String {
     format!("{service}.scrobbling_place")
 }
@@ -71,7 +97,11 @@ fn forget_place(connection: &Connection, service: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn keep_place(connection: &Connection, service: &str, place: Option<&str>) -> Result<(), Error> {
+fn keep_place(
+    connection: &Connection,
+    service: &str,
+    place: Option<&ScrobblingPlace>,
+) -> Result<(), Error> {
     connection.execute(
         "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
@@ -86,25 +116,23 @@ pub(crate) fn remove_session(connection: &Connection, service: &str) -> Result<b
     Ok(connection.execute("DELETE FROM service_session WHERE service = ?1", [service])? > 0)
 }
 
-/// Turns scrobbling to `service` on from `now_ms`, unless it is on, or off.
-/// Turned on, it is bound to `place`, the data directory this server runs
-/// in; turned off, to none. Whether there is a session to turn it on or off
-/// for.
+/// Turns scrobbling to `service` on from `now_ms`, unless it is on, bound to
+/// the place it is turned on in, or off and bound to none. Whether there is
+/// a session to turn it on or off for.
 pub(crate) fn set_scrobbling(
     connection: &Connection,
     service: &str,
-    on: bool,
+    on_in: Option<&ScrobblingPlace>,
     now_ms: i64,
-    place: &str,
 ) -> Result<bool, Error> {
     let found = connection.execute(
         "UPDATE service_session
          SET scrobble_from_ms = CASE WHEN ?2 THEN coalesce(scrobble_from_ms, ?3) END
          WHERE service = ?1",
-        rusqlite::params![service, on, now_ms],
+        rusqlite::params![service, on_in.is_some(), now_ms],
     )? > 0;
-    if found && on {
-        keep_place(connection, service, Some(place))?;
+    if found && on_in.is_some() {
+        keep_place(connection, service, on_in)?;
     } else {
         forget_place(connection, service)?;
     }
@@ -112,8 +140,8 @@ pub(crate) fn set_scrobbling(
 }
 
 /// Turns scrobbling off for every session that scrobbles in `connection`,
-/// a backup's copy of `server.db`, and marks it as bound to no data
-/// directory, so that a server started on it, of this build or an older
+/// a backup's copy of `server.db`, and marks it as bound to no place,
+/// so that a server started on it, of this build or an older
 /// one, sends nothing until the owner turns scrobbling on again, and this
 /// build says why ([`ServerStore::check_scrobbling_place`]). A file with no
 /// sessions table is left alone. Returns whether any session was marked.
@@ -138,24 +166,27 @@ pub(crate) fn unbind_copy(connection: &Connection) -> Result<bool, Error> {
     Ok(!services.is_empty())
 }
 
-/// What a server starting in a data directory found of where scrobbling to
-/// a service was turned on.
+/// What a starting server found of where scrobbling to a service was turned
+/// on. It is off after any but [`PlaceCheck::Same`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaceCheck {
-    /// Scrobbling is off, or on in this data directory.
+    /// Scrobbling was off already, or is on in this data directory on this
+    /// machine.
     Same,
-    /// On, with no data directory recorded, as one from a build before
-    /// they were, and no restore waiting: this one is recorded now.
-    Recorded,
-    /// On, turned on in this other data directory, which this one was
-    /// copied or moved from: scrobbling is turned off.
+    /// It was turned on in another data directory or on another machine,
+    /// which this one was copied or moved from.
     Moved {
-        /// The data directory it was turned on in.
+        /// The data directory it was turned on in, which may be this one's
+        /// path on the other machine.
         from: String,
     },
-    /// Put back from a backup: a backup's copy marked so, or one an older
-    /// build took, with no data directory recorded and the library held
-    /// until an import. Scrobbling is off.
+    /// It was turned on with no machine recorded, as by an older build, so
+    /// whether this is a copy cannot be told.
+    Unbound,
+    /// This machine's identity could not be read, so whether this is a copy
+    /// cannot be told.
+    UnknownMachine,
+    /// This was put back from a backup.
     Restored,
 }
 
@@ -229,38 +260,32 @@ impl ServerStore {
     }
 
     /// Turns scrobbling to `service` on, for plays from now on, bound to
-    /// the data directory `place`, or off. Turned on while it is on, it
+    /// the place it is turned on in, or off. Turned on while it is on, it
     /// keeps the time it was turned on. Returns the session as it now is.
     pub fn set_scrobbling(
         &self,
         service: &str,
-        on: bool,
-        place: &str,
+        on_in: Option<&ScrobblingPlace>,
     ) -> Result<Option<ServiceSession>, Error> {
-        let (owned, place) = (service.to_owned(), place.to_owned());
+        let (owned, on_in) = (service.to_owned(), on_in.cloned());
         self.transact(move |transaction, now_ms, _| {
-            set_scrobbling(transaction, &owned, on, now_ms, &place).map(|_| ())
+            set_scrobbling(transaction, &owned, on_in.as_ref(), now_ms).map(|_| ())
         })?;
         self.service_session(service)
     }
 
-    /// Checks, as a server starts in the data directory `place`, that
-    /// scrobbling to `service` was turned on there. Turned on in another
-    /// one, which this one is a copy of or was moved from, or put back from
-    /// a backup, it is turned off, so that two servers never send as one
-    /// session: the owner turns it on again. A backup's mark is cleared once
-    /// it has been found. On with no place recorded, as in a data directory
-    /// from an older build, it is bound to `place`, unless `held` says the
-    /// library is held until an import, as one an older build's backup put
-    /// back is.
+    /// Checks, as a server starts in `place`, or on a machine whose identity
+    /// it cannot read, that scrobbling to `service` was turned on there.
+    /// Unless it is known to have been, it is turned off, so that two
+    /// servers never send as one session: the owner turns it on again. A
+    /// backup's mark is cleared once it has been found.
     pub fn check_scrobbling_place(
         &self,
         service: &str,
-        place: &str,
-        held: bool,
+        place: Option<&ScrobblingPlace>,
     ) -> Result<PlaceCheck, Error> {
-        let (service, place) = (service.to_owned(), place.to_owned());
-        self.transact(move |transaction, _, _| {
+        let (service, place) = (service.to_owned(), place.cloned());
+        self.transact(move |transaction, now_ms, _| {
             let stored: Option<String> = transaction
                 .query_row(
                     "SELECT value_json FROM server_setting WHERE key = ?1",
@@ -268,13 +293,11 @@ impl ServerStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            // A value that cannot be read is no data directory: off, as for
-            // a copy.
-            let bound = stored.as_deref().map(|stored| {
-                serde_json::from_str::<Option<String>>(stored).map_err(|_| stored.to_owned())
-            });
-            if let Some(Ok(None)) = bound {
-                set_scrobbling(transaction, &service, false, 0, &place)?;
+            let bound = stored
+                .as_deref()
+                .map(serde_json::from_str::<Option<ScrobblingPlace>>);
+            if matches!(bound, Some(Ok(None))) {
+                set_scrobbling(transaction, &service, None, now_ms)?;
                 return Ok(PlaceCheck::Restored);
             }
             let on: bool = transaction
@@ -288,17 +311,19 @@ impl ServerStore {
             if !on {
                 return Ok(PlaceCheck::Same);
             }
-            let found = match bound {
-                None if held => PlaceCheck::Restored,
-                None => {
-                    keep_place(transaction, &service, Some(&place))?;
-                    return Ok(PlaceCheck::Recorded);
+            let found = match (bound, place) {
+                (_, None) => PlaceCheck::UnknownMachine,
+                (Some(Ok(Some(bound))), Some(place)) if bound == place => {
+                    return Ok(PlaceCheck::Same);
                 }
-                Some(Ok(Some(from))) if from == place => return Ok(PlaceCheck::Same),
-                Some(Ok(Some(from)) | Err(from)) => PlaceCheck::Moved { from },
-                Some(Ok(None)) => PlaceCheck::Restored,
+                (Some(Ok(Some(bound))), Some(_)) => PlaceCheck::Moved {
+                    from: bound.data_dir,
+                },
+                // Nothing recorded, or nothing this build can read, which
+                // is how an older build recorded a directory alone.
+                (_, Some(_)) => PlaceCheck::Unbound,
             };
-            set_scrobbling(transaction, &service, false, 0, &place)?;
+            set_scrobbling(transaction, &service, None, now_ms)?;
             Ok(found)
         })
     }
@@ -334,7 +359,14 @@ mod tests {
     use super::*;
     use crate::testing::{CountingEntropy, FixedClock};
 
-    const PLACE: &str = "/invented/data";
+    fn place(machine: &str, data_dir: &str) -> ScrobblingPlace {
+        ScrobblingPlace::new(machine, data_dir.to_owned())
+    }
+
+    /// Where the tests turn scrobbling on.
+    fn here() -> ScrobblingPlace {
+        place("this machine", "/invented/data")
+    }
 
     #[test]
     fn a_session_is_kept_scrobbling_is_turned_on_from_a_time_and_the_key_never_prints() {
@@ -358,20 +390,17 @@ mod tests {
 
         clock.set(5_000);
         let on = store
-            .set_scrobbling("lastfm", true, PLACE)
+            .set_scrobbling("lastfm", Some(&here()))
             .unwrap()
             .unwrap();
         assert_eq!(on.scrobble_from_ms, Some(5_000));
         clock.set(9_000);
         let again = store
-            .set_scrobbling("lastfm", true, PLACE)
+            .set_scrobbling("lastfm", Some(&here()))
             .unwrap()
             .unwrap();
         assert_eq!(again.scrobble_from_ms, Some(5_000));
-        let off = store
-            .set_scrobbling("lastfm", false, PLACE)
-            .unwrap()
-            .unwrap();
+        let off = store.set_scrobbling("lastfm", None).unwrap().unwrap();
         assert_eq!(off.scrobble_from_ms, None);
 
         store
@@ -398,96 +427,118 @@ mod tests {
         assert_eq!(store.service_session("lastfm").unwrap(), None);
     }
 
-    #[test]
-    fn scrobbling_turned_on_in_one_data_directory_is_turned_off_in_a_copy_of_it() {
-        let clock = Arc::new(FixedClock::at(1_000));
+    /// A server signed in to an invented account, its scrobbling turned on
+    /// in [`here`] at 5 s, and its clock.
+    fn scrobbling_here() -> (ServerStore, Arc<FixedClock>) {
+        let clock = Arc::new(FixedClock::at(5_000));
         let store =
             ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
                 .unwrap();
-        let check = |place| {
-            store
-                .check_scrobbling_place("lastfm", place, false)
-                .unwrap()
-        };
-        // Signed out, and signed in with scrobbling off, nothing is checked.
-        assert_eq!(check("/elsewhere"), PlaceCheck::Same);
         let account = Id::from_bytes([7; 16]);
         store
             .save_service_session("lastfm", account, "someone", &ServiceKey::new("KEY"), false)
             .unwrap();
-        assert_eq!(check("/elsewhere"), PlaceCheck::Same);
+        store.set_scrobbling("lastfm", Some(&here())).unwrap();
+        (store, clock)
+    }
 
-        // Turned on here, every start here goes on scrobbling.
-        clock.set(5_000);
-        store.set_scrobbling("lastfm", true, PLACE).unwrap();
-        for _ in 0..2 {
-            assert_eq!(check(PLACE), PlaceCheck::Same);
-        }
-        let on = store.service_session("lastfm").unwrap().unwrap();
-        assert_eq!(on.scrobble_from_ms, Some(5_000));
+    fn scrobbling_since(store: &ServerStore) -> Option<i64> {
+        let session = store.service_session("lastfm").unwrap().unwrap();
+        session.scrobble_from_ms
+    }
 
-        // Started in a copy, or after a move, it is turned off, and stays
-        // off there until it is turned on again, from then on.
-        assert_eq!(
-            check("/copy"),
-            PlaceCheck::Moved {
-                from: PLACE.to_owned()
+    #[test]
+    fn scrobbling_that_is_off_is_not_checked() {
+        let store = ServerStore::open_in_memory(
+            Arc::new(FixedClock::at(1_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let check = |at: Option<&ScrobblingPlace>| store.check_scrobbling_place("lastfm", at);
+        // Signed out, then signed in with scrobbling off.
+        assert_eq!(check(Some(&here())).unwrap(), PlaceCheck::Same);
+        let account = Id::from_bytes([7; 16]);
+        store
+            .save_service_session("lastfm", account, "someone", &ServiceKey::new("KEY"), false)
+            .unwrap();
+        assert_eq!(check(Some(&here())).unwrap(), PlaceCheck::Same);
+        assert_eq!(check(None).unwrap(), PlaceCheck::Same);
+    }
+
+    #[test]
+    fn scrobbling_goes_on_only_in_the_directory_and_on_the_machine_it_was_turned_on_in() {
+        for elsewhere in [
+            place("this machine", "/copy"),
+            // A raw copy at the same path on another machine.
+            place("another machine", "/invented/data"),
+            place("another machine", "/copy"),
+        ] {
+            let (store, clock) = scrobbling_here();
+            let check = |at: &_| store.check_scrobbling_place("lastfm", Some(at)).unwrap();
+            // Where it was turned on, every start goes on scrobbling.
+            for _ in 0..2 {
+                assert_eq!(check(&here()), PlaceCheck::Same);
             }
-        );
-        assert_eq!(
-            store
-                .service_session("lastfm")
-                .unwrap()
-                .unwrap()
-                .scrobble_from_ms,
-            None
-        );
-        assert_eq!(check("/copy"), PlaceCheck::Same);
-        clock.set(9_000);
-        store.set_scrobbling("lastfm", true, "/copy").unwrap();
-        assert_eq!(check("/copy"), PlaceCheck::Same);
-        assert_eq!(
-            store
-                .service_session("lastfm")
-                .unwrap()
-                .unwrap()
-                .scrobble_from_ms,
-            Some(9_000)
-        );
+            assert_eq!(scrobbling_since(&store), Some(5_000));
 
-        // On with no place, as a data directory an older build turned it on
-        // in, it is bound to where it starts.
-        store
-            .transact(|transaction, _, _| forget_place(transaction, "lastfm"))
-            .unwrap();
-        assert_eq!(check(PLACE), PlaceCheck::Recorded);
-        assert_eq!(check(PLACE), PlaceCheck::Same);
-        // Unless the library is held until an import, as one an older
-        // build's backup put back is: then it is a restore, and off.
-        store
-            .transact(|transaction, _, _| forget_place(transaction, "lastfm"))
-            .unwrap();
-        assert_eq!(
-            store.check_scrobbling_place("lastfm", PLACE, true).unwrap(),
-            PlaceCheck::Restored
-        );
-        assert_eq!(
+            // Elsewhere it is turned off, and stays off until it is turned
+            // on again there, from then on.
+            let from = "/invented/data".to_owned();
+            assert_eq!(check(&elsewhere), PlaceCheck::Moved { from });
+            assert_eq!(scrobbling_since(&store), None);
+            assert_eq!(check(&elsewhere), PlaceCheck::Same);
+            assert_eq!(scrobbling_since(&store), None);
+            clock.set(9_000);
+            store.set_scrobbling("lastfm", Some(&elsewhere)).unwrap();
+            assert_eq!(check(&elsewhere), PlaceCheck::Same);
+            assert_eq!(scrobbling_since(&store), Some(9_000));
+        }
+    }
+
+    #[test]
+    fn scrobbling_bound_to_no_machine_is_turned_off_and_not_bound_to_where_it_starts() {
+        // A build before the binding recorded nothing, the next the
+        // directory alone, even where it still runs; the last cannot be
+        // read.
+        for recorded in [None, Some(r#""/invented/data""#), Some("{}")] {
+            let (store, clock) = scrobbling_here();
             store
-                .service_session("lastfm")
-                .unwrap()
-                .unwrap()
-                .scrobble_from_ms,
-            None
-        );
-        store.set_scrobbling("lastfm", true, PLACE).unwrap();
-        assert!(
-            store
-                .service_session("lastfm")
-                .unwrap()
-                .unwrap()
-                .scrobble_from_ms
-                .is_some()
-        );
+                .transact(move |transaction, _, _| {
+                    forget_place(transaction, "lastfm")?;
+                    if let Some(recorded) = recorded {
+                        transaction.execute(
+                            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                            (place_key("lastfm"), recorded),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let check = || store.check_scrobbling_place("lastfm", Some(&here()));
+            assert_eq!(check().unwrap(), PlaceCheck::Unbound, "{recorded:?}");
+            assert_eq!(scrobbling_since(&store), None, "{recorded:?}");
+            assert_eq!(check().unwrap(), PlaceCheck::Same);
+            clock.set(9_000);
+            store.set_scrobbling("lastfm", Some(&here())).unwrap();
+            assert_eq!(check().unwrap(), PlaceCheck::Same);
+            assert_eq!(scrobbling_since(&store), Some(9_000));
+        }
+    }
+
+    #[test]
+    fn scrobbling_is_turned_off_where_the_machine_cannot_be_told() {
+        let (store, _) = scrobbling_here();
+        let check = || store.check_scrobbling_place("lastfm", None).unwrap();
+        assert_eq!(check(), PlaceCheck::UnknownMachine);
+        assert_eq!(scrobbling_since(&store), None);
+        assert_eq!(check(), PlaceCheck::Same);
+    }
+
+    #[test]
+    fn the_machines_identity_is_kept_only_as_a_hash() {
+        let kept = serde_json::to_string(&here()).unwrap();
+        assert!(!kept.contains("this machine"), "{kept}");
+        assert!(kept.contains("/invented/data"), "{kept}");
     }
 
     #[test]
@@ -505,7 +556,7 @@ mod tests {
         };
         sign_in(someone, "someone", "KEY_1");
         clock.set(5_000);
-        store.set_scrobbling("lastfm", true, PLACE).unwrap();
+        store.set_scrobbling("lastfm", Some(&here())).unwrap();
         store.refuse_service_session("lastfm", "KEY_1").unwrap();
 
         // The same account, with a new key: on as before, from when it was
@@ -525,8 +576,8 @@ mod tests {
         assert_eq!(other.scrobble_from_ms, None);
         // Off by the listener's choice, it stays off through a sign-in to
         // the same account.
-        store.set_scrobbling("lastfm", true, PLACE).unwrap();
-        store.set_scrobbling("lastfm", false, PLACE).unwrap();
+        store.set_scrobbling("lastfm", Some(&here())).unwrap();
+        store.set_scrobbling("lastfm", None).unwrap();
         assert_eq!(sign_in(another, "another", "KEY_4").scrobble_from_ms, None);
     }
 }
