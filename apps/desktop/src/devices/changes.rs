@@ -86,7 +86,8 @@ pub(super) fn filters(open: &Open, detail: &SyncDeviceDetail) -> Vec<(Shown, &'s
         (None, Some(run)) => run.actions_total,
         _ => all(&counts),
     };
-    let only_retags = counts.replace.audio.tracks + counts.replace.format.tracks == 0;
+    let only_retags = counts.replace.audio.tracks + counts.replace.format.tracks == 0
+        && counts.replace.tags.tracks + counts.replace.cover.tracks > 0;
     let mut filters = vec![(Shown::All, "All", all)];
     for kind in KINDS {
         let label = match kind {
@@ -421,13 +422,15 @@ impl DevicesPage {
         };
         let (pill, tone) = rows::kind_pill(group.kind, group.reason);
         let id = group.group_id.clone();
-        let removes = group.kind == Some(SyncDeviceActionKind::Remove);
         let row = Row::new(title)
             .lead(self.thumbs.of_group(by, group.art_id))
             .sub(Some(sub))
             .pill(pill, tone)
-            .size(bytes(group.bytes, removes))
             .chevron(expanded);
+        let row = match bytes(group.bytes, group.kind) {
+            Some(size) => row.size(size),
+            None => row,
+        };
         let why = group.reason.and_then(words::reason).unwrap_or_default();
         let state = run.then(|| group_state(group.state)).flatten();
         let row = match state {
@@ -462,7 +465,6 @@ impl DevicesPage {
             track.how,
         ));
         about.extend(words::reason(track.reason).map(str::to_owned));
-        let removes = track.kind == SyncDeviceActionKind::Remove;
         let title = track.title.clone().unwrap_or_else(|| "Untitled".to_owned());
         let (pill, tone) = rows::kind_pill(Some(track.kind), Some(track.reason));
         let row = match within {
@@ -474,8 +476,11 @@ impl DevicesPage {
                 .lead(self.thumbs.cover(track.art_id))
                 .sub(track.artist.clone())
                 .pill(pill, tone),
-        }
-        .size(bytes(track.bytes, removes));
+        };
+        let row = match bytes(track.bytes, Some(track.kind)) {
+            Some(size) => row.size(size),
+            None => row,
+        };
         let row = match state(run, track.state, track.bytes_done, track.bytes) {
             Some(state) => row.about_with(state),
             None => row.about(about.join(" · ")),
@@ -675,12 +680,15 @@ pub(super) fn notes(detail: &SyncDeviceDetail) -> Vec<String> {
     lines
 }
 
-/// What a row takes, or gives back.
-fn bytes(bytes: u64, removes: bool) -> String {
-    if removes {
-        format!("−{}", words::size(bytes))
+/// What a row takes, or gives back. Zero-byte in-place retags show no size.
+pub(super) fn bytes(bytes: u64, kind: Option<SyncDeviceActionKind>) -> Option<String> {
+    if kind == Some(SyncDeviceActionKind::Retag) && bytes == 0 {
+        return None;
+    }
+    if kind == Some(SyncDeviceActionKind::Remove) {
+        Some(format!("−{}", words::size(bytes)))
     } else {
-        words::size(bytes)
+        Some(words::size(bytes))
     }
 }
 
