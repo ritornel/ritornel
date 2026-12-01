@@ -232,7 +232,13 @@ struct Lifetime {
 /// a `sync_object` spells it. A folder that was on the player before keeps
 /// its own spelling, and its log says that one: FAT takes `music` for
 /// `Music`. Below the root, files are recorded under the spelling found.
+///
+/// The logs read are Rockbox's, of storage that ignores case, as the planner
+/// takes every target's to.
 fn under_music_root(path: &str, music_root: &str) -> String {
+    if music_root.is_empty() {
+        return path.to_owned();
+    }
     let below = path
         .match_indices('/')
         .nth(music_root.matches('/').count())
