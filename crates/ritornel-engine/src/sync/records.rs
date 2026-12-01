@@ -1031,8 +1031,7 @@ impl LibraryStore {
 
     /// Keeps what a read of a device found.
     ///
-    /// Preserves the first probe's reported `log_clock` in `probe_json` so
-    /// later probes preserve the seed for the target's own endpoint.
+    /// The first reported `log_clock` seeds this target's endpoint when it is set up.
     pub fn record_sync_read(&self, target: Id, read: ReadRecord) -> Result<(), Error> {
         self.write(request(), move |write| {
             let prev_log_clock: Option<SyncDeviceLogClock> = write

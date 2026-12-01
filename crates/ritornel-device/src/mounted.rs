@@ -715,11 +715,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         Ok(probe)
     }
 
-    fn inventory(&mut self, scope: &InventoryScope, cursor: Option<u64>) -> Result<InventoryPage> {
-        self.inventory_until(scope, cursor, &|| false)
-    }
-
-    fn inventory_until(
+    fn inventory(
         &mut self,
         scope: &InventoryScope,
         cursor: Option<u64>,
@@ -732,6 +728,10 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         if cursor.is_none() {
             self.inventory = None;
             self.inventory = Some(self.walk(scope, stopped)?);
+        }
+        if stopped() {
+            self.inventory = None;
+            return Err(DeviceError::Cancelled);
         }
         let taken = self
             .inventory

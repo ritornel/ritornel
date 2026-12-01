@@ -298,18 +298,27 @@ fn read_session(
         baselines
     };
     let (ask, sign) = reads_needed(&baselines, &objects, &doubted);
-    let asked: BTreeMap<String, Option<Object>> = ask
-        .iter()
-        .filter_map(path_of)
-        .zip(session.stat(&ask)?)
-        .collect();
+    if stopped() {
+        return Err(ReadFailed::Stopped);
+    }
+    let found = session.stat(&ask)?;
+    if stopped() {
+        return Err(ReadFailed::Stopped);
+    }
+    let asked: BTreeMap<String, Option<Object>> =
+        ask.iter().filter_map(path_of).zip(found).collect();
     let mut signed = BTreeMap::new();
     for key in &sign {
         if stopped() {
             return Err(ReadFailed::Stopped);
         }
-        if let (Some(path), Some(found)) = (path_of(key), signature(session.as_mut(), key)?) {
-            signed.insert(path, found);
+        if let Some(path) = path_of(key) {
+            let signature = match session.signature(key) {
+                Ok(found) => Some(found),
+                Err(DeviceError::NotFound | DeviceError::Unsupported | DeviceError::Io(_)) => None,
+                Err(error) => return Err(error.into()),
+            };
+            signed.insert(path, signature);
         }
     }
     let seen = Seen {
@@ -459,7 +468,7 @@ fn take_inventory(
         if stopped() {
             return Err(ReadFailed::Stopped);
         }
-        let page = match session.inventory_until(&scope, cursor, stopped) {
+        let page = match session.inventory(&scope, cursor, stopped) {
             Err(DeviceError::Cancelled) => return Err(ReadFailed::Stopped),
             page => page?,
         };
@@ -551,7 +560,7 @@ fn ingest(
     here: &Here,
     evidence: &DeviceLogInventory,
 ) -> Result<u64, Error> {
-    let done = library.ingest_device_log_from_inventory(read, here.driver.as_ref(), evidence)?;
+    let done = library.ingest_device_log(read, here.driver.as_ref(), evidence)?;
     if done.lines > 0 {
         info!(
             device = %read.target,
@@ -626,7 +635,12 @@ mod tests {
         fn probe(&mut self) -> Result<Probe> {
             Err(DeviceError::Unsupported)
         }
-        fn inventory(&mut self, _: &InventoryScope, _: Option<u64>) -> Result<InventoryPage> {
+        fn inventory(
+            &mut self,
+            _: &InventoryScope,
+            _: Option<u64>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<InventoryPage> {
             Err(DeviceError::Unsupported)
         }
         fn stat(&mut self, _: &[ObjectKey]) -> Result<Vec<Option<Object>>> {

@@ -4849,6 +4849,7 @@ mod held {
         pub(super) paused: Arc<AtomicBool>,
         /// Whether listing fails with an I/O error (keeping the volume attached).
         pub(super) fail_read: Arc<AtomicBool>,
+        pub(super) fail_signature: Arc<AtomicBool>,
     }
 
     struct Session {
@@ -4862,6 +4863,7 @@ mod held {
         pause: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         fail_read: Arc<AtomicBool>,
+        fail_signature: Arc<AtomicBool>,
     }
 
     impl Drop for Session {
@@ -4906,6 +4908,7 @@ mod held {
                 pause: Arc::clone(&self.pause),
                 paused: Arc::clone(&self.paused),
                 fail_read: Arc::clone(&self.fail_read),
+                fail_signature: Arc::clone(&self.fail_signature),
             }))
         }
         fn play_lines(&self, name: &str, bytes: &[u8]) -> Vec<PlayLine> {
@@ -4934,13 +4937,6 @@ mod held {
             &mut self,
             scope: &InventoryScope,
             cursor: Option<u64>,
-        ) -> Result<InventoryPage> {
-            self.inventory_until(scope, cursor, &|| false)
-        }
-        fn inventory_until(
-            &mut self,
-            scope: &InventoryScope,
-            cursor: Option<u64>,
             stopped: &dyn Fn() -> bool,
         ) -> Result<InventoryPage> {
             while self.pause.load(Ordering::SeqCst) {
@@ -4954,7 +4950,7 @@ mod held {
             if self.fail_read.load(Ordering::SeqCst) {
                 return Err(DeviceError::Io(std::io::Error::other("read failed")));
             }
-            self.there()?.inventory_until(scope, cursor, stopped)
+            self.there()?.inventory(scope, cursor, stopped)
         }
         fn stat(&mut self, keys: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
             self.there()?.stat(keys)
@@ -4963,6 +4959,9 @@ mod held {
             self.there()?.read_range(key, offset, len)
         }
         fn signature(&mut self, key: &ObjectKey) -> Result<Signature> {
+            if self.fail_signature.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+            }
             self.there()?.signature(key)
         }
         fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
@@ -5647,8 +5646,26 @@ async fn spent_plan_is_hidden_during_post_run_read() {
 
 #[tokio::test]
 async fn a_changed_file_keeps_its_log_line_unmatched_when_the_run_cannot_start() {
+    changed_file_plays(false).await;
+}
+
+#[tokio::test]
+async fn an_unreadable_signature_keeps_only_that_files_play_unmatched() {
+    changed_file_plays(true).await;
+}
+
+async fn changed_file_plays(unreadable: bool) {
     bounded(async {
-        let rig = Rig::new().await;
+        let driver = held::Held::default();
+        let fail_signature = Arc::clone(&driver.fail_signature);
+        let run = Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(driver)]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let rig = Rig::with(run, None).await;
         let (device, root) = plugged(&rig).await;
         rig.ready(device).await;
         rig.want_everything(device).await;
@@ -5656,6 +5673,7 @@ async fn a_changed_file_keeps_its_log_line_unmatched_when_the_run_cannot_start()
             rig.synced(device, |ask| ask.begin_again = true).await.0,
             SyncDeviceOutcome::Complete
         );
+        fail_signature.store(unreadable, Ordering::SeqCst);
         // Change the file after approval. The run reads the log, then refuses
         // the now-stale preview. The second track still matches its baseline.
         std::fs::write(root.join(path_of(1, "Moss Arcade")), b"another song").unwrap();

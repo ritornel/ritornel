@@ -427,15 +427,15 @@ impl Reading<'_> {
             }
             let held_before = before.contains(&line.text);
             let mut resolved = self.resolve(line, held_before)?;
+            if held_before && resolved.at_ms.is_some() {
+                copies += 1;
+                continue;
+            }
             if resolved
                 .lifetime
                 .is_some_and(|file| self.changed_objects.contains(&file.object))
             {
                 resolved = Resolved::default();
-            }
-            if held_before && resolved.at_ms.is_some() {
-                copies += 1;
-                continue;
             }
             new.push(NewLine {
                 line,
@@ -969,17 +969,9 @@ impl LibraryStore {
     /// reads: archives what is new of it, keeps each new line as an
     /// observation and derives its play, in one transaction. What was read
     /// before adds nothing. A device that is not set up, or whose plays are
-    /// not read, is refused, and nothing is written.
+    /// not read, is refused, and nothing is written. The inventory must be
+    /// from the same read as the log.
     pub fn ingest_device_log(
-        &self,
-        read: &DeviceLogRead<'_>,
-        driver: &dyn DeviceDriver,
-    ) -> Result<DeviceLogIngested, Error> {
-        self.ingest_device_log_from_inventory(read, driver, &DeviceLogInventory::default())
-    }
-
-    /// Ingests a log with the file evidence from the same device session.
-    pub fn ingest_device_log_from_inventory(
         &self,
         read: &DeviceLogRead<'_>,
         driver: &dyn DeviceDriver,

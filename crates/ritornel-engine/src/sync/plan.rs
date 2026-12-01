@@ -118,8 +118,8 @@ pub struct Seen {
     pub objects: Vec<Object>,
     /// What each path asked for by name turned out to be.
     pub asked: BTreeMap<String, Option<Object>>,
-    /// The signatures read, by path.
-    pub signed: BTreeMap<String, Signature>,
+    /// Signatures by path. A requested signature that could not be read is `None`.
+    pub signed: BTreeMap<String, Option<Signature>>,
 }
 
 impl Seen {
@@ -143,7 +143,7 @@ impl Seen {
             && self
                 .signed
                 .get(&baseline.path)
-                .is_none_or(|found| *found == baseline.signature)
+                .is_none_or(|found| *found == Some(baseline.signature))
     }
 
     /// What a device that is away held when it was last seen, as far as is
@@ -612,7 +612,13 @@ impl<'a> Making<'a> {
                 There::Absent => Standing::Absent,
                 There::Unknown => Standing::Unknown,
                 There::Present(object) => {
-                    let signature = self.inputs.seen.signed.get(&baseline.path).copied();
+                    let signature = self
+                        .inputs
+                        .seen
+                        .signed
+                        .get(&baseline.path)
+                        .copied()
+                        .flatten();
                     let same = self.inputs.seen.matches(baseline, object);
                     match (self.choice(&baseline.path, signature), signature) {
                         _ if same => Standing::Same,

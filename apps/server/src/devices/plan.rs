@@ -673,7 +673,9 @@ pub(super) fn library_changed(core: &Arc<Core>) {
             continue;
         }
         let _ = core.with_library(|server, library| {
-            if let Err(failed) = replan(core, server, library, &device) {
+            if let Err(failed) = replan(core, server, library, &device)
+                && !matches!(failed, NoPlan::NotYet("not_read"))
+            {
                 log_failed(device.id, "a sync could not be planned again", &failed);
             }
         });

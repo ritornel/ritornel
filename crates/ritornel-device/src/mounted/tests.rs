@@ -73,7 +73,7 @@ fn inventory(session: &mut MountedSession<Plain>, token: Token) -> Vec<Object> {
     };
     let (mut found, mut cursor) = (Vec::new(), None);
     loop {
-        let page = session.inventory(&scope, cursor).unwrap();
+        let page = session.inventory(&scope, cursor, &|| false).unwrap();
         found.extend(page.objects);
         match page.next {
             Some(next) => cursor = Some(next),
@@ -100,11 +100,11 @@ fn stopping_a_mounted_inventory_interrupts_its_first_page() {
         calls.get() >= 4
     };
     assert!(matches!(
-        session.inventory_until(&scope, None, &stopped),
+        session.inventory(&scope, None, &stopped),
         Err(DeviceError::Cancelled)
     ));
     assert!(matches!(
-        session.inventory(&scope, Some(0)),
+        session.inventory(&scope, Some(0), &|| false),
         Err(DeviceError::NotAuthorised)
     ));
     assert_eq!(inventory(&mut session, INVENTORY).len(), 10);
@@ -258,6 +258,7 @@ fn a_write_stands_on_this_sessions_inventory_and_the_markers_root_and_epoch() {
                 music_root: ObjectPath::new("Music"),
             },
             None,
+            &|| false,
         )
         .unwrap();
     assert_eq!((page.objects.len(), page.next), (PAGE, Some(PAGE as u64)));
@@ -524,7 +525,7 @@ fn a_file_or_a_link_where_the_music_root_would_be_is_what_an_inventory_finds() {
                 inventory: INVENTORY,
                 music_root: ObjectPath::new(root),
             };
-            let page = session.inventory(&scope, None).unwrap();
+            let page = session.inventory(&scope, None, &|| false).unwrap();
             assert_eq!(page.next, None);
             let found: Vec<_> = page
                 .objects
@@ -804,7 +805,7 @@ fn without_a_music_root_a_sidecar_goes_beside_every_folder_above_a_file_written(
         inventory: INVENTORY,
         music_root: None,
     };
-    session.inventory(&scope, None).unwrap();
+    session.inventory(&scope, None, &|| false).unwrap();
     session
         .write_marker(&ALLOWED, Marker::Root, &marker().to_text())
         .unwrap();
