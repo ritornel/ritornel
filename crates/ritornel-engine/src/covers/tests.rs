@@ -244,6 +244,7 @@ fn a_jpeg_with_exif_orientation_is_rotated_before_scaling() {
 }
 
 #[test]
+#[cfg(feature = "extra-image-formats")]
 fn a_webp_with_unreadable_exif_keeps_its_pixels() {
     use image::{
         ExtendedColorType, ImageDecoder, ImageEncoder,
