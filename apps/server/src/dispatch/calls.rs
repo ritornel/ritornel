@@ -201,7 +201,7 @@ fn stored(error: ritornel_engine::Error) -> RpcError {
     failed(Error::Store(error))
 }
 
-fn in_library(error: ritornel_engine::Error) -> RpcError {
+pub(super) fn in_library(error: ritornel_engine::Error) -> RpcError {
     failed(Error::Library(error))
 }
 
@@ -409,31 +409,9 @@ impl Core {
             )
             .with_detail("field", "path"));
         }
-        // A reduced build may reopen a hub that already knows portable
-        // devices. Only a build that can resolve their volumes can check
-        // a new source for overlap.
-        #[cfg(not(feature = "portable-sync"))]
-        if Self::library(stores, |library| {
-            library.has_sync_targets().map_err(in_library)
-        })? {
-            return Err(RpcError::new(
-                ErrorCode::Unsupported,
-                "checking this folder against registered devices requires portable sync",
-            ));
-        }
-        #[cfg(feature = "portable-sync")]
-        let on_a_device = Self::library(stores, |library| {
-            self.on_a_device(stores.server(), library, &resolved)
+        Self::library(stores, |library| {
+            self.check_source_folder(stores.server(), library, &resolved)
         })?;
-        #[cfg(feature = "portable-sync")]
-        if on_a_device {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                "This folder overlaps a device the library is synced to. Choose a separate music \
-                 folder.",
-            )
-            .with_detail("field", "path"));
-        }
         let request = WriteRequest {
             method: SourcesAdd::NAME,
             command: Some(command),

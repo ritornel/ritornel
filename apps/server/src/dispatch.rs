@@ -795,7 +795,11 @@ impl Core {
         }
         let syncs_devices = match this.role {
             ServerRole::Hub => cfg!(feature = "portable-sync"),
-            ServerRole::Satellite => self.uplink().is_some_and(|link| link.hub_syncs_devices()),
+            // Clients read this descriptor at hello and keep it while the hub
+            // reconnects. Only a hub that has answered can rule devices out.
+            ServerRole::Satellite => {
+                self.uplink().and_then(|link| link.hub_syncs_devices()) != Some(false)
+            }
             ServerRole::Unassigned => false,
         };
         if syncs_devices {
@@ -1390,7 +1394,6 @@ impl Core {
             LibraryCreate::NAME => run::<LibraryCreate>(params, |params| {
                 let created = self.create_library(stores, session, &params);
                 self.wake_watch();
-                #[cfg(feature = "portable-sync")]
                 self.look_at_devices();
                 created
             }),

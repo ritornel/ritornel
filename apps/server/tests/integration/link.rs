@@ -289,6 +289,8 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
             ServerRole::Satellite
         );
 
+        // A forwarded call completes the hub hello before we check its capabilities.
+        desk_client.library_stats().await.unwrap();
         // Device calls are served at the hub, including when reached through a satellite.
         assert_eq!(
             descriptor.has(capability::DEVICES),
@@ -341,6 +343,25 @@ async fn a_server_joins_a_hub_with_an_invite_and_becomes_its_satellite() {
             .unwrap();
         assert_eq!(status.role, ServerRole::Satellite);
         assert_eq!(status.hub.unwrap().server_id, hub.server_id());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_satellite_advertises_devices_until_its_hub_answers() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = two(&scratch).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+
+        let desk = start(&scratch, "desk").await;
+        let descriptor = ritornel_client::descriptor(desk.endpoint()).await.unwrap();
+        assert_eq!(descriptor.role, ServerRole::Satellite);
+        assert!(descriptor.has(capability::DEVICES));
     })
     .await;
 }

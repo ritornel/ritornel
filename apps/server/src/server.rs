@@ -491,6 +491,7 @@ impl Server {
     /// permissions and returns its two ends: where a client sends frames,
     /// as text, and where it receives them. Pass both ends to
     /// [`ritornel_client::Client::over_memory`] for typed RPCs and events.
+    /// Call this from within a Tokio runtime so it can spawn the session.
     pub fn connect_in_memory(&self, role: TokenRole) -> (Sender<String>, Receiver<String>) {
         memory::attach(
             &self.core,
@@ -501,6 +502,7 @@ impl Server {
 
     /// Fetches a cover as JPEG bytes for the trusted app hosting this server.
     /// Uses the same sizes, cache and renderer as the artwork route.
+    /// Poll this future on a Tokio runtime.
     pub async fn cover(&self, art: Id, size: u32) -> Result<Vec<u8>, crate::NoCover> {
         self.core.cover(art, size).await
     }

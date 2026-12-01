@@ -110,6 +110,11 @@ for crate in ("ritornel-lastfm", "scrobl", "souvlaki", "zbus", "windows", "cpal"
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True
 
+for crate in ("ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+    if crate not in hub:
+        print(f"error: the headless hub is missing {crate}", file=sys.stderr)
+        failed = True
+
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # MusicBrainz plugin brings.
 bare = server_built_with()

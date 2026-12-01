@@ -64,8 +64,8 @@ struct Reach {
     problem: Option<String>,
     /// When a connection was last tried and failed.
     failed_at_ms: Option<i64>,
-    /// Whether the last hello advertised portable sync at the hub.
-    portable_sync: bool,
+    /// Whether the hub advertised portable sync, once it has answered hello.
+    portable_sync: Option<bool>,
     /// Number of times the link recovered from an unreachable state since start.
     reconnects: u64,
     /// Round-trip time of the last `link.ping` answer, in milliseconds.
@@ -497,7 +497,7 @@ impl Uplink {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn hub_syncs_devices(&self) -> bool {
+    pub(crate) fn hub_syncs_devices(&self) -> Option<bool> {
         lock(&self.reach).portable_sync
     }
 
@@ -544,9 +544,11 @@ impl Uplink {
         if descriptor.server.role != ServerRole::Hub {
             return Err("that server is no longer a library's hub".to_owned());
         }
-        lock(&self.reach).portable_sync = descriptor
-            .server
-            .has(ritornel_contract::capability::DEVICES);
+        lock(&self.reach).portable_sync = Some(
+            descriptor
+                .server
+                .has(ritornel_contract::capability::DEVICES),
+        );
         *lock(&self.hub_permissions) = Some(descriptor.permissions);
         Ok(())
     }

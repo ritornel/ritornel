@@ -62,8 +62,8 @@ Every derived play separates the UTC instant from the local calendar date and re
 Every listen and every delivery attempt records three clocks (`crates/ritornel-engine/src/timekeeping.rs`):
 
 - Wall clock (`started_at_utc_ms`, `sent_at_utc_ms`).
-- Sleep-counting monotonic clock (`started_mono_ms`, `ended_mono_ms`, `sent_mono_ms`): `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, and interrupt time on Windows (all continue counting through system sleep).
-- Boot ID (`boot_id`, `sent_boot_id`): the machine's kernel boot ID, falling back to the server run ID where unavailable.
+- Sleep-counting monotonic clock (`started_mono_ms`, `ended_mono_ms`, `sent_mono_ms`): `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS and iOS, and interrupt time on Windows (all continue counting through system sleep).
+- Boot ID (`boot_id`, `sent_boot_id`): the platform’s identifier for this boot. On iOS the app keeps a random ID for the current kernel boot timestamp in its sandbox. If the platform cannot identify the boot, the server uses its run ID.
 
 When dating a listen (`date_listen`), if the listen was delivered in the same boot it was heard in (`sent_boot == boot` and `sent_mono_ms >= started_mono_ms`), the hub dates it by age: `received_at_ms - (sent_mono_ms - started_mono_ms)` (`ClockBasis::HubAge`, `HUB_AGE_PRECISION_MS = 1_000` ms), making the result immune to a wrong sender wall clock. Otherwise it uses `started_at_ms`, subtracting `clock_skew_ms` when skew exceeds `SKEW_TOLERANCE_MS` (5,000 ms) (`ClockBasis::ServerWall`, `SERVER_WALL_PRECISION_MS = 5_000` ms). Imported scrobbles use their source UTC timestamp (`ClockBasis::SourceUtc`, `SOURCE_SECOND_PRECISION_MS = 1_000` ms).
 
