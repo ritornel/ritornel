@@ -149,6 +149,12 @@ pub(crate) fn computer_name() -> Option<String> {
     pretty.or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
 }
 
+/// The machine ID systemd sets when the system is installed, or D-Bus where
+/// there is no systemd.
+pub(crate) fn machine_id() -> Option<String> {
+    super::linux_machine::id(&["/etc/machine-id", "/var/lib/dbus/machine-id"])
+}
+
 /// Holds an idle inhibitor lock through `systemd-inhibit`, which holds it
 /// for as long as the `cat` it runs is reading: until this server closes
 /// its end of the pipe, or ends. Screen blanking is not inhibited.

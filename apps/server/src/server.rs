@@ -244,23 +244,25 @@ impl Server {
             info!(requeued, "jobs that an earlier run left are queued again");
         }
 
-        // Scrobbling goes on only in the data directory it was turned on
-        // in: a copy of it, or one put back from a backup, would send as
-        // the same session as the server it came from.
-        // A library held until an import, with no place recorded, was put
-        // back from an older build's backup.
-        let held_for_import = match (&library, store.service_session("lastfm")?) {
-            (Some(library), Some(session)) => library.held_for_import(session.account)?.is_some(),
-            _ => false,
-        };
-        match store.check_scrobbling_place("lastfm", &dir.place(), held_for_import)? {
+        // Scrobbling goes on only where it was turned on: a copy of the data
+        // directory, or one put back from a backup, would send as the same
+        // session as the server it came from.
+        match store.check_scrobbling_place("lastfm", dir.place().as_ref())? {
             PlaceCheck::Same => {}
-            PlaceCheck::Recorded => info!("Last.fm scrobbling is bound to this data directory"),
             PlaceCheck::Moved { from } => warn!(
                 turned_on_in = %from,
-                "Last.fm scrobbling was turned on in another data directory, which this one \
-                 was copied or moved from: it is off here until you turn it on again with \
+                "Last.fm scrobbling was turned on in another data directory or on another \
+                 machine, which this one was copied or moved from: it is off here until you \
+                 turn it on again with `ritornelctl lastfm scrobbling on`"
+            ),
+            PlaceCheck::Unbound => warn!(
+                "Last.fm scrobbling was turned on by an older build, which did not record the \
+                 machine: it is off until you turn it on again with \
                  `ritornelctl lastfm scrobbling on`"
+            ),
+            PlaceCheck::UnknownMachine => warn!(
+                "this machine's identity cannot be read, so Last.fm scrobbling, which is bound \
+                 to it, is off"
             ),
             PlaceCheck::Restored => warn!(
                 "this data directory was put back from a backup: Last.fm scrobbling is off \
@@ -971,6 +973,68 @@ mod tests {
             hub.stop().await.unwrap();
         };
         tokio::time::timeout(WAIT, exercise).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scrobbling_goes_on_only_on_the_machine_it_was_turned_on_on() {
+        // As a raw copy at the same path on another machine starts, and on
+        // one whose identity cannot be read.
+        let elsewhere: [fn() -> Option<String>; 2] =
+            [|| Some("another machine".to_owned()), || None];
+        for elsewhere in elsewhere {
+            let here: fn() -> Option<String> = || Some("this machine".to_owned());
+            let scratch = Scratch::new();
+            let root = scratch.path().join("data");
+            let start_on = async |machine_id| {
+                let server = Server::start(
+                    HeldDir::take(root.clone()).unwrap().on_machine(machine_id),
+                    Listen::on_port(0),
+                    Arc::new(SystemClock),
+                    Arc::new(OsEntropy),
+                )
+                .await
+                .unwrap();
+                server.stop().await.unwrap();
+            };
+            let store = || {
+                ServerStore::open(
+                    &root.join("server.db"),
+                    Arc::new(SystemClock),
+                    Arc::new(OsEntropy),
+                )
+                .unwrap()
+            };
+            let since = || {
+                let session = store().service_session("lastfm").unwrap().unwrap();
+                session.scrobble_from_ms
+            };
+            start_on(here).await;
+            let place = crate::data_dir::DataDir::prepare(root.clone())
+                .unwrap()
+                .on_machine(here)
+                .place()
+                .unwrap();
+            let account = ritornel_contract::Id::from_bytes([7; 16]);
+            let key = ritornel_engine::ServiceKey::new("KEY");
+            store()
+                .save_service_session("lastfm", account, "someone", &key, false)
+                .unwrap();
+            store().set_scrobbling("lastfm", Some(&place)).unwrap();
+            start_on(here).await;
+            assert!(since().is_some(), "where it was turned on, it goes on");
+
+            start_on(elsewhere).await;
+            assert_eq!(since(), None);
+            // And stays off, where it was turned on as well, until it is
+            // turned on again.
+            for machine in [elsewhere, here] {
+                start_on(machine).await;
+                assert_eq!(since(), None);
+            }
+            store().set_scrobbling("lastfm", Some(&place)).unwrap();
+            start_on(here).await;
+            assert!(since().is_some());
+        }
     }
 
     async fn start_with(scratch: &Scratch, bounds: Bounds) -> Server {

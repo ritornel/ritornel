@@ -11,6 +11,7 @@ Ritornel was built on macOS first. Linux and Windows came early, while the code 
 | Media keys and Now Playing | Now Playing | MPRIS | System Media Transport Controls | None |
 | Background service | launchd user agent | systemd user unit | Task Scheduler task at sign-in | Any service manager running `serve` |
 | A hub found by its `.local` name | Bonjour | With Avahi, and nss-mdns on a satellite | Yes | As Linux |
+| Machine identity, which scrobbling is bound to | `IOPlatformUUID`, from `ioreg` | `/etc/machine-id`, or D-Bus's | `MachineGuid`, from the registry | As Linux |
 | A hub kept from idle sleep | `caffeinate -i` | `systemd-inhibit --what=idle` | Not yet | As Linux |
 | Players and cards found and ejected | `diskutil`, `ioreg` | `/proc/self/mountinfo`, sysfs, `udisksctl` | Drive letters, `IOCTL_STORAGE_EJECT_MEDIA` | As Linux |
 | Desktop app | Yes | Wayland or X11 | Yes | None |

@@ -16,6 +16,7 @@
 //!   opens one, and a folder listed by its handle.
 //! - `clock`: milliseconds since the machine started, through sleep.
 //! - `locale`: the current user's default locale name.
+//! - `machine`: the GUID Windows gave the machine when it was installed.
 //! - `name`: the machine's host name, in the case it was set.
 //! - `window`: a hidden window, for a process that has none: it hears a
 //!   polite stop (`taskkill /PID`) and the end of the session, and is what
@@ -42,6 +43,7 @@ pub mod file;
 pub mod folder;
 pub mod locale;
 pub mod lock;
+pub mod machine;
 #[cfg(feature = "media")]
 pub mod media;
 pub mod name;

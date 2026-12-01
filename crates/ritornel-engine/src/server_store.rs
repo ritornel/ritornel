@@ -46,9 +46,9 @@ pub enum SettingChange {
         service: String,
         /// On or off.
         on: bool,
-        /// The data directory this server runs in, which scrobbling
-        /// turned on is bound to.
-        place: String,
+        /// Where this server runs, which scrobbling turned on is bound to.
+        /// `None` where that cannot be told, and it is not turned on.
+        place: Option<crate::ScrobblingPlace>,
     },
     /// Signing out of a service.
     SignOut {
@@ -426,7 +426,8 @@ impl ServerStore {
     /// again changes nothing, so a retry that arrives after a newer command
     /// never undoes it; the same ID with other params is refused. Scrobbling
     /// with no session to turn it on or off for is refused as
-    /// [`Error::NotFound`], and nothing is kept of the command.
+    /// [`Error::NotFound`], and turned on with no place to bind it to as
+    /// [`Error::NoMachineId`], and nothing is kept of the command.
     pub fn change_once(
         &self,
         command: crate::Command,
@@ -447,11 +448,13 @@ impl ServerStore {
                     if !crate::service_session::set_scrobbling(
                         transaction,
                         service,
-                        *on,
+                        place.as_ref().filter(|_| *on),
                         now_ms,
-                        place,
                     )? {
                         return Err(Error::NotFound("no session at the service"));
+                    }
+                    if *on && place.is_none() {
+                        return Err(Error::NoMachineId);
                     }
                     true
                 }

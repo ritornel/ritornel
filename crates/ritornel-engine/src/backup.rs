@@ -587,8 +587,9 @@ mod tests {
 
     #[test]
     fn a_server_put_back_from_a_backup_scrobbles_nothing_until_it_is_turned_on_again() {
-        use crate::{PlaceCheck, ServiceKey};
+        use crate::{PlaceCheck, ScrobblingPlace, ServiceKey};
         let scratch = Scratch::new("unbound");
+        let place = ScrobblingPlace::new("this machine", "/invented/data".to_owned());
         let path = scratch.0.join("server.db");
         let server = open(&path);
         let account = Id::from_bytes([7; 16]);
@@ -600,16 +601,14 @@ mod tests {
         server
             .save_service_session("lastfm", account, "someone", &ServiceKey::new("KEY"), false)
             .unwrap();
-        server
-            .set_scrobbling("lastfm", true, "/invented/data")
-            .unwrap();
+        server.set_scrobbling("lastfm", Some(&place)).unwrap();
         let copy = scratch.0.join("copy.db");
         copy_database(&path, &copy).unwrap();
         assert!(unbind_scrobbling(&copy).unwrap());
         // The server copied still scrobbles where it was turned on.
         let check = |store: &ServerStore| {
             store
-                .check_scrobbling_place("lastfm", "/invented/data", false)
+                .check_scrobbling_place("lastfm", Some(&place))
                 .unwrap()
         };
         assert_eq!(check(&server), PlaceCheck::Same);
@@ -624,9 +623,7 @@ mod tests {
         assert_eq!(session.key.expose(), "KEY", "the session itself is kept");
         assert_eq!(check(&restored), PlaceCheck::Restored);
         assert_eq!(check(&restored), PlaceCheck::Same);
-        restored
-            .set_scrobbling("lastfm", true, "/invented/data")
-            .unwrap();
+        restored.set_scrobbling("lastfm", Some(&place)).unwrap();
         assert_eq!(check(&restored), PlaceCheck::Same);
     }
 

@@ -19,8 +19,9 @@
 //! - the media session: Now Playing on a Mac (`mac_now_playing.rs`), MPRIS
 //!   on Linux (`linux_mpris.rs`), and the system's media transport controls
 //!   on Windows (`windows_media.rs`);
-//! - the computer's own name, which a server takes by default, and keeping
-//!   the machine from sleeping while satellites are linked to it
+//! - the computer's own name, which a server takes by default, the
+//!   machine's identity, which scrobbling is bound to ([`machine_id`]), and
+//!   keeping the machine from sleeping while satellites are linked to it
 //!   ([`Awake`]);
 //! - the volumes that can be taken away, told when one comes or goes, and
 //!   ejecting one (`mac_volumes.rs`, `linux_volumes.rs` and, on Windows,
@@ -41,6 +42,8 @@ mod service;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod systemd;
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod linux_machine;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_volumes;
 #[cfg(target_os = "macos")]
@@ -91,6 +94,14 @@ pub(crate) fn computer_name() -> Option<String> {
     let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// What the system tells this machine apart from every other by, which no
+/// rename of it and no update of the system changes. `None` when it cannot
+/// be read.
+pub(crate) fn machine_id() -> Option<String> {
+    let id = system::machine_id()?.trim().to_owned();
+    (!id.is_empty()).then_some(id)
 }
 
 /// The name an older build took from this computer, where it differs from
@@ -157,7 +168,7 @@ mod other_unix {
     };
     pub(crate) use super::fallback::{
         computer_name, disk_of, eject_volume, install_service, is_hidden_removable,
-        legacy_computer_name, mdns_host, run_service, service_status, stay_awake,
+        legacy_computer_name, machine_id, mdns_host, run_service, service_status, stay_awake,
         uninstall_service, volumes, wait, watch_volumes,
     };
     pub(crate) use super::unix::*;
@@ -208,6 +219,11 @@ mod fallback {
 
     /// The computer's name is not read here yet.
     pub(crate) fn computer_name() -> Option<String> {
+        None
+    }
+
+    /// The machine's identity is not read here yet.
+    pub(crate) fn machine_id() -> Option<String> {
         None
     }
 
@@ -317,6 +333,17 @@ mod tests {
         ] {
             assert_eq!(local_name(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn the_machines_identity_is_the_same_each_time_it_is_read() {
+        // A container may have none.
+        let id = machine_id();
+        assert!(
+            id.as_ref()
+                .is_none_or(|id| !id.is_empty() && id.trim() == id)
+        );
+        assert_eq!(machine_id(), id);
     }
 
     #[test]
