@@ -154,9 +154,12 @@ impl Folder {
     }
 
     /// Everything in the folder. What goes while it is read is left out.
-    pub(crate) fn list(&self) -> io::Result<Vec<(OsString, Entry)>> {
+    pub(crate) fn list(&self, stopped: &dyn Fn() -> bool) -> io::Result<Vec<(OsString, Entry)>> {
         let mut found = Vec::new();
         for item in Dir::read_from(&self.0)? {
+            if stopped() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let item = item?;
             let name = item.file_name();
             if [&b"."[..], b".."].contains(&name.to_bytes()) {

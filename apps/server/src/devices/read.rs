@@ -13,7 +13,9 @@ use ritornel_device::{
     ObjectPath, Probe, Signature, Storage, Token,
 };
 use ritornel_engine::sync::{MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget, reads_needed};
-use ritornel_engine::{DeviceLogRead, Error, Id, LibraryStore, SystemTimekeeper, Timekeeper};
+use ritornel_engine::{
+    DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore, SystemTimekeeper, Timekeeper,
+};
 use tracing::{info, warn};
 
 use super::{Device, Here, Open, log_failed, plan, run};
@@ -151,7 +153,7 @@ fn starts_itself(planned: &plan::Planned, trigger: Trigger) -> bool {
 /// Reads a device that is claimed, and plans the next sync of it. What goes
 /// wrong is said of the device.
 pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planned> {
-    match read(core, device, &|| core.synced().stopping()) {
+    match read(core, device, None, &|| core.synced().stopping()) {
         Ok((read, _)) => {
             let mut changed = vec![SyncDeviceChange::State];
             if read.plays_read > 0 {
@@ -200,6 +202,7 @@ pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planne
 pub(crate) fn read(
     core: &Core,
     device: &Device,
+    run: Option<Id>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<(ReadNow, Open), ReadFailed> {
     let here = device
@@ -215,7 +218,7 @@ pub(crate) fn read(
         session: here.driver.open(&here.volume)?,
         id: core.new_token()?,
     };
-    let read = read_session(core, device, &here, &target, &mut open, stopped)?;
+    let read = read_session(core, device, &here, &target, &mut open, run, stopped)?;
     Ok((read, open))
 }
 
@@ -225,6 +228,7 @@ fn read_session(
     here: &Here,
     target: &SyncTarget,
     open: &mut Open,
+    run: Option<Id>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<ReadNow, ReadFailed> {
     let (session, id) = (&mut open.session, open.id);
@@ -285,6 +289,46 @@ fn read_session(
             "what the last run left is settled"
         );
     }
+    let (baselines, doubted) = core
+        .with_library(|_, library| library.sync_recorded(target.id))
+        .ok_or(ReadFailed::Closed)??;
+    let baselines = if state.needs_adopting() {
+        Vec::new()
+    } else {
+        baselines
+    };
+    let (ask, sign) = reads_needed(&baselines, &objects, &doubted);
+    if stopped() {
+        return Err(ReadFailed::Stopped);
+    }
+    let found = session.stat(&ask)?;
+    if stopped() {
+        return Err(ReadFailed::Stopped);
+    }
+    let asked: BTreeMap<String, Option<Object>> =
+        ask.iter().filter_map(path_of).zip(found).collect();
+    let mut signed = BTreeMap::new();
+    for key in &sign {
+        if stopped() {
+            return Err(ReadFailed::Stopped);
+        }
+        if let Some(path) = path_of(key) {
+            let signature = match signature(session.as_mut(), key) {
+                Ok(found) => found,
+                Err(error @ (DeviceError::Unsupported | DeviceError::Io(_))) => {
+                    warn!(device = %target.id, %path, %error, "could not read a device file's signature");
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
+            signed.insert(path, signature);
+        }
+    }
+    let seen = Seen {
+        objects,
+        asked,
+        signed,
+    };
     // Read logs whenever play reading is on, or when adoption (`set_up` /
     // `begin_again`) must baseline raw log bytes regardless of `read_plays`.
     let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
@@ -300,8 +344,8 @@ fn read_session(
     // is kept before anything on the device is planned for or changed. When the
     // marker does not verify this storage (`needs_adopting`), hold the raw logs
     // for `begin_again` to baseline instead of ingesting against the old epoch.
-    let plays_read = if keeps && !state.needs_adopting() {
-        core.with_library(|_, library| {
+    let plays_read = if keeps && !state.needs_adopting() && !logs.is_empty() {
+        core.with_library(|_, library| -> Result<u64, Error> {
             // It may have been told to keep none since.
             let wanted = library.sync_target(target.id)?.is_some_and(|target| {
                 target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
@@ -309,7 +353,17 @@ fn read_session(
             if !wanted {
                 return Ok(0);
             }
-            ingest(core, library, target.id, here, &probe, &logs)
+            let evidence = DeviceLogInventory {
+                changed_objects: seen.changed_objects(&baselines),
+                run,
+            };
+            let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
+            let mut lines = 0;
+            for (name, bytes) in &logs {
+                let read = log_read(core, target.id, &probe, zone.as_deref(), name, bytes);
+                lines += ingest(library, &read, here, &evidence)?;
+            }
+            Ok(lines)
         })
         .ok_or(ReadFailed::Closed)??
     } else {
@@ -318,35 +372,11 @@ fn read_session(
     if device.state().here.is_none() {
         return Err(ReadFailed::Device(DeviceError::Detached));
     }
-    let (baselines, doubted) = core
-        .with_library(|_, library| library.sync_recorded(target.id))
-        .ok_or(ReadFailed::Closed)??;
-    let baselines = if state.needs_adopting() {
-        Vec::new()
-    } else {
-        baselines
-    };
-    let (ask, sign) = reads_needed(&baselines, &objects, &doubted);
-    let asked: BTreeMap<String, Option<Object>> = ask
-        .iter()
-        .filter_map(path_of)
-        .zip(session.stat(&ask)?)
-        .collect();
-    let mut signed = BTreeMap::new();
-    for key in &sign {
-        if let (Some(path), Some(found)) = (path_of(key), signature(session.as_mut(), key)?) {
-            signed.insert(path, found);
-        }
-    }
     Ok(ReadNow {
         session: id,
         inventory,
         inventory_at_ms,
-        seen: Seen {
-            objects,
-            asked,
-            signed,
-        },
+        seen,
         storage,
         probe,
         marker,
@@ -441,7 +471,10 @@ fn take_inventory(
         if stopped() {
             return Err(ReadFailed::Stopped);
         }
-        let page = session.inventory(&scope, cursor)?;
+        let page = match session.inventory(&scope, cursor, stopped) {
+            Err(DeviceError::Cancelled) => return Err(ReadFailed::Stopped),
+            page => page?,
+        };
         objects.extend(page.objects);
         cursor = page.next;
         if cursor.is_none() {
@@ -524,34 +557,26 @@ pub(super) fn baseline(
 }
 
 /// Keeps what is new of a device's logs, and says how many plays that is.
-pub(super) fn ingest(
-    core: &Core,
+fn ingest(
     library: &LibraryStore,
-    target: Id,
+    read: &DeviceLogRead<'_>,
     here: &Here,
-    probe: &StoredProbe,
-    logs: &[NamedLog],
+    evidence: &DeviceLogInventory,
 ) -> Result<u64, Error> {
-    let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
-    let mut lines = 0;
-    for (name, bytes) in logs {
-        let read = log_read(core, target, probe, zone.as_deref(), name, bytes);
-        let done = library.ingest_device_log(&read, here.driver.as_ref())?;
-        if done.lines > 0 {
-            info!(
-                device = %target,
-                log = %name,
-                lines = done.lines,
-                matched = done.matched,
-                "plays are read from a device"
-            );
-        }
-        if done.possible_repeats > 0 {
-            warn!(device = %target, repeats = done.possible_repeats, "lines of a log may be copies");
-        }
-        lines += done.lines;
+    let done = library.ingest_device_log(read, here.driver.as_ref(), evidence)?;
+    if done.lines > 0 {
+        info!(
+            device = %read.target,
+            log = %read.log,
+            lines = done.lines,
+            matched = done.matched,
+            "plays are read from a device"
+        );
     }
-    Ok(lines)
+    if done.possible_repeats > 0 {
+        warn!(device = %read.target, repeats = done.possible_repeats, "lines of a log may be copies");
+    }
+    Ok(done.lines)
 }
 
 fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredProbe {
@@ -613,7 +638,12 @@ mod tests {
         fn probe(&mut self) -> Result<Probe> {
             Err(DeviceError::Unsupported)
         }
-        fn inventory(&mut self, _: &InventoryScope, _: Option<u64>) -> Result<InventoryPage> {
+        fn inventory(
+            &mut self,
+            _: &InventoryScope,
+            _: Option<u64>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<InventoryPage> {
             Err(DeviceError::Unsupported)
         }
         fn stat(&mut self, _: &[ObjectKey]) -> Result<Vec<Option<Object>>> {

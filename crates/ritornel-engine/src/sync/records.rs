@@ -295,8 +295,6 @@ pub struct FrozenRun {
     pub library_revision: i64,
     /// What the device said of itself.
     pub probe: StoredProbe,
-    /// How many plays its read brought in.
-    pub plays_read: u64,
     /// Its actions, in order.
     pub actions: Vec<FrozenAction>,
 }
@@ -1033,10 +1031,7 @@ impl LibraryStore {
 
     /// Keeps what a read of a device found.
     ///
-    /// Preserves the first probe's reported `log_clock` in `probe_json` so
-    /// later probes never overwrite the initial seed, while leaving
-    /// `sync_target.log_clock` untouched so re-adopting a forgotten device can
-    /// still inherit the forgotten endpoint's clock over a probe seed.
+    /// The first reported `log_clock` seeds this target's endpoint when it is set up.
     pub fn record_sync_read(&self, target: Id, read: ReadRecord) -> Result<(), Error> {
         self.write(request(), move |write| {
             let prev_log_clock: Option<SyncDeviceLogClock> = write
@@ -1322,8 +1317,8 @@ impl LibraryStore {
             connection.execute(
                 "UPDATE sync_run
                  SET session_pid = ?2, epoch_id = ?3, inventory_pid = ?4, inventory_at_ms = ?5,
-                     library_revision = ?6, probe_json = ?7, plays_read = ?8, actions_total = ?9,
-                     bytes_total = ?10, last_step = 'plan', rev = ?11
+                     library_revision = ?6, probe_json = ?7, actions_total = ?8,
+                     bytes_total = ?9, last_step = 'plan', rev = ?10
                  WHERE id = ?1",
                 params![
                     row,
@@ -1333,7 +1328,6 @@ impl LibraryStore {
                     frozen.inventory_at_ms,
                     frozen.library_revision,
                     serde_json::to_string(&frozen.probe)?,
-                    sql_bytes(frozen.plays_read),
                     sql_bytes(total as u64),
                     sql_bytes(bytes),
                     write.rev(),

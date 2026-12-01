@@ -797,7 +797,7 @@ impl Tending {
         }
     }
 
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         let devices = self.core.synced();
         devices.stopping.store(true, Ordering::SeqCst);
         devices.lines.stop();

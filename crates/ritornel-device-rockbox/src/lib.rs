@@ -324,6 +324,7 @@ mod tests {
                     music_root: ObjectPath::new("Music"),
                 },
                 None,
+                &|| false,
             )
             .unwrap();
         assert_eq!(page.objects.len(), 1);
