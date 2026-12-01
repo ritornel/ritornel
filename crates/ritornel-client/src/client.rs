@@ -1,8 +1,13 @@
 //! A connection to one server: typed calls, and the events it sends.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::task::Poll;
+use std::time::Duration;
 
 use crate::Stream;
 use ritornel_contract::methods::{
@@ -20,10 +25,15 @@ use ritornel_contract::{
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
+use tokio::task::coop;
 
 use crate::error::transport;
 use crate::transport::{Lost, Transport};
 use crate::{Credential, Error};
+
+/// How long a connection that ends is given to say so, or to hand over what
+/// had already come.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// A full handler queue refuses just that call. The reader must still be able
 /// to deliver responses and events while the handler waits on another RPC.
@@ -502,9 +512,19 @@ async fn run(
         }
         Err::<(), Lost>(Lost::Transport("the connection closed".into()))
     };
+    let mut read = pin!(read);
     let lost = tokio::select! {
-        result = write => result.err(),
-        result = read => result.err(),
+        result = write => match result {
+            // A call that cannot be sent takes nothing from what the server
+            // sent before the connection was lost: whatever has come is read.
+            Err(lost) => tokio::time::timeout(CLOSE_WAIT, read_out(read.as_mut()))
+                .await
+                .ok()
+                .flatten()
+                .or(Some(lost)),
+            Ok(()) => None,
+        },
+        result = &mut read => result.err(),
         _ = dropped => None,
     };
     calls.close();
@@ -513,7 +533,26 @@ async fn run(
             let _ = answer.send(Err(lost.clone().into()));
         }
     } else {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer.close()).await;
+        let _ = tokio::time::timeout(CLOSE_WAIT, writer.close()).await;
+    }
+}
+
+/// Goes on with `read` until nothing more has come, and says how it ended if
+/// it did. A task is made to give way after so much in one turn: one that was,
+/// with more there to read, goes on in its next.
+async fn read_out(mut read: Pin<&mut impl Future<Output = Result<(), Lost>>>) -> Option<Lost> {
+    loop {
+        let turn = poll_fn(|cx| {
+            Poll::Ready(match read.as_mut().poll(cx) {
+                Poll::Ready(result) => ControlFlow::Break(result.err()),
+                Poll::Pending if coop::has_budget_remaining() => ControlFlow::Break(None),
+                Poll::Pending => ControlFlow::Continue(()),
+            })
+        });
+        if let ControlFlow::Break(ended) = turn.await {
+            return ended;
+        }
+        tokio::task::yield_now().await;
     }
 }
 
