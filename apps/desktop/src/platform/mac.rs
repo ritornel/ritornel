@@ -170,6 +170,9 @@ pub(crate) const THIS_COMPUTER: &str = "This Mac";
 /// Makes the window's content `height` points tall, keeping its top where
 /// it is, and shows it if it is hidden (`mac_window.rs`).
 pub(crate) fn fit_window(window: &mut gpui::Window, height: f32, quietly: bool) {
+    if let Some(view) = view(window) {
+        super::mac_window::pin_top(&view);
+    }
     if let Some(ns) = ns_window(window) {
         super::mac_window::fit(ns, f64::from(height), quietly);
     }

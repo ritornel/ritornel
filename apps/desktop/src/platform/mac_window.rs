@@ -19,7 +19,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSModalResponseOK, NSOpenPanel, NSWindow,
+    NSModalResponseOK, NSOpenPanel, NSView, NSViewLayerContentsPlacement, NSWindow,
 };
 use objc2_foundation::{NSLocale, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
@@ -65,6 +65,14 @@ pub(super) fn fit(window: Retained<NSWindow>, height: f64, quietly: bool) {
             }
         }
     });
+}
+
+/// Keeps what the view has drawn at its top and its own size while the window
+/// changes height. A frame drawn for the last height can be shown at the
+/// next, and by default Core Animation stretches it to fit, which shakes the
+/// text a point or two until the next is drawn.
+pub(super) fn pin_top(view: &NSView) {
+    view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
 }
 
 fn resize(window: &NSWindow, height: f64) {

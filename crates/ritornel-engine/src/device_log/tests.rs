@@ -1621,3 +1621,244 @@ fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off()
     );
     at.stands();
 }
+
+const ROCKBOX: &str = "playback.log";
+const PODBOX: &str = "library/user/playback.log";
+const PODBOX_1: &str = "library/user/playback_0001.log";
+
+impl Rig {
+    /// Reads these logs of the player now, at one attach: what is kept of all
+    /// of them, as lines, copies and possible repeats.
+    fn attach(&self, logs: &[(&str, &str)]) -> (u64, u64, u64) {
+        let reads: Vec<DeviceLogRead<'_>> = logs
+            .iter()
+            .map(|(name, log)| DeviceLogRead {
+                target: self.target,
+                log: name,
+                bytes: log.as_bytes(),
+                host: self.server,
+                clock: None,
+                host_zone: Some("Etc/UTC"),
+            })
+            .collect();
+        let done = self
+            .library
+            .ingest_device_logs(
+                &reads,
+                &RockboxDriver::default(),
+                &DeviceLogInventory::default(),
+            )
+            .unwrap();
+        assert_eq!(done.len(), logs.len());
+        let sum = |of: fn(&DeviceLogIngested) -> u64| done.iter().map(of).sum();
+        (
+            sum(|done| done.lines),
+            sum(|done| done.copies),
+            sum(|done| done.possible_repeats),
+        )
+    }
+
+    fn counted(&self) -> usize {
+        self.plays()
+            .iter()
+            .filter(|play| play.split(' ').nth(1) == Some("1"))
+            .count()
+    }
+}
+
+#[test]
+fn a_players_plays_are_kept_once_across_a_change_of_firmware_both_ways() {
+    // The second with an RTC that is not set, so that no time tells a copy
+    // from a second play.
+    let first = line(T0 - HOUR, 240_000, KITES);
+    let unset = line(946_685_416_000, 240_000, LANTERN);
+    let opening = format!("# Started\n{first}{unset}");
+    let at_hour = |n: i64, path: &str| line(T0 + n * HOUR, 240_000, path);
+
+    // Rockbox, then PodBox, which moves the log and adds to it.
+    let at = rig();
+    assert_eq!(at.attach(&[(ROCKBOX, &opening)]), (2, 0, 0));
+    at.clock.set(T0 + 2 * HOUR);
+    let moved = format!("{opening}{}", at_hour(1, KITES));
+    for (n, kept) in [(2, 1), (2, 0), (3, 0)] {
+        at.clock.set(T0 + n * HOUR);
+        assert_eq!(at.attach(&[(PODBOX, &moved)]), (kept, 0, 0));
+    }
+    assert_eq!(at.counted(), 3);
+    // Then Rockbox again, which starts a log of its own beside it.
+    let own = format!("# Started again\n{}", at_hour(4, LANTERN));
+    at.clock.set(T0 + 5 * HOUR);
+    assert_eq!(at.attach(&[(ROCKBOX, &own), (PODBOX, &moved)]), (1, 0, 0));
+    assert_eq!(at.attach(&[(ROCKBOX, &own), (PODBOX, &moved)]), (0, 0, 0));
+    // And PodBox again, which keeps both and adds to its own.
+    let more = format!("{moved}{}", at_hour(6, KITES));
+    at.clock.set(T0 + 7 * HOUR);
+    for kept in [1, 0, 0] {
+        assert_eq!(at.attach(&[(ROCKBOX, &own), (PODBOX, &more)]), (kept, 0, 0));
+    }
+    // And Rockbox, which adds to its.
+    let own = format!("{own}{}", at_hour(8, LANTERN));
+    at.clock.set(T0 + 9 * HOUR);
+    for kept in [1, 0, 0] {
+        assert_eq!(at.attach(&[(ROCKBOX, &own), (PODBOX, &more)]), (kept, 0, 0));
+    }
+    assert_eq!(at.counted(), 6);
+    assert_eq!(at.plan(), 5, "the one with no time is not sent");
+    at.stands();
+}
+
+#[test]
+fn a_log_closed_as_it_grew_is_kept_once_with_what_it_held_unread() {
+    let at = rig();
+    let unset = line(946_685_416_000, 240_000, LANTERN);
+    let live = format!("# Started\n{unset}{}", line(T0 - HOUR, 240_000, KITES));
+    assert_eq!(at.attach(&[(PODBOX, &live)]), (2, 0, 0));
+    // It grew, was closed under a number, and another was begun.
+    let closed = format!("{live}{}", line(T0 + HOUR, 240_000, KITES));
+    let begun = format!("# Started\n{}", line(T0 + 2 * HOUR, 240_000, LANTERN));
+    at.clock.set(T0 + 3 * HOUR);
+    for kept in [2, 0, 0] {
+        assert_eq!(
+            at.attach(&[(PODBOX_1, &closed), (PODBOX, &begun)]),
+            (kept, 0, 0)
+        );
+    }
+    let begun = format!("{begun}{}", line(T0 + 4 * HOUR, 240_000, KITES));
+    at.clock.set(T0 + 5 * HOUR);
+    for kept in [1, 0] {
+        assert_eq!(
+            at.attach(&[(PODBOX_1, &closed), (PODBOX, &begun)]),
+            (kept, 0, 0)
+        );
+    }
+    assert_eq!(at.counted(), 5);
+    at.stands();
+}
+
+#[test]
+fn a_line_two_logs_hold_is_one_play() {
+    let at = rig();
+    let shared = line(T0 - HOUR, 240_000, KITES);
+    let rockbox = format!("# one\n{shared}");
+    let podbox = format!("# two\n{shared}{}", line(T0 - HOUR / 2, 240_000, LANTERN));
+    assert_eq!(
+        at.attach(&[(ROCKBOX, &rockbox), (PODBOX, &podbox)]),
+        (2, 1, 0)
+    );
+    assert_eq!(
+        at.attach(&[(ROCKBOX, &rockbox), (PODBOX, &podbox)]),
+        (0, 0, 0)
+    );
+    assert_eq!(at.counted(), 2);
+    at.stands();
+}
+
+#[test]
+fn what_a_log_first_seen_later_holds_counts_only_where_its_time_says_it_is_new() {
+    let at = rig();
+    assert_eq!(
+        at.attach(&[(ROCKBOX, &line(T0 - HOUR, 240_000, KITES))]),
+        (1, 0, 0)
+    );
+    // A log this build did not read before: plays from before the player's
+    // files were written, one with no time, and one since.
+    let podbox = format!(
+        "{}{}{}",
+        line(T0 - 30 * DAY, 240_000, KITES),
+        line(946_685_416_000, 240_000, LANTERN),
+        line(T0 - HOUR / 2, 240_000, LANTERN),
+    );
+    let rockbox = line(T0 - HOUR, 240_000, KITES);
+    at.clock.set(T0 + HOUR);
+    for kept in [(3, 0, 2), (0, 0, 0)] {
+        assert_eq!(at.attach(&[(ROCKBOX, &rockbox), (PODBOX, &podbox)]), kept);
+    }
+    assert_eq!(at.counted(), 2);
+    assert_eq!(at.plan(), 2);
+    at.stands();
+}
+
+#[test]
+fn every_log_of_a_read_is_new_since_the_read_before_it() {
+    let at = rig();
+    let opening = line(T0 - HOUR, 240_000, KITES);
+    let own = line(T0 - 2 * HOUR, 240_000, KITES);
+    at.attach(&[(ROCKBOX, &opening), (PODBOX, &own)]);
+    // A file that was played, with a clock that says nothing, and is gone:
+    // its lines are of it in whichever log they are.
+    at.clock.set(T0 + HOUR);
+    at.end_file(LANTERN, T0 + HOUR);
+    at.clock.set(T0 + 2 * HOUR);
+    let unset = |s: i64| line(946_685_416_000 + s * 1_000, 240_000, LANTERN);
+    let opening = format!("{opening}{}", unset(1));
+    let own = format!("{own}{}", unset(2));
+    assert_eq!(at.attach(&[(ROCKBOX, &opening), (PODBOX, &own)]), (2, 0, 0));
+    assert_eq!(
+        at.rows("SELECT count(*) FROM observation_device_log WHERE sync_object_id IS NOT NULL"),
+        ["4"]
+    );
+    at.stands();
+}
+
+#[test]
+fn a_log_found_with_nothing_in_it_holds_what_is_new_next() {
+    let unset = |s: i64, path: &str| line(946_685_416_000 + s * 1_000, 240_000, path);
+    let full = line(T0 - HOUR, 240_000, KITES);
+    for empty in ["", "94668"] {
+        // Whichever of the two it is, and so whichever is read first.
+        for names in [[ROCKBOX, PODBOX], [PODBOX, ROCKBOX]] {
+            for full_first in [true, false] {
+                let logs = |with: &str| {
+                    let (mut one, mut two) = (full.clone(), with.to_owned());
+                    if !full_first {
+                        std::mem::swap(&mut one, &mut two);
+                    }
+                    [(names[0], one), (names[1], two)]
+                };
+                let at = rig();
+                let attach = |with: &str| {
+                    let logs = logs(with);
+                    at.attach(&[(logs[0].0, &logs[0].1), (logs[1].0, &logs[1].1)])
+                };
+                assert_eq!(attach(empty), (1, 0, 0));
+                assert_eq!(attach(empty), (0, 0, 0));
+                assert_eq!(
+                    at.rows("SELECT count(*) FROM device_log_read"),
+                    ["2"],
+                    "it is recorded once"
+                );
+                // A play with a clock that is not set, added since.
+                at.clock.set(T0 + HOUR);
+                let added = format!("{empty}# Started\n{}", unset(1, LANTERN));
+                assert_eq!(attach(&added), (1, 0, 0));
+                assert_eq!(attach(&added), (0, 0, 0));
+                assert_eq!(at.counted(), 2);
+                at.stands();
+            }
+        }
+    }
+    // With nothing in any of them there is nothing to tell them by.
+    let at = rig();
+    assert_eq!(at.attach(&[(ROCKBOX, ""), (PODBOX, "")]), (0, 0, 0));
+    assert_eq!(at.rows("SELECT count(*) FROM device_log_read"), ["0"]);
+    at.clock.set(T0 + HOUR);
+    assert_eq!(
+        at.attach(&[(ROCKBOX, ""), (PODBOX, &unset(1, KITES))]),
+        (1, 0, 0)
+    );
+    assert_eq!(at.counted(), 1);
+}
+
+#[test]
+fn a_log_found_empty_to_which_anothers_lines_came_is_that_one() {
+    let at = rig();
+    let held = format!("# Started\n{}", line(946_685_416_000, 240_000, KITES));
+    assert_eq!(at.attach(&[(ROCKBOX, &held), (PODBOX, "")]), (1, 0, 0));
+    let moved = format!("{held}{}", line(T0 + HOUR, 240_000, LANTERN));
+    at.clock.set(T0 + 2 * HOUR);
+    for kept in [1, 0] {
+        assert_eq!(at.attach(&[(PODBOX, &moved)]), (kept, 0, 0));
+    }
+    assert_eq!(at.counted(), 2);
+    at.stands();
+}

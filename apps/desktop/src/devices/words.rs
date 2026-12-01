@@ -12,8 +12,8 @@ use ritornel_contract::{
     SyncDeviceLossyTarget, SyncDeviceMode, SyncDeviceNotSent, SyncDeviceOnConnect,
     SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePendingChange, SyncDeviceProbeNote,
     SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRuleSpec, SyncDeviceRun,
-    SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStepName,
-    SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
+    SyncDeviceRunErrorCode, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceSpeed,
+    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use crate::marks::Mark;
@@ -511,7 +511,7 @@ pub(crate) fn error(code: SyncDeviceActionErrorCode) -> &'static str {
 pub(crate) fn note(note: SyncDeviceProbeNote) -> &'static str {
     match note {
         SyncDeviceProbeNote::DatabaseManual => {
-            "New music won’t show in Rockbox’s database until it’s updated. On the player, open Settings, General Settings, Database, and update it, or turn on Auto Update there to have it done by itself. Auto Update needs Directory Cache turned on too."
+            "Rockbox’s database doesn’t show new music until it’s updated: Settings → General Settings → Database → Update Now. Auto Update there does it by itself, with Directory Cache on."
         }
         SyncDeviceProbeNote::SidecarsPresent => {
             "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those Ritornel didn’t cause are left alone."
@@ -599,6 +599,20 @@ pub(crate) fn last_run(detail: &SyncDeviceDetail, clock: &Clock) -> String {
         Some(done) => format!("{how} {at} · {done}"),
         None => format!("{how} {at}"),
     }
+}
+
+/// What is left to do on the player after a sync: its database is updated by
+/// hand, and a run `wrote` something since it was connected.
+pub(crate) fn after_sync(detail: &SyncDeviceDetail, wrote: bool) -> Option<&'static str> {
+    let manual = detail
+        .probe
+        .as_ref()
+        .is_some_and(|probe| probe.notes.contains(&SyncDeviceProbeNote::DatabaseManual));
+    let running = detail
+        .run
+        .as_ref()
+        .is_some_and(|run| run.state != SyncDeviceRunState::Ended);
+    (manual && wrote && !running).then_some("On the player: Database → Update Now")
 }
 
 /// Whether the last run did not start because the plan had changed before the
@@ -1105,20 +1119,12 @@ pub(crate) fn refused(word: &str) -> Option<&'static str> {
         "not_read" => "It hasn’t been read yet. Try again in a moment.",
         "ignored" => "It’s ignored.",
         "folder_taken" => "Another device already uses that folder.",
-        "eject_failed" => "It couldn’t be ejected, and isn’t safe to unplug.",
-        "disk_unknown" => {
-            "It wasn’t ejected. What else is on its disk can’t be told, and would go with it."
-        }
-        "attached_again" => {
-            "It wasn’t ejected. It may have been connected again since. Press Eject again."
-        }
         "log_too_long" => {
             "Its play log is too long to read. Move it off the device, or turn off Import plays."
         }
         "signature" => "The file changed since it was shown.",
         "rules_stale" => "Its rules were changed elsewhere. They’ve been refreshed.",
         "actions_expired" => "That run’s details are no longer kept.",
-        "not_removable" => "This device can’t be ejected.",
         "replay_gain_unread" => "The library’s volume levels are still being read.",
         "hub_unreachable" => "The hub doesn’t answer.",
         "no_devices" => "This server syncs no devices.",
@@ -1135,14 +1141,20 @@ pub(crate) fn refusal(error: &Error) -> String {
     }
 }
 
-/// Why a device was not ejected. It goes with everything on its disk, so
-/// what is busy may be another.
-pub(crate) fn eject_refusal(error: &Error) -> String {
-    if refused_for(error) == Some("busy") {
-        return "It wasn’t ejected. It’s busy, or another device on its disk is. Try again in a moment."
-            .to_owned();
-    }
-    refusal(error)
+/// Why the device named was not ejected. It goes with everything on its
+/// disk, so what is busy may be another.
+pub(crate) fn eject_refusal(name: &str, error: &Error) -> String {
+    let why = match refused_for(error) {
+        Some("eject_failed") => {
+            return format!("{name} couldn’t be ejected, and isn’t safe to unplug.");
+        }
+        Some("not_removable") => return format!("{name} can’t be ejected."),
+        Some("busy") => "It’s busy, or another device on its disk is. Try again in a moment.",
+        Some("disk_unknown") => "What else is on its disk can’t be told, and would go with it.",
+        Some("attached_again") => "It may have been connected again since. Press Eject again.",
+        _ => return format!("{name} wasn’t ejected. {}", refusal(error)),
+    };
+    format!("{name} wasn’t ejected. {why}")
 }
 
 /// The server's words as a sentence.

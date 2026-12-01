@@ -48,10 +48,11 @@ pub trait Family: Send {
     /// What the device says it is.
     fn probe(&self, files: &Files) -> Result<Probe>;
 
-    /// The logs it keeps of what it played: each log's name and its path
-    /// under the storage root.
-    fn logs(&self) -> &'static [(&'static str, &'static str)] {
-        &[]
+    /// The logs it may keep of what it played: each log's name and its path
+    /// under the storage root. One that is not there is passed over, and one
+    /// that is no file is an error.
+    fn logs(&self, _files: &Files) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
     }
 }
 
@@ -146,6 +147,26 @@ impl Files {
             Err(DeviceError::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The names of all that is in a folder, in no order. None where there is
+    /// no such folder.
+    pub fn names(&self, folder: &str) -> Result<Vec<String>> {
+        let folders: Vec<&str> = folder.split('/').collect();
+        let folder = match self.folder(&folders) {
+            Ok(folder) => folder,
+            Err(DeviceError::NotFound) => return Ok(Vec::new()),
+            // A file or a link is where it, or one above it, would be.
+            Err(DeviceError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(folder
+            .list(&|| false)?
+            .into_iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect())
     }
 
     /// What is at `path`. `None` where nothing is, or a folder.
@@ -785,12 +806,17 @@ impl<F: Family> DeviceSession for MountedSession<F> {
 
     fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
         let mut logs = Vec::new();
-        for (name, path) in self.family.logs() {
-            if let Some(found) = self.files.object(&named(path)?)? {
-                logs.push(PlayLog {
-                    name: (*name).to_owned(),
-                    bytes: found.bytes,
-                });
+        for (name, path) in self.family.logs(&self.files)? {
+            let path = named(&path)?;
+            // What is there and is no file that can be read is an error, and
+            // not no log.
+            match self.files.reached(&path, self.files.open(&path)) {
+                Ok(file) => logs.push(PlayLog {
+                    name,
+                    bytes: file.metadata()?.len(),
+                }),
+                Err(DeviceError::NotFound) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(logs)
@@ -799,11 +825,11 @@ impl<F: Family> DeviceSession for MountedSession<F> {
     fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let (_, path) = self
             .family
-            .logs()
-            .iter()
-            .find(|(log, _)| *log == name)
+            .logs(&self.files)?
+            .into_iter()
+            .find(|(log, _)| log == name)
             .ok_or(DeviceError::NotFound)?;
-        self.files.read(&named(path)?, offset, len)
+        self.files.read(&named(&path)?, offset, len)
     }
 
     fn storage(&mut self) -> Result<Storage> {

@@ -34,7 +34,8 @@ use crate::{Error, Id, LibraryStore, WriteRequest};
 pub struct DeviceLogRead<'a> {
     /// The player.
     pub target: Id,
-    /// The log's name on it.
+    /// The log's name on it, as it has it now: what it holds says whether it
+    /// is one held under another.
     pub log: &'a str,
     /// The log, from its start to its end as it was read.
     pub bytes: &'a [u8],
@@ -210,16 +211,32 @@ fn generation_bytes(
     Ok(bytes)
 }
 
-/// The exact texts of every line of a log's generations before `generation`.
-fn texts_before(
+/// Every generation of every log held of an endpoint, in the order of their
+/// first reads.
+fn generations(connection: &Connection, endpoint: i64) -> Result<Vec<(String, i64)>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT log_name, generation FROM device_log_read WHERE endpoint_id = ?1
+         GROUP BY log_name, generation ORDER BY min(id)",
+    )?;
+    let rows = statement.query_map([endpoint], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The exact texts of every line held of the player but those of `generation`
+/// of `log`: of that log's other generations, and of the player's other logs,
+/// as of one that was copied or kept beside another.
+fn texts_besides(
     connection: &Connection,
     endpoint: i64,
     log: &str,
     generation: i64,
 ) -> Result<HashSet<String>, Error> {
     let mut texts = HashSet::new();
-    for earlier in 1..generation {
-        let bytes = generation_bytes(connection, endpoint, log, earlier)?;
+    for (other, of) in generations(connection, endpoint)? {
+        if (other.as_str(), of) == (log, generation) {
+            continue;
+        }
+        let bytes = generation_bytes(connection, endpoint, &other, of)?;
         texts.extend(bytes.split(|byte| *byte == b'\n').map(|line| {
             let text = String::from_utf8_lossy(line);
             text.strip_suffix('\r').unwrap_or(&text).to_owned()
@@ -273,8 +290,11 @@ struct NewLine<'a> {
     /// Its place among the log's lines.
     order: u64,
     resolved: Resolved,
-    /// Whether an earlier generation held the same text.
+    /// Whether another generation, or another log, held the same text.
     held_before: bool,
+    /// Whether it is of a log first seen after the player's others were read,
+    /// and its time does not say that it is no older than that.
+    uncertain: bool,
 }
 
 /// The one lifetime there is, and none of several.
@@ -306,8 +326,11 @@ struct Reading<'a> {
     listener: i64,
     log_clock: derive::LogClock,
     read_at_ms: i64,
-    /// When this log was read before.
+    /// When the player's logs were read before.
     previous_ms: Option<i64>,
+    /// Whether the player's other logs were read before and this never was,
+    /// so that what it holds may be older than that.
+    first_seen: bool,
     host_zone: Option<&'a str>,
     periods: &'a [ZonePeriod],
 }
@@ -442,26 +465,43 @@ impl Reading<'_> {
                 order: order as u64,
                 resolved,
                 held_before,
+                uncertain: self.first_seen && resolved.at_ms.is_none(),
             });
         }
         Ok((new, copies))
     }
 }
 
-/// When a log was last read at an endpoint.
-fn last_read(connection: &Connection, endpoint: i64) -> Result<Option<i64>, Error> {
-    Ok(connection.query_row(
-        "SELECT max(at) FROM (
-           SELECT last_read_at_ms AS at FROM sync_target WHERE endpoint_id = ?1
-           UNION ALL SELECT read_at_ms FROM device_log_read WHERE endpoint_id = ?1)",
-        [endpoint],
-        |row| row.get(0),
-    )?)
+/// What was held of a player before its logs were read now.
+struct Before {
+    /// When its logs were last read.
+    read_ms: Option<i64>,
+    /// The logs read of it.
+    logs: HashSet<String>,
 }
 
-/// What a log's raw bytes are beside what is held of it: the generation they
-/// are of, and where what is new begins.
+fn held_before(connection: &Connection, target: &Target) -> Result<Before, Error> {
+    let read_ms = connection.query_row(
+        "SELECT max(at) FROM (
+           SELECT last_read_at_ms AS at FROM sync_target WHERE id = ?1
+           UNION ALL SELECT read_at_ms FROM device_log_read WHERE endpoint_id = ?2)",
+        (target.row, target.endpoint),
+        |row| row.get(0),
+    )?;
+    let logs = match target.endpoint {
+        Some(endpoint) => generations(connection, endpoint)?
+            .into_iter()
+            .map(|(log, _)| log)
+            .collect(),
+        None => HashSet::new(),
+    };
+    Ok(Before { read_ms, logs })
+}
+
+/// What a log's raw bytes are beside what is held of the player: the log and
+/// the generation they are of, and where what is new begins.
 struct Continues {
+    log: String,
     newest: i64,
     generation: i64,
     from: usize,
@@ -470,6 +510,9 @@ struct Continues {
     starts_over: bool,
 }
 
+/// A log goes on from what is held under its name, and else from the most
+/// that is held under another: a player moves its log, or closes it under a
+/// number, and the bytes say which it was.
 fn continues(
     connection: &Connection,
     endpoint: i64,
@@ -477,8 +520,33 @@ fn continues(
     raw: &[u8],
 ) -> Result<Continues, Error> {
     let (newest, held) = held(connection, endpoint, log)?;
+    // One that has held nothing yet is as one not seen; one that was emptied
+    // is another generation.
+    if newest == 0 || (newest == 1 && held.is_empty()) || !raw.starts_with(&held) {
+        let mut moved: Option<Continues> = None;
+        for (other, generation) in generations(connection, endpoint)? {
+            if other == log {
+                continue;
+            }
+            let bytes = generation_bytes(connection, endpoint, &other, generation)?;
+            if raw.starts_with(&bytes) && bytes.len() > moved.as_ref().map_or(0, |moved| moved.from)
+            {
+                moved = Some(Continues {
+                    log: other,
+                    newest: generation,
+                    generation,
+                    from: bytes.len(),
+                    starts_over: false,
+                });
+            }
+        }
+        if let Some(moved) = moved {
+            return Ok(moved);
+        }
+    }
     Ok(if raw.starts_with(&held) {
         Continues {
+            log: log.to_owned(),
             newest,
             generation: newest.max(1),
             from: held.len(),
@@ -486,6 +554,7 @@ fn continues(
         }
     } else {
         Continues {
+            log: log.to_owned(),
             newest,
             generation: newest + 1,
             from: 0,
@@ -513,17 +582,26 @@ struct ToIngest {
 }
 
 impl ToIngest {
-    fn store(&self, write: &Write<'_>) -> Result<DeviceLogIngested, Error> {
+    fn store(
+        &self,
+        write: &Write<'_>,
+        before: &mut Option<Before>,
+    ) -> Result<DeviceLogIngested, Error> {
         let connection = write.connection();
         let mut target = target_of(connection, self.target)?;
         if !target.read {
             return Err(Error::Invalid("the device's plays are not read"));
         }
+        // Once for all the logs of a read, which are one moment's.
+        let before = match before {
+            Some(before) => before,
+            None => before.insert(held_before(connection, &target)?),
+        };
         let mut done = DeviceLogIngested::default();
         // A log with no whole line yet tells nothing of whose it is.
         if target.endpoint.is_some() || !self.whole.is_empty() {
             let endpoint = ensure_endpoint(write, &mut target)?;
-            self.store_lines(write, &target, endpoint, &mut done)?;
+            self.store_lines(write, &target, endpoint, before, &mut done)?;
             if let Some(run) = self.inventory.run
                 && done.lines > 0
             {
@@ -544,6 +622,62 @@ impl ToIngest {
         Ok(done)
     }
 
+    /// Records that this read found `generation` of `log`.
+    fn record_read(
+        &self,
+        write: &Write<'_>,
+        endpoint: i64,
+        log: &str,
+        generation: i64,
+    ) -> Result<i64, Error> {
+        let connection = write.connection();
+        let host: i64 = connection
+            .query_row(
+                "SELECT id FROM server WHERE public_id = ?1",
+                [self.host.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound("the server that read the log"))?;
+        connection.execute(
+            "INSERT INTO device_log_read
+               (endpoint_id, log_name, generation, file_hash, file_bytes,
+                read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
+                host_zone, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                endpoint,
+                log,
+                generation,
+                self.file_hash.as_bytes(),
+                sql_int(self.file_bytes),
+                self.read_at_ms,
+                host,
+                self.clock.map(|clock| clock.device_ms),
+                self.clock.map(|clock| clock.host_ms),
+                self.host_zone.as_deref().filter(|zone| !zone.is_empty()),
+                write.rev(),
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    /// Records a log that has no whole line yet and is there beside others of
+    /// the player, once those are stored: what it holds next is then new.
+    fn store_empty(&self, write: &Write<'_>) -> Result<(), Error> {
+        let connection = write.connection();
+        let target = target_of(connection, self.target)?;
+        let Some(endpoint) = target.endpoint.filter(|_| self.whole.is_empty()) else {
+            return Ok(());
+        };
+        if held(connection, endpoint, &self.log)?.0 == 0
+            && !generations(connection, endpoint)?.is_empty()
+        {
+            self.record_read(write, endpoint, &self.log, 1)?;
+        }
+        Ok(())
+    }
+
     /// Stores one ordinary raw-byte baseline `device_log_read` + segment with
     /// zero observations, regardless of `read_plays`, so pre-existing log
     /// bytes (including an unterminated trailing line) cannot leak into a new
@@ -556,6 +690,7 @@ impl ToIngest {
         }
         let endpoint = ensure_endpoint(write, &mut target)?;
         let Continues {
+            log,
             newest,
             generation,
             from,
@@ -563,36 +698,7 @@ impl ToIngest {
         } = continues(connection, endpoint, &self.log, &self.raw)?;
         let added = self.raw.get(from..).unwrap_or_default();
         if newest == 0 || starts_over || !added.is_empty() {
-            let host: i64 = connection
-                .query_row(
-                    "SELECT id FROM server WHERE public_id = ?1",
-                    [self.host.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound("the server that read the log"))?;
-            let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
-            connection.execute(
-                "INSERT INTO device_log_read
-                   (endpoint_id, log_name, generation, file_hash, file_bytes,
-                    read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
-                    host_zone, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                rusqlite::params![
-                    endpoint,
-                    self.log,
-                    generation,
-                    self.file_hash.as_bytes(),
-                    sql_int(self.file_bytes),
-                    self.read_at_ms,
-                    host,
-                    self.clock.map(|clock| clock.device_ms),
-                    self.clock.map(|clock| clock.host_ms),
-                    host_zone,
-                    write.rev(),
-                ],
-            )?;
-            let read = connection.last_insert_rowid();
+            let read = self.record_read(write, endpoint, &log, generation)?;
             if !added.is_empty() {
                 connection.execute(
                     "INSERT INTO device_log_segment
@@ -601,7 +707,7 @@ impl ToIngest {
                     rusqlite::params![
                         read,
                         endpoint,
-                        self.log,
+                        log,
                         generation,
                         sql_int(from as u64),
                         added,
@@ -624,10 +730,12 @@ impl ToIngest {
         write: &Write<'_>,
         target: &Target,
         endpoint: i64,
+        before: &Before,
         done: &mut DeviceLogIngested,
     ) -> Result<(), Error> {
         let connection = write.connection();
         let Continues {
+            log,
             generation,
             from,
             starts_over,
@@ -639,39 +747,10 @@ impl ToIngest {
         if added.is_empty() && !starts_over {
             return Ok(());
         }
-        let host: i64 = connection
-            .query_row(
-                "SELECT id FROM server WHERE public_id = ?1",
-                [self.host.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(Error::NotFound("the server that read the log"))?;
         let periods = crate::history_store::zone_periods(connection)?;
         let host_zone = self.host_zone.as_deref().filter(|zone| !zone.is_empty());
-        let previous_ms = last_read(connection, endpoint)?;
         let epoch_id = open_epoch_of(connection, target.row)?;
-        connection.execute(
-            "INSERT INTO device_log_read
-               (endpoint_id, log_name, generation, file_hash, file_bytes,
-                read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
-                host_zone, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            rusqlite::params![
-                endpoint,
-                self.log,
-                generation,
-                self.file_hash.as_bytes(),
-                sql_int(self.file_bytes),
-                self.read_at_ms,
-                host,
-                self.clock.map(|clock| clock.device_ms),
-                self.clock.map(|clock| clock.host_ms),
-                host_zone,
-                write.rev(),
-            ],
-        )?;
-        let read = connection.last_insert_rowid();
+        let read = self.record_read(write, endpoint, &log, generation)?;
         if added.is_empty() {
             return Ok(());
         }
@@ -682,7 +761,7 @@ impl ToIngest {
             rusqlite::params![
                 read,
                 endpoint,
-                self.log,
+                log,
                 generation,
                 sql_int(from as u64),
                 added,
@@ -697,31 +776,34 @@ impl ToIngest {
             listener: target.listener,
             log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
-            previous_ms,
+            previous_ms: before.read_ms,
+            first_seen: !before.logs.is_empty() && !before.logs.contains(&log),
             host_zone,
             periods: &periods,
         };
-        let before = texts_before(connection, endpoint, &self.log, generation)?;
-        let (new, copies) = reading.new_lines(&self.lines, from as u64, &before)?;
+        let besides = texts_besides(connection, endpoint, &log, generation)?;
+        let (new, copies) = reading.new_lines(&self.lines, from as u64, &besides)?;
         done.copies = copies;
         let mut observations = BTreeSet::new();
         for one in new {
+            let possible_repeat = one.held_before || one.uncertain;
             observations.insert(self.store_line(
                 write,
                 &Stored {
+                    log: &log,
                     endpoint,
                     read,
                     generation,
                     order: one.order,
                     listener: target.listener,
                     lifetime: one.resolved.lifetime,
-                    possible_repeat: one.held_before,
+                    possible_repeat,
                 },
                 one.line,
             )?);
             done.lines += 1;
             done.matched += u64::from(one.resolved.lifetime.is_some());
-            done.possible_repeats += u64::from(one.held_before);
+            done.possible_repeats += u64::from(possible_repeat);
         }
         crate::history_store::rederive(write, &observations, PlayRule::CURRENT)?;
         let batch: Vec<i64> = observations.into_iter().collect();
@@ -732,12 +814,12 @@ impl ToIngest {
     fn store_line(
         &self,
         write: &Write<'_>,
-        stored: &Stored,
+        stored: &Stored<'_>,
         line: &PlayLine,
     ) -> Result<i64, Error> {
         let connection = write.connection();
         let payload = serde_json::json!({
-            "log": self.log,
+            "log": stored.log,
             "generation": stored.generation,
             "offset": line.offset,
             "line": line.text,
@@ -759,7 +841,7 @@ impl ToIngest {
             )?
             .execute(rusqlite::params![
                 stored.endpoint,
-                source_key(&self.log, stored.generation, line.offset),
+                source_key(stored.log, stored.generation, line.offset),
                 stored.lifetime.map(|one| one.item),
                 stored.listener,
                 self.read_at_ms,
@@ -781,7 +863,7 @@ impl ToIngest {
             .execute(rusqlite::params![
                 observation,
                 stored.read,
-                self.log,
+                stored.log,
                 stored.generation,
                 sql_int(line.offset),
                 sql_int(stored.order),
@@ -797,8 +879,33 @@ impl ToIngest {
     }
 }
 
+fn to_ingest(
+    read: &DeviceLogRead<'_>,
+    driver: &dyn DeviceDriver,
+    inventory: &DeviceLogInventory,
+    read_at_ms: i64,
+) -> ToIngest {
+    let whole = whole_lines(read.bytes);
+    ToIngest {
+        inventory: inventory.clone(),
+        target: read.target,
+        log: read.log.to_owned(),
+        raw: read.bytes.to_vec(),
+        whole: whole.to_vec(),
+        file_hash: blake3::hash(read.bytes),
+        file_bytes: read.bytes.len() as u64,
+        lines: driver.play_lines(read.log, whole),
+        host: read.host,
+        clock: read.clock,
+        host_zone: read.host_zone.map(str::to_owned),
+        read_at_ms,
+    }
+}
+
 /// Where one line is kept.
-struct Stored {
+struct Stored<'a> {
+    /// The log it is of, which may have had another name than it has now.
+    log: &'a str,
     endpoint: i64,
     read: i64,
     generation: i64,
@@ -977,29 +1084,37 @@ impl LibraryStore {
         driver: &dyn DeviceDriver,
         inventory: &DeviceLogInventory,
     ) -> Result<DeviceLogIngested, Error> {
+        let done = self.ingest_device_logs(std::slice::from_ref(read), driver, inventory)?;
+        Ok(done.into_iter().next().unwrap_or_default())
+    }
+
+    /// As [`ingest_device_log`](Self::ingest_device_log), of every log of one
+    /// player, read at one attach: all of them in one transaction, each line
+    /// new since the read before this one. Returns what each brought in.
+    pub fn ingest_device_logs(
+        &self,
+        reads: &[DeviceLogRead<'_>],
+        driver: &dyn DeviceDriver,
+        inventory: &DeviceLogInventory,
+    ) -> Result<Vec<DeviceLogIngested>, Error> {
         // Refused before anything is worked out, and again in the write.
-        let target = read.target;
-        if !self
-            .read(move |connection| target_of(connection, target))?
-            .read
-        {
-            return Err(Error::Invalid("the device's plays are not read"));
+        for read in reads {
+            let target = read.target;
+            if !self
+                .read(move |connection| target_of(connection, target))?
+                .read
+            {
+                return Err(Error::Invalid("the device's plays are not read"));
+            }
         }
-        let whole = whole_lines(read.bytes);
-        let to_ingest = ToIngest {
-            inventory: inventory.clone(),
-            target: read.target,
-            log: read.log.to_owned(),
-            raw: read.bytes.to_vec(),
-            whole: whole.to_vec(),
-            file_hash: blake3::hash(read.bytes),
-            file_bytes: read.bytes.len() as u64,
-            lines: driver.play_lines(read.log, whole),
-            host: read.host,
-            clock: read.clock,
-            host_zone: read.host_zone.map(str::to_owned),
-            read_at_ms: self.clock_now_ms(),
-        };
+        if reads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_at_ms = self.clock_now_ms();
+        let to_ingest: Vec<ToIngest> = reads
+            .iter()
+            .map(|read| to_ingest(read, driver, inventory, read_at_ms))
+            .collect();
         let written = self.write(
             WriteRequest {
                 method: INGEST_METHOD,
@@ -1007,23 +1122,30 @@ impl LibraryStore {
                 client: None,
             },
             move |write| {
-                let done = to_ingest.store(write)?;
-                Ok(serde_json::to_string(&(
-                    done.lines,
-                    done.matched,
-                    done.possible_repeats,
-                    done.copies,
-                ))?)
+                let mut before = None;
+                let mut all = Vec::new();
+                for one in &to_ingest {
+                    let done = one.store(write, &mut before)?;
+                    all.push((done.lines, done.matched, done.possible_repeats, done.copies));
+                }
+                for one in &to_ingest {
+                    one.store_empty(write)?;
+                }
+                Ok(serde_json::to_string(&all)?)
             },
         )?;
-        let (lines, matched, possible_repeats, copies) =
-            serde_json::from_str(&written.result_json)?;
-        Ok(DeviceLogIngested {
-            lines,
-            matched,
-            possible_repeats,
-            copies,
-        })
+        let all: Vec<(u64, u64, u64, u64)> = serde_json::from_str(&written.result_json)?;
+        Ok(all
+            .into_iter()
+            .map(
+                |(lines, matched, possible_repeats, copies)| DeviceLogIngested {
+                    lines,
+                    matched,
+                    possible_repeats,
+                    copies,
+                },
+            )
+            .collect())
     }
 
     /// Archives the raw bytes of a log at epoch start (`set_up` /
