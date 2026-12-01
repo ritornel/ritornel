@@ -313,9 +313,12 @@ fn read_session(
             return Err(ReadFailed::Stopped);
         }
         if let Some(path) = path_of(key) {
-            let signature = match session.signature(key) {
-                Ok(found) => Some(found),
-                Err(DeviceError::NotFound | DeviceError::Unsupported | DeviceError::Io(_)) => None,
+            let signature = match signature(session.as_mut(), key) {
+                Ok(found) => found,
+                Err(error @ (DeviceError::Unsupported | DeviceError::Io(_))) => {
+                    warn!(device = %target.id, %path, %error, "could not read a device file's signature");
+                    None
+                }
                 Err(error) => return Err(error.into()),
             };
             signed.insert(path, signature);

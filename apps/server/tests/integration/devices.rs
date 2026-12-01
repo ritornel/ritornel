@@ -958,6 +958,49 @@ async fn a_changed_file_waits_for_a_choice_and_a_choice_reaches_that_file_alone(
     .await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_can_keep_a_symlink_that_replaced_a_managed_file() {
+    use ritornel_client::contract::SyncDeviceResolution;
+    use std::os::unix::fs::symlink;
+
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, folder) = rig.set_up("car").await;
+        let managed = folder.join(path_of(1, "Moss Arcade"));
+        let original = folder.join("original.mp3");
+        std::fs::rename(&managed, &original).unwrap();
+        symlink(&original, &managed).unwrap();
+
+        rig.read_again(device).await;
+        let plan = rig.ready(device).await.plan.unwrap();
+        let rows = rig.rows(device, Of::Plan(plan.plan_revision)).await;
+        let conflict = rows
+            .iter()
+            .find(|row| row.reason == SyncDeviceActionReason::ChangedOnDevice)
+            .unwrap();
+        rig.client
+            .call::<DevicesResolve>(&ResolveSyncDeviceParams {
+                idempotency_key: key(),
+                device_id: device,
+                plan_revision: plan.plan_revision,
+                choices: vec![SyncDeviceResolution {
+                    action_id: conflict.action_id,
+                    signature: conflict.conflict.as_ref().unwrap().signature.clone(),
+                    choice: SyncDeviceChoice::KeepDevice,
+                }],
+                all: None,
+            })
+            .await
+            .unwrap();
+        let (outcome, done) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(done.plan.unwrap().counts.conflict.tracks, 0);
+        assert_eq!(std::fs::read_link(managed).unwrap(), original);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_file_whose_master_is_gone_stays_until_a_person_lets_it_go() {
     bounded(async {
