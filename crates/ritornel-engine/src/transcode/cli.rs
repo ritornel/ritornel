@@ -2,8 +2,9 @@
 
 use super::PcmSpec;
 use super::quantise::Quantiser;
-use super::{Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, publish, staged};
-use std::fs::File;
+use super::{
+    Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, master_error, publish, staged,
+};
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -62,14 +63,14 @@ fn mp3_rate(ceiling: u32) -> io::Result<u32> {
     [48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000]
         .into_iter()
         .find(|rate| *rate <= ceiling)
-        .ok_or_else(|| io::Error::other("MP3 requires at least 8000 Hz"))
+        .ok_or_else(|| master_error("MP3 requires at least 8000 Hz"))
 }
 
 fn lame_args(spec: PcmSpec, mode: Mp3) -> io::Result<Vec<String>> {
     let channels = match spec.channels {
         1 => "m",
         2 => "j",
-        _ => return Err(io::Error::other("MP3 requires mono or stereo PCM")),
+        _ => return Err(master_error("MP3 requires mono or stereo PCM")),
     };
     let mut args = [
         "--silent",
@@ -92,7 +93,7 @@ fn lame_args(spec: PcmSpec, mode: Mp3) -> io::Result<Vec<String>> {
         Mp3::V0 => args.push("-V0".into()),
         Mp3::V2 => args.push("-V2".into()),
         Mp3::Cbr(kbps) if (spec.rate < 16000 && kbps > 64) || (spec.rate < 32000 && kbps > 160) => {
-            return Err(io::Error::other(
+            return Err(master_error(
                 "MP3 bitrate exceeds the limit at this sample rate",
             ));
         }
@@ -154,7 +155,7 @@ impl Encoder for FlacEncoder {
             return Err(io::Error::other("expected FLAC profile"));
         }
         if pcm.too_deep(profile.dsp) {
-            return Err(io::Error::other(
+            return Err(master_error(
                 "the master has more bits than a FLAC encode holds: the profile needs a ceiling",
             ));
         }
@@ -183,7 +184,7 @@ impl Encoder for FlacEncoder {
 
 fn flac_args(spec: PcmSpec, width: u16) -> io::Result<Vec<String>> {
     if !matches!(spec.channels, 1..=8) {
-        return Err(io::Error::other("FLAC requires one to eight channels"));
+        return Err(master_error("FLAC requires one to eight channels"));
     }
     Ok(vec![
         "--totally-silent".into(),
@@ -223,7 +224,7 @@ fn opus_args(spec: PcmSpec, profile: Profile, serial: u32) -> io::Result<Vec<Str
     };
     // Raw multichannel input needs an explicit channel layout conversion.
     if !matches!(spec.channels, 1 | 2) {
-        return Err(io::Error::other("Opus requires mono or stereo PCM"));
+        return Err(master_error("Opus requires mono or stereo PCM"));
     }
     let mode = match vbr {
         Vbr::Variable => "--vbr",
@@ -283,18 +284,23 @@ fn version(family: &'static str, banner: &str) -> io::Result<EncoderId> {
 }
 
 fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
-    let mut banner = tempfile::tempfile()?;
+    let (banner, writer) = io::pipe()?;
     let mut cmd = Command::new(family);
     cmd.arg("--version")
         .stdin(Stdio::null())
-        .stdout(banner.try_clone()?)
-        .stderr(banner.try_clone()?);
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
     let child = crate::platform::spawn_hidden(&mut cmd);
+    drop(cmd);
     let mut child = match child {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
     let until = Instant::now() + Duration::from_secs(2);
+    let (send, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(probe_banner(banner));
+    });
     let status = wait(&mut child, || {
         if Instant::now() >= until {
             Err(io::Error::new(
@@ -310,12 +316,24 @@ fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
             "{family} probe exited with {status}"
         )));
     }
-    let banner = diagnostic(&mut banner)?;
+    let banner = read
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "encoder probe output did not close",
+            )
+        })??;
     version(family, &banner).map(Some)
 }
 
-fn diagnostic(file: &mut File) -> io::Result<String> {
-    file.rewind()?;
+fn probe_banner(mut pipe: impl Read) -> io::Result<String> {
+    let banner = diagnostic(&mut pipe)?;
+    io::copy(&mut pipe, &mut io::sink())?;
+    Ok(banner)
+}
+
+fn diagnostic(file: impl Read) -> io::Result<String> {
     let mut bytes = Vec::new();
     file.take(4096).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
@@ -349,12 +367,15 @@ pub(super) fn encode(
         mut samples,
     } = feed;
     let stage = staged(output)?;
-    let mut stderr = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile_in(super::output_dir(output))?;
     files(cmd, &std::path::absolute(stage.path())?);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?);
-    let mut child = crate::platform::spawn_in_background(cmd)?;
+    let child = crate::platform::spawn_in_background(cmd);
+    // Release the command's handle too, so Windows can remove the diagnostic file.
+    cmd.stderr(Stdio::null());
+    let mut child = child?;
     let mut input = child
         .stdin
         .take()
@@ -389,9 +410,17 @@ pub(super) fn encode(
         )
     });
     check_cancel(cancel)?;
+    // A child can also fail after the decoder stops feeding it a damaged master.
+    if sent
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+    {
+        return sent;
+    }
     if let Ok(status) = status
         && !status.success()
     {
+        stderr.rewind()?;
         return Err(io::Error::other(format!(
             "encoder exited with {status}: {}",
             diagnostic(&mut stderr)?
@@ -474,20 +503,8 @@ mod tests {
                 ]
             );
         }
-        assert!(
-            lame_args(
-                PcmSpec {
-                    rate: 16000,
-                    ..spec
-                },
-                Mp3::Cbr(320)
-            )
-            .is_err()
-        );
-        assert!(lame_args(PcmSpec { rate: 8000, ..spec }, Mp3::Cbr(128)).is_err());
         assert_eq!(mp3_rate(96_000).unwrap(), 48_000);
         assert_eq!(mp3_rate(44_100).unwrap(), 44_100);
-        assert!(mp3_rate(7999).is_err());
         assert_eq!(
             flac_args(spec, 16).unwrap(),
             [
@@ -502,30 +519,50 @@ mod tests {
                 "-8"
             ]
         );
-        assert!(
-            flac_args(
-                PcmSpec {
-                    channels: 9,
-                    ..spec
-                },
-                16
-            )
-            .is_err()
-        );
         assert!(!FlacEncoder.supports(mp3()));
         assert!(!LameEncoder.supports(opus()));
         assert!(!OpusEncoder.supports(mp3()));
-        assert!(
+    }
+
+    #[test]
+    fn unsupported_master_formats_fail_only_the_track() {
+        let surround = PcmSpec {
+            rate: 44_100,
+            channels: 6,
+        };
+        for error in [
+            lame_args(surround, Mp3::V2).unwrap_err(),
+            opus_args(surround, opus(), 1).unwrap_err(),
+            flac_args(
+                PcmSpec {
+                    channels: 9,
+                    ..surround
+                },
+                16,
+            )
+            .unwrap_err(),
+            mp3_rate(7999).unwrap_err(),
             lame_args(
                 PcmSpec {
-                    channels: 6,
-                    ..spec
+                    rate: 16_000,
+                    channels: 2,
                 },
-                Mp3::V2
+                Mp3::Cbr(320),
             )
-            .is_err()
-        );
+            .unwrap_err(),
+            lame_args(
+                PcmSpec {
+                    rate: 8000,
+                    channels: 2,
+                },
+                Mp3::Cbr(128),
+            )
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        }
     }
+
     #[test]
     fn probe_names_the_codec_version() {
         assert_eq!(
@@ -567,6 +604,51 @@ mod tests {
         let nice = std::fs::read_to_string(output).unwrap();
         assert!(nice.trim().parse::<i32>().unwrap() >= 10, "{nice}");
     }
+
+    #[test]
+    fn a_long_encoder_banner_is_drained_but_only_its_prefix_is_kept() {
+        let mut banner = io::Cursor::new(vec![b'x'; 128 * 1024]);
+        assert_eq!(probe_banner(&mut banner).unwrap().len(), 4096);
+        assert_eq!(banner.position(), 128 * 1024);
+    }
+
+    #[test]
+    fn encoder_diagnostics_work_without_a_system_temp_directory() {
+        const ATTEMPT: &str = "RITORNEL_TEST_ENCODER_ATTEMPT";
+        if let Some(dir) = std::env::var_os(ATTEMPT) {
+            assert!(probe("ritornel-absent-test-encoder").unwrap().is_none());
+            let error = encode(
+                Command::new(std::env::current_exe().unwrap()).arg("--invalid-test-harness-option"),
+                from_stdin,
+                Feed {
+                    pcm: pcm(),
+                    profile: mp3(),
+                    samples: Quantiser::wide(),
+                },
+                &Path::new(&dir).join("audio"),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("encoder exited"), "{error}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let name =
+            "transcode::cli::tests::encoder_diagnostics_work_without_a_system_temp_directory";
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(ATTEMPT, dir.path())
+            .env("TMPDIR", &missing)
+            .env("TMP", &missing)
+            .env("TEMP", &missing)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{stdout}");
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+    }
+
     #[test]
     fn child_failures_do_not_publish_partial_output() {
         let dir = tempfile::tempdir().unwrap();

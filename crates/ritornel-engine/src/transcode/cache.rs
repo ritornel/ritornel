@@ -611,7 +611,7 @@ pub(super) fn hashes(
         return Err(io::Error::other("empty transcode output"));
     }
     let mut full = blake3::Hasher::new();
-    super::copy(file, &mut full, cancel)?;
+    super::copy(file, &mut full, cancel, std::convert::identity)?;
     let full = full.finalize();
     let sampled = if size <= 2 * MIB {
         full

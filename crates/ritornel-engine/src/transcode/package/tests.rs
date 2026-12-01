@@ -87,6 +87,26 @@ fn source(codec: Codec, path: &Path) -> PackageSource<'_> {
 const ALL: [Codec; 3] = [Codec::Flac, Codec::Mp3, Codec::Opus];
 
 #[test]
+fn a_recognizable_flac_with_a_truncated_metadata_block_fails_only_its_master() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("broken.flac");
+    std::fs::write(&master, b"fLaC\x80\x00\x00\x22").unwrap();
+    let error = Package {
+        tags: &tags(),
+        artwork: None,
+        id3v1: false,
+    }
+    .write(
+        source(Codec::Flac, &master),
+        &dir.path().join("copy.flac"),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(error.to_string().contains("failed to write"), "{error}");
+}
+
+#[test]
 fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
     let dir = tempfile::tempdir().unwrap();
     let cover = picture(221);
