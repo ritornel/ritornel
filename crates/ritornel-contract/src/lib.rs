@@ -3,7 +3,8 @@
 //!
 //! - [`Frame`] is a JSON-RPC 2.0 request, response or notification.
 //! - [`methods`] is the method table: each call's name, params and result,
-//!   what kind of call it is, and which permissions it needs.
+//!   what kind of call it is, which permissions it needs, and where it is
+//!   answered on a satellite.
 //! - [`Receipt`] is what a command returns: a call that changes something
 //!   lasting, and carries an idempotency key.
 //! - [`Event`] is what the server pushes, by [`Topic`].
@@ -20,8 +21,9 @@
 //! bits. An ID is an opaque string in a field named for its kind.
 //!
 //! `contract/contract.ts` at the repository root is these types and the
-//! method table as TypeScript. This crate's tests generate it and fail when
-//! it is stale; `mise run contract` writes it again.
+//! method table as TypeScript, and `contract/contract.json` is them as JSON
+//! Schema. This crate's tests generate both and fail when either is stale;
+//! `mise run contract` writes them again.
 //!
 //! This crate does no I/O and depends on no other crate of the workspace.
 
@@ -68,6 +70,8 @@ mod platform;
 pub use handoff::{
     HandoffEntry, HandoffResult, HandoffSnapshot, LinkHandoffParams, PlaybackMoveParams,
 };
+#[cfg(test)]
+mod json_schema;
 mod playback;
 mod rating;
 mod search;
@@ -153,7 +157,9 @@ pub use list::{
     Query, Replaces, Row, Section, Shelf, SongRow, Sort, SortKey, TrackCopy, ViewParams, Window,
 };
 pub use media::{ART_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
-pub use methods::{METHODS, Method, MethodInfo, MethodKind, MethodVisitor, visit_methods};
+pub use methods::{
+    HubOnly, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite, visit_methods,
+};
 pub use pages::{
     AlbumGetParams, AlbumPage, AlbumVersion, ArtColor, ArtistGetParams, ArtistPage, RecordType,
 };
@@ -277,7 +283,7 @@ pub mod route {
 
     /// The body of [`HEALTH`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[cfg_attr(test, derive(ts_rs::TS))]
+    #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
     #[serde(rename_all = "camelCase")]
     pub struct Health {
         /// Always `ok`: a server that is not answers nothing.
@@ -286,7 +292,7 @@ pub mod route {
 
     /// What a health check reports.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[cfg_attr(test, derive(ts_rs::TS))]
+    #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
     #[serde(rename_all = "snake_case")]
     pub enum HealthStatus {
         /// The server is taking calls.

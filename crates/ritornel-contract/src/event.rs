@@ -18,7 +18,7 @@ pub const EVENT_METHOD: &str = "event";
 
 /// What a client can subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Topic {
     /// One server's full status, whenever it changes.
@@ -97,7 +97,7 @@ impl Topic {
 
 /// The params of an event notification: the topic, and what it carries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "topic", rename_all = "snake_case")]
 pub enum Event {
     /// One server's status changed.
@@ -160,7 +160,7 @@ impl Event {
 /// What kind of change a library write made, for a client deciding what to
 /// read again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LibraryChange {
     /// Something was added or taken away.
@@ -182,7 +182,7 @@ impl LibraryChange {
 /// sent are merged: the highest revision, and every kind of change either
 /// had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryEvent {
     /// The library revision after the change. A client that has read
@@ -195,7 +195,7 @@ pub struct LibraryEvent {
 /// What an event on the `list` topic carries: one view this session holds
 /// may be out of date.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListEvent {
     /// The view.
@@ -211,7 +211,7 @@ pub struct ListEvent {
 
 /// What an event on the `servers` topic carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServersEvent {
     /// The server's status, whole. The client replaces its copy if this
@@ -221,7 +221,7 @@ pub struct ServersEvent {
 
 /// What an event on the `jobs` topic carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobsEvent {
     /// The job, whole, with its target. The client replaces its copy.
@@ -230,7 +230,7 @@ pub struct JobsEvent {
 
 /// The params of `events.subscribe` and `events.unsubscribe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TopicsParams {
     /// The selected player. Omitted for this server's own player.
@@ -244,7 +244,7 @@ pub struct TopicsParams {
 
 /// The result of `events.subscribe` and `events.unsubscribe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Subscriptions {
     /// The player ID from the request, if supplied.

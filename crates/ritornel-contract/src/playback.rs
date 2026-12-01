@@ -12,7 +12,7 @@ use crate::{Id, Receipt};
 
 /// What the player is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackStatus {
     /// Nothing is playing.
@@ -27,7 +27,7 @@ pub enum PlaybackStatus {
 
 /// What a track shows: one appearance's displayed fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackSummary {
     /// The track appearance.
@@ -80,7 +80,7 @@ pub struct TrackSummary {
 
 /// The copy the player has open for the current entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CopyInUse {
     /// The server the copy is on.
@@ -101,7 +101,7 @@ pub struct CopyInUse {
 
 /// How an output runs. See "Audio pipeline" in docs/internals/playback.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// One stream at the device's rate, shared with other programs; a track
@@ -114,7 +114,7 @@ pub enum OutputMode {
 
 /// The output the player renders through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OutputInfo {
     /// Its name: the device's, or `null` for the output that makes no
@@ -136,7 +136,7 @@ pub struct OutputInfo {
 
 /// Why an output cannot be played through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OutputProblemReason {
     /// The output went away, or stopped taking sound.
@@ -149,7 +149,7 @@ pub enum OutputProblemReason {
 
 /// What is wrong with the output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OutputProblem {
     /// When it first failed, as Unix milliseconds.
@@ -169,7 +169,7 @@ pub struct OutputProblem {
 
 /// Repeat. See "Queue and session" in docs/internals/playback.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Repeat {
     /// The queue plays once.
@@ -184,7 +184,7 @@ pub enum Repeat {
 /// The player's state, whole: the result of `playback.get` and what a
 /// `playback` event carries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackState {
     /// Counts the changes to this state. A client keeps the copy with the
@@ -232,7 +232,7 @@ pub struct PlaybackState {
 
 /// Why tracks were queued: a kind, and what it refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ContextKind {
     /// By hand.
@@ -251,7 +251,7 @@ pub enum ContextKind {
 
 /// Why tracks were queued, which every listen of them records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayContext {
     /// The kind.
@@ -265,7 +265,7 @@ pub struct PlayContext {
 
 /// What `playback.play` plays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlaySource {
     /// These track appearances, in this order.
@@ -288,7 +288,7 @@ pub enum PlaySource {
 
 /// The params of `playback.get`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackGetParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -300,7 +300,7 @@ pub struct PlaybackGetParams {
 /// The params and the result of `playback.setMediaTarget`: the player the
 /// machine's media keys control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MediaTarget {
     /// A player from `players.list`. Left out for the server's own. In a
@@ -313,7 +313,7 @@ pub struct MediaTarget {
 
 /// The params of `playback.play`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackPlayParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -343,7 +343,7 @@ pub struct PlaybackPlayParams {
 
 /// The params of `playback.jump`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackJumpParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -358,7 +358,7 @@ pub struct PlaybackJumpParams {
 
 /// The params of `playback.pause`, `playback.resume` and `playback.stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackCommandParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -371,7 +371,7 @@ pub struct PlaybackCommandParams {
 
 /// The params of `playback.seek`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSeekParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -388,7 +388,7 @@ pub struct PlaybackSeekParams {
 
 /// Which way a skip goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SkipDirection {
     /// To the next entry.
@@ -400,7 +400,7 @@ pub enum SkipDirection {
 
 /// The params of `playback.skip`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSkipParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -419,7 +419,7 @@ pub struct PlaybackSkipParams {
 /// The params of `playback.set`: the player's settings, as absolute values.
 /// One left out stays as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSetParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -451,7 +451,7 @@ pub struct PlaybackSetParams {
 /// the player. The whole state is read with `playback.get` or sent on the
 /// `playback` topic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackChanged {
     /// The receipt.
@@ -469,7 +469,7 @@ pub struct PlaybackChanged {
 
 /// Which order `queue.window` reads the queue in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum QueueOrder {
     /// The order the entries were put in.
@@ -484,7 +484,7 @@ pub enum QueueOrder {
 
 /// The params of `queue.window`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueWindowParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -506,7 +506,7 @@ pub struct QueueWindowParams {
 
 /// Where `queue.add` puts what it adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueuePlace {
     /// Straight after the current entry, in queue order and in play order.
@@ -524,7 +524,7 @@ pub enum QueuePlace {
 
 /// The params of `queue.add`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueAddParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -558,7 +558,7 @@ pub struct QueueAddParams {
 
 /// The params of `queue.remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueRemoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -578,7 +578,7 @@ pub struct QueueRemoveParams {
 
 /// The params of `queue.move`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueMoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -600,7 +600,7 @@ pub struct QueueMoveParams {
 
 /// The params of `queue.clear`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueClearParams {
     /// Target from `players.list`. Omit to use this server's own player.
@@ -617,7 +617,7 @@ pub struct QueueClearParams {
 
 /// One entry of the queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueEntry {
     /// The entry.
@@ -634,7 +634,7 @@ pub struct QueueEntry {
 /// The result of `queue.window`. A `queueRevision` other than the one a
 /// client read before means it reads again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueWindow {
     /// The queue's revision.
@@ -651,7 +651,7 @@ pub struct QueueWindow {
 
 /// What an event on the `playback` topic carries: the state, whole.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackEvent {
     /// The selected player. Omitted for this server's own player.
@@ -666,7 +666,7 @@ pub struct PlaybackEvent {
 /// is, about once a second and at once on a change. The client carries
 /// the position on from when the event arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressEvent {
     /// The selected player. Omitted for this server's own player.
@@ -684,7 +684,7 @@ pub struct ProgressEvent {
 /// What an event on the `queue` topic carries: a hint to read the queue
 /// again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueEvent {
     /// The selected player. Omitted for this server's own player.
@@ -697,7 +697,7 @@ pub struct QueueEvent {
 
 /// The params of `sources.tracks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SourcesTracksParams {
     /// An absolute path on the server: a folder in one of its roots, or a
@@ -709,7 +709,7 @@ pub struct SourcesTracksParams {
 /// order they are played: album by album, each in disc and track order. A
 /// file the library has not bound to a track yet is left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SourceTracks {
     /// The tracks.

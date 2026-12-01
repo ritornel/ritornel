@@ -45,7 +45,7 @@ const BLESS: &str = "RITORNEL_BLESS";
 
 /// The routes, by the name each has in `ROUTES`. A route added to
 /// [`route`] is added here.
-const ROUTES: &[(&str, &str)] = &[
+pub(super) const ROUTES: &[(&str, &str)] = &[
     ("ws", route::WS),
     ("ticket", route::TICKET),
     ("descriptor", route::DESCRIPTOR),
@@ -58,7 +58,7 @@ const ROUTES: &[(&str, &str)] = &[
 
 /// The capability flags, by the name each has in `CAPABILITIES`. A flag
 /// added to [`capability`] is added here.
-const CAPABILITIES: &[(&str, &str)] = &[
+pub(super) const CAPABILITIES: &[(&str, &str)] = &[
     ("eventsServers", capability::EVENTS_SERVERS),
     ("eventsLibrary", capability::EVENTS_LIBRARY),
     ("lists", capability::LISTS),
@@ -415,14 +415,14 @@ export type EventMap = {{
     text
 }
 
-#[test]
-fn the_committed_typescript_is_what_the_contract_generates() {
+/// Holds the committed `file`, from the repository root, to what the
+/// contract generates, or writes it when [`BLESS`] is set.
+pub(super) fn committed_is(file: &str, produced: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .join(FILE);
-    let produced = generate();
+        .join(file);
     if std::env::var_os(BLESS).is_some() {
-        std::fs::write(&path, &produced).unwrap();
+        std::fs::write(&path, produced).unwrap();
         return;
     }
     let committed = std::fs::read_to_string(&path).unwrap_or_default();
@@ -433,11 +433,16 @@ fn the_committed_typescript_is_what_the_contract_generates() {
             .position(|(committed, produced)| committed != produced)
             .unwrap_or_else(|| committed.lines().count().min(produced.lines().count()));
         panic!(
-            "{FILE} is not what the contract generates; they first differ at line {}.\n\
+            "{file} is not what the contract generates; they first differ at line {}.\n\
              If the Rust types are right, run `mise run contract` and commit the result.",
             line + 1
         );
     }
+}
+
+#[test]
+fn the_committed_typescript_is_what_the_contract_generates() {
+    committed_is(FILE, &generate());
 }
 
 /// The contract's version and the digest of the wire it was set for,

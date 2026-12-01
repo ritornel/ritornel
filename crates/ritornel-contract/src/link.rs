@@ -16,7 +16,7 @@ use crate::{Id, Permission, ServerRole, TokenRole, TrackSummary, hex};
 
 /// The params of `link.invite`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkInviteParams {
     /// Where the satellite may reach the hub, as `host:port`, in the order
@@ -39,7 +39,7 @@ pub struct LinkInviteParams {
 
 /// The result of `link.invite`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkInvite {
     /// The link to give the satellite: `link.join` takes it. It holds a
@@ -51,7 +51,7 @@ pub struct LinkInvite {
 
 /// The params of `link.join`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkJoinParams {
     /// The command's ID, made by the client.
@@ -62,7 +62,7 @@ pub struct LinkJoinParams {
 
 /// The params of `link.unlink`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkUnlinkParams {
     /// The command's ID, made by the client.
@@ -76,7 +76,7 @@ pub struct LinkUnlinkParams {
 
 /// The params of `link.rotate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRotateParams {
     /// The command's ID, made by the client.
@@ -86,7 +86,7 @@ pub struct LinkRotateParams {
 /// The result of `link.status`, `link.join`, `link.unlink` and
 /// `link.rotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkStatus {
     /// This server's role.
@@ -109,7 +109,7 @@ pub struct LinkStatus {
 /// preference of the server's own, set with `server.setSettings` and kept
 /// with it. The display may sleep in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Awake {
     /// While a linked server plays, or has made a call within the last
@@ -144,7 +144,7 @@ impl Default for Awake {
 
 /// A satellite's hub, as the satellite knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HubStatus {
     /// The hub's server ID.
@@ -183,7 +183,7 @@ pub struct HubStatus {
 
 /// A satellite, as its hub knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SatelliteStatus {
     /// The satellite's server ID.
@@ -223,7 +223,7 @@ pub struct SatelliteStatus {
 
 /// The params of `link.tracks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTracksParams {
     /// Track appearances, each answered in its place.
@@ -239,7 +239,7 @@ pub struct LinkTracksParams {
 /// The result of `link.tracks`: what a satellite's player reads of the
 /// library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTracks {
     /// Each appearance asked for, in order: `null` for one the library
@@ -258,7 +258,7 @@ pub struct LinkTracks {
 
 /// The params of `link.copies`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkCopiesParams {
     /// The track appearance.
@@ -269,7 +269,7 @@ pub struct LinkCopiesParams {
 /// first, each fetched from `GET /v1/audio/{appearanceId}/{sourceItemId}/
 /// {revision}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkCopies {
     /// The copies, best first.
@@ -278,7 +278,7 @@ pub struct LinkCopies {
 
 /// One master a hub holds of a track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HubCopy {
     /// The master's source item: what a listen names.
@@ -298,7 +298,7 @@ pub struct HubCopy {
 /// The params of `link.listen`: one listen a satellite's player recorded,
 /// as its outbox sends it, with the stamps of this send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkListenParams {
     /// The listen's ID, which is also its source key at the hub: sent
@@ -316,7 +316,7 @@ pub struct LinkListenParams {
 
 /// What became of a listen a satellite sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ListenTaken {
     /// It is in the record now.
@@ -329,7 +329,7 @@ pub enum ListenTaken {
 
 /// The result of `link.listen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkListened {
     /// What became of it.
@@ -339,7 +339,7 @@ pub struct LinkListened {
 /// One live report on a player's presence connection. The hub identifies
 /// the player from that connection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(
     tag = "topic",
     rename_all = "snake_case",
@@ -363,7 +363,7 @@ pub enum LinkPlayerEvent {
 
 /// What a satellite tells its hub every few seconds with `link.ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkPingParams {
     /// Whether the satellite's player is playing.
@@ -380,7 +380,7 @@ pub struct LinkPingParams {
 
 /// The result of `link.ping`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkPinged {
     /// Whether the hub keeps its machine from sleeping for its linked
@@ -390,7 +390,7 @@ pub struct LinkPinged {
 
 /// The params of `link.renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRenewParams {
     /// This attempt's ID, made by the satellite. The hub answers one once:
@@ -403,7 +403,7 @@ pub struct LinkRenewParams {
 
 /// The result of `link.renew`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRenewed {
     /// The new link session's token. The one the satellite holds works
@@ -435,7 +435,7 @@ pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32], attempt: 
 /// What a satellite sends to `POST /v1/link` to join: the invite's secret
 /// and who it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRequest {
     /// The invite's secret, as hex.
@@ -457,7 +457,7 @@ pub struct LinkRequest {
 
 /// What the hub answers a satellite that joined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkGranted {
     /// The link session's token, which the satellite presents from now on.

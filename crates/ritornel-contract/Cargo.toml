@@ -19,6 +19,13 @@ serde_json = "1.0.154"
 # A `deserialize_with` says nothing of a type's shape, and ts-rs would warn
 # of each.
 ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }
+# Writes each wire type as JSON Schema from its serde attributes, for
+# contract/contract.json. Only this crate's tests build it, as with ts-rs.
+# The version is exact because the file's bytes follow it. Its
+# `preserve_order` feature stays off: it would turn on serde_json's, and
+# with it change the map in every JSON value of every crate built for a
+# test, which no program is built with.
+schemars = "=1.2.3"
 
 [lints]
 workspace = true

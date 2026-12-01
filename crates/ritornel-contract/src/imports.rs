@@ -13,7 +13,7 @@ use crate::{DeviceKind, Id, Job, Platform, PlayedVia, Receipt};
 /// this type does not name are never read into it, and the type refuses a
 /// field it does not name, so nothing else can ride along with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpotifyStream {
     /// When the stream ended, in Unix milliseconds, to the second.
@@ -120,7 +120,7 @@ pub const MAX_STREAMS_PER_PIECE: usize = 1_000;
 /// The params of `imports.stage`: one piece of a run of streams read from
 /// an archive, which the hub keeps until the run is dry run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportsStageParams {
     /// The command's ID, made by the client.
@@ -142,7 +142,7 @@ pub struct ImportsStageParams {
 
 /// The result of `imports.stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportsStaged {
     /// The receipt. It names no revision: the library is not written.
@@ -154,7 +154,7 @@ pub struct ImportsStaged {
 
 /// The params of `imports.dryRun`, `imports.apply` and `imports.undo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportsRunParams {
     /// The command's ID, made by the client.
@@ -165,7 +165,7 @@ pub struct ImportsRunParams {
 
 /// The params of `imports.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportsGetParams {
     /// The run.
@@ -174,7 +174,7 @@ pub struct ImportsGetParams {
 
 /// The result of `imports.dryRun`, `imports.apply` and `imports.undo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportsJobStarted {
     /// The receipt.
@@ -187,7 +187,7 @@ pub struct ImportsJobStarted {
 
 /// A run the library holds: one archive applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AppliedRun {
     /// The run.
@@ -212,7 +212,7 @@ pub struct AppliedRun {
 /// The result of `imports.list`: every run the library holds, newest
 /// first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportRuns {
     /// The runs.
@@ -222,7 +222,7 @@ pub struct ImportRuns {
 /// A run of streams staged on the hub. It is removed a day after it was
 /// begun, and when the hub starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportRun {
     /// The run.
@@ -249,7 +249,7 @@ pub struct ImportRun {
 
 /// A rule that joins a scrobble to a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StreamTier {
     /// The same names, stamped within ten seconds of the stream's start.
@@ -262,7 +262,7 @@ pub enum StreamTier {
 
 /// What a tier joins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TierJoins {
     /// The tier.
@@ -276,7 +276,7 @@ pub struct TierJoins {
 /// What a dry run found for one year, by each stream's worked-out start in
 /// UTC. The joins and the plays after are by the tiers in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportYear {
     /// The year.
@@ -319,7 +319,7 @@ pub struct ImportYear {
 /// One join a dry run shows for judging a tier: both records' names and how
 /// far apart they were.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JoinSample {
     /// The tier that joined them.
@@ -342,7 +342,7 @@ pub struct JoinSample {
 
 /// What stands in the way of applying a run, and what to do about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImportProblem {
     /// Streams fall where no zone covers: they would have no local date.
@@ -353,7 +353,7 @@ pub enum ImportProblem {
 /// What a dry run found: what the run holds, and what applying it would
 /// do, by year. Nothing was written to find it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportReport {
     /// When it was worked out.

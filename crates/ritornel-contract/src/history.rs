@@ -23,7 +23,7 @@ use crate::{AlbumRef, AlbumTile, Id, Receipt};
 
 /// What became of a play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlayOutcome {
     /// It counts.
@@ -40,7 +40,7 @@ pub enum PlayOutcome {
 /// file is bound to no track yet, the fields are those of the track that
 /// was queued, and the IDs are left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayedTrack {
     /// The appearance the play is bound to. Left out while the file that
@@ -68,7 +68,7 @@ pub struct PlayedTrack {
 
 /// One listen behind a play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayedListen {
     /// The listen.
@@ -100,7 +100,7 @@ pub struct PlayedListen {
 
 /// One play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Play {
     /// The play. Its ID is computed, and a client that meets one it does
@@ -156,7 +156,7 @@ pub struct Play {
 /// ID. The next page is asked for with it, and begins with the play after
 /// that one, even one of the same instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayCursor {
     /// The play's instant. Left out for a play with no date.
@@ -169,7 +169,7 @@ pub struct PlayCursor {
 
 /// The params of `history.recent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRecentParams {
     /// How many plays, at most 500. The default is 20.
@@ -185,7 +185,7 @@ pub struct HistoryRecentParams {
 
 /// The result of `history.recent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RecentPlays {
     /// The plays, newest first.
@@ -200,7 +200,7 @@ pub struct RecentPlays {
 
 /// The params of `history.onThisDay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OnThisDayParams {
     /// The day, as `MM-DD`. The default is today, where the server is.
@@ -212,7 +212,7 @@ pub struct OnThisDayParams {
 /// The result of `history.onThisDay`: the plays that count on that day of
 /// any year, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OnThisDay {
     /// The day, as `MM-DD`.
@@ -223,7 +223,7 @@ pub struct OnThisDay {
 
 /// The params of `history.export`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryExportParams {
     /// The command's ID, made by the client.
@@ -236,7 +236,7 @@ pub struct HistoryExportParams {
 /// The result of `history.export`: where the record was written, and how
 /// much of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryExported {
     /// The receipt.
@@ -259,7 +259,7 @@ pub struct HistoryExported {
 
 /// The params of `history.rebuild`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRebuildParams {
     /// The command's ID, made by the client.
@@ -271,7 +271,7 @@ pub struct HistoryRebuildParams {
 
 /// The result of `history.rebuild`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRebuilt {
     /// The receipt.
@@ -290,7 +290,7 @@ pub struct HistoryRebuilt {
 /// A run of words in a sentence, set apart where it is `strong`: the facts
 /// a sentence turns on, a month or a count, are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Phrase {
     /// The words.
@@ -301,7 +301,7 @@ pub struct Phrase {
 
 /// How many plays fell in one year, by their local dates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct YearPlays {
     /// The year.
@@ -314,7 +314,7 @@ pub struct YearPlays {
 /// dated play to this one. Every picture of years is drawn across it, so
 /// that a year stands in the same place on every page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct YearSpan {
     /// The first year.
@@ -325,7 +325,7 @@ pub struct YearSpan {
 
 /// One of the records of an artist that was played most.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RecordPlayed {
     /// The record, as an Albums tile shows it.
@@ -352,7 +352,7 @@ pub struct RecordPlayed {
 /// docs/internals/history.md). It is read again whenever plays change: a
 /// binding made later moves them here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryOf {
     /// The plays, dated or not.
@@ -396,7 +396,7 @@ pub struct HistoryOf {
 /// record heard from) answers with that artist, so a key kept from before
 /// their record was bought still arrives.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryArtistParams {
     /// The library's artist.
@@ -414,7 +414,7 @@ pub struct HistoryArtistParams {
 /// `history.albums` gives them. Keys that name exactly one of the library's
 /// records answer with that record.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryAlbumParams {
     /// The library's album.
@@ -433,7 +433,7 @@ pub struct HistoryAlbumParams {
 
 /// How `history.artists` and `history.albums` order what they list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HeardOrder {
     /// Played most first.
@@ -447,7 +447,7 @@ pub enum HeardOrder {
 
 /// The params of `history.artists` and `history.albums`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HeardListParams {
     /// The order. Played most first when left out.
@@ -474,7 +474,7 @@ pub const MAX_HEARD: u32 = 1000;
 /// When an artist or an album was first and last heard, and how often:
 /// the plays that count and are not excluded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Heard {
     /// The plays.
@@ -491,7 +491,7 @@ pub struct Heard {
 
 /// One artist heard, with files or not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HeardArtist {
     /// Their name's key, which `history.artist` takes.
@@ -509,7 +509,7 @@ pub struct HeardArtist {
 
 /// The result of `history.artists`: every artist heard, as asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HeardArtists {
     /// This page of them.
@@ -522,7 +522,7 @@ pub struct HeardArtists {
 
 /// One album heard, with files or not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HeardAlbum {
     /// Its artist's key and its own, which `history.album` takes.
@@ -542,7 +542,7 @@ pub struct HeardAlbum {
 
 /// The result of `history.albums`: every album heard, as asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HeardAlbums {
     /// This page of them.
@@ -555,7 +555,7 @@ pub struct HeardAlbums {
 
 /// The params of `history.track`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackHistoryParams {
     /// The track: the appearance that is playing, which names its song and
@@ -566,7 +566,7 @@ pub struct TrackHistoryParams {
 /// What a fact Lean back shows is about, so that a client can tell them
 /// apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FactKind {
     /// How many times the song was played, and when last.
@@ -588,7 +588,7 @@ pub enum FactKind {
 /// One thing worth saying about what is playing, as Lean back sets it: a
 /// line in large type and a smaller one under it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Fact {
     /// What it is about.
@@ -611,7 +611,7 @@ pub struct Fact {
 /// of its versions. A song with no such plays has no facts, and a client
 /// shows its title and artist alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackHistory {
     /// The facts, in the order they are shown.
@@ -623,7 +623,7 @@ pub struct TrackHistory {
 /// One layer of the picture of a listener's history: the artists first
 /// heard in one year, and how much they were played in each month after.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct StreamLayer {
     /// The year its artists were first heard.
@@ -646,7 +646,7 @@ pub struct StreamLayer {
 /// whatever its case. A day of more than 300 plays is a device catching up,
 /// not listening, and is left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryStream {
     /// The first month, as `YYYY-MM`. Left out while there is no history.

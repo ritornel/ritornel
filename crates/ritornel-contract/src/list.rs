@@ -27,7 +27,7 @@ use crate::{Id, RecordType};
 
 /// What a list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ListKind {
     /// The artists who have a record in the library: one [`ArtistRow`]
@@ -97,7 +97,7 @@ impl ListKind {
 /// so that it is total and a view of the same query twice has the same
 /// order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SortKey {
     /// Artists: by name, A to Z, as a person files them: a sort name where
@@ -134,7 +134,7 @@ pub enum SortKey {
 
 /// One key of a query's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Sort {
     /// The order.
@@ -152,7 +152,7 @@ pub const MAX_FILTER_IDS: usize = 1_000;
 /// docs/internals/contract.md). Version 1 supports the [`Predicate`] variants
 /// below.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Filter {
     /// The version of the filter language it is written in. A server
@@ -165,7 +165,7 @@ pub struct Filter {
 
 /// A condition on a row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum Predicate {
     /// Records whose artist credit names this artist, or songs whose
@@ -255,7 +255,7 @@ impl Predicate {
 
 /// The name of a predicate, as the descriptor lists what a list supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PredicateName {
     /// [`Predicate::ByArtist`].
@@ -284,7 +284,7 @@ pub enum PredicateName {
 
 /// What a list is of, and in what order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Query {
     /// A substring that the row's title, artist or album must contain,
@@ -307,7 +307,7 @@ pub struct Query {
 
 /// A stretch of a view's rows: from `offset`, at most `limit` of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
     /// The index of the first row.
@@ -318,7 +318,7 @@ pub struct Window {
 
 /// The view a new one replaces, and the row to keep in place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Replaces {
     /// The view. It is closed when the new one opens, and calls on it fail
@@ -334,7 +334,7 @@ pub struct Replaces {
 
 /// The params of `list.open`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListOpenParams {
     /// What the list holds.
@@ -355,7 +355,7 @@ pub struct ListOpenParams {
 
 /// The result of `list.open`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListOpened {
     /// The view's ID, for the calls that read it.
@@ -379,7 +379,7 @@ pub struct ListOpened {
 
 /// The params of `list.window`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListWindowParams {
     /// The view.
@@ -392,7 +392,7 @@ pub struct ListWindowParams {
 
 /// The result of `list.window`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListWindow {
     /// The view.
@@ -406,7 +406,7 @@ pub struct ListWindow {
 /// The params of a call that names only a view: `list.sections` and
 /// `list.close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ViewParams {
     /// The view.
@@ -415,7 +415,7 @@ pub struct ViewParams {
 
 /// Where one section of a view begins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Section {
     /// What the section is: a letter, `#` for names that begin with no
@@ -435,7 +435,7 @@ pub struct Section {
 /// The kinds of record an artist's discography is filed under, in the
 /// order it files them. See [`SortKey::Discography`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Shelf {
     /// Albums, EPs among them, and every record whose kind is not known.
@@ -476,7 +476,7 @@ impl Shelf {
 
 /// The result of `list.sections`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListSections {
     /// The sections, in the view's order. Letters for an order by name or
@@ -488,7 +488,7 @@ pub struct ListSections {
 /// The params of `list.locate`: a view, and a row's ID or the start of its
 /// name. Exactly one of the two is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListLocateParams {
     /// The view.
@@ -508,7 +508,7 @@ pub struct ListLocateParams {
 
 /// The result of `list.locate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListLocated {
     /// The row's index, or `null` when the view does not hold it.
@@ -517,7 +517,7 @@ pub struct ListLocated {
 
 /// The result of `list.close`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListClosed {
     /// Whether a view by that ID was open. Closing one that is not changes
@@ -527,7 +527,7 @@ pub struct ListClosed {
 
 /// One row of a view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Row {
     /// A row of a list of artists.
@@ -542,7 +542,7 @@ pub enum Row {
 
 /// A row the library no longer has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct GoneRow {
     /// Always `true`.
@@ -551,7 +551,7 @@ pub struct GoneRow {
 
 /// An artist credit as it is written, and the artists it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Credit {
     /// The whole credit as one string, such as "Simon & Garfunkel".
@@ -562,7 +562,7 @@ pub struct Credit {
 
 /// One artist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistRow {
     /// The artist.
@@ -587,7 +587,7 @@ pub struct ArtistRow {
 
 /// What an Albums tile points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AlbumRef {
     /// A release group shown as one tile.
@@ -613,7 +613,7 @@ impl AlbumRef {
 
 /// A format, as a copy of a track has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Format {
     /// The codec, such as `flac` or `mp3`.
@@ -631,7 +631,7 @@ pub struct Format {
 /// The quality of a record: the best copy across its tracks, and whether
 /// the tracks differ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Quality {
     /// The best format any of its tracks has: lossless before lossy, then
@@ -643,7 +643,7 @@ pub struct Quality {
 
 /// One tile of the Albums list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumTile {
     /// What the tile is.
@@ -671,7 +671,7 @@ pub struct AlbumTile {
 
 /// Which copy of a track a copy is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CopyRole {
     /// The file the owner keeps.
@@ -682,7 +682,7 @@ pub enum CopyRole {
 
 /// One copy of a track: which server has it, and its format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackCopy {
     /// The server that has it. `servers.list` says whether it can be
@@ -697,7 +697,7 @@ pub struct TrackCopy {
 
 /// One row of the Songs list: a track appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SongRow {
     /// The track appearance.
@@ -738,7 +738,7 @@ pub struct SongRow {
 
 /// What a list of each kind supports, as the descriptor says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListSupport {
     /// The kind.

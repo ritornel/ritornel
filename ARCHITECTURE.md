@@ -24,7 +24,7 @@ The main Cargo workspace (`Cargo.toml`) holds eleven library crates and two bina
 | Path | Role |
 |---|---|
 | `crates/ritornel-build` | Build-script dependency for all three binaries. Computes their display version from release tags or explicit build inputs. |
-| `crates/ritornel-contract` | Every RPC call, event, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts`. |
+| `crates/ritornel-contract` | Every RPC call, event, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts` and `contract/contract.json`. |
 | `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, and copy selection. No I/O, clock, or SQLite. |
 | `crates/ritornel-engine` | SQLite stores, migrations, library scanning, cover art, audio pipeline, backups, record health, and export. No networking. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch and typed contract calls. |
@@ -66,7 +66,7 @@ Key boundary rules:
 - **Insert-only bindings and append-only history.** A file's binding to a recording is superseded by a new `assignment` row rather than updated in place, and durable history rows point at a `source_item` rather than directly at a `recording`, so identity fixes re-bind history cleanly on rebuild.
 - **Hands-off files.** Ritornel reads music files and never modifies, renames, or deletes them.
 - **Migrations are immutable.** Once a numbered migration lands on `main`, it is never edited; schema changes add a new migration file and regenerate `schema/*.sql` (`mise run schema`).
-- **Generated snapshots stay in sync.** `schema/library.sql`, `schema/server.sql`, and `contract/contract.ts` are generated from code and verified by tests in `mise run check`.
+- **Generated snapshots stay in sync.** `schema/library.sql`, `schema/server.sql`, `contract/contract.ts`, and `contract/contract.json` are generated from code and verified by tests in `mise run check`.
 
 ## Vocabulary
 

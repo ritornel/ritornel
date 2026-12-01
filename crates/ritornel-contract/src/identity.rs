@@ -13,7 +13,7 @@ use crate::{Count, Id};
 /// The policy one dry run decides by: a named policy, and values to put in
 /// place of its own. A value left out is the named policy's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyOverrides {
     /// The named policy, 1, 2 or 3. Left out, it is the one scans resolve by.
@@ -79,7 +79,7 @@ pub struct PolicyOverrides {
 /// The policy a dry run decided by: a named policy with any values put in
 /// its place.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyValues {
     /// The named policy the values are, or are a variant of: the resolver
@@ -116,7 +116,7 @@ pub struct PolicyValues {
 
 /// The params of `identity.dryRun`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DryRunParams {
     /// What to decide by: the policy scans use, unless it names another
@@ -131,7 +131,7 @@ pub struct DryRunParams {
 
 /// What the dry run says of one item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ItemOutcome {
     /// The result is the assignment it has.
@@ -148,7 +148,7 @@ pub enum ItemOutcome {
 
 /// A file as the owner judges it: where it is and what its tags say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FileFacts {
     /// The source item's ID.
@@ -183,7 +183,7 @@ pub struct FileFacts {
 
 /// What made a tags-and-duration distance, each from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Penalties {
     /// The titles differ in a bracketed note.
@@ -200,7 +200,7 @@ pub struct Penalties {
 
 /// The candidate an item was nearest to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Nearest {
     /// The file whose claims it was compared with.
@@ -222,7 +222,7 @@ pub struct Nearest {
 /// One side of a dry run's comparison: what an item is bound to, and how
 /// that was decided.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
     /// The recording, after redirects. Left out for one the run would
@@ -262,7 +262,7 @@ pub struct Binding {
 
 /// One item that the dry run does not find unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ItemChange {
     /// What the run says of it.
@@ -282,7 +282,7 @@ pub struct ItemChange {
 /// The result of `identity.dryRun`: the resolver run again over the stored
 /// revisions, compared with the assignments in force. Nothing is written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DryRun {
     /// The policy it decided by.
@@ -335,7 +335,7 @@ pub struct DryRun {
 /// Why a decision was marked for review, from what made up the distance
 /// to the candidate it nearly matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewCause {
     /// A recording MusicBrainz ID was carried by a file of another length
@@ -381,7 +381,7 @@ impl ReviewCause {
 
 /// One decision marked for review.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
     /// Why it was marked.
@@ -405,7 +405,7 @@ pub struct Review {
 /// The result of `identity.review`: every current binding marked for
 /// review, grouped by cause.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewList {
     /// The library revision it read.

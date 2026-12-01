@@ -18,7 +18,7 @@ use crate::Id;
 /// The job a command started and the outcome of each item it covered join
 /// with the first commands that have them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
     /// The command's ID: the idempotency key it was sent with.
@@ -34,7 +34,7 @@ pub struct Receipt {
 
 /// How far a command has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptStatus {
     /// The intent is recorded and the work is still to do or under way.
@@ -45,7 +45,7 @@ pub enum ReceiptStatus {
 
 /// The params of `library.create`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryCreateParams {
     /// The command's ID, made by the client.
@@ -55,7 +55,7 @@ pub struct LibraryCreateParams {
 /// The result of `library.create`: the receipt, and the library that now
 /// exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryCreated {
     /// The receipt. Its revision is the library's first.

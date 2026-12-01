@@ -19,7 +19,7 @@ pub const MAX_SEARCH_RESULTS: u32 = 20;
 
 /// The params of `library.search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
     /// What was typed. Case and accents are ignored, as `list.open` ignores
@@ -41,7 +41,7 @@ pub struct SearchParams {
 /// within each, the most played first, then as the walls file them. A song
 /// on several records is listed once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResults {
     /// Artists who have a record in the library, as the Artists list has
@@ -62,7 +62,7 @@ pub struct SearchResults {
 /// A song that search found: its row, and the cover of the record it is
 /// on, which a Songs row does not carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SongFound {
     /// The song's row.
