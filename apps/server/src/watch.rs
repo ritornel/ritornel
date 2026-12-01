@@ -414,7 +414,7 @@ impl Watched {
         [&self.folder.path, &self.real].iter().any(|root| {
             path.strip_prefix(root).is_ok_and(|rest| {
                 !rest.components().any(|part| {
-                    ritornel_engine::hidden_scan_name(&part.as_os_str().to_string_lossy())
+                    ritornel_engine::is_hidden_name(&part.as_os_str().to_string_lossy())
                 })
             })
         })

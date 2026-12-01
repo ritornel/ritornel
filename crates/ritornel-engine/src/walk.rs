@@ -103,7 +103,7 @@ pub(crate) fn mtime_ms(metadata: &std::fs::Metadata) -> i64 {
 
 /// Whether a scan skips this path component. Three leading dots can be
 /// part of an album or track name.
-pub fn hidden_scan_name(name: &str) -> bool {
+pub fn is_hidden_name(name: &str) -> bool {
     name.starts_with('.') && !name.starts_with("...")
 }
 
@@ -179,10 +179,7 @@ fn list(
         };
         // Hidden files, and the resource forks macOS leaves on other
         // file systems.
-        if hidden_scan_name(text) {
-            if kind == Kind::Folder {
-                walked.skipped.push((joined(text), "hidden folder"));
-            }
+        if is_hidden_name(text) {
             continue;
         }
         let path = joined(text);
@@ -452,7 +449,7 @@ mod tests {
             walked.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
             ["...Lanterns/...Intro.flac"]
         );
-        assert_eq!(walked.skipped, [(".hidden".to_owned(), "hidden folder")]);
+        assert!(walked.skipped.is_empty());
     }
 
     #[test]

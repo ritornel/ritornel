@@ -220,6 +220,7 @@ fn stream_candidates(connection: &Connection, at_ms: i64) -> Result<Vec<i64>, Er
         .prepare_cached(
             "SELECT s.observation_id FROM observation_import i
          JOIN observation_import_stream s ON s.observation_id = i.observation_id
+         -- Skip the import time index entirely in a library with no streams.
          WHERE EXISTS (SELECT 1 FROM observation_import_stream)
            AND i.played_at_utc_ms BETWEEN ?1 AND ?2
            AND (i.played_at_utc_ms >= ?3 OR s.ended_at_utc_ms >= ?4)",

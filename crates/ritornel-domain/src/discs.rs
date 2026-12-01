@@ -214,7 +214,7 @@ pub(crate) fn apply_with_probes(
             }
         };
         // A held title or disc number is left as it is.
-        for item in &mut implied.items {
+        for item in implied.items.iter_mut().filter(|item| !item.retired) {
             let (title, disc) = (holds(item, "album"), holds(item, "disc_number"));
             if !(title && disc) {
                 apply_title(&mut item.facts, title, disc);
