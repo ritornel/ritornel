@@ -612,9 +612,9 @@ fn check_pending(
         ));
     }
     // What is sent again keeps the second it was first sent at, which a zone
-    // set since may have moved its play from: that second is held to the same
-    // bounds as its play is.
-    let sent_at = if queued.attempts > 0 {
+    // set since may have moved its play from: that second is then held to the
+    // same bounds as its play is. A play still in that second says when in it.
+    let sent_at = if queued.attempts > 0 && queued.snapshot.timestamp_s != play_seconds {
         at.min(queued.snapshot.timestamp_s.saturating_mul(1000))
     } else {
         at
@@ -624,12 +624,7 @@ fn check_pending(
             "its play is too old for Last.fm to take",
         ));
     }
-    // The cutoff is held to the play in milliseconds, and to what was sent in
-    // the seconds that has: a play begun after it, in its second, was sent
-    // at that second's start.
-    if at < from_ms
-        || (queued.attempts > 0 && queued.snapshot.timestamp_s < from_ms.div_euclid(1000))
-    {
+    if sent_at < from_ms {
         return Ok(PendingCheck::Withdraw(
             "its play is from before scrobbling was turned on",
         ));
