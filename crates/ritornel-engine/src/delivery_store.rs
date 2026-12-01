@@ -624,7 +624,12 @@ fn check_pending(
             "its play is too old for Last.fm to take",
         ));
     }
-    if sent_at < from_ms {
+    // The cutoff is held to the play in milliseconds, and to what was sent in
+    // the seconds that has: a play begun after it, in its second, was sent
+    // at that second's start.
+    if at < from_ms
+        || (queued.attempts > 0 && queued.snapshot.timestamp_s < from_ms.div_euclid(1000))
+    {
         return Ok(PendingCheck::Withdraw(
             "its play is from before scrobbling was turned on",
         ));
@@ -723,18 +728,31 @@ enum Rechecked {
     Kept(&'static str),
 }
 
+/// Whether an account's plays are sent now.
+#[derive(Clone, Copy)]
+enum Sends {
+    /// Not until an import has run, after a backup restore.
+    Held,
+    /// No: scrobbling is off, or another account is signed in, or none.
+    Off,
+    /// Those played from then on.
+    From(i64),
+}
+
 /// What the import that read `read` whole comes to for the account's
 /// `unknown` deliveries, those it changes alone. One with its echo in its
 /// play has been accepted, one echo standing for one delivery. One with none
 /// is to be sent again when the import shows that the service does not have
 /// it: `read` covers its second and ends, where the import began, at least
-/// [`RECHECK_AFTER_MS`] after it ended unknown. With no `read` nothing is
-/// shown, and with no `from_ms`, scrobbling being off, nothing is sent.
+/// [`RECHECK_AFTER_MS`] after it ended unknown, and after `restored_ms`, when
+/// the library's last restore was reconciled: the server restored from may
+/// have sent it until it went. With no `read` nothing is shown.
 fn recheck(
     connection: &Connection,
     endpoint: i64,
     read: Option<Span>,
-    from_ms: Option<i64>,
+    sends: Sends,
+    restored_ms: Option<i64>,
     now_ms: i64,
 ) -> Result<Vec<(i64, Rechecked)>, Error> {
     struct Unknown {
@@ -774,12 +792,18 @@ fn recheck(
             found.push((delivery, Rechecked::Accepted { artist, title }));
             continue;
         }
-        let Some(from_ms) = from_ms else {
-            continue;
+        let from_ms = match sends {
+            Sends::From(from_ms) => from_ms,
+            Sends::Off if waiting => {
+                found.push((delivery, Rechecked::Kept("scrobbling is off")));
+                continue;
+            }
+            Sends::Off | Sends::Held => continue,
         };
+        let since = restored_ms.map_or(settled_at_ms, |at| at.max(settled_at_ms));
         let shown = read.is_some_and(|read| {
             (read.from_ms..read.to_ms).contains(&second.saturating_mul(1000))
-                && settled_at_ms <= read.to_ms.saturating_sub(RECHECK_AFTER_MS)
+                && since <= read.to_ms.saturating_sub(RECHECK_AFTER_MS)
         });
         if !waiting && !shown {
             continue;
@@ -1401,8 +1425,9 @@ impl LibraryStore {
     /// its `unknown` deliveries: one whose echo came back was accepted, and
     /// one the service does not have is to be sent again, within
     /// [`SEND_WITHIN_MS`] of its play and from `from_ms`, the time
-    /// scrobbling was last turned on, if it is. Nothing is sent again while
-    /// the account is held after a backup restore. Returns how many are to
+    /// scrobbling was last turned on. With none, scrobbling is off, and one
+    /// that was to be sent again is not. Nothing changes what is to be sent
+    /// while the account is held after a backup restore. Returns how many are to
     /// be sent again; with nothing to record it writes nothing.
     pub fn recheck_unknown_deliveries(
         &self,
@@ -1414,11 +1439,13 @@ impl LibraryStore {
         let now = self.clock_now_ms();
         let found = move |connection: &Connection| -> Result<Vec<(i64, Rechecked)>, Error> {
             let (endpoint, _) = endpoint_of(connection, account)?;
-            let from_ms = match held_of(connection, account)? {
-                Some(_) => None,
-                None => from_ms,
+            let sends = match (held_of(connection, account)?, from_ms) {
+                (Some(_), _) => Sends::Held,
+                (None, None) => Sends::Off,
+                (None, Some(from_ms)) => Sends::From(from_ms),
             };
-            recheck(connection, endpoint, read, from_ms, now)
+            let restored = restored_at(connection, account)?;
+            recheck(connection, endpoint, read, sends, restored, now)
         };
         if self.read(move |connection| Ok(found(connection)?.is_empty()))? {
             return Ok(0);
@@ -1692,6 +1719,7 @@ pub(crate) fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<
             )?
             .execute((&key, effective_taken, rev))?;
     }
+    unmark_restored(connection, None, taken_at_ms, rev)?;
     // Also write the legacy global hold key so older binaries (or a revert)
     // still hold scrobbling on restore; newer binaries expand and remove it
     // on first open (`opened_restored` / `release_hold`).
@@ -2131,6 +2159,39 @@ fn record_restored_window(
     Ok(())
 }
 
+/// When the account's last backup restore was reconciled, while its window
+/// is kept.
+fn restored_at(connection: &Connection, account: Id) -> Result<Option<i64>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT json_extract(value_json, '$.reconciledAtMs')
+             FROM library_setting WHERE key = ?1",
+        )?
+        .query_row([restored_key(account)], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// Takes back every mark to send an `unknown` delivery again, to the account
+/// of `endpoint` or to all, as of a restore: the server the library is
+/// restored from may have sent it since. Another import has to show that it
+/// is missing.
+fn unmark_restored(
+    connection: &Connection,
+    endpoint: Option<i64>,
+    now_ms: i64,
+    rev: i64,
+) -> Result<(), Error> {
+    connection.execute(
+        "UPDATE history_delivery
+         SET detail = 'the library was restored before it was sent again',
+             next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
+         WHERE state = 'unknown' AND detail = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
+        (endpoint, now_ms, rev, SEND_AGAIN),
+    )?;
+    Ok(())
+}
+
 fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     let cutoff = now_ms.saturating_sub(SEND_WITHIN_MS);
     connection.execute(
@@ -2497,6 +2558,7 @@ impl LibraryStore {
                     return Ok("0".to_owned());
                 };
                 let (endpoint, listener) = endpoint_of(connection, account)?;
+                unmark_restored(connection, Some(endpoint), write.now_ms(), write.rev())?;
 
                 // 1. Gather all pending deliveries (on primary listens) and
                 //    unplanned counted listens before mutating any row so

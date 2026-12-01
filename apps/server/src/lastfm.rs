@@ -991,6 +991,7 @@ mod enabled {
                     Some(Ok((matched, stored))) => {
                         // What Last.fm has is known now: plays a restored
                         // library had waiting that it took are not sent.
+                        let mut wake = false;
                         match core.with_library(|_, library| {
                             library.release_hold_guarded(account, cancel.clone())
                         }) {
@@ -1002,14 +1003,15 @@ mod enabled {
                             }
                             Some(Ok(true)) => {
                                 info!("an import has run since the restore: scrobbling resumes");
-                                core.wake_scrobbler();
+                                wake = true;
                             }
                             Some(Err(failed)) => {
                                 error!(error = %failed, "scrobbling could not be resumed after an import")
                             }
                             Some(Ok(false)) | None => {}
                         }
-                        match recheck_unknown(core, account, shows(read, &summary), &cancel) {
+                        let shown = shows(read, synced.as_counted, &summary);
+                        match recheck_unknown(core, account, shown, &cancel) {
                             Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
                                 return finish(JobState::Cancelled, None, Some(&summary));
                             }
@@ -1021,7 +1023,7 @@ mod enabled {
                                     again,
                                     "scrobbles never answered are not at Last.fm, and are sent again"
                                 );
-                                core.wake_scrobbler();
+                                wake = true;
                             }
                             Some(Err(failed)) => {
                                 error!(
@@ -1030,6 +1032,10 @@ mod enabled {
                                 )
                             }
                             Some(Ok(_)) | None => {}
+                        }
+                        // Once what is to be sent is settled, and not before.
+                        if wake {
+                            core.wake_scrobbler();
                         }
                         summary.matched_after = matched as u64;
                         summary.stored = u64::try_from(stored).ok();
@@ -1084,10 +1090,11 @@ mod enabled {
     }
 
     /// What a sync's read can show is missing at Last.fm: nothing when it
-    /// listed no scrobble at all, or not every one held from that stretch. A
-    /// list cut short looks the same as one a scrobble never reached.
-    fn shows(read: Option<Span>, summary: &SyncSummary) -> Option<Span> {
-        read.filter(|_| summary.read > 0 && summary.gone == 0)
+    /// listed no scrobble at all, not as many as Last.fm counted, or not every
+    /// one held from that stretch. A list cut short looks the same as one a
+    /// scrobble never reached.
+    fn shows(read: Option<Span>, as_counted: bool, summary: &SyncSummary) -> Option<Span> {
+        read.filter(|_| as_counted && summary.read > 0 && summary.gone == 0)
     }
 
     /// Records what a sync's read shows of the account's scrobbles that were
@@ -1488,10 +1495,11 @@ mod enabled {
                 gone,
                 ..SyncSummary::default()
             };
-            assert_eq!(super::shows(span, &summary(3, 0)), span);
-            assert_eq!(super::shows(span, &summary(0, 0)), None);
-            assert_eq!(super::shows(span, &summary(3, 1)), None);
-            assert_eq!(super::shows(None, &summary(3, 0)), None);
+            assert_eq!(super::shows(span, true, &summary(3, 0)), span);
+            assert_eq!(super::shows(span, false, &summary(3, 0)), None);
+            assert_eq!(super::shows(span, true, &summary(0, 0)), None);
+            assert_eq!(super::shows(span, true, &summary(3, 1)), None);
+            assert_eq!(super::shows(None, true, &summary(3, 0)), None);
         }
 
         #[test]

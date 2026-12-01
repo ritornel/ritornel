@@ -112,6 +112,30 @@ fn lastfm(fake: &FakeLastfm, chunk: u64) -> Lastfm {
 }
 
 #[test]
+fn a_sync_says_when_a_span_listed_fewer_than_were_counted_in_it() {
+    let read = |chunk: u64, unlisted: Option<u64>| {
+        let fake = FakeLastfm::start("someone", history(12));
+        if let Some(at_s) = unlisted {
+            fake.unlist_at(at_s);
+        }
+        lastfm(&fake, chunk)
+            .source("someone")
+            .until(NOW)
+            .sync(&mut Memory::default(), false)
+            .unwrap()
+    };
+    // In one span, and in spans that were halved.
+    for chunk in [100, 5] {
+        let whole = read(chunk, None);
+        assert!(whole.as_counted);
+        assert_eq!(whole.read, 12);
+        let short = read(chunk, Some(NOW - 3_600));
+        assert!(!short.as_counted);
+        assert_eq!((short.read, short.gone), (11, 0));
+    }
+}
+
+#[test]
 fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_nothing() {
     let fake = FakeLastfm::start("someone", history(40));
     fake.set_loved(vec![("Invented Artist 1", "Invented Song 2", NOW - 9_000)]);

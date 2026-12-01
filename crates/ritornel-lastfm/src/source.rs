@@ -471,6 +471,7 @@ impl LastfmSource<'_> {
         // The last span pushed is the next one read, so the history is read
         // oldest first and each span's end is a cursor that holds.
         let mut spans = vec![(start, now, to_read)];
+        let mut as_counted = true;
         while let Some((from, to, counted)) = spans.pop() {
             if from >= to {
                 continue;
@@ -505,6 +506,7 @@ impl LastfmSource<'_> {
                 return Ok(synced);
             }
             let read_count = records.len() as u64;
+            as_counted &= read_count == theirs;
             let stored = sink.commit(Batch {
                 records,
                 span: Span {
@@ -541,6 +543,8 @@ impl LastfmSource<'_> {
             return Ok(synced);
         }
         synced.loves = Some(sink.loves(loves)?);
+        // The whole, too: a span that was halved counts again for each half.
+        synced.as_counted = as_counted && to_read == Some(synced.read);
         Ok(synced)
     }
 }

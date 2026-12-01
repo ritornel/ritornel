@@ -147,13 +147,20 @@ fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_wi
     assert!(hub.fake.scrobbled().is_empty());
     assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
 
+    // Nor does one that lists fewer than Last.fm counts: what it leaves out
+    // may be the play.
     let before = u64::try_from(T0 / 1000).unwrap() - 3_600;
-    hub.fake.add([FakeScrobble::new(
-        before,
-        "Calla Brandt",
-        "Glasshouse",
-        "Low Tide",
-    )]);
+    for (at_s, title) in [(before, "Low Tide"), (before + 600, "High Tide")] {
+        hub.fake
+            .add([FakeScrobble::new(at_s, "Calla Brandt", "Glasshouse", title)]);
+    }
+    hub.fake.unlist_at(before + 600);
+    import(&hub, 0x64);
+    scrobble(&hub);
+    assert!(hub.fake.scrobbled().is_empty());
+    assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
+
+    hub.fake.remove_at(before + 600);
     import(&hub, 0x62);
     scrobble(&hub);
     assert_eq!(
