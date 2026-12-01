@@ -26,6 +26,8 @@ use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server}
 
 use super::support::{self, album, bounded, key};
 
+/// What a satellite keeps of its hub's masters and covers.
+mod cache;
 /// Ending a link, joining again, and replacing a link's token.
 mod changes;
 
@@ -1068,8 +1070,8 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::copy(fixtures.join(fixture), folder.join("01.flac")).unwrap();
         }
-        // A cache smaller than any master: each is let go once two newer
-        // are kept, the one playing and the one pulled after it.
+        // A cache smaller than any master: each is let go once another is
+        // pulled, unless it plays.
         let (_hub, _hub_client, _desk, mut desk_client) =
             linked_player_with(&scratch, 100, Some(1)).await;
         let songs = desk_client.list_open(&songs()).await.unwrap();
@@ -1083,7 +1085,8 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
             .collect();
         assert!(ids.len() >= 3, "{ids:?}");
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids }).await;
-        // Each played, and only the last two are kept.
+        // Each played, and only the last is kept, and the one before it if
+        // that still played as the last was pulled.
         let window = desk_client
             .call::<QueueWindow>(&QueueWindowParams {
                 player: None,
@@ -1103,7 +1106,7 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
         let kept = std::fs::read_dir(scratch.data_dir("desk").join("cache").join("audio"))
             .unwrap()
             .count();
-        assert_eq!(kept, 2);
+        assert!((1..=2).contains(&kept), "{kept}");
     })
     .await;
 }
@@ -2089,6 +2092,8 @@ struct Relay {
     holds_after: Arc<std::sync::Mutex<Option<&'static [u8]>>>,
     /// Everything the hub has sent through it, on every connection.
     heard: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Everything the satellite has sent through it, a connection each.
+    asked: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Relay {
@@ -2115,12 +2120,15 @@ impl Relay {
         let holding_after = Arc::clone(&holds_after);
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hearing = Arc::clone(&heard);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asking = Arc::clone(&asked);
         tokio::spawn(async move {
             while let Ok((satellite, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let held = Arc::clone(&held);
                 let holding_after = Arc::clone(&holding_after);
                 let hearing = Arc::clone(&hearing);
+                let asking = Arc::clone(&asking);
                 tokio::spawn(async move {
                     let Ok(satellite) = acceptor.accept(satellite).await else {
                         return;
@@ -2131,8 +2139,19 @@ impl Relay {
                     };
                     let (mut from_satellite, mut to_satellite) = tokio::io::split(satellite);
                     let (mut from_hub, mut to_hub) = tokio::io::split(hub);
+                    let connection = {
+                        let mut asked = asking.lock().unwrap();
+                        asked.push(Vec::new());
+                        asked.len() - 1
+                    };
                     tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut from_satellite, &mut to_hub).await;
+                        let mut chunk = vec![0; 16 * 1024];
+                        while let Ok(read @ 1..) = from_satellite.read(&mut chunk).await {
+                            asking.lock().unwrap()[connection].extend_from_slice(&chunk[..read]);
+                            if to_hub.write_all(&chunk[..read]).await.is_err() {
+                                break;
+                            }
+                        }
                         let _ = to_hub.shutdown().await;
                     });
                     let mut chunk = vec![0; 16 * 1024];
@@ -2164,7 +2183,24 @@ impl Relay {
             holding,
             holds_after,
             heard,
+            asked,
         }
+    }
+
+    /// How many requests for `route` each connection the satellite made
+    /// through it carried, of those that carried any.
+    fn requests(&self, route: &str) -> Vec<usize> {
+        let asks = format!("GET {route}/").into_bytes();
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .map(|sent| {
+                sent.windows(asks.len())
+                    .filter(|seen| *seen == asks)
+                    .count()
+            })
+            .filter(|requests| *requests > 0)
+            .collect()
     }
 
     /// How many of the hub's library events have come through it.

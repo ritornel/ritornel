@@ -4,7 +4,7 @@
 //! done off the player ([`HubCatalog::fetch`]), which answers meanwhile.
 //! See "Hub and satellites" in docs/internals/linking.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,14 +52,64 @@ struct PersistedCache {
     copies: HashMap<Id, Vec<HubCopy>>,
     #[serde(default)]
     tracks: HashMap<Id, TrackSummary>,
+    /// What each kept master's bytes hash to, by the name of its file.
+    #[serde(default)]
+    digests: HashMap<String, String>,
+    /// The current entry's track, whose summary is kept whether or not its
+    /// master is.
+    #[serde(default)]
+    shown: Option<Id>,
 }
 
 #[derive(Debug, Default)]
 struct CacheState {
     copies: HashMap<Id, Vec<HubCopy>>,
     tracks: HashMap<Id, TrackSummary>,
+    digests: HashMap<String, String>,
+    shown: Option<Id>,
+    /// The revisions of a master that could not be decoded here, though they
+    /// came whole: another copy is tried before one of them.
+    undecodable: HashSet<(Id, i64)>,
     listener: Option<Id>,
     fetch_failures: HashMap<Id, FetchFailure>,
+}
+
+impl CacheState {
+    /// Whether a track's summary is kept however many others there are.
+    fn keeps(&self, appearance: &Id) -> bool {
+        self.copies.contains_key(appearance) || self.shown.as_ref() == Some(appearance)
+    }
+}
+
+/// A kept master, as [`HubCache::check`] found it.
+enum Checked {
+    /// It is the file that was pulled.
+    Sound(FileFacts),
+    /// It has the right length, and nothing says what it should hold: a build
+    /// that kept no digest pulled it.
+    Unknown(FileFacts),
+}
+
+impl Checked {
+    fn facts(self) -> FileFacts {
+        match self {
+            Self::Sound(facts) | Self::Unknown(facts) => facts,
+        }
+    }
+}
+
+/// What the bytes of the file at `path` hash to.
+fn digest_of(path: &Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// The name of a kept master's file, which its digest is kept by.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Since-boot master-pull and audio-cache statistics kept in memory on a
@@ -101,6 +151,8 @@ impl HubCache {
                     Ok(persisted) => {
                         state.copies = persisted.copies;
                         state.tracks = persisted.tracks;
+                        state.digests = persisted.digests;
+                        state.shown = persisted.shown;
                     }
                     Err(error) => {
                         warn!(%error, path = %path.display(), "the cached audio index could not be read; starting empty");
@@ -154,28 +206,87 @@ impl HubCache {
             .clone()
     }
 
-    /// Returns a cached master on disk for `appearance`, if one is known and
-    /// its size still matches what the hub advertised.
-    pub(crate) fn cached_copy(&self, appearance: Id, cache_dir: &Path) -> Option<Copy> {
-        let copies = {
-            let state = self.lock();
-            state.copies.get(&appearance).cloned()?
-        };
-        for copy in &copies {
+    /// Whether a master of `appearance` is kept with the length the hub gave
+    /// it. Its bytes are not read.
+    fn is_cached(&self, appearance: Id, cache_dir: &Path) -> bool {
+        self.kept_file(appearance, cache_dir).is_some()
+    }
+
+    /// Where a master of `appearance` is kept, if one is. Its bytes are not
+    /// read.
+    pub(crate) fn kept_file(&self, appearance: Id, cache_dir: &Path) -> Option<PathBuf> {
+        let state = self.lock();
+        state.copies.get(&appearance)?.iter().find_map(|copy| {
             let kept = kept_path(cache_dir, copy);
-            if let Some(facts) = facts_of(&kept).filter(|facts| facts.size_bytes == copy.size_bytes)
-            {
-                return Some(Copy::fetched(
-                    copy.source_item_id,
-                    copy.revision,
-                    copy.asset_id,
-                    copy.duration_ms,
-                    kept,
-                    facts,
-                ));
+            kept_facts(&kept, copy).map(|_| kept)
+        })
+    }
+
+    /// A kept master of `appearance` whose bytes are still those that were
+    /// pulled, for when the hub cannot be asked. One with no digest to hold it
+    /// to is taken as it is. It reads the whole file, so it is never called
+    /// with the player held.
+    pub(crate) fn cached_copy(&self, appearance: Id, cache_dir: &Path) -> Option<Copy> {
+        let copies = self.lock().copies.get(&appearance).cloned()?;
+        copies.iter().find_map(|copy| {
+            let kept = kept_path(cache_dir, copy);
+            let facts = self.check(&kept, copy)?.facts();
+            Some(fetched(copy, kept, facts))
+        })
+    }
+
+    /// Reads a kept master through and holds it to the digest taken when it
+    /// was pulled. One that is damaged is removed; a file of another length,
+    /// and one that is not there, is none.
+    fn check(&self, kept: &Path, copy: &HubCopy) -> Option<Checked> {
+        let facts = kept_facts(kept, copy)?;
+        let name = file_name(kept);
+        let Some(expected) = self.lock().digests.get(&name).cloned() else {
+            return Some(Checked::Unknown(facts));
+        };
+        match digest_of(kept) {
+            Ok(digest) if digest == expected => return Some(Checked::Sound(facts)),
+            Ok(_) => {
+                warn!(path = %kept.display(), "a kept master is damaged, and is let go");
+            }
+            Err(error) => {
+                warn!(%error, path = %kept.display(), "a kept master could not be read, and is let go");
             }
         }
+        // Its digest stays until the file is known to be gone, or is replaced
+        // by one with its own: one that cannot be removed is never taken for
+        // one that has none.
+        discard(kept);
         None
+    }
+
+    /// Notes that a copy handed to the player would not decode, so that
+    /// another is tried before it.
+    fn note_undecodable(&self, source_item: Id, revision: i64) {
+        self.lock().undecodable.insert((source_item, revision));
+    }
+
+    /// Leaves the hub's order of `copies` as it is, but for those that would
+    /// not decode here, which are tried again only after the others.
+    fn put_undecodable_last(&self, copies: &mut [HubCopy]) {
+        let state = self.lock();
+        copies.sort_by_key(|copy| {
+            state
+                .undecodable
+                .contains(&(copy.source_item_id, copy.revision))
+        });
+    }
+
+    /// Keeps the summary of the current entry's track on disk from now on, so
+    /// that it is shown as soon as the next run starts.
+    pub(crate) fn keep_shown(&self, appearance: Option<Id>) {
+        let changed = {
+            let mut state = self.lock();
+            std::mem::replace(&mut state.shown, appearance) != appearance
+        };
+        if changed {
+            self.persist_latest();
+        }
     }
 
     /// Returns cached display metadata for `appearance`, if known.
@@ -194,14 +305,25 @@ impl HubCache {
     }
 
     /// Records the on-disk cached copy for `appearance`, replacing any older
-    /// revision list for that appearance, and persists the on-disk index.
-    pub(crate) fn record_cached_copy(&self, appearance: Id, copy: HubCopy) {
+    /// revision list for that appearance, and the digest of a master just
+    /// pulled, by its file's name, and persists the on-disk index.
+    pub(crate) fn record_cached_copy(
+        &self,
+        appearance: Id,
+        copy: HubCopy,
+        digest: Option<(String, String)>,
+    ) {
         let changed = {
             let mut state = self.lock();
+            let mut differs = false;
+            if let Some((name, digest)) = digest {
+                differs = state.digests.get(&name) != Some(&digest);
+                state.digests.insert(name, digest);
+            }
             let desired = vec![copy];
-            let differs = state.copies.get(&appearance) != Some(&desired);
-            if differs {
+            if state.copies.get(&appearance) != Some(&desired) {
                 state.copies.insert(appearance, desired);
+                differs = true;
             }
             differs
         };
@@ -234,15 +356,17 @@ impl HubCache {
             let mut changed = false;
             state.copies.retain(|_, copies| {
                 let before = copies.len();
-                copies.retain(|copy| {
-                    let kept = kept_path(cache_dir, copy);
-                    facts_of(&kept).is_some_and(|facts| facts.size_bytes == copy.size_bytes)
-                });
+                copies.retain(|copy| kept_facts(&kept_path(cache_dir, copy), copy).is_some());
                 if copies.len() != before {
                     changed = true;
                 }
                 !copies.is_empty()
             });
+            let digests = state.digests.len();
+            state
+                .digests
+                .retain(|name, _| cache_dir.join(name).try_exists().unwrap_or(true));
+            changed |= state.digests.len() != digests;
             if changed {
                 trim_uncached_tracks(&mut state);
             }
@@ -264,7 +388,7 @@ impl HubCache {
                 let differs = state.tracks.get(&id) != Some(summary);
                 if differs {
                     state.tracks.insert(id, summary.clone());
-                    if state.copies.contains_key(&id) {
+                    if state.keeps(&id) {
                         persist = true;
                     }
                 }
@@ -311,11 +435,14 @@ impl HubCache {
             let tracks = state
                 .copies
                 .keys()
+                .chain(&state.shown)
                 .filter_map(|id| state.tracks.get(id).map(|summary| (*id, summary.clone())))
                 .collect();
             PersistedCache {
                 copies: state.copies.clone(),
                 tracks,
+                digests: state.digests.clone(),
+                shown: state.shown,
             }
         };
         if let Some(parent) = path.parent()
@@ -349,13 +476,9 @@ impl HubCache {
 
 /// Keeps the in-memory track summary map bounded to [`MAX_MEMORY_TRACKS`]
 /// uncached entries while never evicting metadata belonging to an on-disk
-/// cached master.
+/// cached master or to the current entry.
 fn trim_uncached_tracks(state: &mut CacheState) {
-    let uncached = state
-        .tracks
-        .keys()
-        .filter(|id| !state.copies.contains_key(id))
-        .count();
+    let uncached = state.tracks.keys().filter(|id| !state.keeps(id)).count();
     if uncached <= MAX_MEMORY_TRACKS {
         return;
     }
@@ -363,7 +486,7 @@ fn trim_uncached_tracks(state: &mut CacheState) {
     let evict: Vec<Id> = state
         .tracks
         .keys()
-        .filter(|id| !state.copies.contains_key(id))
+        .filter(|id| !state.keeps(id))
         .take(excess)
         .copied()
         .collect();
@@ -383,12 +506,11 @@ pub(crate) struct HubCatalog {
 }
 
 /// A non-blocking view of [`HubCatalog`] used while the player lock is held:
-/// never issues hub RPCs. While the hub is online, returns `Copy::elsewhere`
-/// so the pull thread revalidates copies and metadata off the player lock;
-/// when the hub is away, serves cached masters directly from disk.
+/// it never asks the hub and reads no master. Every copy is elsewhere, so the
+/// pull thread revalidates it with the hub, or checks the one kept while the
+/// hub is away, off the player lock.
 #[derive(Debug)]
 pub(crate) struct LocalHubCatalog {
-    uplink: Arc<Uplink>,
     cache: PathBuf,
     index: Arc<HubCache>,
 }
@@ -424,6 +546,23 @@ fn kept_path(cache: &Path, copy: &HubCopy) -> PathBuf {
     } else {
         cache.join(format!("{name}.{extension}"))
     }
+}
+
+/// A kept master's facts, if it is there and as long as the hub says.
+fn kept_facts(kept: &Path, copy: &HubCopy) -> Option<FileFacts> {
+    facts_of(kept).filter(|facts| facts.size_bytes == copy.size_bytes)
+}
+
+/// A copy of the hub's as the player opens it, kept at `kept`.
+fn fetched(copy: &HubCopy, kept: PathBuf, facts: FileFacts) -> Copy {
+    Copy::fetched(
+        copy.source_item_id,
+        copy.revision,
+        copy.asset_id,
+        copy.duration_ms,
+        kept,
+        facts,
+    )
 }
 
 /// A track as the hub showed it.
@@ -474,7 +613,6 @@ impl HubCatalog {
     /// disk, never issuing hub RPCs.
     pub(crate) fn local(&self) -> LocalHubCatalog {
         LocalHubCatalog {
-            uplink: Arc::clone(&self.uplink),
             cache: self.cache.clone(),
             index: Arc::clone(&self.index),
         }
@@ -517,7 +655,8 @@ impl HubCatalog {
 
     /// Pulls the first of the hub's copies of an appearance that can be
     /// pulled into the cache, unless one is kept already, and returns it as
-    /// the player opens it. It may take as long as the master takes to
+    /// the player opens it. While the hub is known not to answer, a kept one
+    /// is returned without asking it again. It may take as long as the master takes to
     /// cross the network, so it is done off the player. Once `cancel` says
     /// so, or its sender has gone, a pull under way ends and its partial
     /// file is removed before this returns.
@@ -526,7 +665,13 @@ impl HubCatalog {
         appearance: Id,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<Copy, Error> {
-        let copies = match self.offered(appearance) {
+        if self.uplink.away()
+            && let Some(copy) = self.index.cached_copy(appearance, &self.cache)
+        {
+            self.index.record_cache_hit();
+            return Ok(copy);
+        }
+        let mut copies = match self.offered(appearance) {
             Offered::Answered(LinkCopies { copies }) => {
                 // Revalidate display metadata while the hub is online so
                 // retagged titles/albums/artists stay fresh.
@@ -557,6 +702,7 @@ impl HubCatalog {
                 "the hub has no copy of this track".to_owned(),
             ));
         }
+        self.index.put_undecodable_last(&mut copies);
         let mut last = Error::Playback("the hub has no copy of this track".to_owned());
         let mut all_unreachable = true;
         for copy in &copies {
@@ -564,20 +710,16 @@ impl HubCatalog {
                 return Err(stopping());
             }
             match self.pull(appearance, copy, cancel) {
-                Ok(path) => {
-                    let Some(facts) = facts_of(&path) else {
-                        all_unreachable = false;
-                        continue;
-                    };
-                    self.learn(|index| index.record_cached_copy(appearance, copy.clone()));
-                    return Ok(Copy::fetched(
-                        copy.source_item_id,
-                        copy.revision,
-                        copy.asset_id,
-                        copy.duration_ms,
+                Ok(pulled) => {
+                    let Pulled {
                         path,
                         facts,
-                    ));
+                        digest,
+                    } = pulled;
+                    self.learn(|index| {
+                        index.record_cached_copy(appearance, copy.clone(), digest);
+                    });
+                    return Ok(fetched(copy, path, facts));
                 }
                 Err(error) => {
                     if !matches!(error, Error::HubUnreachable(_)) {
@@ -586,6 +728,11 @@ impl HubCatalog {
                     last = error;
                 }
             }
+        }
+        // The hub went as it was asked for them.
+        if all_unreachable && let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
+            self.index.record_cache_hit();
+            return Ok(copy);
         }
         let failure = if all_unreachable {
             FetchFailure::Unreachable
@@ -604,7 +751,7 @@ impl HubCatalog {
         appearance: Id,
         copy: &HubCopy,
         cancel: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<PathBuf, Error> {
+    ) -> Result<Pulled, Error> {
         let token = self.uplink.token();
         let pulled = self.pull_once(appearance, copy, &token, cancel);
         let now = self.uplink.token();
@@ -620,14 +767,19 @@ impl HubCatalog {
         copy: &HubCopy,
         token: &SessionToken,
         cancel: &tokio::sync::watch::Receiver<bool>,
-    ) -> Result<PathBuf, Error> {
+    ) -> Result<Pulled, Error> {
         let kept = self.kept(copy);
-        // Kept already. A kept master's time is never changed: the player
-        // may have it open, and a file whose time changes is one it no
-        // longer plays. So the cache lets go of the oldest pulled first.
-        if facts_of(&kept).is_some_and(|facts| facts.size_bytes == copy.size_bytes) {
+        // Kept already, as it was pulled. A kept master's time is never
+        // changed: the player may have it open, and a file whose time changes
+        // is one it no longer plays. So the cache lets go of the oldest pulled
+        // first.
+        if let Some(Checked::Sound(facts)) = self.index.check(&kept, copy) {
             self.index.record_cache_hit();
-            return Ok(kept);
+            return Ok(Pulled {
+                path: kept,
+                facts,
+                digest: None,
+            });
         }
         self.index.record_cache_miss();
         let route_to = self.uplink.route().ok_or(Error::HubUnreachable(
@@ -683,6 +835,11 @@ impl HubCatalog {
         };
         match pulled {
             Ok(bytes) if bytes == copy.size_bytes => {
+                // Of what the file holds, so that a kept master is held to
+                // what was written.
+                let digest = digest_of(&part)
+                    .inspect_err(|_| discard(&part))
+                    .map_err(Error::Io)?;
                 let Some(renamed) = self.uplink.while_linked(|| std::fs::rename(&part, &kept))
                 else {
                     discard(&part);
@@ -701,7 +858,13 @@ impl HubCatalog {
                     ms = duration_ms,
                     "a master was pulled from the hub"
                 );
-                Ok(kept)
+                Ok(Pulled {
+                    facts: facts_of(&kept).ok_or_else(|| {
+                        Error::Playback("the master pulled is no longer here".to_owned())
+                    })?,
+                    digest: Some((file_name(&kept), digest)),
+                    path: kept,
+                })
             }
             Ok(bytes) => {
                 discard(&part);
@@ -724,6 +887,14 @@ impl HubCatalog {
             }
         }
     }
+}
+
+/// A master kept in the cache, checked or just pulled.
+struct Pulled {
+    path: PathBuf,
+    facts: FileFacts,
+    /// Its file's name and what its bytes hash to, where it was just pulled.
+    digest: Option<(String, String)>,
 }
 
 /// What a pull the server's stop ended says.
@@ -771,7 +942,7 @@ pub(crate) fn cache_usage(cache: &Path) -> (u64, u64) {
     let mut bytes = 0_u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "part") {
+        if is_partial(&path) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -789,10 +960,9 @@ pub(crate) fn cache_usage(cache: &Path) -> (u64, u64) {
 }
 
 /// Lets the oldest masters kept in `cache` go until it holds no more than
-/// `limit` bytes. It never lets go of `keep`, the one just pulled, nor of
-/// the newest other, which is playing or about to, nor of one being
-/// pulled.
-pub(crate) fn trim(cache: &Path, limit: u64, keep: Option<&Path>) {
+/// `limit` bytes. It never lets go of one of `keep`, which the player has
+/// open or is about to, nor of one being pulled.
+pub(crate) fn trim(cache: &Path, limit: u64, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(cache) else {
         return;
     };
@@ -807,21 +977,12 @@ pub(crate) fn trim(cache: &Path, limit: u64, keep: Option<&Path>) {
         .iter()
         .fold(0_u64, |total, (_, size, _)| total.saturating_add(*size));
     kept.sort();
-    let pulling = |path: &Path| {
-        path.extension()
-            .is_some_and(|extension| extension == "part")
-    };
-    let newest = kept
-        .iter()
-        .rev()
-        .find(|(_, _, path)| Some(path.as_path()) != keep && !pulling(path))
-        .map(|(_, _, path)| path.clone());
     for (_, size, path) in kept {
-        if Some(path.as_path()) == keep || Some(&path) == newest.as_ref() || pulling(&path) {
-            continue;
-        }
         if total <= limit {
             break;
+        }
+        if keep.contains(&path) || is_partial(&path) {
+            continue;
         }
         if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
@@ -831,24 +992,28 @@ pub(crate) fn trim(cache: &Path, limit: u64, keep: Option<&Path>) {
     }
 }
 
+/// Whether a file of the cache is one being pulled.
+fn is_partial(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "part")
+}
+
 /// Tidies the cache as the server starts, when no pull can be under way:
 /// what a pull cut off left is let go, and the cache is brought within
-/// `limit`, which may have been lowered since it was filled.
-pub(crate) fn tidy(cache: &Path, limit: u64) {
+/// `limit`, which may have been lowered since it was filled, sparing `keep`.
+pub(crate) fn tidy(cache: &Path, limit: u64, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(cache) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "part")
+        if is_partial(&path)
             && let Err(error) = std::fs::remove_file(&path)
         {
             warn!(%error, path = %path.display(), "a master cut off as it was pulled could not be let go");
         }
     }
-    trim(cache, limit, None);
+    trim(cache, limit, keep);
 }
 
 impl Catalog for HubCatalog {
@@ -889,58 +1054,10 @@ impl Catalog for HubCatalog {
         Ok(shown)
     }
 
-    /// The first of the hub's copies that is kept here, or, where none
-    /// is, the first as one to be fetched. The hub has chosen their order.
-    /// While the hub does not answer, a cached master already on disk still
-    /// plays; otherwise returns [`Error::HubUnreachable`] so the player does
-    /// not mistake hub silence for a missing track.
-    fn copies(&self, appearance: Id, _server: Id) -> Result<Vec<Copy>, Error> {
-        let copies = match self.offered(appearance) {
-            Offered::Answered(LinkCopies { copies }) => {
-                if copies.is_empty() {
-                    self.learn(|index| index.forget_copies(appearance));
-                }
-                copies
-            }
-            Offered::Unreachable(why) => {
-                if let Some(copy) = self.index.cached_copy(appearance, &self.cache) {
-                    self.index.record_cache_hit();
-                    return Ok(vec![copy]);
-                }
-                return Err(Error::HubUnreachable(why));
-            }
-            Offered::Failed(error) => return Err(error),
-        };
-        for copy in &copies {
-            let kept = self.kept(copy);
-            if let Some(facts) = facts_of(&kept).filter(|facts| facts.size_bytes == copy.size_bytes)
-            {
-                self.learn(|index| {
-                    index.record_cache_hit();
-                    index.record_cached_copy(appearance, copy.clone());
-                });
-                return Ok(vec![Copy::fetched(
-                    copy.source_item_id,
-                    copy.revision,
-                    copy.asset_id,
-                    copy.duration_ms,
-                    kept,
-                    facts,
-                )]);
-            }
-        }
-        Ok(copies
-            .first()
-            .map(|copy| {
-                Copy::elsewhere(
-                    copy.source_item_id,
-                    copy.revision,
-                    copy.asset_id,
-                    copy.duration_ms,
-                )
-            })
-            .into_iter()
-            .collect())
+    /// Elsewhere until it is [fetched](Self::fetch), which checks one that is
+    /// kept.
+    fn copies(&self, appearance: Id, server: Id) -> Result<Vec<Copy>, Error> {
+        self.local().copies(appearance, server)
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {
@@ -961,7 +1078,7 @@ impl Catalog for HubCatalog {
             Err(Error::HubUnreachable(_))
                 if appearances
                     .iter()
-                    .all(|id| self.index.cached_copy(*id, &self.cache).is_some()) =>
+                    .all(|id| self.index.is_cached(*id, &self.cache)) =>
             {
                 Ok(None)
             }
@@ -1003,18 +1120,10 @@ impl Catalog for LocalHubCatalog {
             .collect())
     }
 
-    fn copies(&self, appearance: Id, _server: Id) -> Result<Vec<Copy>, Error> {
-        // Use the offline cache directly only when the hub is known to be away.
-        // While the hub is online (or not yet known away), always hand off to
-        // the pull thread off the player lock so `link.copies` revalidates the
-        // current revision and metadata (hitting local disk without re-downloading
-        // when the revision matches).
-        if self.uplink.away()
-            && let Some(copy) = self.index.cached_copy(appearance, &self.cache)
-        {
-            self.index.record_cache_hit();
-            return Ok(vec![copy]);
-        }
+    /// Elsewhere, whether or not a master is kept: the pull thread asks the
+    /// hub for the current revision, and reads a kept master through before
+    /// it is played. Neither is done with the player held.
+    fn copies(&self, _appearance: Id, _server: Id) -> Result<Vec<Copy>, Error> {
         Ok(vec![Copy::elsewhere(
             Id::from_bytes([0; 16]),
             0,
@@ -1023,7 +1132,12 @@ impl Catalog for LocalHubCatalog {
         )])
     }
 
+    fn could_not_play(&self, source_item: Id, revision_no: i64) {
+        self.index.note_undecodable(source_item, revision_no);
+    }
+
     fn discard_fetched(&self, copy: &Copy) {
+        self.could_not_play(copy.source_item(), copy.revision_no());
         if let Some(path) = copy.path(&HashMap::new())
             && path.parent() == Some(self.cache.as_path())
             && facts_of(&path) == Some(copy.facts())
@@ -1053,11 +1167,118 @@ impl Catalog for LocalHubCatalog {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{HubCache, tidy, trim};
+    use ritornel_contract::{HubCopy, Id};
+
+    use ritornel_engine::playback::Catalog;
+
+    use super::{Checked, HubCache, LocalHubCatalog, digest_of, file_name, kept_path, tidy, trim};
     use crate::testing::Scratch;
 
+    fn copy(item: u8, size_bytes: u64) -> HubCopy {
+        HubCopy {
+            source_item_id: Id::from_bytes([item; 16]),
+            revision: 1,
+            asset_id: Id::from_bytes([item; 16]),
+            duration_ms: 1_000,
+            size_bytes,
+            extension: "flac".to_owned(),
+        }
+    }
+
     #[test]
-    fn the_oldest_masters_go_until_the_cache_fits_but_never_the_newest_two_or_one_being_pulled() {
+    fn a_kept_master_is_held_to_its_digest_and_let_go_when_it_is_damaged() {
+        let scratch = Scratch::new();
+        let index = scratch.path().join("audio-index.json");
+        let (appearance, copy) = (Id::from_bytes([9; 16]), copy(1, 64));
+        let kept = kept_path(scratch.path(), &copy);
+        std::fs::write(&kept, [7; 64]).unwrap();
+        let cache = HubCache::open(Some(index.clone()));
+        cache.record_cached_copy(appearance, copy.clone(), None);
+        // With no digest there is nothing to hold it to.
+        assert!(matches!(
+            cache.check(&kept, &copy),
+            Some(Checked::Unknown(_))
+        ));
+        assert!(cache.cached_copy(appearance, scratch.path()).is_some());
+
+        let digest = (file_name(&kept), digest_of(&kept).unwrap());
+        cache.record_cached_copy(appearance, copy.clone(), Some(digest));
+        let cache = HubCache::open(Some(index));
+        assert!(matches!(cache.check(&kept, &copy), Some(Checked::Sound(_))));
+
+        std::fs::write(&kept, [8; 64]).unwrap();
+        assert!(cache.is_cached(appearance, scratch.path()));
+        assert!(cache.cached_copy(appearance, scratch.path()).is_none());
+        assert!(!kept.exists());
+    }
+
+    /// A damaged master in a folder nothing can be removed from stays refused,
+    /// though the cache is tidied and its index opened again.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_master_that_cannot_be_removed_is_never_played() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let index = scratch.path().join("audio-index.json");
+        let audio = scratch.path().join("audio");
+        std::fs::create_dir(&audio).unwrap();
+        let (appearance, copy) = (Id::from_bytes([9; 16]), copy(1, 64));
+        let kept = kept_path(&audio, &copy);
+        std::fs::write(&kept, [7; 64]).unwrap();
+        let cache = HubCache::open(Some(index.clone()));
+        let digest = (file_name(&kept), digest_of(&kept).unwrap());
+        cache.record_cached_copy(appearance, copy.clone(), Some(digest));
+        std::fs::write(&kept, [8; 64]).unwrap();
+
+        let allow = |mode| {
+            std::fs::set_permissions(&audio, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        for _ in 0..2 {
+            assert!(cache.check(&kept, &copy).is_none());
+            assert!(cache.cached_copy(appearance, &audio).is_none());
+            cache.prune_missing(&audio);
+        }
+        let reopened = HubCache::open(Some(index));
+        assert!(reopened.cached_copy(appearance, &audio).is_none());
+        allow(0o700);
+
+        // Pulled again, it plays.
+        std::fs::write(&kept, [7; 64]).unwrap();
+        let digest = (file_name(&kept), digest_of(&kept).unwrap());
+        cache.record_cached_copy(appearance, copy, Some(digest));
+        assert!(cache.cached_copy(appearance, &audio).is_some());
+        // Once it is gone, so is what it was held to.
+        std::fs::remove_file(&kept).unwrap();
+        cache.prune_missing(&audio);
+        assert!(cache.lock().digests.is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_would_not_decode_is_tried_after_the_others() {
+        let cache = HubCache::open(None);
+        let mut copies = [copy(1, 64), copy(2, 64), copy(3, 64)];
+        let order = |copies: &[HubCopy]| -> Vec<u8> {
+            copies
+                .iter()
+                .map(|copy| copy.source_item_id.as_bytes()[0])
+                .collect()
+        };
+        cache.put_undecodable_last(&mut copies);
+        assert_eq!(order(&copies), [1, 2, 3]);
+        // As the player says of one that failed as it played.
+        let local = LocalHubCatalog {
+            cache: std::path::PathBuf::new(),
+            index: std::sync::Arc::new(cache),
+        };
+        local.could_not_play(copies[0].source_item_id, 1);
+        local.index.put_undecodable_last(&mut copies);
+        assert_eq!(order(&copies), [2, 3, 1]);
+    }
+
+    #[test]
+    fn the_oldest_masters_go_until_the_cache_fits_but_never_one_to_be_kept_or_being_pulled() {
         let scratch = Scratch::new();
         let cache = scratch.path().join("audio");
         std::fs::create_dir_all(&cache).unwrap();
@@ -1071,15 +1292,8 @@ mod tests {
             let at = start + Duration::from_secs(60 * u64::try_from(at).unwrap());
             file.set_modified(at).unwrap();
         }
-        // The one just pulled is the oldest of all, as a file whose time was
-        // set by a clock that was wrong could be.
-        let keep = cache.join("d.flac");
-        std::fs::File::options()
-            .append(true)
-            .open(&keep)
-            .unwrap()
-            .set_modified(start - Duration::from_secs(60))
-            .unwrap();
+        // The oldest kept plays again, and the newest was just pulled.
+        let keep = [cache.join("a.flac"), cache.join("d.flac")];
 
         let left = || {
             let mut left: Vec<_> = std::fs::read_dir(&cache)
@@ -1089,18 +1303,16 @@ mod tests {
             left.sort();
             left
         };
-        // The newest besides it, which plays, stays too, and so does the
-        // one being pulled.
-        trim(&cache, 300, Some(&keep));
-        assert_eq!(left(), ["c.flac", "d.flac", "e.part"]);
-        // A cache already within its limit loses nothing.
-        trim(&cache, 300, Some(&keep));
-        assert_eq!(left(), ["c.flac", "d.flac", "e.part"]);
+        // The two between go, oldest first, and no more than need to.
+        trim(&cache, 400, &keep);
+        assert_eq!(left(), ["a.flac", "c.flac", "d.flac", "e.part"]);
+        trim(&cache, 1, &keep);
+        assert_eq!(left(), ["a.flac", "d.flac", "e.part"]);
 
         // As the server starts, a pull cut off is let go, and a limit
-        // lowered since is kept to, sparing the newest.
-        tidy(&cache, 100);
-        assert_eq!(left(), ["c.flac"]);
+        // lowered since is kept to, sparing what the player is paused on.
+        tidy(&cache, 1, &keep[..1]);
+        assert_eq!(left(), ["a.flac"]);
     }
 
     #[test]
@@ -1132,6 +1344,7 @@ mod tests {
                             size_bytes: 64,
                             extension: "flac".to_owned(),
                         },
+                        None,
                     );
                 });
             }

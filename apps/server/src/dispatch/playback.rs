@@ -182,7 +182,14 @@ fn bare(appearance: Id) -> TrackSummary {
 
 impl Core {
     /// Gives the server its player.
-    pub(crate) fn set_player(&self, player: Player) {
+    pub(crate) fn set_player(&self, mut player: Player) {
+        // A satellite's player is restored with no library to read: what is
+        // kept here of its hub's says what it is paused on.
+        if let (Some(hub), Some(appearance)) = (self.hub_catalog(), player.unshown())
+            && let Ok(Some(track)) = hub.local().track(appearance)
+        {
+            player.show(appearance, track);
+        }
         self.player_state_changed(&self.playback_state(&self.own, &player.state()));
         *self.own.lock() = Some(player);
         self.has_player.store(true, Ordering::SeqCst);
@@ -350,7 +357,7 @@ impl Core {
         self.note_sounding(on, player);
         let (done, events) = worked.map_err(refused)?;
         let state = player.state();
-        let wants = player.wanted().is_some();
+        let wants = player.wanted().is_some() || (hub.is_some() && player.unshown().is_some());
         drop(library);
         self.publish_player(on, events, Some(state));
         if wants {
@@ -408,8 +415,58 @@ impl Core {
         let bytes = bytes.unwrap_or(DEFAULT_CACHE_BYTES);
         let _ = self.cache_bytes.set(bytes);
         let cache = self.audio_cache();
-        crate::hub_catalog::tidy(&cache, bytes);
+        let keep = self
+            .own
+            .lock()
+            .as_ref()
+            .map_or_else(Vec::new, |player| self.playing_masters(player));
+        crate::hub_catalog::tidy(&cache, bytes, &keep);
         self.hub_cache.prune_missing(&cache);
+    }
+
+    /// The kept masters the player is on, which the cache never lets go of:
+    /// those it has loaded and prepared, and the current entry's, which it
+    /// opens again after a restart.
+    fn playing_masters(&self, player: &Player) -> Vec<std::path::PathBuf> {
+        let mut masters = player.files();
+        masters.extend(
+            player
+                .current_appearance()
+                .and_then(|current| self.hub_cache.kept_file(current, &self.audio_cache())),
+        );
+        masters
+    }
+
+    /// On a satellite, reads what the current entry shows, while the player
+    /// does not know it: from what is kept here, or from the hub, with the
+    /// player let go.
+    pub(crate) fn show_current(&self) {
+        let Some(hub) = self.hub_catalog() else {
+            return;
+        };
+        let Some(appearance) = self.own.lock().as_ref().and_then(Player::unshown) else {
+            return;
+        };
+        let kept = hub.local().track(appearance);
+        let track = match kept {
+            Ok(Some(track)) => Some(track),
+            _ => hub
+                .tracks(&[appearance])
+                .ok()
+                .and_then(|tracks| tracks.into_iter().flatten().next()),
+        };
+        let Some(track) = track else { return };
+        let mut player = self.own.lock();
+        // Read through a link that has ended or been made again meanwhile.
+        if !self.uplink().is_some_and(|held| hub.is_through(&held)) {
+            return;
+        }
+        if let Some(player) = player.as_mut()
+            && player.show(appearance, track)
+        {
+            let state = player.state();
+            self.publish_player(&self.own, vec![PlayerEvent::State], Some(state));
+        }
     }
 
     /// Keeps whether the player plays, or is about to, for
@@ -486,8 +543,9 @@ impl Core {
                         .get()
                         .copied()
                         .unwrap_or(DEFAULT_CACHE_BYTES);
-                    let kept = copy.path(&std::collections::HashMap::new());
-                    crate::hub_catalog::trim(&self.audio_cache(), limit, kept.as_deref());
+                    let mut keep = self.playing_masters(player);
+                    keep.extend(copy.path(&std::collections::HashMap::new()));
+                    crate::hub_catalog::trim(&self.audio_cache(), limit, &keep);
                     trimmed_cache = true;
                     Ok(((), player.fetched(fetch, Ok(copy), server, library)?))
                 }
@@ -747,6 +805,14 @@ impl Core {
                     .map(|_| player.save_failing().map(str::to_owned))
             })
         });
+        if self.hub_catalog().is_some() {
+            let current = self
+                .own
+                .lock()
+                .as_ref()
+                .and_then(Player::current_appearance);
+            self.hub_cache.keep_shown(current);
+        }
         match done {
             Some(Some(Err(failed))) => {
                 error!(error = %failed, "the player could not save where it was");

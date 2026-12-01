@@ -203,11 +203,17 @@ pub(crate) fn catalog(library: &LibraryStore, server: Id, tracks: &[Track]) -> (
 struct Away<'a> {
     library: &'a LibraryStore,
     away: &'a std::collections::HashSet<Id>,
+    /// The copies the player said it could not play.
+    blamed: std::sync::Mutex<Vec<(Id, i64)>>,
 }
 
 impl<'a> Away<'a> {
     fn new(library: &'a LibraryStore, away: &'a std::collections::HashSet<Id>) -> Self {
-        Self { library, away }
+        Self {
+            library,
+            away,
+            blamed: Default::default(),
+        }
     }
 }
 
@@ -236,6 +242,10 @@ impl Catalog for Away<'_> {
                 )
             })
             .collect())
+    }
+
+    fn could_not_play(&self, source_item: Id, revision_no: i64) {
+        self.blamed.lock().unwrap().push((source_item, revision_no));
     }
 
     fn first_listener(&self) -> Result<Option<Id>, crate::Error> {
@@ -3978,6 +3988,33 @@ fn a_track_whose_master_is_elsewhere_buffers_and_plays_once_it_is_fetched() {
             .collect::<Vec<_>>(),
         rig.tracks[..2]
     );
+}
+
+/// A copy that opens and then cannot be decoded on, after some of it was
+/// heard, is named to the catalog, which offers another before it.
+#[test]
+fn a_copy_that_fails_as_it_plays_is_named_to_the_catalog() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.fake.cut(file(0), 3_000);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    rig.hand_back(wanted, Ok(()));
+    rig.pass(2_000);
+    assert_eq!(rig.began.len(), 1);
+    rig.fake.advance(1_000);
+    let copy = rig
+        .library
+        .copies(rig.tracks[0], rig.identity.server_id)
+        .unwrap()
+        .remove(0);
+    let catalog = Away::new(&rig.library, &rig.away);
+    rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+    assert_eq!(
+        *catalog.blamed.lock().unwrap(),
+        [(copy.source_item(), copy.revision_no())]
+    );
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
 }
 
 #[test]
