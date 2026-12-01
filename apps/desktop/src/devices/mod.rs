@@ -902,12 +902,17 @@ impl DevicesPage {
                                                     .text_size(px(12.5))
                                                     .line_height(px(20.))
                                                     .text_color(theme::dim())
-                                                    .child(match words::after_sync(detail) {
-                                                        Some(then) => {
-                                                            format!("{last} · {then}")
-                                                        }
-                                                        None => last,
-                                                    }),
+                                                    .child(
+                                                        match words::after_sync(
+                                                            detail,
+                                                            devices.wrote(device),
+                                                        ) {
+                                                            Some(then) => {
+                                                                format!("{last} · {then}")
+                                                            }
+                                                            None => last,
+                                                        },
+                                                    ),
                                             )
                                             .child(div().relative().child(about).when(
                                                 card == Some(Card::About),

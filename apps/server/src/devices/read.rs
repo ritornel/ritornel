@@ -358,12 +358,13 @@ fn read_session(
                 run,
             };
             let zone = probe.host_zone.clone().or_else(|| SystemTimekeeper.zone());
-            let mut lines = 0;
-            for (name, bytes) in &logs {
-                let read = log_read(core, target.id, &probe, zone.as_deref(), name, bytes);
-                lines += ingest(library, &read, here, &evidence)?;
-            }
-            Ok(lines)
+            let reads: Vec<DeviceLogRead<'_>> = logs
+                .iter()
+                .map(|(name, bytes)| {
+                    log_read(core, target.id, &probe, zone.as_deref(), name, bytes)
+                })
+                .collect();
+            ingest(library, &reads, here, &evidence)
         })
         .ok_or(ReadFailed::Closed)??
     } else {
@@ -559,24 +560,28 @@ pub(super) fn baseline(
 /// Keeps what is new of a device's logs, and says how many plays that is.
 fn ingest(
     library: &LibraryStore,
-    read: &DeviceLogRead<'_>,
+    reads: &[DeviceLogRead<'_>],
     here: &Here,
     evidence: &DeviceLogInventory,
 ) -> Result<u64, Error> {
-    let done = library.ingest_device_log(read, here.driver.as_ref(), evidence)?;
-    if done.lines > 0 {
-        info!(
-            device = %read.target,
-            log = %read.log,
-            lines = done.lines,
-            matched = done.matched,
-            "plays are read from a device"
-        );
+    let ingested = library.ingest_device_logs(reads, here.driver.as_ref(), evidence)?;
+    let mut lines = 0;
+    for (read, done) in reads.iter().zip(ingested) {
+        if done.lines > 0 {
+            info!(
+                device = %read.target,
+                log = %read.log,
+                lines = done.lines,
+                matched = done.matched,
+                "plays are read from a device"
+            );
+        }
+        if done.possible_repeats > 0 {
+            warn!(device = %read.target, repeats = done.possible_repeats, "lines of a log may be copies");
+        }
+        lines += done.lines;
     }
-    if done.possible_repeats > 0 {
-        warn!(device = %read.target, repeats = done.possible_repeats, "lines of a log may be copies");
-    }
-    Ok(done.lines)
+    Ok(lines)
 }
 
 fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredProbe {

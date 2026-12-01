@@ -602,22 +602,17 @@ pub(crate) fn last_run(detail: &SyncDeviceDetail, clock: &Clock) -> String {
 }
 
 /// What is left to do on the player after a sync: its database is updated by
-/// hand, and the last run changed something since it was connected.
-pub(crate) fn after_sync(detail: &SyncDeviceDetail) -> Option<&'static str> {
-    let connection = &detail.device.connection;
-    let last = detail.device.last_sync.as_ref()?;
+/// hand, and a run `wrote` something since it was connected.
+pub(crate) fn after_sync(detail: &SyncDeviceDetail, wrote: bool) -> Option<&'static str> {
     let manual = detail
         .probe
         .as_ref()
         .is_some_and(|probe| probe.notes.contains(&SyncDeviceProbeNote::DatabaseManual));
-    let since_connected =
-        connection.attached && connection.since_ms.is_some_and(|since| since <= last.at_ms);
     let running = detail
         .run
         .as_ref()
         .is_some_and(|run| run.state != SyncDeviceRunState::Ended);
-    (manual && since_connected && !running && last.actions_done > 0)
-        .then_some("On the player: Database → Update Now")
+    (manual && wrote && !running).then_some("On the player: Database → Update Now")
 }
 
 /// Whether the last run did not start because the plan had changed before the

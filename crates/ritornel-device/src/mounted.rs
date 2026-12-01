@@ -48,10 +48,10 @@ pub trait Family: Send {
     /// What the device says it is.
     fn probe(&self, files: &Files) -> Result<Probe>;
 
-    /// The logs it keeps of what it played: each log's name and its path
-    /// under the storage root.
-    fn logs(&self) -> &'static [(&'static str, &'static str)] {
-        &[]
+    /// The logs it may keep of what it played: each log's name and its path
+    /// under the storage root. One that is not there is passed over.
+    fn logs(&self, _files: &Files) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
     }
 }
 
@@ -785,10 +785,10 @@ impl<F: Family> DeviceSession for MountedSession<F> {
 
     fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
         let mut logs = Vec::new();
-        for (name, path) in self.family.logs() {
-            if let Some(found) = self.files.object(&named(path)?)? {
+        for (name, path) in self.family.logs(&self.files)? {
+            if let Some(found) = self.files.object(&named(&path)?)? {
                 logs.push(PlayLog {
-                    name: (*name).to_owned(),
+                    name,
                     bytes: found.bytes,
                 });
             }
@@ -799,11 +799,11 @@ impl<F: Family> DeviceSession for MountedSession<F> {
     fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let (_, path) = self
             .family
-            .logs()
-            .iter()
-            .find(|(log, _)| *log == name)
+            .logs(&self.files)?
+            .into_iter()
+            .find(|(log, _)| log == name)
             .ok_or(DeviceError::NotFound)?;
-        self.files.read(&named(path)?, offset, len)
+        self.files.read(&named(&path)?, offset, len)
     }
 
     fn storage(&mut self) -> Result<Storage> {

@@ -759,6 +759,17 @@ pub(crate) fn badge(devices: &[SyncDevice]) -> Option<Status> {
     worst
 }
 
+/// Keeps that a device's last run wrote something since it was connected.
+fn note_written(written: &mut HashMap<Id, i64>, device: &SyncDevice) {
+    if let (Some(since), Some(last)) = (device.connection.since_ms, device.last_sync)
+        && device.connection.attached
+        && last.actions_done > 0
+        && since <= last.at_ms
+    {
+        written.insert(device.device_id, since);
+    }
+}
+
 pub(crate) struct Devices {
     link: Entity<Link>,
     notices: Entity<Notices>,
@@ -779,6 +790,10 @@ pub(crate) struct Devices {
     /// How far each device's run has come, as its last event had it: the
     /// bytes written and those there are to write.
     progress: HashMap<Id, (u64, u64)>,
+    /// The connection of each device that a run was last seen to have written
+    /// in, by when that began: a later run that wrote nothing is then the
+    /// last, and what was written is still there.
+    written: HashMap<Id, i64>,
     /// The changes of settings on their way, by device.
     sets: HashMap<Id, Sets>,
     /// Whether the server last known syncs devices.
@@ -827,6 +842,7 @@ impl Devices {
             missed: false,
             doing: HashMap::new(),
             progress: HashMap::new(),
+            written: HashMap::new(),
             sets: HashMap::new(),
             offered: true,
             adding: false,
@@ -1268,6 +1284,11 @@ impl Devices {
                 device.device_id == *id && device.activity == SyncDeviceActivity::Syncing
             })
         });
+        self.written
+            .retain(|id, _| list.iter().any(|device| device.device_id == *id));
+        for device in &list {
+            note_written(&mut self.written, device);
+        }
         let chosen = self.open.as_ref().map(|open| open.id);
         let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == *id));
         let first = in_order(&list).first().map(|device| device.device_id);
@@ -1379,6 +1400,7 @@ impl Devices {
         {
             *listed = detail.device.clone();
         }
+        note_written(&mut self.written, &detail.device);
         let Some(open) = self.opened(id) else {
             return;
         };
@@ -2099,6 +2121,14 @@ impl Devices {
         );
     }
 
+    /// Whether a run was seen to write something to a device since it was
+    /// connected, as long as it is.
+    pub(crate) fn wrote(&self, device: &SyncDevice) -> bool {
+        device.connection.attached
+            && device.connection.since_ms.is_some()
+            && self.written.get(&device.device_id).copied() == device.connection.since_ms
+    }
+
     pub(crate) fn eject(&mut self, cx: &mut Context<Self>) {
         if !self.may_change() {
             return;
@@ -2110,7 +2140,7 @@ impl Devices {
                 (
                     open.id,
                     self.name(&detail.device),
-                    words::after_sync(detail),
+                    words::after_sync(detail, self.wrote(&detail.device)),
                 )
             })
         }) else {

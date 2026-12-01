@@ -4106,47 +4106,57 @@ fn database_manual(name: &str) -> SyncDeviceDetail {
 }
 
 #[test]
-fn a_player_synced_since_it_was_connected_says_to_update_its_database() {
+fn a_player_a_run_wrote_to_says_to_update_its_database() {
     let hint = Some("On the player: Database → Update Now");
-    let synced = database_manual("Player");
-    assert_eq!(words::after_sync(&synced), hint);
-    let without = |change: fn(&mut SyncDeviceDetail)| {
-        let mut device = synced.clone();
-        change(&mut device);
-        words::after_sync(&device)
-    };
-    // Some of it was done.
-    assert_eq!(
-        without(|device| ended_as(device, 4, "stopped", 4, 47)),
-        hint
-    );
-    // Nothing was written.
-    assert_eq!(without(|device| ended_as(device, 4, "failed", 0, 47)), None);
+    let mut device = database_manual("Player");
+    assert_eq!(words::after_sync(&device, true), hint);
+    assert_eq!(words::after_sync(&device, false), None);
+    device.run = Some(running(5, true));
+    assert_eq!(words::after_sync(&device, true), None);
     // It updates its database by itself, or keeps none.
-    assert_eq!(without(|device| device.probe = None), None);
-    // Connected again since, away, or syncing.
-    assert_eq!(
-        without(|device| device.device.connection.since_ms = Some(NOW + 1)),
-        None
-    );
-    assert_eq!(
-        without(|device| device.device.connection.attached = false),
-        None
-    );
-    assert_eq!(without(|device| device.run = Some(running(5, true))), None);
-    assert_eq!(words::after_sync(&player(1, "Player")), None);
+    assert_eq!(words::after_sync(&player(1, "Player"), true), None);
+    device.run = None;
+    device.probe = None;
+    assert_eq!(words::after_sync(&device, true), None);
 }
 
 #[gpui::test]
-fn ejecting_a_player_just_synced_says_to_update_its_database(cx: &mut TestAppContext) {
+fn ejecting_a_player_written_to_since_it_was_connected_says_to_update_its_database(
+    cx: &mut TestAppContext,
+) {
     let fake = Fake::with(vec![database_manual("Player")]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
-    open.click("device-eject");
-    assert_eq!(
-        open.said().as_deref(),
-        Some("Player is safe to unplug. On the player: Database → Update Now")
-    );
+    let hint = Some("Player is safe to unplug. On the player: Database → Update Now");
+    let plain = Some("Player is safe to unplug");
+    let mut ejecting = |change: fn(&mut SyncDeviceDetail)| {
+        open.fake.change(1, change);
+        open.heard(1, &[SyncDeviceChange::State], None);
+        open.settle();
+        open.said.borrow_mut().clear();
+        open.click("device-eject");
+        open.said()
+    };
+    assert_eq!(ejecting(|_| {}).as_deref(), hint);
+    // Runs that write nothing are the last since, and what was written is
+    // still there.
+    for outcome in [
+        (|device| ended_as(device, 5, "complete", 0, 0)) as fn(&mut SyncDeviceDetail),
+        |device| ended_as(device, 6, "failed", 0, 47),
+        |device| ended_as(device, 7, "not_started", 0, 0),
+    ] {
+        assert_eq!(ejecting(outcome).as_deref(), hint);
+    }
+    // Connected again, nothing has been written since, until something is.
+    let again = |device: &mut SyncDeviceDetail| {
+        device.device.connection.since_ms = Some(NOW + 1);
+    };
+    assert_eq!(ejecting(again).as_deref(), plain);
+    let part = |device: &mut SyncDeviceDetail| {
+        ended_as(device, 8, "stopped", 4, 47);
+        device.device.connection.since_ms = Some(NOW);
+    };
+    assert_eq!(ejecting(part).as_deref(), hint);
 }
 
 #[test]
