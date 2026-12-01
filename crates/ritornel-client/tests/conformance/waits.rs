@@ -118,13 +118,13 @@ async fn an_answer_cut_off_or_too_long_is_never_taken_for_a_whole_one() {
         (whole_of(MAX_BODY_BYTES), Some(MAX_BODY_BYTES)),
         (whole_of(2), Some(2)),
     ] {
-        let (ours, mut theirs) = pipe();
+        // It holds each whole, so all of it is sent however little is read.
+        let (ours, mut theirs) = tokio::io::duplex(128 * 1024);
         let (answer, ()) = tokio::join!(
             ritornel_client::get_over(ours, ENDPOINT, "/v1/descriptor", None),
             async {
                 head(&mut theirs).await;
-                // The client may have let go of one that is too long.
-                let _ = theirs.write_all(sent.as_bytes()).await;
+                theirs.write_all(sent.as_bytes()).await.unwrap();
                 drop(theirs);
             }
         );
