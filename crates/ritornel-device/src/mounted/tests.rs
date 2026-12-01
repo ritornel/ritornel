@@ -82,6 +82,34 @@ fn inventory(session: &mut MountedSession<Plain>, token: Token) -> Vec<Object> {
     }
 }
 
+#[test]
+fn stopping_a_mounted_inventory_interrupts_its_first_page() {
+    let dir = scratch();
+    fs::create_dir(dir.path().join("Music")).unwrap();
+    for n in 0..10 {
+        fs::write(dir.path().join(format!("Music/{n}.flac")), b"audio").unwrap();
+    }
+    let mut session = session(dir.path());
+    let scope = InventoryScope {
+        inventory: INVENTORY,
+        music_root: ObjectPath::new("Music"),
+    };
+    let calls = Cell::new(0);
+    let stopped = || {
+        calls.set(calls.get() + 1);
+        calls.get() >= 4
+    };
+    assert!(matches!(
+        session.inventory_until(&scope, None, &stopped),
+        Err(DeviceError::Cancelled)
+    ));
+    assert!(matches!(
+        session.inventory(&scope, Some(0)),
+        Err(DeviceError::NotAuthorised)
+    ));
+    assert_eq!(inventory(&mut session, INVENTORY).len(), 10);
+}
+
 /// A session that has read and adopted `root`.
 fn adopted(root: &Path) -> MountedSession<Plain> {
     let mut session = session(root);

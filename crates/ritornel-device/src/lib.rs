@@ -558,6 +558,18 @@ pub trait DeviceSession: Send {
     /// `cursor` is `None`. Once the last page is read the inventory is
     /// complete and can authorise writes, until the next is begun.
     fn inventory(&mut self, scope: &InventoryScope, cursor: Option<u64>) -> Result<InventoryPage>;
+    /// Reads a page for a caller that may stop during a long inventory.
+    fn inventory_until(
+        &mut self,
+        scope: &InventoryScope,
+        cursor: Option<u64>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<InventoryPage> {
+        if stopped() {
+            return Err(DeviceError::Cancelled);
+        }
+        self.inventory(scope, cursor)
+    }
 
     /// Each object asked for, in order, or `None` where it is not there. It
     /// asks the device itself, apart from any inventory.

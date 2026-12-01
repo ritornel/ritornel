@@ -596,6 +596,7 @@ impl Server {
         // grace: a hub that does not answer holds neither the player, nor
         // a call, nor the outbox, past it. A listen not sent by then stays
         // staged for the next run.
+        self.synced.signal();
         self.core.stop_hub_within(self.bounds.stop_grace);
         drop(self.hub);
         drop(self.devices);

@@ -4689,6 +4689,25 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
                 found.device.activity == SyncDeviceActivity::Idle
             })
             .await;
+        // Wait for the device to process a library change while still attached.
+        // A plan made from last-seen storage here would survive a restart.
+        let revision = detail_after.device.device_revision;
+        write_album(&rig.music(), "The Moss Arcade");
+        rig.scan().await;
+        rig.until(device, "library change processed", |detail| {
+            detail.device.device_revision > revision
+        })
+        .await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("server.db")).unwrap();
+        let plans: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sync_plan WHERE target_pid = ?1",
+                [device.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(plans, 0);
+        drop(db);
         let after_failed_read = rig
             .client
             .call::<DevicesMusic>(&SyncDeviceMusicParams {
@@ -4916,7 +4935,18 @@ mod held {
             scope: &InventoryScope,
             cursor: Option<u64>,
         ) -> Result<InventoryPage> {
+            self.inventory_until(scope, cursor, &|| false)
+        }
+        fn inventory_until(
+            &mut self,
+            scope: &InventoryScope,
+            cursor: Option<u64>,
+            stopped: &dyn Fn() -> bool,
+        ) -> Result<InventoryPage> {
             while self.pause.load(Ordering::SeqCst) {
+                if stopped() {
+                    return Err(DeviceError::Cancelled);
+                }
                 self.paused.store(true, Ordering::SeqCst);
                 // sleep: the test says when it goes on.
                 std::thread::sleep(Duration::from_millis(5));
@@ -4924,7 +4954,7 @@ mod held {
             if self.fail_read.load(Ordering::SeqCst) {
                 return Err(DeviceError::Io(std::io::Error::other("read failed")));
             }
-            self.there()?.inventory(scope, cursor)
+            self.there()?.inventory_until(scope, cursor, stopped)
         }
         fn stat(&mut self, keys: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
             self.there()?.stat(keys)
@@ -5611,6 +5641,102 @@ async fn spent_plan_is_hidden_during_post_run_read() {
             .unwrap();
         assert_eq!(listed_after.to_copy_bytes, Some(0));
         assert_eq!(listed_after.counts, Some(plan.counts));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_changed_file_keeps_its_log_line_unmatched_when_the_run_cannot_start() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        assert_eq!(
+            rig.synced(device, |ask| ask.begin_again = true).await.0,
+            SyncDeviceOutcome::Complete
+        );
+        // Change the file after approval. The run reads the log, then refuses
+        // the now-stale preview. The second track still matches its baseline.
+        std::fs::write(root.join(path_of(1, "Moss Arcade")), b"another song").unwrap();
+        log_line(&root, wall_now(), 1);
+        log_line(&root, wall_now(), 2);
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        assert_eq!(rig.ended(started.job.job_id).await.0, JobState::Failed);
+        let found = rig.ready(device).await;
+        assert_eq!(
+            found.run.unwrap().outcome,
+            Some(SyncDeviceOutcome::NotStarted)
+        );
+        assert!(reasons(&found.device).contains(&SyncDeviceAttentionCode::Conflict));
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                [started.run_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 2);
+        let changed = plays
+            .plays
+            .iter()
+            .find(|play| play.path.as_deref() == Some(path_of(1, "Moss Arcade").as_str()))
+            .unwrap();
+        assert_eq!(changed.appearance_id, None);
+        assert_eq!(
+            changed.delivery,
+            SyncDeviceDelivery::NotSent {
+                why: SyncDeviceNotSent::Unmatched
+            }
+        );
+        assert_eq!(
+            plays
+                .plays
+                .iter()
+                .filter(|p| p.appearance_id.is_some())
+                .count(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stopping_a_hub_interrupts_the_first_device_inventory() {
+    bounded(async {
+        let driver = held::Held::default();
+        let pause = Arc::clone(&driver.pause);
+        let paused = Arc::clone(&driver.paused);
+        pause.store(true, Ordering::SeqCst);
+        let run = Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(driver)]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let mut rig = Rig::with(run, None).await;
+        plugged(&rig).await;
+        set_soon(&paused).await;
+        let server = rig.server.take().unwrap();
+        let mut stop = tokio::spawn(server.stop());
+        let result = tokio::time::timeout(ritornel_client::launch::STOP_WAIT, &mut stop).await;
+        pause.store(false, Ordering::SeqCst);
+        result
+            .expect("the stop command timed out during inventory")
+            .unwrap()
+            .unwrap();
     })
     .await;
 }

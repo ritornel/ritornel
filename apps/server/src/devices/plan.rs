@@ -358,9 +358,16 @@ pub(crate) struct Computed {
 }
 
 /// What was read of a device, if it is still attached.
-fn live_read(device: &Device) -> Option<Arc<ReadNow>> {
+fn live_read(device: &Device) -> Result<Option<Arc<ReadNow>>, NoPlan> {
     let state = device.state();
-    state.here.as_ref().and(state.read.clone())
+    if state.here.is_some() {
+        return state
+            .read
+            .clone()
+            .map(Some)
+            .ok_or(NoPlan::NotYet("not_read"));
+    }
+    Ok(None)
 }
 
 /// Computes the plan of a device from its current library state and latest
@@ -372,7 +379,7 @@ fn compute(
     library: &LibraryStore,
     device: &Device,
 ) -> Result<Computed, NoPlan> {
-    let read = live_read(device);
+    let read = live_read(device)?;
     let target = library
         .sync_target(device.id)?
         .ok_or(NoPlan::NotYet("forgotten"))?;
@@ -714,7 +721,10 @@ pub(crate) fn format_offers(
     library: &LibraryStore,
     device: &Device,
 ) -> Result<Vec<SyncDeviceFormatOffer>, NoPlan> {
-    let read = live_read(device);
+    let read = {
+        let state = device.state();
+        state.here.as_ref().and(state.read.clone())
+    };
     let target = library
         .sync_target(device.id)?
         .ok_or(NoPlan::NotYet("forgotten"))?;

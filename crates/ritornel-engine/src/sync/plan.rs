@@ -123,6 +123,29 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Open file lifetimes contradicted by this inventory. A play at one of
+    /// these paths cannot safely be credited to the file Ritornel wrote.
+    pub fn changed_objects(&self, baselines: &[Baseline]) -> BTreeSet<i64> {
+        let listed = Listed::of(&self.objects);
+        baselines
+            .iter()
+            .filter_map(|baseline| {
+                let object = listed
+                    .at(&baseline.path)
+                    .or_else(|| self.asked.get(&baseline.path)?.as_ref())?;
+                (!self.matches(baseline, object)).then_some(baseline.object)
+            })
+            .collect()
+    }
+
+    fn matches(&self, baseline: &Baseline, object: &Object) -> bool {
+        object.bytes == baseline.signature.bytes
+            && self
+                .signed
+                .get(&baseline.path)
+                .is_none_or(|found| *found == baseline.signature)
+    }
+
     /// What a device that is away held when it was last seen, as far as is
     /// recorded: every file Ritornel wrote, and the others its last
     /// inventory listed.
@@ -590,8 +613,7 @@ impl<'a> Making<'a> {
                 There::Unknown => Standing::Unknown,
                 There::Present(object) => {
                     let signature = self.inputs.seen.signed.get(&baseline.path).copied();
-                    let same = object.bytes == baseline.signature.bytes
-                        && signature.is_none_or(|found| found == baseline.signature);
+                    let same = self.inputs.seen.matches(baseline, object);
                     match (self.choice(&baseline.path, signature), signature) {
                         _ if same => Standing::Same,
                         (Some(SyncDeviceChoice::KeepDevice), _) => Standing::Dropped,
