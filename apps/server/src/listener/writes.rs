@@ -16,7 +16,7 @@ pub(super) const WRITE_IDLE: Duration = Duration::from_secs(60);
 
 /// Only a successful audio GET from the renderer carries this response extension.
 #[derive(Clone)]
-pub(super) struct RendererAudio(pub(super) watch::Receiver<()>);
+pub(crate) struct RendererAudio(pub(super) watch::Receiver<()>);
 
 type GrantEnded = MaybeDone<BoxFuture<'static, ()>>;
 
@@ -55,29 +55,34 @@ struct ResponseIo<S> {
 }
 
 impl<S: AsyncWrite> ResponseIo<S> {
-    fn writer(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut TimeoutWriter<S>>> {
+    fn write<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        op: impl FnOnce(Pin<&mut TimeoutWriter<S>>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
         let mut ended = self
             .policy
             .ended
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let timeout = match ended.as_mut() {
-            Some(grant) => {
-                // Wake a blocked socket even if Hyper never asks for another body chunk.
-                if Pin::new(grant).poll(cx).is_ready() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "renderer stream ended",
-                    ));
-                }
-                None
-            }
-            None => Some(WRITE_IDLE),
-        };
+        let timeout = ended.is_none().then_some(WRITE_IDLE);
         if self.io.timeout() != timeout {
             self.io.as_mut().set_timeout_pinned(timeout);
         }
-        Ok(self.io.as_mut())
+
+        let result = op(self.io.as_mut(), cx);
+        // Hyper also flushes idle keep-alive connections after a track finishes.
+        // A revoked grant cuts off only a write that is still blocked.
+        if result.is_pending()
+            && let Some(grant) = ended.as_mut()
+            && Pin::new(grant).poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "renderer stream ended",
+            )));
+        }
+        result
     }
 }
 
@@ -97,7 +102,7 @@ impl<S: AsyncWrite> AsyncWrite for ResponseIo<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.writer(cx)?.poll_write(cx, buf)
+        self.write(cx, |io, cx| io.poll_write(cx, buf))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -109,14 +114,14 @@ impl<S: AsyncWrite> AsyncWrite for ResponseIo<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.writer(cx)?.poll_write_vectored(cx, bufs)
+        self.write(cx, |io, cx| io.poll_write_vectored(cx, bufs))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.writer(cx)?.poll_flush(cx)
+        self.write(cx, AsyncWrite::poll_flush)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.writer(cx)?.poll_shutdown(cx)
+        self.write(cx, AsyncWrite::poll_shutdown)
     }
 }

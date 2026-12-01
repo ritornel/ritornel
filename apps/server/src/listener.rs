@@ -42,7 +42,8 @@
 mod cache;
 mod writes;
 
-use writes::{RendererAudio, WritePolicy};
+pub(crate) use writes::RendererAudio;
+use writes::WritePolicy;
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -1180,7 +1181,7 @@ mod tests {
                     STREAM_ROUTE,
                     get(move || async move { (Extension(RendererAudio(grant)), "track") }),
                 )
-                .route("/", get(|| async { "ordinary response" }));
+                .route("/", get(|| async { "ok" }));
             let (mut client, served, _stop) = serve_on_duplex(router);
             read_headers(&mut client, "/v1/stream/grant/track.flac").await;
             assert_eq!(client.read_u8().await.unwrap(), b't');
@@ -1197,6 +1198,10 @@ mod tests {
             } else {
                 client.read_exact(&mut resumed).await.unwrap();
                 assert_eq!(&resumed, b"ck");
+                drop(lease);
+                read_headers(&mut client, "/").await;
+                client.read_exact(&mut resumed).await.unwrap();
+                assert_eq!(&resumed, b"ok");
                 read_headers(&mut client, "/").await;
                 tokio::time::timeout(WRITE_IDLE * 2, served)
                     .await
