@@ -372,7 +372,12 @@ impl Rig {
 
     /// Starts a server that was stopped.
     async fn begin(&mut self, hook: Option<RunHook>) {
-        let run = Self::run(Run::default(), &self.machine, hook);
+        self.begin_with(Run::default(), hook).await;
+    }
+
+    /// Starts a server that was stopped with custom run configuration.
+    async fn begin_with(&mut self, run: Run, hook: Option<RunHook>) {
+        let run = Self::run(run, &self.machine, hook);
         let server = start(&self.scratch, run).await;
         self.client = owner(&server).await;
         self.server = Some(server);
@@ -6175,6 +6180,426 @@ async fn begin_again_with_read_plays_off_baselines_logs_and_refuses_oversized() 
     .await;
 }
 
+mod persistent {
+    use ritornel_device::{
+        Authority, Close, Description, DeviceDriver, DeviceError, DeviceSession, Digest, Expected,
+        InventoryPage, InventoryScope, Marker, Object, ObjectKey, ObjectKeyKind, PlayLog, Probe,
+        Progress, Put, Result, Signature, Storage, Token, Volume,
+    };
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct State {
+        next_id: u128,
+        marker: Option<String>,
+        objects: BTreeMap<u128, (Object, Expected, Vec<u8>)>,
+        /// On the next `Replace`, publish the new object first, leave the old
+        /// one in place, and fail with `DeviceError::Busy`.
+        fail_replace_delete_once: bool,
+    }
+
+    /// An in-memory persistent-key device: assigns monotonic 128-bit IDs on
+    /// `put` and rewrites every file's flat filename to a duplicate name.
+    #[derive(Debug, Clone)]
+    pub(super) struct Driver {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Driver {
+        pub(super) fn new() -> Self {
+            let mut state = State {
+                next_id: 0x100,
+                marker: None,
+                objects: BTreeMap::new(),
+                fail_replace_delete_once: false,
+            };
+            // Pre-populate an unmanaged track with the same flat filename that
+            // every managed track will be rewritten to.
+            let unmanaged_bytes = b"unmanaged track on device".to_vec();
+            let unmanaged_expected = Expected {
+                signature: Signature {
+                    bytes: unmanaged_bytes.len() as u64,
+                    sampled: Digest([0xee; 32]),
+                },
+                digest: Digest([0xee; 32]),
+            };
+            state.objects.insert(
+                0x99,
+                (
+                    Object {
+                        key: ObjectKey::Persistent(0x99),
+                        path: "01 Rewritten.flac".to_owned(),
+                        bytes: unmanaged_bytes.len() as u64,
+                        modified_ms: Some(1),
+                    },
+                    unmanaged_expected,
+                    unmanaged_bytes,
+                ),
+            );
+            Self {
+                state: Arc::new(Mutex::new(state)),
+            }
+        }
+
+        pub(super) fn count(&self) -> usize {
+            self.state.lock().unwrap().objects.len()
+        }
+
+        pub(super) fn keys(&self) -> Vec<u128> {
+            self.state.lock().unwrap().objects.keys().copied().collect()
+        }
+
+        pub(super) fn first_managed(&self) -> (Expected, Vec<u8>) {
+            let state = self.state.lock().unwrap();
+            let (_, expected, bytes) = state
+                .objects
+                .iter()
+                .find(|(id, _)| **id > 0x100)
+                .map(|(_, entry)| entry)
+                .unwrap();
+            (*expected, bytes.clone())
+        }
+
+        pub(super) fn seed_unmanaged(&self, id: u128, expected: Expected, bytes: Vec<u8>) {
+            let mut state = self.state.lock().unwrap();
+            state.objects.insert(
+                id,
+                (
+                    Object {
+                        key: ObjectKey::Persistent(id),
+                        path: "01 Rewritten.flac".to_owned(),
+                        bytes: bytes.len() as u64,
+                        modified_ms: Some(2),
+                    },
+                    expected,
+                    bytes,
+                ),
+            );
+        }
+
+        pub(super) fn fail_replace_delete_once(&self) {
+            self.state.lock().unwrap().fail_replace_delete_once = true;
+        }
+    }
+
+    struct Session {
+        state: Arc<Mutex<State>>,
+        inventory: Option<Token>,
+    }
+
+    impl Session {
+        fn check(&self, authority: &Authority) -> Result<()> {
+            if self.inventory != Some(authority.inventory) {
+                return Err(DeviceError::NotAuthorised);
+            }
+            Ok(())
+        }
+    }
+
+    impl DeviceDriver for Driver {
+        fn description(&self) -> Description {
+            Description {
+                family: "rockbox",
+                icon: "player.other",
+                key_kind: ObjectKeyKind::Persistent,
+                plays: vec!["flac", "mp3"],
+                cover_px: vec![300, 500],
+                logs_plays: false,
+                max_path_bytes: None,
+                write_bps: 5_000_000,
+            }
+        }
+
+        fn recognises(&self, _: &Volume) -> bool {
+            true
+        }
+
+        fn open(&self, _: &Volume) -> Result<Box<dyn DeviceSession>> {
+            Ok(Box::new(Session {
+                state: Arc::clone(&self.state),
+                inventory: None,
+            }))
+        }
+    }
+
+    impl DeviceSession for Session {
+        fn probe(&mut self) -> Result<Probe> {
+            Ok(Probe {
+                model: Some("PersistentTest".to_owned()),
+                ..Probe::default()
+            })
+        }
+
+        fn inventory(
+            &mut self,
+            scope: &InventoryScope,
+            cursor: Option<u64>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<InventoryPage> {
+            if cursor.is_some() {
+                return Ok(InventoryPage::default());
+            }
+            self.inventory = Some(scope.inventory);
+            let state = self.state.lock().unwrap();
+            Ok(InventoryPage {
+                objects: state
+                    .objects
+                    .values()
+                    .map(|(object, _, _)| object.clone())
+                    .collect(),
+                next: None,
+            })
+        }
+
+        fn stat(&mut self, keys: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
+            let state = self.state.lock().unwrap();
+            Ok(keys
+                .iter()
+                .map(|key| match key {
+                    ObjectKey::Persistent(id) => {
+                        state.objects.get(id).map(|(object, _, _)| object.clone())
+                    }
+                    ObjectKey::Path(_) => None,
+                })
+                .collect())
+        }
+
+        fn read_range(&mut self, key: &ObjectKey, offset: u64, len: usize) -> Result<Vec<u8>> {
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let state = self.state.lock().unwrap();
+            let (_, _, bytes) = state.objects.get(id).ok_or(DeviceError::NotFound)?;
+            let start = usize::try_from(offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let end = start.saturating_add(len).min(bytes.len());
+            Ok(bytes[start..end].to_vec())
+        }
+
+        fn signature(&mut self, key: &ObjectKey) -> Result<Signature> {
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let state = self.state.lock().unwrap();
+            state
+                .objects
+                .get(id)
+                .map(|(_, expected, _)| expected.signature)
+                .ok_or(DeviceError::NotFound)
+        }
+
+        fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let state = self.state.lock().unwrap();
+            state
+                .objects
+                .get(id)
+                .map(|(_, expected, _)| *expected)
+                .ok_or(DeviceError::NotFound)
+        }
+
+        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+            Ok(Vec::new())
+        }
+
+        fn read_play_log(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
+            Err(DeviceError::NotFound)
+        }
+
+        fn storage(&mut self) -> Result<Storage> {
+            let used: u64 = self
+                .state
+                .lock()
+                .unwrap()
+                .objects
+                .values()
+                .map(|(object, _, _)| object.bytes)
+                .sum();
+            let total_bytes = 2_000_000_000;
+            Ok(Storage {
+                total_bytes,
+                free_bytes: total_bytes.saturating_sub(used),
+                cluster_bytes: 4096,
+            })
+        }
+
+        fn read_marker(&mut self, _: Marker) -> Result<Option<String>> {
+            Ok(self.state.lock().unwrap().marker.clone())
+        }
+
+        fn put(
+            &mut self,
+            authority: &Authority,
+            put: Put<'_>,
+            progress: &dyn Progress,
+        ) -> Result<Object> {
+            self.check(authority)?;
+            if progress.cancelled() {
+                return Err(DeviceError::Cancelled);
+            }
+            let mut bytes = Vec::new();
+            put.reader.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != put.expected.signature.bytes {
+                return Err(DeviceError::DigestMismatch);
+            }
+            progress.written(bytes.len() as u64);
+            let mut state = self.state.lock().unwrap();
+            let old_id = if let Some(replaces) = put.replaces {
+                let ObjectKey::Persistent(old_id) = replaces.key else {
+                    return Err(DeviceError::Unsupported);
+                };
+                match state.objects.get(old_id) {
+                    Some((_, expected, _)) if expected.signature == replaces.signature => {}
+                    Some((_, expected, _)) => {
+                        return Err(DeviceError::Conflict(Some(expected.signature)));
+                    }
+                    None => return Err(DeviceError::NotFound),
+                }
+                Some(*old_id)
+            } else {
+                None
+            };
+            state.next_id += 1;
+            let id = state.next_id;
+            let object = Object {
+                key: ObjectKey::Persistent(id),
+                // Rewritten by the device to a flat, non-unique name.
+                path: "01 Rewritten.flac".to_owned(),
+                bytes: bytes.len() as u64,
+                modified_ms: Some(10),
+            };
+            state
+                .objects
+                .insert(id, (object.clone(), put.expected, bytes));
+            if let Some(old_id) = old_id {
+                if std::mem::take(&mut state.fail_replace_delete_once) {
+                    return Err(DeviceError::Busy);
+                }
+                state.objects.remove(&old_id);
+            }
+            Ok(object)
+        }
+
+        fn delete(
+            &mut self,
+            authority: &Authority,
+            key: &ObjectKey,
+            signature: Signature,
+        ) -> Result<()> {
+            self.check(authority)?;
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let mut state = self.state.lock().unwrap();
+            match state.objects.get(id) {
+                Some((_, expected, _)) if expected.signature == signature => {
+                    state.objects.remove(id);
+                    Ok(())
+                }
+                Some((_, expected, _)) => Err(DeviceError::Conflict(Some(expected.signature))),
+                None => Err(DeviceError::NotFound),
+            }
+        }
+
+        fn write_marker(&mut self, authority: &Authority, _: Marker, text: &str) -> Result<()> {
+            self.check(authority)?;
+            self.state.lock().unwrap().marker = Some(text.to_owned());
+            Ok(())
+        }
+
+        fn remove_marker(&mut self, authority: &Authority, _: Marker) -> Result<()> {
+            self.check(authority)?;
+            self.state.lock().unwrap().marker = None;
+            Ok(())
+        }
+
+        fn clear_partial(&mut self, authority: &Authority) -> Result<()> {
+            self.check(authority)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn close(self: Box<Self>, _: Close) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn persistent_key_device_syncs_recovers_by_content_and_ignores_rewritten_filenames() {
+    bounded(async {
+        let driver = persistent::Driver::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        let hit = Arc::clone(&reached);
+        let hook = once_at(
+            |point| point == RunPoint::AfterAction(0),
+            move || {
+                hit.store(true, Ordering::SeqCst);
+                false
+            },
+        );
+        let make_run = || Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(driver.clone())]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let mut rig = Rig::with(make_run(), Some(hook)).await;
+        let (device, _root) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+
+        // First sync crashes right after uploading track 0, before window commit.
+        rig.sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
+        set_soon(&reached).await;
+        rig.stop().await;
+        rig.begin_with(make_run(), None).await;
+
+        // Content-matched recovery discovers the assigned PUOID for track 0 and
+        // zeroes its metadata projection parts so the next plan fixes tags.
+        let recovered = rig.ready(device).await;
+        assert_eq!(
+            recovered.run.unwrap().outcome,
+            Some(SyncDeviceOutcome::CutOff)
+        );
+        assert_eq!(recovered.facts.tracks, 1);
+        let plan = recovered.plan.unwrap();
+        assert_eq!(plan.counts.add.tracks, 2);
+        assert_eq!(plan.counts.replace.tags.tracks, 1);
+
+        // Second sync finishes adding tracks 1 & 2 and re-replaces track 0 cleanly.
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        // 3 managed + 1 unmanaged (all sharing the flat filename "01 Rewritten.flac").
+        assert_eq!(driver.count(), 4);
+        assert!(driver.keys().contains(&0x99));
+
+        // Next plan is completely empty despite every file having a rewritten duplicate name.
+        let settled = rig.ready(device).await;
+        assert_eq!(settled.facts.tracks, 3);
+        let empty = settled.plan.unwrap();
+        assert_eq!(empty.counts.add.tracks, 0);
+        assert_eq!(empty.counts.replace.tags.tracks, 0);
+        assert_eq!(empty.counts.remove.tracks, 0);
+
+        // Clearing sources removes all 3 managed tracks by persistent key, leaving unmanaged intact.
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.keys(), [0x99]);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sync_target_cache_keeps_room_and_rule_amounts_steady_while_plan_is_absent() {
     bounded(async {
@@ -6218,6 +6643,202 @@ async fn sync_target_cache_keeps_room_and_rule_amounts_steady_while_plan_is_abse
         let _ = resume_tx.send(());
         let (state, _) = rig.ended(started.job.job_id).await;
         assert_eq!(state, JobState::Succeeded);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn persistent_key_recovery_never_claims_preexisting_identical_unmanaged_file() {
+    bounded(async {
+        // First capture the exact bytes Ritornel writes for track 0 on this library.
+        let seed_driver = persistent::Driver::new();
+        let seed_rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    families: Some(vec![Arc::new(seed_driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+        let (seed_device, _) = plugged(&seed_rig).await;
+        seed_rig.ready(seed_device).await;
+        seed_rig.want_everything(seed_device).await;
+        let (outcome, _) = seed_rig
+            .synced(seed_device, |ask| ask.begin_again = true)
+            .await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        let (exact_expected, exact_bytes) = seed_driver.first_managed();
+
+        // Now start a fresh device that ALREADY holds a byte-identical unmanaged copy at 0x88,
+        // and crash right BEFORE `put()` runs while the window is issued.
+        let driver = persistent::Driver::new();
+        driver.seed_unmanaged(0x88, exact_expected, exact_bytes);
+        let reached = Arc::new(AtomicBool::new(false));
+        let hit = Arc::clone(&reached);
+        let hook = once_at(
+            |point| point == RunPoint::BeforeAction(0),
+            move || {
+                hit.store(true, Ordering::SeqCst);
+                false
+            },
+        );
+        let make_run = || Run {
+            devices: DevicesRun {
+                families: Some(vec![Arc::new(driver.clone())]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let mut rig = Rig::with(make_run(), Some(hook)).await;
+        let (device, _) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+
+        rig.sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
+        set_soon(&reached).await;
+        rig.stop().await;
+        rig.begin_with(make_run(), None).await;
+
+        // Recovery must NOT claim the pre-existing unmanaged object 0x88.
+        let recovered = rig.ready(device).await;
+        assert_eq!(recovered.facts.tracks, 0);
+        assert_eq!(recovered.plan.unwrap().counts.add.tracks, 3);
+        assert_eq!(driver.keys(), [0x88, 0x99]);
+
+        // Completing the sync uploads 3 fresh managed copies beside 0x88 and 0x99.
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.count(), 5);
+
+        // Clearing sources deletes only the 3 managed copies; 0x88 and 0x99 survive untouched.
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.keys(), [0x88, 0x99]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn persistent_key_post_publish_replace_failure_recovers_without_orphaning() {
+    bounded(async {
+        let driver = persistent::Driver::new();
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+        let (device, _) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.count(), 4);
+
+        // Retag all 3 tracks so all 3 plan a Replace, and fail deleting the old
+        // object AFTER publishing the new one on track 0.
+        write_album(&rig.music(), "The Moss Arcade");
+        rig.scan().await;
+        rig.until(device, "planned to replace for tags", |found| {
+            found
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.counts.replace.tags.tracks == 3)
+        })
+        .await;
+        driver.fail_replace_delete_once();
+
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
+
+        // Immediate post-run read settles the issued replace: the newly published object
+        // was claimed (not orphaned!) while the old copy remains to be removed on the next sync.
+        let after = rig.ready(device).await;
+        assert_eq!(after.facts.tracks, 3);
+        let follow_up = after.plan.unwrap();
+        assert_eq!(follow_up.counts.remove.tracks, 1);
+
+        // Next sync removes the leftover old object and re-verifies the recovered track;
+        // zero duplicates or orphans remain (3 managed + 1 unmanaged = 4).
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.count(), 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn persistent_key_host_reader_error_does_not_cut_off_remaining_tracks() {
+    fn walk_files(root: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_files(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    bounded(async {
+        let driver = persistent::Driver::new();
+        let dirs: Arc<Mutex<Option<(PathBuf, PathBuf)>>> = Arc::new(Mutex::new(None));
+        let target_dirs = Arc::clone(&dirs);
+        let hook = once_at(
+            |point| point == RunPoint::BeforeAction(0),
+            move || {
+                // Remove one master FLAC and drop staged copies under the data
+                // dir's cache so `transfer.reader()` fails on the host side
+                // with `TransferError::Changed` before `session.put`.
+                if let Some((music, cache)) = target_dirs.lock().unwrap().as_ref() {
+                    let mut masters = Vec::new();
+                    walk_files(music, &mut masters);
+                    masters.retain(|p| p.extension().is_some_and(|ext| ext == "mp3"));
+                    masters.sort();
+                    assert_eq!(masters.len(), 3);
+                    std::fs::remove_file(&masters[0]).unwrap();
+                    let mut cached = Vec::new();
+                    walk_files(cache, &mut cached);
+                    for file in cached {
+                        let _ = std::fs::remove_file(file);
+                    }
+                }
+                true
+            },
+        );
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            Some(hook),
+        )
+        .await;
+        *dirs.lock().unwrap() = Some((rig.music(), rig.scratch.data_dir().join("cache")));
+        let (device, _) = plugged(&rig).await;
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+
+        // Track 0's host-side reader error must NOT cut off the run; tracks 1 & 2 still copy.
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
+        // 2 managed tracks copied + 1 pre-existing unmanaged = 3 objects.
+        assert_eq!(driver.count(), 3);
     })
     .await;
 }

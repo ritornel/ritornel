@@ -130,8 +130,8 @@ pub enum IssuedKind {
 pub struct Issued {
     /// What it was to do.
     pub kind: IssuedKind,
-    /// Whether what it writes goes where what it destroys was.
-    pub same_path: bool,
+    /// Whether what it writes shares the key of what it destroys.
+    pub same_key: bool,
     /// What it might destroy.
     pub expect_old: Option<Signature>,
     /// What it was to leave.
@@ -142,9 +142,9 @@ pub struct Issued {
 /// their ends, and only all of it says that a file is the one that was meant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Found {
-    /// At the path it writes.
+    /// At the key it writes.
     pub new: Option<Expected>,
-    /// At the path of what it destroys.
+    /// At the key of what it destroys.
     pub old: Option<Expected>,
 }
 
@@ -179,7 +179,7 @@ pub fn settle(issued: &Issued, found: Found) -> Settled {
             old if is_old(old) => Settled::NotDone,
             other => Settled::Conflict(signed(other)),
         },
-        IssuedKind::Replace if issued.same_path => match found.new {
+        IssuedKind::Replace if issued.same_key => match found.new {
             new if is_new(new) => Settled::Done { old_remains: false },
             new if is_old(new) => Settled::NotDone,
             None => Settled::OldGone,
@@ -341,7 +341,7 @@ mod tests {
         };
         let issued = Issued {
             kind: IssuedKind::Replace,
-            same_path: true,
+            same_key: true,
             expect_old: Some(before.signature),
             expect_new: Some(meant),
         };
@@ -373,7 +373,7 @@ mod tests {
         const ODD: u8 = 3;
         let done = Settled::Done { old_remains: false };
         let conflict = Settled::Conflict(Some(signature(ODD)));
-        for (kind, same_path, new, old, settled) in [
+        for (kind, same_key, new, old, settled) in [
             (Add, true, Some(NEW), None, done),
             (Add, true, None, None, Settled::NotDone),
             (Add, true, Some(ODD), None, conflict),
@@ -401,7 +401,7 @@ mod tests {
         ] {
             let issued = Issued {
                 kind,
-                same_path,
+                same_key,
                 expect_old: (kind != Add).then(|| signature(OLD)),
                 expect_new: (kind != Remove).then(|| whole(NEW)),
             };

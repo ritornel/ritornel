@@ -21,12 +21,12 @@ use ritornel_contract::{
     SyncDeviceWhenFull,
 };
 use ritornel_device::{
-    Authority, DeviceError, Expected, Marker, ObjectKey, ObjectPath, Progress as DeviceProgress,
-    Put, Replaces, RootMarker, Token, mounted,
+    Authority, DeviceError, Expected, Marker, Object, ObjectKey, ObjectKeyKind,
+    Progress as DeviceProgress, Put, Replaces, RootMarker, Token, mounted,
 };
 use ritornel_engine::sync::{
-    Action, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun, Settled,
-    SyncInputs, WindowResult, check_adopt, delete_first, settle,
+    Action, Destination, FrozenAction, FrozenRun, Issue, Issued, IssuedKind, Master, OpenRun,
+    Settled, SyncInputs, WindowResult, check_adopt, delete_first, settle,
 };
 use ritornel_engine::transcode::{
     Cover, EncodeItem, Encoding, PreparedTransfer, SYNC_WINDOW, Sent, TransferAudio, TransferItem,
@@ -614,7 +614,15 @@ impl<'a> Run<'a> {
         }
         let transcodes = self.core.transcodes();
         let cluster = read.storage.cluster_bytes;
-        let mut copying = Copying::new(self, open, &planned, transcodes, authority, cluster)?;
+        let mut copying = Copying::new(
+            self,
+            open,
+            &planned,
+            &read.seen.objects,
+            transcodes,
+            authority,
+            cluster,
+        )?;
         let copied = copying.all();
         let done = copying.ended();
         self.write_bps = done.write_bps;
@@ -1003,12 +1011,24 @@ struct Asked {
 /// A failed prepare stays in action order with the writes for the failure cutoff.
 type WindowAction = Result<Asked, (Todo, Arc<Error>)>;
 
+/// Where a [`Copying::put`] failure happened.
+enum PutError {
+    /// Failed before [`ritornel_device::DeviceSession::put`] was called, so
+    /// nothing on the device could have changed.
+    PreCall(DeviceError),
+    /// Returned by the device session itself.
+    Session(DeviceError),
+}
+
 /// The Copy step.
 struct Copying<'r, 'a> {
     run: &'r mut Run<'a>,
     open: &'r mut Open,
     authority: Authority,
+    key_kind: ObjectKeyKind,
     inputs: &'r SyncInputs,
+    /// Objects already on the device before this run started writing.
+    pre_objects: &'r [Object],
     roots: HashMap<String, PathBuf>,
     transcodes: Option<Arc<Transcodes>>,
     runtime: tokio::runtime::Handle,
@@ -1061,6 +1081,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         run: &'r mut Run<'a>,
         open: &'r mut Open,
         planned: &'r plan::Planned,
+        pre_objects: &'r [Object],
         transcodes: Option<Arc<Transcodes>>,
         authority: Authority,
         cluster: u64,
@@ -1083,15 +1104,16 @@ impl<'r, 'a> Copying<'r, 'a> {
             .collect();
         let roots = run.library(|server, _| plan::roots(server))?;
         let runtime = run.core.runtime().ok_or(Ended::CutOff)?;
-        let writes = WriteSpeed::new(
-            plan::description(run.core, &planned.target).write_bps,
-            planned.inputs.settings.write_bps,
-        );
+        let description =
+            plan::known_description(run.core, &planned.target).ok_or(Ended::CutOff)?;
+        let writes = WriteSpeed::new(description.write_bps, planned.inputs.settings.write_bps);
         Ok(Self {
             run,
             open,
             authority,
+            key_kind: description.key_kind,
             inputs: &planned.inputs,
+            pre_objects,
             roots,
             transcodes,
             runtime,
@@ -1449,6 +1471,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: None,
+            written_key: None,
             failed: Some((state, code, said.clone())),
         });
         self.copied.in_part = true;
@@ -1462,9 +1485,25 @@ impl<'r, 'a> Copying<'r, 'a> {
         let issue = window
             .iter()
             .flatten()
-            .map(|asked| Issue {
-                ordinal: asked.todo.ordinal,
-                expect_new: asked.transfer.as_ref().map(PreparedTransfer::expected),
+            .map(|asked| {
+                let expect_new = asked.transfer.as_ref().map(PreparedTransfer::expected);
+                let mut exclude_keys: Vec<ObjectKey> =
+                    match (&asked.todo.action.destination, expect_new) {
+                        (Some(Destination::Assigned(_)), Some(expected)) => self
+                            .pre_objects
+                            .iter()
+                            .filter(|object| object.bytes == expected.signature.bytes)
+                            .map(|object| object.key.clone())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                exclude_keys.sort();
+                exclude_keys.dedup();
+                Issue {
+                    ordinal: asked.todo.ordinal,
+                    expect_new,
+                    exclude_keys,
+                }
             })
             .collect();
         self.record(issue)
@@ -1473,8 +1512,9 @@ impl<'r, 'a> Copying<'r, 'a> {
     fn record(&mut self, issue: Vec<Issue>) -> Result<(), Ended> {
         let results = std::mem::take(&mut self.results);
         let settled = !results.is_empty();
+        let key_kind = self.key_kind;
         self.run
-            .library(|_, library| library.sync_window(self.run.run, results, issue))?;
+            .library(|_, library| library.sync_window(self.run.run, key_kind, results, issue))?;
         if settled {
             if let Some(live) = &mut self.run.device.state().run {
                 live.settled.clear();
@@ -1542,6 +1582,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: Some(Settled::NotDone),
+            written_key: None,
             failed: Some((state, code, None)),
         });
         self.settle_live(todo, live_failed_state(state), Some((code, None)));
@@ -1551,9 +1592,6 @@ impl<'r, 'a> Copying<'r, 'a> {
     fn one(&mut self, asked: Asked) -> Result<(), Ended> {
         let Asked { todo, transfer } = asked;
         self.run.at(RunPoint::BeforeAction(todo.ordinal))?;
-        let Some(path) = todo.action.path.as_deref().and_then(ObjectPath::new) else {
-            return Err(Ended::Failed(SyncDeviceRunErrorCode::Device, None));
-        };
         // A master may have gone since its window was made.
         if transfer.is_none()
             && let Some((state, code)) = self.keeps(&todo.action)?
@@ -1565,43 +1603,55 @@ impl<'r, 'a> Copying<'r, 'a> {
         }
         let expected = transfer.as_ref().map(PreparedTransfer::expected);
         let began = Instant::now();
-        let done = match &transfer {
-            None => self.remove(&todo.action, &path),
-            Some(transfer) => self.put(&todo, &path, transfer),
+        let done: Result<Option<ObjectKey>, PutError> = match &transfer {
+            None => self
+                .remove(&todo.action)
+                .map(|()| None)
+                .map_err(PutError::Session),
+            Some(transfer) => self.put(&todo, transfer).map(|object| Some(object.key)),
         };
         drop(transfer);
         self.run.at(RunPoint::AfterAction(todo.ordinal))?;
         match done {
-            Ok(()) => {
+            Ok(written_key) => {
                 if let Some(expected) = expected {
                     self.writes.spent += began.elapsed();
                     self.writes.bytes = self.writes.bytes.saturating_add(expected.signature.bytes);
                 }
-                self.did(&todo, &path, expected, Settled::Done { old_remains: false });
+                self.did(
+                    &todo,
+                    written_key,
+                    expected,
+                    Settled::Done { old_remains: false },
+                );
                 Ok(())
             }
-            Err(failed) => self.failed(&todo, &path, expected, failed),
+            Err(PutError::PreCall(failed)) => self.failed(&todo, expected, failed, true),
+            Err(PutError::Session(failed)) => self.failed(&todo, expected, failed, false),
         }
     }
 
-    fn remove(&mut self, action: &Action, path: &ObjectPath) -> Result<(), DeviceError> {
+    fn remove(&mut self, action: &Action) -> Result<(), DeviceError> {
         let Some(old) = action.expect_old else {
             return Err(DeviceError::NotAuthorised);
         };
-        self.open
-            .session
-            .delete(&self.authority, &ObjectKey::Path(path.clone()), old)
+        let Some((_, key)) = action.old.as_ref() else {
+            return Err(DeviceError::NotAuthorised);
+        };
+        self.open.session.delete(&self.authority, key, old)
     }
 
-    fn put(
-        &mut self,
-        todo: &Todo,
-        path: &ObjectPath,
-        transfer: &PreparedTransfer,
-    ) -> Result<(), DeviceError> {
+    fn put(&mut self, todo: &Todo, transfer: &PreparedTransfer) -> Result<Object, PutError> {
         let action = &todo.action;
+        let Some(path) = action
+            .destination
+            .as_ref()
+            .and_then(Destination::upload_path)
+        else {
+            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+        };
         let expected = transfer.expected();
-        let storage = self.open.session.storage()?;
+        let storage = self.open.session.storage().map_err(PutError::PreCall)?;
         let takes = |bytes| mounted::on_disk(bytes, storage.cluster_bytes);
         let freed = action.expect_old.map_or(0, |old| takes(old.bytes));
         // A folder's cap is the hub's to keep: its volume has room beyond it.
@@ -1613,17 +1663,16 @@ impl<'r, 'a> Copying<'r, 'a> {
                 > limit
             && takes(expected.signature.bytes) > freed
         {
-            return Err(DeviceError::NoSpace);
+            return Err(PutError::PreCall(DeviceError::NoSpace));
         }
-        let mut reader = self
-            .runtime
-            .block_on(transfer.reader())
-            .map_err(|failed| DeviceError::Io(std::io::Error::other(failed.to_string())))?;
+        let mut reader = self.runtime.block_on(transfer.reader()).map_err(|failed| {
+            PutError::PreCall(DeviceError::Io(std::io::Error::other(failed.to_string())))
+        })?;
         let old = action
             .old
             .as_ref()
             .filter(|_| action.kind == Kind::Replace)
-            .and_then(|(_, old)| ObjectPath::new(old).map(ObjectKey::Path))
+            .map(|(_, key)| key)
             .zip(action.expect_old);
         if let Some(live) = &mut self.run.device.state().run {
             live.in_hand = 0;
@@ -1651,9 +1700,9 @@ impl<'r, 'a> Copying<'r, 'a> {
                 Put {
                     path,
                     expected,
-                    replaces: old.as_ref().map(|(key, signature)| Replaces {
+                    replaces: old.map(|(key, signature)| Replaces {
                         key,
-                        signature: *signature,
+                        signature,
                         delete_first: delete_first(
                             &storage,
                             self.authority.reserve_bytes,
@@ -1664,15 +1713,22 @@ impl<'r, 'a> Copying<'r, 'a> {
                 },
                 &telling,
             )
-            .map(drop)
+            .map_err(PutError::Session)
     }
 
     /// What became of an action the device was asked for and did.
-    fn did(&mut self, todo: &Todo, path: &ObjectPath, expected: Option<Expected>, how: Settled) {
+    fn did(
+        &mut self,
+        todo: &Todo,
+        written_key: Option<ObjectKey>,
+        expected: Option<Expected>,
+        how: Settled,
+    ) {
         self.in_a_row = 0;
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: Some(how),
+            written_key: written_key.clone(),
             failed: None,
         });
         let new = expected.map_or(0, |expected| expected.signature.bytes);
@@ -1684,8 +1740,8 @@ impl<'r, 'a> Copying<'r, 'a> {
             .saturating_add(takes(new));
         self.copied.done += 1;
         self.copied.bytes += new;
-        if expected.is_some() {
-            self.copied.written.push(ObjectKey::Path(path.clone()));
+        if let Some(key) = written_key {
+            self.copied.written.push(key);
         }
         let (done, bytes, rate) = (
             self.copied.done,
@@ -1712,44 +1768,127 @@ impl<'r, 'a> Copying<'r, 'a> {
     fn failed(
         &mut self,
         todo: &Todo,
-        path: &ObjectPath,
         expected: Option<Expected>,
         failed: DeviceError,
+        pre_call: bool,
     ) -> Result<(), Ended> {
         if matches!(failed, DeviceError::Detached) {
             // It stays issued: the next read of the device settles it.
             return Err(Ended::CutOff);
         }
         let action = &todo.action;
-        let looked = self.look(path, expected).and_then(|new| {
-            let old = match &action.old {
-                Some((_, old)) if old != path.as_str() => match ObjectPath::new(old) {
-                    Some(old) => self.look(&old, None)?,
-                    None => None,
-                },
-                _ => new,
+        let device_assigned = action.kind != Kind::Remove
+            && matches!(action.destination, Some(Destination::Assigned(_)));
+        // On a persistent-key write, only errors guaranteed strictly
+        // pre-publish by `DeviceSession::put` prove nothing landed. Every
+        // other session error leaves the action issued so the post-run read
+        // settles it against a fresh inventory.
+        if device_assigned
+            && !pre_call
+            && !matches!(
+                failed,
+                DeviceError::NotAuthorised | DeviceError::NoSpace | DeviceError::Unsupported
+            )
+        {
+            if matches!(failed, DeviceError::Cancelled) {
+                return match self.run.go_on() {
+                    Err(ended) => Err(ended),
+                    Ok(()) => Err(Ended::Stopped),
+                };
+            }
+            let code = match &failed {
+                DeviceError::Conflict(_) if action.kind == Kind::Add => {
+                    SyncDeviceActionErrorCode::PathTaken
+                }
+                DeviceError::Conflict(_) => SyncDeviceActionErrorCode::ChangedOnDevice,
+                DeviceError::DigestMismatch => SyncDeviceActionErrorCode::DigestMismatch,
+                _ => SyncDeviceActionErrorCode::WriteFailed,
             };
-            Ok((new, old))
-        });
-        let Ok((new, old)) = looked else {
-            return Err(Ended::CutOff);
+            let state = if matches!(failed, DeviceError::Conflict(_)) {
+                "conflict"
+            } else {
+                "failed"
+            };
+            let said = matches!(failed, DeviceError::Io(_) | DeviceError::DigestMismatch)
+                .then(|| failed.to_string());
+            self.copied.in_part = true;
+            self.copied.failed += 1;
+            self.settle_live(todo, live_failed_state(state), Some((code, said.clone())));
+            warn!(
+                run = %self.run.run,
+                ?code,
+                error = %failed,
+                "an action was not confirmed; leaving it issued for the next read to settle"
+            );
+            if !matches!(failed, DeviceError::Conflict(_)) {
+                self.in_a_row += 1;
+                if self.in_a_row >= FAILED_IN_A_ROW {
+                    return Err(Ended::Failed(SyncDeviceRunErrorCode::WriteFailed, said));
+                }
+            }
+            return Ok(());
+        }
+        let how = if pre_call {
+            Settled::NotDone
+        } else {
+            let looked: Result<(Option<Expected>, Option<Expected>, bool), DeviceError> = if action
+                .kind
+                == Kind::Remove
+            {
+                let Some((_, old_key)) = action.old.as_ref() else {
+                    return Err(Ended::CutOff);
+                };
+                self.look(old_key, None).map(|old| (None, old, true))
+            } else if device_assigned {
+                // `NotAuthorised`, `NoSpace`, and `Unsupported` are
+                // guaranteed strictly pre-publish by `DeviceSession::put`.
+                let old = match &action.old {
+                    Some((_, old_key)) => self.look(old_key, None),
+                    None => Ok(None),
+                };
+                old.map(|old| (None, old, false))
+            } else {
+                let Some(dest_key) = action.destination.as_ref().and_then(Destination::key) else {
+                    return Err(Ended::CutOff);
+                };
+                self.look(dest_key, expected).and_then(|new| {
+                    let old = match &action.old {
+                        Some((_, old_key)) if old_key != dest_key => self.look(old_key, None)?,
+                        _ => new,
+                    };
+                    let same_key = action
+                        .old
+                        .as_ref()
+                        .is_none_or(|(_, old_key)| old_key == dest_key);
+                    Ok((new, old, same_key))
+                })
+            };
+            let Ok((new, old, same_key)) = looked else {
+                return Err(Ended::CutOff);
+            };
+            let issued = Issued {
+                kind: match action.kind {
+                    Kind::Remove => IssuedKind::Remove,
+                    Kind::Replace => IssuedKind::Replace,
+                    _ => IssuedKind::Add,
+                },
+                same_key,
+                expect_old: action.expect_old,
+                expect_new: expected,
+            };
+            settle(&issued, ritornel_engine::sync::Found { new, old })
         };
-        let issued = Issued {
-            kind: match action.kind {
-                Kind::Remove => IssuedKind::Remove,
-                Kind::Replace => IssuedKind::Replace,
-                _ => IssuedKind::Add,
-            },
-            same_path: action
-                .old
-                .as_ref()
-                .is_none_or(|(_, old)| old == path.as_str()),
-            expect_old: action.expect_old,
-            expect_new: expected,
-        };
-        let how = settle(&issued, ritornel_engine::sync::Found { new, old });
         if matches!(how, Settled::Done { .. }) {
-            self.did(todo, path, expected, how);
+            let written_key = (action.kind != Kind::Remove)
+                .then(|| {
+                    action
+                        .destination
+                        .as_ref()
+                        .and_then(Destination::key)
+                        .cloned()
+                })
+                .flatten();
+            self.did(todo, written_key, expected, how);
             return Ok(());
         }
         let code = match &failed {
@@ -1776,6 +1915,7 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: Some(how),
+            written_key: None,
             failed: Some((state, code, said.clone())),
         });
         if matches!(failed, DeviceError::Cancelled) {
@@ -1826,17 +1966,13 @@ impl<'r, 'a> Copying<'r, 'a> {
         Ok(())
     }
 
-    /// What is at a path, as far as it tells what was `meant` to be there.
+    /// What is at a key, as far as it tells what was `meant` to be there.
     fn look(
         &mut self,
-        path: &ObjectPath,
+        key: &ObjectKey,
         meant: Option<Expected>,
     ) -> Result<Option<Expected>, DeviceError> {
-        read::whole_if(
-            self.open.session.as_mut(),
-            &ObjectKey::Path(path.clone()),
-            meant,
-        )
+        read::whole_if(self.open.session.as_mut(), key, meant)
     }
 }
 

@@ -9,11 +9,11 @@ use ritornel_contract::{
     SyncDeviceWhenFull,
 };
 use ritornel_device::mounted::folded;
-use ritornel_device::{Object, ObjectKey, ObjectPath, Signature, Storage};
+use ritornel_device::{Object, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Storage};
 use unicode_normalization::UnicodeNormalization;
 
 use super::estimate::{FileSize, Speed, takes};
-use super::names::{Allocator, Names, Naming};
+use super::names::{Allocator, Names, Naming, file_name};
 use super::subset::Unit;
 use crate::Id;
 use crate::transcode::{Changed, Codec, ProjectionKey};
@@ -77,8 +77,8 @@ pub struct Baseline {
     pub id: Id,
     /// The record it is on.
     pub album: Option<Id>,
-    /// Where it is, under the storage root.
-    pub path: String,
+    /// What identifies it on the device.
+    pub object_key: ObjectKey,
     /// What it was written as.
     pub key: ProjectionKey,
     /// What it is recognised by.
@@ -111,28 +111,28 @@ pub enum Master {
     Gone,
 }
 
-/// What an inventory found, and what was asked for by name after it.
+/// What an inventory found, and what was asked for by key after it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     /// Every object under the music root.
     pub objects: Vec<Object>,
-    /// What each path asked for by name turned out to be.
-    pub asked: BTreeMap<String, Option<Object>>,
-    /// Signatures by path. A requested signature that could not be read is `None`.
-    pub signed: BTreeMap<String, Option<Signature>>,
+    /// What each key asked for directly turned out to be.
+    pub asked: BTreeMap<ObjectKey, Option<Object>>,
+    /// Signatures by key. A requested signature that could not be read is `None`.
+    pub signed: BTreeMap<ObjectKey, Option<Signature>>,
 }
 
 impl Seen {
     /// Open file lifetimes contradicted by this inventory. A play at one of
-    /// these paths cannot safely be credited to the file Ritornel wrote.
+    /// these keys cannot safely be credited to the file Ritornel wrote.
     pub fn changed_objects(&self, baselines: &[Baseline]) -> BTreeSet<i64> {
         let listed = Listed::of(&self.objects);
         baselines
             .iter()
             .filter_map(|baseline| {
                 let object = listed
-                    .at(&baseline.path)
-                    .or_else(|| self.asked.get(&baseline.path)?.as_ref())?;
+                    .at(&baseline.object_key)
+                    .or_else(|| self.asked.get(&baseline.object_key)?.as_ref())?;
                 (!self.matches(baseline, object)).then_some(baseline.object)
             })
             .collect()
@@ -142,7 +142,7 @@ impl Seen {
         object.bytes == baseline.signature.bytes
             && self
                 .signed
-                .get(&baseline.path)
+                .get(&baseline.object_key)
                 .is_none_or(|found| *found == Some(baseline.signature))
     }
 
@@ -150,18 +150,54 @@ impl Seen {
     /// recorded: every file Ritornel wrote, and the others its last
     /// inventory listed.
     pub fn as_recorded(baselines: &[Baseline], others: Vec<Object>) -> Self {
-        let written = baselines.iter().filter_map(|baseline| {
-            Some(Object {
-                key: ObjectKey::Path(ObjectPath::new(&baseline.path)?),
-                path: baseline.path.clone(),
-                bytes: baseline.signature.bytes,
-                modified_ms: None,
-            })
+        let written = baselines.iter().map(|baseline| Object {
+            key: baseline.object_key.clone(),
+            path: baseline.object_key.to_storage(),
+            bytes: baseline.signature.bytes,
+            modified_ms: None,
         });
         Self {
             objects: written.chain(others).collect(),
             ..Self::default()
         }
+    }
+
+    /// Reconstructs unmanaged [`Object`] entries from their stored summary rows
+    /// for offline planning when a device is away. Until `sync_unmanaged`
+    /// records persistent keys directly, persistent-key entries receive
+    /// deterministic placeholder IDs for offline sizing only.
+    pub fn unmanaged_objects(
+        key_kind: ObjectKeyKind,
+        files: Vec<ritornel_contract::SyncDeviceUnmanagedFile>,
+    ) -> Vec<Object> {
+        files
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, file)| {
+                let key = match key_kind {
+                    ObjectKeyKind::Path => ObjectKey::Path(ObjectPath::new(&file.path)?),
+                    ObjectKeyKind::Persistent => {
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update(b"ritornel-sync-unmanaged-offline");
+                        hasher.update(&(index as u64).to_le_bytes());
+                        hasher.update(file.path.as_bytes());
+                        let bytes = hasher
+                            .finalize()
+                            .as_bytes()
+                            .first_chunk::<16>()
+                            .copied()
+                            .unwrap_or_default();
+                        ObjectKey::Persistent(u128::from_be_bytes(bytes))
+                    }
+                };
+                Some(Object {
+                    key,
+                    path: file.path,
+                    bytes: file.bytes,
+                    modified_ms: file.modified_ms,
+                })
+            })
+            .collect()
     }
 }
 
@@ -202,6 +238,8 @@ impl Settings {
 pub struct Inputs<'a> {
     /// The target, which its actions are named by.
     pub target: Id,
+    /// How the device names its objects across sessions.
+    pub key_kind: ObjectKeyKind,
     /// What its paths are held to.
     pub naming: Naming<'a>,
     /// What is wanted, in claim order.
@@ -251,6 +289,58 @@ pub struct Conflict {
     pub choice: Option<SyncDeviceChoice>,
 }
 
+/// Where an action's file goes or lives on the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    /// A known key on the device: a path on a mounted volume, or an existing
+    /// persistent ID for a removal, conflict, or blocked baseline.
+    Key(ObjectKey),
+    /// The device assigns the key when the file is written. Carries a
+    /// suggested file name for transports that take one on upload.
+    Assigned(ObjectPath),
+}
+
+impl Destination {
+    /// The path on a mounted volume, or the suggested file name for a
+    /// device-assigned write. `None` for a persistent key.
+    pub fn upload_path(&self) -> Option<&ObjectPath> {
+        match self {
+            Self::Key(ObjectKey::Path(path)) | Self::Assigned(path) => Some(path),
+            Self::Key(ObjectKey::Persistent(_)) => None,
+        }
+    }
+
+    /// The key on the device, where it is already known.
+    pub fn key(&self) -> Option<&ObjectKey> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::Assigned(_) => None,
+        }
+    }
+
+    /// The text written to `sync_action.object_key` when frozen or issued,
+    /// before the device assigns a persistent key.
+    pub(super) fn storage_key(&self, action: Id) -> String {
+        match self {
+            Self::Key(key) => key.to_storage(),
+            Self::Assigned(_) => pending_object_key(action),
+        }
+    }
+}
+
+/// Placeholder stored in `sync_action.object_key` while a device-assigned write
+/// is planned or issued; never decodes as a valid [`ObjectKey::Persistent`],
+/// and overwritten with the assigned key when the action completes.
+pub(super) fn pending_object_key(action: Id) -> String {
+    format!("pending:{action}")
+}
+
+/// Whether `text` is a valid placeholder written by [`pending_object_key`].
+pub(super) fn is_pending_object_key(text: &str) -> bool {
+    text.strip_prefix("pending:")
+        .is_some_and(|rest| rest.parse::<Id>().is_ok())
+}
+
 /// One action of a plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
@@ -269,9 +359,9 @@ pub struct Action {
     /// The record it is on.
     pub album: Option<Id>,
     /// Where its file goes, or is.
-    pub path: Option<String>,
-    /// The file it takes the place of, or removes, by its row and path.
-    pub old: Option<(i64, String)>,
+    pub destination: Option<Destination>,
+    /// The file it takes the place of, or removes, by its row and key.
+    pub old: Option<(i64, ObjectKey)>,
     /// What that file must be, to be destroyed.
     pub expect_old: Option<Signature>,
     /// What is written.
@@ -377,7 +467,7 @@ impl Plan {
                 action.id,
                 action.reason,
                 action.rule,
-                action.path,
+                action.destination,
                 action.old,
                 action.expect_old,
                 action.file.as_ref().map(|file| file.key),
@@ -418,30 +508,32 @@ pub fn signature_text(signature: &Signature) -> String {
 }
 
 /// What a plan needs read of the device after its inventory: the files the
-/// library recorded and the inventory did not list, to ask for by name, and
+/// library recorded and the inventory did not list, to ask for by key, and
 /// those whose length differs or that an earlier run found to be other than
-/// recorded (`doubted`, by path), to sign.
+/// recorded (`doubted`, by key), to sign.
 pub fn reads_needed(
     baselines: &[Baseline],
     objects: &[Object],
-    doubted: &BTreeSet<String>,
+    doubted: &BTreeSet<ObjectKey>,
 ) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
     let listed = Listed::of(objects);
-    let in_the_way: HashSet<String> = objects.iter().map(|one| folded(&one.path)).collect();
+    let in_the_way: HashSet<String> = objects
+        .iter()
+        .filter_map(|one| match &one.key {
+            ObjectKey::Path(path) => Some(folded(path.as_str())),
+            ObjectKey::Persistent(_) => None,
+        })
+        .collect();
     let (mut ask, mut sign) = (Vec::new(), Vec::new());
     for baseline in baselines {
-        // Every path that was written is one.
-        let Some(key) = ObjectPath::new(&baseline.path).map(ObjectKey::Path) else {
-            continue;
-        };
-        match listed.at(&baseline.path) {
+        let key = &baseline.object_key;
+        match listed.at(key) {
             // What was found above it says that it is not there.
-            None if obstructed_by(&in_the_way, &baseline.path) => {}
-            None => ask.push(key),
-            Some(object)
-                if object.bytes != baseline.signature.bytes || doubted.contains(&baseline.path) =>
-            {
-                sign.push(key);
+            None if matches!(key, ObjectKey::Path(path) if obstructed_by(&in_the_way, path.as_str())) =>
+                {}
+            None => ask.push(key.clone()),
+            Some(object) if object.bytes != baseline.signature.bytes || doubted.contains(key) => {
+                sign.push(key.clone());
             }
             Some(_) => {}
         }
@@ -454,32 +546,36 @@ pub fn delete_first(storage: &Storage, reserve_bytes: u64, new_bytes: u64) -> bo
     storage.free_bytes < takes(new_bytes, storage.cluster_bytes).saturating_add(reserve_bytes)
 }
 
-/// Objects by path. A device may give a name in another composition than it
-/// was written in.
+/// Objects by key. A mounted volume may give a path in another composition
+/// than it was written in; persistent keys match exactly.
 struct Listed<'a> {
-    exact: HashMap<&'a str, &'a Object>,
-    composed: HashMap<String, &'a Object>,
+    exact: HashMap<&'a ObjectKey, &'a Object>,
+    composed_paths: HashMap<String, &'a Object>,
 }
 
 impl<'a> Listed<'a> {
     fn of(objects: &'a [Object]) -> Self {
         Self {
-            exact: objects
+            exact: objects.iter().map(|object| (&object.key, object)).collect(),
+            composed_paths: objects
                 .iter()
-                .map(|object| (object.path.as_str(), object))
-                .collect(),
-            composed: objects
-                .iter()
-                .map(|object| (object.path.nfc().collect(), object))
+                .filter_map(|object| match &object.key {
+                    ObjectKey::Path(path) => Some((path.as_str().nfc().collect(), object)),
+                    ObjectKey::Persistent(_) => None,
+                })
                 .collect(),
         }
     }
 
-    fn at(&self, path: &str) -> Option<&'a Object> {
-        self.exact
-            .get(path)
-            .or_else(|| self.composed.get(path))
-            .copied()
+    fn at(&self, key: &ObjectKey) -> Option<&'a Object> {
+        if let Some(object) = self.exact.get(key) {
+            return Some(object);
+        }
+        if let ObjectKey::Path(path) = key {
+            let composed: String = path.as_str().nfc().collect();
+            return self.composed_paths.get(&composed).copied();
+        }
+        None
     }
 }
 
@@ -512,10 +608,10 @@ enum Standing {
 #[derive(Debug, Clone)]
 enum Wanted {
     Nothing,
-    Add(String),
+    Add(Destination),
     Replace {
         reason: Reason,
-        path: String,
+        destination: Destination,
         expect_old: Signature,
     },
     Blocked(Reason),
@@ -534,6 +630,27 @@ fn obstructed_by(files: &HashSet<String>, path: &str) -> bool {
     path.match_indices('/')
         .filter_map(|(at, _)| path.get(..at))
         .any(|folder| files.contains(folder))
+}
+
+/// Path allocator and folded unmanaged-path index for path-keyed devices.
+struct Paths<'a> {
+    allocator: Allocator<'a>,
+    in_the_way: HashSet<String>,
+}
+
+impl Paths<'_> {
+    fn allocate(&mut self, names: &Names, extension: &str, id: Id) -> Result<Destination, Wanted> {
+        match self
+            .allocator
+            .allocate(names, extension, id)
+            .filter(|path| !blocked_by(&self.in_the_way, path))
+            .and_then(ObjectPath::new)
+        {
+            Some(path) => Ok(Destination::Key(ObjectKey::Path(path))),
+            // What is there is left, and nothing is written beside it.
+            None => Err(Wanted::Blocked(Reason::PathTaken)),
+        }
+    }
 }
 
 /// A plan being made.
@@ -594,17 +711,23 @@ impl<'a> Making<'a> {
             .seen
             .objects
             .iter()
-            .map(|one| folded(&one.path))
+            .filter_map(|one| match &one.key {
+                ObjectKey::Path(path) => Some(folded(path.as_str())),
+                ObjectKey::Persistent(_) => None,
+            })
             .collect();
         let mut order: Vec<&'a Baseline> = self.inputs.baselines.iter().collect();
-        order.sort_by(|a, b| a.path.cmp(&b.path));
+        order.sort_by(|a, b| a.object_key.cmp(&b.object_key));
         for baseline in order {
-            let there = match listed.at(&baseline.path) {
+            let key = &baseline.object_key;
+            let there = match listed.at(key) {
                 Some(object) => There::Present(object),
-                None => match self.inputs.seen.asked.get(&baseline.path) {
+                None => match self.inputs.seen.asked.get(key) {
                     Some(Some(object)) => There::Present(object),
                     Some(None) => There::Absent,
-                    None if obstructed_by(&in_the_way, &baseline.path) => There::Absent,
+                    None if matches!(key, ObjectKey::Path(path) if obstructed_by(&in_the_way, path.as_str())) => {
+                        There::Absent
+                    }
                     None => There::Unknown,
                 },
             };
@@ -612,15 +735,10 @@ impl<'a> Making<'a> {
                 There::Absent => Standing::Absent,
                 There::Unknown => Standing::Unknown,
                 There::Present(object) => {
-                    let signature = self
-                        .inputs
-                        .seen
-                        .signed
-                        .get(&baseline.path)
-                        .copied()
-                        .flatten();
+                    let signature = self.inputs.seen.signed.get(key).copied().flatten();
                     let same = self.inputs.seen.matches(baseline, object);
-                    match (self.choice(&baseline.path, signature), signature) {
+                    let key_text = key.to_storage();
+                    match (self.choice(&key_text, signature), signature) {
                         _ if same => Standing::Same,
                         (Some(SyncDeviceChoice::KeepDevice), _) => Standing::Dropped,
                         (Some(SyncDeviceChoice::KeepLibrary), Some(found)) => {
@@ -667,17 +785,33 @@ impl<'a> Making<'a> {
 
     /// The objects Ritornel did not write, or no longer manages.
     fn unmanaged(&self) -> Vec<&'a Object> {
-        let managed: HashSet<String> = self
-            .standing
-            .iter()
-            .filter(|(_, standing)| !matches!(standing, Standing::Dropped))
-            .map(|(baseline, _)| baseline.path.nfc().collect())
-            .collect();
+        let mut managed_keys: HashSet<&ObjectKey> = HashSet::new();
+        let mut managed_paths: HashSet<String> = HashSet::new();
+        for (baseline, standing) in &self.standing {
+            if matches!(standing, Standing::Dropped) {
+                continue;
+            }
+            managed_keys.insert(&baseline.object_key);
+            if let ObjectKey::Path(path) = &baseline.object_key {
+                managed_paths.insert(path.as_str().nfc().collect());
+            }
+        }
         self.inputs
             .seen
             .objects
             .iter()
-            .filter(|object| !managed.contains(&object.path.nfc().collect::<String>()))
+            .filter(|object| {
+                if managed_keys.contains(&object.key) {
+                    return false;
+                }
+                if let ObjectKey::Path(path) = &object.key {
+                    let composed: String = path.as_str().nfc().collect();
+                    if managed_paths.contains(&composed) {
+                        return false;
+                    }
+                }
+                true
+            })
             .collect()
     }
 
@@ -685,18 +819,29 @@ impl<'a> Making<'a> {
     /// the appearances, so that none depends on the order things are claimed
     /// in or on what is cut.
     fn want(&mut self, unmanaged: &[&'a Object]) {
-        let in_the_way: HashSet<String> = unmanaged
-            .iter()
-            .map(|object| folded(&object.path))
-            .collect();
-        let mut paths = Allocator::new(
-            self.inputs.naming,
-            self.standing
+        let mut paths = (self.inputs.key_kind == ObjectKeyKind::Path).then(|| Paths {
+            allocator: Allocator::new(
+                self.inputs.naming,
+                self.standing
+                    .iter()
+                    .filter(|(_, standing)| !matches!(standing, Standing::Dropped))
+                    .filter_map(|(baseline, _)| match &baseline.object_key {
+                        ObjectKey::Path(path) => Some(path.as_str()),
+                        ObjectKey::Persistent(_) => None,
+                    }),
+                unmanaged.iter().filter_map(|object| match &object.key {
+                    ObjectKey::Path(path) => Some(path.as_str()),
+                    ObjectKey::Persistent(_) => None,
+                }),
+            ),
+            in_the_way: unmanaged
                 .iter()
-                .filter(|(_, standing)| !matches!(standing, Standing::Dropped))
-                .map(|(baseline, _)| baseline.path.as_str()),
-            unmanaged.iter().map(|object| object.path.as_str()),
-        );
+                .filter_map(|object| match &object.key {
+                    ObjectKey::Path(path) => Some(folded(path.as_str())),
+                    ObjectKey::Persistent(_) => None,
+                })
+                .collect(),
+        });
         let mut tracks: Vec<&Track> = self
             .inputs
             .units
@@ -707,17 +852,12 @@ impl<'a> Making<'a> {
         tracks.sort_by_key(|track| track.id);
         tracks.dedup_by_key(|track| track.id);
         for track in tracks {
-            let wanted = self.want_one(track, &mut paths, &in_the_way);
+            let wanted = self.want_one(track, paths.as_mut());
             self.wanted.insert(track.appearance, wanted);
         }
     }
 
-    fn want_one(
-        &self,
-        track: &Track,
-        paths: &mut Allocator<'_>,
-        in_the_way: &HashSet<String>,
-    ) -> Wanted {
+    fn want_one(&self, track: &Track, mut paths: Option<&mut Paths<'_>>) -> Wanted {
         let file = match &track.file {
             Ok(file) => file,
             Err(why) => {
@@ -740,37 +880,47 @@ impl<'a> Making<'a> {
             Master::Gone => Wanted::Blocked(Reason::NoMaster),
         };
         let extension = file.codec.extension();
-        let mut new_path = || {
-            match paths.allocate(&track.names, extension, track.id) {
-                Some(path) if !blocked_by(in_the_way, &path) => Ok(path),
-                // What is there is left, and nothing is written beside it.
-                _ => Err(Wanted::Blocked(Reason::PathTaken)),
+        let next_destination = |paths: &mut Option<&mut Paths<'_>>| -> Result<Destination, Wanted> {
+            match paths.as_deref_mut() {
+                Some(paths) => paths.allocate(&track.names, extension, track.id),
+                None => file_name(&track.names, extension)
+                    .map(Destination::Assigned)
+                    .ok_or(Wanted::Blocked(Reason::NoFormat)),
             }
         };
         let Some((baseline, standing)) = self.baseline(track.appearance) else {
-            return match new_path() {
-                Ok(path) => written(Wanted::Add(path)),
+            return match next_destination(&mut paths) {
+                Ok(destination) => written(Wanted::Add(destination)),
                 Err(blocked) => blocked,
             };
         };
         let mut replace = |reason: Reason, expect_old: Signature| {
-            let same_format = baseline
-                .path
-                .rsplit_once('.')
-                .and_then(|(_, end)| Codec::named(end))
-                == Some(file.codec);
-            // Its path was chosen once and stays, but for its format.
-            let path = if same_format {
-                baseline.path.clone()
-            } else {
-                match new_path() {
-                    Ok(path) => path,
-                    Err(blocked) => return blocked,
+            let destination = match &baseline.object_key {
+                ObjectKey::Path(old_path) => {
+                    let same_format = old_path
+                        .as_str()
+                        .rsplit_once('.')
+                        .and_then(|(_, end)| Codec::named(end))
+                        == Some(file.codec);
+                    // Its path was chosen once and stays, but for its format.
+                    if same_format {
+                        Destination::Key(baseline.object_key.clone())
+                    } else {
+                        match next_destination(&mut paths) {
+                            Ok(destination) => destination,
+                            Err(blocked) => return blocked,
+                        }
+                    }
                 }
+                // A persistent-key device assigns a new ID on upload.
+                ObjectKey::Persistent(_) => match next_destination(&mut paths) {
+                    Ok(destination) => destination,
+                    Err(blocked) => return blocked,
+                },
             };
             written(Wanted::Replace {
                 reason,
-                path,
+                destination,
                 expect_old,
             })
         };
@@ -792,12 +942,18 @@ impl<'a> Making<'a> {
             },
             // It goes back where it was, unless it has another name now.
             Standing::Absent | Standing::Dropped => {
-                let same_format = baseline.path.ends_with(&format!(".{extension}"));
-                if same_format && !blocked_by(in_the_way, &baseline.path) {
-                    written(Wanted::Add(baseline.path.clone()))
+                let reuse = match (&baseline.object_key, paths.as_deref()) {
+                    (ObjectKey::Path(old_path), Some(paths)) => {
+                        old_path.as_str().ends_with(&format!(".{extension}"))
+                            && !blocked_by(&paths.in_the_way, old_path.as_str())
+                    }
+                    _ => false,
+                };
+                if reuse {
+                    written(Wanted::Add(Destination::Key(baseline.object_key.clone())))
                 } else {
-                    match new_path() {
-                        Ok(path) => written(Wanted::Add(path)),
+                    match next_destination(&mut paths) {
+                        Ok(destination) => written(Wanted::Add(destination)),
                         Err(blocked) => blocked,
                     }
                 }
@@ -858,11 +1014,13 @@ impl<'a> Making<'a> {
             Master::Here => Unwanted::Remove,
             Master::Unreachable => Unwanted::Keep,
             // Only a person says that the last copy goes.
-            Master::Gone => match self.choice(&baseline.path, Some(baseline.signature)) {
-                Some(SyncDeviceChoice::KeepLibrary) => Unwanted::Remove,
-                Some(SyncDeviceChoice::KeepDevice) => Unwanted::Drop,
-                choice => Unwanted::Conflict(choice),
-            },
+            Master::Gone => {
+                match self.choice(&baseline.object_key.to_storage(), Some(baseline.signature)) {
+                    Some(SyncDeviceChoice::KeepLibrary) => Unwanted::Remove,
+                    Some(SyncDeviceChoice::KeepDevice) => Unwanted::Drop,
+                    choice => Unwanted::Conflict(choice),
+                }
+            }
         }
     }
 }
@@ -1042,7 +1200,8 @@ impl Making<'_> {
                                 baseline.signature,
                             );
                             kept.kind = Kind::Blocked;
-                            kept.id = self.action_id(Kind::Blocked, &baseline.path);
+                            kept.id =
+                                self.action_id(Kind::Blocked, &baseline.object_key.to_storage());
                             kept.expect_old = None;
                             actions.push(kept);
                         }
@@ -1094,7 +1253,7 @@ impl Making<'_> {
             appearance: Some(track.appearance),
             appearance_id: Some(track.id),
             album: track.album,
-            path: None,
+            destination: None,
             old: None,
             expect_old: None,
             file: None,
@@ -1104,27 +1263,34 @@ impl Making<'_> {
         let baseline = self.baseline(track.appearance);
         match self.wanted.get(&track.appearance)? {
             Wanted::Nothing => None,
-            Wanted::Add(path) => Some(Action {
-                path: Some(path.clone()),
-                file: file.cloned(),
-                ..base(Kind::Add, Reason::Rule, path)
-            }),
+            Wanted::Add(destination) => {
+                let what = match destination {
+                    Destination::Key(key) => key.to_storage(),
+                    Destination::Assigned(_) => track.id.to_string(),
+                };
+                Some(Action {
+                    destination: Some(destination.clone()),
+                    file: file.cloned(),
+                    ..base(Kind::Add, Reason::Rule, &what)
+                })
+            }
             Wanted::Replace {
                 reason,
-                path,
+                destination,
                 expect_old,
             } => {
                 let (old, _) = baseline?;
+                let old_text = old.object_key.to_storage();
                 Some(Action {
-                    path: Some(path.clone()),
-                    old: Some((old.object, old.path.clone())),
+                    destination: Some(destination.clone()),
+                    old: Some((old.object, old.object_key.clone())),
                     expect_old: Some(*expect_old),
                     file: file.cloned(),
-                    ..base(Kind::Replace, *reason, &old.path)
+                    ..base(Kind::Replace, *reason, &old_text)
                 })
             }
             Wanted::Blocked(reason) => Some(Action {
-                path: baseline.map(|(old, _)| old.path.clone()),
+                destination: baseline.map(|(old, _)| Destination::Key(old.object_key.clone())),
                 ..base(Kind::Blocked, *reason, &track.id.to_string())
             }),
             Wanted::Conflict => {
@@ -1147,15 +1313,15 @@ impl Making<'_> {
 
     fn remove(&self, baseline: &Baseline, reason: Reason, expect_old: Signature) -> Action {
         Action {
-            id: self.action_id(Kind::Remove, &baseline.path),
+            id: self.action_id(Kind::Remove, &baseline.object_key.to_storage()),
             kind: Kind::Remove,
             reason,
             rule: None,
             appearance: Some(baseline.appearance),
             appearance_id: Some(baseline.id),
             album: baseline.album,
-            path: Some(baseline.path.clone()),
-            old: Some((baseline.object, baseline.path.clone())),
+            destination: Some(Destination::Key(baseline.object_key.clone())),
+            old: Some((baseline.object, baseline.object_key.clone())),
             expect_old: Some(expect_old),
             file: None,
             size: FileSize {
@@ -1174,7 +1340,7 @@ impl Making<'_> {
         wanted: Option<(&Track, Id)>,
     ) -> Action {
         Action {
-            id: self.action_id(Kind::Conflict, &baseline.path),
+            id: self.action_id(Kind::Conflict, &baseline.object_key.to_storage()),
             kind: Kind::Conflict,
             rule: wanted.map(|(_, rule)| rule),
             file: wanted.and_then(|(track, _)| track.file.clone().ok()),
@@ -1327,14 +1493,18 @@ impl Making<'_> {
             unmanaged: {
                 let mut unmanaged: Vec<Object> =
                     unmanaged.iter().map(|object| (*object).clone()).collect();
-                unmanaged.sort_by(|a, b| a.path.cmp(&b.path));
+                unmanaged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.key.cmp(&b.key)));
                 unmanaged
             },
             sidecars: unmanaged
                 .iter()
                 .filter(|object| {
-                    let name = object.path.rsplit('/').next().unwrap_or_default();
-                    name.starts_with("._")
+                    matches!(object.key, ObjectKey::Path(_))
+                        && object
+                            .path
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| name.starts_with("._"))
                 })
                 .count() as u64,
             managed: self

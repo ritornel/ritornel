@@ -13,8 +13,8 @@ use ritornel_contract::{
 };
 use ritornel_device::{
     Authority, DeviceDriver, DeviceError, DeviceSession, Digest, Expected, InventoryScope, Marker,
-    Object, ObjectKey, ObjectPath, Progress, Put, Replaces, RootMarker, Signature, Token, Volume,
-    VolumeIdentity,
+    Object, ObjectKey, ObjectKeyKind, ObjectPath, Progress, Put, Replaces, RootMarker, Signature,
+    Token, Volume, VolumeIdentity,
 };
 
 use crate::list::ListError;
@@ -205,8 +205,9 @@ impl Rig {
     }
 
     fn inputs(&self) -> Result<SyncInputs, ListError> {
+        let device = FolderDriver::new(PLAYS.to_vec(), None).description();
         self.library
-            .sync_inputs(TARGET, self.server, &self.roots(), PLAYS, |_, _, _| {
+            .sync_inputs(TARGET, self.server, &self.roots(), &device, |_, _, _| {
                 Ok(None)
             })
     }
@@ -253,37 +254,46 @@ impl Rig {
         }
         let found = self
             .library
-            .sync_in_doubt(TARGET)
+            .sync_in_doubt(TARGET, ObjectKeyKind::Path)
             .unwrap()
             .into_iter()
-            .map(|path| {
-                let key = ObjectKey::Path(ObjectPath::new(&path).unwrap());
-                let there = match session.whole(&key) {
+            .map(|doubt| {
+                let mut read_key = |key: &ObjectKey| match session.whole(key) {
                     Ok(whole) => Some(whole),
                     Err(DeviceError::NotFound) => None,
                     Err(error) => panic!("{error}"),
                 };
-                (path, there)
+                DoubtFound {
+                    row: doubt.row,
+                    new: match &doubt.target {
+                        DoubtTarget::Key(key) => read_key(key).map(|whole| (key.clone(), whole)),
+                        DoubtTarget::None | DoubtTarget::ByContent { .. } => None,
+                    },
+                    metadata_unverified: false,
+                    old: doubt.old_key.as_ref().and_then(read_key),
+                }
             })
             .collect();
-        self.library.sync_settle(TARGET, found).unwrap();
+        self.library
+            .sync_settle(TARGET, ObjectKeyKind::Path, found)
+            .unwrap();
         let inputs = self.inputs().unwrap();
         let (ask, sign) = reads_needed(&inputs.baselines, &objects, &inputs.doubted);
         let asked = session.stat(&ask).unwrap();
-        let path = |key: &ObjectKey| match key {
-            ObjectKey::Path(path) => path.as_str().to_owned(),
-            ObjectKey::Persistent(_) => unreachable!(),
-        };
         let seen = Seen {
             objects,
-            asked: ask.iter().map(path).zip(asked).collect(),
+            asked: ask.into_iter().zip(asked).collect(),
             signed: sign
-                .iter()
-                .map(|key| (path(key), Some(session.signature(key).unwrap())))
+                .into_iter()
+                .map(|key| {
+                    let sig = session.signature(&key).unwrap();
+                    (key, Some(sig))
+                })
                 .collect(),
         };
         let plan = Plan::of(&Inputs {
             target: TARGET,
+            key_kind: ObjectKeyKind::Path,
             naming: Naming {
                 music_root: inputs
                     .settings
@@ -389,7 +399,12 @@ impl Rig {
                 .old
                 .as_ref()
                 .map_or("NULL".to_owned(), |(object, _)| object.to_string()),
-            path = action.path.as_ref().unwrap(),
+            path = action
+                .destination
+                .as_ref()
+                .and_then(Destination::key)
+                .unwrap()
+                .to_storage(),
             key = action
                 .file
                 .as_ref()
@@ -418,29 +433,40 @@ impl Rig {
     }
 }
 
+fn action_path(action: &Action) -> String {
+    action
+        .destination
+        .as_ref()
+        .and_then(Destination::upload_path)
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
+
 fn carry_out(looked: &mut Looked, action: &Action) {
     let Looked {
         session, authority, ..
     } = looked;
-    let old = action
-        .old
-        .as_ref()
-        .map(|(_, path)| ObjectKey::Path(ObjectPath::new(path).unwrap()));
+    let old = action.old.as_ref().map(|(_, key)| key);
     if action.kind == Kind::Remove {
         session
-            .delete(authority, &old.unwrap(), action.expect_old.unwrap())
+            .delete(authority, old.unwrap(), action.expect_old.unwrap())
             .unwrap();
         return;
     }
     let bytes = bytes_of(action.file.as_ref().unwrap());
-    let path = &ObjectPath::new(action.path.as_ref().unwrap()).unwrap();
+    let path = action
+        .destination
+        .as_ref()
+        .and_then(Destination::upload_path)
+        .unwrap();
     session
         .put(
             authority,
             Put {
                 path,
                 expected: expected(&bytes),
-                replaces: old.as_ref().map(|key| Replaces {
+                replaces: old.map(|key| Replaces {
                     key,
                     signature: action.expect_old.unwrap(),
                     delete_first: false,
@@ -457,12 +483,7 @@ fn a_run_cut_off_is_settled_by_what_the_device_shows_and_the_next_plan_does_the_
     let mut at = rig();
     at.want_everything();
     let mut first = at.look();
-    let paths: Vec<_> = first
-        .plan
-        .actions
-        .iter()
-        .map(|action| action.path.clone().unwrap())
-        .collect();
+    let paths: Vec<_> = first.plan.actions.iter().map(action_path).collect();
     assert_eq!(
         paths,
         [
@@ -490,7 +511,12 @@ fn a_run_cut_off_is_settled_by_what_the_device_shows_and_the_next_plan_does_the_
         2
     );
     assert_eq!(at.count("SELECT actions_done FROM sync_run"), 2);
-    assert!(at.library.sync_in_doubt(TARGET).unwrap().is_empty());
+    assert!(
+        at.library
+            .sync_in_doubt(TARGET, ObjectKeyKind::Path)
+            .unwrap()
+            .is_empty()
+    );
     at.cut_off(2, &mut second, 2);
     let third = at.look();
     assert!(third.plan.actions.is_empty(), "{:?}", third.plan.actions);
@@ -504,12 +530,7 @@ fn a_run_cut_off_is_settled_by_what_the_device_shows_and_the_next_plan_does_the_
     at.sql("UPDATE artist_credit SET display_text = 'The Moss Arcade'");
     let mut retag = at.look();
     assert_eq!(retag.plan.counts.replace.tags.tracks, 4);
-    let kept: Vec<_> = retag
-        .plan
-        .actions
-        .iter()
-        .map(|action| action.path.clone().unwrap())
-        .collect();
+    let kept: Vec<_> = retag.plan.actions.iter().map(action_path).collect();
     assert_eq!(kept, paths);
     at.cut_off(3, &mut retag, 4);
     assert!(at.told().is_empty());
@@ -588,7 +609,10 @@ fn a_replace_by_another_format_cut_short_between_its_two_files_leaves_the_new_on
     let mut encoded = at.look();
     assert_eq!(encoded.plan.counts.replace.format.tracks, 4);
     let mut action = encoded.plan.actions[0].clone();
-    let (flac, mp3) = (action.old.clone().unwrap().1, action.path.clone().unwrap());
+    let (flac, mp3) = (
+        action.old.as_ref().unwrap().1.to_storage(),
+        action_path(&action),
+    );
     assert!(flac.ends_with(".flac") && mp3.ends_with(".mp3"));
     at.cut_off(2, &mut encoded, 0);
     // The new file was published, and the old one was not yet deleted.
@@ -600,7 +624,7 @@ fn a_replace_by_another_format_cut_short_between_its_two_files_leaves_the_new_on
         .actions
         .iter()
         .filter(|one| one.appearance == action.appearance)
-        .map(|one| (one.kind, one.path.clone().unwrap()))
+        .map(|one| (one.kind, action_path(one)))
         .collect();
     assert_eq!(of_first, [(Kind::Remove, flac.clone())]);
     assert_eq!(after.plan.counts.replace.format.tracks, 3);
@@ -617,21 +641,35 @@ fn an_action_in_doubt_is_done_only_if_all_of_its_file_is_there() {
     at.want_everything();
     let mut first = at.look();
     at.cut_off(1, &mut first, 0);
+    let doubts = at
+        .library
+        .sync_in_doubt(TARGET, ObjectKeyKind::Path)
+        .unwrap();
     // Each path holds a file whose length and ends are the ones meant.
-    let found: HashMap<String, Option<Expected>> = first
-        .plan
-        .actions
+    let found: Vec<DoubtFound> = doubts
         .iter()
-        .map(|action| {
+        .zip(&first.plan.actions)
+        .map(|(doubt, action)| {
             let meant = expected(&bytes_of(action.file.as_ref().unwrap()));
             let other = Expected {
                 digest: Digest([9; 32]),
                 ..meant
             };
-            (action.path.clone().unwrap(), Some(other))
+            let DoubtTarget::Key(key) = &doubt.target else {
+                panic!("expected known path key, got {:?}", doubt.target);
+            };
+            DoubtFound {
+                row: doubt.row,
+                new: Some((key.clone(), other)),
+                metadata_unverified: false,
+                old: None,
+            }
         })
         .collect();
-    let settled = at.library.sync_settle(TARGET, found).unwrap();
+    let settled = at
+        .library
+        .sync_settle(TARGET, ObjectKeyKind::Path, found)
+        .unwrap();
     assert_eq!((settled.done, settled.conflicts), (0, 4));
     assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
 }
@@ -650,7 +688,7 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
     // One of those not done is gone, and one is something else now, as long
     // as what was there.
     let folder = at.folder();
-    let path = |n: usize| folder.join(retag.plan.actions[n].path.as_ref().unwrap());
+    let path = |n: usize| folder.join(action_path(&retag.plan.actions[n]));
     fs::remove_file(path(1)).unwrap();
     fs::write(path(2), [b'x'; 32]).unwrap();
     let mut settled = at.look();
@@ -676,7 +714,9 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
     assert_eq!(fs::read(path(2)).unwrap(), [b'x'; 32]);
     // Every path in doubt must have been looked at.
     at.cut_off(3, &mut settled, 0);
-    let missing = at.library.sync_settle(TARGET, HashMap::new());
+    let missing = at
+        .library
+        .sync_settle(TARGET, ObjectKeyKind::Path, Vec::new());
     assert!(missing.is_err());
 }
 
@@ -724,7 +764,7 @@ fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
         .inputs
         .baselines
         .iter()
-        .map(|one| ObjectKey::Path(ObjectPath::new(&one.path).unwrap()))
+        .map(|one| one.object_key.clone())
         .collect();
     assert_eq!(blocked.session.stat(&keys).unwrap(), [const { None }; 4]);
     assert_eq!(fs::read(&music).unwrap(), b"theirs");
@@ -763,11 +803,22 @@ fn a_crash_at_the_finish_is_a_complete_run_and_a_library_put_back_is_behind() {
     // A run of another storage says nothing of this one.
     at.sql("UPDATE sync_target_epoch SET ended_at_ms = 5");
     assert_eq!(state(), MarkerState::RecordBehind);
-    let mut gone = HashMap::new();
-    for path in at.library.sync_in_doubt(TARGET).unwrap() {
-        gone.insert(path, None);
-    }
-    let settled = at.library.sync_settle(TARGET, gone).unwrap();
+    let gone: Vec<DoubtFound> = at
+        .library
+        .sync_in_doubt(TARGET, ObjectKeyKind::Path)
+        .unwrap()
+        .into_iter()
+        .map(|doubt| DoubtFound {
+            row: doubt.row,
+            new: None,
+            metadata_unverified: false,
+            old: None,
+        })
+        .collect();
+    let settled = at
+        .library
+        .sync_settle(TARGET, ObjectKeyKind::Path, gone)
+        .unwrap();
     assert_eq!((settled.done, settled.not_done), (0, 4));
     assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
 }
@@ -1050,8 +1101,9 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
         })
         .unwrap();
     let known = |cached: bool| {
+        let device = FolderDriver::new(PLAYS.to_vec(), None).description();
         at.library
-            .sync_inputs(TARGET, at.server, &at.roots(), PLAYS, |_, asset, _| {
+            .sync_inputs(TARGET, at.server, &at.roots(), &device, |_, asset, _| {
                 let known = asset.hash.as_bytes()[..] == first_hash[..];
                 Ok(known.then_some((400_000, cached)))
             })
@@ -1117,9 +1169,10 @@ fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size
 fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() {
     let at = rig();
     at.want_everything();
-    let plays = |plays: &[&str]| {
+    let plays = |plays: &[&'static str]| {
+        let device = FolderDriver::new(plays.to_vec(), None).description();
         at.library
-            .sync_inputs(TARGET, at.server, &at.roots(), plays, |_, _, _| Ok(None))
+            .sync_inputs(TARGET, at.server, &at.roots(), &device, |_, _, _| Ok(None))
     };
     assert!(plays(PLAYS).is_ok());
     assert!(matches!(plays(&["mp3"]), Err(ListError::Invalid(_))));
@@ -1154,6 +1207,6 @@ fn a_folders_place_is_this_machines_alone() {
     at.servers.unbind_sync_root(two).unwrap();
     assert!(at.servers.sync_roots().unwrap().is_empty());
     at.clock.set(T0 + 1);
-    let none: BTreeSet<String> = BTreeSet::new();
+    let none: BTreeSet<ObjectKey> = BTreeSet::new();
     assert_eq!(at.inputs().unwrap().doubted, none);
 }

@@ -147,9 +147,9 @@ A device does one thing at a time. A thread claims it (`Device::claim`) for `rea
 A device that comes is read (`read::read`), and nothing on it is written:
 
 1. Its probe, its storage, its marker and its inventory, and its logs where its plays are read or it needs adopting (`setup = new` or unverified marker). A log is read as long as it was when it was listed, a block at a time, and one over 64 MiB is not read: the device says `log_too_long`, and no sync of it begins or goes on while its plays are wanted or while adoption must baseline the log. A read that is given up stops between two blocks.
-2. Its probe and its room are kept, and `sync_marker` says what the marker is to the record. Where the record is of this storage, every path of `sync_in_doubt` is read whole and `sync_settle` settles what the last run left.
-3. The hub stats and signs the files named by `reads_needed`. The planner and log reader use the same inventory and signatures to identify files that changed on the device.
-4. Each log is ingested when the target is set up, its marker verifies this storage, and play reading is enabled. A log line that would match a changed file is archived as unmatched. A target awaiting adoption keeps its pre-existing log for the first sync to baseline. The hub then plans the next sync.
+2. Its probe and its room are kept, and `sync_marker` says what the marker is to the record. Where the record is of this storage, each action of `sync_in_doubt` is checked on the device (by key when known before write, or by content against unrecorded inventory objects for device-assigned persistent keys) and `sync_settle` settles what the last run left.
+3. The hub stats and signs the keys named by `reads_needed`. The planner and log reader use the same inventory and signatures to identify files that changed on the device.
+4. Each log is ingested when the target is set up, its marker verifies this storage (`!state.needs_adopting()`), and play reading is enabled. A log line that would match a changed file is archived as unmatched. A target awaiting adoption keeps its pre-existing log for the first sync to baseline. The hub then plans the next sync.
 
 An attached device needs a successful live read before a new preview can be saved. After a failed read, library and settings changes leave a consumed preview absent until a successful read or detachment. During shutdown the hub signals its device workers before joining them. A mounted inventory checks for cancellation during directory enumeration, including the walk that supplies its first page.
 

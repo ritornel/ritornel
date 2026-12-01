@@ -57,7 +57,7 @@ The state of every player and folder the library is synced to lives in `library.
 | `sync_object` | One lifetime of a file Ritornel wrote and verified. It changes only by ending, once (`sync_object_ends_once`, `sync_object_no_delete`), so a path's past holders stay known. |
 | `sync_unmanaged` | Files in the music root that Ritornel did not write, from the last inventory. |
 | `sync_run` | One run. At most one is open for a target (`sync_run_open`). `expected_marker` is recorded before the marker is written; `last_step` records how far it progressed; `'not_started'` marks preflight refusals without replacing `lastSync`. |
-| `sync_action` | One frozen action. A row cannot be `issued` or `done` without what it may destroy (`expect_old_*`) and what it must leave (`expect_new_*`). |
+| `sync_action` | One frozen action. A row cannot be `issued` or `done` without what it may destroy (`expect_old_*`), what it must leave (`expect_new_*`), and an `object_key` (a path or persistent key, or `pending:<action_id>` while a device-assigned write is in flight, overwritten with the assigned key on completion; pre-run matching-size keys to exclude from content recovery live in `detail_json`). |
 | `device_log_read`, `device_log_segment` | Each read of a play log with its raw clock reading (`device_clock_ms`, `host_clock_ms`), `host_zone`, and the bytes it added, verbatim. Both are immutable; clock agreement is derived rather than frozen on the read. |
 | `observation_device_log` | The detail of a `history_observation` of kind `device_log`: one line, the read that brought it, and the `sync_object` lifetime matched at ingest. |
 
