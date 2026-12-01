@@ -129,9 +129,14 @@ impl Core {
         let signed_in = server
             .service_session(SERVICE)
             .map_err(text)
-            .map(|session| session.map(|session| session.account_name));
+            .map(|session| {
+                session.map(|session| {
+                    let scrobbling = session.scrobble_from_ms.is_some() && !session.sign_in_again;
+                    (session.account_name, scrobbling)
+                })
+            });
         let imports = signed_in.clone().and_then(|account| {
-            account.map_or(Ok(None), |account| {
+            account.map_or(Ok(None), |(account, _)| {
                 server
                     .failing_jobs(crate::lastfm::SYNC_JOB, &account.to_lowercase())
                     .map_err(text)
@@ -170,9 +175,9 @@ impl Core {
                 .map_err(text)
                 .map(|dismissal| dismissal.map_or(i64::MIN, |held| held.through_revision))
                 .and_then(|after| {
-                    let account = signed_in.clone()?;
+                    let (account, scrobbling) = signed_in.clone()?.unzip();
                     library
-                        .lost_scrobbles(after, account.as_deref())
+                        .lost_scrobbles(after, account.as_deref(), scrobbling.unwrap_or(false))
                         .map_err(text)
                 });
             match lost {

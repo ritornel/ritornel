@@ -7,9 +7,10 @@
 //! `sending` in its own transaction before the request leaves, and ends as
 //! what the service answered: `accepted` or `ignored`, which are final and
 //! kept apart, or `refused`. One that may have been sent and got no answer
-//! is `unknown` and is never sent again. One whose play is no longer
-//! eligible when its turn comes is `withdrawn`, with why, and is never
-//! sent. Because it is recorded before it
+//! is `unknown`, and is sent again only once an import has shown that the
+//! service does not have it ([`LibraryStore::recheck_unknown_deliveries`]).
+//! One whose play is no longer eligible when its turn comes is `withdrawn`,
+//! with why, and is never sent. Because it is recorded before it
 //! is sent, its echo, when the import brings it back, is matched to it
 //! exactly (`history_store::echo_candidates`).
 //!
@@ -28,6 +29,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use ritornel_domain::history::PlayRule;
 use ritornel_domain::scrobble::{corrected_track, same_track};
+use ritornel_source::Span;
 
 use crate::history_store::{rederive_delivery, rederive_delivery_by};
 use crate::{Error, Id, LibraryStore, WriteRequest};
@@ -42,6 +44,11 @@ pub const ELIGIBILITY_VERSION: i64 = 2;
 /// dated more than about two weeks back and documents no number, so a day
 /// is kept in hand.
 pub const SEND_WITHIN_MS: i64 = 13 * 24 * 60 * 60 * 1000;
+
+/// How long after a delivery ended `unknown` an import must begin for it to
+/// show that the service does not have it: a scrobble the service took
+/// without answering may take a while to be listed.
+pub const RECHECK_AFTER_MS: i64 = 60 * 60 * 1000;
 
 /// The SQL condition that the play `pe`, led by the observation `lead`, is
 /// eligible for scrobbling by its source: the hub's own measure of a listen's
@@ -171,7 +178,8 @@ pub enum Settled {
     },
     /// The service refused it, and would again.
     Refused(String),
-    /// It may have been recorded, and nothing says. It is never sent again.
+    /// It may have been recorded, and nothing says. It is sent again only
+    /// once an import has shown that it was not.
     Unknown(String),
 }
 
@@ -198,6 +206,16 @@ fn endpoint_of(connection: &Connection, account: Id) -> Result<(i64, i64), Error
 
 /// Why a play is not sent when the account has it from another player.
 pub(crate) const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
+
+/// What an `unknown` delivery waiting to be sent again says. It stays
+/// `unknown`, so that its echo still joins its play should one come back
+/// first, and is told from the others by this alone: an older build left
+/// `next_attempt_at_ms` set on an `unknown` row, which says nothing.
+pub(crate) const SEND_AGAIN: &str = "an import found that the service does not have it";
+
+/// What an `unknown` delivery recorded as accepted says: the import of its
+/// echo was the answer.
+const ECHO_IMPORTED: &str = "an import brought it back from the service";
 
 /// Whether the account already has an active scrobble of this track within a
 /// second of `seconds` that is not an echo of ours: one another player
@@ -405,8 +423,9 @@ enum PendingCheck {
     Refresh(Snapshot),
 }
 
-/// Checks a pending delivery against its play as it is now, its age against
-/// what Last.fm takes, and `from_ms`, the time scrobbling was last turned on.
+/// Checks a delivery about to be sent, a pending one or an unknown one, against
+/// its play as it is now, its age against what Last.fm takes, and `from_ms`,
+/// the time scrobbling was last turned on.
 ///
 /// When metadata changed before any send attempt (`attempts == 0`), the
 /// delivery is refreshed in place instead of withdrawn so edits never drop
@@ -593,9 +612,9 @@ fn check_pending(
         ));
     }
     // What is sent again keeps the second it was first sent at, which a zone
-    // set since may have moved its play from: that second is held to the same
-    // bounds as its play is.
-    let sent_at = if queued.attempts > 0 {
+    // set since may have moved its play from: that second is then held to the
+    // same bounds as its play is. A play still in that second says when in it.
+    let sent_at = if queued.attempts > 0 && queued.snapshot.timestamp_s != play_seconds {
         at.min(queued.snapshot.timestamp_s.saturating_mul(1000))
     } else {
         at
@@ -634,6 +653,204 @@ fn check_pending(
     Ok(PendingCheck::Send {
         timestamp_s: queued.snapshot.timestamp_s,
     })
+}
+
+/// Why an `unknown` delivery is not sent again, or `None` when it may be: its
+/// play is still one to send, and no scrobble of the account's can be it.
+/// Stricter than what a first send asks, as it may have arrived: an import
+/// in its second that is no play of this library's own, under whatever
+/// names, may be it with the names the service corrected, and one of its
+/// track a second either side may be it too, whichever play was withdrawn
+/// for it.
+fn not_sent_again(
+    connection: &Connection,
+    delivery: i64,
+    endpoint: i64,
+    from_ms: i64,
+    now_ms: i64,
+) -> Result<Option<&'static str>, Error> {
+    if let PendingCheck::Withdraw(why) =
+        check_pending(connection, delivery, endpoint, from_ms, now_ms)?
+    {
+        return Ok(Some(why));
+    }
+    let (seconds, artist, title): (i64, String, String) = connection
+        .prepare_cached(
+            "SELECT sent_timestamp_s, artist, title FROM history_delivery WHERE id = ?1",
+        )?
+        .query_row([delivery], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    let unclaimed: bool = connection
+        .prepare_cached(&format!(
+            "SELECT EXISTS (
+               SELECT 1 FROM observation_import i
+               JOIN history_observation o ON o.id = i.observation_id
+               WHERE o.endpoint_id = ?1 AND i.played_at_utc_ms BETWEEN ?2 AND ?3
+                 AND NOT EXISTS (
+                   SELECT 1 FROM play_event_observation x
+                   JOIN play_event_observation y ON y.play_event_id = x.play_event_id
+                   JOIN history_observation yo
+                     ON yo.id = y.observation_id AND yo.kind IN {OURS}
+                   WHERE x.observation_id = i.observation_id))"
+        ))?
+        .query_row((endpoint, seconds * 1000, seconds * 1000 + 999), |row| {
+            row.get(0)
+        })?;
+    let near = || {
+        foreign_scrobbles(
+            connection,
+            endpoint,
+            seconds - 1,
+            seconds + 1,
+            &artist,
+            &title,
+        )
+    };
+    if unclaimed || !near()?.is_empty() {
+        return Ok(Some("the account has a scrobble that may be this play"));
+    }
+    Ok(None)
+}
+
+/// What an import comes to for one `unknown` delivery.
+enum Rechecked {
+    /// The service has it, under these names.
+    Accepted { artist: String, title: String },
+    /// The service does not have it: it is sent again.
+    SendAgain,
+    /// It was to be sent again and is not any more, for this reason.
+    Kept(&'static str),
+}
+
+/// Whether an account's plays are sent now.
+#[derive(Clone, Copy)]
+enum Sends {
+    /// Not until an import has run, after a backup restore.
+    Held,
+    /// No: scrobbling is off, the session was refused, or the account is not
+    /// the one signed in.
+    Off,
+    /// Those played from then on.
+    From(i64),
+}
+
+/// What the import that read `read` whole comes to for the account's
+/// `unknown` deliveries, those it changes alone. One with its echo in its
+/// play has been accepted, one echo standing for one delivery. One with none
+/// is to be sent again when the import shows that the service does not have
+/// it: `read` covers its second and ends, where the import began, at least
+/// [`RECHECK_AFTER_MS`] after it ended unknown, and after `restored_ms`, when
+/// the library's last restore was reconciled: the server restored from may
+/// have sent it until it went. With no `read` nothing is shown.
+fn recheck(
+    connection: &Connection,
+    endpoint: i64,
+    read: Option<Span>,
+    sends: Sends,
+    restored_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<Vec<(i64, Rechecked)>, Error> {
+    struct Unknown {
+        delivery: i64,
+        second: i64,
+        waiting: bool,
+        settled_at_ms: i64,
+    }
+    let unknown: Vec<Unknown> = connection
+        .prepare_cached(
+            "SELECT id, sent_timestamp_s, coalesce(detail, '') = ?2, updated_at_ms
+             FROM history_delivery WHERE endpoint_id = ?1 AND state = 'unknown'
+             ORDER BY sent_timestamp_s, id",
+        )?
+        .query_map((endpoint, SEND_AGAIN), |row| {
+            Ok(Unknown {
+                delivery: row.get(0)?,
+                second: row.get(1)?,
+                waiting: row.get(2)?,
+                settled_at_ms: row.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut claimed = BTreeSet::new();
+    let mut found = Vec::new();
+    for Unknown {
+        delivery,
+        second,
+        waiting,
+        settled_at_ms,
+    } in unknown
+    {
+        if let Some((import, artist, title)) =
+            echo_of(connection, delivery, endpoint, second, &claimed)?
+        {
+            claimed.insert(import);
+            found.push((delivery, Rechecked::Accepted { artist, title }));
+            continue;
+        }
+        let from_ms = match sends {
+            Sends::From(from_ms) => from_ms,
+            Sends::Off if waiting => {
+                found.push((
+                    delivery,
+                    Rechecked::Kept("scrobbling was off, or needed a new sign-in"),
+                ));
+                continue;
+            }
+            Sends::Off | Sends::Held => continue,
+        };
+        let since = restored_ms.map_or(settled_at_ms, |at| at.max(settled_at_ms));
+        let shown = read.is_some_and(|read| {
+            (read.from_ms..read.to_ms).contains(&second.saturating_mul(1000))
+                && since <= read.to_ms.saturating_sub(RECHECK_AFTER_MS)
+        });
+        if !waiting && !shown {
+            continue;
+        }
+        match not_sent_again(connection, delivery, endpoint, from_ms, now_ms)? {
+            Some(why) if waiting => found.push((delivery, Rechecked::Kept(why))),
+            None if !waiting => found.push((delivery, Rechecked::SendAgain)),
+            Some(_) | None => {}
+        }
+    }
+    Ok(found)
+}
+
+/// The import in a delivery's play that is its echo, of its second on its
+/// account and not in `claimed`, and the names it has: none when another
+/// delivery of that play, sent at that second, may have the echo for its
+/// own.
+fn echo_of(
+    connection: &Connection,
+    delivery: i64,
+    endpoint: i64,
+    second: i64,
+    claimed: &BTreeSet<i64>,
+) -> Result<Option<(i64, String, String)>, Error> {
+    let found: Vec<(i64, String, String)> = connection
+        .prepare_cached(
+            "SELECT i.observation_id, i.artist, i.title
+             FROM history_delivery d
+             JOIN play_event_observation mine ON mine.observation_id = d.observation_id
+             JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
+             JOIN observation_import i ON i.observation_id = theirs.observation_id
+             JOIN history_observation o ON o.id = i.observation_id
+             WHERE d.id = ?1 AND o.endpoint_id = ?2 AND i.played_at_utc_ms = ?3
+               AND NOT EXISTS (
+                 SELECT 1 FROM history_delivery other
+                 JOIN play_event_observation y ON y.observation_id = other.observation_id
+                 WHERE y.play_event_id = mine.play_event_id AND other.id <> d.id
+                   AND other.endpoint_id = ?2 AND other.sent_timestamp_s = d.sent_timestamp_s
+                   AND other.state IN ('sending', 'accepted'))
+             ORDER BY i.observation_id",
+        )?
+        .query_map((delivery, endpoint, second.saturating_mul(1000)), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(found
+        .into_iter()
+        .find(|(import, ..)| !claimed.contains(import)))
 }
 
 /// The names a play is sent under, of a track appearance `ta` and its
@@ -802,6 +1019,29 @@ fn unplanned_listens(
     Ok(found)
 }
 
+/// Keeps an `unknown` delivery that was to be sent again from being sent,
+/// and says why.
+fn keep_unknown(
+    write: &crate::library_store::Write<'_>,
+    delivery: i64,
+    why: &str,
+) -> Result<(), Error> {
+    write
+        .connection()
+        .prepare_cached(
+            "UPDATE history_delivery
+             SET detail = ?2, next_attempt_at_ms = NULL, updated_at_ms = ?3, rev = ?4
+             WHERE id = ?1",
+        )?
+        .execute((
+            delivery,
+            format!("it was not sent again: {why}"),
+            write.now_ms(),
+            write.rev(),
+        ))?;
+    Ok(())
+}
+
 impl LibraryStore {
     /// The names a play of this track appearance would be scrobbled under,
     /// followed through its redirect. `None` for one the library no longer
@@ -926,15 +1166,17 @@ impl LibraryStore {
         Ok(written.result_json.parse().unwrap_or(0))
     }
 
-    /// Takes up to `limit` pending deliveries to the account that are due,
-    /// oldest first and each of its own second, and marks them `sending`
-    /// in the same transaction, before anything is sent. Each is checked
+    /// Takes up to `limit` deliveries to the account that are due, those
+    /// pending and the unknown ones an import showed the service does not
+    /// have, oldest first and each of its own second, and marks them
+    /// `sending` in the same transaction, before anything is sent. Each is checked
     /// again there against its play as it is now and against `from_ms`,
     /// the time scrobbling was last turned on: a never-attempted delivery
     /// whose metadata changed is refreshed in place, while one that may no
     /// longer be sent (or changed after an earlier attempt) is `withdrawn`,
-    /// with why, and is never sent. While the account is held after a backup
-    /// restore, or with none due, it writes nothing.
+    /// with why, and is never sent. An unknown one that may no longer be sent
+    /// again stays unknown, with why. While the account is held after a
+    /// backup restore, or with none due, it writes nothing.
     pub fn take_due_deliveries(
         &self,
         account: Id,
@@ -942,19 +1184,22 @@ impl LibraryStore {
         limit: usize,
     ) -> Result<Vec<Due>, Error> {
         let now = self.clock_now_ms();
-        let due = move |connection: &Connection| -> Result<Vec<i64>, Error> {
+        let due = move |connection: &Connection| -> Result<Vec<(i64, bool)>, Error> {
             let (endpoint, _) = endpoint_of(connection, account)?;
             if held_of(connection, account)?.is_some() {
                 return Ok(Vec::new());
             }
             let mut statement = connection.prepare_cached(
-                "SELECT id
+                "SELECT id, state = 'unknown'
                  FROM history_delivery
-                 WHERE endpoint_id = ?1 AND state = 'pending'
+                 WHERE endpoint_id = ?1
+                   AND (state = 'pending' OR (state = 'unknown' AND detail = ?3))
                    AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2)
                  ORDER BY sent_timestamp_s, id",
             )?;
-            let rows = statement.query_map((endpoint, now), |row| row.get(0))?;
+            let rows = statement.query_map((endpoint, now, SEND_AGAIN), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
             Ok(rows.collect::<Result<_, _>>()?)
         };
         if self.read(due)?.is_empty() {
@@ -972,9 +1217,16 @@ impl LibraryStore {
                 let (endpoint, _) = endpoint_of(connection, account)?;
                 let mut seconds = std::collections::BTreeSet::new();
                 let mut taken = Vec::new();
-                for delivery in due(connection)? {
+                for (delivery, again) in due(connection)? {
                     if taken.len() == limit {
                         break;
+                    }
+                    if again
+                        && let Some(why) =
+                            not_sent_again(connection, delivery, endpoint, from_ms, now)?
+                    {
+                        keep_unknown(write, delivery, why)?;
+                        continue;
                     }
                     let (timestamp_s, refresh) =
                         match check_pending(connection, delivery, endpoint, from_ms, now)? {
@@ -1070,7 +1322,9 @@ impl LibraryStore {
         Ok(rows)
     }
 
-    /// Records what became of deliveries that were taken to be sent.
+    /// Records what became of deliveries that were taken to be sent. One
+    /// sent again that is to be sent later is `unknown` and waiting as it
+    /// was: its first send may still have arrived.
     pub fn settle_deliveries(&self, settled: Vec<(i64, Settled)>) -> Result<(), Error> {
         if settled.is_empty() {
             return Ok(());
@@ -1100,9 +1354,10 @@ impl LibraryStore {
                     let changed = connection
                         .prepare_cached(
                             "UPDATE history_delivery
-                             SET state = ?2, accepted_artist = ?3, accepted_title = ?4,
-                                 ignored_code = ?5, detail = ?6, next_attempt_at_ms = ?7,
-                                 updated_at_ms = ?8, rev = ?9
+                             SET state = iif(?2 = 'pending' AND detail = ?10, 'unknown', ?2),
+                                 accepted_artist = ?3, accepted_title = ?4, ignored_code = ?5,
+                                 detail = iif(?2 = 'pending' AND detail = ?10, detail, ?6),
+                                 next_attempt_at_ms = ?7, updated_at_ms = ?8, rev = ?9
                              WHERE id = ?1 AND state = 'sending'",
                         )?
                         .execute(rusqlite::params![
@@ -1115,6 +1370,7 @@ impl LibraryStore {
                             next,
                             write.now_ms(),
                             write.rev(),
+                            SEND_AGAIN,
                         ])?;
                     // One no longer sending, as a start marks one an earlier
                     // run left, keeps what it was found to be.
@@ -1131,7 +1387,8 @@ impl LibraryStore {
     }
 
     /// Marks every delivery a run left `sending` as `unknown`: it may have
-    /// reached the service, and it is never sent again. Run at start.
+    /// reached the service, and is sent again only once an import has shown
+    /// that it did not. Run at start.
     pub fn abandon_sending(&self) -> Result<usize, Error> {
         let stuck: i64 = self.read(|connection| {
             Ok(connection.query_row(
@@ -1161,6 +1418,86 @@ impl LibraryStore {
             },
         )?;
         Ok(usize::try_from(stuck).unwrap_or(0))
+    }
+
+    /// Records what an import of the account that read `read` whole shows of
+    /// its `unknown` deliveries: one whose echo came back was accepted, and
+    /// one the service does not have is to be sent again, within
+    /// [`SEND_WITHIN_MS`] of its play and from `from_ms`, the time
+    /// scrobbling was last turned on. With none, scrobbling is off, and one
+    /// that was to be sent again is not. Nothing changes what is to be sent
+    /// while the account is held after a backup restore. Returns how many are to
+    /// be sent again; with nothing to record it writes nothing.
+    pub fn recheck_unknown_deliveries(
+        &self,
+        account: Id,
+        read: Option<Span>,
+        from_ms: Option<i64>,
+        cancel: Option<crate::JobCancel>,
+    ) -> Result<usize, Error> {
+        let now = self.clock_now_ms();
+        let found = move |connection: &Connection| -> Result<Vec<(i64, Rechecked)>, Error> {
+            let (endpoint, _) = endpoint_of(connection, account)?;
+            let sends = match (held_of(connection, account)?, from_ms) {
+                (Some(_), _) => Sends::Held,
+                (None, None) => Sends::Off,
+                (None, Some(from_ms)) => Sends::From(from_ms),
+            };
+            let restored = restored_at(connection, account)?;
+            recheck(connection, endpoint, read, sends, restored, now)
+        };
+        if self.read(move |connection| Ok(found(connection)?.is_empty()))? {
+            return Ok(0);
+        }
+        let written = self.write_guarded(
+            WriteRequest {
+                method: DELIVERY_METHOD,
+                command: None,
+                client: None,
+            },
+            cancel,
+            move |write| {
+                let connection = write.connection();
+                let mut again = 0;
+                for (delivery, rechecked) in found(connection)? {
+                    match rechecked {
+                        Rechecked::Accepted { artist, title } => {
+                            connection
+                                .prepare_cached(
+                                    "UPDATE history_delivery
+                                     SET state = 'accepted', accepted_artist = ?2,
+                                         accepted_title = ?3, detail = ?4,
+                                         next_attempt_at_ms = NULL, updated_at_ms = ?5, rev = ?6
+                                     WHERE id = ?1",
+                                )?
+                                .execute(rusqlite::params![
+                                    delivery,
+                                    artist,
+                                    title,
+                                    ECHO_IMPORTED,
+                                    write.now_ms(),
+                                    write.rev(),
+                                ])?;
+                            rederive_delivery(write, delivery)?;
+                        }
+                        Rechecked::SendAgain => {
+                            again += 1;
+                            connection
+                                .prepare_cached(
+                                    "UPDATE history_delivery
+                                     SET detail = ?2, next_attempt_at_ms = NULL,
+                                         updated_at_ms = ?3, rev = ?4
+                                     WHERE id = ?1",
+                                )?
+                                .execute((delivery, SEND_AGAIN, write.now_ms(), write.rev()))?;
+                        }
+                        Rechecked::Kept(why) => keep_unknown(write, delivery, why)?,
+                    }
+                }
+                Ok(again.to_string())
+            },
+        )?;
+        Ok(written.result_json.parse().unwrap_or(0))
     }
 
     /// How many deliveries to the account are in each state.
@@ -1381,6 +1718,7 @@ pub(crate) fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<
             )?
             .execute((&key, effective_taken, rev))?;
     }
+    unmark_restored(connection, None, taken_at_ms, rev)?;
     // Also write the legacy global hold key so older binaries (or a revert)
     // still hold scrobbling on restore; newer binaries expand and remove it
     // on first open (`opened_restored` / `release_hold`).
@@ -1820,6 +2158,39 @@ fn record_restored_window(
     Ok(())
 }
 
+/// When the account's last backup restore was reconciled, while its window
+/// is kept.
+fn restored_at(connection: &Connection, account: Id) -> Result<Option<i64>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT json_extract(value_json, '$.reconciledAtMs')
+             FROM library_setting WHERE key = ?1",
+        )?
+        .query_row([restored_key(account)], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// Takes back every mark to send an `unknown` delivery again, to the account
+/// of `endpoint` or to all, as of a restore: the server the library is
+/// restored from may have sent it since. Another import has to show that it
+/// is missing.
+fn unmark_restored(
+    connection: &Connection,
+    endpoint: Option<i64>,
+    now_ms: i64,
+    rev: i64,
+) -> Result<(), Error> {
+    connection.execute(
+        "UPDATE history_delivery
+         SET detail = 'the library was restored before it was sent again',
+             next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
+         WHERE state = 'unknown' AND detail = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
+        (endpoint, now_ms, rev, SEND_AGAIN),
+    )?;
+    Ok(())
+}
+
 fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     let cutoff = now_ms.saturating_sub(SEND_WITHIN_MS);
     connection.execute(
@@ -2186,6 +2557,7 @@ impl LibraryStore {
                     return Ok("0".to_owned());
                 };
                 let (endpoint, listener) = endpoint_of(connection, account)?;
+                unmark_restored(connection, Some(endpoint), write.now_ms(), write.rev())?;
 
                 // 1. Gather all pending deliveries (on primary listens) and
                 //    unplanned counted listens before mutating any row so

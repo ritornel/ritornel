@@ -71,6 +71,11 @@ struct State {
     /// read of the recent tracks, as Last.fm's order is not stable.
     unstable_order: bool,
     recent_reads: u32,
+    /// Scrobbles at these times are counted and not listed.
+    unlisted: Vec<u64>,
+    /// In a window of more than this many seconds, the scrobbles at the first
+    /// times alone are counted, and those at the second are not.
+    wide: (u64, Vec<u64>, Vec<u64>),
     /// How many times `auth.getSession` answers "not approved yet" before
     /// it hands out the session.
     unapproved: u32,
@@ -130,6 +135,19 @@ impl FakeLastfm {
     /// Last.fm would.
     pub fn remove_at(&self, at_s: u64) {
         lock(&self.state).history.retain(|s| s.at_s != at_s);
+    }
+
+    /// Counts the scrobbles at this time, and lists them on no page: every
+    /// page of a read agrees, and only the count says more.
+    pub fn unlist_at(&self, at_s: u64) {
+        lock(&self.state).unlisted.push(at_s);
+    }
+
+    /// Counts the scrobble at `only` in a window of more than `seconds` and
+    /// nowhere else, and the one at `never` everywhere else.
+    #[cfg(test)]
+    pub(crate) fn count_wide(&self, seconds: u64, only: u64, never: u64) {
+        lock(&self.state).wide = (seconds, vec![only], vec![never]);
     }
 
     /// Sets the loved tracks: artist, title and when.
@@ -371,6 +389,14 @@ fn recent(state: &State, params: &HashMap<String, String>) -> (u16, Value) {
         .history
         .iter()
         .filter(|s| s.at_s >= from && s.at_s < to)
+        // A count asks for one row.
+        .filter(|s| limit == 1 || !state.unlisted.contains(&s.at_s))
+        .filter(|s| {
+            let (seconds, only, never) = &state.wide;
+            let wide = limit == 1 && to.saturating_sub(from) > *seconds;
+            let left_out = if wide { never } else { only };
+            !left_out.contains(&s.at_s)
+        })
         .collect();
     // Newest first; a stable order among scrobbles of one second, unless
     // asked to turn it over on every other read.

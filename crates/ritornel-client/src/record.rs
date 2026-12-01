@@ -77,13 +77,14 @@ pub fn then(problem: &RecordProblem, words: Words<'_>) -> String {
              that the disk Ritornel’s data is on has free space, and look in the server’s log."
             .to_owned(),
         RecordProblemKind::ScrobblesUnknown if one => format!(
-            "The play is still in your history here. If the next import from Last.fm finds it \
-             there, this note clears; Ritornel doesn’t send it again. {dismiss} sets every \
-             scrobble note and warning aside."
+            "The play is still in your history here. This note clears when an import finds it at \
+             Last.fm, or shows it isn’t there and Ritornel sends it again, within 13 days of the \
+             play. {dismiss} sets every scrobble note and warning aside."
         ),
         RecordProblemKind::ScrobblesUnknown => format!(
-            "The plays are still in your history here. Those the next import from Last.fm finds \
-             there clear; Ritornel doesn’t send the others again. {dismiss} sets every scrobble note and warning aside."
+            "The plays are still in your history here. Each clears when an import finds it at \
+             Last.fm, or shows it isn’t there and Ritornel sends it again, within 13 days of the \
+             play. {dismiss} sets every scrobble note and warning aside."
         ),
         RecordProblemKind::ScrobblesWithdrawn if one => format!(
             "It’s still in your history here. Ritornel chose not to send it, for the reason \

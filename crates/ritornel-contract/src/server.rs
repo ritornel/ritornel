@@ -427,8 +427,9 @@ pub enum RecordProblemKind {
     /// tried again.
     ListensUndelivered,
     /// A note: scrobbles were sent and never answered, and no import has
-    /// brought them back since, so the service may not have them. They are
-    /// not sent again. One an import brings back stops counting here.
+    /// brought them back since, so the service may not have them. One an
+    /// import brings back stops counting here, as does one an import shows
+    /// the service does not have, which is sent again while it may be.
     ScrobblesUnknown,
     /// A note: scrobbles were never sent, because their plays stopped being
     /// ones to send.

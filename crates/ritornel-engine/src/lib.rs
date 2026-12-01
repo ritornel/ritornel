@@ -114,7 +114,8 @@ pub use artist_pictures::{
 };
 pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
-    DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, SEND_WITHIN_MS, Settled,
+    DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
+    Settled,
 };
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};

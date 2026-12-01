@@ -112,6 +112,61 @@ fn lastfm(fake: &FakeLastfm, chunk: u64) -> Lastfm {
 }
 
 #[test]
+fn a_sync_says_when_a_span_listed_fewer_than_were_counted_in_it() {
+    let read = |chunk: u64, unlisted: Option<u64>| {
+        let fake = FakeLastfm::start("someone", history(12));
+        if let Some(at_s) = unlisted {
+            fake.unlist_at(at_s);
+        }
+        lastfm(&fake, chunk)
+            .source("someone")
+            .until(NOW)
+            .sync(&mut Memory::default(), false)
+            .unwrap()
+    };
+    // In one span, and in spans that were halved.
+    for chunk in [100, 5] {
+        let whole = read(chunk, None);
+        assert!(whole.as_counted);
+        assert_eq!(whole.read, 12);
+        let short = read(chunk, Some(NOW - 3_600));
+        assert!(!short.as_counted);
+        assert_eq!((short.read, short.gone), (11, 0));
+    }
+}
+
+#[test]
+fn a_sync_says_when_a_halved_span_listed_fewer_than_were_counted_in_it() {
+    // Two spans of 6,866 seconds side by side, the first with seven scrobbles
+    // and the second with seven, each halved to be read.
+    let at = |from: u64| (0..7).map(move |n| NOW - from + n * 700);
+    let read = |miscounted: bool| {
+        let history = at(13_000).chain(at(6_000));
+        let history = history
+            .map(|at_s| FakeScrobble::new(at_s, "Calla Brandt", "Glasshouse", "Low Tide"))
+            .collect();
+        let fake = FakeLastfm::start("someone", history);
+        if miscounted {
+            // One is counted in the second span and in no half of it, and one
+            // of the first in its halves alone: the whole history, and every
+            // half, hold as many as were counted.
+            fake.count_wide(5_000, NOW - 6_000 + 700, NOW - 13_000 + 700);
+        }
+        lastfm(&fake, 5)
+            .source("someone")
+            .until(NOW)
+            .sync(&mut Memory::default(), false)
+            .unwrap()
+    };
+    let whole = read(false);
+    assert!(whole.as_counted);
+    assert_eq!(whole.read, 14);
+    let short = read(true);
+    assert_eq!((short.read, short.source_total), (13, Some(13)));
+    assert!(!short.as_counted);
+}
+
+#[test]
 fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_nothing() {
     let fake = FakeLastfm::start("someone", history(40));
     fake.set_loved(vec![("Invented Artist 1", "Invented Song 2", NOW - 9_000)]);
