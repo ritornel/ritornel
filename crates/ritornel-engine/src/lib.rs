@@ -114,7 +114,7 @@ pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, SEND_WITHIN_MS, Settled,
 };
-pub use device_log::{DeviceLogIngested, DeviceLogRead, SendingTo};
+pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
 pub use entropy::{Entropy, OsEntropy};
 pub use error::Error;
 pub use evidence_store::{LAYOUTS_METHOD, SIDECARS_METHOD};
@@ -164,4 +164,4 @@ pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 /// The version of the play rule in force, which a dry run's report records.
 pub const PLAY_RULE_VERSION: i64 = ritornel_domain::history::PlayRule::CURRENT.version;
 pub use timekeeping::{SystemTimekeeper, Timekeeper, clock_boot};
-pub use walk::{FolderId, folder_id};
+pub use walk::{FolderId, folder_id, is_hidden_name};

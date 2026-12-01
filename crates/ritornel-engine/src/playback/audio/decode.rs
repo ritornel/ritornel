@@ -20,12 +20,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as Symphonia, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, StandardTag};
+use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::media::audio_end;
@@ -52,10 +54,30 @@ const LOUDEST: f32 = 65_536.0;
 /// is.
 const RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
 
+enum Decoder {
+    Symphonia(Box<dyn AudioDecoder>),
+    Opus(Box<super::opus::Decoder>),
+}
+
+impl Decoder {
+    /// Write interleaved samples into the reusable buffer and return the channel count.
+    fn decode(&mut self, packet: &Packet, samples: &mut Vec<f32>) -> Result<usize, Symphonia> {
+        match self {
+            Self::Symphonia(decoder) => {
+                let audio = decoder.decode(packet)?;
+                samples.clear();
+                audio.copy_to_vec_interleaved(samples);
+                Ok(audio.spec().channels().count())
+            }
+            Self::Opus(decoder) => decoder.decode(packet, samples),
+        }
+    }
+}
+
 /// One file, open and decoding, from a position.
 pub(crate) struct Source {
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: Decoder,
     track_id: u32,
     time_base: Option<TimeBase>,
     rate: u32,
@@ -63,6 +85,8 @@ pub(crate) struct Source {
     /// The first frame to hand on, in source frames from the start: the
     /// position asked for, after a seek lands before it.
     from_frame: u64,
+    /// Reading from the beginning must yield audio, even with encoder pre-skip.
+    from_start: bool,
     /// Whether a seek went to the end, or past it: nothing is left.
     at_end: bool,
     pub(crate) info: Format,
@@ -176,7 +200,12 @@ pub(crate) fn gain_number(text: &str) -> Option<f32> {
 
 /// The ReplayGain tags the reader found, in any block of metadata.
 fn gain_tags(format: &mut dyn FormatReader) -> GainTags {
+    let opus = format
+        .default_track(TrackType::Audio)
+        .and_then(|track| track.codec_params.as_ref()?.audio())
+        .is_some_and(|audio| audio.codec == CODEC_ID_OPUS);
     let mut tags = GainTags::default();
+    let mut r128 = GainTags::default();
     let mut log = format.metadata();
     loop {
         if let Some(revision) = log.current() {
@@ -199,7 +228,12 @@ fn gain_tags(format: &mut dyn FormatReader) -> GainTags {
                         Some(StandardTag::ReplayGainAlbumPeak(value)) => {
                             (&mut found.album.peak, value)
                         }
-                        _ => continue,
+                        _ => {
+                            if opus {
+                                super::opus::read_r128(&tag.raw, &mut r128);
+                            }
+                            continue;
+                        }
                     };
                     *slot = slot.or_else(|| gain_number(value));
                 }
@@ -211,7 +245,7 @@ fn gain_tags(format: &mut dyn FormatReader) -> GainTags {
         }
         log.pop();
     }
-    tags
+    tags.or(r128)
 }
 
 impl std::fmt::Debug for Source {
@@ -416,9 +450,6 @@ impl Source {
             .and_then(|params| params.audio())
             .ok_or_else(|| RenderError::new("unreadable", "the audio track has no parameters"))?
             .clone();
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .map_err(|error| open_error(&error))?;
         let rate = params
             .sample_rate
             .filter(|rate| *rate > 0)
@@ -433,15 +464,26 @@ impl Source {
             .channels
             .as_ref()
             .map_or(0, symphonia::core::audio::Channels::count);
+        let codecs = symphonia::default::get_codecs();
+        let (decoder, from_frame, codec) =
+            if params.codec == CODEC_ID_OPUS && format.format_info().short_name == "ogg" {
+                let opus = super::opus::Decoder::new(params.extra_data.as_deref(), channels)?;
+                // Symphonia reports Ogg Opus timestamps and the end granule before pre-skip.
+                let first = track.start_ts.get().max(0) as u64 + u64::from(opus.pre_skip);
+                (Decoder::Opus(Box::new(opus)), first, "opus".to_owned())
+            } else {
+                let decoder = codecs
+                    .make_audio_decoder(&params, &AudioDecoderOptions::default())
+                    .map_err(|error| open_error(&error))?;
+                let name = codecs
+                    .get_audio_decoder(params.codec)
+                    .map_or("unknown", |codec| codec.codec.info.short_name)
+                    .to_owned();
+                (Decoder::Symphonia(decoder), 0, name)
+            };
         let duration_ms = track
             .num_frames
-            .map(|frames| frames.saturating_mul(1000) / u64::from(rate));
-        let codec = symphonia::default::get_codecs()
-            .get_audio_decoder(params.codec)
-            .map_or_else(
-                || "unknown".to_owned(),
-                |codec| codec.codec.info.short_name.to_owned(),
-            );
+            .map(|end| end.saturating_sub(from_frame).saturating_mul(1000) / u64::from(rate));
         let mut source = Self {
             format,
             decoder,
@@ -449,7 +491,8 @@ impl Source {
             time_base: track.time_base,
             rate,
             channels,
-            from_frame: 0,
+            from_frame,
+            from_start: start_ms == 0,
             at_end: false,
             info: Format {
                 codec,
@@ -474,7 +517,11 @@ impl Source {
             gain: 1.0,
         };
         if start_ms > 0 {
-            source.seek(start_ms)?;
+            if matches!(source.decoder, Decoder::Opus(_)) {
+                source.seek_opus(start_ms, track.num_frames)?;
+            } else {
+                source.seek(start_ms)?;
+            }
         }
         Ok(source)
     }
@@ -484,6 +531,40 @@ impl Source {
         self.gain = self.tags.factor(mode);
     }
 
+    fn seek_opus(&mut self, start_ms: u64, end: Option<u64>) -> Result<(), RenderError> {
+        let first = self.from_frame;
+        self.from_frame = first.saturating_add(start_ms.saturating_mul(48));
+        if end.is_some_and(|end| self.from_frame >= end) {
+            self.at_end = true;
+            return Ok(());
+        }
+        // Start at least 80 ms before the first audible sample (RFC 7845 §4.6).
+        // Symphonia needs the preceding page to timestamp a padded final page.
+        // An Ogg page can finish at most 255 Opus packets of 120 ms apiece.
+        if self.from_frame.saturating_sub(first) < super::opus::PREROLL {
+            return Ok(());
+        }
+        let preroll = self.from_frame.saturating_sub(super::opus::PREROLL);
+        if let Decoder::Opus(opus) = &mut self.decoder {
+            opus.decode_from = preroll;
+        }
+        let seek_to = end.map_or(preroll, |end| {
+            preroll.min(end.saturating_sub(255 * 5760 + 1))
+        });
+        if seek_to > first {
+            self.format
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::Timestamp {
+                        ts: Timestamp::new(i64::try_from(seek_to).unwrap_or(i64::MAX)),
+                        track_id: self.track_id,
+                    },
+                )
+                .map_err(|error| open_error(&error))?;
+        }
+        Ok(())
+    }
+
     fn seek(&mut self, start_ms: u64) -> Result<(), RenderError> {
         let to = SeekTo::Time {
             time: Time::from_millis_u64(start_ms),
@@ -491,7 +572,6 @@ impl Source {
         };
         match self.format.seek(SeekMode::Accurate, to) {
             Ok(seeked) => {
-                self.decoder.reset();
                 self.from_frame = self.frame_of(seeked.required_ts);
                 Ok(())
             }
@@ -582,16 +662,21 @@ impl Source {
                 continue;
             }
             let first = self.frame_of(packet.pts.saturating_add(packet.trim_start));
-            let decoded = match self.decoder.decode(&packet) {
-                Ok(decoded) => decoded,
+            // A fresh Opus decoder only needs the packets in the seek pre-roll.
+            if let Decoder::Opus(opus) = &self.decoder
+                && first.saturating_add(packet.dur.get()) <= opus.decode_from
+            {
+                continue;
+            }
+            let channels = match self.decoder.decode(&packet, &mut self.samples) {
+                Ok(channels) => channels,
                 Err(Symphonia::DecodeError(_) | Symphonia::IoError(_)) => {
                     self.bad_packets += 1;
                     continue;
                 }
                 Err(error) => return Err(RenderError::new("unreadable", error.to_string())),
             };
-            let frames = decoded.frames();
-            let channels = decoded.spec().channels().count();
+            let frames = self.samples.len().checked_div(channels).unwrap_or(0);
             if frames == 0 || channels == 0 {
                 continue;
             }
@@ -606,8 +691,6 @@ impl Source {
                     "the channels changed in the middle of the track",
                 ));
             }
-            self.samples.clear();
-            decoded.copy_to_vec_interleaved(&mut self.samples);
             // After a seek the packet may begin before the position.
             let skip = usize::try_from(self.from_frame.saturating_sub(first))
                 .unwrap_or(usize::MAX)
@@ -624,7 +707,7 @@ impl Source {
     /// start, or with packets passed over, a file that gave no frames is
     /// unreadable; one sought near its end may rightly give none.
     fn over(&self) -> Result<bool, RenderError> {
-        if !self.decoded && (self.bad_packets > 0 || self.from_frame == 0) {
+        if !self.decoded && (self.bad_packets > 0 || self.from_start) {
             return Err(RenderError::new(
                 "unreadable",
                 format!(

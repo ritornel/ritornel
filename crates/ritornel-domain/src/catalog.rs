@@ -20,7 +20,9 @@ use std::hash::Hash;
 ///    first-seen order, whichever of them held it before.
 /// 5: the tag values answers put on files are read above the files' own,
 ///    and a join they give passes the guard on releases that carry input.
-pub const CATALOG_VERSION: i64 = 5;
+/// 6: release display ties follow first-seen order after grouping, and
+///    retired files supply no evidence for disc inference.
+pub const CATALOG_VERSION: i64 = 6;
 
 use crate::extract::{Facts, parse_date};
 use crate::library::{
@@ -824,6 +826,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     }
     let unknown = credit(&[UNKNOWN.to_owned()], &[], &[], None);
     for (index, release) in forming.iter_mut().enumerate() {
+        // Folder clustering and pinned joins can both reorder the files.
+        // Projection breaks ties by their original, first-seen order.
+        release.members.sort_unstable();
         if release.r == Ref::New(usize::MAX) {
             release.r = Ref::New(index);
         }

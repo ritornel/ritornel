@@ -53,6 +53,8 @@ sha2 = "0.11.1"
 # a fixture test fails if an upgrade moves any hash. The decoders it brings
 # are what the player needs.
 symphonia = { version = "=0.6.1", features = ["all"] }
+# Decodes Ogg Opus packets demuxed by Symphonia, including on the null output.
+opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
 # Covers: decodes a picture in any format covers come in, scales it to a
 # served size and writes it as a JPEG.
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }

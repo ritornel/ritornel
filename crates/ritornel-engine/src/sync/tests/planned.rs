@@ -383,7 +383,7 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
     let plan = states.plan();
     assert_eq!(told(&plan), changed);
     assert_eq!(plan.actions[0].conflict.as_ref().unwrap().signature, None);
-    states.seen.signed.insert(path(1), sig(9_000, 50));
+    states.seen.signed.insert(path(1), Some(sig(9_000, 50)));
     let plan = states.plan();
     let conflict = plan.actions[0].conflict.clone().unwrap();
     assert_eq!(
@@ -434,7 +434,7 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
     );
     // It changed again since it was shown: the choice says nothing.
     for mut states in [library, device, skip] {
-        states.seen.signed.insert(path(1), sig(9_000, 51));
+        states.seen.signed.insert(path(1), Some(sig(9_000, 51)));
         let plan = states.plan();
         assert_eq!(told(&plan), changed);
         assert_eq!(plan.actions[0].conflict.as_ref().unwrap().choice, None);
@@ -448,9 +448,19 @@ fn a_file_of_the_same_length_that_an_earlier_run_doubted_is_a_conflict_too() {
     let doubted = BTreeSet::from([path(1)]);
     let (_, signed) = reads_needed(&states.baselines, &states.seen.objects, &doubted);
     assert_eq!(signed, [keyed(&path(1))]);
-    states.seen.signed.insert(path(1), sig(4_500, 1));
+    states.seen.signed.insert(path(1), None);
+    let plan = states.plan();
+    assert_eq!(told(&plan), [(Kind::Conflict, Reason::ChangedOnDevice, 1)]);
+    assert_eq!(plan.actions[0].conflict.as_ref().unwrap().signature, None);
+    assert!(
+        states
+            .seen
+            .changed_objects(&states.baselines)
+            .contains(&101)
+    );
+    states.seen.signed.insert(path(1), Some(sig(4_500, 1)));
     assert!(states.plan().actions.is_empty());
-    states.seen.signed.insert(path(1), sig(4_500, 2));
+    states.seen.signed.insert(path(1), Some(sig(4_500, 2)));
     assert_eq!(
         states.told(),
         [(Kind::Conflict, Reason::ChangedOnDevice, 1)]
@@ -465,7 +475,7 @@ fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
             states.holds(1, 4_500).masters.insert(1, Master::Gone);
         } else {
             states.wrote(1, 4_500).see(&path(1), 9_000);
-            states.seen.signed.insert(path(1), sig(9_000, 50));
+            states.seen.signed.insert(path(1), Some(sig(9_000, 50)));
         }
         states.choose(choice);
         states.plan()

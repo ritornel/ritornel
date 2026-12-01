@@ -146,6 +146,7 @@ impl Rig {
                     host_zone: Some("Etc/UTC"),
                 },
                 &RockboxDriver::default(),
+                &DeviceLogInventory::default(),
             )
             .unwrap()
     }
@@ -504,6 +505,51 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
 }
 
 #[test]
+fn a_rotated_log_drops_a_dated_copy_even_if_the_file_has_changed() {
+    let at = rig();
+    let path = KITES.replacen("Music/", "music/", 1);
+    let old = line(T0 - HOUR, 240_000, &path);
+    assert_eq!(at.read(&old).matched, 1);
+    at.clock.set(T0 + HOUR);
+    let new = line(T0 + MINUTE, 240_000, &path);
+    let rotated = format!("# restarted\n{old}{new}");
+    let changed = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT id FROM sync_object WHERE object_key = ?1",
+                [KITES],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let done = at
+        .library
+        .ingest_device_log(
+            &DeviceLogRead {
+                target: at.target,
+                log: "playback.log",
+                bytes: rotated.as_bytes(),
+                host: at.server,
+                clock: None,
+                host_zone: Some("Etc/UTC"),
+            },
+            &RockboxDriver::default(),
+            &DeviceLogInventory {
+                changed_objects: BTreeSet::from([changed]),
+                run: None,
+            },
+        )
+        .unwrap();
+    assert_eq!((done.lines, done.copies, done.matched), (1, 1, 0));
+    assert_eq!(
+        at.rows("SELECT count(*) FROM observation_device_log"),
+        ["2"]
+    );
+    at.stands();
+}
+
+#[test]
 fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
     let reset = 946_685_416_000;
     let undated = line(reset, 240_000, KITES);
@@ -690,7 +736,11 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
             clock: agreed,
             host_zone: Some("Etc/UTC"),
         };
-        assert!(at.library.ingest_device_log(&read, &driver).is_err());
+        assert!(
+            at.library
+                .ingest_device_log(&read, &driver, &DeviceLogInventory::default())
+                .is_err()
+        );
         assert_eq!(at.rows(written), ["0"], "{unread}");
     }
 }
@@ -1190,6 +1240,7 @@ fn one_play_in_two_players_logs_is_one_play_whatever_zones_they_are_read_in() {
                     host_zone: Some(zone),
                 },
                 &RockboxDriver::default(),
+                &DeviceLogInventory::default(),
             )
             .unwrap();
         at.stands();
@@ -1260,12 +1311,20 @@ fn a_device_that_is_not_in_use_is_not_read() {
         host_zone: None,
     };
     let driver = RockboxDriver::default();
-    assert!(at.library.ingest_device_log(&read, &driver).is_err());
+    assert!(
+        at.library
+            .ingest_device_log(&read, &driver, &DeviceLogInventory::default())
+            .is_err()
+    );
     let unknown = DeviceLogRead {
         target: Id::from_bytes([9; 16]),
         ..read
     };
-    assert!(at.library.ingest_device_log(&unknown, &driver).is_err());
+    assert!(
+        at.library
+            .ingest_device_log(&unknown, &driver, &DeviceLogInventory::default())
+            .is_err()
+    );
 }
 
 #[test]
@@ -1289,6 +1348,7 @@ fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_cloc
                 host_zone: Some("America/New_York"),
             },
             &RockboxDriver::default(),
+            &DeviceLogInventory::default(),
         )
         .unwrap();
     // Under 'utc', device_ms is 5h behind host_ms -> clock_wrong, not planned.
@@ -1346,6 +1406,7 @@ fn forgotten_target_keeps_its_utc_clock_and_readding_creates_a_fresh_endpoint() 
                 host_zone: Some("America/New_York"),
             },
             &RockboxDriver::default(),
+            &DeviceLogInventory::default(),
         )
         .unwrap();
     at.forget(1);
@@ -1462,6 +1523,7 @@ fn single_overlapping_lifetime_matches_even_with_wrong_clock_and_redates_on_cloc
                 host_zone: Some("America/New_York"),
             },
             &RockboxDriver::default(),
+            &DeviceLogInventory::default(),
         )
         .unwrap();
     assert_eq!(at.plays(), ["- 1 none listened"]);

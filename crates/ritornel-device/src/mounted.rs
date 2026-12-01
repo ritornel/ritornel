@@ -625,7 +625,7 @@ impl<F: Family> MountedSession<F> {
     }
 
     /// The inventory of `scope`, whose pages are all still to be given.
-    fn walk(&self, scope: &InventoryScope) -> Result<Inventory> {
+    fn walk(&self, scope: &InventoryScope, stopped: &dyn Fn() -> bool) -> Result<Inventory> {
         let mut objects = Vec::new();
         let (mut sidecars, mut folders) = (BTreeSet::new(), BTreeSet::new());
         let start: Vec<String> = match &scope.music_root {
@@ -634,6 +634,9 @@ impl<F: Family> MountedSession<F> {
         };
         let mut todo = vec![start];
         while let Some(at) = todo.pop() {
+            if stopped() {
+                return Err(DeviceError::Cancelled);
+            }
             let names: Vec<&str> = at.iter().map(String::as_str).collect();
             let folder = match self.files.folder(&names) {
                 Ok(folder) => folder,
@@ -647,7 +650,13 @@ impl<F: Family> MountedSession<F> {
                 }
                 Err(error) => return Err(error),
             };
-            for (name, entry) in folder.list()? {
+            for (name, entry) in folder.list(stopped).map_err(|error| {
+                if error.kind() == io::ErrorKind::Interrupted && stopped() {
+                    DeviceError::Cancelled
+                } else {
+                    error.into()
+                }
+            })? {
                 // A name that is not UTF-8 is none of Ritornel's, and is
                 // listed as near as can be.
                 let name = name.to_string_lossy().into_owned();
@@ -706,14 +715,23 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         Ok(probe)
     }
 
-    fn inventory(&mut self, scope: &InventoryScope, cursor: Option<u64>) -> Result<InventoryPage> {
+    fn inventory(
+        &mut self,
+        scope: &InventoryScope,
+        cursor: Option<u64>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<InventoryPage> {
         // A root that is no folder on this host is none on the device.
         if let Some(root) = &scope.music_root {
             parts(&self.files.root, root)?;
         }
         if cursor.is_none() {
             self.inventory = None;
-            self.inventory = Some(self.walk(scope)?);
+            self.inventory = Some(self.walk(scope, stopped)?);
+        }
+        if stopped() {
+            self.inventory = None;
+            return Err(DeviceError::Cancelled);
         }
         let taken = self
             .inventory
@@ -926,7 +944,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
             Err(DeviceError::NotFound) => return Ok(()),
             Err(error) => return Err(error),
         };
-        for (name, entry) in staging.list()? {
+        for (name, entry) in staging.list(&|| false)? {
             if let Some(name) = name.to_str()
                 && entry.kind == Kind::File
                 && name.ends_with(".part")

@@ -244,7 +244,7 @@ impl Rig {
         let mut objects: Vec<Object> = Vec::new();
         let mut cursor = None;
         loop {
-            let page = session.inventory(&scope, cursor).unwrap();
+            let page = session.inventory(&scope, cursor, &|| false).unwrap();
             objects.extend(page.objects);
             cursor = page.next;
             if cursor.is_none() {
@@ -279,7 +279,7 @@ impl Rig {
             asked: ask.iter().map(path).zip(asked).collect(),
             signed: sign
                 .iter()
-                .map(|key| (path(key), session.signature(key).unwrap()))
+                .map(|key| (path(key), Some(session.signature(key).unwrap())))
                 .collect(),
         };
         let plan = Plan::of(&Inputs {

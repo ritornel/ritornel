@@ -2381,7 +2381,9 @@ impl Core {
         };
         let mut cursor = None;
         loop {
-            cursor = session.inventory(&scope, cursor)?.next;
+            cursor = session
+                .inventory(&scope, cursor, &|| self.synced().stopping())?
+                .next;
             if cursor.is_none() {
                 break;
             }

@@ -506,14 +506,6 @@ impl LogClock {
             _ => None,
         }
     }
-
-    /// The other log clock interpretation.
-    pub fn other(self) -> Self {
-        match self {
-            Self::Local => Self::Utc,
-            Self::Utc => Self::Local,
-        }
-    }
 }
 
 /// One line of a play log, as derivation reads it: one that resolved to a
