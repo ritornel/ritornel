@@ -471,6 +471,7 @@ fn carry_out(looked: &mut Looked, action: &Action) {
                     signature: action.expect_old.unwrap(),
                     delete_first: false,
                 }),
+                metadata: None,
                 reader: &mut &bytes[..],
             },
             &Going,

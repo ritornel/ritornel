@@ -9,6 +9,7 @@ members = [
     "crates/ritornel-source",
     "crates/ritornel-device",
     "crates/ritornel-device-rockbox",
+    "crates/ritornel-device-zune",
     "crates/ritornel-lastfm",
     "crates/ritornel-musicbrainz",
     "crates/ritornel-windows",
@@ -42,6 +43,9 @@ ritornel-device-rockbox = { path = "crates/ritornel-device-rockbox" }
 ritornel-lastfm = { path = "crates/ritornel-lastfm" }
 ritornel-musicbrainz = { path = "crates/ritornel-musicbrainz" }
 ritornel-windows = { path = "crates/ritornel-windows" }
+# Pure-Rust MTP/PTP client for USB portable players. Pinned to a commit on
+# `ritornel/mtp-rs` carrying Zune fixes not yet released upstream.
+mtp-rs = { git = "https://github.com/ritornel/mtp-rs.git", rev = "4dc3a9021d8625b3ddffd7cf2695997e451e644c" }
 # The Last.fm crate that `ritornel-lastfm` stands on: sign-in, a
 # history read with every page checked, loved tracks and scrobbling. Pinned
 # exactly. Before 1.0 a minor release may add or break, and a patch fixes.

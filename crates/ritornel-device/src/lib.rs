@@ -24,7 +24,8 @@
 //! A family reached as a mounted volume builds on [`mounted`], which holds
 //! what every such family does the same way.
 //!
-//! The traits are not stable until a family reached over MTP has used them.
+//! A family reached over USB MTP implements [`DeviceDriver::mtp_usb_ids`],
+//! [`DeviceDriver::recognises_mtp`], and [`DeviceDriver::open_mtp`].
 
 // Tests may unwrap and index. Everything else is held to the workspace's
 // lints, which CI denies.
@@ -40,6 +41,7 @@
 
 use std::fmt;
 use std::io::{self, Read};
+use std::num::NonZeroU16;
 use std::path::{Component, Path, PathBuf};
 
 mod marker;
@@ -281,25 +283,108 @@ pub struct VolumeIdentity {
     pub partition: Option<String>,
 }
 
+/// What a USB MTP device says of itself at enumeration, before a session is
+/// opened.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MtpEndpoint {
+    /// USB vendor ID.
+    pub vendor_id: u16,
+    /// USB product ID.
+    pub product_id: u16,
+    /// USB descriptor serial number, when reported.
+    pub serial: Option<String>,
+    /// Host-local USB topology location used to open this exact port.
+    pub location_id: u64,
+    /// USB manufacturer string, when reported.
+    pub vendor: Option<String>,
+    /// USB product string, when reported.
+    pub product: Option<String>,
+    /// Negotiated USB link speed as a word, such as `"high"`.
+    pub speed: Option<String>,
+}
+
+/// How an attached device is reached by its driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    /// A mounted filesystem volume.
+    Mounted(Volume),
+    /// A USB MTP/PTP device endpoint.
+    Mtp(MtpEndpoint),
+}
+
+/// How a device reports what was played on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PlaySource {
+    /// It does not report plays.
+    #[default]
+    None,
+    /// It keeps a timestamped play log read via [`DeviceSession::play_logs`].
+    Log,
+    /// It keeps per-object usage counters (and optional ratings) read via
+    /// [`DeviceSession::read_usage`].
+    ///
+    /// `heart_rating` names the non-zero raw device rating value that
+    /// represents a binary heart/love when the family maps ratings to loves
+    /// (such as `8` on Zune; `0` is reserved for unrated/default written
+    /// baselines), or `None` when raw ratings are archived verbatim without
+    /// binary love mapping.
+    Counters {
+        /// Non-zero raw rating value representing a binary heart/love, if any.
+        heart_rating: Option<NonZeroU16>,
+    },
+}
+
+impl PlaySource {
+    /// Whether this source reports per-object usage counters.
+    pub const fn is_counters(self) -> bool {
+        matches!(self, Self::Counters { .. })
+    }
+}
+
+/// Where a device reads track tags and cover art from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MetadataMode {
+    /// From tags and cover art embedded in the audio file.
+    #[default]
+    Embedded,
+    /// From the device's own database / album objects, updated in place via
+    /// [`DeviceSession::retag`] without re-uploading audio bytes.
+    OutOfBand,
+}
+
 /// What a family can do and what its devices play. The core plans from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description {
-    /// The family's name, such as `folder` or `rockbox`.
+    /// The family's name, such as `folder`, `rockbox`, or `zune`.
     pub family: &'static str,
     /// The key of the picture its devices are drawn with.
     pub icon: &'static str,
     /// How its objects are named across sessions.
     pub key_kind: ObjectKeyKind,
+    /// Where its devices read tags and cover art from.
+    pub metadata_mode: MetadataMode,
     /// The codecs its devices play, such as `mp3`, `opus` and `flac`.
     pub plays: Vec<&'static str>,
     /// The sizes of picture it offers, by longest side in pixels.
     pub cover_px: Vec<u32>,
-    /// Whether its devices keep a log of what they played.
-    pub logs_plays: bool,
+    /// How its devices report plays, if at all.
+    pub play_source: PlaySource,
     /// The longest path under the storage root, in UTF-8 bytes.
     pub max_path_bytes: Option<usize>,
     /// How fast it writes before that is measured, in bytes a second.
     pub write_bps: u64,
+}
+
+impl Description {
+    /// Whether this family reports plays (either via a log or via counters).
+    pub const fn reads_plays(&self) -> bool {
+        !matches!(self.play_source, PlaySource::None)
+    }
+
+    /// Whether this family keeps a timestamped play log file.
+    pub const fn has_play_log(&self) -> bool {
+        matches!(self.play_source, PlaySource::Log)
+    }
 }
 
 /// What a probe found. The device's own words are kept whole beside what the
@@ -315,7 +400,7 @@ pub struct Probe {
     /// Whether it logs what it plays.
     pub logging: Logging,
     /// Which clock this device writes its play log in, where it keeps one.
-    /// Families with [`Description::logs_plays`] set report `Some`.
+    /// Families with [`PlaySource::Log`] report `Some`.
     pub log_clock: Option<LogClock>,
     /// The device's clock, and the host's at the same moment.
     pub clock: Option<ClockPair>,
@@ -444,6 +529,87 @@ pub struct Authority {
     pub reserve_bytes: u64,
 }
 
+/// Play counter and raw rating carried forward across a replacement write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarryUsage {
+    /// Cumulative play count to write onto the new object.
+    pub play_count: u32,
+    /// Raw device rating value to write onto the new object.
+    pub rating: u16,
+}
+
+/// Out-of-band metadata a device stores in its own database or album objects
+/// alongside a track's audio bytes. Mounted-volume drivers ignore it.
+///
+/// During [`DeviceSession::retag`], `None` clears an optional tag field on
+/// devices that support writing it, while `duration_ms: None` preserves any
+/// existing duration on the device. Fields a given player does not support
+/// (such as `disc` or `year` on players without those MTP properties) are
+/// ignored without error.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TrackMetadata {
+    /// Track title.
+    pub title: Option<String>,
+    /// Track artist.
+    pub artist: Option<String>,
+    /// Album title.
+    pub album: Option<String>,
+    /// Album artist.
+    pub album_artist: Option<String>,
+    /// Track number within the disc.
+    pub track: Option<u32>,
+    /// Disc number.
+    pub disc: Option<u32>,
+    /// Release year.
+    pub year: Option<u16>,
+    /// Genre.
+    pub genre: Option<String>,
+    /// Track duration in milliseconds. `None` leaves an existing duration unchanged on retag.
+    pub duration_ms: Option<u32>,
+    /// Encoded cover JPEG bytes stored on the device's album object, or `None`
+    /// when the album has no cover art.
+    pub cover_jpeg: Option<Vec<u8>>,
+    /// Deterministic ownership token identifying the Ritornel-managed album
+    /// object this track belongs to, or `None` to leave the track unlinked.
+    pub album_token: Option<Token>,
+    /// Usage counters to carry forward onto a newly uploaded replacement.
+    pub carry: Option<CarryUsage>,
+}
+
+impl fmt::Debug for TrackMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cover_len = self.cover_jpeg.as_ref().map(Vec::len);
+        f.debug_struct("TrackMetadata")
+            .field("title", &self.title)
+            .field("artist", &self.artist)
+            .field("album", &self.album)
+            .field("album_artist", &self.album_artist)
+            .field("track", &self.track)
+            .field("disc", &self.disc)
+            .field("year", &self.year)
+            .field("genre", &self.genre)
+            .field("duration_ms", &self.duration_ms)
+            .field("cover_jpeg_bytes", &cover_len)
+            .field("album_token", &self.album_token)
+            .field("carry", &self.carry)
+            .finish()
+    }
+}
+
+/// Per-object play counter and raw device rating read from a device whose
+/// [`Description::play_source`] is [`PlaySource::Counters`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectUsage {
+    /// The object's key on the device.
+    pub key: ObjectKey,
+    /// Cumulative play count reported by the device.
+    pub play_count: u32,
+    /// Raw device-native rating value, archived verbatim; when the family sets
+    /// `heart_rating` on [`PlaySource::Counters`], transitions to and from that
+    /// value map to library loves.
+    pub rating: u16,
+}
+
 /// A new object to publish.
 pub struct Put<'a> {
     /// Where it goes on a path-keyed volume ([`ObjectKeyKind::Path`]), or a
@@ -458,6 +624,9 @@ pub struct Put<'a> {
     /// always creates a new object with a fresh persistent key rather than
     /// reusing [`Replaces::key`].
     pub replaces: Option<Replaces<'a>>,
+    /// Out-of-band track metadata and optional counter carry for devices whose
+    /// [`Description::metadata_mode`] is [`MetadataMode::OutOfBand`].
+    pub metadata: Option<&'a TrackMetadata>,
     /// Its bytes.
     pub reader: &'a mut dyn Read,
 }
@@ -468,6 +637,7 @@ impl fmt::Debug for Put<'_> {
             .field("path", &self.path)
             .field("expected", &self.expected)
             .field("replaces", &self.replaces)
+            .field("metadata", &self.metadata)
             .finish_non_exhaustive()
     }
 }
@@ -492,7 +662,8 @@ pub enum Marker {
 }
 
 impl Marker {
-    /// Where it is, under the storage root.
+    /// Where it sits under the storage root on a mounted volume. Non-mounted
+    /// transports (such as MTP) store the marker using their own object layout.
     pub const fn path(self) -> &'static str {
         match self {
             Self::Root => ".ritornel/root.json",
@@ -531,6 +702,9 @@ pub enum DeviceError {
     Cancelled,
     /// This family does not do it.
     Unsupported,
+    /// The OS driver currently bound to the USB device does not allow direct
+    /// protocol access (for example, Windows WPD holding an MTPZ device).
+    UnsupportedDriver,
     /// The device is in use.
     Busy,
     /// The system failed.
@@ -550,6 +724,9 @@ impl fmt::Display for DeviceError {
             Self::DigestMismatch => f.write_str("what was written is not what was declared"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Unsupported => f.write_str("this kind of device does not do it"),
+            Self::UnsupportedDriver => {
+                f.write_str("the system driver does not allow direct device access")
+            }
             Self::Busy => f.write_str("the device is in use"),
             Self::Io(error) => error.fmt(f),
         }
@@ -586,10 +763,43 @@ pub trait DeviceDriver: Send + Sync {
 
     /// Whether the volume is one of its devices. It reads a little and
     /// writes nothing, and a volume it cannot read is not one.
-    fn recognises(&self, volume: &Volume) -> bool;
+    fn recognises(&self, volume: &Volume) -> bool {
+        let _ = volume;
+        false
+    }
 
-    /// Opens a session. It writes nothing.
-    fn open(&self, volume: &Volume) -> Result<Box<dyn DeviceSession>>;
+    /// Opens a session on a mounted volume. It writes nothing.
+    fn open(&self, volume: &Volume) -> Result<Box<dyn DeviceSession>> {
+        let _ = volume;
+        Err(DeviceError::Unsupported)
+    }
+
+    /// USB `(vendor_id, product_id)` pairs this family claims during MTP
+    /// enumeration, including devices without standard USB MTP class codes.
+    fn mtp_usb_ids(&self) -> &'static [(u16, u16)] {
+        &[]
+    }
+
+    /// Whether an enumerated USB MTP endpoint is one of its devices. Writes
+    /// nothing.
+    fn recognises_mtp(&self, endpoint: &MtpEndpoint) -> bool {
+        let _ = endpoint;
+        false
+    }
+
+    /// Opens a session on a USB MTP endpoint. Writes nothing.
+    fn open_mtp(&self, endpoint: &MtpEndpoint) -> Result<Box<dyn DeviceSession>> {
+        let _ = endpoint;
+        Err(DeviceError::Unsupported)
+    }
+
+    /// Opens a session for either a mounted volume or a USB MTP endpoint.
+    fn open_attachment(&self, attachment: &Attachment) -> Result<Box<dyn DeviceSession>> {
+        match attachment {
+            Attachment::Mounted(volume) => self.open(volume),
+            Attachment::Mtp(endpoint) => self.open_mtp(endpoint),
+        }
+    }
 
     /// The plays in `bytes`, whole lines of the log `name`. Reading them
     /// needs no device, so what was kept of a log can be read again.
@@ -640,6 +850,13 @@ pub trait DeviceSession: Send {
     /// written, moved or cleared.
     fn read_play_log(&mut self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>>;
 
+    /// Per-object play counts and raw device ratings for families whose
+    /// [`Description::play_source`] is [`PlaySource::Counters`]. Families that
+    /// do not keep per-object counters return [`DeviceError::Unsupported`].
+    fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
+        Err(DeviceError::Unsupported)
+    }
+
     /// How much room there is.
     fn storage(&mut self) -> Result<Storage>;
 
@@ -672,6 +889,27 @@ pub trait DeviceSession: Send {
         put: Put<'_>,
         progress: &dyn Progress,
     ) -> Result<Object>;
+
+    /// Updates out-of-band track metadata, album links, and cover art on an
+    /// existing object in place without re-uploading its audio bytes or
+    /// changing its key. Refuses with [`DeviceError::Conflict`] if the object
+    /// is absent or no longer matches `signature`.
+    ///
+    /// A failure partway through (such as I/O or detach) may leave some
+    /// metadata properties or album links updated while keeping the audio bytes
+    /// and object key intact; retrying `retag` with the same `metadata` is
+    /// idempotent. Returns [`DeviceError::Unsupported`] on families with
+    /// [`MetadataMode::Embedded`].
+    fn retag(
+        &mut self,
+        authority: &Authority,
+        key: &ObjectKey,
+        signature: Signature,
+        metadata: &TrackMetadata,
+    ) -> Result<()> {
+        let _ = (authority, key, signature, metadata);
+        Err(DeviceError::Unsupported)
+    }
 
     /// Deletes an object that is what `signature` says.
     fn delete(
@@ -809,9 +1047,10 @@ mod tests {
                 family: "nothing",
                 icon: "player.other",
                 key_kind: ObjectKeyKind::Path,
+                metadata_mode: MetadataMode::Embedded,
                 plays: vec!["mp3"],
                 cover_px: vec![300, 500],
-                logs_plays: false,
+                play_source: PlaySource::None,
                 max_path_bytes: Some(250),
                 write_bps: 5_000_000,
             }
