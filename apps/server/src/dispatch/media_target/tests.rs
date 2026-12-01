@@ -1038,10 +1038,25 @@ async fn a_move_takes_the_keys_with_the_music() {
             let params = json!({
                 "idempotencyKey": key(), "from": from, "to": to, "entryId": state["entryId"],
             });
-            pair.hub_client
-                .call_raw("playback.move", params)
+            // The hub lets go of where the move before came from in the
+            // background, and refuses one that overlaps until then. The same
+            // command is sent again, as the contract says.
+            let deadline = Instant::now() + WAIT;
+            while let Err(refused) = pair
+                .hub_client
+                .call_raw("playback.move", params.clone())
                 .await
-                .unwrap();
+            {
+                assert!(
+                    matches!(&refused, ritornel_client::Error::Call(error)
+                        if error.kind() == ErrorCode::Unavailable),
+                    "{refused:?}"
+                );
+                assert!(Instant::now() < deadline, "it never moved: {refused:?}");
+                // sleep: between tries, until the deadline; no event says the
+                // hub has let go.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         };
         move_it(hub, desk).await;
         Pair::until_status(&pair.desk_client, None, "playing").await;
