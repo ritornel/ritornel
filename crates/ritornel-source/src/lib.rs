@@ -144,6 +144,10 @@ pub struct Synced {
     pub gone: u64,
     /// How many records the source holds in all, when it said.
     pub source_total: Option<u64>,
+    /// Whether every stretch read held as many records as the source had
+    /// counted in it. Where not, a record missing from what was read may
+    /// still be the source's.
+    pub as_counted: bool,
     /// The loved tracks, when the source has them.
     pub loves: Option<LovesStored>,
     /// Whether it stopped early because it was asked to. What it stored

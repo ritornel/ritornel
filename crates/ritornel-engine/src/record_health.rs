@@ -234,11 +234,13 @@ impl LibraryStore {
     /// The scrobbles that ended unknown, withdrawn or refused after the
     /// library revision `after`, and whose echo has not come back. Those
     /// refused are only of the account `signed_in`, the one there is to put
-    /// right; with none signed in there are none.
+    /// right; with none signed in there are none. Those unknown that wait to
+    /// be sent again to it are left out while it is `scrobbling`.
     pub fn lost_scrobbles(
         &self,
         after: i64,
         signed_in: Option<&str>,
+        scrobbling: bool,
     ) -> Result<LostScrobbles, Error> {
         let signed_in = signed_in.map(str::to_owned);
         self.read(move |connection| {
@@ -246,11 +248,19 @@ impl LibraryStore {
                 "WITH lost AS (
                    SELECT d.id, d.updated_at_ms, d.detail FROM history_delivery d
                    LEFT JOIN (
-                     -- The last each account took, found once and not for each row.
+                     -- The last each account took, found once and not for each row. One
+                     -- an import found there says why it is accepted, and is no answer
+                     -- since the refusal.
                      SELECT endpoint_id, max(rev) AS rev FROM history_delivery
-                     WHERE ?1 = 'refused' AND state = 'accepted' GROUP BY endpoint_id) taken
+                     WHERE ?1 = 'refused' AND state = 'accepted' AND detail IS NULL
+                     GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
                    WHERE d.state = ?1 AND d.rev > ?2 AND coalesce(d.detail, '') <> ?3
+                     -- One an import found missing waits to be sent again.
+                     AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
+                              AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
+                                                    WHERE service = 'lastfm'
+                                                      AND account_name = ?4 COLLATE NOCASE))
                      -- A refusal is the signed-in account's, since the last it
                      -- took; another account's is not its to put right.
                      AND (d.state <> 'refused' OR (
@@ -276,6 +286,8 @@ impl LibraryStore {
                         after,
                         crate::delivery_store::ALREADY_SCROBBLED,
                         signed_in.as_deref(),
+                        crate::delivery_store::SEND_AGAIN,
+                        scrobbling,
                     ),
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;

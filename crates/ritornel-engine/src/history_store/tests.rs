@@ -1958,7 +1958,7 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
     }
     assert_eq!(
         at.library
-            .lost_scrobbles(i64::MIN, Some("someone"))
+            .lost_scrobbles(i64::MIN, Some("someone"), true)
             .unwrap(),
         crate::LostScrobbles::default()
     );
@@ -1980,7 +1980,7 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
 
     let lost = at
         .library
-        .lost_scrobbles(i64::MIN, Some("someone"))
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
         .unwrap();
     let unknown = lost.unknown.unwrap();
     assert_eq!((unknown.count, unknown.since_ms), (1, start + 20 * MINUTE));
@@ -1996,7 +1996,7 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
     // all, and is not lost.
     let echoed = at
         .library
-        .lost_scrobbles(i64::MIN, Some("someone"))
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
         .unwrap();
     assert!(echoed.unknown.is_some());
     scrobble_of(
@@ -2008,7 +2008,7 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
     );
     let echoed = at
         .library
-        .lost_scrobbles(i64::MIN, Some("someone"))
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
         .unwrap();
     assert_eq!(echoed.unknown, None);
     assert_eq!(echoed.withdrawn.unwrap().count, 1);
@@ -2018,13 +2018,13 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
     at.clock.set(T0);
     let lost = at
         .library
-        .lost_scrobbles(after_unknown, Some("someone"))
+        .lost_scrobbles(after_unknown, Some("someone"), true)
         .unwrap();
     assert_eq!(lost.withdrawn.unwrap().count, 1);
     // And by the revision now, nothing.
     assert_eq!(
         at.library
-            .lost_scrobbles(at.library.meta().unwrap().revision, Some("someone"))
+            .lost_scrobbles(at.library.meta().unwrap().revision, Some("someone"), true)
             .unwrap(),
         crate::LostScrobbles::default()
     );
@@ -2056,7 +2056,7 @@ fn scrobbles_refused_with_their_request_count_until_the_account_takes_one_again(
         .unwrap();
     let refused = at
         .library
-        .lost_scrobbles(i64::MIN, Some("someone"))
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
         .unwrap()
         .refused
         .unwrap();
@@ -2067,7 +2067,7 @@ fn scrobbles_refused_with_their_request_count_until_the_account_takes_one_again(
     // Dismissed: set aside.
     assert_eq!(
         at.library
-            .lost_scrobbles(at.library.meta().unwrap().revision, Some("someone"))
+            .lost_scrobbles(at.library.meta().unwrap().revision, Some("someone"), true)
             .unwrap()
             .refused,
         None
@@ -2076,7 +2076,7 @@ fn scrobbles_refused_with_their_request_count_until_the_account_takes_one_again(
     for signed_in in [Some("someone else"), None] {
         assert_eq!(
             at.library
-                .lost_scrobbles(i64::MIN, signed_in)
+                .lost_scrobbles(i64::MIN, signed_in, true)
                 .unwrap()
                 .refused,
             None
@@ -2095,7 +2095,7 @@ fn scrobbles_refused_with_their_request_count_until_the_account_takes_one_again(
         .unwrap();
     assert_eq!(
         at.library
-            .lost_scrobbles(i64::MIN, Some("someone"))
+            .lost_scrobbles(i64::MIN, Some("someone"), true)
             .unwrap()
             .refused,
         None
@@ -3898,7 +3898,7 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
         5
     );
     assert_eq!(
-        at.library.lost_scrobbles(0, Some("someone")).unwrap(),
+        at.library.lost_scrobbles(0, Some("someone"), true).unwrap(),
         crate::LostScrobbles::default()
     );
     let due = at
@@ -4119,7 +4119,7 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
     );
     assert_eq!(at.library.import_report(account, 10).unwrap().echoes, 4);
     assert_eq!(
-        at.library.lost_scrobbles(0, Some("someone")).unwrap(),
+        at.library.lost_scrobbles(0, Some("someone"), true).unwrap(),
         crate::LostScrobbles::default()
     );
 
@@ -5201,4 +5201,563 @@ fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_re
         })
         .unwrap();
     assert!(stamped);
+}
+
+const HOUR: i64 = 60 * MINUTE;
+
+/// What an import that began at `began_ms` and read a fortnight whole shows.
+fn fortnight(began_ms: i64) -> Option<ritornel_source::Span> {
+    Some(ritornel_source::Span {
+        from_ms: began_ms - 14 * 24 * HOUR,
+        to_ms: began_ms,
+    })
+}
+
+/// A library whose plays at these seconds after `start` were sent and never
+/// answered, all of one track, with the account and `start`.
+fn unanswered(after_s: &[i64]) -> (Library, Id, i64) {
+    let at = library();
+    let account = at
+        .library
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    for (key, after_s) in after_s.iter().enumerate() {
+        at.send(
+            &at.listen(
+                u8::try_from(key).unwrap() + 1,
+                0,
+                start + after_s * 1000,
+                200_000,
+            ),
+            PlayRule::CURRENT,
+        );
+    }
+    let planned = at.library.plan_deliveries(account, 0).unwrap();
+    assert_eq!(planned, after_s.len());
+    at.clock.set(start + HOUR);
+    let mut taken = 0;
+    while taken < planned {
+        let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+        assert!(!due.is_empty());
+        taken += due.len();
+        at.library
+            .settle_deliveries(
+                due.iter()
+                    .map(|due| {
+                        (
+                            due.delivery,
+                            crate::Settled::Unknown("no answer".to_owned()),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+    }
+    (at, account, start)
+}
+
+/// Runs the recheck as after an import that began now.
+fn recheck_now(at: &Library, account: Id, from_ms: Option<i64>) -> usize {
+    let now = crate::Clock::now_ms(&*at.clock);
+    at.library
+        .recheck_unknown_deliveries(account, fortnight(now), from_ms, None)
+        .unwrap()
+}
+
+fn due_seconds(at: &Library, account: Id) -> Vec<i64> {
+    at.library
+        .take_due_deliveries(account, 0, 50)
+        .unwrap()
+        .into_iter()
+        .map(|due| due.timestamp_s)
+        .collect()
+}
+
+fn unknown_lost(at: &Library) -> u64 {
+    at.library
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap()
+        .unknown
+        .map_or(0, |failing| failing.count)
+}
+
+#[test]
+fn a_scrobble_never_answered_is_sent_again_once_an_import_shows_the_service_does_not_have_it() {
+    use crate::Settled;
+
+    let (at, account, start) = unanswered(&[0]);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+    // An import that began too soon after, one that did not read its
+    // second, one that showed nothing and one with scrobbling off.
+    at.clock.set(start + 2 * HOUR - 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    at.clock.set(start + 2 * HOUR);
+    let now = start + 2 * HOUR;
+    for read in [
+        None,
+        Some(ritornel_source::Span {
+            from_ms: start + 1000,
+            to_ms: now,
+        }),
+        Some(ritornel_source::Span {
+            from_ms: start - 14 * 24 * HOUR,
+            to_ms: start,
+        }),
+    ] {
+        let revision = at.library.meta().unwrap().revision;
+        assert_eq!(
+            at.library
+                .recheck_unknown_deliveries(account, read, Some(0), None)
+                .unwrap(),
+            0
+        );
+        assert_eq!(at.library.meta().unwrap().revision, revision);
+    }
+    assert_eq!(recheck_now(&at, account, None), 0);
+    // Nor one played before scrobbling was turned on.
+    assert_eq!(recheck_now(&at, account, Some(start + 1)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(unknown_lost(&at), 0, "it waits to be sent");
+    // The next import changes nothing while it waits.
+    let revision = at.library.meta().unwrap().revision;
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+
+    // Told to try later, it goes on waiting as it was.
+    let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].timestamp_s, start / 1000);
+    at.library
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Later {
+                detail: "offline".to_owned(),
+                at_ms: now + 5 * MINUTE,
+            },
+        )])
+        .unwrap();
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("unknown".to_owned(), 1)]
+    );
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+    at.clock.set(now + 5 * MINUTE);
+
+    let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+    assert_eq!(due.len(), 1);
+    at.library
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Accepted {
+                artist: due[0].artist.clone(),
+                title: due[0].title.clone(),
+            },
+        )])
+        .unwrap();
+    scrobble_of(
+        &at,
+        account,
+        due[0].timestamp_s,
+        &due[0].artist,
+        &due[0].title,
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+    at.clock.set(now + 12 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn a_scrobble_never_answered_whose_echo_comes_back_is_accepted_and_never_sent_again() {
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    // It was to be sent again, and its echo came back first.
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event"),
+        1,
+        "the echo joins its play while it waits"
+    );
+    assert!(due_seconds(&at, account).is_empty());
+    // Whether or not scrobbling is on.
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+    assert_eq!(unknown_lost(&at), 0);
+    let incremental = at.library.derived_history().unwrap();
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(at.library.derived_history().unwrap(), incremental);
+}
+
+#[test]
+fn one_echo_stands_for_one_scrobble_never_answered() {
+    // Two plays of one track in one second, as from two players: the
+    // service took one.
+    let (at, account, start) = unanswered(&[0, 0]);
+    at.clock.set(start + 8 * HOUR);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("unknown".to_owned(), 1)]
+    );
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn a_scrobble_never_answered_that_an_import_may_be_is_not_sent_again() {
+    let (at, account, start) = unanswered(&[0, 600, 1200, 1800]);
+    let second = start / 1000;
+    at.clock.set(start + 8 * HOUR);
+    // Its own second holds a scrobble under names that may be corrected.
+    scrobble_keyed(&at, account, b"a", second, "Moss Arcade", "Paper Kite");
+    // Its own second holds another track's scrobble.
+    scrobble_keyed(
+        &at,
+        account,
+        b"b",
+        second + 600,
+        "Someone Else",
+        "Elsewhere",
+    );
+    // Its track is scrobbled a second away.
+    scrobble_keyed(
+        &at,
+        account,
+        b"c",
+        second + 1201,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    // Nothing is near the last.
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(unknown_lost(&at), 3);
+    assert_eq!(due_seconds(&at, account), [second + 1800]);
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_stays_unknown_when_it_may_no_longer_be_sent() {
+    let (at, account, start) = unanswered(&[0, 600]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 2);
+    // A scrobble that may be the first arrives before its turn, and the
+    // second is excluded.
+    scrobble_keyed(
+        &at,
+        account,
+        b"a",
+        start / 1000,
+        "Moss Arcade",
+        "Paper Kite",
+    );
+    exclude_listen(&at, Id::from_bytes([2; 16]));
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("unknown".to_owned(), 2)]
+    );
+    assert_eq!(unknown_lost(&at), 2);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+}
+
+#[test]
+fn a_scrobble_never_answered_is_not_sent_again_past_the_window_or_while_held() {
+    let (at, account, start) = unanswered(&[0]);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.restore",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                crate::delivery_store::hold_sending(write.connection(), start + 2 * HOUR)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(at.library.release_hold(account).unwrap());
+    // The server restored from may have sent it until it went.
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    at.clock.set(start + 9 * HOUR - 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    at.clock.set(start + 9 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    // Its turn comes after the service takes it no longer.
+    at.clock.set(start + crate::SEND_WITHIN_MS + 1);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+}
+
+#[test]
+fn a_run_that_ends_while_sending_again_waits_for_another_import() {
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+    assert_eq!(at.library.abandon_sending().unwrap(), 1);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0, "it began too soon");
+    at.clock.set(start + 9 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+}
+
+#[test]
+fn an_unknown_delivery_with_a_time_to_try_again_is_not_sent_for_that() {
+    use crate::Settled;
+
+    let (at, account, start) = {
+        let at = library();
+        let account = at
+            .library
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let start = T0 + 10 * MINUTE;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        at.library.plan_deliveries(account, 0).unwrap();
+        (at, account, start)
+    };
+    let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+    at.library
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Later {
+                detail: "offline".to_owned(),
+                at_ms: start + HOUR,
+            },
+        )])
+        .unwrap();
+    at.clock.set(start + HOUR);
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+    assert_eq!(at.library.abandon_sending().unwrap(), 1);
+    assert_eq!(
+        at.count("SELECT count(*) FROM history_delivery WHERE next_attempt_at_ms IS NOT NULL"),
+        1
+    );
+    at.clock.set(start + 2 * HOUR);
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn a_scrobble_an_import_brings_back_is_no_answer_since_a_refusal() {
+    use crate::Settled;
+
+    let (at, account, start) = unanswered(&[0]);
+    at.send(
+        &at.listen(9, 1, start + 2 * HOUR, 250_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(at.library.plan_deliveries(account, 0).unwrap(), 1);
+    let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+    at.library
+        .settle_deliveries(vec![(
+            due[0].delivery,
+            Settled::Refused("Invalid API key".to_owned()),
+        )])
+        .unwrap();
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("refused".to_owned(), 1)]
+    );
+    let lost = at
+        .library
+        .lost_scrobbles(i64::MIN, Some("someone"), true)
+        .unwrap();
+    assert_eq!(lost.refused.map(|failing| failing.count), Some(1));
+}
+
+/// Holds sending as a backup's copy of the library taken now is held.
+fn hold(at: &Library, taken_at_ms: i64) {
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.restore",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                crate::delivery_store::hold_sending(write.connection(), taken_at_ms)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_library_restored() {
+    for marked_after_hold in [false, true] {
+        let (at, account, start) = unanswered(&[0]);
+        at.clock.set(start + 8 * HOUR);
+        assert_eq!(recheck_now(&at, account, Some(0)), 1);
+        hold(&at, start + 8 * HOUR);
+        if marked_after_hold {
+            // A backup from a build that left the mark in its copy.
+            at.library
+                .write(
+                    WriteRequest {
+                        method: "test.mark",
+                        command: None,
+                        client: None,
+                    },
+                    |write| {
+                        write.connection().execute(
+                            "UPDATE history_delivery SET detail = ?1",
+                            [crate::delivery_store::SEND_AGAIN],
+                        )?;
+                        Ok(String::new())
+                    },
+                )
+                .unwrap();
+        }
+        // The server it was taken from may send it now. The library restored
+        // sends nothing while it is held, and nothing once it is not.
+        assert!(due_seconds(&at, account).is_empty());
+        let released = start + 10 * HOUR;
+        at.clock.set(released);
+        assert!(at.library.release_hold(account).unwrap());
+        assert!(due_seconds(&at, account).is_empty());
+        assert_eq!(unknown_lost(&at), 1);
+        // Whatever the import that released it showed, or if it showed
+        // nothing, or if the next began too soon.
+        assert_eq!(recheck_now(&at, account, Some(0)), 0);
+        assert_eq!(
+            at.library
+                .recheck_unknown_deliveries(account, None, Some(0), None)
+                .unwrap(),
+            0
+        );
+        at.clock.set(released + HOUR - 1);
+        assert_eq!(recheck_now(&at, account, Some(0)), 0);
+        assert!(due_seconds(&at, account).is_empty());
+        // One that began an hour after shows that it was not sent.
+        at.clock.set(released + HOUR);
+        assert_eq!(recheck_now(&at, account, Some(0)), 1);
+        assert_eq!(due_seconds(&at, account), [start / 1000]);
+    }
+}
+
+#[test]
+fn a_scrobble_the_server_restored_from_sent_again_is_accepted_by_its_echo() {
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    hold(&at, start + 8 * HOUR);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    at.clock.set(start + 10 * HOUR);
+    assert!(at.library.release_hold(account).unwrap());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_is_said_again_once_scrobbling_is_off() {
+    let (at, account, start) = unanswered(&[0, 600]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 2);
+    let lost = |signed_in: Option<&str>, scrobbling: bool| {
+        at.library
+            .lost_scrobbles(i64::MIN, signed_in, scrobbling)
+            .unwrap()
+            .unknown
+            .map_or(0, |failing| failing.count)
+    };
+    // It is left out only while it waits to be sent: not with scrobbling off,
+    // signed out or signed in to another account.
+    assert_eq!(lost(Some("someone"), true), 0);
+    assert_eq!(lost(Some("someone"), false), 2);
+    assert_eq!(lost(Some("another"), true), 2);
+    assert_eq!(lost(None, false), 2);
+    // An import with scrobbling off takes an echo first, and the mark off the
+    // others: turned on again, nothing is sent for it.
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("unknown".to_owned(), 1)]
+    );
+    assert_eq!(lost(Some("someone"), true), 1);
+    assert!(due_seconds(&at, account).is_empty());
+    let revision = at.library.meta().unwrap().revision;
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(at.library.meta().unwrap().revision, revision);
+}
+
+#[test]
+fn a_play_begun_in_the_second_scrobbling_was_turned_on_is_sent_again_after_a_try() {
+    use crate::Settled;
+
+    let play = |ms: i64| {
+        let at = library();
+        let account = at
+            .library
+            .ensure_service_account("lastfm", "someone", None)
+            .unwrap();
+        let start = T0 + 10 * MINUTE + ms;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        (at, account)
+    };
+    let from = T0 + 10 * MINUTE + 500;
+    let take = |at: &Library, account| at.library.take_due_deliveries(account, from, 50).unwrap();
+    let settle = |at: &Library, due: &[crate::Due], settled: Settled| {
+        at.library
+            .settle_deliveries(vec![(due[0].delivery, settled)])
+            .unwrap();
+    };
+    let later = || Settled::Later {
+        detail: "offline".to_owned(),
+        at_ms: T0,
+    };
+    let (at, account) = play(800);
+    assert_eq!(at.library.plan_deliveries(account, from).unwrap(), 1);
+    let due = take(&at, account);
+    assert_eq!(due[0].timestamp_s, (T0 + 10 * MINUTE) / 1000);
+    // Tried, and tried again.
+    settle(&at, &due, later());
+    let due = take(&at, account);
+    assert_eq!(due.len(), 1);
+    // Unanswered, and sent again.
+    settle(&at, &due, Settled::Unknown("no answer".to_owned()));
+    at.clock.set(T0 + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(from)), 1);
+    let due = take(&at, account);
+    assert_eq!(due.len(), 1);
+    settle(&at, &due, later());
+    assert_eq!(take(&at, account).len(), 1);
+
+    // One begun before it, in its second, is sent neither time.
+    let (at, account) = play(200);
+    assert_eq!(at.library.plan_deliveries(account, 0).unwrap(), 1);
+    let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+    settle(&at, &due, Settled::Unknown("no answer".to_owned()));
+    at.clock.set(T0 + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(from)), 0);
+    let (at, account) = play(200);
+    assert_eq!(at.library.plan_deliveries(account, 0).unwrap(), 1);
+    let due = at.library.take_due_deliveries(account, 0, 50).unwrap();
+    settle(&at, &due, later());
+    assert!(take(&at, account).is_empty());
+    assert_eq!(
+        at.library.delivery_counts(account).unwrap(),
+        [("withdrawn".to_owned(), 1)]
+    );
 }

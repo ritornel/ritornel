@@ -272,7 +272,7 @@ mod enabled {
     };
     use ritornel_source::{
         Batch, Error as SourceError, HistorySource, Love, LovesStored, Progress as Read, Sink,
-        Stored,
+        Span, Stored,
     };
     use serde::{Deserialize, Serialize};
     use tracing::{debug, error, info, warn};
@@ -381,7 +381,7 @@ mod enabled {
     pub(super) const REFUSED_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
     /// How long the account sends nothing after a batch went unanswered:
-    /// the plays in it are never sent again, as they may have arrived, so
+    /// the plays in it may have arrived and wait for an import to say, so
     /// the rest wait rather than meet the same fate while Last.fm, or the
     /// way to it, is failing.
     pub(super) const UNANSWERED_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -745,6 +745,9 @@ mod enabled {
         /// from a real database failure.
         stopped: Option<JobStop>,
         batches: u64,
+        /// The stretch of the history read so far, which is read oldest
+        /// first and up to when the sync began.
+        read: Option<Span>,
         summary: SyncSummary,
         saved: Instant,
     }
@@ -813,6 +816,10 @@ mod enabled {
                 return Err(sink_failed("imports ingested as a listen"));
             };
             self.batches += 1;
+            self.read = Some(Span {
+                from_ms: self.read.map_or(batch.span.from_ms, |read| read.from_ms),
+                to_ms: batch.span.to_ms,
+            });
             self.summary.read += batch.records.len() as u64;
             self.summary.new += stored.new;
             self.summary.gone += stored.gone;
@@ -950,11 +957,13 @@ mod enabled {
             cancel: cancel.clone(),
             stopped: None,
             batches: 0,
+            read: None,
             summary: SyncSummary::default(),
             saved: Instant::now(),
         };
         let synced = client.source(&session.account_name).sync(&mut sink, full);
         let stopped = sink.stopped;
+        let read = sink.read;
         let mut summary = sink.summary;
         match synced {
             Ok(synced) if synced.stopped => {
@@ -982,6 +991,7 @@ mod enabled {
                     Some(Ok((matched, stored))) => {
                         // What Last.fm has is known now: plays a restored
                         // library had waiting that it took are not sent.
+                        let mut wake = false;
                         match core.with_library(|_, library| {
                             library.release_hold_guarded(account, cancel.clone())
                         }) {
@@ -993,12 +1003,39 @@ mod enabled {
                             }
                             Some(Ok(true)) => {
                                 info!("an import has run since the restore: scrobbling resumes");
-                                core.wake_scrobbler();
+                                wake = true;
                             }
                             Some(Err(failed)) => {
                                 error!(error = %failed, "scrobbling could not be resumed after an import")
                             }
                             Some(Ok(false)) | None => {}
+                        }
+                        let shown = shows(read, synced.as_counted, &summary);
+                        match recheck_unknown(core, account, shown, &cancel) {
+                            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
+                                return finish(JobState::Cancelled, None, Some(&summary));
+                            }
+                            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => {
+                                return;
+                            }
+                            Some(Ok(again)) if again > 0 => {
+                                info!(
+                                    again,
+                                    "scrobbles never answered are not at Last.fm, and are sent again"
+                                );
+                                wake = true;
+                            }
+                            Some(Err(failed)) => {
+                                error!(
+                                    error = %failed,
+                                    "scrobbles never answered could not be checked after an import"
+                                )
+                            }
+                            Some(Ok(_)) | None => {}
+                        }
+                        // Once what is to be sent is settled, and not before.
+                        if wake {
+                            core.wake_scrobbler();
                         }
                         summary.matched_after = matched as u64;
                         summary.stored = u64::try_from(stored).ok();
@@ -1050,6 +1087,35 @@ mod enabled {
             }
             Err(failed) => finish(JobState::Failed, Some(failed.to_string()), Some(&summary)),
         }
+    }
+
+    /// What a sync's read can show is missing at Last.fm: nothing when it
+    /// listed no scrobble at all, not as many as Last.fm counted, or not every
+    /// one held from that stretch. A list cut short looks the same as one a
+    /// scrobble never reached.
+    fn shows(read: Option<Span>, as_counted: bool, summary: &SyncSummary) -> Option<Span> {
+        read.filter(|_| as_counted && summary.read > 0 && summary.gone == 0)
+    }
+
+    /// Records what a sync's read shows of the account's scrobbles that were
+    /// never answered, while the account is signed in. Returns how many are
+    /// to be sent again.
+    fn recheck_unknown(
+        core: &Core,
+        account: Id,
+        read: Option<Span>,
+        cancel: &JobCancel,
+    ) -> Option<Result<usize, ritornel_engine::Error>> {
+        let session = match core.with_stores(|stores| stores.server().service_session(SERVICE))? {
+            Ok(session) => session,
+            Err(failed) => return Some(Err(failed)),
+        };
+        let from_ms = session
+            .filter(|session| session.account == account && !session.sign_in_again)
+            .and_then(|session| session.scrobble_from_ms);
+        core.with_library(|_, library| {
+            library.recheck_unknown_deliveries(account, read, from_ms, Some(cancel.clone()))
+        })
     }
 
     /// A sync's counters, as its job's progress keeps them.
@@ -1242,7 +1308,7 @@ mod enabled {
         pub(crate) pause: &'a dyn Fn(Id, std::time::Duration),
         /// What became of a batch that could not be recorded: recorded
         /// before anything more is sent. Its plays stay `sending` until it
-        /// is, and are never sent again.
+        /// is, and none is sent meanwhile.
         pub(crate) unsettled: &'a std::sync::Mutex<Vec<(i64, Settled)>>,
     }
 
@@ -1352,9 +1418,9 @@ mod enabled {
                             (sending.pause)(session.account, REFUSED_WAIT);
                             (Box::new(move || Settled::Refused(detail.clone())), true)
                         }
-                        // No answer: these may have arrived, and are never
-                        // sent again. The rest wait, so that an outage
-                        // does not use up every play waiting.
+                        // No answer: these may have arrived, and wait for
+                        // an import to say. The rest wait, so that an
+                        // outage does not use up every play waiting.
                         Unsent::Unknown(detail) => {
                             warn!(
                                 "Last.fm did not answer a batch of scrobbles: nothing more is \
@@ -1417,6 +1483,26 @@ mod enabled {
         };
 
         #[test]
+        fn a_read_shows_what_is_missing_only_when_it_listed_all_that_is_held() {
+            use ritornel_contract::SyncSummary;
+            use ritornel_source::Span;
+            let span = Some(Span {
+                from_ms: 0,
+                to_ms: 1_000,
+            });
+            let summary = |read, gone| SyncSummary {
+                read,
+                gone,
+                ..SyncSummary::default()
+            };
+            assert_eq!(super::shows(span, true, &summary(3, 0)), span);
+            assert_eq!(super::shows(span, false, &summary(3, 0)), None);
+            assert_eq!(super::shows(span, true, &summary(0, 0)), None);
+            assert_eq!(super::shows(span, true, &summary(3, 1)), None);
+            assert_eq!(super::shows(None, true, &summary(3, 0)), None);
+        }
+
+        #[test]
         fn a_sync_observes_cancellation_between_progress_saves() {
             use ritornel_engine::{Command, Fingerprint, NewJob};
             let (core, scratch) = crate::testing::core();
@@ -1460,6 +1546,7 @@ mod enabled {
                 cancel,
                 stopped: None,
                 batches: 0,
+                read: None,
                 summary: Default::default(),
                 saved: Instant::now(),
             };
@@ -1945,7 +2032,7 @@ mod enabled {
                 pause: &|_, wait| paused.set(Some(wait)),
                 unsettled: &std::sync::Mutex::default(),
             });
-            // One batch may have arrived and is never sent again; the
+            // One batch may have arrived and is not sent again here; the
             // others were not taken, and wait.
             assert_eq!((sent.get(), taken.get()), (1, 1));
             assert_eq!(settled.borrow().len(), 50);

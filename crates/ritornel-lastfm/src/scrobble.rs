@@ -75,7 +75,7 @@ pub enum Unsent {
     /// Last.fm refused it, and sending it again would be refused too.
     Refused(String),
     /// It was sent, or may have been, and no answer says whether it was
-    /// recorded. It is never sent again.
+    /// recorded. It is not sent again unless an import shows it was not.
     Unknown(String),
 }
 

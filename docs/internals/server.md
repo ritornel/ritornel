@@ -263,7 +263,7 @@ Ritornel uses ordinary SQLite tables with idempotent command receipts, an outbox
 - **Failing deliveries (`failing_deliveries`):** `history.ingest` outbox rows that have failed at least once (earliest timestamp, count, latest error).
 - **Failing import jobs (`failing_jobs`):** Failed `lastfm.sync` jobs for an account since its last succeeded job (cleared as soon as a subsequent import succeeds).
 - **Refused service session (`session_refused`):** When Last.fm has refused the stored session key, recorded from the first refusal until a new sign-in.
-- **Lost scrobbles (`lost_scrobbles`):** `history_delivery` rows in `unknown`, `withdrawn`, or `refused` state after the active dismissal revision whose play was not subsequently corroborated by an imported echo from the same account.
+- **Lost scrobbles (`lost_scrobbles`):** `history_delivery` rows in `unknown`, `withdrawn`, or `refused` state after the active dismissal revision whose play was not subsequently corroborated by an imported echo from the same account, other than `unknown` ones an import found missing, which wait to be sent again to the account signed in and scrobbling.
 - **Monotonic dismissal (`record.dismiss` / `ritornelctl status --dismiss`):** Stores the dismissed library revision and the last 64 command IDs in `server_setting` (`record.dismissed`). A dismissal never moves backwards and ignores replayed command IDs so late retries cannot hide newer problems.
 
 ## Configuration and logging
