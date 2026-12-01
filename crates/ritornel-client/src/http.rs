@@ -45,6 +45,170 @@ pub(crate) async fn connect(endpoint: SocketAddr) -> Result<TcpStream, Error> {
     within_deadline(async { TcpStream::connect(endpoint).await.map_err(transport) }).await
 }
 
+/// A connection already made to a server, kept open from one request to the
+/// next. One whose request failed is in an unknown state and is dropped.
+#[derive(Debug)]
+pub struct Connection {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    endpoint: SocketAddr,
+}
+
+impl Connection {
+    /// Speaks HTTP over a stream already made to `endpoint`. Nothing has been
+    /// sent on it yet.
+    pub async fn over(stream: impl Stream, endpoint: SocketAddr) -> Result<Self, Error> {
+        within_deadline(Self::handshake(stream, endpoint)).await
+    }
+
+    async fn handshake(stream: impl Stream, endpoint: SocketAddr) -> Result<Self, Error> {
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(transport)?;
+        // The connection does its reading and writing here, and ends when the
+        // sender is dropped.
+        tokio::spawn(connection);
+        Ok(Self { sender, endpoint })
+    }
+
+    /// Whether the server has closed it, as far as is known here.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    /// Sends `GET <path>` as [`get_media`] does, and reads an answer of up to
+    /// `max_bytes`.
+    pub async fn get_media(
+        &mut self,
+        path: &str,
+        credential: Option<&Credential>,
+        max_bytes: usize,
+    ) -> Result<Answer, Error> {
+        within_deadline(self.exchange(Method::GET, path, credential, None, max_bytes)).await
+    }
+
+    /// As [`download`]: fetches `GET <path>` into the file `to`, and returns
+    /// how many bytes it holds.
+    pub async fn download(
+        &mut self,
+        path: &str,
+        credential: &Credential,
+        to: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<u64, Error> {
+        use std::io::Write;
+
+        let mut body = within_deadline(async {
+            let request = self
+                .request(Method::GET, path, Some(credential))?
+                .body(Full::new(Bytes::new()))
+                .map_err(transport)?;
+            let response = self.send(request).await?;
+            match response.status() {
+                StatusCode::OK => Ok(response.into_body()),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::Refused {
+                    status: response.status().as_u16(),
+                }),
+                other => Err(Error::Protocol(format!(
+                    "GET {path} was answered with HTTP {}",
+                    other.as_u16()
+                ))),
+            }
+        })
+        .await?;
+        let mut file = std::fs::File::create(to).map_err(|source| Error::File {
+            doing: "write",
+            path: to.to_owned(),
+            source,
+        })?;
+        let mut written = 0_u64;
+        loop {
+            let frame = tokio::time::timeout(DOWNLOAD_IDLE, body.frame())
+                .await
+                .map_err(|_| transport("the download stalled"))?;
+            let Some(frame) = frame else { break };
+            let frame = frame.map_err(transport)?;
+            if let Ok(data) = frame.into_data() {
+                file.write_all(&data).map_err(|source| Error::File {
+                    doing: "write",
+                    path: to.to_owned(),
+                    source,
+                })?;
+                written += data.len() as u64;
+                if written > max_bytes {
+                    return Err(Error::Protocol(format!(
+                        "GET {path} sent more than the {max_bytes} bytes it should"
+                    )));
+                }
+            }
+        }
+        file.sync_all().map_err(|source| Error::File {
+            doing: "write",
+            path: to.to_owned(),
+            source,
+        })?;
+        Ok(written)
+    }
+
+    /// Sends one request, with the credential if there is one and a JSON body
+    /// if there is one, and returns whatever came back, read whole.
+    async fn exchange(
+        &mut self,
+        method: Method,
+        path: &str,
+        credential: Option<&Credential>,
+        json: Option<Vec<u8>>,
+        max_bytes: usize,
+    ) -> Result<Answer, Error> {
+        let mut request = self.request(method.clone(), path, credential)?;
+        if json.is_some() {
+            request = request.header(CONTENT_TYPE, "application/json");
+        }
+        let request = request
+            .body(Full::new(Bytes::from(json.unwrap_or_default())))
+            .map_err(transport)?;
+        let response = self.send(request).await?;
+        let status = response.status().as_u16();
+        let body = Limited::new(response.into_body(), max_bytes)
+            .collect()
+            .await
+            .map_err(|_| {
+                Error::Protocol(format!(
+                    "the answer to {method} {path} was cut off or too long"
+                ))
+            })?
+            .to_bytes()
+            .to_vec();
+        Ok(Answer { status, body })
+    }
+
+    /// A request to this connection's server, with the credential if there is
+    /// one.
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        credential: Option<&Credential>,
+    ) -> Result<hyper::http::request::Builder, Error> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, self.endpoint.to_string());
+        if let Some(credential) = credential {
+            request = request.header(AUTHORIZATION, authorization(credential)?);
+        }
+        Ok(request)
+    }
+
+    /// Sends a request once the one before it is done with.
+    async fn send(
+        &mut self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, Error> {
+        self.sender.ready().await.map_err(transport)?;
+        self.sender.send_request(request).await.map_err(transport)
+    }
+}
+
 /// What a request was answered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
@@ -204,65 +368,10 @@ pub async fn download_over(
     to: &std::path::Path,
     max_bytes: u64,
 ) -> Result<u64, Error> {
-    use std::io::Write;
-
-    let mut body = within_deadline(async {
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(transport)?;
-        tokio::spawn(connection);
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(path)
-            .header(HOST, endpoint.to_string())
-            .header(AUTHORIZATION, authorization(credential)?)
-            .body(Full::new(Bytes::new()))
-            .map_err(transport)?;
-        let response = sender.send_request(request).await.map_err(transport)?;
-        match response.status() {
-            StatusCode::OK => Ok(response.into_body()),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::Refused {
-                status: response.status().as_u16(),
-            }),
-            other => Err(Error::Protocol(format!(
-                "GET {path} was answered with HTTP {}",
-                other.as_u16()
-            ))),
-        }
-    })
-    .await?;
-    let mut file = std::fs::File::create(to).map_err(|source| Error::File {
-        doing: "write",
-        path: to.to_owned(),
-        source,
-    })?;
-    let mut written = 0_u64;
-    loop {
-        let frame = tokio::time::timeout(DOWNLOAD_IDLE, body.frame())
-            .await
-            .map_err(|_| transport("the download stalled"))?;
-        let Some(frame) = frame else { break };
-        let frame = frame.map_err(transport)?;
-        if let Ok(data) = frame.into_data() {
-            file.write_all(&data).map_err(|source| Error::File {
-                doing: "write",
-                path: to.to_owned(),
-                source,
-            })?;
-            written += data.len() as u64;
-            if written > max_bytes {
-                return Err(Error::Protocol(format!(
-                    "GET {path} sent more than the {max_bytes} bytes it should"
-                )));
-            }
-        }
-    }
-    file.sync_all().map_err(|source| Error::File {
-        doing: "write",
-        path: to.to_owned(),
-        source,
-    })?;
-    Ok(written)
+    Connection::over(stream, endpoint)
+        .await?
+        .download(path, credential, to, max_bytes)
+        .await
 }
 
 /// Sends one request on a connection that is already made, with the
@@ -278,39 +387,10 @@ async fn send(
     max_bytes: usize,
 ) -> Result<Answer, Error> {
     within_deadline(async {
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        Connection::handshake(stream, endpoint)
+            .await?
+            .exchange(method, path, credential, json, max_bytes)
             .await
-            .map_err(transport)?;
-        // The connection does its reading and writing here, and ends when the
-        // sender is dropped.
-        tokio::spawn(connection);
-
-        let mut request = Request::builder()
-            .method(&method)
-            .uri(path)
-            .header(HOST, endpoint.to_string());
-        if let Some(credential) = credential {
-            request = request.header(AUTHORIZATION, authorization(credential)?);
-        }
-        if json.is_some() {
-            request = request.header(CONTENT_TYPE, "application/json");
-        }
-        let request = request
-            .body(Full::new(Bytes::from(json.unwrap_or_default())))
-            .map_err(transport)?;
-        let response = sender.send_request(request).await.map_err(transport)?;
-        let status = response.status().as_u16();
-        let body = Limited::new(response.into_body(), max_bytes)
-            .collect()
-            .await
-            .map_err(|_| {
-                Error::Protocol(format!(
-                    "the answer to {method} {path} was cut off or too long"
-                ))
-            })?
-            .to_bytes()
-            .to_vec();
-        Ok(Answer { status, body })
     })
     .await
 }

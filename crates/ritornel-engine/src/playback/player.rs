@@ -662,6 +662,43 @@ impl Player {
         self.display.clone()
     }
 
+    /// The track of the current entry, playing or not.
+    pub fn current_appearance(&self) -> Option<Id> {
+        self.entry().map(|entry| entry.appearance)
+    }
+
+    /// The track of the current entry while what it shows is not known: on a
+    /// satellite, one restored or moved to that nothing here says it of. It is
+    /// read off the player and handed back with [`show`](Self::show).
+    pub fn unshown(&self) -> Option<Id> {
+        self.current_appearance().filter(|_| self.display.is_none())
+    }
+
+    /// Shows `track` for the current entry, if that is of `appearance` and
+    /// shows nothing yet. Returns whether the state changed.
+    pub fn show(&mut self, appearance: Id, track: TrackDisplay) -> bool {
+        let shown = self.unshown() == Some(appearance);
+        if shown {
+            self.display = Some(track);
+            self.revision += 1;
+        }
+        shown
+    }
+
+    /// The files this player has open or will open again to play on: of the
+    /// track loaded, and of the one prepared to follow it.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let prepared = self
+            .prepared
+            .as_ref()
+            .and_then(|prepared| prepared.loaded.as_ref());
+        [self.loaded.as_ref(), prepared]
+            .into_iter()
+            .flatten()
+            .map(|loaded| loaded.path.clone())
+            .collect()
+    }
+
     /// Applies fresh rating/loved values for the current track, read off the
     /// player lock. Returns whether the displayed state changed.
     pub fn apply_said_again(&mut self, appearance: Id, rating: Option<i64>, loved: bool) -> bool {

@@ -413,10 +413,11 @@ impl Core {
         self.covers.path(art, size)
     }
 
-    /// On a satellite, the cover `art` at `size` from its hub, over TLS
-    /// pinned to the hub's key on the route where the hub last answered.
-    /// It is kept where [`cover_path`](Self::cover_path) says, beside the
-    /// covers a hub would have made.
+    /// On a satellite, the cover `art` at `size` from its hub, on a
+    /// connection kept open from one cover to the next
+    /// ([`Uplink::get_media`](crate::uplink::Uplink::get_media)). It is kept
+    /// where [`cover_path`](Self::cover_path) says, beside the covers a hub
+    /// would have made.
     pub(crate) async fn cover_from_hub(
         &self,
         uplink: &Arc<crate::uplink::Uplink>,
@@ -427,19 +428,11 @@ impl Core {
         /// cover never write the same file.
         static FETCH: AtomicU64 = AtomicU64::new(0);
 
-        let route = uplink.route().ok_or(NoCover::Unavailable)?;
         let path = format!("{}/{art}/{size}", ritornel_contract::route::ART);
-        let credential = uplink.credential();
-        let stream = uplink.dial(route).await.map_err(|_| NoCover::Unavailable)?;
-        let answer = ritornel_client::get_media_over(
-            stream,
-            route,
-            &path,
-            Some(&credential),
-            MAX_COVER_BYTES,
-        )
-        .await
-        .map_err(|_| NoCover::Unavailable)?;
+        let answer = uplink
+            .get_media(&path, MAX_COVER_BYTES)
+            .await
+            .map_err(|_| NoCover::Unavailable)?;
         match answer.status {
             200 => {}
             404 => return Err(NoCover::NotFound),
