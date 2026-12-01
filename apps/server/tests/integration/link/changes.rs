@@ -67,7 +67,7 @@ async fn unlink(
     unlink_as(client, key(), server_id).await
 }
 
-async fn rotate(
+pub(super) async fn rotate(
     client: &Client,
     idempotency_key: Id,
 ) -> Result<LinkStatus, ritornel_client::Error> {
@@ -384,7 +384,10 @@ async fn a_satellite_unlinks_itself_while_its_hub_is_away_and_joins_again() {
         let index = scratch.data_dir("desk").join("cache/audio-index.json");
         let index: serde_json::Value =
             serde_json::from_slice(&std::fs::read(index).unwrap()).unwrap();
-        assert_eq!(index, serde_json::json!({ "copies": {}, "tracks": {} }));
+        assert_eq!(
+            index,
+            serde_json::json!({ "copies": {}, "tracks": {}, "digests": {}, "shown": null })
+        );
         assert_eq!(waiting(&scratch), 1);
         assert_eq!(
             server_db(&scratch, "desk")

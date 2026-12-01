@@ -86,6 +86,11 @@ pub trait Catalog: Send + Sync {
     /// first.
     fn copies(&self, appearance: Id, server: Id) -> Result<Vec<Copy>, Error>;
 
+    /// A copy that opened could not be played on: its master is `source_item`
+    /// at revision `revision_no`. Another is offered before it from now on,
+    /// where there is one to choose.
+    fn could_not_play(&self, _source_item: Id, _revision_no: i64) {}
+
     /// Discards the fetched file if the cache still holds that copy and its
     /// bytes could not be opened for playback.
     fn discard_fetched(&self, _copy: &Copy) {}

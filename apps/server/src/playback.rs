@@ -610,11 +610,13 @@ fn tick(core: &Core, stop: &AtomicBool) {
     }
 }
 
-/// Pulls what the player waits for, one master at a time, with the player
-/// let go meanwhile, and hands each back to it. `cancel` ends a pull under
+/// Reads what the current entry shows and pulls what the player waits for,
+/// one master at a time, with the player let go meanwhile, and hands each back
+/// to it. `cancel` ends a pull under
 /// way.
 fn pull(core: &Core, stop: &AtomicBool, cancel: &tokio::sync::watch::Receiver<bool>) {
     while !stop.load(Ordering::SeqCst) {
+        core.show_current();
         match core.wanted_master() {
             Some((fetch, hub)) => {
                 let outcome = hub

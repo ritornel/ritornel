@@ -55,6 +55,9 @@ futures-util = { version = "0.3.34", default-features = false }
 # The listener: HTTP routing and the WebSocket upgrade, over hyper and
 # tungstenite. Only what a loopback HTTP/1 listener needs is switched on.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws", "matched-path"] }
+# Holds a master kept in a satellite's cache to what was pulled. It is
+# already in the lock file, under the engine.
+blake3 = "=1.8.7"
 # Parses the command line. The help it prints and the messages for a wrong
 # command line are this program's own, so clap's colours, suggestions and
 # usage lines are left out. `help` is what gives it a --help flag at all, and

@@ -39,6 +39,8 @@ use tracing::{info, warn};
 use crate::link;
 use crate::session::Session;
 
+mod media;
+
 /// The topics whose events come from the hub. The rest are this server's
 /// own: its player, its queue, and its status.
 pub(crate) const HUB_TOPICS: [Topic; 5] = [
@@ -135,6 +137,8 @@ pub(crate) struct Uplink {
     recovered: std::sync::atomic::AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
+    /// The connections kept open for media, beside the sockets.
+    media: media::Pool,
     /// Once the server is stopping: when every wait on the hub ends,
     /// those already waiting too.
     stop_by: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
@@ -142,6 +146,14 @@ pub(crate) struct Uplink {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The route where the hub last answered, while it does.
+fn route_of(reach: &Reach) -> Option<SocketAddr> {
+    if reach.answers != Some(true) {
+        return None;
+    }
+    reach.route.as_deref().and_then(|route| route.parse().ok())
 }
 
 impl Uplink {
@@ -168,6 +180,7 @@ impl Uplink {
             changes: tokio::sync::watch::Sender::new(0),
             recovered: std::sync::atomic::AtomicBool::new(false),
             own: Mutex::default(),
+            media: media::Pool::default(),
             stop_by: tokio::sync::watch::Sender::new(None),
         }
     }
@@ -200,6 +213,7 @@ impl Uplink {
         lock(&self.sessions).clear();
         lock(&self.cut.sessions).clear();
         *lock(&self.own) = None;
+        self.media.empty();
     }
 
     /// Whether this link is over, rather than the server stopping.
@@ -309,13 +323,14 @@ impl Uplink {
     }
 
     /// The link's token is `token` from now on: the server's own connection
-    /// is let go, and presence connects again with it. A client session's
+    /// and those kept for media are let go, and presence connects again with it. A client session's
     /// connection stays until [`reconnect`](Self::reconnect).
     pub(crate) fn set_token(&self, token: SessionToken) {
         *lock(&self.own) = None;
         self.token.send_replace(token);
         // One made with the old token in between.
         *lock(&self.own) = None;
+        self.media.empty();
     }
 
     /// Lets go of the client sessions' connections, and marks `open`, the
@@ -356,11 +371,7 @@ impl Uplink {
     /// socket, over a TLS connection of its own. `None` until a connection has been made, and
     /// while the hub does not answer.
     pub(crate) fn route(&self) -> Option<SocketAddr> {
-        let reach = lock(&self.reach);
-        if reach.answers != Some(true) {
-            return None;
-        }
-        reach.route.as_deref().and_then(|route| route.parse().ok())
+        route_of(&lock(&self.reach))
     }
 
     /// What changes each time the hub begins or stops answering.
@@ -446,7 +457,10 @@ impl Uplink {
         }
         reach.answers = Some(true);
         if let Some((via, address)) = route {
-            reach.route = Some(address.to_string());
+            let address_was = reach.route.replace(address.to_string());
+            if address_was != reach.route {
+                self.media.empty();
+            }
             reach.via = Some(via);
         }
         reach.problem = None;
@@ -463,6 +477,7 @@ impl Uplink {
         reach.answers = Some(false);
         reach.problem = Some(why.to_owned());
         *lock(&self.hub_permissions) = None;
+        self.media.empty();
     }
 
     /// Opens a connection to the hub at `address`, over TLS pinned to the
@@ -1000,6 +1015,8 @@ const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn notify_hub_changed(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
     core.hub_changed();
+    // What the player shows may be read from it now.
+    core.pulls().wake();
     if uplink.take_recovered() {
         let core = Arc::clone(core);
         let _ = tokio::task::spawn_blocking(move || core.reschedule_deliveries()).await;
@@ -1333,7 +1350,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
 }
 
 #[cfg(test)]
-mod wait_tests {
+pub(crate) mod wait_tests {
     use std::time::Duration;
 
     #[test]
@@ -1346,10 +1363,10 @@ mod wait_tests {
         );
     }
 
-    #[tokio::test]
-    async fn nothing_is_kept_through_a_link_that_is_over() {
+    /// A link to a hub that is not there.
+    pub(crate) fn uplink() -> super::Uplink {
         use ritornel_engine::{HubLink, Id, SessionToken, SystemClock};
-        let uplink = super::Uplink::new(
+        super::Uplink::new(
             HubLink {
                 hub: Id::from_bytes([1; 16]),
                 hub_public_key: [2; 32],
@@ -1364,7 +1381,12 @@ mod wait_tests {
             tokio::runtime::Handle::current(),
             std::sync::Arc::new(SystemClock),
             Duration::from_secs(8),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn nothing_is_kept_through_a_link_that_is_over() {
+        let uplink = uplink();
         assert_eq!(uplink.while_linked(|| 1), Some(1));
         uplink.end();
         assert!(uplink.ended() && uplink.stopped());
