@@ -18,6 +18,7 @@ use ritornel_contract::{
     SyncDeviceDelivery, SyncDeviceDeliveryCount, SyncDeviceNotSent, SyncDevicePlay,
     SyncDevicePlayCounts,
 };
+use ritornel_device::mounted::folded;
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, ZonePeriod};
 use rusqlite::{Connection, OptionalExtension};
@@ -94,6 +95,9 @@ struct Target {
     name: String,
     endpoint: Option<i64>,
     listener: i64,
+    /// The folder every file is under, as it is set. Empty for the storage
+    /// root itself.
+    music_root: String,
     /// Whether it is set up and its plays are read.
     read: bool,
     /// Whether it has been forgotten.
@@ -112,7 +116,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     coalesce(listener_id, (SELECT min(id) FROM listener)),
                     setup = 'ready' AND read_plays = 1,
                     setup = 'forgotten',
-                    log_clock, json_extract(probe_json, '$.logClock')
+                    log_clock, json_extract(probe_json, '$.logClock'), music_root
              FROM sync_target WHERE public_id = ?1",
             [target.as_bytes()],
             |row| {
@@ -123,6 +127,7 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
                     name: row.get(1)?,
                     endpoint: row.get(2)?,
                     listener: row.get(3)?,
+                    music_root: row.get(8)?,
                     read: row.get(4)?,
                     forgotten: row.get(5)?,
                     log_clock: log_clock.as_deref().and_then(derive::LogClock::parse),
@@ -223,6 +228,22 @@ struct Lifetime {
     ended_at_ms: i64,
 }
 
+/// `path` with the music root it is under spelled as it is set, which is how
+/// a `sync_object` spells it. A folder that was on the player before keeps
+/// its own spelling, and its log says that one: FAT takes `music` for
+/// `Music`. Below the root, files are recorded under the spelling found.
+fn under_music_root(path: &str, music_root: &str) -> String {
+    let below = path
+        .match_indices('/')
+        .nth(music_root.matches('/').count())
+        .and_then(|(at, _)| path.split_at_checked(at))
+        .filter(|(root, _)| folded(root) == folded(music_root));
+    match below {
+        Some((_, below)) => format!("{music_root}{below}"),
+        None => path.to_owned(),
+    }
+}
+
 /// What a line resolved to.
 #[derive(Debug, Clone, Copy, Default)]
 struct Resolved {
@@ -265,6 +286,7 @@ struct Reading<'a> {
     /// The target's open storage epoch whose `sync_object` lifetimes this read
     /// may attribute against. `None` matches no lifetime.
     epoch_id: Option<i64>,
+    music_root: &'a str,
     listener: i64,
     log_clock: derive::LogClock,
     read_at_ms: i64,
@@ -283,6 +305,7 @@ impl Reading<'_> {
             return Ok(Vec::new());
         };
         let path: String = path.nfc().collect();
+        let path = under_music_root(&path, self.music_root);
         let mut statement = self.connection.prepare_cached(
             "SELECT so.id, so.source_item_id, so.written_at_ms, so.ended_at_ms
              FROM sync_object so
@@ -634,6 +657,7 @@ impl ToIngest {
         let reading = Reading {
             connection,
             epoch_id,
+            music_root: &target.music_root,
             listener: target.listener,
             log_clock: target.log_clock.unwrap_or(derive::LogClock::Local),
             read_at_ms: self.read_at_ms,
