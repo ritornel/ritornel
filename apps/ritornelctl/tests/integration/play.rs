@@ -10,6 +10,8 @@
 //! to end, or for an answer from the server, and is bounded.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::support::{
     ABORTED, Scratch, Server, WAIT, json, lines, null_output_command, ok, rest, ritornelctl, until,
@@ -311,15 +313,17 @@ fn speaker() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
+        let muted = Arc::new(AtomicBool::new(false));
         for stream in listener.incoming() {
-            std::thread::spawn(move || answer(stream.unwrap(), DESCRIPTION));
+            let muted = Arc::clone(&muted);
+            std::thread::spawn(move || answer(stream.unwrap(), DESCRIPTION, &muted));
         }
     });
     port
 }
 
 /// Answers one request to the [`speaker`]: its description, or an action.
-fn answer(mut stream: std::net::TcpStream, description: &str) {
+fn answer(mut stream: std::net::TcpStream, description: &str, muted: &AtomicBool) {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 
     let mut request = BufReader::new(stream.try_clone().unwrap());
@@ -351,12 +355,22 @@ fn answer(mut stream: std::net::TcpStream, description: &str) {
         Some((service, name)) => {
             let fields = match name {
                 "GetInfoEx" => {
-                    "<CurrentTransportState>PLAYING</CurrentTransportState>\
-                     <PlayMedium>AIRPLAY</PlayMedium><CurrentVolume>100</CurrentVolume>\
-                     <CurrentMute>0</CurrentMute>"
+                    format!(
+                        "<CurrentTransportState>PLAYING</CurrentTransportState>\
+                         <PlayMedium>AIRPLAY</PlayMedium><CurrentVolume>100</CurrentVolume>\
+                         <CurrentMute>{}</CurrentMute>",
+                        u8::from(muted.load(Ordering::SeqCst))
+                    )
                 }
-                "GetControlDeviceInfo" => r#"<Status>{"volume_control":"1"}</Status>"#,
-                _ => "",
+                "SetMute" => {
+                    let on = String::from_utf8(body)
+                        .unwrap()
+                        .contains("<DesiredMute>1</DesiredMute>");
+                    muted.store(on, Ordering::SeqCst);
+                    String::new()
+                }
+                "GetControlDeviceInfo" => r#"<Status>{"volume_control":"1"}</Status>"#.to_owned(),
+                _ => String::new(),
             };
             format!(
                 r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{name}Response xmlns:u="{service}">{fields}</u:{name}Response></s:Body></s:Envelope>"#

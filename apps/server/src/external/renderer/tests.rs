@@ -337,6 +337,30 @@ async fn polling_reports_remote_controls_and_absorbs_stale_local_echoes() {
 }
 
 #[tokio::test]
+async fn a_mute_after_a_poll_keeps_the_reported_volume_and_supersedes_the_mute() {
+    let mut r = Rig::new(false).await;
+    r.output.drain();
+    r.mock.set("CurrentVolume", "45");
+    r.mock.set("CurrentMute", "0");
+    r.poll(0).await;
+    r.output.set_output_volume(
+        0.30,
+        true,
+        VolumeAsked {
+            volume: false,
+            muted: true,
+        },
+    );
+    assert_eq!(
+        r.output.drain(),
+        [Event::RemoteVolume {
+            volume: 0.45,
+            muted: true
+        }]
+    );
+}
+
+#[tokio::test]
 async fn fixed_output_keeps_its_volume_and_drop_revokes_before_stop_runs() {
     let mut r = Rig::new(true).await;
     r.load(0).await;
