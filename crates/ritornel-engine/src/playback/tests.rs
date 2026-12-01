@@ -5160,3 +5160,69 @@ fn a_hub_lost_as_a_track_waits_for_more_pauses_it_there_and_blames_nothing() {
     assert_eq!(listen.heard.ms_played, 70_000);
     assert_eq!(listen.ended, None);
 }
+
+#[test]
+fn a_seek_while_another_is_waited_for_is_fetched_in_its_place() {
+    let mut rig = playing_as_it_arrives();
+    rig.seek(200_000);
+    let far = rig.player.wanted().unwrap();
+    assert_eq!(far.position_ms, 200_000);
+    // Back to what is here, before anything came of the first.
+    rig.seek(30_000);
+    assert!(!rig.player.awaits(far));
+    let back = rig.player.wanted().unwrap();
+    assert_eq!((back.position_ms, back.entry), (30_000, far.entry));
+    assert!(rig.player.awaits(back));
+    // What comes of the first says nothing of this one.
+    rig.fetched(far, Err("no longer waited for".to_owned()));
+    assert_eq!(rig.player.state().status, Status::Buffering);
+    rig.hand_back_arriving(back, 60_000);
+    rig.pass(1_000);
+    let state = rig.player.state();
+    assert_eq!((state.status, state.position_ms), (Status::Playing, 31_000));
+    assert_eq!(rig.queue()[0].2, None);
+
+    // Paused as it waits, too.
+    rig.seek(200_000);
+    rig.pause();
+    let far = rig.player.state().position_ms;
+    assert_eq!(far, 200_000);
+    rig.seek(20_000);
+    rig.resume();
+    let wanted = rig.player.wanted().unwrap();
+    assert_eq!(wanted.position_ms, 20_000);
+}
+
+#[test]
+fn a_master_is_awaited_until_it_is_played_or_left() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0, 1, 2]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    let tracks = rig.tracks.clone();
+    assert_eq!(rig.player.awaited(), tracks[..1]);
+    rig.pause();
+    // A pause goes on waiting for it.
+    assert!(rig.player.awaits(wanted));
+    assert_eq!(rig.player.awaited(), tracks[..1]);
+    rig.stop();
+    assert!(!rig.player.awaits(wanted));
+    assert_eq!(rig.player.awaited(), []);
+
+    rig.resume();
+    let wanted = rig.player.wanted().unwrap();
+    rig.skip(Direction::Next);
+    assert!(!rig.player.awaits(wanted));
+    assert_eq!(rig.player.awaited(), tracks[1..2]);
+    let wanted = rig.player.wanted().unwrap();
+    rig.hand_back_arriving(wanted, 240_000);
+    assert!(!rig.player.awaits(wanted));
+    rig.pass(1_000);
+    // And the one after it, once this is heard.
+    let next = rig.player.wanted().unwrap();
+    assert!(rig.player.awaits(next));
+    assert_eq!(rig.player.awaited(), tracks[2..3]);
+    rig.stop();
+    assert!(!rig.player.awaits(next));
+    assert_eq!(rig.player.awaited(), []);
+}

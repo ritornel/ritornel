@@ -972,6 +972,26 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_dry_for_want_of_what_is_still_arriving_is_no_underrun() {
+        let mut rig = Rig::new(1);
+        let (feed, mut producer) = feed(&[0.5; 4], &[]);
+        let starving = Arc::clone(&feed.starving);
+        rig.install(1, feed, false);
+        rig.send(Message::Play);
+        rig.render(&mut [0.0; 4]);
+        starving.starves(None);
+        rig.render(&mut [0.0; 5]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        // What came is played on, and the ring run dry after it is one.
+        producer.push(0.5).unwrap();
+        starving.fed();
+        rig.render(&mut [0.0; 1]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        rig.render(&mut [0.0; 5]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn gaps_exclude_the_buffer_duration_startup_and_resume() {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[0.5; 256], &[]);

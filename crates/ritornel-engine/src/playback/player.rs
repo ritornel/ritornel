@@ -1807,6 +1807,7 @@ impl Player {
                 .and_then(|track| track.duration_ms)
                 .unwrap_or(i64::MAX);
             self.position_ms = position_ms.clamp(0, end.max(0));
+            self.fetch_from_here();
             // A listen held while its track is opened afresh moves too.
             self.recorder.seek_held(self.position_ms);
             self.sync(server, events);
@@ -1860,6 +1861,20 @@ impl Player {
         self.ran_out = None;
         self.sync(server, events);
         self.prepare_next(server, library)
+    }
+
+    /// The current entry, waiting for its master, is to play from another place
+    /// in it: that is fetched, and no longer the place it was to.
+    fn fetch_from_here(&mut self) {
+        let Some(fetch) = self
+            .fetching
+            .filter(|fetch| self.awaits(*fetch) && fetch.position_ms != self.position_ms)
+        else {
+            return;
+        };
+        if let Some(entry) = self.entry().cloned() {
+            self.fetching = Some(self.ask(&entry, fetch.retry, Some(self.position_ms)));
+        }
     }
 
     /// The current entry, loaded, is to play from where nothing of its master
@@ -2599,9 +2614,32 @@ impl Player {
         }
     }
 
+    /// Whether the current entry waits for its master, to play or paused
+    /// before it could.
+    fn waits_for_master(&self) -> bool {
+        match self.status {
+            Status::Buffering => true,
+            Status::Paused => self.paused_buffering && self.loaded.is_none(),
+            Status::Playing | Status::Stopped => false,
+        }
+    }
+
     /// Whether the player still waits for `fetch`, playing or paused.
     pub fn awaits(&self, fetch: Fetch) -> bool {
-        [self.fetching, self.fetching_next].contains(&Some(fetch))
+        let current = self
+            .fetching
+            .filter(|_| self.waits_for_master())
+            .filter(|fetching| self.entry().is_some_and(|on| on.entry_id == fetching.entry));
+        current == Some(fetch) || self.fetching_next == Some(fetch)
+    }
+
+    /// The tracks whose masters the player waits for, and reads nothing of yet.
+    pub fn awaited(&self) -> Vec<Id> {
+        let current = self
+            .current_appearance()
+            .filter(|_| self.waits_for_master());
+        let next = self.fetching_next.map(|fetch| fetch.appearance);
+        current.into_iter().chain(next).collect()
     }
 
     /// Whether the output has handed over any of the loaded track.

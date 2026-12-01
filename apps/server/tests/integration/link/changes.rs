@@ -60,7 +60,7 @@ async fn unlink_as(
         .await
 }
 
-async fn unlink(
+pub(super) async fn unlink(
     client: &Client,
     server_id: Option<Id>,
 ) -> Result<LinkStatus, ritornel_client::Error> {

@@ -357,7 +357,8 @@ impl Core {
         self.note_sounding(on, player);
         let (done, events) = worked.map_err(refused)?;
         let state = player.state();
-        let wants = player.wanted().is_some() || (hub.is_some() && player.unshown().is_some());
+        // On a satellite, a master it may have left is let go of too.
+        let wants = player.wanted().is_some() || hub.is_some();
         drop(library);
         self.publish_player(on, events, Some(state));
         if wants {
@@ -396,7 +397,9 @@ impl Core {
             }
             let events = ticked?;
             let state = (!events.is_empty()).then(|| player.state());
-            let wants = player.wanted().is_some();
+            // On a satellite, a master it may have left is let go of too.
+            let wants = player.wanted().is_some()
+                || (hub.is_some() && events.contains(&PlayerEvent::State));
             drop(library);
             self.publish_player(on, events, state);
             if wants {
@@ -530,11 +533,17 @@ impl Core {
         &self.masters
     }
 
-    /// Goes on with the masters that were cut off, where the hub may answer,
-    /// and brings the cache within its limit, if a master has come whole since
+    /// Lets go of the masters the player has left, goes on with those that were
+    /// cut off, where the hub may answer, and brings the cache within its limit, if a master has come whole since
     /// it last was: with the player held, so that nothing it is opening can be
     /// let go meanwhile.
     pub(crate) fn tend_masters(&self) {
+        let awaited = self
+            .own
+            .lock()
+            .as_ref()
+            .map_or_else(Vec::new, Player::awaited);
+        self.masters.let_go_left(&awaited);
         self.masters.go_on(&self.hub_cache);
         let whole = self.masters.take_whole();
         if whole.is_empty() {
@@ -752,6 +761,7 @@ impl Core {
     /// Lets go of what is kept here of a hub's library: the masters pulled,
     /// their index, and its covers.
     pub(super) fn forget_hub_library(&self) {
+        self.masters.let_go_unlinked();
         self.hub_cache.clear();
         crate::hub_catalog::empty(&self.audio_cache());
         if let Err(error) = self.covers.clear() {

@@ -2558,8 +2558,6 @@ fn a_track_that_outruns_its_arrival_waits_and_loses_nothing() {
         .filter(|sample| *sample != 0.0)
         .collect();
     assert!(heard == whole);
-    // None of that was the pipeline's doing.
-    assert_eq!(renderer.pending_glitches().underruns, 0);
 }
 
 #[test]

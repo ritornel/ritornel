@@ -265,7 +265,7 @@ impl Arriving {
                 }
                 self.asked.notify_one();
             }
-            wait.starve(true, state.cut_off.as_deref());
+            wait.starves(state.cut_off.as_deref());
             (state, _) = self
                 .came
                 .wait_timeout(state, LOOK)
@@ -273,7 +273,7 @@ impl Arriving {
         };
         if let Some(reader) = reader {
             state.waiting.remove(&reader);
-            wait.starve(false, None);
+            wait.goes_on();
         }
         let room = usize::try_from(end - at).unwrap_or(usize::MAX);
         let room = room.min(buffer.len());
@@ -297,7 +297,9 @@ pub(crate) enum GaveUp {
     CutOff(String),
 }
 
-/// What a decode thread shows of waiting for bytes that have not come.
+/// What a decode thread shows of waiting for bytes that have not come, from
+/// when it waits until it has handed over what it waited for: until then its
+/// output runs dry for want of them, and through no fault of the pipeline's.
 #[derive(Debug, Default)]
 pub(crate) struct Starving {
     waits: AtomicBool,
@@ -305,9 +307,24 @@ pub(crate) struct Starving {
 }
 
 impl Starving {
-    /// Whether it waits.
+    /// Whether it waits, or has handed nothing over since.
     pub(crate) fn waits(&self) -> bool {
         self.waits.load(Ordering::SeqCst)
+    }
+
+    /// It has handed over what it waited for, or has no more to.
+    pub(crate) fn fed(&self) {
+        self.waits.store(false, Ordering::SeqCst);
+    }
+
+    /// It waits, and no more is coming for this reason, if none is.
+    pub(crate) fn starves(&self, cut_off: Option<&str>) {
+        self.waits.store(true, Ordering::SeqCst);
+        self.set_cut_off(cut_off);
+    }
+
+    fn set_cut_off(&self, why: Option<&str>) {
+        *self.cut_off.lock().unwrap_or_else(PoisonError::into_inner) = why.map(str::to_owned);
     }
 
     /// Why no more is coming, while it waits and none is.
@@ -360,7 +377,7 @@ impl Wait {
 
     fn note(&self, gave_up: GaveUp) {
         let _ = self.gave_up.set(gave_up);
-        self.starve(false, None);
+        self.goes_on();
     }
 
     fn gives_up(&self, cut_off: Option<&str>) -> Option<GaveUp> {
@@ -376,13 +393,17 @@ impl Wait {
         (!wanted()).then_some(GaveUp::Unwanted)
     }
 
-    fn starve(&self, waits: bool, cut_off: Option<&str>) {
+    /// Its read waits.
+    fn starves(&self, cut_off: Option<&str>) {
         if let Some((starving, _)) = self.playing.get() {
-            starving.waits.store(waits, Ordering::SeqCst);
-            *starving
-                .cut_off
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = cut_off.map(str::to_owned);
+            starving.starves(cut_off);
+        }
+    }
+
+    /// Its read waits no longer. What it reads is still to be handed over.
+    fn goes_on(&self) {
+        if let Some((starving, _)) = self.playing.get() {
+            starving.set_cut_off(None);
         }
     }
 }
@@ -541,6 +562,10 @@ mod tests {
             assert!(starving.waits());
             arriving.arrived(10..20);
             assert_eq!(read.join().unwrap().unwrap(), 10);
+            // Until what came is handed over.
+            assert!(starving.waits());
+            assert_eq!(starving.cut_off(), None);
+            starving.fed();
             assert!(!starving.waits());
             let read = scope.spawn(|| arriving.read_at(&mut [0; 64], 20, &playing));
             while !starving.waits() {
@@ -585,6 +610,7 @@ mod tests {
             assert!(!read.is_finished());
             arriving.arrived(39..40);
             assert_eq!(read.join().unwrap().unwrap(), 30);
+            starving.fed();
             // At the end there is no more to wait for.
             let read = scope.spawn(|| arriving.read_at(&mut [0; 64], 90, &playing));
             while !starving.waits() {

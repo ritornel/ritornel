@@ -1,5 +1,5 @@
 use ritornel_client::contract::PlaybackSeekParams;
-use ritornel_client::contract::methods::PlaybackSeek;
+use ritornel_client::contract::methods::{PlaybackSeek, PlaybackStop};
 
 use super::cache::{heard, kept, play, resume, state, until, write_track};
 use super::*;
@@ -50,6 +50,16 @@ async fn hub_of_one_track(
 /// The one track there is.
 async fn track(client: &Client) -> ritornel_client::contract::Id {
     song_ids(&client.list_open(&songs()).await.unwrap().rows)[0]
+}
+
+async fn stop(client: &Client) {
+    client
+        .call::<PlaybackStop>(&PlaybackCommandParams {
+            player: None,
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
 }
 
 async fn seek(client: &Client, position_ms: u64) {
@@ -143,13 +153,7 @@ async fn a_master_pulled_out_of_order_is_kept_whole() {
         .await;
         whole(&scratch).await;
         // Played again, it is the one kept.
-        desk_client
-            .call::<ritornel_client::contract::methods::PlaybackStop>(&PlaybackCommandParams {
-                player: None,
-                idempotency_key: key(),
-            })
-            .await
-            .unwrap();
+        stop(&desk_client).await;
         play(&desk_client, &[id]).await;
         heard(&desk_client, id).await;
         whole(&scratch).await;
@@ -216,6 +220,97 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
         delivered(&scratch).await;
         let heard = at_hub(&scratch, desk.server_id());
         assert_eq!(heard.len(), 1, "{heard:?}");
+    })
+    .await;
+}
+
+/// A track left for one already kept, or stopped, is no longer pulled, and is
+/// not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_track_left_as_it_comes_is_not_pulled_any_further() {
+    bounded(async {
+        let scratch = Scratch::new();
+        write_track(&scratch.data_dir("music").join("b.wav"), 2, 200);
+        let (hub, hub_client, _desk, mut desk_client) =
+            hub_of_one_track(&scratch, LONG, Some(PACE), 1).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        let listed = desk_client.list_open(&songs()).await.unwrap();
+        let of_seconds = |wanted: u32| {
+            listed
+                .rows
+                .iter()
+                .find_map(|row| match row {
+                    Row::Song(song) if song.duration_ms == Some(i64::from(wanted) * 1000) => {
+                        Some(song.appearance_id)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (long, short) = (of_seconds(LONG), of_seconds(2));
+        play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![short] }).await;
+        let none_comes = async || {
+            while !partial(&scratch).is_empty() || kept(&scratch).len() != 1 {
+                // sleep: between looks; the test's WAIT bounds them.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        none_comes().await;
+        let only = kept(&scratch);
+
+        play(&desk_client, &[long]).await;
+        heard(&desk_client, long).await;
+        assert_eq!(partial(&scratch).len(), 1);
+        play(&desk_client, &[short]).await;
+        heard(&desk_client, short).await;
+        none_comes().await;
+        assert!(kept(&scratch) == only);
+
+        play(&desk_client, &[long]).await;
+        heard(&desk_client, long).await;
+        assert_eq!(partial(&scratch).len(), 1);
+        stop(&desk_client).await;
+        none_comes().await;
+        assert!(kept(&scratch) == only);
+
+        // And before any of it is heard, as it buffers.
+        play(&desk_client, &[long]).await;
+        while partial(&scratch).is_empty() {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop(&desk_client).await;
+        none_comes().await;
+        assert!(kept(&scratch) == only);
+    })
+    .await;
+}
+
+/// What came of a master before its hub went is let go of as the satellite
+/// leaves that hub, and is not played from a link made after.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_came_of_a_master_goes_with_the_link_it_came_through() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, _desk, desk_client) =
+            hub_of_one_track(&scratch, LONG, Some(PACE), 1).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        let id = track(&desk_client).await;
+        play(&desk_client, &[id]).await;
+        heard(&desk_client, id).await;
+        assert_eq!(partial(&scratch).len(), 1);
+        drop(hub_client);
+        hub.stop().await.unwrap();
+        changes::unlink(&desk_client, None).await.unwrap();
+        while !cached(&scratch).is_empty() {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state(&desk_client).await.status, PlaybackStatus::Stopped);
     })
     .await;
 }

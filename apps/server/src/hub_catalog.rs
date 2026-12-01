@@ -747,7 +747,7 @@ impl HubCatalog {
             self.index.record_cache_hit();
             return Some(copy);
         }
-        let master = self.masters.of(fetch.appearance)?;
+        let master = self.masters.of(fetch.appearance, &self.uplink)?;
         master.cut_off()?;
         let readied = self.ready(fetch, &master, wanted);
         (readied == Readied::Ready).then(|| fetching(&master))
@@ -757,6 +757,9 @@ impl HubCatalog {
     /// player needs to open it.
     fn bring(&self, fetch: Fetch, copy: &HubCopy, wanted: &Wanted) -> Result<Copy, Error> {
         let kept = kept_path(&self.cache, copy);
+        if !fetch.next {
+            self.masters.let_go_unread(&kept);
+        }
         // Kept already, as it was pulled. A kept master's time is never
         // changed: the player may have it open, and a file whose time changes
         // is one it no longer plays. So the cache lets go of the oldest pulled
@@ -766,9 +769,7 @@ impl HubCatalog {
             self.learn(|index| index.record_cached_copy(fetch.appearance, copy.clone(), None));
             return Ok(fetched(copy, kept, facts));
         }
-        if !fetch.next {
-            self.masters.let_go_unread(&kept);
-        } else if !self.masters.wait_for_others(&kept, &**wanted) {
+        if fetch.next && !self.masters.wait_for_others(&kept, &**wanted) {
             return Err(self.unwanted());
         }
         let master = self

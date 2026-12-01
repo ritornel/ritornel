@@ -312,6 +312,7 @@ impl Decoder {
                 let stop = Arc::clone(&stream.stop);
                 let decoded = decode::run_joined(source, spec, &stop, &mut stream);
                 stream.handoff.close();
+                stream.starving.fed();
                 decoded
                 // The producer goes with the thread: the callback sees the
                 // ring abandoned, and once it is empty the track has ended.
@@ -996,7 +997,11 @@ impl RingStream {
 
 impl decode::Stream for RingStream {
     fn write(&mut self, frames: &[f32]) -> bool {
-        fill(&mut self.producer, frames, self.channels, &self.stop)
+        let filled = fill(&mut self.producer, frames, self.channels, &self.stop);
+        if !frames.is_empty() {
+            self.starving.fed();
+        }
+        filled
     }
 
     fn next(&mut self) -> Option<(u64, Source)> {
