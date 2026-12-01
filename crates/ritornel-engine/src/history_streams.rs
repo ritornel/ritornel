@@ -170,52 +170,23 @@ pub(crate) fn neighbours(connection: &Connection, observation: i64) -> Result<Ve
     let Some(this) = near(connection, observation)? else {
         return Ok(Vec::new());
     };
-    // Every import whose stored time, a stream's worked-out start or a
-    // scrobble's stamp, is within the hour that tier C looks for a partner
-    // in: of a stream's start or end, or of a scrobble's stamp.
-    let (from, to) = match &this {
-        Near::Stream(record) => (
-            record
+    let around = match &this {
+        Near::Stream(record) => {
+            let from = record
                 .ended_at
                 .saturating_sub(record.ms_played)
-                .saturating_sub(PARTNER_WITHIN_MS),
-            record.ended_at.saturating_add(PARTNER_WITHIN_MS),
-        ),
-        Near::Scrobble { at_ms, .. } => (
-            at_ms.saturating_sub(PARTNER_WITHIN_MS),
-            at_ms.saturating_add(PARTNER_WITHIN_MS),
-        ),
-    };
-    let mut around: Vec<i64> = connection
-        .prepare_cached(
-            "SELECT observation_id FROM observation_import
-             WHERE played_at_utc_ms BETWEEN ?1 AND ?2 AND observation_id <> ?3",
-        )?
-        .query_map((from, to, observation), |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    // And for a scrobble, a stream that began before that hour and was
-    // still playing when it was stamped, which tier B may join it to.
-    if let Near::Scrobble { at_ms, .. } = &this {
-        let longest = PARTNER_WITHIN_MS.max(LONGEST_STREAM_MS.saturating_add(WITHIN_MS));
-        around.extend(
+                .saturating_sub(PARTNER_WITHIN_MS);
+            let to = record.ended_at.saturating_add(PARTNER_WITHIN_MS);
             connection
                 .prepare_cached(
-                    "SELECT s.observation_id FROM observation_import i
-                     JOIN observation_import_stream s ON s.observation_id = i.observation_id
-                     WHERE i.played_at_utc_ms >= ?1 AND i.played_at_utc_ms < ?2
-                       AND s.ended_at_utc_ms >= ?3",
+                    "SELECT observation_id FROM observation_import
+                 WHERE played_at_utc_ms BETWEEN ?1 AND ?2 AND observation_id <> ?3",
                 )?
-                .query_map(
-                    (
-                        at_ms.saturating_sub(longest),
-                        from,
-                        at_ms.saturating_sub(WITHIN_MS),
-                    ),
-                    |row| row.get::<_, i64>(0),
-                )?
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-    }
+                .query_map((from, to, observation), |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        }
+        Near::Scrobble { at_ms, .. } => stream_candidates(connection, *at_ms)?,
+    };
     let mut found = Vec::new();
     for other in around {
         let Some(that) = near(connection, other)? else {
@@ -237,4 +208,46 @@ pub(crate) fn neighbours(connection: &Connection, observation: i64) -> Result<Ve
         }
     }
     Ok(found)
+}
+
+/// Streams that start within the partner window, plus earlier streams that
+/// were still playing close enough to the scrobble for tier B.
+fn stream_candidates(connection: &Connection, at_ms: i64) -> Result<Vec<i64>, Error> {
+    let from = at_ms.saturating_sub(PARTNER_WITHIN_MS);
+    let earliest =
+        at_ms.saturating_sub(PARTNER_WITHIN_MS.max(LONGEST_STREAM_MS.saturating_add(WITHIN_MS)));
+    Ok(connection
+        .prepare_cached(
+            "SELECT s.observation_id FROM observation_import i
+         JOIN observation_import_stream s ON s.observation_id = i.observation_id
+         WHERE EXISTS (SELECT 1 FROM observation_import_stream)
+           AND i.played_at_utc_ms BETWEEN ?1 AND ?2
+           AND (i.played_at_utc_ms >= ?3 OR s.ended_at_utc_ms >= ?4)",
+        )?
+        .query_map(
+            (
+                earliest,
+                at_ms.saturating_add(PARTNER_WITHIN_MS),
+                from,
+                at_ms.saturating_sub(WITHIN_MS),
+            ),
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scrobble_only_batch_reads_no_stream_candidates() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE observation_import(observation_id INTEGER PRIMARY KEY, played_at_utc_ms INTEGER);
+            CREATE TABLE observation_import_stream(observation_id INTEGER PRIMARY KEY, ended_at_utc_ms INTEGER);
+            INSERT INTO observation_import VALUES (1, 1000), (2, 2000), (3, 3000);").unwrap();
+        for stamp in [1000, 2000, 3000] {
+            assert!(stream_candidates(&db, stamp).unwrap().is_empty());
+        }
+    }
 }

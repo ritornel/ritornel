@@ -101,6 +101,12 @@ pub(crate) fn mtime_ms(metadata: &std::fs::Metadata) -> i64 {
         })
 }
 
+/// Whether a scan skips this path component. Three leading dots can be
+/// part of an album or track name.
+pub fn hidden_scan_name(name: &str) -> bool {
+    name.starts_with('.') && !name.starts_with("...")
+}
+
 fn is_audio(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| {
         AUDIO_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
@@ -173,7 +179,10 @@ fn list(
         };
         // Hidden files, and the resource forks macOS leaves on other
         // file systems.
-        if text.starts_with('.') {
+        if hidden_scan_name(text) {
+            if kind == Kind::Folder {
+                walked.skipped.push((joined(text), "hidden folder"));
+            }
             continue;
         }
         let path = joined(text);
@@ -425,6 +434,26 @@ fn walk_by(root: &Path, stop: &AtomicBool, seams: &Seams<'_>) -> Result<Walked, 
 mod tests {
     use super::*;
     use crate::testing::Scratch;
+
+    #[test]
+    fn ellipsis_names_are_scanned_and_other_dot_names_are_hidden() {
+        let scratch = Scratch::new();
+        flacs(
+            scratch.path(),
+            &[
+                "...Lanterns/...Intro.flac",
+                ".hidden/track.flac",
+                ".track.flac",
+                "._fork.flac",
+            ],
+        );
+        let walked = walk(scratch.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            walked.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            ["...Lanterns/...Intro.flac"]
+        );
+        assert_eq!(walked.skipped, [(".hidden".to_owned(), "hidden folder")]);
+    }
 
     #[test]
     fn a_folders_jpeg_or_png_comes_before_its_images_of_other_formats() {

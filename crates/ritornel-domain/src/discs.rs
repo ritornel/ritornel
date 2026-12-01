@@ -192,6 +192,7 @@ pub(crate) fn apply_with_probes(
         let contradicted: BTreeSet<&str> = library
             .items
             .iter()
+            .filter(|item| !item.retired)
             .filter_map(|item| {
                 let album = item.facts.album.as_deref()?;
                 let (_, disc) = disc_in_title(album)?;
@@ -249,7 +250,12 @@ fn folder_discs(library: &mut Library, policy: &Policy) {
     // Sibling folders of one album by one album artist.
     type Key = (String, String, String);
     let mut albums: BTreeMap<Key, BTreeMap<String, Folder>> = BTreeMap::new();
-    for (index, item) in library.items.iter().enumerate() {
+    for (index, item) in library
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.retired)
+    {
         let facts = &item.facts;
         let Some(album) = &facts.album else { continue };
         let parent = item
