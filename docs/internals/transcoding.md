@@ -4,7 +4,7 @@ The hub produces audio derivatives for linked clients, and tagged copies for the
 
 ## Profiles and capabilities
 
-A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. Encoder stderr stays beside the staged audio in the cache attempt directory. At startup the server reads version banners through a pipe when it probes `lame`, `opusenc` and `flac` on its search path. `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
+A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. At startup the server reads version banners through a pipe when it probes `lame`, `opusenc` and `flac` on its search path. `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
 
 Each server reports its local cache budget. The budget limits occupied bytes and reserves no disk space. The server reads these settings at startup. A flag takes precedence over the environment, then `config.toml`, then the default.
 
@@ -53,6 +53,8 @@ A full session on the hub submits one to 128 track appearance IDs to `transcode.
 | `passed_through` | The master is sent as it is, so there is nothing to encode: a FLAC within the profile's ceilings, or a lossy copy in a format the tag writer knows (MP3, or Opus in Ogg). |
 | `blocked` | No copy can be sent: `no_source` (none is on this server), `no_format` (every copy is lossy, in another format, or deeper than a FLAC encode holds) or `no_encoder` (the program is not installed). |
 | `failed` | Encoding it failed, with the reason. Sessions without `folders:manage` are told only that it did, since a reason can name a path. |
+
+Encoder stderr stays beside the staged audio in the cache attempt directory.
 
 One track that is blocked or fails does not fail the batch: the job succeeds and counts it. The CLI waits for the terminal job, prints each outcome and returns a failing exit status if any track was blocked or failed. Interrupting the CLI leaves the durable job on the hub. A client can cancel it with `jobs.cancel`. `transcode.prune` removes unpinned encodes. The server leaves the masters in place.
 

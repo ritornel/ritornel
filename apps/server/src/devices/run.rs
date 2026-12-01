@@ -1515,6 +1515,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                             SyncDeviceActionErrorCode::PrepareFailed,
                             Some(detail.clone()),
                         );
+                        // Transcoding uses InvalidData for a master this transfer cannot use.
                         match failed.as_ref() {
                             Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(()),
                             _ => self.count_failure(SyncDeviceRunErrorCode::Engine, Some(detail)),

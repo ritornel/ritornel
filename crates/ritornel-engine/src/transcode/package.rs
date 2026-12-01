@@ -207,7 +207,7 @@ impl PackageSource<'_> {
     }
     fn input_error(self, error: io::Error) -> io::Error {
         match self {
-            Self::Master { .. } => io::Error::new(io::ErrorKind::InvalidData, error),
+            Self::Master { .. } => super::master_error(error),
             Self::Derivative(_) => error,
         }
     }

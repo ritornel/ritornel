@@ -2,7 +2,9 @@
 
 use super::PcmSpec;
 use super::quantise::Quantiser;
-use super::{Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, publish, staged};
+use super::{
+    Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, master_error, publish, staged,
+};
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -61,14 +63,14 @@ fn mp3_rate(ceiling: u32) -> io::Result<u32> {
     [48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000]
         .into_iter()
         .find(|rate| *rate <= ceiling)
-        .ok_or_else(|| io::Error::other("MP3 requires at least 8000 Hz"))
+        .ok_or_else(|| master_error("MP3 requires at least 8000 Hz"))
 }
 
 fn lame_args(spec: PcmSpec, mode: Mp3) -> io::Result<Vec<String>> {
     let channels = match spec.channels {
         1 => "m",
         2 => "j",
-        _ => return Err(io::Error::other("MP3 requires mono or stereo PCM")),
+        _ => return Err(master_error("MP3 requires mono or stereo PCM")),
     };
     let mut args = [
         "--silent",
@@ -91,7 +93,7 @@ fn lame_args(spec: PcmSpec, mode: Mp3) -> io::Result<Vec<String>> {
         Mp3::V0 => args.push("-V0".into()),
         Mp3::V2 => args.push("-V2".into()),
         Mp3::Cbr(kbps) if (spec.rate < 16000 && kbps > 64) || (spec.rate < 32000 && kbps > 160) => {
-            return Err(io::Error::other(
+            return Err(master_error(
                 "MP3 bitrate exceeds the limit at this sample rate",
             ));
         }
@@ -153,7 +155,7 @@ impl Encoder for FlacEncoder {
             return Err(io::Error::other("expected FLAC profile"));
         }
         if pcm.too_deep(profile.dsp) {
-            return Err(io::Error::other(
+            return Err(master_error(
                 "the master has more bits than a FLAC encode holds: the profile needs a ceiling",
             ));
         }
@@ -182,7 +184,7 @@ impl Encoder for FlacEncoder {
 
 fn flac_args(spec: PcmSpec, width: u16) -> io::Result<Vec<String>> {
     if !matches!(spec.channels, 1..=8) {
-        return Err(io::Error::other("FLAC requires one to eight channels"));
+        return Err(master_error("FLAC requires one to eight channels"));
     }
     Ok(vec![
         "--totally-silent".into(),
@@ -222,7 +224,7 @@ fn opus_args(spec: PcmSpec, profile: Profile, serial: u32) -> io::Result<Vec<Str
     };
     // Raw multichannel input needs an explicit channel layout conversion.
     if !matches!(spec.channels, 1 | 2) {
-        return Err(io::Error::other("Opus requires mono or stereo PCM"));
+        return Err(master_error("Opus requires mono or stereo PCM"));
     }
     let mode = match vbr {
         Vbr::Variable => "--vbr",
@@ -501,20 +503,8 @@ mod tests {
                 ]
             );
         }
-        assert!(
-            lame_args(
-                PcmSpec {
-                    rate: 16000,
-                    ..spec
-                },
-                Mp3::Cbr(320)
-            )
-            .is_err()
-        );
-        assert!(lame_args(PcmSpec { rate: 8000, ..spec }, Mp3::Cbr(128)).is_err());
         assert_eq!(mp3_rate(96_000).unwrap(), 48_000);
         assert_eq!(mp3_rate(44_100).unwrap(), 44_100);
-        assert!(mp3_rate(7999).is_err());
         assert_eq!(
             flac_args(spec, 16).unwrap(),
             [
@@ -529,30 +519,50 @@ mod tests {
                 "-8"
             ]
         );
-        assert!(
-            flac_args(
-                PcmSpec {
-                    channels: 9,
-                    ..spec
-                },
-                16
-            )
-            .is_err()
-        );
         assert!(!FlacEncoder.supports(mp3()));
         assert!(!LameEncoder.supports(opus()));
         assert!(!OpusEncoder.supports(mp3()));
-        assert!(
+    }
+
+    #[test]
+    fn unsupported_master_formats_fail_only_the_track() {
+        let surround = PcmSpec {
+            rate: 44_100,
+            channels: 6,
+        };
+        for error in [
+            lame_args(surround, Mp3::V2).unwrap_err(),
+            opus_args(surround, opus(), 1).unwrap_err(),
+            flac_args(
+                PcmSpec {
+                    channels: 9,
+                    ..surround
+                },
+                16,
+            )
+            .unwrap_err(),
+            mp3_rate(7999).unwrap_err(),
             lame_args(
                 PcmSpec {
-                    channels: 6,
-                    ..spec
+                    rate: 16_000,
+                    channels: 2,
                 },
-                Mp3::V2
+                Mp3::Cbr(320),
             )
-            .is_err()
-        );
+            .unwrap_err(),
+            lame_args(
+                PcmSpec {
+                    rate: 8000,
+                    channels: 2,
+                },
+                Mp3::Cbr(128),
+            )
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        }
     }
+
     #[test]
     fn probe_names_the_codec_version() {
         assert_eq!(

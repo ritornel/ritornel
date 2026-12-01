@@ -312,11 +312,15 @@ impl Rig {
     }
 
     async fn with(run: Run, hook: Option<RunHook>) -> Self {
+        Self::with_music(run, hook, |music| write_album(music, "Moss Arcade")).await
+    }
+
+    async fn with_music(run: Run, hook: Option<RunHook>, write_music: impl FnOnce(&Path)) -> Self {
         let scratch = Scratch::canonical("ritornel-devices-");
         let machine = Arc::new(Machine::default());
         let server = start(&scratch, Self::run(run, &machine, hook)).await;
         let client = owner(&server).await;
-        write_album(&scratch.0.join("music"), "Moss Arcade");
+        write_music(&scratch.0.join("music"));
         client.create_library(key()).await.unwrap();
         let source = client
             .add_source(key(), "music", scratch.0.join("music").to_str().unwrap())
@@ -1547,6 +1551,84 @@ async fn five_bad_masters_leave_the_next_transfer_to_run() {
                 .any(|e| e.detail.contains("does not match its codec"))
         );
         assert!(files(&path).contains_key("Music/Moss Arcade/Tin Weather/06 Song 6.mp3"));
+    })
+    .await;
+}
+
+/// A short PCM WAV with a distinct audio payload for each track.
+fn write_wave(path: &Path, channels: u16, sample: i16) {
+    let rate = 44_100u32;
+    let frame_bytes = channels * 2;
+    let data = u32::from(frame_bytes) * (rate / 10);
+    let mut bytes = Vec::new();
+    for part in [
+        &b"RIFF"[..],
+        &(36 + data).to_le_bytes(),
+        b"WAVEfmt ",
+        &16_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &channels.to_le_bytes(),
+        &rate.to_le_bytes(),
+        &(rate * u32::from(frame_bytes)).to_le_bytes(),
+        &frame_bytes.to_le_bytes(),
+        &16_u16.to_le_bytes(),
+        b"data",
+        &data.to_le_bytes(),
+    ] {
+        bytes.extend_from_slice(part);
+    }
+    for _ in 0..data / 2 {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn five_multichannel_masters_leave_the_stereo_track_to_encode() {
+    use ritornel_engine::transcode::{Encoder, LameEncoder};
+    // The sixth track goes through the real encoder. Linux CI installs it.
+    if LameEncoder.probe().unwrap().is_none() {
+        return;
+    }
+    bounded(async {
+        let rig = Rig::with_music(Run::default(), None, |music| {
+            let album = music.join("Six Tracks");
+            std::fs::create_dir_all(&album).unwrap();
+            for track in 1..=6 {
+                let channels = if track == 6 { 2 } else { 6 };
+                write_wave(&album.join(format!("Track {track}.wav")), channels, track);
+            }
+        })
+        .await;
+        let (device, path) = rig.folder("car").await;
+        rig.set(device, |set| {
+            set.folder_purpose = Some(SyncDevicePurpose::CarStereo);
+            set.rules = Some(vec![everything()]);
+            set.reserve_bytes = Some(Some(0));
+        })
+        .await;
+        let (outcome, detail) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
+        let run = detail.run.unwrap();
+        assert_eq!((run.actions_failed, run.actions_done), (5, 1));
+        let rows = rig.rows(device, Of::Run(run.run_id)).await;
+        assert_eq!(rows.len(), 6);
+        for row in &rows[..5] {
+            let error = row.error.as_ref().unwrap();
+            assert_eq!(error.code, SyncDeviceActionErrorCode::PrepareFailed);
+            assert!(
+                error.detail.contains("MP3 requires mono or stereo PCM"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(rows[5].state, SyncDeviceActionState::Done);
+        let copied = files(&path);
+        assert_eq!(copied.len(), 1);
+        assert!(
+            copied.keys().any(|path| path.ends_with("Track 6.mp3")),
+            "{:?}",
+            copied.keys()
+        );
     })
     .await;
 }

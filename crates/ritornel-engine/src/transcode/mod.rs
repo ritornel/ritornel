@@ -104,7 +104,7 @@ impl Pcm {
         dsp.validate()?;
         let (rate, channels) = self.source.spec();
         if channels == 0 {
-            return Err(io::Error::other("unknown source channel count"));
+            return Err(master_error("unknown source channel count"));
         }
         Ok(PcmSpec {
             rate: rate.min(dsp.max_rate_hz.unwrap_or(rate)),
@@ -139,8 +139,14 @@ impl Pcm {
     }
 }
 
+/// This master cannot be used for this transfer. Sync records the failure on
+/// the track and leaves the consecutive systemic failure count alone.
+fn master_error(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
 fn decode_error(error: crate::playback::RenderError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+    master_error(error.to_string())
 }
 
 fn copy(
