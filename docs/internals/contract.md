@@ -220,7 +220,7 @@ Every RPC failure returns a JSON-RPC error object `{ code, message, data: { code
 | `idempotency_mismatch` | `-32000` | `false` | Same `idempotencyKey` reused with different parameters. |
 | `internal` | `-32603` | `false` | Unexpected server failure (logged by server). |
 
-Connection drops are client-side transport errors; the server never emits a `transport` code.
+Connection drops are client-side transport errors; the server never emits a `transport` code. When a connection is lost, `ritornel-client` hands over the replies and events it can still read, then fails every call left waiting and ends the event stream. `crates/ritornel-client/tests/conformance/` plays scripted connections against it.
 
 Clients gate optional behavior on `PublicDescriptor.capabilities` rather than version numbers:
 

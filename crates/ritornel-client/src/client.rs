@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::Stream;
@@ -502,9 +503,23 @@ async fn run(
         }
         Err::<(), Lost>(Lost::Transport("the connection closed".into()))
     };
+    let mut read = pin!(read);
     let lost = tokio::select! {
-        result = write => result.err(),
-        result = read => result.err(),
+        result = write => match result {
+            // A call that cannot be sent takes nothing from what the server
+            // sent before the connection was lost. What has come is read, as
+            // far as one whole turn of the task reads.
+            Err(lost) => {
+                tokio::task::yield_now().await;
+                tokio::select! {
+                    biased;
+                    result = &mut read => result.err(),
+                    () = std::future::ready(()) => Some(lost),
+                }
+            }
+            Ok(()) => None,
+        },
+        result = &mut read => result.err(),
         _ = dropped => None,
     };
     calls.close();
