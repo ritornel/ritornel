@@ -313,6 +313,9 @@ pub(crate) struct Callback {
     /// Whether the ring stops at its next marker, the track there let
     /// go: nothing past it is played.
     cut: bool,
+    /// Frames left in the outgoing span's fade. The replacement stays at
+    /// the front of the inbox until the last of these frames goes out.
+    outgoing: usize,
     gain: f32,
     target: f32,
     step: f32,
@@ -366,6 +369,7 @@ impl Callback {
             last: NOT_YET,
             seamless: None,
             cut: false,
+            outgoing: 0,
             gain: 0.0,
             target: 0.0,
             step: 1.0 / ramp_frames as f32,
@@ -448,7 +452,29 @@ impl Callback {
     }
 
     fn take_messages(&mut self, now: u64) {
-        while let Ok(message) = self.inbox.pop() {
+        while self.outgoing == 0 {
+            let Ok(next) = self.inbox.peek() else { return };
+            if matches!(next, Message::Clear | Message::Install { .. })
+                && self.began
+                && !self.ended
+                && self.gain > 0.0
+                && let Some(feed) = &self.feed
+            {
+                // Snapshot the available frames before the marker. Its producer
+                // publishes a join before writing samples belonging to that join.
+                let buffered = feed.ring.slots() / self.channels;
+                let before_join = feed.markers.peek().map_or(buffered, |marker| {
+                    usize::try_from(marker.at.saturating_sub(self.read)).unwrap_or(usize::MAX)
+                });
+                let ramp = (self.gain / self.step).ceil() as usize;
+                self.outgoing = buffered.min(before_join).min(ramp);
+                if self.outgoing > 0 {
+                    return;
+                }
+            }
+            let Ok(message) = self.inbox.pop() else {
+                return;
+            };
             match message {
                 Message::Install {
                     span,
@@ -605,7 +631,11 @@ impl Callback {
             self.last = self.time_of(now, written);
             self.read += 1;
             self.consumed += 1;
-            if self.gain < self.target {
+            let replacing = self.outgoing > 0;
+            if replacing {
+                self.gain -= self.gain / self.outgoing as f32;
+                self.outgoing -= 1;
+            } else if self.gain < self.target {
                 self.gain = (self.gain + self.step).min(self.target);
             } else if self.gain > self.target {
                 self.gain = (self.gain - self.fade_step()).max(self.target);
@@ -614,6 +644,11 @@ impl Callback {
                 self.volume = (self.volume + self.step).min(self.volume_target);
             } else if self.volume > self.volume_target {
                 self.volume = (self.volume - self.step).max(self.volume_target);
+            }
+            if replacing && self.outgoing == 0 {
+                // End and count the outgoing span before crossing any marker.
+                // The incoming span can start in this same callback buffer.
+                self.take_messages(self.last);
             }
         }
         let at = self.time_of(now, written);
@@ -1086,7 +1121,7 @@ mod tests {
         rig.render(&mut out);
         assert_eq!(
             ended(&rig.said()),
-            [(1, 20, End::Replaced), (2, 0, End::Replaced)]
+            [(1, 25, End::Replaced), (2, 0, End::Replaced)]
         );
         assert_eq!(rig.shared.progress(), (3, 0));
     }
@@ -1383,6 +1418,42 @@ mod tests {
     }
 
     #[test]
+    fn seek_and_clear_fade_the_outgoing_span_before_replacing_it() {
+        for seek in [false, true] {
+            let mut rig = Rig::new(2);
+            let (old, _writer) = feed(&[0.8; 100], &[]);
+            let (new, _next_writer) = feed(&[-0.8; 100], &[]);
+            rig.install(1, old, false);
+            rig.send(Message::Play);
+            rig.render(&mut [0.0; 8]);
+            if seek {
+                rig.install(2, new, true);
+            } else {
+                rig.send(Message::Clear);
+            }
+
+            // The fade spans callbacks and ends part-way through the second.
+            let mut out = [0.0; 52];
+            rig.render(&mut out[..14]);
+            assert_eq!(rig.shared.progress(), (1, 11));
+            rig.render(&mut out[14..]);
+            for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+                let expected = if i < 20 {
+                    0.8 * (20 - i) as f32 / 20.0
+                } else if seek {
+                    -0.8 * (i - 20) as f32 / 20.0
+                } else {
+                    0.0
+                };
+                assert!((frame[0] - expected).abs() < 1e-6, "frame {i}: {frame:?}");
+                assert_eq!(frame[0], frame[1]);
+            }
+            assert_eq!(ended(&rig.said()), [(1, 24, End::Replaced)]);
+            assert_eq!(rig.shared.progress(), if seek { (2, 6) } else { (0, 0) });
+        }
+    }
+
+    #[test]
     fn a_pause_fades_out_and_then_holds_the_rest_of_the_ring() {
         let mut rig = Rig::new(1);
         let (ring, _producer) = feed(&[1.0; 200], &[]);
@@ -1553,7 +1624,7 @@ mod tests {
             }
             // Everything is let go at the end.
             rig.send(Message::Clear);
-            rig.render(&mut []);
+            handed += rig.render(&mut vec![0.0; 21 * channels]) as u64;
             let mut seen: std::collections::HashMap<u64, (bool, bool)> = Default::default();
             let (mut counted, mut last) = (0, 0);
             for event in rig.said() {

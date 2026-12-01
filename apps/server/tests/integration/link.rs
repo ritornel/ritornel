@@ -1159,9 +1159,14 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
         let music = scratch.data_dir("music");
         std::fs::create_dir(&music).unwrap();
-        for name in ["a.opus", "b.no-artist.flac"] {
-            std::fs::copy(fixtures.join(name), music.join(name)).unwrap();
-        }
+        // A scannable WAV whose header declares an unsupported 999 Hz sample rate.
+        let mut wav = std::fs::read(fixtures.join("a.wav")).unwrap();
+        let fmt = wav.windows(4).position(|chunk| chunk == b"fmt ").unwrap();
+        wav[fmt + 12..fmt + 16].copy_from_slice(&999_u32.to_le_bytes());
+        wav[fmt + 16..fmt + 20].copy_from_slice(&1998_u32.to_le_bytes());
+        std::fs::write(music.join("Paper Kites.wav"), wav).unwrap();
+        let next = "b.no-artist.flac";
+        std::fs::copy(fixtures.join(next), music.join(next)).unwrap();
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client.create_library(key()).await.unwrap();
@@ -1182,7 +1187,7 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
                     }
                     _ => None,
                 })
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing {title:?} from {:?}", songs.rows))
         };
         let ids = vec![id("Paper Kites"), id("Salt Road")];
         play_to_the_end(&mut client, PlaySource::Tracks { ids }).await;

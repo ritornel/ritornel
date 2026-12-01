@@ -38,6 +38,10 @@ fn fixture(name: &str) -> PathBuf {
 /// output of this rate and these channels.
 fn decoded(name: &str, start_ms: u64, to: OutputSpec) -> Vec<f32> {
     let source = Source::open(&fixture(name), start_ms).unwrap();
+    decoded_source(source, to)
+}
+
+fn decoded_source(source: Source, to: OutputSpec) -> Vec<f32> {
     let mut samples = Vec::new();
     decode::run(source, to, &AtomicBool::new(false), &mut |frames| {
         samples.extend_from_slice(frames);
@@ -188,9 +192,6 @@ fn a_file_that_is_not_audio_or_not_there_is_refused_with_the_reason_the_queue_re
     assert_eq!(refused.reason, "unsupported_format");
     let refused = Source::open(&fixture("no-such-file.flac"), 0).unwrap_err();
     assert_eq!(refused.reason, "missing");
-    // Opus has no decoder in this Symphonia: the player moves on.
-    let refused = Source::open(&fixture("a.opus"), 0).unwrap_err();
-    assert_eq!(refused.reason, "unsupported_format");
 }
 
 /// What a scan would record of the file at `path`.
@@ -579,6 +580,106 @@ fn a_gapless_pair_of_mp3s_has_the_encoders_delay_and_padding_trimmed_and_nothing
     assert!(worst < 1e-4, "the decoders differ by {worst}");
 }
 
+const OPUS_MONO: OutputSpec = OutputSpec {
+    rate: 48_000,
+    channels: 1,
+};
+
+#[test]
+fn opus_plays_at_48_khz_with_pre_skip_and_padding_removed() {
+    // a.opus is the 500 ms, 440 Hz fixture encoded from 16 kHz input.
+    let source = Source::open(&fixture("a.opus"), 0).unwrap();
+    assert_eq!(source.spec(), (48_000, 1));
+    assert_eq!(source.info.codec, "opus");
+    assert_eq!(source.info.duration_ms, Some(500));
+    let whole = decoded("a.opus", 0, OPUS_MONO);
+    assert_eq!(whole.len(), 24_000);
+    // Compare phase as well as length: moving 312 frames from one end to
+    // the other would leave the same number of samples.
+    let error = whole[480..23_520]
+        .iter()
+        .enumerate()
+        .map(|(i, sample)| {
+            let phase = (i + 480) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0;
+            (sample - 0.125 * phase.sin()).powi(2)
+        })
+        .sum::<f32>()
+        / 23_040.0;
+    assert!(error.sqrt() < 0.025, "RMS error {}", error.sqrt());
+
+    let (joined, frames) = played(OPUS_MONO, ReplayGain::Off, &["a.opus", "a.opus"]);
+    assert_eq!(frames, [24_000, 24_000]);
+    assert_eq!(joined, [whole.as_slice(), whole.as_slice()].concat());
+}
+
+#[test]
+fn an_opus_seek_plays_the_audible_suffix() {
+    let whole = decoded("a.opus", 0, OPUS_MONO);
+    for ms in [1, 79, 80, 247, 499, 500, 501] {
+        let played = decoded("a.opus", ms, OPUS_MONO);
+        let expected = &whole[(ms as usize * 48).min(whole.len())..];
+        assert_eq!(played.len(), expected.len(), "{ms} ms");
+        let error = played
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(error < 0.015, "{ms} ms: peak difference {error}");
+    }
+}
+
+#[test]
+fn seeking_into_the_final_page_of_a_longer_opus_file_keeps_both_stereo_channels_in_time() {
+    // libopus lowdelay encode: 32 s of silence, then 1.437 s of 440 Hz
+    // on the left and 660 Hz on the right. The final page has padding.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/playback/audio/seek.opus");
+    let source = Source::open(&path, 0).unwrap();
+    assert_eq!(source.info.duration_ms, Some(33_437));
+    assert_eq!(source.spec(), (48_000, 2));
+    let whole = decoded_source(source, STEREO_48K);
+    let from = 33_213;
+    let suffix = decoded_source(Source::open(&path, from).unwrap(), STEREO_48K);
+    assert_eq!(suffix.len(), (33_437 - from as usize) * 48 * 2);
+    let expected = &whole[from as usize * 48 * 2..];
+    let peak_error = suffix
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(peak(&suffix) > 0.1);
+    assert!(peak_error < 0.002, "peak difference {peak_error}");
+}
+
+#[test]
+fn opus_header_gain_applies_with_replaygain_on_or_off() {
+    // Remux of a.opus with ffmpeg -c:a copy -bsf:a opus_metadata=gain=-1536
+    // and comments REPLAYGAIN_TRACK_GAIN="-3.00 dB", R128_ALBUM_GAIN=-2304.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/playback/audio/gain.opus");
+    let reference = decoded("a.opus", 0, OPUS_MONO);
+    for (mode, db) in [
+        (ReplayGain::Off, -6.0),
+        (ReplayGain::Track, -9.0),
+        (ReplayGain::Album, -10.0),
+    ] {
+        let mut source = Source::open(&path, 0).unwrap();
+        source.set_replay_gain(mode);
+        let mut samples = Vec::new();
+        decode::run(source, OPUS_MONO, &AtomicBool::new(false), &mut |frames| {
+            samples.extend_from_slice(frames);
+            true
+        })
+        .unwrap();
+        let factor = 10_f32.powf(db / 20.0);
+        assert_eq!(samples.len(), reference.len());
+        assert!(
+            samples
+                .iter()
+                .zip(&reference)
+                .all(|(actual, original)| (actual - original * factor).abs() < 0.0001)
+        );
+    }
+}
+
 #[test]
 fn a_gapless_pair_of_vorbis_files_joins_with_no_step_at_the_join() {
     let (samples, counts) = played(AS_IS, ReplayGain::Off, &["g1.ogg", "g2.ogg"]);
@@ -745,6 +846,7 @@ fn every_format_the_player_reads_plays_through_the_pipeline_to_its_length() {
     for (name, frames) in [
         ("a.flac", 8000),
         ("a.mp3", 8000),
+        ("a.opus", 8000),
         ("a.ogg", 8000),
         ("a.wav", 8000),
         ("a.aiff", 8000),
