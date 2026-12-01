@@ -138,6 +138,10 @@ pub(crate) const LIBRARY_ALLOWLIST: &[&str] = &[
     "device_log_read",
     "device_log_segment",
     "observation_device_log",
+    "device_counter_read",
+    "device_counter_snapshot",
+    "device_counter_observed",
+    "observation_device_counter",
 ];
 
 /// Virtual tables in `library.db` excluded from `inspect.table` (FTS5 index and its
@@ -313,6 +317,9 @@ fn library_table_layer(name: &str) -> TableLayer {
         | "device_log_read"
         | "device_log_segment"
         | "observation_device_log"
+        | "device_counter_read"
+        | "device_counter_snapshot"
+        | "observation_device_counter"
         | "sync_object"
         | "sync_run"
         | "sync_action" => TableLayer::Evidence,

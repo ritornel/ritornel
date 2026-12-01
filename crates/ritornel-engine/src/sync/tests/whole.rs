@@ -275,7 +275,12 @@ impl Rig {
             })
             .collect();
         self.library
-            .sync_settle(TARGET, ObjectKeyKind::Path, found)
+            .sync_settle(
+                TARGET,
+                ObjectKeyKind::Path,
+                ritornel_device::PlaySource::None,
+                found,
+            )
             .unwrap();
         let inputs = self.inputs().unwrap();
         let (ask, sign) = reads_needed(&inputs.baselines, &objects, &inputs.doubted);
@@ -294,6 +299,7 @@ impl Rig {
         let plan = Plan::of(&Inputs {
             target: TARGET,
             key_kind: ObjectKeyKind::Path,
+            metadata_mode: ritornel_device::MetadataMode::Embedded,
             naming: Naming {
                 music_root: inputs
                     .settings
@@ -669,7 +675,12 @@ fn an_action_in_doubt_is_done_only_if_all_of_its_file_is_there() {
         .collect();
     let settled = at
         .library
-        .sync_settle(TARGET, ObjectKeyKind::Path, found)
+        .sync_settle(
+            TARGET,
+            ObjectKeyKind::Path,
+            ritornel_device::PlaySource::None,
+            found,
+        )
         .unwrap();
     assert_eq!((settled.done, settled.conflicts), (0, 4));
     assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
@@ -715,9 +726,12 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
     assert_eq!(fs::read(path(2)).unwrap(), [b'x'; 32]);
     // Every path in doubt must have been looked at.
     at.cut_off(3, &mut settled, 0);
-    let missing = at
-        .library
-        .sync_settle(TARGET, ObjectKeyKind::Path, Vec::new());
+    let missing = at.library.sync_settle(
+        TARGET,
+        ObjectKeyKind::Path,
+        ritornel_device::PlaySource::None,
+        Vec::new(),
+    );
     assert!(missing.is_err());
 }
 
@@ -818,7 +832,12 @@ fn a_crash_at_the_finish_is_a_complete_run_and_a_library_put_back_is_behind() {
         .collect();
     let settled = at
         .library
-        .sync_settle(TARGET, ObjectKeyKind::Path, gone)
+        .sync_settle(
+            TARGET,
+            ObjectKeyKind::Path,
+            ritornel_device::PlaySource::None,
+            gone,
+        )
         .unwrap();
     assert_eq!((settled.done, settled.not_done), (0, 4));
     assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);

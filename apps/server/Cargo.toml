@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "lastfm", "media-session", "musicbrainz", "portable-sync", "extra-image-formats"]
+default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
@@ -22,6 +22,10 @@ extra-image-formats = ["ritornel-engine/extra-image-formats"]
 # `ritornel-lastfm`. A server built without it links no Last.fm code, and
 # CI builds it both ways. See docs/internals/plugins.md.
 lastfm = ["dep:ritornel-lastfm"]
+# USB MTP portable players (such as Microsoft Zune over MTPZ), through
+# `ritornel-device-zune`. A headless hub built without it links no USB MTP code.
+# See docs/internals/plugins.md.
+mtp = ["portable-sync", "dep:ritornel-device-zune"]
 # MusicBrainz: asking it about the library's discs, through
 # `ritornel-musicbrainz`, once the library's switch allows it. The hub is
 # built with it, portable sync and all cover formats, and still links no
@@ -45,6 +49,7 @@ ritornel-contract.workspace = true
 # system library, so the hub links none for it.
 ritornel-device = { workspace = true, optional = true }
 ritornel-device-rockbox = { workspace = true, optional = true }
+ritornel-device-zune = { workspace = true, optional = true }
 ritornel-engine = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }

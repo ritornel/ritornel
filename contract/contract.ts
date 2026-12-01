@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 11;
+export const CONTRACT_VERSION = 12;
 
 /** The HTTP routes. Each is a `GET` but `ticket` and `link`, which are `POST`s. */
 export const ROUTES = {
@@ -8968,12 +8968,12 @@ export type SyncDeviceActionError = {
 /**
  * Why an action failed or was skipped during a run.
  */
-export type SyncDeviceActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorised" | "no_track" | "epoch_ended";
+export type SyncDeviceActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorised" | "no_track" | "epoch_ended";
 
 /**
  * What an action does.
  */
-export type SyncDeviceActionKind = "add" | "replace" | "remove" | "conflict" | "blocked";
+export type SyncDeviceActionKind = "add" | "replace" | "retag" | "remove" | "conflict" | "blocked";
 
 /**
  * Why an action is there.
@@ -9102,7 +9102,7 @@ export type SyncDeviceAttention = {
 /**
  * Why a device asks for attention, or why a plan is not ready yet.
  */
-export type SyncDeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off";
+export type SyncDeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "unsupported_driver" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off";
 
 /**
  * Whether a device asks for anything.
@@ -9159,6 +9159,19 @@ export type SyncDeviceCapabilities = {
    * Whether it has plays to read.
    */
   plays: boolean,
+  /**
+   * Whether the plays read from it can be scrobbled.
+   */
+  scrobble: boolean,
+  /**
+   * Whether it accepts embedded ID3v1 tags alongside ID3v2 on MP3 transfers.
+   */
+  id3v1: boolean,
+  /**
+   * Whether album art is embedded inside each audio file rather than stored
+   * out of band beside the tracks.
+   */
+  embeddedCover: boolean,
   /**
    * Whether its storage can be taken away.
    */
@@ -9329,6 +9342,10 @@ export type SyncDeviceCounts = {
    * What it replaces.
    */
   replace: SyncDeviceReplaceCounts,
+  /**
+   * What it retags in place without copying audio.
+   */
+  retag: SyncDeviceCount,
   /**
    * What it removes.
    */
@@ -9550,7 +9567,7 @@ export type SyncDeviceFacts = {
 /**
  * The kind of software a device is synced through.
  */
-export type SyncDeviceFamily = "folder" | "rockbox";
+export type SyncDeviceFamily = "folder" | "rockbox" | "zune";
 
 /**
  * The figures of a plan.
@@ -9794,7 +9811,7 @@ export type SyncDeviceLossyTarget = { "codec": "mp3",
 /**
  * How a device is connected, where that changes what it is good for.
  */
-export type SyncDeviceMode = "rockbox_usb" | "disk_mode";
+export type SyncDeviceMode = "rockbox_usb" | "disk_mode" | "mtpz";
 
 /**
  * The result of `devices.music`.
@@ -10004,12 +10021,12 @@ export type SyncDeviceParams = {
  * What is still to be done to a row of `devices.music` by the run under way,
  * or by the current plan when no run is under way (never an ended run).
  *
- * Counts actions of kind `add`, `replace` or `remove`; during a run under way,
- * counts only those still in `waiting`, `preparing`, `copying` or `verifying`.
- * Conflicts, blocked actions, cut tracks, and run actions that are `done`,
- * `failed`, `in_doubt` or `skipped` are excluded. On a group row, pending
- * `add` actions for tracks belonging to the same group that are not yet on
- * the device are included, so `tracks` may count tracks not yet in the
+ * Counts actions of kind `add`, `replace`, `retag` or `remove`; during a run
+ * under way, counts only those still in `waiting`, `preparing`, `copying` or
+ * `verifying`. Conflicts, blocked actions, cut tracks, and run actions that
+ * are `done`, `failed`, `in_doubt` or `skipped` are excluded. On a group row,
+ * pending `add` actions for tracks belonging to the same group that are not
+ * yet on the device are included, so `tracks` may count tracks not yet in the
  * group's `tracks` total.
  */
 export type SyncDevicePendingChange = {
@@ -10108,6 +10125,14 @@ export type SyncDevicePlay = {
    */
   atMs?: number,
   /**
+   * Earliest instant the play could have happened, where it is undated.
+   */
+  notBeforeMs?: number,
+  /**
+   * Latest instant the play could have happened, where it is undated.
+   */
+  notAfterMs?: number,
+  /**
    * What became of sending it.
    */
   delivery: SyncDeviceDelivery,
@@ -10189,7 +10214,7 @@ export type SyncDeviceProblem = {
 /**
  * Why a device that is there cannot be reached.
  */
-export type SyncDeviceProblemReason = "root_unbound";
+export type SyncDeviceProblemReason = "root_unbound" | "unsupported_driver";
 
 /**
  * What a folder is for, which sets what it starts with.

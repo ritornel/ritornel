@@ -20,20 +20,20 @@ use ritornel_client::contract::{
     LibraryChange, ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
     SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionErrorCode,
     SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActionsParams,
-    SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceBasis,
-    SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDelivery,
-    SyncDeviceDetail, SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceMusicParams,
-    SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
-    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec,
-    SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceStarted, SyncDeviceStepName,
-    SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit,
-    SyncDeviceWhenFull, TokenRole, Topic,
+    SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceAttentionLevel,
+    SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
+    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFamily, SyncDeviceGroupBy, SyncDeviceKind,
+    SyncDeviceLogClock, SyncDeviceMode, SyncDeviceMusicParams, SyncDeviceMusicRow,
+    SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
+    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDeviceProblemReason,
+    SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec, SyncDeviceRunErrorCode,
+    SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStarted, SyncDeviceStepName, SyncDeviceStepState,
+    SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_server::{
-    Bounds, DevicesRun, HeldDir, Listen, Run, RunHook, RunPoint, Server, VolumeHost,
+    Bounds, DevicesRun, HeldDir, Listen, MtpHost, Run, RunHook, RunPoint, Server, VolumeHost,
 };
 
 use super::support::{Scratch, bounded, key};
@@ -6840,6 +6840,1612 @@ async fn persistent_key_host_reader_error_does_not_cut_off_remaining_tracks() {
         assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
         // 2 managed tracks copied + 1 pre-existing unmanaged = 3 objects.
         assert_eq!(driver.count(), 3);
+    })
+    .await;
+}
+
+mod zune_mtp {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use ritornel_device::{
+        Authority, Close, Description, DeviceDriver, DeviceError, DeviceSession, Expected,
+        InventoryPage, InventoryScope, Logging, Marker, MetadataMode, MtpEndpoint, Object,
+        ObjectKey, ObjectKeyKind, ObjectUsage, PlayLog, PlaySource, Probe, Progress, Put, Result,
+        Signature, Storage, Token, TrackMetadata,
+    };
+    use ritornel_server::MtpHost;
+
+    pub(super) const ZUNE_VID: u16 = 0x045e;
+    pub(super) const ZUNE_PID: u16 = 0x0710;
+    const IDS: &[(u16, u16)] = &[(ZUNE_VID, ZUNE_PID)];
+
+    #[derive(Debug, Clone)]
+    pub(super) struct StoredTrack {
+        pub(super) object: Object,
+        pub(super) expected: Expected,
+        pub(super) bytes: Vec<u8>,
+        pub(super) metadata: Option<TrackMetadata>,
+        pub(super) play_count: u32,
+        pub(super) rating: u16,
+    }
+
+    #[derive(Default)]
+    struct State {
+        next_id: u128,
+        marker: Option<String>,
+        objects: BTreeMap<u128, StoredTrack>,
+        put_count: usize,
+        retag_count: usize,
+        unsupported_driver: bool,
+        fail_read_usage: bool,
+        delete_first_disconnect: bool,
+        on_inventory: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    impl std::fmt::Debug for State {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("State").finish_non_exhaustive()
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct FakeMtp {
+        endpoints: Mutex<Vec<MtpEndpoint>>,
+        fail_enumeration: AtomicBool,
+        wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl std::fmt::Debug for FakeMtp {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FakeMtp").finish_non_exhaustive()
+        }
+    }
+
+    impl FakeMtp {
+        pub(super) fn plug(&self, serial: &str) {
+            self.endpoints.lock().unwrap().push(MtpEndpoint {
+                vendor_id: ZUNE_VID,
+                product_id: ZUNE_PID,
+                serial: Some(serial.to_owned()),
+                location_id: 42,
+                vendor: Some("Microsoft".to_owned()),
+                product: Some("Zune".to_owned()),
+                speed: Some("high".to_owned()),
+            });
+            self.notify();
+        }
+
+        pub(super) fn unplug(&self) {
+            self.endpoints.lock().unwrap().clear();
+            self.notify();
+        }
+
+        pub(super) fn set_fail_enumeration(&self, on: bool) {
+            self.fail_enumeration.store(on, Ordering::SeqCst);
+            self.notify();
+        }
+
+        pub(super) fn trigger_look(&self) {
+            self.notify();
+        }
+
+        fn notify(&self) {
+            if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+                wake();
+            }
+        }
+    }
+
+    impl MtpHost for FakeMtp {
+        fn endpoints(
+            &self,
+            usb_ids: &[(u16, u16)],
+        ) -> std::result::Result<Vec<MtpEndpoint>, String> {
+            if self.fail_enumeration.load(Ordering::SeqCst) {
+                return Err("transient USB enumeration failure".to_owned());
+            }
+            Ok(self
+                .endpoints
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ep| usb_ids.contains(&(ep.vendor_id, ep.product_id)))
+                .cloned()
+                .collect())
+        }
+
+        fn watch(
+            &self,
+            _usb_ids: &[(u16, u16)],
+            wake: Box<dyn Fn() + Send + Sync>,
+        ) -> Option<Box<dyn Send>> {
+            *self.wake.lock().unwrap() = Some(wake);
+            None
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct Driver {
+        state: Arc<Mutex<State>>,
+        opens: Arc<AtomicUsize>,
+        attached: Arc<AtomicBool>,
+    }
+
+    impl Driver {
+        pub(super) fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(State {
+                    next_id: 0x1000,
+                    ..State::default()
+                })),
+                opens: Arc::new(AtomicUsize::new(0)),
+                attached: Arc::new(AtomicBool::new(true)),
+            }
+        }
+
+        pub(super) fn set_unsupported_driver(&self, on: bool) {
+            self.state.lock().unwrap().unsupported_driver = on;
+        }
+
+        pub(super) fn set_fail_read_usage(&self, on: bool) {
+            self.state.lock().unwrap().fail_read_usage = on;
+        }
+
+        pub(super) fn set_delete_first_disconnect(&self, on: bool) {
+            self.state.lock().unwrap().delete_first_disconnect = on;
+        }
+
+        pub(super) fn pause_next_inventory(
+            &self,
+        ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel();
+            self.state.lock().unwrap().on_inventory = Some((reached_tx, go_rx));
+            (reached_rx, go_tx)
+        }
+
+        pub(super) fn put_count(&self) -> usize {
+            self.state.lock().unwrap().put_count
+        }
+
+        pub(super) fn retag_count(&self) -> usize {
+            self.state.lock().unwrap().retag_count
+        }
+
+        pub(super) fn marker(&self) -> Option<String> {
+            self.state.lock().unwrap().marker.clone()
+        }
+
+        pub(super) fn tracks(&self) -> Vec<(u128, StoredTrack)> {
+            self.state
+                .lock()
+                .unwrap()
+                .objects
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect()
+        }
+
+        pub(super) fn set_usage(&self, id: u128, play_count: u32, rating: u16) {
+            let mut state = self.state.lock().unwrap();
+            let track = state.objects.get_mut(&id).unwrap();
+            track.play_count = play_count;
+            track.rating = rating;
+        }
+
+        pub(super) fn overwrite_bytes(&self, id: u128, bytes: Vec<u8>) {
+            let mut state = self.state.lock().unwrap();
+            let track = state.objects.get_mut(&id).unwrap();
+            track.object.bytes = bytes.len() as u64;
+            track.bytes = bytes;
+        }
+    }
+
+    struct Session {
+        state: Arc<Mutex<State>>,
+        inventory: Option<Token>,
+    }
+
+    impl Session {
+        fn check(&self, authority: &Authority) -> Result<()> {
+            if self.inventory != Some(authority.inventory) {
+                return Err(DeviceError::NotAuthorised);
+            }
+            Ok(())
+        }
+    }
+
+    impl DeviceDriver for Driver {
+        fn description(&self) -> Description {
+            Description {
+                family: "zune",
+                icon: "player.zune",
+                key_kind: ObjectKeyKind::Persistent,
+                metadata_mode: MetadataMode::OutOfBand,
+                plays: vec!["mp3"],
+                cover_px: vec![300, 500],
+                play_source: PlaySource::Counters {
+                    heart_rating: std::num::NonZeroU16::new(8),
+                },
+                max_path_bytes: None,
+                write_bps: 8_000_000,
+            }
+        }
+
+        fn mtp_usb_ids(&self) -> &'static [(u16, u16)] {
+            IDS
+        }
+
+        fn recognises_mtp(&self, endpoint: &MtpEndpoint) -> bool {
+            endpoint.vendor_id == ZUNE_VID && endpoint.product_id == ZUNE_PID
+        }
+
+        fn open_mtp(&self, _endpoint: &MtpEndpoint) -> Result<Box<dyn DeviceSession>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            if !self.attached.load(Ordering::SeqCst) {
+                return Err(DeviceError::Detached);
+            }
+            if self.state.lock().unwrap().unsupported_driver {
+                return Err(DeviceError::UnsupportedDriver);
+            }
+            Ok(Box::new(Session {
+                state: Arc::clone(&self.state),
+                inventory: None,
+            }))
+        }
+    }
+
+    impl DeviceSession for Session {
+        fn probe(&mut self) -> Result<Probe> {
+            Ok(Probe {
+                model: Some("Zune".to_owned()),
+                firmware: Some("03.30".to_owned()),
+                mode: Some("mtpz".to_owned()),
+                logging: Logging::On,
+                ..Probe::default()
+            })
+        }
+
+        fn inventory(
+            &mut self,
+            scope: &InventoryScope,
+            cursor: Option<u64>,
+            stopped: &dyn Fn() -> bool,
+        ) -> Result<InventoryPage> {
+            if cursor.is_some() {
+                return Ok(InventoryPage::default());
+            }
+            if stopped() {
+                return Err(DeviceError::Cancelled);
+            }
+            self.inventory = Some(scope.inventory);
+            let pause = self.state.lock().unwrap().on_inventory.take();
+            if let Some((reached_tx, go_rx)) = pause {
+                let _ = reached_tx.send(());
+                let _ = go_rx.recv();
+            }
+            let state = self.state.lock().unwrap();
+            Ok(InventoryPage {
+                objects: state
+                    .objects
+                    .values()
+                    .map(|track| track.object.clone())
+                    .collect(),
+                next: None,
+            })
+        }
+
+        fn stat(&mut self, keys: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
+            let state = self.state.lock().unwrap();
+            Ok(keys
+                .iter()
+                .map(|key| match key {
+                    ObjectKey::Persistent(id) => state.objects.get(id).map(|t| t.object.clone()),
+                    ObjectKey::Path(_) => None,
+                })
+                .collect())
+        }
+
+        fn read_range(&mut self, key: &ObjectKey, offset: u64, len: usize) -> Result<Vec<u8>> {
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let state = self.state.lock().unwrap();
+            let track = state.objects.get(id).ok_or(DeviceError::NotFound)?;
+            let start = usize::try_from(offset)
+                .unwrap_or(track.bytes.len())
+                .min(track.bytes.len());
+            let end = start.saturating_add(len).min(track.bytes.len());
+            Ok(track.bytes[start..end].to_vec())
+        }
+
+        fn signature(&mut self, key: &ObjectKey) -> Result<Signature> {
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let state = self.state.lock().unwrap();
+            state
+                .objects
+                .get(id)
+                .map(|track| track.expected.signature)
+                .ok_or(DeviceError::NotFound)
+        }
+
+        fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let state = self.state.lock().unwrap();
+            state
+                .objects
+                .get(id)
+                .map(|track| track.expected)
+                .ok_or(DeviceError::NotFound)
+        }
+
+        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+            Ok(Vec::new())
+        }
+
+        fn read_play_log(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
+            Err(DeviceError::Unsupported)
+        }
+
+        fn read_usage(&mut self) -> Result<Vec<ObjectUsage>> {
+            let state = self.state.lock().unwrap();
+            if state.fail_read_usage {
+                return Err(DeviceError::Io(std::io::Error::other("usage read failed")));
+            }
+            Ok(state
+                .objects
+                .iter()
+                .map(|(id, track)| ObjectUsage {
+                    key: ObjectKey::Persistent(*id),
+                    play_count: track.play_count,
+                    rating: track.rating,
+                })
+                .collect())
+        }
+
+        fn storage(&mut self) -> Result<Storage> {
+            let used: u64 = self
+                .state
+                .lock()
+                .unwrap()
+                .objects
+                .values()
+                .map(|t| t.object.bytes)
+                .sum();
+            let total_bytes = 30_000_000_000;
+            Ok(Storage {
+                total_bytes,
+                free_bytes: total_bytes.saturating_sub(used),
+                cluster_bytes: 1,
+            })
+        }
+
+        fn read_marker(&mut self, _: Marker) -> Result<Option<String>> {
+            Ok(self.state.lock().unwrap().marker.clone())
+        }
+
+        fn put(
+            &mut self,
+            authority: &Authority,
+            put: Put<'_>,
+            progress: &dyn Progress,
+        ) -> Result<Object> {
+            self.check(authority)?;
+            if progress.cancelled() {
+                return Err(DeviceError::Cancelled);
+            }
+            let mut bytes = Vec::new();
+            put.reader.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != put.expected.signature.bytes {
+                return Err(DeviceError::DigestMismatch);
+            }
+            progress.written(bytes.len() as u64);
+            let mut state = self.state.lock().unwrap();
+            let old_id = if let Some(replaces) = put.replaces {
+                let ObjectKey::Persistent(old_id) = replaces.key else {
+                    return Err(DeviceError::Unsupported);
+                };
+                match state.objects.get(old_id) {
+                    Some(track) if track.expected.signature == replaces.signature => {}
+                    Some(track) => {
+                        return Err(DeviceError::Conflict(Some(track.expected.signature)));
+                    }
+                    None => return Err(DeviceError::NotFound),
+                }
+                Some(*old_id)
+            } else {
+                None
+            };
+            if let Some(old_id) = old_id
+                && state.delete_first_disconnect
+            {
+                state.delete_first_disconnect = false;
+                state.objects.remove(&old_id);
+                return Err(DeviceError::Detached);
+            }
+            state.next_id += 1;
+            let id = state.next_id;
+            let carry = put.metadata.and_then(|meta| meta.carry);
+            let object = Object {
+                key: ObjectKey::Persistent(id),
+                path: put.path.as_str().to_owned(),
+                bytes: bytes.len() as u64,
+                modified_ms: Some(10),
+            };
+            state.objects.insert(
+                id,
+                StoredTrack {
+                    object: object.clone(),
+                    expected: put.expected,
+                    bytes,
+                    metadata: put.metadata.cloned(),
+                    play_count: carry.map_or(0, |c| c.play_count),
+                    rating: carry.map_or(0, |c| c.rating),
+                },
+            );
+            state.put_count += 1;
+            if let Some(old_id) = old_id {
+                state.objects.remove(&old_id);
+            }
+            Ok(object)
+        }
+
+        fn retag(
+            &mut self,
+            authority: &Authority,
+            key: &ObjectKey,
+            signature: Signature,
+            metadata: &TrackMetadata,
+        ) -> Result<()> {
+            self.check(authority)?;
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let mut state = self.state.lock().unwrap();
+            match state.objects.get_mut(id) {
+                Some(track) if track.expected.signature == signature => {
+                    track.metadata = Some(metadata.clone());
+                    state.retag_count += 1;
+                    Ok(())
+                }
+                Some(track) => Err(DeviceError::Conflict(Some(track.expected.signature))),
+                None => Err(DeviceError::NotFound),
+            }
+        }
+
+        fn delete(
+            &mut self,
+            authority: &Authority,
+            key: &ObjectKey,
+            signature: Signature,
+        ) -> Result<()> {
+            self.check(authority)?;
+            let ObjectKey::Persistent(id) = key else {
+                return Err(DeviceError::Unsupported);
+            };
+            let mut state = self.state.lock().unwrap();
+            match state.objects.get(id) {
+                Some(track) if track.expected.signature == signature => {
+                    state.objects.remove(id);
+                    Ok(())
+                }
+                Some(track) => Err(DeviceError::Conflict(Some(track.expected.signature))),
+                None => Err(DeviceError::NotFound),
+            }
+        }
+
+        fn write_marker(&mut self, authority: &Authority, _: Marker, text: &str) -> Result<()> {
+            self.check(authority)?;
+            self.state.lock().unwrap().marker = Some(text.to_owned());
+            Ok(())
+        }
+
+        fn remove_marker(&mut self, authority: &Authority, _: Marker) -> Result<()> {
+            self.check(authority)?;
+            self.state.lock().unwrap().marker = None;
+            Ok(())
+        }
+
+        fn clear_partial(&mut self, authority: &Authority) -> Result<()> {
+            self.check(authority)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn close(self: Box<Self>, _: Close) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn zune_mtp_end_to_end_sync_retag_counters_loves_replace_carry_and_forget_rebind() {
+    bounded(async {
+        const COVER_A: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 144, 11,
+            232, 1, 0, 1, 138, 0, 251, 147, 186, 122, 255, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        const COVER_B: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 232, 177,
+            145, 3, 0, 2, 62, 0, 231, 111, 44, 64, 195, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let make_run = || Run {
+            devices: DevicesRun {
+                mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                families: Some(vec![Arc::new(driver.clone())]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let rig = Rig::with(make_run(), None).await;
+        std::fs::write(rig.music().join("Tin Weather/cover.png"), COVER_A).unwrap();
+        rig.scan().await;
+
+        // 1. Plug in Zune over USB MTP and verify discovery, capabilities, and guards.
+        mtp.plug("ZUNE-120-TEST-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        let detail = rig.ready(device).await;
+        assert_eq!(detail.device.family, SyncDeviceFamily::Zune);
+        assert_eq!(detail.device.connection.mode, Some(SyncDeviceMode::Mtpz));
+        assert_eq!(detail.device.connection.speed, Some(SyncDeviceSpeed::High));
+        assert!(detail.capabilities.plays);
+        assert!(!detail.capabilities.scrobble);
+        assert!(detail.capabilities.removable);
+        assert!(!detail.capabilities.eject);
+        assert_eq!(detail.facts.music_root, "");
+        assert_eq!(detail.settings.log_clock, None);
+
+        // Ejecting an MTP device is refused with Invalid/not_ejectable.
+        let eject_err = rig
+            .client
+            .call::<DevicesEject>(&SyncDeviceCommandParams {
+                idempotency_key: key(),
+                device_id: device,
+            })
+            .await
+            .unwrap_err();
+        let ritornel_client::Error::Call(rpc) = eject_err else {
+            panic!("expected RPC error on eject");
+        };
+        assert_eq!(rpc.data.code, ErrorCode::Invalid);
+        assert_eq!(
+            rpc.data.details.get("reason").and_then(|v| v.as_str()),
+            Some("not_ejectable")
+        );
+
+        // Enabling id3v1 or scrobblePlays on Zune is refused.
+        for mutate in [
+            Box::new(|set: &mut SetSyncDeviceParams| set.id3v1 = Some(true))
+                as Box<dyn FnOnce(&mut SetSyncDeviceParams)>,
+            Box::new(|set: &mut SetSyncDeviceParams| set.scrobble_plays = Some(true)),
+        ] {
+            let mut params = SetSyncDeviceParams {
+                idempotency_key: key(),
+                device_id: device,
+                name: None,
+                icon_key: None,
+                ignored: None,
+                rules: None,
+                expected_rules_revision: None,
+                format: None,
+                folder_purpose: None,
+                cover_px: None,
+                id3v1: None,
+                reserve_bytes: None,
+                limit_bytes: None,
+                when_full: None,
+                on_connect: None,
+                on_library_change: None,
+                read_plays: None,
+                scrobble_plays: None,
+                log_clock: None,
+                remind_after_days: None,
+            };
+            mutate(&mut params);
+            let err = rig.client.call::<DevicesSet>(&params).await.unwrap_err();
+            let ritornel_client::Error::Call(rpc) = err else {
+                panic!("expected RPC error");
+            };
+            assert_eq!(rpc.data.code, ErrorCode::Invalid);
+        }
+
+        // 2. Adopt & sync: minimal ID3v2.3 (RITORNEL_ID only, no APIC/ID3v1) + out-of-band metadata & cover.
+        rig.want_everything(device).await;
+        let (outcome, settled) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.put_count(), 3);
+        assert_eq!(driver.retag_count(), 0);
+        assert_eq!(settled.facts.tracks, 3);
+        assert_eq!(settled.plan.unwrap().counts, Default::default());
+
+        let initial_tracks = driver.tracks();
+        assert_eq!(initial_tracks.len(), 3);
+        let initial_keys: Vec<u128> = initial_tracks.iter().map(|(id, _)| *id).collect();
+        let mut initial_cover: Option<Vec<u8>> = None;
+        for (_, track) in &initial_tracks {
+            // Minimal ID3v2.3 header containing TXXX RITORNEL_ID and no TIT2/APIC/ID3v1.
+            assert!(track.bytes.starts_with(b"ID3\x03\x00"));
+            assert!(track.bytes.windows(4).any(|w| w == b"TXXX"));
+            assert!(track.bytes.windows(11).any(|w| w == b"RITORNEL_ID"));
+            assert!(!track.bytes.windows(4).any(|w| w == b"TIT2"));
+            assert!(!track.bytes.windows(4).any(|w| w == b"APIC"));
+            assert!(!track.bytes.ends_with(b"TAG"));
+            let meta = track.metadata.as_ref().unwrap();
+            assert_eq!(meta.artist.as_deref(), Some("Moss Arcade"));
+            assert_eq!(meta.album.as_deref(), Some("Tin Weather"));
+            assert!(meta.album_token.is_some());
+            let cover = meta.cover_jpeg.as_ref().unwrap();
+            assert!(cover.starts_with(&[0xff, 0xd8]));
+            initial_cover = Some(cover.clone());
+        }
+
+        // 3. Edit tags and swap cover -> 0-byte in-place Kind::Retag (never skipped by skip_retags!).
+        write_album(&rig.music(), "The Moss Arcade");
+        std::fs::write(rig.music().join("Tin Weather/cover.png"), COVER_B).unwrap();
+        rig.scan().await;
+        let retag_planned = rig
+            .until(device, "planned 3 zero-byte retags", |found| {
+                found
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.counts.retag.tracks == 3)
+            })
+            .await;
+        let plan = retag_planned.plan.unwrap();
+        assert_eq!(plan.counts.retag.tracks, 3);
+        assert_eq!(plan.counts.retag.bytes, 0);
+        assert_eq!(plan.counts.replace, Default::default());
+        assert_eq!(plan.figures.to_copy_bytes, 0);
+        assert_eq!(plan.figures_skipping_retags, plan.figures);
+
+        let (outcome, after_retag) = rig.synced(device, |ask| ask.skip_retags = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.put_count(), 3); // Zero audio re-uploads!
+        assert_eq!(driver.retag_count(), 3);
+        assert_eq!(after_retag.plan.unwrap().counts, Default::default());
+        let retagged_tracks = driver.tracks();
+        let retagged_keys: Vec<u128> = retagged_tracks.iter().map(|(id, _)| *id).collect();
+        assert_eq!(retagged_keys, initial_keys); // Persistent keys unchanged!
+        for (_, track) in &retagged_tracks {
+            let meta = track.metadata.as_ref().unwrap();
+            assert_eq!(meta.artist.as_deref(), Some("The Moss Arcade"));
+            assert_ne!(meta.cover_jpeg.as_ref(), initial_cover.as_ref());
+        }
+
+        // 4. Counter playback + heart (8) and broken-heart (3) love transitions.
+        let target_key = retagged_tracks
+            .iter()
+            .find(|(_, t)| {
+                t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap()
+            .0;
+        mtp.unplug();
+        rig.until(device, "detached", |d| !d.device.connection.attached)
+            .await;
+        driver.set_usage(target_key, 2, 8); // 2 plays + hearted
+        mtp.plug("ZUNE-120-TEST-01");
+        rig.ready(device).await;
+
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 2);
+        for play in &plays.plays {
+            assert_eq!(play.at_ms, None);
+            assert!(play.not_before_ms.is_some());
+            assert!(play.not_after_ms.is_some());
+            assert_eq!(
+                play.delivery,
+                SyncDeviceDelivery::NotSent {
+                    why: SyncDeviceNotSent::Undated,
+                }
+            );
+        }
+        let check_loved = |expected: i64| {
+            let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM (
+                       SELECT source_item_id,
+                              (SELECT lr2.cleared FROM listener_rating lr2
+                               WHERE lr2.listener_id = lr.listener_id
+                                 AND lr2.source_item_id = lr.source_item_id
+                                 AND lr2.kind = lr.kind
+                               ORDER BY lr2.id DESC LIMIT 1) AS latest_cleared
+                       FROM listener_rating lr
+                       WHERE lr.kind = 'love' AND lr.source_item_id IS NOT NULL
+                       GROUP BY lr.listener_id, lr.source_item_id
+                     ) WHERE latest_cleared = 0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, expected);
+        };
+        check_loved(1);
+
+        // Broken heart (3) clears love; +1 play brings total to 3.
+        mtp.unplug();
+        rig.until(device, "detached 2", |d| !d.device.connection.attached)
+            .await;
+        driver.set_usage(target_key, 3, 3);
+        mtp.plug("ZUNE-120-TEST-01");
+        rig.ready(device).await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 3);
+        check_loved(0);
+
+        // 5. Audio replace carries live (play_count = 4, rating = 8) onto the new object without double-counting.
+        mtp.unplug();
+        rig.until(device, "detached 3", |d| !d.device.connection.attached)
+            .await;
+        driver.set_usage(target_key, 4, 8);
+        mtp.plug("ZUNE-120-TEST-01");
+        rig.ready(device).await;
+        check_loved(1);
+
+        /// Rewrites an MP3 with its final MPEG audio frame trimmed so its audio
+        /// hash changes in place without colliding with another track in the album.
+        fn trim_final_mp3_frame(path: &Path) {
+            let mut bytes = std::fs::read(path).unwrap();
+            let pos = bytes
+                .windows(4)
+                .rposition(|w| w == [0xff, 0xf3, 0x48, 0xc4])
+                .expect("final MPEG frame sync");
+            bytes.truncate(pos);
+            std::fs::write(path, bytes).unwrap();
+        }
+        trim_final_mp3_frame(&rig.music().join("Tin Weather/01.mp3"));
+        rig.scan().await;
+        rig.until(device, "planned audio replace", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.put_count(), 4);
+        let replaced = driver
+            .tracks()
+            .into_iter()
+            .find(|(_, t)| {
+                t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap();
+        assert_ne!(replaced.0, target_key);
+        assert_eq!(replaced.1.play_count, 4);
+        assert_eq!(replaced.1.rating, 8);
+
+        // Reconnecting after the carried replace produces ZERO phantom plays.
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 4);
+        check_loved(1);
+
+        // 6. Forget removes the root marker, suppresses re-discovery while still plugged,
+        // and re-adopting after replug starts a fresh device target while keeping earlier
+        // plays in the library's history.
+        rig.client
+            .call::<DevicesForget>(&SyncDeviceCommandParams {
+                idempotency_key: key(),
+                device_id: device,
+            })
+            .await
+            .unwrap();
+        assert_eq!(driver.marker(), None);
+        rig.machine.looked().await;
+        assert!(rig.list().await.is_empty());
+
+        mtp.unplug();
+        rig.machine.looked().await;
+        mtp.plug("ZUNE-120-TEST-01");
+        let device2 = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        assert_ne!(device2, device);
+        rig.ready(device2).await;
+        let (outcome, _) = rig.synced(device2, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        let fresh_plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device2,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fresh_plays.total, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_unsupported_driver_surfaces_problem_and_clears_on_reconnect() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        driver.set_unsupported_driver(true);
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+
+        mtp.plug("ZUNE-WINUSB-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        let blocked = rig
+            .until(device, "unsupported_driver problem", |d| {
+                d.device
+                    .connection
+                    .problem
+                    .as_ref()
+                    .is_some_and(|p| p.reason == SyncDeviceProblemReason::UnsupportedDriver)
+            })
+            .await;
+        assert!(blocked.device.connection.attached);
+        assert_eq!(
+            blocked.device.attention.level,
+            SyncDeviceAttentionLevel::NeedsYou
+        );
+        assert!(
+            blocked
+                .device
+                .attention
+                .reasons
+                .iter()
+                .any(|r| r.reason == SyncDeviceAttentionCode::UnsupportedDriver)
+        );
+
+        // Switching driver to WinUSB and replugging clears the problem and plans cleanly.
+        mtp.unplug();
+        rig.until(device, "unplugged", |d| !d.device.connection.attached)
+            .await;
+        driver.set_unsupported_driver(false);
+        mtp.plug("ZUNE-WINUSB-01");
+        let ok = rig.ready(device).await;
+        assert_eq!(ok.device.connection.problem, None);
+        assert!(ok.plan.is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_crash_during_replace_preserves_carried_counters_on_recovery() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let make_run = || Run {
+            devices: DevicesRun {
+                mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                families: Some(vec![Arc::new(driver.clone())]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let mut rig = Rig::with(make_run(), None).await;
+        mtp.plug("ZUNE-CRASH-CARRY-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Simulate 5 plays + heart on Paper Kites and ingest them.
+        let target_key = driver
+            .tracks()
+            .into_iter()
+            .find(|(_, t)| {
+                t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap()
+            .0;
+        mtp.unplug();
+        rig.until(device, "detached", |d| !d.device.connection.attached)
+            .await;
+        driver.set_usage(target_key, 5, 8);
+        mtp.plug("ZUNE-CRASH-CARRY-01");
+        rig.ready(device).await;
+
+        // Change audio on Paper Kites in place (trim final MPEG frame) and restart
+        // with a crash right after Replace put() finishes.
+        {
+            let path = rig.music().join("Tin Weather/01.mp3");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let pos = bytes
+                .windows(4)
+                .rposition(|w| w == [0xff, 0xf3, 0x48, 0xc4])
+                .expect("final MPEG frame sync");
+            bytes.truncate(pos);
+            std::fs::write(&path, bytes).unwrap();
+        }
+        rig.scan().await;
+        rig.until(device, "planned replace", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let hit = Arc::clone(&reached);
+        let hook = once_at(
+            |point| point == RunPoint::AfterAction(0),
+            move || {
+                hit.store(true, Ordering::SeqCst);
+                false
+            },
+        );
+        rig.stop().await;
+        rig.begin_with(make_run(), Some(hook)).await;
+        rig.ready(device).await;
+
+        rig.sync(device, |_| {}).await.unwrap();
+        set_soon(&reached).await;
+        rig.stop().await;
+
+        // Recover on clean restart: the replacement settled by content MUST carry (5, 8)
+        // from sync_action.carry_play_count/carry_rating so total plays remain 5 (not 10).
+        rig.begin_with(make_run(), None).await;
+        let recovered = rig.ready(device).await;
+        assert_eq!(
+            recovered.run.unwrap().outcome,
+            Some(SyncDeviceOutcome::CutOff)
+        );
+        // Recovery marks metadata_unverified on the content-matched replacement -> 1 zero-byte retag!
+        assert_eq!(recovered.plan.unwrap().counts.retag.tracks, 1);
+
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 5);
+
+        // Finishing the recovery retag brings the plan back to zero with no re-upload.
+        let puts_before = driver.put_count();
+        let (outcome, done) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        assert_eq!(driver.put_count(), puts_before);
+        assert_eq!(done.plan.unwrap().counts, Default::default());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_delete_first_replace_disconnect_carries_counters_on_retry_add() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let make_run = || Run {
+            devices: DevicesRun {
+                mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                families: Some(vec![Arc::new(driver.clone())]),
+                ..DevicesRun::default()
+            },
+            ..Run::default()
+        };
+        let rig = Rig::with(make_run(), None).await;
+        mtp.plug("ZUNE-OLDGONE-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Record 5 plays + heart on Paper Kites.
+        let target_key = driver
+            .tracks()
+            .into_iter()
+            .find(|(_, t)| {
+                t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap()
+            .0;
+        mtp.unplug();
+        rig.until(device, "detached", |d| !d.device.connection.attached)
+            .await;
+        driver.set_usage(target_key, 5, 8);
+        mtp.plug("ZUNE-OLDGONE-01");
+        rig.ready(device).await;
+
+        // Change Paper Kites audio in place to trigger a Replace, then simulate
+        // a delete-first disconnect (old object deleted, new never written -> OldGone).
+        {
+            let path = rig.music().join("Tin Weather/01.mp3");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let pos = bytes
+                .windows(4)
+                .rposition(|w| w == [0xff, 0xf3, 0x48, 0xc4])
+                .expect("final MPEG frame sync");
+            bytes.truncate(pos);
+            std::fs::write(&path, bytes).unwrap();
+        }
+        rig.scan().await;
+        rig.until(device, "planned replace", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+
+        driver.set_delete_first_disconnect(true);
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::CutOff);
+
+        // Reconnect: recovery settles the cut-off Replace as OldGone and plans a retry Add.
+        mtp.unplug();
+        rig.until(device, "unplugged", |d| !d.device.connection.attached)
+            .await;
+        mtp.plug("ZUNE-OLDGONE-01");
+        let after_recover = rig.ready(device).await;
+        assert_eq!(after_recover.plan.unwrap().counts.add.tracks, 1);
+
+        // Retry Add must carry (5, 8) onto the newly created Zune object AND seed
+        // its snapshot at (5, 8) so total plays remain 5 (not 10).
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        let restored = driver
+            .tracks()
+            .into_iter()
+            .find(|(_, t)| {
+                t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap()
+            .1;
+        assert_eq!(restored.play_count, 5);
+        assert_eq!(restored.rating, 8);
+
+        mtp.unplug();
+        rig.until(device, "unplugged2", |d| !d.device.connection.attached)
+            .await;
+        mtp.plug("ZUNE-OLDGONE-01");
+        rig.ready(device).await;
+        let plays = rig
+            .client
+            .call::<DevicesPlays>(&SyncDevicePageParams {
+                device_id: device,
+                offset: 0,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plays.total, 5);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_failed_usage_read_skips_replace_without_wiping_device_counters() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+        mtp.plug("ZUNE-FAIL-USAGE-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        rig.set(device, |set| set.read_plays = Some(false)).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // User plays & hearts Paper Kites while read_plays is off (no snapshot in library).
+        let (orig_key, _) = driver
+            .tracks()
+            .into_iter()
+            .find(|(_, t)| {
+                t.metadata.as_ref().and_then(|m| m.title.as_deref()) == Some("Paper Kites")
+            })
+            .unwrap();
+        driver.set_usage(orig_key, 4, 8);
+
+        // Modify audio in place to trigger Replace, and make read_usage fail.
+        {
+            let path = rig.music().join("Tin Weather/01.mp3");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let pos = bytes
+                .windows(4)
+                .rposition(|w| w == [0xff, 0xf3, 0x48, 0xc4])
+                .expect("final MPEG frame sync");
+            bytes.truncate(pos);
+            std::fs::write(&path, bytes).unwrap();
+        }
+        rig.scan().await;
+        rig.until(device, "planned replace", |d| {
+            d.plan
+                .as_ref()
+                .is_some_and(|p| p.counts.replace.audio.tracks == 1)
+        })
+        .await;
+
+        let puts_before = driver.put_count();
+        driver.set_fail_read_usage(true);
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::FailedInPart);
+        assert_eq!(driver.put_count(), puts_before, "replace must not execute");
+        let kept = driver
+            .tracks()
+            .into_iter()
+            .find(|(k, _)| *k == orig_key)
+            .expect("original track must stay untouched")
+            .1;
+        assert_eq!(kept.play_count, 4);
+        assert_eq!(kept.rating, 8);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_enabling_read_plays_mid_run_aborts_before_removing_unread_tracks() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+        mtp.plug("ZUNE-RACE-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        rig.set(device, |set| set.read_plays = Some(false)).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        // Remove all rules so the next sync wants to delete every track, and
+        // record plays on the device while read_plays is off.
+        for (key, _) in driver.tracks() {
+            driver.set_usage(key, 3, 8);
+        }
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        rig.until(device, "planned removes", |d| {
+            d.plan.as_ref().is_some_and(|p| p.counts.remove.tracks == 3)
+        })
+        .await;
+
+        // 1. Pause the sync's Read step inside inventory (after it already
+        //    observed read_plays == false). `devices.set(readPlays = true)`
+        //    must be rejected as Busy while a run is active.
+        let (reached_rx, go_tx) = driver.pause_next_inventory();
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let mut set_params = settings(device);
+        set_params.read_plays = Some(true);
+        let busy_err = rig
+            .client
+            .call::<DevicesSet>(&set_params)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(busy_err),
+            (ErrorCode::Conflict, Some("busy".to_owned()))
+        );
+        // Even if `read_plays` flips true directly in the library mid-Read
+        // (simulating preemption across the `devices.set` check), `planned()`
+        // aborts before any track is deleted.
+        {
+            let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            db.execute(
+                "UPDATE sync_target SET read_plays = 1 WHERE public_id = ?1",
+                [device.as_bytes()],
+            )
+            .unwrap();
+        }
+        let _ = go_tx.send(());
+
+        let (job_state, _) = rig.ended(started.job.job_id).await;
+        assert_eq!(job_state, JobState::Failed);
+        assert_eq!(
+            driver.tracks().len(),
+            3,
+            "no track may be deleted before its plays are read"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_enabling_read_plays_after_planned_aborts_before_first_remove() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let pause_remove = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::clone(&pause_remove);
+        let (hook, reached, go) = held_at(move |point| {
+            point == RunPoint::BeforeAction(0) && pause_flag.load(Ordering::SeqCst)
+        });
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            Some(hook),
+        )
+        .await;
+        mtp.plug("ZUNE-RACE-02");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        rig.set(device, |set| set.read_plays = Some(false)).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        for (key, _) in driver.tracks() {
+            driver.set_usage(key, 2, 8);
+        }
+        rig.set(device, |set| set.rules = Some(Vec::new())).await;
+        rig.until(device, "planned removes", |d| {
+            d.plan.as_ref().is_some_and(|p| p.counts.remove.tracks == 3)
+        })
+        .await;
+
+        // Pause right after `planned()` consumed the plan and before the first
+        // Remove executes.
+        pause_remove.store(true, Ordering::SeqCst);
+        let started = rig.sync(device, |_| {}).await.unwrap();
+        set_soon(&reached).await;
+
+        // `devices.set(readPlays = true)` is blocked with Conflict(busy) during Copy too.
+        let mut set_params = settings(device);
+        set_params.read_plays = Some(true);
+        let busy_err = rig
+            .client
+            .call::<DevicesSet>(&set_params)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(busy_err),
+            (ErrorCode::Conflict, Some("busy".to_owned()))
+        );
+
+        // Even if `read_plays` flips true directly in the library right before
+        // the Remove runs, the runner's pre-remove guard aborts before deleting
+        // any unread track, and the post-run read imports all 6 plays.
+        {
+            let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            db.execute(
+                "UPDATE sync_target SET read_plays = 1 WHERE public_id = ?1",
+                [device.as_bytes()],
+            )
+            .unwrap();
+        }
+        go.store(true, Ordering::SeqCst);
+
+        let (job_state, _) = rig.ended(started.job.job_id).await;
+        assert_eq!(job_state, JobState::Failed);
+        assert_eq!(
+            driver.tracks().len(),
+            3,
+            "pre-remove guard must keep every unread track intact"
+        );
+        rig.until(device, "post-run read imports counters", |d| {
+            d.plays.as_ref().is_some_and(|p| p.count == 6)
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_changed_object_bytes_at_same_puoid_skips_counter_import() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+        mtp.plug("ZUNE-MOD-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        let tracks = driver.tracks();
+        let (modified_key, _) = tracks[0];
+        let (clean_key, _) = tracks[1];
+
+        // Unplug, replace bytes of `modified_key` in place (different size, same
+        // PUOID) with inflated usage, while advancing usage on `clean_key`.
+        mtp.unplug();
+        rig.until(device, "unplugged", |d| !d.device.connection.attached)
+            .await;
+        driver.overwrite_bytes(modified_key, vec![0xde; 1234]);
+        driver.set_usage(modified_key, 9, 8);
+        driver.set_usage(clean_key, 2, 0);
+
+        mtp.plug("ZUNE-MOD-01");
+        rig.until(
+            device,
+            "re-read detects conflict and imports only clean plays",
+            |d| {
+                d.plan
+                    .as_ref()
+                    .is_some_and(|p| p.counts.conflict.tracks == 1)
+            },
+        )
+        .await;
+        let detail = rig.get(device).await;
+        assert_eq!(
+            detail.plays.as_ref().map(|p| p.count),
+            Some(2),
+            "only unmodified object's counters may be imported; modified PUOID's 9 plays must be skipped"
+        );
+
+        // Plays read during a sync run's own Read step are recorded on that
+        // `sync_run.plays_read` row atomically with counter ingestion.
+        driver.set_usage(clean_key, 5, 0);
+        let (outcome, _) = rig.synced(device, |_| {}).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+        let run_id = rig.get(device).await.run.unwrap().run_id;
+        let recorded: i64 = {
+            let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+            db.query_row(
+                "SELECT plays_read FROM sync_run WHERE public_id = ?1",
+                [run_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recorded, 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_padded_serial_and_enumeration_error_preserve_state_and_forget() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+
+        // Padded serial must register once and match on subsequent looks (no duplicate targets).
+        mtp.plug("  ZUNE-PAD-01  ");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        mtp.trigger_look();
+        tick().await;
+        assert_eq!(rig.list().await.len(), 1);
+
+        // Transient enumeration failure must keep the Zune attached (never mark away).
+        mtp.set_fail_enumeration(true);
+        tick().await;
+        assert!(rig.get(device).await.device.connection.attached);
+        mtp.set_fail_enumeration(false);
+        tick().await;
+        assert!(rig.get(device).await.device.connection.attached);
+
+        // Forget while still plugged in: a transient enumeration error must NOT
+        // clear forget suppression and resurrect the forgotten Zune as new!
+        rig.client
+            .call::<DevicesForget>(&SyncDeviceCommandParams {
+                idempotency_key: key(),
+                device_id: device,
+            })
+            .await
+            .unwrap();
+        assert!(rig.list().await.is_empty());
+        mtp.set_fail_enumeration(true);
+        tick().await;
+        mtp.set_fail_enumeration(false);
+        tick().await;
+        assert!(
+            rig.list().await.is_empty(),
+            "forgotten Zune still plugged in must stay suppressed across enumeration error"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zune_mtp_heart_change_emits_ratings_library_event() {
+    bounded(async {
+        let mtp = Arc::new(zune_mtp::FakeMtp::default());
+        let driver = zune_mtp::Driver::new();
+        let mut rig = Rig::with(
+            Run {
+                devices: DevicesRun {
+                    mtp: Some(Arc::clone(&mtp) as Arc<dyn MtpHost>),
+                    families: Some(vec![Arc::new(driver.clone())]),
+                    ..DevicesRun::default()
+                },
+                ..Run::default()
+            },
+            None,
+        )
+        .await;
+        mtp.plug("ZUNE-HEART-EV-01");
+        let device = loop {
+            let list = rig.list().await;
+            if let Some(found) = list.first() {
+                break found.device_id;
+            }
+            tick().await;
+        };
+        rig.ready(device).await;
+        rig.want_everything(device).await;
+        let (outcome, _) = rig.synced(device, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, SyncDeviceOutcome::Complete);
+
+        let target_key = driver.tracks()[0].0;
+        let mut events = rig.client.take_events();
+        rig.client
+            .subscribe(&[Topic::Library, Topic::Devices])
+            .await
+            .unwrap();
+        while events.try_recv().is_ok() {}
+
+        // Heart-only change (0 plays, rating 0 -> 8) must emit LibraryChange::Ratings!
+        mtp.unplug();
+        rig.until(device, "unplugged", |d| !d.device.connection.attached)
+            .await;
+        driver.set_usage(target_key, 0, 8);
+        mtp.plug("ZUNE-HEART-EV-01");
+        rig.ready(device).await;
+
+        let mut saw_ratings = false;
+        while !saw_ratings {
+            match events.recv().await.expect("event stream open") {
+                Event::Library(ev) if ev.changed.contains(&LibraryChange::Ratings) => {
+                    saw_ratings = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_ratings);
     })
     .await;
 }

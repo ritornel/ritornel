@@ -30,6 +30,12 @@
 //! instant is `end - min(positionMs, trackDurationMs)`. It counts by
 //! `positionMs` of `trackDurationMs`, unless it may repeat a line held before.
 //!
+//! A play derived from a counter-based player's usage delta has a
+//! `deviceCounter` object (`objectKey`, `readAt`, `playOrdinal`, `playCount`,
+//! `rating`, `notBefore`, `notAfter`, and `file`). Counter plays are undated
+//! (`played_at_utc` is empty in `plays.csv`, with the `[notBefore, notAfter]`
+//! window preserved in `observations.jsonl`) and count by `source_verdict`.
+//!
 //! An observation is named by its endpoint and its source key, never by
 //! the ID of a play, which a rebuild can change. The observations and the ratings are the record; the plays are derived
 //! from it, by the rule the manifest names, and are there to be used at
@@ -72,7 +78,7 @@
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{Value, json};
 
 use crate::{Error, LibraryStore};
@@ -83,8 +89,8 @@ pub const EXPORT_FORMAT: &str = "ritornel-record";
 /// The format's version. A change a reader of one version would misread is
 /// the next. Version 2 added `deliveries.jsonl`, and version 3 streams,
 /// `runs.jsonl` and `run_streams.jsonl`. Version 4 added the lines of
-/// players' logs.
-pub const EXPORT_VERSION: u32 = 4;
+/// players' logs. Version 5 added device counter plays (`deviceCounter`).
+pub const EXPORT_VERSION: u32 = 5;
 
 /// How many of each were written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -359,11 +365,13 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
             "listen" => put(&mut value, "listen", listen(connection, id)?),
             "import" => put(&mut value, "import", import(connection, id)?),
             "correction" => put(&mut value, "correction", correction(connection, id)?),
-            "device_log" => put(
-                &mut value,
-                "deviceLog",
-                device_log(connection, id, &periods)?,
-            ),
+            "device_log" => {
+                if let Some(log) = device_log(connection, id, &periods)? {
+                    put(&mut value, "deviceLog", log);
+                } else if let Some(counter) = device_counter(connection, id)? {
+                    put(&mut value, "deviceCounter", counter);
+                }
+            }
             _ => {}
         }
         line(&mut file, &value)?;
@@ -478,7 +486,7 @@ fn device_log(
     connection: &Connection,
     observation: i64,
     periods: &[ritornel_domain::history::ZonePeriod],
-) -> Result<Value, Error> {
+) -> Result<Option<Value>, Error> {
     let mut statement = connection.prepare_cached(concat!(
         "SELECT d.log_name, d.generation, d.byte_offset, d.device_ended_at, d.position_ms,
                 d.track_length_ms, d.device_path, d.possible_repeat, r.read_at_ms, s.public_id,
@@ -495,63 +503,107 @@ fn device_log(
          LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
          WHERE d.observation_id = ?1"
     ))?;
-    Ok(statement.query_row([observation], |row| {
-        let wall = |seconds: Option<i64>| {
-            let text = seconds
-                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-                .map(|at| at.to_string());
-            // A wall clock's, so no zone.
-            text.map_or(Value::Null, |text| {
-                Value::String(text.trim_end_matches('Z').to_owned())
-            })
-        };
-        let device_ms: Option<i64> = row.get(10)?;
-        let host_ms: Option<i64> = row.get(11)?;
-        let host_zone: Option<String> = row.get(12)?;
-        let listener: i64 = row.get(13)?;
-        let log_clock_text: String = row.get(14)?;
-        let log_clock = ritornel_domain::history::LogClock::parse(&log_clock_text)
-            .unwrap_or(ritornel_domain::history::LogClock::Local);
-        let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
-            ritornel_domain::history::clock_agrees(
-                listener,
-                log_clock,
-                device_ms,
-                host_ms,
-                host_zone.as_deref(),
-                periods,
-            )
-        });
-        let file: Option<String> = row.get(15)?;
-        Ok(json!({
-            "log": row.get::<_, String>(0)?,
-            "generation": row.get::<_, i64>(1)?,
-            "offset": row.get::<_, i64>(2)?,
-            "endedAtWall": wall(row.get(3)?),
-            "logClock": log_clock.as_str(),
-            "positionMs": row.get::<_, Option<i64>>(4)?,
-            "trackDurationMs": row.get::<_, Option<i64>>(5)?,
-            "path": row.get::<_, String>(6)?,
-            "possibleRepeat": row.get::<_, bool>(7)?,
-            "readAt": utc(row.get(8)?),
-            "readBy": key(row.get(9)?),
-            "clock": {
-                "deviceMs": device_ms,
-                "hostMs": host_ms,
-                "hostZone": host_zone,
-                "agreed": agreed,
-            },
-            "file": match file {
-                None => Value::Null,
-                Some(path) => json!({
-                    "path": path,
-                    "writtenAt": utc(row.get(16)?),
-                    "endedAt": utc(row.get(17)?),
-                    "appearance": key(row.get(18)?),
-                }),
-            },
-        }))
-    })?)
+    Ok(statement
+        .query_row([observation], |row| {
+            let wall = |seconds: Option<i64>| {
+                let text = seconds
+                    .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+                    .map(|at| at.to_string());
+                // A wall clock's, so no zone.
+                text.map_or(Value::Null, |text| {
+                    Value::String(text.trim_end_matches('Z').to_owned())
+                })
+            };
+            let device_ms: Option<i64> = row.get(10)?;
+            let host_ms: Option<i64> = row.get(11)?;
+            let host_zone: Option<String> = row.get(12)?;
+            let listener: i64 = row.get(13)?;
+            let log_clock_text: String = row.get(14)?;
+            let log_clock = ritornel_domain::history::LogClock::parse(&log_clock_text)
+                .unwrap_or(ritornel_domain::history::LogClock::Local);
+            let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
+                ritornel_domain::history::clock_agrees(
+                    listener,
+                    log_clock,
+                    device_ms,
+                    host_ms,
+                    host_zone.as_deref(),
+                    periods,
+                )
+            });
+            let file: Option<String> = row.get(15)?;
+            Ok(json!({
+                "log": row.get::<_, String>(0)?,
+                "generation": row.get::<_, i64>(1)?,
+                "offset": row.get::<_, i64>(2)?,
+                "endedAtWall": wall(row.get(3)?),
+                "logClock": log_clock.as_str(),
+                "positionMs": row.get::<_, Option<i64>>(4)?,
+                "trackDurationMs": row.get::<_, Option<i64>>(5)?,
+                "path": row.get::<_, String>(6)?,
+                "possibleRepeat": row.get::<_, bool>(7)?,
+                "readAt": utc(row.get(8)?),
+                "readBy": key(row.get(9)?),
+                "clock": {
+                    "deviceMs": device_ms,
+                    "hostMs": host_ms,
+                    "hostZone": host_zone,
+                    "agreed": agreed,
+                },
+                "file": match file {
+                    None => Value::Null,
+                    Some(path) => json!({
+                        "path": path,
+                        "writtenAt": utc(row.get(16)?),
+                        "endedAt": utc(row.get(17)?),
+                        "appearance": key(row.get(18)?),
+                    }),
+                },
+            }))
+        })
+        .optional()?)
+}
+
+/// One play counted by a counter-based player: the counter snapshot, the read
+/// that brought it in, its `[notBefore, notAfter]` window, and the managed
+/// object it came from.
+fn device_counter(connection: &Connection, observation: i64) -> Result<Option<Value>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT c.object_key, c.play_ordinal, s.play_count, s.rating,
+                c.not_before_ms, c.not_after_ms, r.read_at_ms, srv.public_id,
+                held.object_key, held.written_at_ms, held.ended_at_ms, ta.public_id
+         FROM observation_device_counter c
+         JOIN device_counter_read r ON r.id = c.read_id
+         JOIN device_counter_snapshot s ON s.id = c.snapshot_id
+         JOIN server srv ON srv.id = r.host_server_id
+         LEFT JOIN sync_object held ON held.id = c.sync_object_id
+         LEFT JOIN track_appearance ta ON ta.id = held.appearance_id
+         WHERE c.observation_id = ?1",
+    )?;
+    Ok(statement
+        .query_row([observation], |row| {
+            let file: Option<String> = row.get(8)?;
+            Ok(json!({
+                "objectKey": row.get::<_, String>(0)?,
+                "playOrdinal": row.get::<_, i64>(1)?,
+                "playCount": row.get::<_, i64>(2)?,
+                "rating": row.get::<_, i64>(3)?,
+                "notBefore": utc(row.get(4)?),
+                "notAfter": utc(row.get(5)?),
+                "readAt": utc(row.get(6)?),
+                "readBy": key(row.get(7)?),
+                "file": match file {
+                    None => Value::Null,
+                    Some(object_key) => json!({
+                        "key": object_key,
+                        "writtenAt": utc(row.get(9)?),
+                        "endedAt": utc(row.get(10)?),
+                        "appearance": key(row.get(11)?),
+                    }),
+                },
+            }))
+        })
+        .optional()?)
 }
 
 fn correction(connection: &Connection, observation: i64) -> Result<Value, Error> {
@@ -864,8 +916,9 @@ fn plays(connection: &Connection, path: &Path) -> Result<u64, Error> {
          -- or for one not bound, the appearance its listen queued or its
          -- player's file was of, before the recording's own title and credit.
          LEFT JOIN observation_listen heard ON heard.observation_id = o.id
-         LEFT JOIN observation_device_log line ON line.observation_id = o.id
-         LEFT JOIN sync_object held ON held.id = line.sync_object_id
+         LEFT JOIN observation_device_log logged ON logged.observation_id = o.id
+         LEFT JOIN observation_device_counter counted ON counted.observation_id = o.id
+         LEFT JOIN sync_object held ON held.id = coalesce(logged.sync_object_id, counted.sync_object_id)
          LEFT JOIN track_appearance queued
            ON p.recording_id IS NULL
           AND queued.id = coalesce(heard.queued_appearance_id, held.appearance_id)

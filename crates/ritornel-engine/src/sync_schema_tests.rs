@@ -276,7 +276,7 @@ fn open_vocabulary(db: &Connection, sql: &str, known: &[&str]) {
     }
 }
 
-const ACTION_KINDS: [&str; 5] = ["add", "replace", "remove", "conflict", "blocked"];
+const ACTION_KINDS: [&str; 6] = ["add", "replace", "retag", "remove", "conflict", "blocked"];
 
 #[test]
 fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
@@ -309,9 +309,16 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
         &db,
         "INSERT INTO sync_target_identity
            (target_id, transport, volume_serial, volume_bytes, relative_path, root_pid,
-            first_seen_at_ms, last_seen_at_ms, rev)
-         SELECT 1, transport, 'serial', 5, iif(transport = 'folder', 'Music', NULL),
-                iif(transport = 'folder', randomblob(16), NULL), 1, 1, 8
+            mtp_serial, usb_vid, usb_pid, first_seen_at_ms, last_seen_at_ms, rev)
+         SELECT 1, transport,
+                iif(transport = 'mtp', NULL, 'serial'),
+                iif(transport = 'mtp', NULL, 5),
+                iif(transport = 'folder', 'Music', NULL),
+                iif(transport = 'folder', randomblob(16), NULL),
+                iif(transport = 'mtp', 'zune-serial-1', NULL),
+                iif(transport = 'mtp', 1118, NULL),
+                iif(transport = 'mtp', 1808, NULL),
+                1, 1, 8
          FROM (SELECT ? AS transport)",
         &["folder", "mass_storage", "mtp"],
     );
@@ -520,4 +527,181 @@ fn server_sync_tables_enforce_choice_eject_and_cache_invariants() {
          INSERT INTO sync_eject_open (command_id, target_pid) VALUES (randomblob(16), zeroblob(16));",
     )
     .unwrap();
+}
+
+#[test]
+fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_counter_rules() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::testing::library_at_schema_twelve(&mut db);
+    let applied = crate::migrate::run(
+        &mut db,
+        crate::migrate::LIBRARY,
+        &FixedClock::at(1_794_790_000_000),
+    )
+    .unwrap();
+    assert_eq!(applied.applied, crate::migrate::LIBRARY.len() - 12);
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+
+    // Existing v12 sync_unmanaged row was preserved with object_key = display_path = path.
+    let (key, display, size): (String, String, i64) = db
+        .query_row(
+            "SELECT object_key, display_path, size_bytes FROM sync_unmanaged WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(key, "Podcasts/episode-01.mp3");
+    assert_eq!(display, "Podcasts/episode-01.mp3");
+    assert_eq!(size, 4096);
+
+    // Existing v12 durable rows survived intact.
+    let target_name: String = db
+        .query_row("SELECT name FROM sync_target WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(target_name, "Sandisk Clip");
+    let log_count: i64 = db
+        .query_row("SELECT count(*) FROM observation_device_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(log_count, 1);
+
+    // MTP identity constraints: requires mtp_serial + valid usb_vid/usb_pid and no volume columns.
+    refused(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, mtp_serial, usb_vid, usb_pid, first_seen_at_ms, last_seen_at_ms, rev)
+         VALUES (1, 'mtp', NULL, 1118, 1808, 1, 1, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, mtp_serial, usb_vid, usb_pid, first_seen_at_ms, last_seen_at_ms, rev)
+         VALUES (1, 'mtp', 'ser-1', NULL, NULL, 1, 1, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, volume_serial, volume_bytes, mtp_serial, usb_vid, usb_pid,
+            first_seen_at_ms, last_seen_at_ms, rev)
+         VALUES (1, 'mtp', 'vol', 10, 'ser-1', 1118, 1808, 1, 1, 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, mtp_serial, usb_vid, usb_pid, first_seen_at_ms, last_seen_at_ms, rev)
+         VALUES (1, 'mtp', 'ser-1', 70000, 1808, 1, 1, 9)",
+    );
+    // Non-MTP rows must reject any MTP columns, including an empty string.
+    refused(
+        &db,
+        "INSERT INTO sync_target_identity
+           (target_id, transport, volume_serial, volume_bytes, mtp_serial,
+            first_seen_at_ms, last_seen_at_ms, rev)
+         VALUES (1, 'mass_storage', 'vol-2', 10, '', 1, 1, 9)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_target_identity
+           (target_id, transport, mtp_serial, usb_vid, usb_pid, first_seen_at_ms, last_seen_at_ms, rev)
+         VALUES (1, 'mtp', 'ser-1', 1118, 1808, 1, 1, 9);",
+    )
+    .unwrap();
+
+    // Retag + carry constraints on sync_action (`add` and `replace` may carry; `remove`/`retag` may not).
+    refused(
+        &db,
+        "INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, bytes, state, detail_json, rev)
+         VALUES (randomblob(16), 1, 1, 10, 'retag', 'tags', 0, 'issued', '{}', 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, bytes, carry_play_count,
+            carry_rating, state, detail_json, rev)
+         VALUES (randomblob(16), 1, 1, 11, 'remove', 'not_wanted', 9, 2, 8, 'planned', '{}', 9)",
+    );
+    refused(
+        &db,
+        "INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, bytes, carry_play_count,
+            carry_rating, state, detail_json, rev)
+         VALUES (randomblob(16), 1, 1, 12, 'replace', 'audio', 9, 2, NULL, 'planned', '{}', 9)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, bytes, carry_play_count,
+            carry_rating, state, detail_json, rev)
+         VALUES (randomblob(16), 1, 1, 11, 'add', 'source', 9, 2, 8, 'planned', '{}', 9);
+         INSERT INTO sync_action
+           (public_id, run_id, target_id, ordinal, kind, reason, appearance_id, source_item_id,
+            source_revision_id, object_id, object_key, projection_key, expect_old_bytes,
+            expect_old_sampled, bytes, state, issued_at_ms, detail_json, rev)
+         VALUES (randomblob(16), 1, 1, 13, 'retag', 'tags', 1, 1, 1, 1, '0000000000000001',
+                 zeroblob(32), 1000, zeroblob(32), 0, 'issued', 5, '{}', 9);",
+    )
+    .unwrap();
+
+    // Counter tables: endpoint kind checks, sync_object matching, and immutability.
+    refused(
+        &db,
+        "INSERT INTO device_counter_read (endpoint_id, read_at_ms, host_server_id, rev)
+         VALUES (1, 100, 1, 9)",
+    );
+    db.execute_batch(
+        "INSERT INTO sync_object
+           (id, target_id, epoch_id, appearance_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
+         VALUES (2, 1, 1, 1, 1, 1, '0000000000000002', zeroblob(32), 1000, zeroblob(32),
+                 zeroblob(32), 2, 9);
+         INSERT INTO device_counter_read (id, endpoint_id, read_at_ms, host_server_id, rev)
+         VALUES (1, 90, 100, 1, 9);
+         INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, sync_object_id, object_key, kind, at_ms, play_count, rating, rev)
+         VALUES (1, 90, 1, 2, '0000000000000002', 'read', 100, 2, 8, 9);
+         INSERT INTO history_observation
+           (id, endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+            received_at_utc_ms, zone_basis, payload_json, rev)
+         VALUES (950, 90, X'd1d1', 'device_log', 1, 1, 100, 100, 'none', '{}', 9);
+         INSERT INTO history_observation
+           (id, endpoint_id, source_key, kind, source_item_id, listener_id, captured_at_utc_ms,
+            received_at_utc_ms, zone_basis, payload_json, rev)
+         VALUES (951, 90, X'd1d2', 'device_log', 1, 1, 100, 100, 'none', '{}', 9);",
+    )
+    .unwrap();
+    // Contradictory object_key for sync_object_id on snapshot must be rejected.
+    refused(
+        &db,
+        "INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, sync_object_id, object_key, kind, at_ms, play_count, rating, rev)
+         VALUES (2, 90, 1, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
+    );
+    // Contradictory sync_object_id vs snapshot must be rejected.
+    refused(
+        &db,
+        "INSERT INTO observation_device_counter
+           (observation_id, read_id, snapshot_id, sync_object_id, object_key, play_ordinal,
+            not_before_ms, not_after_ms, rev)
+         VALUES (951, 1, 1, 1, '0000000000000002', 0, 50, 100, 9)",
+    );
+    db.execute_batch(
+        "INSERT INTO observation_device_counter
+           (observation_id, read_id, snapshot_id, sync_object_id, object_key, play_ordinal,
+            not_before_ms, not_after_ms, rev)
+         VALUES (950, 1, 1, 2, '0000000000000002', 0, 50, 100, 9);",
+    )
+    .unwrap();
+    for sql in [
+        "UPDATE device_counter_read SET read_at_ms = 200",
+        "DELETE FROM device_counter_read",
+        "UPDATE device_counter_snapshot SET play_count = 3",
+        "DELETE FROM device_counter_snapshot",
+        "UPDATE observation_device_counter SET play_ordinal = 1",
+        "DELETE FROM observation_device_counter",
+        "UPDATE history_endpoint SET kind = 'player' WHERE id = 90",
+    ] {
+        refused(&db, sql);
+    }
 }

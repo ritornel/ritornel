@@ -30,7 +30,10 @@ use ritornel_contract::{
     SyncDeviceTrackRow, SyncDeviceUnmanaged, SyncDeviceUnmanagedFile, SyncDeviceUpdated,
     SyncDeviceWhenFull, SyncDevicesEvent, SyncDevicesList,
 };
-use ritornel_device::{Authority, Close, InventoryScope, Marker, ObjectPath, Token, Volume};
+use ritornel_device::{
+    Authority, Close, Description, InventoryScope, Marker, MetadataMode, ObjectKeyKind, ObjectPath,
+    Token, Volume,
+};
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
     StoredPlan, SyncMusicItem, SyncRun, SyncTarget, TargetChanges, TargetIdentity, check_adopt,
@@ -618,10 +621,7 @@ struct Now {
 impl Now {
     fn of(device: &Device) -> Self {
         let state = device.state();
-        let speed = state
-            .here
-            .as_ref()
-            .and_then(|here| here.volume.usb.as_ref()?.speed.as_deref());
+        let speed = state.here.as_ref().and_then(Here::usb_speed);
         let attached = state.here.is_some();
         let read = state.read.as_deref().filter(|_| attached);
         Self {
@@ -716,6 +716,7 @@ impl Shown<'_> {
         let probe = target.probe.as_ref().filter(|_| attached);
         let family = match target.family.as_str() {
             "rockbox" => SyncDeviceFamily::Rockbox,
+            "zune" => SyncDeviceFamily::Zune,
             "folder" => SyncDeviceFamily::Folder,
             other => {
                 return Err(RpcError::new(
@@ -748,6 +749,7 @@ impl Shown<'_> {
                     .and_then(|mode| match mode {
                         "rockbox_usb" => Some(SyncDeviceMode::RockboxUsb),
                         "disk_mode" => Some(SyncDeviceMode::DiskMode),
+                        "mtpz" => Some(SyncDeviceMode::Mtpz),
                         _ => None,
                     }),
                 speed: now.speed,
@@ -816,10 +818,14 @@ impl Shown<'_> {
         if now.problem == Some(SyncDeviceProblemReason::RootUnbound) {
             asks.push(item(Code::RootUnbound, NeedsYou, None));
         }
+        if now.problem == Some(SyncDeviceProblemReason::UnsupportedDriver) {
+            asks.push(item(Code::UnsupportedDriver, NeedsYou, None));
+        }
         if let Some((_, summary)) = plan {
             asks.extend(summary.attention.iter().cloned());
-            let work =
-                summary.plan.figures.to_copy_bytes > 0 || summary.plan.counts.remove.tracks > 0;
+            let work = summary.plan.figures.to_copy_bytes > 0
+                || summary.plan.counts.remove.tracks > 0
+                || summary.plan.counts.retag.tracks > 0;
             if now.attached
                 && now.run.is_none()
                 && target.setup == SyncDeviceSetup::Ready
@@ -873,6 +879,9 @@ impl Shown<'_> {
             return self.folder_of(target);
         }
         let found = target.identities.iter().find_map(|identity| {
+            if identity.mtp.is_some() {
+                return None;
+            }
             let volume = volumes
                 .iter()
                 .find(|volume| volume.identity == identity.volume)?;
@@ -885,7 +894,7 @@ impl Shown<'_> {
         Ok(found.or_else(|| {
             let device = self.core.synced().get(target.id)?;
             let state = device.state();
-            Some(state.here.as_ref()?.volume.root.clone())
+            Some(state.here.as_ref()?.volume()?.root.clone())
         }))
     }
 
@@ -1052,8 +1061,11 @@ impl Shown<'_> {
             },
             capabilities: SyncDeviceCapabilities {
                 plays: description.reads_plays(),
+                scrobble: description.has_play_log(),
+                id3v1: description.metadata_mode == MetadataMode::Embedded,
+                embedded_cover: description.metadata_mode == MetadataMode::Embedded,
                 removable: target.removable,
-                eject: target.removable,
+                eject: is_ejectable(target, &description),
                 cover_sizes: description.cover_px,
             },
             probe,
@@ -1076,6 +1088,14 @@ impl Shown<'_> {
             plays,
         })
     }
+}
+
+/// Whether `target` uses a removable mounted volume that the host can eject.
+/// USB MTP players (persistent keys / MTP identities) are unplugged directly.
+fn is_ejectable(target: &SyncTarget, description: &Description) -> bool {
+    target.removable
+        && description.key_kind == ObjectKeyKind::Path
+        && target.identities.iter().all(|id| id.mtp.is_none())
 }
 
 fn rule(
@@ -1451,6 +1471,7 @@ impl Core {
                 kind,
                 SyncDeviceActionKind::Add
                     | SyncDeviceActionKind::Replace
+                    | SyncDeviceActionKind::Retag
                     | SyncDeviceActionKind::Remove
             )
         };
@@ -1589,7 +1610,9 @@ impl Core {
                 "nothing is to be changed",
             ));
         }
-        if changes.setup.is_some() && device.state().run.is_some() {
+        if (changes.setup.is_some() || changes.read_plays == Some(true))
+            && device.state().run.is_some()
+        {
             return Err(busy());
         }
         let written = at
@@ -1683,7 +1706,26 @@ impl Core {
             changes.format = Some(defaults.format);
             changes.cover_px = Some(Some(defaults.cover_px));
         }
-        let description = description(self, &described);
+        let known = crate::devices::known_description(self, &described);
+        let family_edit = params.format.is_some()
+            || params.id3v1.is_some()
+            || params.cover_px.is_some()
+            || params.read_plays.is_some()
+            || params.scrobble_plays.is_some()
+            || params.log_clock.is_some();
+        if family_edit && known.is_none() {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "this server does not know this device family's capabilities",
+            ));
+        }
+        let description = known.unwrap_or_else(|| description(self, &described));
+        if params.id3v1 == Some(true) && description.metadata_mode == MetadataMode::OutOfBand {
+            return Err(invalid(
+                "id3v1",
+                "the device stores track metadata outside the audio file",
+            ));
+        }
         if let Some(format) = params.format {
             changes.format = Some(format);
         }
@@ -1951,12 +1993,14 @@ impl Core {
         match on {
             Some((_, volume, relative)) => TargetIdentity {
                 volume,
+                mtp: None,
                 host: None,
                 root: Some(root),
                 relative_path: Some(relative),
             },
             None => TargetIdentity {
                 volume: ritornel_device::VolumeIdentity::default(),
+                mtp: None,
                 host: Some(self.server_id()),
                 root: Some(root),
                 relative_path: None,
@@ -2166,6 +2210,14 @@ impl Core {
             )
             .with_detail("reason", "not_removable"));
         }
+        let description = description(self, &target);
+        if !is_ejectable(&target, &description) {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "the device does not use a mounted volume and cannot be ejected",
+            )
+            .with_detail("reason", "not_ejectable"));
+        }
         let boot = self.synced().boot().ok_or_else(not_attached)?;
         let Some(claimed) = self.claim_device(&device, SyncDeviceActivity::Ejecting) else {
             // A cut-short eject from an older boot or an earlier arrival in
@@ -2286,7 +2338,10 @@ impl Core {
     }
 
     fn eject_claimed(device: &Device, here: &Here) -> Result<(), RpcError> {
-        let session = here.driver.open(&here.volume).map_err(refused)?;
+        let session = here
+            .driver
+            .open_attachment(&here.attachment)
+            .map_err(refused)?;
         device.state().read = None;
         session.close(Close::Eject).map_err(refused)
     }
@@ -2375,7 +2430,7 @@ impl Core {
         let Some((epoch, root)) = target.epoch else {
             return Ok(());
         };
-        let mut session = here.driver.open(&here.volume)?;
+        let mut session = here.driver.open_attachment(&here.attachment)?;
         let inventory = self
             .new_token()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -2433,6 +2488,7 @@ fn register_folder(
                     format: defaults.format,
                     purpose,
                     cover_px: Some(defaults.cover_px),
+                    layout: "artist_album".to_owned(),
                     music_root: crate::devices::MUSIC_ROOT.to_owned(),
                     identity,
                 },

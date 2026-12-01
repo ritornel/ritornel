@@ -34,14 +34,18 @@ use ritornel_contract::{
     SyncDeviceStepState, SyncDeviceTrackRow, SyncDevicesEvent,
 };
 use ritornel_device::mounted::Eject;
-use ritornel_device::{DeviceDriver, DeviceSession, Token, Volume, VolumeIdentity};
+use ritornel_device::{
+    Attachment, DeviceDriver, DeviceSession, MtpEndpoint, Token, Volume, VolumeIdentity,
+};
 use ritornel_engine::sync::SyncTarget;
 use ritornel_engine::{Error, SendingTo, ServerStore};
 use tracing::{error, warn};
 
 use crate::dispatch::Core;
 
-pub(crate) use plan::{MUSIC_ROOT, NoPlan, Summary, description, format_offers, replan};
+pub(crate) use plan::{
+    MUSIC_ROOT, NoPlan, Summary, description, format_offers, known_description, replan,
+};
 pub(crate) use read::{Logs, ReadNow};
 pub(crate) use run::{JOB, RunParams, cancelled_unclaimed, run_of, start_job, start_run, stopping};
 
@@ -99,6 +103,52 @@ impl VolumeHost for SystemVolumes {
     }
 }
 
+/// USB MTP/PTP devices attached to the machine a server runs on.
+pub trait MtpHost: fmt::Debug + Send + Sync {
+    /// Enumerates attached USB MTP endpoints matching any of `usb_ids`.
+    /// Returns `Err` when USB enumeration itself failed so callers keep last
+    /// known MTP attachment state instead of treating the error as detachment.
+    fn endpoints(&self, usb_ids: &[(u16, u16)]) -> Result<Vec<MtpEndpoint>, String>;
+
+    /// Calls `wake` whenever a USB MTP device may have come or gone, until the
+    /// returned guard is dropped. `None` where hotplug watching is unavailable:
+    /// `tend` still polls periodically.
+    fn watch(
+        &self,
+        usb_ids: &[(u16, u16)],
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        let _ = (usb_ids, wake);
+        None
+    }
+}
+
+/// This machine's own USB MTP devices.
+#[cfg(feature = "mtp")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemMtp;
+
+#[cfg(feature = "mtp")]
+impl MtpHost for SystemMtp {
+    fn endpoints(&self, usb_ids: &[(u16, u16)]) -> Result<Vec<MtpEndpoint>, String> {
+        if usb_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        ritornel_device_zune::list_mtp_endpoints(usb_ids).map_err(|error| error.to_string())
+    }
+
+    fn watch(
+        &self,
+        usb_ids: &[(u16, u16)],
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        if usb_ids.is_empty() {
+            return None;
+        }
+        ritornel_device_zune::watch_mtp_endpoints(usb_ids, wake)
+    }
+}
+
 /// Where in a run a test is told it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunPoint {
@@ -135,6 +185,9 @@ pub struct DevicesRun {
     /// The machine's volumes. With none, as in most tests, only folders that
     /// are always there are reached.
     pub host: Option<Arc<dyn VolumeHost>>,
+    /// The machine's USB MTP devices. With none, as in most tests, only
+    /// mounted volumes and folders are reached.
+    pub mtp: Option<Arc<dyn MtpHost>>,
     /// The families of players. With none, those this build has.
     pub families: Option<Vec<Arc<dyn DeviceDriver>>>,
     /// How long the library must have been still before what a sync would do
@@ -148,6 +201,7 @@ impl fmt::Debug for DevicesRun {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DevicesRun")
             .field("host", &self.host)
+            .field("mtp", &self.mtp)
             .field("quiet", &self.quiet)
             .finish_non_exhaustive()
     }
@@ -184,8 +238,23 @@ fn volumes_of(target: &SyncTarget) -> impl Iterator<Item = &VolumeIdentity> {
     target
         .identities
         .iter()
-        .filter(|_| target.kind == SyncDeviceKind::Player)
+        .filter(|identity| target.kind == SyncDeviceKind::Player && identity.mtp.is_none())
         .map(|identity| &identity.volume)
+}
+
+/// The USB MTP serials a player is known by.
+fn mtp_serials_of(target: &SyncTarget) -> impl Iterator<Item = &str> {
+    target
+        .identities
+        .iter()
+        .filter(|_| target.kind == SyncDeviceKind::Player)
+        .filter_map(|identity| {
+            identity
+                .mtp
+                .as_ref()
+                .map(|mtp| mtp.serial.trim())
+                .filter(|serial| !serial.is_empty())
+        })
 }
 
 /// Whether a device, at its own root, is on a volume.
@@ -198,8 +267,48 @@ fn is_on(device: &Volume, volume: &Volume) -> bool {
 /// Where a device is attached.
 #[derive(Clone)]
 pub(crate) struct Here {
-    pub(crate) volume: Volume,
+    pub(crate) attachment: Attachment,
     pub(crate) driver: Arc<dyn DeviceDriver>,
+}
+
+impl Here {
+    pub(crate) fn volume(&self) -> Option<&Volume> {
+        match &self.attachment {
+            Attachment::Mounted(volume) => Some(volume),
+            Attachment::Mtp(_) => None,
+        }
+    }
+
+    pub(crate) fn is_removable_volume(&self) -> bool {
+        self.volume().is_some_and(|volume| volume.removable)
+    }
+
+    pub(crate) fn filesystem(&self) -> Option<&str> {
+        self.volume()
+            .and_then(|volume| volume.filesystem.as_deref())
+    }
+
+    pub(crate) fn usb_speed(&self) -> Option<&str> {
+        match &self.attachment {
+            Attachment::Mounted(volume) => volume.usb.as_ref()?.speed.as_deref(),
+            Attachment::Mtp(endpoint) => endpoint.speed.as_deref(),
+        }
+    }
+
+    pub(crate) fn same_attachment(&self, other: &Self) -> bool {
+        match (&self.attachment, &other.attachment) {
+            (Attachment::Mounted(a), Attachment::Mounted(b)) => {
+                a.root == b.root && a.identity == b.identity
+            }
+            (Attachment::Mtp(a), Attachment::Mtp(b)) => {
+                a.vendor_id == b.vendor_id
+                    && a.product_id == b.product_id
+                    && a.serial == b.serial
+                    && a.location_id == b.location_id
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A session on a device, for as long as it is read or synced.
@@ -497,10 +606,11 @@ struct Ejecting {
 /// What was forgotten while attached.
 #[derive(Debug, Default)]
 struct Forgotten {
-    /// How many forgets have been recorded: a look whose volumes were listed
-    /// before one of them does not clear what was added after.
+    /// How many forgets have been recorded: a look whose volumes or endpoints
+    /// were listed before one of them does not clear what was added after.
     count: u64,
     volumes: Vec<(u64, VolumeIdentity)>,
+    mtp_serials: Vec<(u64, String)>,
 }
 
 /// The devices of a server.
@@ -521,6 +631,9 @@ pub(crate) struct Devices {
     gone: Mutex<BTreeSet<Id>>,
     /// The disks that are being ejected: nothing on one is found or claimed.
     ejecting: Mutex<Ejecting>,
+    /// True while USB MTP enumeration is failing, so repeated polls log once
+    /// per outage rather than warning on every tick.
+    mtp_enum_failed: AtomicBool,
     first_revision: OnceLock<u64>,
 }
 
@@ -587,12 +700,20 @@ impl Devices {
         forgotten
             .volumes
             .extend(volumes_of(target).cloned().map(|volume| (mark, volume)));
+        forgotten.mtp_serials.extend(
+            mtp_serials_of(target)
+                .map(str::to_owned)
+                .map(|serial| (mark, serial)),
+        );
         mark
     }
 
     /// Takes back what [`Self::forgetting`] said.
     pub(crate) fn not_forgotten(&self, target: &SyncTarget, mark: u64) {
-        lock(&self.forgotten).volumes.retain(|(at, _)| *at != mark);
+        let mut forgotten = lock(&self.forgotten);
+        forgotten.volumes.retain(|(at, _)| *at != mark);
+        forgotten.mtp_serials.retain(|(at, _)| *at != mark);
+        drop(forgotten);
         lock(&self.gone).remove(&target.id);
     }
 
@@ -606,7 +727,11 @@ impl Devices {
     /// the disk it is on is being ejected.
     pub(crate) fn claim(&self, device: &Device, activity: SyncDeviceActivity) -> bool {
         let ejecting = lock(&self.ejecting);
-        let here = device.state().here.as_ref().map(|here| here.volume.clone());
+        let here = device
+            .state()
+            .here
+            .as_ref()
+            .and_then(|here| here.volume().cloned());
         !here.is_some_and(|volume| self.is_leaving(&ejecting.disks, &volume))
             && device.claim(activity)
     }
@@ -657,10 +782,53 @@ impl Devices {
     fn families(&self) -> Vec<Arc<dyn DeviceDriver>> {
         match self.run().and_then(|run| run.families.clone()) {
             Some(families) => families,
-            None => vec![Arc::new(ritornel_device_rockbox::RockboxDriver::new(
-                self.eject(),
-            ))],
+            None => {
+                #[cfg(feature = "mtp")]
+                let families: Vec<Arc<dyn DeviceDriver>> = vec![
+                    Arc::new(ritornel_device_rockbox::RockboxDriver::new(self.eject())),
+                    Arc::new(ritornel_device_zune::ZuneDriver),
+                ];
+                #[cfg(not(feature = "mtp"))]
+                let families: Vec<Arc<dyn DeviceDriver>> = vec![Arc::new(
+                    ritornel_device_rockbox::RockboxDriver::new(self.eject()),
+                )];
+                families
+            }
         }
+    }
+
+    /// USB `(vendor_id, product_id)` pairs claimed by registered MTP families.
+    pub(crate) fn mtp_usb_ids(&self) -> Vec<(u16, u16)> {
+        let mut ids: Vec<(u16, u16)> = self
+            .families()
+            .into_iter()
+            .flat_map(|family| family.mtp_usb_ids().iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The USB MTP endpoints attached now for `usb_ids`, with serials trimmed
+    /// once at discovery so registration, matching, and forget suppression
+    /// compare the exact same canonical string.
+    pub(crate) fn mtp_endpoints(&self, usb_ids: &[(u16, u16)]) -> Result<Vec<MtpEndpoint>, String> {
+        if usb_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(mtp) = self.run().and_then(|run| run.mtp.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let mut endpoints = mtp.endpoints(usb_ids)?;
+        for endpoint in &mut endpoints {
+            endpoint.serial = endpoint
+                .serial
+                .as_deref()
+                .map(str::trim)
+                .filter(|serial| !serial.is_empty())
+                .map(str::to_owned);
+        }
+        Ok(endpoints)
     }
 
     fn eject(&self) -> Option<Arc<dyn Eject>> {
@@ -825,6 +993,14 @@ fn tend(core: &Arc<Core>) {
             let lines = Arc::clone(&lines);
             host.watch(Box::new(move || lines.look()))
         });
+    let mtp_ids = devices.mtp_usb_ids();
+    let _watching_mtp = devices
+        .run()
+        .and_then(|run| run.mtp.clone())
+        .and_then(|mtp| {
+            let lines = Arc::clone(&lines);
+            mtp.watch(&mtp_ids, Box::new(move || lines.look()))
+        });
     lines.look();
     let mut look_at = Instant::now();
     while let Some((look, settled)) = lines.wait(quiet, look_at) {
@@ -922,8 +1098,11 @@ impl Core {
         let host = host.ok_or_else(|| {
             DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported))
         })?;
+        let volume = here.volume().ok_or_else(|| {
+            DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })?;
         let name = host
-            .disk(&whole(host.as_ref(), &here.volume))
+            .disk(&whole(host.as_ref(), volume))
             .map_err(DiskHeld::Unknown)?;
         // Nothing on it is found or claimed from here on, and what was before
         // is seen below. The system is asked with no lock held.
@@ -933,7 +1112,11 @@ impl Core {
         disk.name = Some(name.clone());
         let volumes = host.volumes();
         for other in devices.all() {
-            let there = other.state().here.as_ref().map(|here| here.volume.clone());
+            let there = other
+                .state()
+                .here
+                .as_ref()
+                .and_then(|here| here.volume().cloned());
             let Some(there) = there.filter(|there| {
                 there.removable && !disk.devices.iter().any(|held| held.id == other.id)
             }) else {

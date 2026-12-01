@@ -6,18 +6,20 @@ use std::sync::Arc;
 
 use ritornel_contract::{
     SyncDeviceActivity, SyncDeviceAttentionCode, SyncDeviceChange, SyncDeviceLogClock,
-    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceSetup,
+    SyncDeviceLogging, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceProblemReason,
+    SyncDeviceSetup,
 };
 use ritornel_device::{
-    DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object, ObjectKey,
-    ObjectPath, Probe, Signature, Storage, Token,
+    CarryUsage, DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object,
+    ObjectKey, ObjectPath, PlaySource, Probe, Signature, Storage, Token,
 };
 use ritornel_engine::sync::{
     Doubt, DoubtFound, DoubtTarget, MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget,
     reads_needed,
 };
 use ritornel_engine::{
-    DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore, SystemTimekeeper, Timekeeper,
+    CounterEntry, DeviceCounterRead, DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore,
+    SystemTimekeeper, Timekeeper,
 };
 use tracing::{info, warn};
 
@@ -64,8 +66,13 @@ pub(crate) struct ReadNow {
     /// Its logs, of a device that is not set up: none of it is kept until a
     /// person says that it is.
     pub(crate) logs: Arc<Vec<NamedLog>>,
-    /// Whether that is all of them.
+    /// Whether that is all of them (for log-based players) or whether counter
+    /// ingestion completed (for counter-based players).
     pub(crate) logs_read: Logs,
+    /// Live usage counters observed during this session's read on a
+    /// counter-based player, reused by `Copying` for replace carry without a
+    /// second USB read.
+    pub(crate) live_usage: Option<HashMap<ObjectKey, CarryUsage>>,
 }
 
 /// Why a device is read.
@@ -166,6 +173,7 @@ pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planne
             {
                 let mut state = device.state();
                 state.read = Some(Arc::new(read));
+                state.problem = None;
                 state.trouble = None;
             }
             core.synced().changed(device, &changed);
@@ -180,13 +188,19 @@ pub(crate) fn read_and_plan(core: &Core, device: &Device) -> Option<plan::Planne
         }
         Err(failed) => {
             let gone = matches!(failed, ReadFailed::Device(DeviceError::Detached));
+            let unsupported_driver =
+                matches!(failed, ReadFailed::Device(DeviceError::UnsupportedDriver));
             if matches!(failed, ReadFailed::Closed | ReadFailed::Stopped) {
                 return None;
             }
             log_failed(device.id, "a device could not be read", &failed);
             let mut state = device.state();
             state.read = None;
-            if !gone {
+            if unsupported_driver {
+                state.problem = Some(SyncDeviceProblemReason::UnsupportedDriver);
+                state.trouble = None;
+            } else if !gone {
+                state.problem = None;
                 state.trouble = Some((SyncDeviceAttentionCode::ReadFailed, core.now_ms()));
             }
             drop(state);
@@ -218,7 +232,7 @@ pub(crate) fn read(
         .ok_or(ReadFailed::Closed)??
         .ok_or(ReadFailed::Engine(Error::NotFound("no such device")))?;
     let mut open = Open {
-        session: here.driver.open(&here.volume)?,
+        session: here.driver.open_attachment(&here.attachment)?,
         id: core.new_token()?,
     };
     let read = read_session(core, device, &here, &target, &mut open, run, stopped)?;
@@ -244,6 +258,7 @@ fn read_session(
     let description = here.driver.description();
     let key_kind = description.key_kind;
     let logs_plays = description.has_play_log();
+    let reads_plays = description.reads_plays();
     let probe = stored(here, &probe, &storage, inventory_at_ms);
 
     let (state, in_doubt, live_keys) = core
@@ -254,7 +269,7 @@ fn read_session(
                     capacity_bytes: storage.total_bytes,
                     free_bytes: storage.free_bytes,
                     probe: probe.clone(),
-                    whole: !logs_plays,
+                    whole: !reads_plays,
                 },
             )?;
             let state = library.sync_marker(target.id, marker.as_deref())?;
@@ -284,7 +299,9 @@ fn read_session(
     if !in_doubt.is_empty() {
         let found = settle_lookup(session.as_mut(), &objects, &live_keys, &in_doubt, stopped)?;
         let settled = core
-            .with_library(|_, library| library.sync_settle(target.id, key_kind, found))
+            .with_library(|_, library| {
+                library.sync_settle(target.id, key_kind, description.play_source, found)
+            })
             .ok_or(ReadFailed::Closed)??;
         if settled.done > 0 || settled.not_done > 0 || settled.conflicts > 0 {
             core.synced().changed(device, &[SyncDeviceChange::Music]);
@@ -355,8 +372,17 @@ fn read_session(
     // `begin_again`) must baseline raw log bytes regardless of `read_plays`.
     let keeps = target.setup == SyncDeviceSetup::Ready && target.settings.read_plays;
     let needs_baseline = target.setup == SyncDeviceSetup::New || state.needs_adopting();
-    let (logs, logs_read) = if !logs_plays {
+    let (logs, mut logs_read) = if !reads_plays {
         (Vec::new(), Logs::Read)
+    } else if !logs_plays {
+        (
+            Vec::new(),
+            if needs_baseline {
+                Logs::Read
+            } else {
+                Logs::NotAsked
+            },
+        )
     } else if keeps || needs_baseline {
         read_logs(session.as_mut(), stopped)?
     } else {
@@ -366,7 +392,7 @@ fn read_session(
     // is kept before anything on the device is planned for or changed. When the
     // marker does not verify this storage (`needs_adopting`), hold the raw logs
     // for `begin_again` to baseline instead of ingesting against the old epoch.
-    let plays_read = if keeps && !state.needs_adopting() && !logs.is_empty() {
+    let mut plays_read = if keeps && !state.needs_adopting() && !logs.is_empty() {
         core.with_library(|_, library| -> Result<u64, Error> {
             // It may have been told to keep none since.
             let wanted = library.sync_target(target.id)?.is_some_and(|target| {
@@ -393,6 +419,80 @@ fn read_session(
         0
     };
     if device.state().here.is_none() {
+        if plays_read > 0 {
+            core.wake_scrobbler();
+            core.synced().changed(device, &[SyncDeviceChange::Plays]);
+        }
+        return Err(ReadFailed::Device(DeviceError::Detached));
+    }
+    let mut live_usage = None;
+    if keeps
+        && !state.needs_adopting()
+        && let PlaySource::Counters { heart_rating } = description.play_source
+    {
+        if stopped() {
+            return Err(ReadFailed::Stopped);
+        }
+        let verified_keys = seen.verified_keys(&baselines, &doubted);
+        let usage = session.read_usage()?;
+        let usage_map: HashMap<ObjectKey, CarryUsage> = usage
+            .iter()
+            .map(|entry| {
+                (
+                    entry.key.clone(),
+                    CarryUsage {
+                        play_count: entry.play_count,
+                        rating: entry.rating,
+                    },
+                )
+            })
+            .collect();
+        live_usage = Some(usage_map);
+        let entries: Vec<CounterEntry> = usage
+            .into_iter()
+            .filter(|entry| verified_keys.contains(&entry.key))
+            .map(|entry| CounterEntry {
+                object_key: entry.key.to_storage(),
+                play_count: entry.play_count,
+                rating: entry.rating,
+            })
+            .collect();
+        let (plays, ingested) = core
+            .with_library(|_, library| -> Result<_, Error> {
+                let wanted = library.sync_target(target.id)?.is_some_and(|target| {
+                    target.setup == SyncDeviceSetup::Ready && target.settings.read_plays
+                });
+                if !wanted {
+                    return Ok((0, false));
+                }
+                let done = library.ingest_device_counters(&DeviceCounterRead {
+                    target: target.id,
+                    host: core.server_id(),
+                    entries: &entries,
+                    heart_rating,
+                    run,
+                })?;
+                if done.plays > 0 || done.loves > 0 {
+                    info!(
+                        device = %target.id,
+                        plays = done.plays,
+                        loves = done.loves,
+                        "usage counters are read from a device"
+                    );
+                }
+                Ok((done.plays, true))
+            })
+            .ok_or(ReadFailed::Closed)??;
+        if ingested {
+            logs_read = Logs::Read;
+        }
+        plays_read = plays;
+    }
+    if device.state().here.is_none() {
+        if plays_read > 0 {
+            core.wake_scrobbler();
+            core.synced().changed(device, &[SyncDeviceChange::Plays]);
+        }
         return Err(ReadFailed::Device(DeviceError::Detached));
     }
     Ok(ReadNow {
@@ -407,6 +507,7 @@ fn read_session(
         plays_read,
         logs: Arc::new(if needs_baseline { logs } else { Vec::new() }),
         logs_read,
+        live_usage,
     })
 }
 
@@ -714,8 +815,8 @@ fn stored(here: &Here, probe: &Probe, storage: &Storage, now_ms: i64) -> StoredP
         }),
         host_zone: SystemTimekeeper.zone(),
         notes: probe.notes.clone(),
-        filesystem: here.volume.filesystem.clone(),
-        speed: here.volume.usb.as_ref().and_then(|usb| usb.speed.clone()),
+        filesystem: here.filesystem().map(str::to_owned),
+        speed: here.usb_speed().map(str::to_owned),
         cluster_bytes: storage.cluster_bytes,
         raw: probe.raw.clone(),
     }

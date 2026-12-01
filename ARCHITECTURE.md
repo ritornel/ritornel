@@ -47,7 +47,7 @@ ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desk
 ritornel-source   ◄── ritornel-engine
 ritornel-device   ◄── ritornel-engine
 ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-server
-ritornel-device   ◄── ritornel-device-zune
+ritornel-device   ◄── ritornel-device-zune ◄── ritornel-server (optional feature)
 ritornel-source   ◄── ritornel-lastfm ◄── ritornel-server (optional feature)
 ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (optional feature)
 ```

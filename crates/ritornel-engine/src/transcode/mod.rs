@@ -6,7 +6,7 @@ mod package;
 pub use cache::{CacheEntry, Derivative, Pin, PinOwner, TranscodeCache};
 pub use package::{
     Artwork, COVER_SIZES, Changed, Codec, Package, PackageSource, ProjectionKey, RitornelId, Sent,
-    TAGGING_VERSION, Tags, projection_key,
+    TAGGING_VERSION, Tags, encode_cover_jpeg, out_of_band_projection_key, projection_key,
 };
 mod pool;
 pub use pool::{

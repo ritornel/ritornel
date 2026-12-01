@@ -92,19 +92,20 @@ Choosing which file to play for a track appearance is a pure function in `crates
 
 ## Portable sync
 
-How a part of the library is synced to a player or a folder is planned in `crates/ritornel-engine/src/sync/`. A plan is a pure function (`Plan::of`) of what the target's sources want, what its inventory saw, and what the library recorded it wrote (`sync_object`). What identifies a file on a device is that record and never a tag. The device families and the session they share are in [`docs/internals/plugins.md`](plugins.md), "Devices", the tables in [`docs/internals/schema.md`](schema.md), "Portable sync", and the plays read back in [`docs/internals/history.md`](history.md), "Device logs". How a run carries a plan out is in [`docs/internals/server.md`](server.md), "Sync runs".
+How a part of the library is synced to a player or a folder is planned in `crates/ritornel-engine/src/sync/`. A plan is a pure function (`Plan::of`) of what the target's sources want, what its inventory saw, and what the library recorded it wrote (`sync_object`). What identifies a file on a device is that record and never a tag. The device families and the session they share are in [`docs/internals/plugins.md`](plugins.md), "Devices", the tables in [`docs/internals/schema.md`](schema.md), "Portable sync", and the plays read back in [`docs/internals/history.md`](history.md), "Device logs" and "Device counters". How a run carries a plan out is in [`docs/internals/server.md`](server.md), "Sync runs".
 
 **What is wanted.** `LibraryStore::sync_inputs` asks each `sync_rule` afresh: a saved `list.open` query over albums or songs (`SavedQuery`), taken to its first `row_limit` rows in the query's total order. An album's row is the tracks of the release its tile shows. `subset::claim` orders them: every `always`, then every `in_order` rule, each by position, with what any `exclude` rule names taken from all. An appearance belongs to the first rule that claims it, and a unit is an album or a track as the rule says.
 
 **Formats.** `Policy::of` checks a `SyncDeviceFormat` against what the device plays. Lossless masters encoded to FLAC are refused: sending them as they are encodes a lossless master that is not FLAC, and `hiRes` says which are brought down, so it would say one thing in two ways. A ceiling a master is known to be within is left out of its encode's settings, so a setting that does nothing to a file does not send it again. Floating point, or a depth that is not known, is within none. A file is chosen from the copies the last scan found, whether or not their folder can be reached now.
 
-**The projection key** (`ProjectionKey`) is four digests side by side: the audio, the format, the tags with `TAGGING_VERSION`, and the picture. The first that differs is why a file is replaced.
+**The projection key** (`ProjectionKey`) is four digests side by side: the audio, the format, the tags with `TAGGING_VERSION`, and the picture. The first that differs is why a file is replaced or retagged. On devices with `MetadataMode::OutOfBand` (such as Zune over MTPZ), metadata and cover art live in device properties rather than inside the audio file: `out_of_band_projection_key` masks out unsupported tag fields (`disc`, `year`, `replay_gain`, `id3v1`), includes the canonical album identity (`shown.album`) in the `tags` digest so moving a track across identically named releases triggers a retag, skips ReplayGain unread gating because ReplayGain is neither baked nor embedded, and plans a change whose reason is `tags` or `cover` as an in-place zero-byte `Kind::Retag` rather than re-uploading the audio file.
 
 | Wanted | Seen | Recorded | Outcome |
 |---|---|---|---|
 | Yes | Not there, asked for by name | No | Add |
 | Yes | Its length | The same key | Nothing |
-| Yes | Its length | Another key | Replace: `audio`, `format`, `tags` or `cover` |
+| Yes | Its length | Another key (`tags` or `cover`, `MetadataMode::OutOfBand`) | Retag: `tags` or `cover` (in-place metadata/cover update, zero audio bytes) |
+| Yes | Its length | Another key (embedded metadata, or `audio` / `format` change) | Replace: `audio`, `format`, `tags` or `cover` |
 | Either | Another length, or another signature | Yes | Conflict, `changed_on_device` |
 | Yes | Not there, asked for by key | Yes | Its record ends as missing, and it is added again (at its old path on a path-keyed volume, or with a newly assigned key on a persistent-key device) |
 | No | Its length | Yes | Remove while its master is there. `master_unavailable` keeps it, and `master_gone` is a conflict |
@@ -125,7 +126,7 @@ A file the inventory did not list and no one asked for by name is left as it is:
 
 **The cut.** Room is what is free and what is managed, less the reserve (1% or 256 MB, whichever is more, unless set), capped by `limitBytes`, less what must stay: an undecided conflict, a blocked file, one that is not wanted and cannot be removed. The units are walked in claim order to the first that does not fit, and nothing after it is taken. What is cut and on the device is removed, as anything not wanted is.
 
-**Actions** are ordered: removes, replaces that shrink, replaces that grow, adds, then conflicts and what is blocked. `skipRetags` leaves out replaces whose reason is `tags` or `cover`. An action's ID is a hash of its target, kind and object key (or appearance ID for a device-assigned add, keeping same-named tracks distinct), so it is the same in every plan it is in. `Plan::fingerprint` says whether two plans do the same, and leaves out bytes, which get better known, and free space, which moves by itself.
+**Actions** are ordered: removes, retags, replaces that shrink, replaces that grow, adds, then conflicts and what is blocked. `skipRetags` leaves out embedded-metadata replaces whose reason is `tags` or `cover`; zero-byte out-of-band `Kind::Retag` actions always run and are never skipped by `skipRetags`. An action's ID is a hash of its target, kind and object key (or appearance ID for a device-assigned add, keeping same-named tracks distinct), so it is the same in every plan it is in. `Plan::fingerprint` says whether two plans do the same, and leaves out bytes, which get better known, and free space, which moves by itself.
 
 **Starting by itself.** `breakers` names what stops an unattended sync: a plan that does not fit where the target asks, a conflict with no choice, or more than 25 managed files, and more than one in fifty, missing or wanted no more.
 
