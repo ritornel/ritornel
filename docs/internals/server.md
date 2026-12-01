@@ -29,7 +29,7 @@ On macOS and Linux, `scripts/install.sh` checks for a running `ritornel-server` 
 
 ### Single-instance lock
 
-Only one server may run on a data directory at a time, enforced by an exclusive OS lock on `server.lock` held for the lifetime of the process (on Unix via `flock`; on Windows via an exclusive one-byte lock past EOF so the PID stays readable). Because the OS releases the lock on process exit, there is no stale-PID cleanup. A second start fails immediately with exit code `3` and names the PID and endpoint already holding the directory; a client launcher that loses a startup race retries discovery from `server.json`.
+Only one server may run on a data directory at a time, enforced by an exclusive OS lock on `server.lock` held for the lifetime of the process (on Unix via `flock`; on Windows via an exclusive one-byte lock past EOF so the PID stays readable). Because the OS releases the lock on process exit, there is no stale-PID cleanup. Startup retries a contended lock for up to two seconds while it can be shared. An exclusive holder gets a shorter grace period (100 ms) because a concurrent subprocess spawn can briefly retain a stopped server’s lock. If a server still holds the directory, startup exits with code `3` and names its PID and endpoint; a client launcher that loses a startup race retries discovery from `server.json`.
 
 Exit codes: `0` clean stop, `1` failure, `2` wrong command line, `3` data directory already in use.
 

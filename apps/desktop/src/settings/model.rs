@@ -1428,7 +1428,7 @@ mod tests {
             }
 
             fn release(&self) {
-                let _ = self.tx.send(true);
+                self.tx.send_replace(true);
             }
 
             fn reached(&self) -> usize {
@@ -2406,13 +2406,15 @@ mod tests {
             fake.lock().hold_status = Some(never.clone());
             let (net, events) = fake.connect(ServerRole::Hub);
             link.update(cx, |link, cx| link.connect(net, events, cx));
-            wait_until(cx, "read all but the status", |cx| {
-                read(cx) == [true, true, true, false]
+            wait_until(cx, "read all but the held status", |cx| {
+                never.reached() > 0 && read(cx) == [true, true, true, false]
             });
             never.release();
-            wait_until(cx, "had every call answered", |_| {
-                fake.unanswered.load(Ordering::SeqCst) == 0
-            });
+            wait_until(
+                cx,
+                "read the new session's status and answered all calls",
+                |cx| read(cx) == [true; 4] && fake.unanswered.load(Ordering::SeqCst) == 0,
+            );
         }
 
         #[gpui::test]

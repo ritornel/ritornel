@@ -498,6 +498,22 @@ impl Renderer for UpnpRenderer {
         if let Some(m) = muted {
             s.muted.command(m, until);
         }
+        // A poll queued before this command will reach the player afterward.
+        // Update the commanded fields and keep the rest of the observation.
+        for event in &mut s.events {
+            if let Event::RemoteVolume {
+                volume: old_volume,
+                muted: old_mute,
+            } = event
+            {
+                if let Some(value) = volume {
+                    *old_volume = f32::from(value) / 100.;
+                }
+                if let Some(value) = muted {
+                    *old_mute = value;
+                }
+            }
+        }
         // What waits to be sent is sent with this: the latest of each.
         let waiting = s.pending_volume;
         let (v, m) = waiting.unwrap_or_default();
