@@ -7,16 +7,20 @@
 //! the tests run on tokio's paused time, so a script plays out the same way
 //! every time and a wait that would never end fails at once.
 
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use ritornel_client::contract::methods::Method;
 use ritornel_client::contract::{Event, Frame, Id, Request, RequestId, Response, RpcError};
-use ritornel_client::{Client, Credential};
+use ritornel_client::{Client, Credential, Stream};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::oneshot;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -30,6 +34,10 @@ const PIPE_BYTES: usize = 64 * 1024;
 /// Far past every wait of the client's own. Time stands still but while every
 /// task waits, so this is reached only by what would never come.
 const NEVER: Duration = Duration::from_secs(600);
+
+/// How long the client gives a connection that ends to say so, or to hand over
+/// what had already come.
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// A credential that opens nothing.
 pub(crate) fn credential() -> Credential {
@@ -70,6 +78,23 @@ pub(crate) async fn connect() -> (Client, Server) {
 /// side that writes them waits.
 pub(crate) async fn connect_holding(bytes: usize) -> (Client, Server) {
     let (ours, theirs) = tokio::io::duplex(bytes);
+    connect_over(ours, theirs).await
+}
+
+/// As [`connect_holding`], with what says that the client has let go of its
+/// end, whether or not the server reads.
+pub(crate) async fn connect_watched(bytes: usize) -> (Client, Server, oneshot::Receiver<()>) {
+    let (ours, theirs) = tokio::io::duplex(bytes);
+    let (held, let_go) = oneshot::channel();
+    let ours = Watched {
+        stream: ours,
+        _held: held,
+    };
+    let (client, server) = connect_over(ours, theirs).await;
+    (client, server, let_go)
+}
+
+async fn connect_over(ours: impl Stream, theirs: DuplexStream) -> (Client, Server) {
     let credential = credential();
     let (client, socket) = within("connected", async {
         tokio::join!(
@@ -82,6 +107,40 @@ pub(crate) async fn connect_holding(bytes: usize) -> (Client, Server) {
         socket: socket.unwrap(),
     };
     (client.unwrap(), server)
+}
+
+/// The client's end of a connection. Its channel closes as it is dropped.
+struct Watched {
+    stream: DuplexStream,
+    _held: oneshot::Sender<()>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 /// As [`connect`], as a satellite's presence, which takes calls too.
@@ -207,13 +266,6 @@ impl Server {
     /// Closes the connection as a server that stops does.
     pub(crate) async fn close(mut self) {
         let _ = self.socket.close(None).await;
-    }
-
-    /// Reads what is left of a connection the client has let go of, which
-    /// must not wait.
-    pub(crate) async fn gone_without_a_word(&mut self) {
-        let mut left = Vec::new();
-        self.socket.get_mut().read_to_end(&mut left).await.unwrap();
     }
 
     /// Waits until the client has gone.

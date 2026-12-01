@@ -8,10 +8,13 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::Instant;
 
-use crate::server::{ENDPOINT, connect, connect_holding, credential, pipe, within};
+use crate::server::{CLOSE_WAIT, ENDPOINT, connect, connect_watched, credential, pipe, within};
 
 /// How long the client gives a connection, an upgrade or an HTTP exchange.
 const IO_WAIT: Duration = Duration::from_secs(10);
+
+/// The most of an answer the client reads.
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// How long it goes on with a download of which nothing comes.
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(30);
@@ -99,29 +102,36 @@ async fn a_route_that_stops_answering_is_given_up_when_its_time_is_up() {
 
 #[tokio::test(start_paused = true)]
 async fn an_answer_cut_off_or_too_long_is_never_taken_for_a_whole_one() {
-    let long = format!(
-        "HTTP/1.1 200 OK\r\ncontent-length: 70000\r\n\r\n{}",
-        "a".repeat(60_000)
-    );
+    let whole_of = |length: usize| {
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+        head + &"a".repeat(length)
+    };
     for (sent, whole) in [
-        ("", false),
-        ("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n{\"a", false),
-        (&long, false),
-        ("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}", true),
+        (String::new(), None),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n{\"a".to_owned(),
+            None,
+        ),
+        // Whole, and more than is read of one.
+        (whole_of(70_000), None),
+        (whole_of(MAX_BODY_BYTES + 1), None),
+        (whole_of(MAX_BODY_BYTES), Some(MAX_BODY_BYTES)),
+        (whole_of(2), Some(2)),
     ] {
         let (ours, mut theirs) = pipe();
         let (answer, ()) = tokio::join!(
             ritornel_client::get_over(ours, ENDPOINT, "/v1/descriptor", None),
             async {
                 head(&mut theirs).await;
+                // The client may have let go of one that is too long.
                 let _ = theirs.write_all(sent.as_bytes()).await;
                 drop(theirs);
             }
         );
-        match answer {
-            Ok(answer) => assert!(whole && answer.body == b"{}", "{answer:?}"),
-            Err(Error::Transport(_) | Error::Protocol(_)) => assert!(!whole),
-            Err(other) => panic!("{other:?}"),
+        match (answer, whole) {
+            (Ok(answer), Some(length)) => assert_eq!(answer.body, vec![b'a'; length]),
+            (Err(Error::Transport(_) | Error::Protocol(_)), None) => {}
+            (other, _) => panic!("{} bytes sent: {other:?}", sent.len()),
         }
     }
 }
@@ -164,7 +174,7 @@ async fn a_download_goes_on_while_anything_comes_and_is_given_up_when_nothing_do
 
 #[tokio::test(start_paused = true)]
 async fn a_client_dropped_lets_go_of_a_server_that_reads_nothing() {
-    let (client, mut server) = connect_holding(64).await;
+    let (client, server, let_go) = connect_watched(64).await;
     {
         // More than the connection holds: the call stays half written.
         let large = json!({ "name": "a".repeat(4096) });
@@ -175,15 +185,11 @@ async fn a_client_dropped_lets_go_of_a_server_that_reads_nothing() {
     }
     let begun = Instant::now();
     drop(client);
-    // The server looks again only once the client has had time to close.
-    // sleep: the time it is given, on time that stands still.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    server.gone_without_a_word().await;
-    assert_eq!(
-        begun.elapsed(),
-        Duration::from_secs(5),
-        "it was gone by then"
-    );
+    // The server has read nothing, so there is no room to say goodbye in.
+    let gone = within("let go", let_go).await;
+    assert!(gone.is_err(), "the channel closes with the connection");
+    assert_eq!(begun.elapsed(), CLOSE_WAIT);
+    drop(server);
 }
 
 #[tokio::test(start_paused = true)]
