@@ -318,7 +318,7 @@ impl LibraryStore {
         R: FnOnce(&LibraryMeta) -> String + Send + 'static,
     {
         sqlite::assert_version()?;
-        let writer = Writer::start(&location, "library.db writer")?;
+        let writer = Writer::start(&location, "library.db writer", migrate::LIBRARY)?;
         let (hub, name) = (server.server_id, server.name.clone());
         let created = {
             let (clock, entropy) = (Arc::clone(&clock), Arc::clone(&entropy));
@@ -395,7 +395,7 @@ impl LibraryStore {
         // first on a connection that writes nothing.
         Self::check(path, server_id)?;
         let location = Location::File(path.to_owned());
-        let writer = Writer::start(&location, "library.db writer")?;
+        let writer = Writer::start(&location, "library.db writer", migrate::LIBRARY)?;
         let (migrated, library_id) = {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| {
@@ -1620,11 +1620,17 @@ mod tests {
                 "INSERT INTO schema_migration VALUES ({future}, '{future:04}_from_the_future', x'00', 0)"
             ),
         );
+        tamper_file(&path, "PRAGMA journal_mode = DELETE");
+        let before = std::fs::read(&path).unwrap();
         let refused = open_on_disk(&path, id(0x11));
         assert!(
             matches!(refused, Err(Error::NewerSchema { found, known }) if (found, known) == (future, newest())),
             "{refused:?}"
         );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        for extension in ["db-wal", "db-shm"] {
+            assert!(!path.with_extension(extension).try_exists().unwrap());
+        }
     }
 
     #[test]

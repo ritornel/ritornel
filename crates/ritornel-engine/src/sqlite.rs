@@ -11,6 +11,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::Error;
+use crate::migrate::{self, Migration};
 
 /// The SQLite this program is written for: the one the pinned `rusqlite`
 /// bundles. A store refuses to open under any other.
@@ -63,10 +64,11 @@ impl Location {
 
     /// Opens the write connection: the only one a process ever has for the
     /// database.
-    fn open_writer(&self) -> Result<Connection, Error> {
+    fn open_writer(&self, migrations: &[Migration]) -> Result<Connection, Error> {
         let connection =
             self.open(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
         if matches!(self, Self::File(_)) {
+            migrate::check_compatible(&connection, migrations)?;
             let mode: String =
                 connection
                     .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
@@ -95,8 +97,12 @@ pub(crate) struct Writer {
 
 impl Writer {
     /// Opens the write connection and starts the thread that owns it.
-    pub(crate) fn start(location: &Location, thread_name: &str) -> Result<Self, Error> {
-        let mut connection = location.open_writer()?;
+    pub(crate) fn start(
+        location: &Location,
+        thread_name: &str,
+        migrations: &[Migration],
+    ) -> Result<Self, Error> {
+        let mut connection = location.open_writer(migrations)?;
         let (jobs, queue) = mpsc::channel::<Job>();
         let thread = std::thread::Builder::new()
             .name(thread_name.to_owned())
@@ -295,7 +301,7 @@ mod tests {
     fn a_file_is_opened_with_the_settings_the_notes_ask_for() {
         let scratch = Scratch::new();
         let location = Location::File(scratch.path().join("test.db"));
-        let writer = Writer::start(&location, "test writer").unwrap();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
         let reader = Reader::open(&location).unwrap();
 
         let on_writer = writer
@@ -332,7 +338,7 @@ mod tests {
             Location::memory(),
             Location::File(scratch.path().join("test.db")),
         ] {
-            let writer = Writer::start(&location, "test writer").unwrap();
+            let writer = Writer::start(&location, "test writer", &[]).unwrap();
             let reader = Reader::open(&location).unwrap();
             writer
                 .call(|connection| {
@@ -366,7 +372,7 @@ mod tests {
     #[test]
     fn a_slow_read_does_not_hold_up_another() {
         let location = Location::memory();
-        let writer = Writer::start(&location, "test writer").unwrap();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
         writer
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
             .unwrap();
@@ -399,8 +405,8 @@ mod tests {
     #[test]
     fn two_databases_in_memory_are_separate() {
         let (first, second) = (Location::memory(), Location::memory());
-        let first = Writer::start(&first, "test writer").unwrap();
-        let second = Writer::start(&second, "test writer").unwrap();
+        let first = Writer::start(&first, "test writer", &[]).unwrap();
+        let second = Writer::start(&second, "test writer", &[]).unwrap();
         first
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE only_here (x)")?))
             .unwrap();
@@ -415,7 +421,7 @@ mod tests {
 
     #[test]
     fn writes_run_in_the_order_they_were_sent() {
-        let writer = Writer::start(&Location::memory(), "test writer").unwrap();
+        let writer = Writer::start(&Location::memory(), "test writer", &[]).unwrap();
         writer
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE step (n INTEGER)")?))
             .unwrap();
@@ -457,7 +463,7 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.path().join("test.db");
         let location = Location::File(path.clone());
-        let writer = Writer::start(&location, "test writer").unwrap();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
         writer
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
             .unwrap();
@@ -478,7 +484,7 @@ mod tests {
     fn a_snapshot_reads_one_commit_throughout_and_a_read_outside_one_does_not() {
         let scratch = Scratch::new();
         let location = Location::File(scratch.path().join("test.db"));
-        let writer = Writer::start(&location, "test writer").unwrap();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
         writer
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
             .unwrap();
@@ -512,7 +518,7 @@ mod tests {
     fn a_read_that_panics_in_a_snapshot_leaves_no_transaction_open() {
         let scratch = Scratch::new();
         let location = Location::File(scratch.path().join("test.db"));
-        let writer = Writer::start(&location, "test writer").unwrap();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
         writer
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
             .unwrap();
@@ -540,7 +546,7 @@ mod tests {
     fn closing_with_a_read_in_progress_says_so() {
         let scratch = Scratch::new();
         let location = Location::File(scratch.path().join("test.db"));
-        let writer = Writer::start(&location, "test writer").unwrap();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
         writer
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
             .unwrap();
@@ -564,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_write_that_panics_stops_the_writer_and_callers_are_told() {
-        let writer = Writer::start(&Location::memory(), "test writer").unwrap();
+        let writer = Writer::start(&Location::memory(), "test writer", &[]).unwrap();
         let panicked: Result<(), Error> = writer.call(|_| panic!("a write that panics"));
         assert!(matches!(panicked, Err(Error::WriterStopped)));
         assert!(matches!(writer.call(|_| Ok(())), Err(Error::WriterStopped)));
