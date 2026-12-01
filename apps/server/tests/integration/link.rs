@@ -242,13 +242,22 @@ async fn invite_with_role(hub: &Server, client: &Client, role: Option<TokenRole>
         .link
 }
 
+/// Joins, again under the same key while the hub has not answered in time:
+/// nothing has been asked of it by then, and a slow machine can keep it from
+/// answering for the few seconds a satellite gives it.
 async fn join(client: &Client, link: &str) -> Result<LinkStatus, ritornel_client::Error> {
-    client
-        .call::<LinkJoin>(&LinkJoinParams {
-            idempotency_key: ritornel_client::idempotency_key().unwrap(),
-            link: link.to_owned(),
-        })
-        .await
+    let params = LinkJoinParams {
+        idempotency_key: key(),
+        link: link.to_owned(),
+    };
+    loop {
+        match client.call::<LinkJoin>(&params).await {
+            Err(ritornel_client::Error::Call(late))
+                if late.kind() == ErrorCode::Unavailable
+                    && late.message.ends_with("it did not answer in time") => {}
+            answer => return answer,
+        }
+    }
 }
 
 /// A hub with a library, and a server with none.
@@ -891,10 +900,20 @@ async fn linked_player_with(
     speed: u32,
     cache_bytes: Option<u64>,
 ) -> (Server, Client, Server, Client) {
+    linked_player_of(scratch, &album(&scratch.0), speed, cache_bytes).await
+}
+
+/// As [`linked_player_with`], with the music in `folder` scanned.
+async fn linked_player_of(
+    scratch: &Scratch,
+    folder: &Path,
+    speed: u32,
+    cache_bytes: Option<u64>,
+) -> (Server, Client, Server, Client) {
     let hub = start(scratch, "hub").await;
     let mut hub_client = client(scratch, "hub", &hub).await;
     hub_client.create_library(key()).await.unwrap();
-    scan(scratch, &mut hub_client).await;
+    scan_folder(&mut hub_client, folder).await;
     let desk = start_playing_with(scratch, "desk", speed, cache_bytes).await;
     let desk_client = client(scratch, "desk", &desk).await;
     join(&desk_client, &invite(&hub, &hub_client).await)
@@ -1460,8 +1479,11 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
 async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
     bounded(async {
         let scratch = Scratch::new();
-        // In real time: a track lasts half a second.
-        let (hub, hub_client, desk, mut desk_client) = linked_player_at(&scratch, 1).await;
+        // In real time, and far longer than the hub takes to go.
+        let music = scratch.data_dir("music");
+        super::launch::long_track(&music);
+        let (hub, hub_client, desk, mut desk_client) =
+            linked_player_of(&scratch, &music, 1, None).await;
         let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
 
         // The hub goes while the track plays from the copy pulled for it.
@@ -1478,16 +1500,23 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
             .await
             .unwrap();
         // It answers at once, and plays once its master is here.
-        loop {
+        let entry_id = loop {
             if let Event::Playback(event) = desk_client.next_event().await.unwrap()
                 && event.state.status == PlaybackStatus::Playing
             {
-                break;
+                break event.state.entry_id;
             }
-        }
+        };
         let port = hub.endpoint().port();
         drop(hub_client);
         hub.stop().await.unwrap();
+        let near_the_end = serde_json::json!({
+            "idempotencyKey": key(), "entryId": entry_id, "positionMs": 39_500,
+        });
+        desk_client
+            .call_raw("playback.seek", near_the_end)
+            .await
+            .unwrap();
         loop {
             if let Event::Playback(event) = desk_client.next_event().await.unwrap()
                 && event.state.status == PlaybackStatus::Stopped
@@ -4214,6 +4243,14 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
         let second = tracks[1].appearance_id;
         let first_title = tracks[0].title.clone();
 
+        // Whatever plays goes on until it is told otherwise.
+        desk_client
+            .call_raw(
+                "playback.set",
+                json!({"idempotencyKey": key(), "repeat": "one"}),
+            )
+            .await
+            .unwrap();
         // Play track 0 so its master and metadata are cached on disk.
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
@@ -4356,7 +4393,10 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
         hub_client.create_library(key()).await.unwrap();
-        scan(&scratch, &mut hub_client).await;
+        // Long enough to be playing still once the controls are answered.
+        let music = scratch.data_dir("music");
+        super::launch::long_track(&music);
+        scan_folder(&mut hub_client, &music).await;
 
         // Loopback TCP proxy between satellite and hub that can stall all
         // forwarded traffic mid-session (freezing `link.tracks` / `link.copies`
@@ -4419,7 +4459,27 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             }
         });
 
-        let desk = start_playing_with(&scratch, "desk", 1, None).await;
+        // A call to the hub waits a minute here, so that controls that waited
+        // for the stalled one would be plain to see.
+        let desk = Server::start_run(
+            HeldDir::take(scratch.data_dir("desk")).unwrap(),
+            Listen::on_port(0),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            Bounds {
+                hub_call_wait: Duration::from_secs(60),
+                ..Bounds::default()
+            },
+            Run {
+                playback: PlaybackRun {
+                    output: Some(Output::Null { speed: 1 }),
+                    ..PlaybackRun::default()
+                },
+                ..Run::default()
+            },
+        )
+        .await
+        .unwrap();
         let desk_play = client(&scratch, "desk", &desk).await;
         let desk_ctl = client(&scratch, "desk", &desk).await;
         let invite = hub_client
@@ -4501,7 +4561,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             .await
             .unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(30),
             "local playback controls blocked for {:?}",
             started.elapsed()
         );
@@ -4561,6 +4621,14 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
         let other_appearance: ritornel_contract::Id =
             serde_json::from_value(other_tracked["tracks"][0]["appearanceId"].clone()).unwrap();
 
+        // Whatever plays goes on until it is told otherwise.
+        desk_client
+            .call_raw(
+                "playback.set",
+                json!({"idempotencyKey": key(), "repeat": "one"}),
+            )
+            .await
+            .unwrap();
         // Queue both tracks and play entry 0 so revision 1 is pulled into the
         // satellite's cache with no rating yet.
         desk_client

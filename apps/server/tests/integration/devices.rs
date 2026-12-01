@@ -627,15 +627,16 @@ async fn tick() {
     tokio::time::sleep(Duration::from_millis(10)).await;
 }
 
-/// The files under a folder that are Ritornel's to write, with their bytes.
-fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(root: &Path, at: &Path, found: &mut BTreeMap<String, Vec<u8>>) {
+/// The names of the files under a folder that are Ritornel's to write. None
+/// is opened, so it may be asked while a sync writes them.
+fn names(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, at: &Path, found: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(at) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().unwrap().is_dir() {
                 walk(root, &path, found);
             } else {
                 let name = path
@@ -645,13 +646,23 @@ fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
                     .map(|part| part.as_os_str().to_str().unwrap())
                     .collect::<Vec<_>>()
                     .join("/");
-                found.insert(name, std::fs::read(&path).unwrap());
+                found.push(name);
             }
         }
     }
-    let mut found = BTreeMap::new();
+    let mut found = Vec::new();
     walk(root, &root.join("Music"), &mut found);
     found
+}
+
+/// The same, with their bytes. Windows replaces no file that is open, so this
+/// is for while nothing writes them.
+fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let with_bytes = |name: String| {
+        let bytes = std::fs::read(root.join(&name)).unwrap();
+        (name, bytes)
+    };
+    names(root).into_iter().map(with_bytes).collect()
 }
 
 fn path_of(number: usize, artist: &str) -> String {
@@ -1444,7 +1455,7 @@ async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_i
             .sync(device, |ask| ask.begin_again = true)
             .await
             .unwrap();
-        rig.until(device, "crashed", |_| files(&path).len() == 1)
+        rig.until(device, "crashed", |_| names(&path).len() == 1)
             .await;
         rig.restart().await;
         // Its job was ended before anything could be asked of this one.
@@ -1482,7 +1493,7 @@ async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
                 .await;
             } else {
                 rig.until(device, "copied", |found| {
-                    files(&path).len() == 3
+                    names(&path).len() == 3
                         && found.run.as_ref().is_some_and(|run| run.actions_done == 3)
                 })
                 .await;
@@ -2485,15 +2496,19 @@ async fn a_folder_that_is_synced_when_the_library_changes_is_and_stops_at_a_brea
         })
         .await;
         let first = files(&path);
+        let first_run = rig.get(device).await.run.unwrap().run_id;
         write_album(&rig.music(), "The Moss Arcade");
         rig.scan().await;
+        // The files are read last, once a sync has ended.
         rig.until(device, "synced by itself", |found| {
-            let now = files(&path);
-            found.device.activity == SyncDeviceActivity::Idle
-                && now.len() == 3
-                && now.iter().all(|(name, bytes)| first[name] != *bytes)
-                && found.run.as_ref().and_then(|run| run.outcome)
-                    == Some(SyncDeviceOutcome::Complete)
+            let ended = found.device.activity == SyncDeviceActivity::Idle
+                && found.run.as_ref().is_some_and(|run| {
+                    run.run_id != first_run && run.outcome == Some(SyncDeviceOutcome::Complete)
+                });
+            ended && {
+                let now = files(&path);
+                now.len() == 3 && now.iter().all(|(name, bytes)| first[name] != *bytes)
+            }
         })
         .await;
         // A conflict waits for a person, and nothing starts by itself.
@@ -2924,7 +2939,7 @@ async fn a_player_is_synced_as_it_is_attached_where_it_is_set_to_and_never_befor
         std::fs::remove_file(root.join(path_of(2, "Moss Arcade"))).unwrap();
         replug().await;
         rig.until(device, "made whole", |found| {
-            files(&root).len() == 3 && found.device.activity == SyncDeviceActivity::Idle
+            names(&root).len() == 3 && found.device.activity == SyncDeviceActivity::Idle
         })
         .await;
         // Where it is only to ask, it asks.
@@ -4019,10 +4034,18 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
             }
         }
 
-        let settled = rig.ready(device).await;
-        let flat = ask(&rig.client, None, None, 0, 500).await.unwrap();
+        // The run changed the library, so the device is planned for once more
+        // after it is ready, and its revision moves with that. The rows are
+        // stamped with the revision it had on both sides of reading them.
+        let flat = loop {
+            let before = rig.ready(device).await.device.device_revision;
+            let flat = ask(&rig.client, None, None, 0, 500).await.unwrap();
+            if rig.get(device).await.device.device_revision == before {
+                assert_eq!(flat.device_revision, before);
+                break flat;
+            }
+        };
         assert_eq!(flat.total, 3);
-        assert_eq!(flat.device_revision, settled.device.device_revision);
         for row in &flat.rows {
             let SyncDeviceMusicRow::Track(track) = row else {
                 panic!("expected track row");

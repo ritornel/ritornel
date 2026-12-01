@@ -673,7 +673,14 @@ mod tests {
                 )
                 .is_err()
             );
-            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            // Windows goes on listing a file that has been removed while any
+            // program, such as its virus scanner, still has it open.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while let Some(left) = dir.path().read_dir().unwrap().next() {
+                assert!(Instant::now() < deadline, "never removed {left:?}");
+                // sleep: between looks; the deadline bounds them.
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
