@@ -1029,36 +1029,19 @@ async fn a_move_takes_the_keys_with_the_music() {
         let (hub, desk) = (pair.hub.server_id(), pair.desk.server_id());
         pair.play(&pair.hub_client, None).await;
         Pair::until_status(&pair.hub_client, None, "playing").await;
-        let move_it = async |from: Id, to: Id| {
+        let move_of = async |from: Id, to: Id| {
             let state = pair
                 .hub_client
                 .call_raw("playback.get", json!({ "player": from }))
                 .await
                 .unwrap();
-            let params = json!({
-                "idempotencyKey": key(), "from": from, "to": to, "entryId": state["entryId"],
-            });
-            // The hub lets go of where the move before came from in the
-            // background, and refuses one that overlaps until then. The same
-            // command is sent again, as the contract says.
-            let deadline = Instant::now() + WAIT;
-            while let Err(refused) = pair
-                .hub_client
-                .call_raw("playback.move", params.clone())
-                .await
-            {
-                assert!(
-                    matches!(&refused, ritornel_client::Error::Call(error)
-                        if error.kind() == ErrorCode::Unavailable),
-                    "{refused:?}"
-                );
-                assert!(Instant::now() < deadline, "it never moved: {refused:?}");
-                // sleep: between tries, until the deadline; no event says the
-                // hub has let go.
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            json!({ "idempotencyKey": key(), "from": from, "to": to, "entryId": state["entryId"] })
         };
-        move_it(hub, desk).await;
+        let move_it = async |movement: &Value| {
+            let hub = &pair.hub_client;
+            hub.call_raw("playback.move", movement.clone()).await
+        };
+        move_it(&move_of(hub, desk).await).await.unwrap();
         Pair::until_status(&pair.desk_client, None, "playing").await;
         until("followed the music", || {
             let followed = pair.hub.core().media_followed().map(|(player, _)| player);
@@ -1070,7 +1053,23 @@ async fn a_move_takes_the_keys_with_the_music() {
         pair.hub_system.press(Key::Play);
         Pair::until_status(&pair.desk_client, None, "playing").await;
 
-        move_it(desk, hub).await;
+        // The hub lets go of where the first move came from in the background,
+        // and refuses one that overlaps until then: the same command is sent
+        // again. Any other refusal is one.
+        let back = move_of(desk, hub).await;
+        let deadline = Instant::now() + WAIT;
+        while let Err(refused) = move_it(&back).await {
+            assert!(
+                matches!(&refused, ritornel_client::Error::Call(error)
+                    if error.kind() == ErrorCode::Unavailable
+                        && error.message == "a move is in progress on this player"),
+                "{refused:?}"
+            );
+            assert!(Instant::now() < deadline, "the first move was never over");
+            // sleep: between tries, until the deadline; no event says the hub
+            // has let go.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         Pair::until_status(&pair.hub_client, None, "playing").await;
         assert!(pair.hub.core().media_followed().is_none());
         pair.hub_system.press(Key::Pause);
