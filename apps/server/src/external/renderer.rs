@@ -498,8 +498,8 @@ impl Renderer for UpnpRenderer {
         if let Some(m) = muted {
             s.muted.command(m, until);
         }
-        // A poll can finish between the player's last drain and this command.
-        // Its other control still counts, but it cannot undo the new setting.
+        // A poll queued before this command will reach the player afterward.
+        // Update the commanded fields and keep the rest of the observation.
         for event in &mut s.events {
             if let Event::RemoteVolume {
                 volume: old_volume,

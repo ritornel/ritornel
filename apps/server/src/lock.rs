@@ -1,11 +1,10 @@
 //! One server per data directory: an advisory lock on `server.lock`, held for
 //! the life of the process. See "Single-instance lock" in docs/internals/server.md.
 //!
-//! The operating system drops the lock when the process dies, however it
-//! dies, so a lock that is held always means a server that is running. A
-//! local client relies on that: it tries the lock, for an instant and
-//! shared, to learn whether a server is alive before it believes
-//! `server.json` (`ritornel_contract::local::SERVER_LOCK`).
+//! A local client probes the lock in shared mode before trusting
+//! `server.json`. An exclusive lock normally belongs to the server.
+//! During a concurrent spawn, a child can briefly inherit the descriptor
+//! and keep that lock alive after the server releases it.
 //!
 //! On Unix the server holds the whole file. On Windows, which enforces
 //! locks, it holds one byte past the file's end, so that the pid in it can
@@ -30,7 +29,7 @@ const LOOK_PATIENCE: Duration = Duration::from_secs(2);
 const HOLDER_PATIENCE: Duration = Duration::from_millis(100);
 
 /// How long it waits between two tries.
-const LOOK_PAUSE: Duration = Duration::from_millis(1);
+const RETRY_PAUSE: Duration = Duration::from_millis(1);
 
 /// The lock on a data directory. Dropping it, or the process ending, lets
 /// the next server in.
@@ -46,18 +45,13 @@ impl DirLock {
     /// server that is refused can say who has it and a client can tell
     /// whose `server.json` it is reading.
     ///
-    /// A server that has the lock is the only thing that refuses it for
-    /// good. Wait briefly for a transient holder and longer for shared probes.
+    /// Retry briefly for inherited exclusive locks and longer for shared client probes.
     pub(crate) fn acquire(dir: &Path, path: &Path) -> Result<Self, Error> {
-        Self::acquire_waiting_for_look(dir, path, || std::thread::sleep(LOOK_PAUSE))
+        Self::acquire_with_wait(dir, path, || std::thread::sleep(RETRY_PAUSE))
     }
 
-    /// Calls `wait_for_look` between attempts to take the lock.
-    fn acquire_waiting_for_look(
-        dir: &Path,
-        path: &Path,
-        mut wait_for_look: impl FnMut(),
-    ) -> Result<Self, Error> {
+    /// Calls `wait` between attempts to take the lock.
+    fn acquire_with_wait(dir: &Path, path: &Path, mut wait: impl FnMut()) -> Result<Self, Error> {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         platform::create_owner_only(&mut options);
@@ -68,9 +62,7 @@ impl DirLock {
             if platform::take_lock(&file).map_err(io_error("lock", path))? {
                 break;
             }
-            // Something has it. A server has it to itself, and shares it
-            // with nobody. If it can be shared, there is no server, only
-            // clients looking.
+            // Shared probes can overlap. An exclusive holder has its own shorter deadline.
             let shared = platform::lock_shareable(&file).map_err(io_error("lock", path))?;
             let held = if shared {
                 exclusive_since = None;
@@ -85,7 +77,7 @@ impl DirLock {
                     endpoint: None,
                 });
             }
-            wait_for_look();
+            wait();
         }
         // The pid a dead server left is replaced before anything else is
         // done, so that the lock and the file disagree for as short a time
@@ -164,7 +156,7 @@ mod tests {
         let mut client = Some(client);
         // Let the client finish its look only when the server has seen
         // the shared lock and is about to retry.
-        let _held = DirLock::acquire_waiting_for_look(scratch.path(), &path, || {
+        let _held = DirLock::acquire_with_wait(scratch.path(), &path, || {
             let client = client.take().expect("the client has already let go");
             client.unlock().unwrap();
         })
@@ -183,8 +175,8 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.path().join("server.lock");
         let mut previous = Some(DirLock::acquire(scratch.path(), &path).unwrap());
-        let _next = DirLock::acquire_waiting_for_look(scratch.path(), &path, || {
-            drop(previous.take().unwrap());
+        let _next = DirLock::acquire_with_wait(scratch.path(), &path, || {
+            drop(previous.take());
         })
         .unwrap();
         assert!(previous.is_none());

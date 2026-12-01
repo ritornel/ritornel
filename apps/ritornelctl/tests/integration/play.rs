@@ -357,8 +357,8 @@ fn answer(mut stream: std::net::TcpStream, description: &str, muted: &AtomicBool
                 "GetInfoEx" => {
                     format!(
                         "<CurrentTransportState>PLAYING</CurrentTransportState>\
-                     <PlayMedium>AIRPLAY</PlayMedium><CurrentVolume>100</CurrentVolume>\
-                     <CurrentMute>{}</CurrentMute>",
+                         <PlayMedium>AIRPLAY</PlayMedium><CurrentVolume>100</CurrentVolume>\
+                         <CurrentMute>{}</CurrentMute>",
                         u8::from(muted.load(Ordering::SeqCst))
                     )
                 }
