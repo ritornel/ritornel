@@ -586,8 +586,13 @@ impl Callback {
             .store(asked_until, Ordering::Relaxed);
         let channels = self.channels;
         let mut written = 0;
+        // Whether the decoder waited for its file as the ring was last looked
+        // at: read before it, so that one that fills the ring just after is
+        // not taken to have left it dry.
+        let mut waited = false;
         for frame in out.chunks_exact_mut(channels) {
             let at = self.time_of(now, written);
+            waited = (self.feed.as_ref()).is_some_and(|feed| feed.starving.waits());
             // The frame before its marker: a decoder writes a marker before
             // the frames past it, so a frame seen here has its marker seen.
             let ready = (self.feed.as_ref()).is_some_and(|feed| feed.ring.slots() >= channels);
@@ -667,6 +672,7 @@ impl Callback {
         self.check_gap = self.began && !self.ended && self.target > 0.0;
         let starved = written < requested
             && self.check_gap
+            && !waited
             && self
                 .feed
                 .as_ref()
@@ -988,6 +994,28 @@ mod tests {
         rig.render(&mut [0.0; 1]);
         assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
         rig.render(&mut [0.0; 5]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_ring_filled_just_after_it_was_found_dry_for_want_of_more_is_no_underrun() {
+        let mut rig = Rig::new(1);
+        let (feed, mut producer) = feed(&[0.5; 4], &[]);
+        let starving = Arc::clone(&feed.starving);
+        rig.install(1, feed, false);
+        rig.send(Message::Play);
+        rig.render(&mut [0.0; 4]);
+        starving.starves(None);
+        // The decoder hands over what came once the ring has been looked at.
+        rig.callback.meanwhile = Some(Box::new(move || {
+            producer.push(0.5).unwrap();
+            starving.fed();
+            std::mem::forget(producer);
+        }));
+        assert_eq!(rig.render(&mut [0.0; 5]), 0);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        // Dry again with no wait, it is one.
+        assert_eq!(rig.render(&mut [0.0; 5]), 1);
         assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 1);
     }
 

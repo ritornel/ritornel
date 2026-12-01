@@ -2680,6 +2680,15 @@ impl Player {
         // A copy fetched answers whatever asked for its track; a failure only
         // the attempt that asked.
         let asked_next = self.fetching_next == Some(fetch);
+        // Still arriving, for a track left since it was fetched: kept, it would
+        // go on arriving for nothing.
+        let left = !(waiting || joins || self.awaits(fetch));
+        if outcome
+            .as_ref()
+            .is_ok_and(|copy| left && copy.arriving().is_some())
+        {
+            return Ok(events);
+        }
         if asked_next
             || (outcome.is_ok()
                 && self

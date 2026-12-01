@@ -3935,10 +3935,17 @@ impl Rig {
 
     /// Hands back the master the player waits for while it still arrives,
     /// come as far as `arrived` milliseconds into its track.
-    fn hand_back_arriving(&mut self, fetch: super::Fetch, arrived: u64) {
+    /// What is left of it once the player has been handed it.
+    fn hand_back_arriving(
+        &mut self,
+        fetch: super::Fetch,
+        arrived: u64,
+    ) -> std::sync::Weak<super::arriving::Arriving> {
         let scratch = crate::testing::Scratch::new();
         let part = scratch.path().join("master.part");
         let arriving = super::arriving::Arriving::made(&part, 1_000, 1, 512);
+        let arriving = Arc::new(arriving);
+        let held = Arc::downgrade(&arriving);
         let mut copies = self
             .library
             .copies(fetch.appearance, self.identity.server_id)
@@ -3951,7 +3958,7 @@ impl Rig {
             whole.asset(),
             whole.duration_ms(),
             whole.path(&roots).unwrap(),
-            Arc::new(arriving),
+            arriving,
         );
         self.fake.arrived(arrived);
         let catalog = Away::new(&self.library, &self.away);
@@ -3960,6 +3967,7 @@ impl Rig {
             .fetched(fetch, Ok(copy), &self.server, Some(&catalog))
             .unwrap();
         self.note(&events);
+        held
     }
 
     /// The tracks at `at` in the album are elsewhere.
@@ -5225,4 +5233,34 @@ fn a_master_is_awaited_until_it_is_played_or_left() {
     rig.stop();
     assert!(!rig.player.awaits(next));
     assert_eq!(rig.player.awaited(), []);
+}
+
+#[test]
+fn a_master_fetched_as_its_track_is_left_is_not_held_when_it_is_handed_over() {
+    for leave in [Rig::stop as fn(&mut Rig), |rig: &mut Rig| {
+        rig.skip(Direction::Next);
+    }] {
+        // The one to play, fetched and not handed over yet.
+        let mut rig = Rig::new();
+        rig.elsewhere(&[0, 1, 2]);
+        rig.play(0);
+        let wanted = rig.player.wanted().unwrap();
+        leave(&mut rig);
+        assert!(rig.hand_back_arriving(wanted, 60_000).upgrade().is_none());
+        // And the one after it.
+        let mut rig = playing_as_it_arrives();
+        let next = rig.player.wanted().unwrap();
+        assert!(next.next);
+        rig.stop();
+        assert!(rig.hand_back_arriving(next, 60_000).upgrade().is_none());
+    }
+    // One paused as it waits is held for when it plays.
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    rig.pause();
+    assert!(rig.hand_back_arriving(wanted, 60_000).upgrade().is_some());
+    rig.resume();
+    assert_eq!(rig.player.state().status, Status::Playing);
 }
