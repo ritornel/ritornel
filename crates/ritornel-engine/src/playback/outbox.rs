@@ -99,6 +99,49 @@ pub(crate) fn record(
     })
 }
 
+/// The record a staged listen is sent as, with what `server` keeps of it
+/// elsewhere.
+fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Error> {
+    let actor = match staged.started.actor_session {
+        Some(row) => server.session_public_id(row)?,
+        None => None,
+    };
+    let pause = if staged
+        .ended
+        .as_ref()
+        .is_some_and(|end| end.end_reason == ritornel_domain::history::EndReason::Shutdown)
+    {
+        server.handoff_pause(staged.started.listen_id)?
+    } else {
+        None
+    };
+    record(staged, actor, pause)
+}
+
+/// Forgets each listen a resume would continue that `library` already holds
+/// as another record, and returns those. A `server.db` put back from a
+/// backup can have a listen open that ended and was delivered before
+/// `library.db` was copied: closed as a crash, it is another record of that
+/// listen, and what is played next is a play of its own rather than more of
+/// the one that ended.
+///
+/// For a server's start, once crashed listens are closed and before any
+/// player is restored. A listen delivered is no longer staged, so it is
+/// asked before any is delivered.
+pub fn forget_superseded_resumes(
+    server: &ServerStore,
+    library: &LibraryStore,
+) -> Result<Vec<crate::Id>, Error> {
+    let mut forgotten = Vec::new();
+    for staged in server.staged_resumes()? {
+        if library.holds_another_record(&record_of(server, &staged)?)? {
+            server.forget_resume(staged.started.listen_id)?;
+            forgotten.push(staged.started.listen_id);
+        }
+    }
+    Ok(forgotten)
+}
+
 /// Delivers the listens whose turn has come to the library, and removes
 /// each from `server.db` once the library has it. `stamps` stamps each send
 /// afresh. A delivery that fails is tried again later, waiting twice as
@@ -176,20 +219,7 @@ pub fn deliver_listens_to(
             .ok_or(Error::Corrupt(
                 "an outbox row for a listen that is not staged",
             ))
-            .and_then(|staged| {
-                let actor = match staged.started.actor_session {
-                    Some(row) => server.session_public_id(row)?,
-                    None => None,
-                };
-                let pause = if staged.ended.as_ref().is_some_and(|end| {
-                    end.end_reason == ritornel_domain::history::EndReason::Shutdown
-                }) {
-                    server.handoff_pause(delivery.listen_id)?
-                } else {
-                    None
-                };
-                record(&staged, actor, pause)
-            })
+            .and_then(|staged| record_of(server, &staged))
             .and_then(|record| (to.ingest)(&record, stamps()));
         match sent {
             Ok(ingested) => {
