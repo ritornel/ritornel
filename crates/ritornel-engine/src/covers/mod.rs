@@ -442,7 +442,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageEr
     // Reserve the output buffer separately from the decoder's working memory.
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
-    let orientation = decoder.orientation()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     Ok(image)

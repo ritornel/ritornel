@@ -219,20 +219,53 @@ fn a_jpeg_with_exif_orientation_is_rotated_before_scaling() {
             Rgb([0, 0, 250])
         }
     });
+    // The left half is red and the right half blue. Check both a quarter turn
+    // (6) and a mirror (2), including the pixel positions after scaling.
+    for (orientation, size, red, blue) in [
+        (6, (32, 64), (16, 8), (16, 56)),
+        (2, (64, 32), (56, 16), (8, 16)),
+    ] {
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut bytes);
+        // Little-endian TIFF with one SHORT entry for Orientation.
+        let mut exif = vec![
+            0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0,
+        ];
+        exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.encode_image(&pixels).unwrap();
+        let cover = rendered(&mut Rig::new(), "cover.jpg", &bytes).unwrap();
+        let image = image::load_from_memory(&cover.bytes).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), size);
+        assert!(image.get_pixel(red.0, red.1)[0] > 200);
+        assert!(image.get_pixel(blue.0, blue.1)[2] > 200);
+    }
+}
+
+#[test]
+fn a_webp_with_unreadable_exif_keeps_its_pixels() {
+    use image::{
+        ExtendedColorType, ImageDecoder, ImageEncoder,
+        codecs::webp::{WebPDecoder, WebPEncoder},
+    };
     let mut bytes = Vec::new();
-    let mut encoder = JpegEncoder::new(&mut bytes);
-    // Little-endian TIFF with one SHORT: Orientation 6 (90 degrees clockwise).
+    let mut encoder = WebPEncoder::new_lossless(&mut bytes);
+    encoder.set_exif_metadata(b"testExif".to_vec()).unwrap();
     encoder
-        .set_exif_metadata(vec![
-            0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
-        ])
+        .write_image(&[255, 0, 0, 0, 0, 255], 2, 1, ExtendedColorType::Rgb8)
         .unwrap();
-    encoder.encode_image(&pixels).unwrap();
-    let cover = rendered(&mut Rig::new(), "cover.jpg", &bytes).unwrap();
-    let image = image::load_from_memory(&cover.bytes).unwrap().to_rgb8();
-    assert_eq!(image.dimensions(), (32, 64));
-    assert!(image.get_pixel(16, 8)[0] > 200);
-    assert!(image.get_pixel(16, 56)[2] > 200);
+    // The encoder writes EXIF last. Leave its chunk header and all image data intact.
+    assert!(bytes.ends_with(b"testExif"));
+    bytes.pop();
+    assert!(
+        WebPDecoder::new(std::io::Cursor::new(&bytes))
+            .unwrap()
+            .orientation()
+            .is_err()
+    );
+    let decoded = super::decode(&bytes).unwrap().to_rgb8();
+    assert_eq!(decoded.dimensions(), (2, 1));
+    assert_eq!(decoded.as_raw(), &[255, 0, 0, 0, 0, 255]);
 }
 
 #[test]

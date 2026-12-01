@@ -1617,6 +1617,9 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        for extension in ["db-wal", "db-shm"] {
+            assert!(!path.with_extension(extension).try_exists().unwrap());
+        }
     }
 
     #[test]

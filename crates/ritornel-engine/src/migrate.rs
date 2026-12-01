@@ -178,7 +178,7 @@ fn pending_slice<'a>(
     Ok((known, recorded.len(), shipped.as_slice()))
 }
 
-/// Checks the ledger before enabling WAL, including for a new or older database.
+/// Accepts an empty ledger or a prefix of the shipped migrations with matching checksums.
 pub(crate) fn check_compatible(
     connection: &Connection,
     migrations: &[Migration],

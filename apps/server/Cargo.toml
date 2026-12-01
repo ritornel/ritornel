@@ -65,8 +65,9 @@ hyper-util = { version = "0.1.21", features = ["service", "tokio", "client-legac
 # (`src/tls.rs`). Both are already in the lock file and the hub's build,
 # under the HTTP clients, with the same provider. TLS 1.2 is left out.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
-tokio-io-timeout = "1.2.1"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+# Times out blocked writes on the listener, including TLS flushes.
+tokio-io-timeout = "1.2.1"
 # Compares a presented credential with the server's own in constant time.
 # It is already in the lock file, under the engine's signing key.
 subtle = "2.6.1"

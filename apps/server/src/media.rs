@@ -155,11 +155,10 @@ impl Shared {
         let mut queue = self.lock();
         queue.stopping = true;
         // A closure can own another request guard. Drop it outside the queue lock.
-        let waiting = std::mem::take(&mut queue.waiting);
-        let colors = std::mem::take(&mut queue.colors);
+        let _waiting = std::mem::take(&mut queue.waiting);
+        let _colors = std::mem::take(&mut queue.colors);
         drop(queue);
         self.ready.notify_all();
-        drop((waiting, colors));
     }
 }
 

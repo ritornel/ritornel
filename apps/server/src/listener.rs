@@ -12,12 +12,15 @@
 //! POST /v1/link                  a satellite joining, with an invite's secret
 //! GET  /v1/audio/{appearanceId}/{sourceItemId}/{revision}
 //!                                a master, for a satellite, with its link session
+//! GET  /v1/stream/{token}/{name} a track or cover under a renderer grant
 //! ```
 //!
 //! A connection is one of at most `Bounds::max_connections` being served,
 //! and has `Bounds::header_wait` to send a request, so connections that
 //! say nothing cost a bounded number of file descriptors for a bounded
-//! time. That holds before any credential is checked.
+//! time. That holds before any credential is checked. A blocked socket write
+//! expires after 60 seconds, including after a WebSocket upgrade. A renderer
+//! can pause an authorized audio GET until the grant is revoked.
 //!
 //! Every route but the descriptor needs a credential, loopback included,
 //! because any web page can send a request to `127.0.0.1`. The one
@@ -37,6 +40,9 @@
 //! message.
 
 mod cache;
+mod writes;
+
+use writes::{RendererAudio, WritePolicy};
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -81,9 +87,6 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The most a connection may send as the head of a request. The requests
 /// of this contract are a line, a credential and a few headers.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
-
-/// How long a peer may leave a socket write blocked, even on the final body chunk.
-const WRITE_IDLE: Duration = Duration::from_secs(60);
 
 /// The legacy webview `Origin` allowed on `/v1/ws` when paired with a
 /// ticket. Keeping this narrow allowlist blocks browser pages while still
@@ -360,9 +363,12 @@ async fn serve_http<S>(
     // deadline no longer applies.
     let asked = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&asked);
+    let policy = WritePolicy::default();
+    let stream = policy.clone().stream(stream);
     let router = router
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let seen = Arc::clone(&seen);
+            let policy = policy.clone();
             async move {
                 if !seen.load(Ordering::Relaxed) {
                     // Past the deadline it is not served, however the
@@ -372,7 +378,9 @@ async fn serve_http<S>(
                     }
                     seen.store(true, Ordering::Relaxed);
                 }
-                next.run(request).await
+                let mut response = next.run(request).await;
+                policy.for_response(response.extensions_mut().remove::<RendererAudio>());
+                response
             }
         }))
         .layer(Extension(secure));
@@ -381,13 +389,8 @@ async fn serve_http<S>(
     http.timer(TokioTimer::new())
         .header_read_timeout(header_wait)
         .max_buf_size(MAX_HEAD_BYTES);
-    let mut stream = tokio_io_timeout::TimeoutWriter::new(stream);
-    stream.set_timeout(Some(WRITE_IDLE));
     let connection = http
-        .serve_connection(
-            TokioIo::new(Box::pin(stream)),
-            TowerToHyperService::new(router),
-        )
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
         .with_upgrades();
     tokio::pin!(connection);
     let mut waiting_for_first = true;
@@ -902,6 +905,7 @@ pub(crate) async fn stream_file(
     let Some((entry, mut ended)) = core.stream_tokens.lookup(&token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let renderer = RendererAudio(ended.clone());
     let serve = async {
         if name == "cover.jpg" {
             let Some(id) = entry.art_id else {
@@ -936,7 +940,7 @@ pub(crate) async fn stream_file(
             .header("transferMode.dlna.org", "Streaming")
             .header("contentFeatures.dlna.org", crate::external::upnp::FEATURES);
         let fetching = method == Method::GET;
-        let response = cache::ranged(
+        let mut response = cache::ranged(
             response,
             entry.facts.size_bytes,
             None,
@@ -946,6 +950,7 @@ pub(crate) async fn stream_file(
         )
         .await;
         if fetching && response.status().is_success() {
+            response.extensions_mut().insert(renderer);
             entry
                 .audio_hits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1113,16 +1118,17 @@ impl Wire for WebSocket {
 
 #[cfg(test)]
 mod tests {
+    use super::writes::WRITE_IDLE;
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
-    #[tokio::test(start_paused = true)]
-    async fn a_blocked_response_releases_the_connection() {
-        // One byte of capacity keeps the response blocked as soon as it starts.
-        let (mut client, stream) = tokio::io::duplex(1);
-        let (_stop, stopping) = watch::channel(false);
-        let router = Router::new().route("/", get(|| async { "audio response" }));
-        let header_wait = WRITE_IDLE * 4;
+    fn serve_on_duplex(
+        router: Router,
+    ) -> (BufReader<DuplexStream>, JoinHandle<()>, watch::Sender<bool>) {
+        // One byte of capacity keeps each response blocked until the client reads.
+        let (client, stream) = tokio::io::duplex(1);
+        let (stop, stopping) = watch::channel(false);
+        let header_wait = WRITE_IDLE * 8;
         let served = tokio::spawn(serve_http(
             stream,
             Secure(false),
@@ -1131,11 +1137,14 @@ mod tests {
             stopping,
             header_wait,
         ));
+        (BufReader::new(client), served, stop)
+    }
+
+    async fn read_headers(client: &mut BufReader<DuplexStream>, path: &str) {
         client
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
             .await
             .unwrap();
-        let mut client = BufReader::new(client);
         let mut header = String::new();
         loop {
             header.clear();
@@ -1144,15 +1153,56 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_response_releases_the_connection() {
+        let router = Router::new().route("/", get(|| async { "audio response" }));
+        let (mut client, served, _stop) = serve_on_duplex(router);
+        read_headers(&mut client, "/").await;
         // Even a transfer longer than the deadline stays open while bytes move.
         for byte in b"aud" {
             tokio::time::advance(WRITE_IDLE / 2).await;
             assert_eq!(client.read_u8().await.unwrap(), *byte);
         }
-        // Leave the last bytes blocked.
         tokio::time::timeout(WRITE_IDLE * 2, served)
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_renderer_can_resume_and_only_its_track_is_exempt() {
+        for revoke in [false, true] {
+            let (lease, grant) = watch::channel(());
+            let router = Router::new()
+                .route(
+                    STREAM_ROUTE,
+                    get(move || async move { (Extension(RendererAudio(grant)), "track") }),
+                )
+                .route("/", get(|| async { "ordinary response" }));
+            let (mut client, served, _stop) = serve_on_duplex(router);
+            read_headers(&mut client, "/v1/stream/grant/track.flac").await;
+            assert_eq!(client.read_u8().await.unwrap(), b't');
+            tokio::time::advance(WRITE_IDLE * 3).await;
+            let mut resumed = [0; 2];
+            client.read_exact(&mut resumed).await.unwrap();
+            assert_eq!(&resumed, b"ra");
+            if revoke {
+                drop(lease);
+                tokio::time::timeout(WRITE_IDLE / 2, served)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                client.read_exact(&mut resumed).await.unwrap();
+                assert_eq!(&resumed, b"ck");
+                read_headers(&mut client, "/").await;
+                tokio::time::timeout(WRITE_IDLE * 2, served)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
     }
 }
