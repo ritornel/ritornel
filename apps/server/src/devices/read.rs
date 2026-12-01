@@ -1,7 +1,7 @@
 //! Reading a device: what it says it is, what is on it, its logs, and what
 //! the last run left on it. Nothing is written to it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ritornel_contract::{
@@ -12,7 +12,10 @@ use ritornel_device::{
     DeviceError, DeviceSession, Expected, InventoryScope, Logging, Marker, Object, ObjectKey,
     ObjectPath, Probe, Signature, Storage, Token,
 };
-use ritornel_engine::sync::{MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget, reads_needed};
+use ritornel_engine::sync::{
+    Doubt, DoubtFound, DoubtTarget, MarkerState, ReadRecord, Seen, StoredProbe, SyncTarget,
+    reads_needed,
+};
 use ritornel_engine::{
     DeviceLogInventory, DeviceLogRead, Error, Id, LibraryStore, SystemTimekeeper, Timekeeper,
 };
@@ -238,10 +241,12 @@ fn read_session(
     let inventory = core.new_token()?;
     let objects = take_inventory(session.as_mut(), target, inventory, stopped)?;
     let inventory_at_ms = core.now_ms();
+    let description = here.driver.description();
+    let key_kind = description.key_kind;
+    let logs_plays = description.logs_plays;
     let probe = stored(here, &probe, &storage, inventory_at_ms);
 
-    let logs_plays = here.driver.description().logs_plays;
-    let (state, in_doubt) = core
+    let (state, in_doubt, live_keys) = core
         .with_library(|_, library| -> Result<_, Error> {
             library.record_sync_read(
                 target.id,
@@ -257,26 +262,29 @@ fn read_session(
             let in_doubt = if state.needs_adopting() {
                 Vec::new()
             } else {
-                library.sync_in_doubt(target.id)?
+                library.sync_in_doubt(target.id, key_kind)?
             };
-            Ok((state, in_doubt))
+            let live_keys: HashSet<ObjectKey> = if in_doubt
+                .iter()
+                .any(|doubt| matches!(doubt.target, DoubtTarget::ByContent { .. }))
+            {
+                library
+                    .sync_recorded(target.id, key_kind)?
+                    .0
+                    .into_iter()
+                    .map(|baseline| baseline.object_key)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            Ok((state, in_doubt, live_keys))
         })
         .ok_or(ReadFailed::Closed)??;
 
     if !in_doubt.is_empty() {
-        let mut found = HashMap::new();
-        for path in in_doubt {
-            if stopped() {
-                return Err(ReadFailed::Stopped);
-            }
-            let there = match ObjectPath::new(&path) {
-                Some(key) => whole(session.as_mut(), &ObjectKey::Path(key))?,
-                None => None,
-            };
-            found.insert(path, there);
-        }
+        let found = settle_lookup(session.as_mut(), &objects, &live_keys, &in_doubt, stopped)?;
         let settled = core
-            .with_library(|_, library| library.sync_settle(target.id, found))
+            .with_library(|_, library| library.sync_settle(target.id, key_kind, found))
             .ok_or(ReadFailed::Closed)??;
         if settled.done > 0 || settled.not_done > 0 || settled.conflicts > 0 {
             core.synced().changed(device, &[SyncDeviceChange::Music]);
@@ -290,14 +298,14 @@ fn read_session(
         );
     }
     let (baselines, doubted) = core
-        .with_library(|_, library| library.sync_recorded(target.id))
+        .with_library(|_, library| library.sync_recorded(target.id, key_kind))
         .ok_or(ReadFailed::Closed)??;
     let baselines = if state.needs_adopting() {
         Vec::new()
     } else {
         baselines
     };
-    let (ask, sign) = reads_needed(&baselines, &objects, &doubted);
+    let (ask, mut sign) = reads_needed(&baselines, &objects, &doubted);
     if stopped() {
         return Err(ReadFailed::Stopped);
     }
@@ -305,24 +313,38 @@ fn read_session(
     if stopped() {
         return Err(ReadFailed::Stopped);
     }
-    let asked: BTreeMap<String, Option<Object>> =
-        ask.iter().filter_map(path_of).zip(found).collect();
+    let asked: BTreeMap<ObjectKey, Option<Object>> = ask.iter().cloned().zip(found).collect();
+    // A doubted or length-changed object that was absent from inventory but
+    // returned by `stat` still needs its signature verified before the planner
+    // or play reader may trust it.
+    for baseline in &baselines {
+        let key = &baseline.object_key;
+        if let Some(Some(object)) = asked.get(key)
+            && (object.bytes != baseline.signature.bytes || doubted.contains(key))
+            && !sign.contains(key)
+        {
+            sign.push(key.clone());
+        }
+    }
     let mut signed = BTreeMap::new();
     for key in &sign {
         if stopped() {
             return Err(ReadFailed::Stopped);
         }
-        if let Some(path) = path_of(key) {
-            let signature = match signature(session.as_mut(), key) {
-                Ok(found) => found,
-                Err(error @ (DeviceError::Unsupported | DeviceError::Io(_))) => {
-                    warn!(device = %target.id, %path, %error, "could not read a device file's signature");
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
-            signed.insert(path, signature);
-        }
+        let signature = match signature(session.as_mut(), key) {
+            Ok(found) => found,
+            Err(error @ (DeviceError::Unsupported | DeviceError::Io(_))) => {
+                warn!(
+                    device = %target.id,
+                    key = %key.to_storage(),
+                    %error,
+                    "could not read a device file's signature"
+                );
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        signed.insert(key.clone(), signature);
     }
     let seen = Seen {
         objects,
@@ -388,11 +410,100 @@ fn read_session(
     })
 }
 
-pub(super) fn path_of(key: &ObjectKey) -> Option<String> {
-    match key {
-        ObjectKey::Path(path) => Some(path.as_str().to_owned()),
-        ObjectKey::Persistent(_) => None,
+/// Looks up each action in `in_doubt` on the device: by key when the
+/// destination key was known before write, or by unambiguous 1-to-1 content
+/// match against unrecorded, non-excluded objects in `objects` when the device
+/// assigns persistent keys on write.
+fn settle_lookup(
+    session: &mut dyn DeviceSession,
+    objects: &[Object],
+    live_keys: &HashSet<ObjectKey>,
+    in_doubt: &[Doubt],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<DoubtFound>, ReadFailed> {
+    let mut demand: HashMap<Expected, usize> = HashMap::new();
+    for doubt in in_doubt {
+        if let DoubtTarget::ByContent { expected, .. } = &doubt.target {
+            *demand.entry(*expected).or_insert(0) += 1;
+        }
     }
+    let mut checked: HashMap<ObjectKey, Option<Expected>> = HashMap::new();
+    let mut claimed: HashSet<ObjectKey> = HashSet::new();
+    let mut read_key = |session: &mut dyn DeviceSession,
+                        key: &ObjectKey|
+     -> Result<Option<Expected>, ReadFailed> {
+        if let Some(cached) = checked.get(key) {
+            return Ok(*cached);
+        }
+        if stopped() {
+            return Err(ReadFailed::Stopped);
+        }
+        let found = whole(session, key)?;
+        checked.insert(key.clone(), found);
+        Ok(found)
+    };
+    let mut results = Vec::with_capacity(in_doubt.len());
+    for doubt in in_doubt {
+        if stopped() {
+            return Err(ReadFailed::Stopped);
+        }
+        let old = match &doubt.old_key {
+            Some(key) => read_key(session, key)?,
+            None => None,
+        };
+        let (new, metadata_unverified) = match &doubt.target {
+            DoubtTarget::None => (None, false),
+            DoubtTarget::Key(key) => (
+                read_key(session, key)?.map(|found| (key.clone(), found)),
+                false,
+            ),
+            DoubtTarget::ByContent {
+                expected,
+                exclude_keys,
+            } => {
+                // If multiple in-doubt writes expect identical bytes, ownership
+                // between them is ambiguous: leave any matching object unmanaged.
+                if demand.get(expected).copied().unwrap_or(0) != 1 {
+                    (None, false)
+                } else {
+                    let mut matched: Option<ObjectKey> = None;
+                    let mut ambiguous = false;
+                    for object in objects {
+                        if object.bytes != expected.signature.bytes
+                            || live_keys.contains(&object.key)
+                            || exclude_keys.contains(&object.key)
+                            || claimed.contains(&object.key)
+                        {
+                            continue;
+                        }
+                        if stopped() {
+                            return Err(ReadFailed::Stopped);
+                        }
+                        if whole_if(session, &object.key, Some(*expected))? == Some(*expected) {
+                            if matched.is_some() {
+                                ambiguous = true;
+                                break;
+                            }
+                            matched = Some(object.key.clone());
+                        }
+                    }
+                    if !ambiguous && let Some(key) = matched {
+                        claimed.insert(key.clone());
+                        (Some((key, *expected)), true)
+                    } else {
+                        (None, false)
+                    }
+                }
+            }
+        };
+        results.push(DoubtFound {
+            row: doubt.row,
+            new,
+            metadata_unverified,
+            old,
+        });
+    }
+    Ok(results)
 }
 
 /// The signature of what is at `key`: `None` where nothing is. What is there
@@ -738,5 +849,198 @@ mod tests {
         let read = read_logs(&mut device, &stopped);
         assert!(matches!(read, Err(ReadFailed::Stopped)));
         assert_eq!(device.reads.get(), 2);
+    }
+
+    struct InMemory {
+        files: HashMap<ObjectKey, Vec<u8>>,
+        whole_calls: Cell<usize>,
+    }
+
+    impl InMemory {
+        fn expected_of(bytes: &[u8]) -> Expected {
+            let mut raw = [0u8; 32];
+            for (i, byte) in bytes.iter().enumerate() {
+                raw[i % 32] = raw[i % 32].wrapping_add(byte.wrapping_add(i as u8));
+            }
+            let digest = ritornel_device::Digest(raw);
+            Expected {
+                signature: Signature {
+                    bytes: bytes.len() as u64,
+                    sampled: digest,
+                },
+                digest,
+            }
+        }
+    }
+
+    impl DeviceSession for InMemory {
+        fn probe(&mut self) -> Result<Probe> {
+            Err(DeviceError::Unsupported)
+        }
+        fn inventory(
+            &mut self,
+            _: &InventoryScope,
+            _: Option<u64>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<InventoryPage> {
+            Err(DeviceError::Unsupported)
+        }
+        fn stat(&mut self, _: &[ObjectKey]) -> Result<Vec<Option<Object>>> {
+            Err(DeviceError::Unsupported)
+        }
+        fn read_range(&mut self, _: &ObjectKey, _: u64, _: usize) -> Result<Vec<u8>> {
+            Err(DeviceError::Unsupported)
+        }
+        fn signature(&mut self, key: &ObjectKey) -> Result<Signature> {
+            self.files
+                .get(key)
+                .map(|bytes| Self::expected_of(bytes).signature)
+                .ok_or(DeviceError::NotFound)
+        }
+        fn whole(&mut self, key: &ObjectKey) -> Result<Expected> {
+            self.whole_calls.set(self.whole_calls.get() + 1);
+            self.files
+                .get(key)
+                .map(|bytes| Self::expected_of(bytes))
+                .ok_or(DeviceError::NotFound)
+        }
+        fn play_logs(&mut self) -> Result<Vec<PlayLog>> {
+            Ok(Vec::new())
+        }
+        fn read_play_log(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
+            Err(DeviceError::NotFound)
+        }
+        fn storage(&mut self) -> Result<Storage> {
+            Err(DeviceError::Unsupported)
+        }
+        fn read_marker(&mut self, _: Marker) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn put(&mut self, _: &Authority, _: Put<'_>, _: &dyn Progress) -> Result<Object> {
+            Err(DeviceError::Unsupported)
+        }
+        fn delete(&mut self, _: &Authority, _: &ObjectKey, _: Signature) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn write_marker(&mut self, _: &Authority, _: Marker, _: &str) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn remove_marker(&mut self, _: &Authority, _: Marker) -> Result<()> {
+            Err(DeviceError::Unsupported)
+        }
+        fn clear_partial(&mut self, _: &Authority) -> Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn close(self: Box<Self>, _: Close) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn settle_lookup_matches_unambiguous_content_and_respects_exclusions() {
+        let wanted_bytes = b"newly uploaded mp3 bytes".to_vec();
+        let other_same_len = b"some other song same len".to_vec();
+        assert_eq!(wanted_bytes.len(), other_same_len.len());
+        let expected = InMemory::expected_of(&wanted_bytes);
+
+        let live_key = ObjectKey::Persistent(1);
+        let pre_existing_unmanaged = ObjectKey::Persistent(2);
+        let wrong_key = ObjectKey::Persistent(3);
+        let landed_key = ObjectKey::Persistent(4);
+        let mut session = InMemory {
+            files: HashMap::from([
+                (live_key.clone(), wanted_bytes.clone()),
+                (pre_existing_unmanaged.clone(), wanted_bytes.clone()),
+                (wrong_key.clone(), other_same_len),
+                (landed_key.clone(), wanted_bytes.clone()),
+            ]),
+            whole_calls: Cell::new(0),
+        };
+        let obj = |key: &ObjectKey| Object {
+            key: key.clone(),
+            path: "01 Track.mp3".to_owned(),
+            bytes: wanted_bytes.len() as u64,
+            modified_ms: None,
+        };
+        let objects = vec![
+            obj(&live_key),
+            obj(&pre_existing_unmanaged),
+            obj(&wrong_key),
+            obj(&landed_key),
+        ];
+        let live_keys = HashSet::from([live_key.clone()]);
+
+        // Unambiguous single doubt excludes live_key AND pre_existing_unmanaged, claiming landed_key.
+        let single = vec![Doubt {
+            row: 10,
+            target: DoubtTarget::ByContent {
+                expected,
+                exclude_keys: vec![pre_existing_unmanaged.clone()],
+            },
+            old_key: None,
+        }];
+        let found = settle_lookup(&mut session, &objects, &live_keys, &single, &|| false).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].row, 10);
+        assert_eq!(found[0].new, Some((landed_key.clone(), expected)));
+        assert!(found[0].metadata_unverified);
+        // whole() was called only once (for landed_key); live, excluded, and wrong-sig skipped it.
+        assert_eq!(session.whole_calls.get(), 1);
+
+        // If the write never landed (only live + excluded unmanaged exist), recovery claims nothing.
+        let before_upload = vec![
+            obj(&live_key),
+            obj(&pre_existing_unmanaged),
+            obj(&wrong_key),
+        ];
+        let found =
+            settle_lookup(&mut session, &before_upload, &live_keys, &single, &|| false).unwrap();
+        assert_eq!(found[0].new, None);
+        assert!(!found[0].metadata_unverified);
+
+        // Two doubts expecting identical bytes are ambiguous: neither claims landed_key.
+        let two_doubts = vec![
+            Doubt {
+                row: 10,
+                target: DoubtTarget::ByContent {
+                    expected,
+                    exclude_keys: vec![pre_existing_unmanaged.clone()],
+                },
+                old_key: None,
+            },
+            Doubt {
+                row: 11,
+                target: DoubtTarget::ByContent {
+                    expected,
+                    exclude_keys: vec![pre_existing_unmanaged.clone()],
+                },
+                old_key: None,
+            },
+        ];
+        let found =
+            settle_lookup(&mut session, &objects, &live_keys, &two_doubts, &|| false).unwrap();
+        assert_eq!(found[0].new, None);
+        assert_eq!(found[1].new, None);
+
+        // Two unexcluded matching objects for one doubt are also ambiguous: claim neither.
+        let extra_key = ObjectKey::Persistent(5);
+        session
+            .files
+            .insert(extra_key.clone(), wanted_bytes.clone());
+        let two_candidates = vec![
+            obj(&live_key),
+            obj(&pre_existing_unmanaged),
+            obj(&landed_key),
+            obj(&extra_key),
+        ];
+        let found = settle_lookup(&mut session, &two_candidates, &live_keys, &single, &|| {
+            false
+        })
+        .unwrap();
+        assert_eq!(found[0].new, None);
+        assert!(!found[0].metadata_unverified);
     }
 }

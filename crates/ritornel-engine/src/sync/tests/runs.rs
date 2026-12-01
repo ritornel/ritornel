@@ -9,7 +9,10 @@ use ritornel_contract::{
     SyncDeviceLogging, SyncDeviceOutcome, SyncDeviceResolution, SyncDeviceRunError,
     SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceStepName,
 };
-use ritornel_device::{Digest, Expected, RootMarker, Signature, Token, VolumeIdentity};
+use ritornel_device::{
+    Digest, Expected, ObjectKey, ObjectKeyKind, ObjectPath, RootMarker, Signature, Token,
+    VolumeIdentity,
+};
 
 use crate::playback::tests::{ALBUM, catalog};
 use crate::sync::*;
@@ -210,12 +213,14 @@ impl Rig {
     fn issue(&self, n: u8, results: Vec<WindowResult>, ordinals: &[u64]) -> Result<(), Error> {
         self.library.sync_window(
             run_id(n),
+            ObjectKeyKind::Path,
             results,
             ordinals
                 .iter()
                 .map(|ordinal| Issue {
                     ordinal: *ordinal,
                     expect_new: Some(expected(u8::try_from(*ordinal).unwrap() + 1)),
+                    exclude_keys: Vec::new(),
                 })
                 .collect(),
         )
@@ -233,6 +238,7 @@ fn done(ordinal: u64) -> WindowResult {
     WindowResult {
         ordinal,
         settled: Some(Settled::Done { old_remains: false }),
+        written_key: None,
         failed: None,
     }
 }
@@ -252,6 +258,7 @@ fn a_window_is_issued_in_the_transaction_that_records_the_one_before() {
     let failed = WindowResult {
         ordinal: 1,
         settled: Some(Settled::NotDone),
+        written_key: None,
         failed: Some(("failed", SyncDeviceActionErrorCode::NoSpace, None)),
     };
     at.issue(1, vec![done(0), failed], &[2]).unwrap();
@@ -430,11 +437,21 @@ fn a_later_runs_rows_take_the_place_of_an_earlier_ones_but_for_what_is_in_doubt(
         .unwrap();
     let left = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
     assert_eq!(left.len(), 1);
-    assert_eq!(at.library.sync_in_doubt(at.target).unwrap().len(), 1);
+    let doubts = at
+        .library
+        .sync_in_doubt(at.target, ObjectKeyKind::Path)
+        .unwrap();
+    assert_eq!(doubts.len(), 1);
     at.library
         .sync_settle(
             at.target,
-            [("Music/0.flac".to_owned(), None)].into_iter().collect(),
+            ObjectKeyKind::Path,
+            vec![DoubtFound {
+                row: doubts[0].row,
+                new: None,
+                metadata_unverified: false,
+                old: None,
+            }],
         )
         .unwrap();
     at.frozen(4, 0, false);
@@ -488,6 +505,7 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
     let failed = WindowResult {
         ordinal: 0,
         settled: None,
+        written_key: None,
         failed: Some(("failed", SyncDeviceActionErrorCode::PrepareFailed, None)),
     };
     at.issue(2, vec![failed], &[]).unwrap();
@@ -633,7 +651,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         appearance: 1,
         id: Id::from_bytes([1; 16]),
         album: None,
-        path: "Music/1.flac".to_owned(),
+        object_key: ObjectKey::Path(ObjectPath::new("Music/1.flac").unwrap()),
         key: ProjectionKey::from_bytes([7; 32]),
         signature: expected(1).signature,
     };
@@ -679,9 +697,16 @@ fn a_changed_file_stays_in_doubt_until_a_later_run_says_what_it_is() {
     let conflict = WindowResult {
         ordinal: 0,
         settled: None,
+        written_key: None,
         failed: Some(("conflict", SyncDeviceActionErrorCode::ChangedOnDevice, None)),
     };
-    let doubted = || at.library.sync_recorded(at.target).unwrap().1.len();
+    let doubted = || {
+        at.library
+            .sync_recorded(at.target, ObjectKeyKind::Path)
+            .unwrap()
+            .1
+            .len()
+    };
     let held = |n: u8| {
         at.count(&format!(
             "SELECT count(*) FROM sync_action a JOIN sync_run r ON r.id = a.run_id
@@ -1023,4 +1048,429 @@ fn expected_rules_revision_guards_updates_and_increments_on_save() {
     let updated = at.library.sync_target(at.target).unwrap().unwrap();
     assert_eq!(updated.rules_revision, 1);
     assert_eq!(updated.rules.len(), 1);
+}
+
+#[test]
+fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
+    let at = rig();
+    at.open(1, true).unwrap();
+    let (appearance, item, revision): (i64, i64, i64) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT ta.id, si.id, si.current_revision_id
+                 FROM track_appearance ta
+                 JOIN source_item si ON si.current_recording_id = ta.recording_id
+                 ORDER BY ta.id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let mut pending = row(0, Kind::Add, Reason::Rule);
+    pending.path = Some(format!("pending:{}", pending.id));
+    let proj = ProjectionKey::from_bytes([0x5a; 32]);
+    at.library
+        .freeze_sync_run(
+            run_id(1),
+            FrozenRun {
+                session: Token([1; 16]),
+                inventory: Token([2; 16]),
+                inventory_at_ms: T0,
+                library_revision: 1,
+                probe: probe(),
+                actions: vec![FrozenAction {
+                    row: pending,
+                    appearance: Some(appearance),
+                    source: Some((item, revision)),
+                    object: None,
+                    key: Some(proj),
+                    expect_old: None,
+                    left_out: None,
+                }],
+            },
+        )
+        .unwrap();
+    at.library.begin_sync_epoch(run_id(1), 1, ROOT).unwrap();
+    at.library.sync_set_up(run_id(1)).unwrap();
+
+    at.library
+        .sync_window(
+            run_id(1),
+            ObjectKeyKind::Persistent,
+            Vec::new(),
+            vec![Issue {
+                ordinal: 0,
+                expect_new: Some(expected(1)),
+                exclude_keys: Vec::new(),
+            }],
+        )
+        .unwrap();
+
+    // Settling without the device-assigned key is refused (never writes placeholder to sync_object).
+    let missing_key = at.library.sync_window(
+        run_id(1),
+        ObjectKeyKind::Persistent,
+        vec![WindowResult {
+            ordinal: 0,
+            settled: Some(Settled::Done { old_remains: false }),
+            written_key: None,
+            failed: None,
+        }],
+        Vec::new(),
+    );
+    assert!(missing_key.is_err());
+    assert_eq!(at.count("SELECT count(*) FROM sync_object"), 0);
+
+    // Passing the device-assigned Persistent key records it on both sync_object and sync_action.
+    let assigned = ObjectKey::Persistent(0x0100_018d);
+    at.library
+        .sync_window(
+            run_id(1),
+            ObjectKeyKind::Persistent,
+            vec![WindowResult {
+                ordinal: 0,
+                settled: Some(Settled::Done { old_remains: false }),
+                written_key: Some(assigned.clone()),
+                failed: None,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+
+    let (baselines, _) = at
+        .library
+        .sync_recorded(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0].object_key, assigned);
+    assert_eq!(baselines[0].key, proj);
+    let stored_action_key: String = at
+        .library
+        .read(|connection| {
+            Ok(
+                connection.query_row("SELECT object_key FROM sync_action LIMIT 1", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(stored_action_key, assigned.to_storage());
+}
+
+#[test]
+fn persistent_key_content_settle_zeros_metadata_and_handles_replace_with_old_remains() {
+    let at = rig();
+    at.open(1, true).unwrap();
+    let (appearance, item, revision): (i64, i64, i64) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT ta.id, si.id, si.current_revision_id
+                 FROM track_appearance ta
+                 JOIN source_item si ON si.current_recording_id = ta.recording_id
+                 ORDER BY ta.id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let mut pending_add = row(0, Kind::Add, Reason::Rule);
+    pending_add.path = Some(format!("pending:{}", pending_add.id));
+    let proj = ProjectionKey::from_bytes([0xab; 32]);
+    at.library
+        .freeze_sync_run(
+            run_id(1),
+            FrozenRun {
+                session: Token([1; 16]),
+                inventory: Token([2; 16]),
+                inventory_at_ms: T0,
+                library_revision: 1,
+                probe: probe(),
+                actions: vec![FrozenAction {
+                    row: pending_add,
+                    appearance: Some(appearance),
+                    source: Some((item, revision)),
+                    object: None,
+                    key: Some(proj),
+                    expect_old: None,
+                    left_out: None,
+                }],
+            },
+        )
+        .unwrap();
+    at.library.begin_sync_epoch(run_id(1), 1, ROOT).unwrap();
+    at.library.sync_set_up(run_id(1)).unwrap();
+    let pre_existing = ObjectKey::Persistent(0x99);
+    at.library
+        .sync_window(
+            run_id(1),
+            ObjectKeyKind::Persistent,
+            Vec::new(),
+            vec![Issue {
+                ordinal: 0,
+                expect_new: Some(expected(1)),
+                exclude_keys: vec![pre_existing.clone()],
+            }],
+        )
+        .unwrap();
+    // Simulate crash while issued.
+    at.library.close_open_sync_runs(|_| false).unwrap();
+
+    let doubts = at
+        .library
+        .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    assert_eq!(doubts.len(), 1);
+    assert_eq!(
+        doubts[0].target,
+        DoubtTarget::ByContent {
+            expected: expected(1),
+            exclude_keys: vec![pre_existing],
+        }
+    );
+    assert_eq!(doubts[0].old_key, None);
+
+    let first_key = ObjectKey::Persistent(0x200);
+    let settled = at
+        .library
+        .sync_settle(
+            at.target,
+            ObjectKeyKind::Persistent,
+            vec![DoubtFound {
+                row: doubts[0].row,
+                new: Some((first_key.clone(), expected(1))),
+                metadata_unverified: true,
+                old: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(settled.done, 1);
+
+    let (baselines, _) = at
+        .library
+        .sync_recorded(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0].object_key, first_key);
+    assert_eq!(baselines[0].key, proj.without_metadata());
+    assert_eq!(
+        proj.changed_since(&baselines[0].key),
+        Some(crate::transcode::Changed::Tags)
+    );
+
+    // Now test a persistent-key Replace cut off after upload and before old deletion.
+    let old_row = baselines[0].object;
+    at.open(2, false).unwrap();
+    let mut pending_replace = row(0, Kind::Replace, Reason::Audio);
+    pending_replace.path = Some(format!("pending:{}", pending_replace.id));
+    let proj2 = ProjectionKey::from_bytes([0xcd; 32]);
+    at.library
+        .freeze_sync_run(
+            run_id(2),
+            FrozenRun {
+                session: Token([1; 16]),
+                inventory: Token([3; 16]),
+                inventory_at_ms: T0 + 1000,
+                library_revision: 2,
+                probe: probe(),
+                actions: vec![FrozenAction {
+                    row: pending_replace,
+                    appearance: Some(appearance),
+                    source: Some((item, revision)),
+                    object: Some(old_row),
+                    key: Some(proj2),
+                    expect_old: Some(expected(1).signature),
+                    left_out: None,
+                }],
+            },
+        )
+        .unwrap();
+    at.library
+        .sync_window(
+            run_id(2),
+            ObjectKeyKind::Persistent,
+            Vec::new(),
+            vec![Issue {
+                ordinal: 0,
+                expect_new: Some(expected(2)),
+                exclude_keys: Vec::new(),
+            }],
+        )
+        .unwrap();
+    at.library.close_open_sync_runs(|_| false).unwrap();
+
+    let doubts = at
+        .library
+        .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    assert_eq!(doubts.len(), 1);
+    assert_eq!(
+        doubts[0].target,
+        DoubtTarget::ByContent {
+            expected: expected(2),
+            exclude_keys: Vec::new(),
+        }
+    );
+    assert_eq!(doubts[0].old_key, Some(first_key.clone()));
+
+    let second_key = ObjectKey::Persistent(0x201);
+    let settled = at
+        .library
+        .sync_settle(
+            at.target,
+            ObjectKeyKind::Persistent,
+            vec![DoubtFound {
+                row: doubts[0].row,
+                new: Some((second_key.clone(), expected(2))),
+                metadata_unverified: true,
+                old: Some(expected(1)),
+            }],
+        )
+        .unwrap();
+    assert_eq!(settled.done, 1);
+
+    // Both old (still present on device) and new (with zeroed metadata) are live baselines.
+    let (baselines, _) = at
+        .library
+        .sync_recorded(at.target, ObjectKeyKind::Persistent)
+        .unwrap();
+    assert_eq!(baselines.len(), 2);
+    assert_eq!(baselines[0].object_key, first_key);
+    assert_eq!(baselines[1].object_key, second_key);
+    assert_eq!(baselines[1].key, proj2.without_metadata());
+}
+
+#[test]
+fn sync_in_doubt_rejects_corrupt_stored_keys_instead_of_settling_silently() {
+    let at = rig();
+    at.open(1, true).unwrap();
+    let (appearance, item, revision): (i64, i64, i64) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT ta.id, si.id, si.current_revision_id
+                 FROM track_appearance ta
+                 JOIN source_item si ON si.current_recording_id = ta.recording_id
+                 ORDER BY ta.id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let mut bad_remove = row(0, Kind::Remove, Reason::Rule);
+    bad_remove.path = Some("not-a-valid-persistent-hex-key".to_owned());
+    at.library
+        .freeze_sync_run(
+            run_id(1),
+            FrozenRun {
+                session: Token([1; 16]),
+                inventory: Token([2; 16]),
+                inventory_at_ms: T0,
+                library_revision: 1,
+                probe: probe(),
+                actions: vec![FrozenAction {
+                    row: bad_remove,
+                    appearance: Some(appearance),
+                    source: Some((item, revision)),
+                    object: None,
+                    key: None,
+                    expect_old: Some(expected(1).signature),
+                    left_out: None,
+                }],
+            },
+        )
+        .unwrap();
+    at.library.begin_sync_epoch(run_id(1), 1, ROOT).unwrap();
+    at.library
+        .sync_settle(at.target, ObjectKeyKind::Persistent, Vec::new())
+        .unwrap();
+    at.library
+        .sync_window(
+            run_id(1),
+            ObjectKeyKind::Persistent,
+            Vec::new(),
+            vec![Issue {
+                ordinal: 0,
+                expect_new: None,
+                exclude_keys: Vec::new(),
+            }],
+        )
+        .unwrap();
+    at.library.close_open_sync_runs(|_| false).unwrap();
+
+    // Must fail loudly rather than decoding old_key as None and settling a removal as Done.
+    assert!(
+        at.library
+            .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+            .is_err()
+    );
+
+    // An invalid destination key on an Add also fails loudly (never silently enters ByContent).
+    at.open(2, false).unwrap();
+    let mut bad_add = row(0, Kind::Add, Reason::Rule);
+    bad_add.path = Some("pending:not-a-uuid".to_owned());
+    at.library
+        .freeze_sync_run(
+            run_id(2),
+            FrozenRun {
+                session: Token([1; 16]),
+                inventory: Token([3; 16]),
+                inventory_at_ms: T0 + 1000,
+                library_revision: 1,
+                probe: probe(),
+                actions: vec![FrozenAction {
+                    row: bad_add,
+                    appearance: Some(appearance),
+                    source: Some((item, revision)),
+                    object: None,
+                    key: Some(ProjectionKey::from_bytes([1; 32])),
+                    expect_old: None,
+                    left_out: None,
+                }],
+            },
+        )
+        .unwrap();
+    at.library
+        .sync_window(
+            run_id(2),
+            ObjectKeyKind::Persistent,
+            Vec::new(),
+            vec![Issue {
+                ordinal: 0,
+                expect_new: Some(expected(1)),
+                exclude_keys: Vec::new(),
+            }],
+        )
+        .unwrap();
+    at.library.close_open_sync_runs(|_| false).unwrap();
+    assert!(
+        at.library
+            .sync_in_doubt(at.target, ObjectKeyKind::Persistent)
+            .is_err()
+    );
+}
+
+#[test]
+fn record_sync_unmanaged_with_duplicate_names_is_idempotent() {
+    let at = rig();
+    let dup = vec![
+        ritornel_device::Object {
+            key: ObjectKey::Persistent(1),
+            path: "01 Intro.mp3".to_owned(),
+            bytes: 101,
+            modified_ms: Some(1),
+        },
+        ritornel_device::Object {
+            key: ObjectKey::Persistent(2),
+            path: "01 Intro.mp3".to_owned(),
+            bytes: 202,
+            modified_ms: Some(2),
+        },
+    ];
+    at.library.record_sync_unmanaged(at.target, &dup).unwrap();
+    let rev_after_first = at.count("SELECT rev FROM library_meta");
+    at.library.record_sync_unmanaged(at.target, &dup).unwrap();
+    let rev_after_second = at.count("SELECT rev FROM library_meta");
+    assert_eq!(rev_after_first, rev_after_second);
 }

@@ -8,7 +8,9 @@ use ritornel_contract::{
     Format, ListKind, Query, SyncDeviceFormat, SyncDeviceHow, SyncDeviceRole, SyncDeviceUnit,
     SyncDeviceWhenFull,
 };
-use ritornel_device::{Digest, Expected, ObjectPath, Signature, Token};
+use ritornel_device::{
+    Description, Digest, Expected, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Token,
+};
 use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::Candidate;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -17,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use super::estimate::{FileSize, MasterFacts, NominalRatio, around, nominal_bytes};
 use super::names::Names;
 use super::plan::{
-    Baseline, EndReason, Made, Master, Settings, Track, Unmade, canonical, signature_text,
+    Baseline, EndReason, Made, Master, Settings, Track, Unmade, canonical, is_pending_object_key,
+    signature_text,
 };
 use super::policy::{Policy, codec};
+use super::preview::RowDetail;
 use super::recover::{
     Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, marker_state, settle,
 };
@@ -103,9 +107,9 @@ pub struct SyncInputs {
     pub tracks: HashMap<i64, Track>,
     /// What was recorded as written.
     pub baselines: Vec<Baseline>,
-    /// The files an earlier run found to be other than recorded, by path: they
+    /// The files an earlier run found to be other than recorded, by key: they
     /// are signed before a plan is made.
-    pub doubted: BTreeSet<String>,
+    pub doubted: BTreeSet<ObjectKey>,
     recipes: HashMap<i64, Recipe>,
     places: HashMap<i64, Vec<Place>>,
     roots: HashMap<String, PathBuf>,
@@ -449,7 +453,11 @@ fn signature(bytes: i64, sampled: [u8; 32]) -> Signature {
     }
 }
 
-fn baselines(connection: &Connection, target: i64) -> Result<Vec<Baseline>, Error> {
+fn baselines(
+    connection: &Connection,
+    target: i64,
+    key_kind: ObjectKeyKind,
+) -> Result<Vec<Baseline>, Error> {
     let mut statement = connection.prepare(
         "SELECT so.id, now.id, now.public_id, rel.public_id, so.object_key, so.projection_key,
                 so.size_bytes, so.sampled_hash
@@ -462,29 +470,53 @@ fn baselines(connection: &Connection, target: i64) -> Result<Vec<Baseline>, Erro
          WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL ORDER BY so.object_key",
     )?;
     let rows = statement.query_map([target], |row| {
-        Ok(Baseline {
-            object: row.get(0)?,
-            appearance: row.get(1)?,
-            id: Id::from_bytes(row.get(2)?),
-            album: row.get::<_, Option<[u8; 16]>>(3)?.map(Id::from_bytes),
-            path: row.get(4)?,
-            key: ProjectionKey::from_bytes(row.get(5)?),
-            signature: signature(row.get(6)?, row.get(7)?),
-        })
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            Id::from_bytes(row.get(2)?),
+            row.get::<_, Option<[u8; 16]>>(3)?.map(Id::from_bytes),
+            row.get::<_, String>(4)?,
+            ProjectionKey::from_bytes(row.get(5)?),
+            signature(row.get(6)?, row.get(7)?),
+        ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut found = Vec::new();
+    for row in rows {
+        let (object, appearance, id, album, raw_key, key, signature) = row?;
+        let object_key = ObjectKey::from_storage(key_kind, &raw_key)
+            .ok_or(Error::Corrupt("a recorded sync object has an invalid key"))?;
+        found.push(Baseline {
+            object,
+            appearance,
+            id,
+            album,
+            object_key,
+            key,
+            signature,
+        });
+    }
+    Ok(found)
 }
 
-/// The paths of a target that a run found to hold something else than was
+/// The keys of a target that a run found to hold something else than was
 /// recorded, and that nothing has settled since.
-fn doubted(connection: &Connection, target: i64) -> Result<BTreeSet<String>, Error> {
+fn doubted(
+    connection: &Connection,
+    target: i64,
+    key_kind: ObjectKeyKind,
+) -> Result<BTreeSet<ObjectKey>, Error> {
     let mut statement = connection.prepare(
         "SELECT coalesce(so.object_key, a.object_key) FROM sync_action a
          LEFT JOIN sync_object so ON so.id = a.object_id
          WHERE a.target_id = ?1 AND a.state = 'conflict' AND a.object_key IS NOT NULL",
     )?;
-    let paths = statement.query_map([target], |row| row.get(0))?;
-    Ok(paths.collect::<Result<_, _>>()?)
+    let raw: Vec<String> = statement
+        .query_map([target], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|text| ObjectKey::from_storage(key_kind, &text))
+        .collect())
 }
 
 pub(super) fn epoch(
@@ -881,18 +913,18 @@ impl LibraryStore {
     /// What a plan of `target` is made from: what its rules want now, each
     /// track's file as it would be written, and what was written before.
     /// Every key and every tag is worked out from the library, so no file is
-    /// opened. `plays` are the codecs the device plays, `roots` this
-    /// server's, and `known` says what is known of an encode of a master in
-    /// a profile.
+    /// opened. `device` names what the device plays and how its keys are
+    /// stored, `roots` are this server's, and `known` says what is known of an
+    /// encode of a master in a profile.
     pub fn sync_inputs(
         &self,
         target: Id,
         server: Id,
         roots: &HashMap<String, PathBuf>,
-        plays: &[&str],
+        device: &Description,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
-        self.sync_inputs_in(target, server, roots, plays, None, known)
+        self.sync_inputs_in(target, server, roots, device, None, known)
     }
 
     /// Which current source claims each appearance for `target`, in claim
@@ -927,7 +959,7 @@ impl LibraryStore {
         target: Id,
         server: Id,
         roots: &HashMap<String, PathBuf>,
-        plays: &[&str],
+        device: &Description,
         format: Option<SyncDeviceFormat>,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
@@ -939,15 +971,16 @@ impl LibraryStore {
         }
         let now_ms = self.clock_now_ms();
         let library = self.library_id();
+        let key_kind = device.key_kind;
         let mut read = self.read_snapshot(move |connection| {
             // A query that is wrong is an answer, not a failed read.
-            Ok(read_inputs(connection, target, server, now_ms))
+            Ok(read_inputs(connection, target, server, key_kind, now_ms))
         })??;
         if let Some(format) = format {
             read.settings.format = format;
         }
         let BuiltTracks { tracks, recipes } =
-            build_tracks(&read, &read.settings, library, plays, &known)?;
+            build_tracks(&read, &read.settings, library, &device.plays, &known)?;
         let places = read
             .copies
             .into_iter()
@@ -978,6 +1011,7 @@ impl LibraryStore {
         target: Id,
         server: Id,
         roots: &HashMap<String, PathBuf>,
+        key_kind: ObjectKeyKind,
     ) -> Result<SyncSnapshot, ListError> {
         if self.replay_gain_unread()? > 0 {
             return Err(ListError::Engine(Error::Invalid(
@@ -987,7 +1021,7 @@ impl LibraryStore {
         let now_ms = self.clock_now_ms();
         let library = self.library_id();
         let read = self.read_snapshot(move |connection| {
-            Ok(read_inputs(connection, target, server, now_ms))
+            Ok(read_inputs(connection, target, server, key_kind, now_ms))
         })??;
         let places = places_of(&read.copies);
         Ok(SyncSnapshot {
@@ -1098,52 +1132,111 @@ impl LibraryStore {
         Ok(state)
     }
 
-    /// The paths of every action of a target whose run has ended and that
-    /// nothing says the end of: what the device shows there settles them.
-    pub fn sync_in_doubt(&self, target: Id) -> Result<Vec<String>, Error> {
+    /// Every action of a target whose run has ended and that nothing says the
+    /// end of: what the device shows settles them.
+    pub fn sync_in_doubt(&self, target: Id, key_kind: ObjectKeyKind) -> Result<Vec<Doubt>, Error> {
         self.read(move |connection| {
             let row = target_row(connection, target)?;
-            let mut paths = BTreeSet::new();
+            let mut doubts = Vec::new();
             for action in issued(connection, row, None)? {
-                paths.insert(action.path.clone());
-                paths.extend(action.old_path);
+                let (target, old_key) = if action.epoch_open {
+                    let target = if action.issued.kind == IssuedKind::Remove {
+                        DoubtTarget::None
+                    } else if key_kind == ObjectKeyKind::Persistent
+                        && is_pending_object_key(&action.object_key)
+                    {
+                        let expected = action.issued.expect_new.ok_or(Error::Corrupt(
+                            "an issued write is missing its expected digest",
+                        ))?;
+                        let exclude_keys = action
+                            .exclude_keys
+                            .iter()
+                            .map(|text| {
+                                ObjectKey::from_storage(ObjectKeyKind::Persistent, text).ok_or(
+                                    Error::Corrupt(
+                                        "sync action holds an invalid excluded persistent key",
+                                    ),
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        DoubtTarget::ByContent {
+                            expected,
+                            exclude_keys,
+                        }
+                    } else {
+                        let key = ObjectKey::from_storage(key_kind, &action.object_key).ok_or(
+                            Error::Corrupt(
+                                "sync action holds a key that does not match its device kind",
+                            ),
+                        )?;
+                        DoubtTarget::Key(key)
+                    };
+                    let old_key = match action.old_key.as_deref() {
+                        Some(text) => Some(ObjectKey::from_storage(key_kind, text).ok_or(
+                            Error::Corrupt(
+                                "sync object holds a key that does not match its device kind",
+                            ),
+                        )?),
+                        None if action.issued.kind != IssuedKind::Add => {
+                            return Err(Error::Corrupt(
+                                "issued remove or replace action has no previous object key",
+                            ));
+                        }
+                        None => None,
+                    };
+                    (target, old_key)
+                } else {
+                    (DoubtTarget::None, None)
+                };
+                doubts.push(Doubt {
+                    row: action.row,
+                    target,
+                    old_key,
+                });
             }
-            Ok(paths.into_iter().collect())
+            Ok(doubts)
         })
     }
 
     /// Settles every action in doubt of a target by what its device shows:
-    /// each path of [`Self::sync_in_doubt`] with what is there, read whole, or
-    /// with none. What was done gets its record, as of when it was
-    /// asked for; what was not is for the next plan; and what is neither is
-    /// a conflict, and nothing is touched.
+    /// each action of [`Self::sync_in_doubt`] with what was found on the
+    /// device, read whole, or with none. What was done gets its record, as of
+    /// when it was asked for; what was not is for the next plan; and what is
+    /// neither is a conflict, and nothing is touched.
     pub fn sync_settle(
         &self,
         target: Id,
-        found: HashMap<String, Option<Expected>>,
+        key_kind: ObjectKeyKind,
+        found: Vec<DoubtFound>,
     ) -> Result<SettledRun, Error> {
-        if self.sync_in_doubt(target)?.is_empty() {
+        if self.sync_in_doubt(target, key_kind)?.is_empty() {
             return Ok(SettledRun::default());
         }
+        let by_row: HashMap<i64, DoubtFound> =
+            found.into_iter().map(|one| (one.row, one)).collect();
         let written = self.write(request(), move |write| {
             let row = target_row(write.connection(), target)?;
             let mut settled = SettledRun::default();
             let mut runs = BTreeSet::new();
             for action in issued(write.connection(), row, None)? {
-                let at = |path: &Option<String>| -> Result<Option<Expected>, Error> {
-                    match path {
-                        None => Ok(None),
-                        Some(path) => found.get(path).copied().ok_or(Error::Invalid(
-                            "what is at a path in doubt was not looked at",
-                        )),
-                    }
-                };
+                let entry = by_row.get(&action.row).ok_or(Error::Invalid(
+                    "what is at a key in doubt was not looked at",
+                ))?;
                 let shown = Found {
-                    new: at(&Some(action.path.clone()))?,
-                    old: at(&action.old_path)?,
+                    new: entry.new.as_ref().map(|(_, expected)| *expected),
+                    old: entry.old,
                 };
                 runs.insert(action.run);
-                action.record(write, settle(&action.issued, shown), &mut settled)?;
+                action.record(
+                    write,
+                    RecordOutcome {
+                        settled: settle(&action.issued, shown),
+                        written_key: entry.new.as_ref().map(|(key, _)| key),
+                        metadata_unverified: entry.metadata_unverified,
+                        key_kind,
+                    },
+                    &mut settled,
+                )?;
             }
             for run_row in runs {
                 recompute_actions_failed(write.connection(), run_row, write.rev())?;
@@ -1162,13 +1255,20 @@ impl LibraryStore {
         })
     }
 
-    /// What was recorded as written to a target, and the paths an earlier run
+    /// What was recorded as written to a target, and the keys an earlier run
     /// found to hold something else: what a read of its device asks for and
     /// signs.
-    pub fn sync_recorded(&self, target: Id) -> Result<(Vec<Baseline>, BTreeSet<String>), Error> {
+    pub fn sync_recorded(
+        &self,
+        target: Id,
+        key_kind: ObjectKeyKind,
+    ) -> Result<(Vec<Baseline>, BTreeSet<ObjectKey>), Error> {
         self.read_snapshot(move |connection| {
             let row = target_row(connection, target)?;
-            Ok((baselines(connection, row)?, doubted(connection, row)?))
+            Ok((
+                baselines(connection, row, key_kind)?,
+                doubted(connection, row, key_kind)?,
+            ))
         })
     }
 
@@ -1187,6 +1287,53 @@ impl LibraryStore {
         })?;
         Ok(())
     }
+}
+
+/// How an in-doubt action's destination is looked up on the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoubtTarget {
+    /// Nothing to look up (closed epoch or removal).
+    None,
+    /// Known key on the device (path-keyed write, or already-recorded key).
+    Key(ObjectKey),
+    /// Device-assigned persistent-key write whose key was not recorded before
+    /// the write ended: match by whole-file content against unrecorded objects
+    /// excluding `exclude_keys`.
+    ByContent {
+        /// What the written object must be.
+        expected: Expected,
+        /// Pre-existing keys of matching byte length present before write,
+        /// which recovery must never claim.
+        exclude_keys: Vec<ObjectKey>,
+    },
+}
+
+/// One action left in doubt by an ended run, with what the reader looks up on
+/// the device to settle it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doubt {
+    /// Its row in `sync_action`.
+    pub row: i64,
+    /// How to look up the written object, when any.
+    pub target: DoubtTarget,
+    /// The key of the object it was to replace or remove, when any.
+    pub old_key: Option<ObjectKey>,
+}
+
+/// What the device showed for one action in [`Doubt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoubtFound {
+    /// Its row in `sync_action`, matching [`Doubt::row`].
+    pub row: i64,
+    /// What was found for the new object: its key on the device and its
+    /// whole-file digest.
+    pub new: Option<(ObjectKey, Expected)>,
+    /// Whether `new` was matched by content bytes alone, without proving
+    /// out-of-band metadata or cover writes completed. When true, the recorded
+    /// baseline zeroes the tags and cover parts of its `ProjectionKey`.
+    pub metadata_unverified: bool,
+    /// What was found at `old_key`, read whole.
+    pub old: Option<Expected>,
 }
 
 /// What settling a run's actions came to.
@@ -1253,6 +1400,15 @@ pub(super) fn recompute_actions_failed(
     Ok(())
 }
 
+/// What is written to `sync_action` and `sync_object` when settling one
+/// [`InDoubt`] action.
+pub(super) struct RecordOutcome<'a> {
+    pub(super) settled: Settled,
+    pub(super) written_key: Option<&'a ObjectKey>,
+    pub(super) metadata_unverified: bool,
+    pub(super) key_kind: ObjectKeyKind,
+}
+
 /// An action that was issued, as it was frozen.
 pub(super) struct InDoubt {
     pub(super) row: i64,
@@ -1263,8 +1419,9 @@ pub(super) struct InDoubt {
     epoch_open: bool,
     appearance: Option<i64>,
     object: Option<i64>,
-    path: String,
-    old_path: Option<String>,
+    object_key: String,
+    old_key: Option<String>,
+    exclude_keys: Vec<String>,
     key: Option<[u8; 32]>,
     issued_at_ms: i64,
     planned_bytes: u64,
@@ -1285,7 +1442,7 @@ pub(super) fn issued(
                 a.appearance_id, a.object_id, a.object_key, so.object_key, a.projection_key,
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
-                a.source_revision_id, a.ordinal, a.bytes
+                a.source_revision_id, a.ordinal, a.bytes, a.detail_json
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
           AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
@@ -1302,55 +1459,68 @@ pub(super) fn issued(
     };
     let rows = statement.query_map((target, run), |row| {
         let kind: String = row.get(4)?;
-        let path: String = row.get(7)?;
-        let old_path: Option<String> = row.get(8)?;
+        let object_key: String = row.get(7)?;
+        let old_key: Option<String> = row.get(8)?;
         let item: Option<i64> = row.get(16)?;
         let revision: Option<i64> = row.get(17)?;
+        let detail_json: String = row.get(20)?;
         let kind = match kind.as_str() {
             "replace" => IssuedKind::Replace,
             "remove" => IssuedKind::Remove,
             _ => IssuedKind::Add,
         };
-        Ok(InDoubt {
-            row: row.get(0)?,
-            ordinal: row.get(18)?,
-            run: row.get(1)?,
-            target,
-            epoch: row.get(2)?,
-            epoch_open: row.get(3)?,
-            appearance: row.get(5)?,
-            object: row.get(6)?,
-            key: row.get(9)?,
-            issued: Issued {
-                kind,
-                same_path: old_path.as_ref().is_none_or(|old| *old == path),
-                expect_old: pair(row, 10)?,
-                expect_new: pair(row, 12)?.zip(row.get::<_, Option<[u8; 32]>>(14)?).map(
-                    |(signature, digest)| Expected {
-                        signature,
-                        digest: Digest(digest),
-                    },
-                ),
+        Ok((
+            InDoubt {
+                row: row.get(0)?,
+                ordinal: row.get(18)?,
+                run: row.get(1)?,
+                target,
+                epoch: row.get(2)?,
+                epoch_open: row.get(3)?,
+                appearance: row.get(5)?,
+                object: row.get(6)?,
+                key: row.get(9)?,
+                issued: Issued {
+                    kind,
+                    same_key: old_key.as_ref().is_none_or(|old| *old == object_key),
+                    expect_old: pair(row, 10)?,
+                    expect_new: pair(row, 12)?.zip(row.get::<_, Option<[u8; 32]>>(14)?).map(
+                        |(signature, digest)| Expected {
+                            signature,
+                            digest: Digest(digest),
+                        },
+                    ),
+                },
+                // A remove names what it removes.
+                old_key: old_key.or_else(|| (kind != IssuedKind::Add).then(|| object_key.clone())),
+                object_key,
+                exclude_keys: Vec::new(),
+                issued_at_ms: row.get(15)?,
+                planned_bytes: u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
+                source: item.zip(revision),
             },
-            // A remove names what it removes.
-            old_path: old_path.or_else(|| (kind != IssuedKind::Add).then(|| path.clone())),
-            path,
-            issued_at_ms: row.get(15)?,
-            planned_bytes: u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
-            source: item.zip(revision),
-        })
+            detail_json,
+        ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut found = Vec::new();
+    for entry in rows {
+        let (mut action, detail_json) = entry?;
+        let detail: RowDetail = serde_json::from_str(&detail_json)?;
+        action.exclude_keys = detail.exclude_keys;
+        found.push(action);
+    }
+    Ok(found)
 }
 
 impl InDoubt {
     pub(super) fn record(
         &self,
         write: &Write<'_>,
-        settled: Settled,
+        outcome: RecordOutcome<'_>,
         sum: &mut SettledRun,
     ) -> Result<(), Error> {
-        let (state, code, detail) = match settled {
+        let mut recorded_key = None;
+        let (state, code, detail) = match outcome.settled {
             // Storage that was made anew holds nothing of that run.
             _ if !self.epoch_open => {
                 sum.not_done += 1;
@@ -1358,7 +1528,7 @@ impl InDoubt {
             }
             Settled::Done { old_remains } => {
                 sum.done += 1;
-                self.record_done(write, old_remains)?;
+                recorded_key = self.record_done(write, old_remains, &outcome)?;
                 ("done", None, None)
             }
             Settled::NotDone => {
@@ -1389,14 +1559,28 @@ impl InDoubt {
         };
         write.connection().execute(
             "UPDATE sync_action
-             SET state = ?2, error_code = ?3, error_detail = ?4, ended_at_ms = ?5, rev = ?6
+             SET state = ?2, error_code = ?3, error_detail = ?4, ended_at_ms = ?5, rev = ?6,
+                 object_key = coalesce(?7, object_key)
              WHERE id = ?1",
-            (self.row, state, code, detail, write.now_ms(), write.rev()),
+            (
+                self.row,
+                state,
+                code,
+                detail,
+                write.now_ms(),
+                write.rev(),
+                recorded_key,
+            ),
         )?;
         Ok(())
     }
 
-    fn record_done(&self, write: &Write<'_>, old_remains: bool) -> Result<(), Error> {
+    fn record_done(
+        &self,
+        write: &Write<'_>,
+        old_remains: bool,
+        outcome: &RecordOutcome<'_>,
+    ) -> Result<Option<String>, Error> {
         let connection = write.connection();
         // The old file went and the new one came at one moment, and no play
         // is of both. It is when they were asked for: the new one may have
@@ -1410,11 +1594,30 @@ impl InDoubt {
             at_ms = end(write, self.target, object, reason, at_ms)?;
         }
         let mut bytes = 0;
+        let mut recorded_key = None;
         if self.issued.kind != IssuedKind::Remove {
             let (Some(new), Some(key), Some((item, revision))) =
                 (self.issued.expect_new, self.key, self.source)
             else {
                 return Err(Error::Corrupt("an action was issued with nothing to leave"));
+            };
+            let object_key = match outcome.written_key {
+                Some(key) if key.kind() == outcome.key_kind => key.to_storage(),
+                Some(_) => {
+                    return Err(Error::Corrupt(
+                        "a written object key is not of this device's kind",
+                    ));
+                }
+                None if ObjectKey::from_storage(outcome.key_kind, &self.object_key).is_some() => {
+                    self.object_key.clone()
+                }
+                None => return Err(Error::Corrupt("a written object has no device key")),
+            };
+            let projection_key = ProjectionKey::from_bytes(key);
+            let projection_key = if outcome.metadata_unverified {
+                projection_key.without_metadata()
+            } else {
+                projection_key
             };
             bytes = new.signature.bytes;
             connection.execute(
@@ -1429,8 +1632,8 @@ impl InDoubt {
                     self.appearance,
                     item,
                     revision,
-                    self.path,
-                    key,
+                    &object_key,
+                    projection_key.as_bytes(),
                     i64::try_from(new.signature.bytes).unwrap_or(i64::MAX),
                     new.signature.sampled.0,
                     new.digest.0,
@@ -1438,6 +1641,7 @@ impl InDoubt {
                     write.rev(),
                 ],
             )?;
+            recorded_key = Some(object_key);
         }
         let delta_total = if self.issued.kind == IssuedKind::Remove {
             0_i64
@@ -1457,7 +1661,7 @@ impl InDoubt {
                 write.rev(),
             ),
         )?;
-        Ok(())
+        Ok(recorded_key)
     }
 }
 
@@ -1468,7 +1672,7 @@ struct Read {
     epoch: Option<(u64, Token)>,
     units: Vec<Unit>,
     baselines: Vec<Baseline>,
-    doubted: BTreeSet<String>,
+    doubted: BTreeSet<ObjectKey>,
     copies: HashMap<i64, Vec<CopyRow>>,
     shown: HashMap<i64, Shown>,
 }
@@ -1477,6 +1681,7 @@ fn read_inputs(
     connection: &Connection,
     target: Id,
     server: Id,
+    key_kind: ObjectKeyKind,
     now_ms: i64,
 ) -> Result<Read, ListError> {
     let row = target_row(connection, target)?;
@@ -1489,8 +1694,8 @@ fn read_inputs(
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
         units: claim(&rules(connection, row, now_ms)?),
-        baselines: baselines(connection, row)?,
-        doubted: doubted(connection, row)?,
+        baselines: baselines(connection, row, key_kind)?,
+        doubted: doubted(connection, row, key_kind)?,
         copies: copies(connection, server)?,
         shown: shown(connection)?,
     })

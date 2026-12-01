@@ -6,7 +6,7 @@ use ritornel_contract::{
     Format, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason, SyncDeviceBasis,
     SyncDeviceChoice, SyncDeviceHow, SyncDeviceWhenFull,
 };
-use ritornel_device::{Digest, Object, ObjectKey, ObjectPath, Signature, Storage};
+use ritornel_device::{Digest, Object, ObjectKey, ObjectKeyKind, ObjectPath, Signature, Storage};
 
 use crate::Id;
 use crate::sync::*;
@@ -67,6 +67,14 @@ fn path(n: i64) -> String {
 
 fn keyed(path: &str) -> ObjectKey {
     ObjectKey::Path(ObjectPath::new(path).unwrap())
+}
+
+fn action_path(action: &Action) -> Option<String> {
+    action
+        .destination
+        .as_ref()
+        .and_then(Destination::upload_path)
+        .map(|path| path.as_str().to_owned())
 }
 
 fn sig(bytes: u64, n: u8) -> Signature {
@@ -147,7 +155,7 @@ impl States {
             appearance: n,
             id: id(n),
             album: Some(id(99)),
-            path: path(n),
+            object_key: keyed(&path(n)),
             key: key(n, "Kites", Codec::Flac, 1),
             signature: sig(bytes, u8::try_from(n).unwrap()),
         });
@@ -170,13 +178,18 @@ impl States {
     }
 
     fn absent(&mut self, n: i64) -> &mut Self {
-        self.seen.asked.insert(path(n), None);
+        self.seen.asked.insert(keyed(&path(n)), None);
         self
     }
 
     fn plan(&self) -> Plan {
+        self.plan_with_kind(ObjectKeyKind::Path)
+    }
+
+    fn plan_with_kind(&self, key_kind: ObjectKeyKind) -> Plan {
         Plan::of(&Inputs {
             target: id(1),
+            key_kind,
             naming: Naming {
                 music_root: "Music",
                 prefix_bytes: 0,
@@ -249,7 +262,7 @@ fn what_is_wanted_and_not_there_is_added_and_a_second_run_does_nothing() {
         ]
     );
     let add = &plan.actions[1];
-    assert_eq!(add.path, Some(path(2)));
+    assert_eq!(action_path(add), Some(path(2)));
     assert_eq!((add.rule, add.album), (Some(SOURCE), Some(id(99))));
     assert_eq!((add.expect_old, &add.old), (None, &None));
     assert_eq!(plan.figures.to_copy_bytes, 13_500);
@@ -289,8 +302,8 @@ fn a_file_is_replaced_for_the_most_that_changed_and_keeps_its_path_but_for_its_f
         let plan = states.plan();
         assert_eq!(told(&plan), [(Kind::Replace, reason, 1)]);
         let replace = &plan.actions[0];
-        assert_eq!(replace.path, Some(path(1)));
-        assert_eq!(replace.old, Some((101, path(1))));
+        assert_eq!(action_path(replace), Some(path(1)));
+        assert_eq!(replace.old, Some((101, keyed(&path(1)))));
         assert_eq!(replace.expect_old, Some(sig(4_600, 1)));
         assert_eq!(
             plan.to_do(true).count(),
@@ -305,10 +318,10 @@ fn a_file_is_replaced_for_the_most_that_changed_and_keeps_its_path_but_for_its_f
     let plan = states.plan();
     assert_eq!(told(&plan), [(Kind::Replace, Reason::Format, 1)]);
     assert_eq!(
-        plan.actions[0].path.as_deref(),
+        action_path(&plan.actions[0]).as_deref(),
         Some("Music/Moss Arcade/Tin Weather/01 Kites.mp3")
     );
-    assert_eq!(plan.actions[0].old, Some((101, path(1))));
+    assert_eq!(plan.actions[0].old, Some((101, keyed(&path(1)))));
 }
 
 #[test]
@@ -325,7 +338,11 @@ fn a_missing_file_is_added_again_only_once_it_was_asked_for_by_name() {
     states.absent(1).absent(2);
     let plan = states.plan();
     assert_eq!(told(&plan), [(Kind::Add, Reason::Rule, 1)]);
-    assert_eq!(plan.actions[0].path, Some(path(1)), "it goes where it was");
+    assert_eq!(
+        action_path(&plan.actions[0]),
+        Some(path(1)),
+        "it goes where it was"
+    );
     let missing = |object| Closing {
         object,
         reason: EndReason::Missing,
@@ -339,7 +356,7 @@ fn a_missing_file_is_added_again_only_once_it_was_asked_for_by_name() {
         bytes: 4_500,
         modified_ms: None,
     };
-    states.seen.asked.insert(path(1), Some(object));
+    states.seen.asked.insert(keyed(&path(1)), Some(object));
     assert_eq!(states.plan().close, [missing(102)]);
 }
 
@@ -383,7 +400,10 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
     let plan = states.plan();
     assert_eq!(told(&plan), changed);
     assert_eq!(plan.actions[0].conflict.as_ref().unwrap().signature, None);
-    states.seen.signed.insert(path(1), Some(sig(9_000, 50)));
+    states
+        .seen
+        .signed
+        .insert(keyed(&path(1)), Some(sig(9_000, 50)));
     let plan = states.plan();
     let conflict = plan.actions[0].conflict.clone().unwrap();
     assert_eq!(
@@ -434,7 +454,10 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
     );
     // It changed again since it was shown: the choice says nothing.
     for mut states in [library, device, skip] {
-        states.seen.signed.insert(path(1), Some(sig(9_000, 51)));
+        states
+            .seen
+            .signed
+            .insert(keyed(&path(1)), Some(sig(9_000, 51)));
         let plan = states.plan();
         assert_eq!(told(&plan), changed);
         assert_eq!(plan.actions[0].conflict.as_ref().unwrap().choice, None);
@@ -445,10 +468,10 @@ fn a_changed_file_waits_for_a_choice_bound_to_the_file_that_was_shown() {
 fn a_file_of_the_same_length_that_an_earlier_run_doubted_is_a_conflict_too() {
     let mut states = States::new();
     states.want(1, Ok(made(1, 4_500))).holds(1, 4_500);
-    let doubted = BTreeSet::from([path(1)]);
+    let doubted = BTreeSet::from([keyed(&path(1))]);
     let (_, signed) = reads_needed(&states.baselines, &states.seen.objects, &doubted);
     assert_eq!(signed, [keyed(&path(1))]);
-    states.seen.signed.insert(path(1), None);
+    states.seen.signed.insert(keyed(&path(1)), None);
     let plan = states.plan();
     assert_eq!(told(&plan), [(Kind::Conflict, Reason::ChangedOnDevice, 1)]);
     assert_eq!(plan.actions[0].conflict.as_ref().unwrap().signature, None);
@@ -458,9 +481,15 @@ fn a_file_of_the_same_length_that_an_earlier_run_doubted_is_a_conflict_too() {
             .changed_objects(&states.baselines)
             .contains(&101)
     );
-    states.seen.signed.insert(path(1), Some(sig(4_500, 1)));
+    states
+        .seen
+        .signed
+        .insert(keyed(&path(1)), Some(sig(4_500, 1)));
     assert!(states.plan().actions.is_empty());
-    states.seen.signed.insert(path(1), Some(sig(4_500, 2)));
+    states
+        .seen
+        .signed
+        .insert(keyed(&path(1)), Some(sig(4_500, 2)));
     assert_eq!(
         states.told(),
         [(Kind::Conflict, Reason::ChangedOnDevice, 1)]
@@ -475,7 +504,10 @@ fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
             states.holds(1, 4_500).masters.insert(1, Master::Gone);
         } else {
             states.wrote(1, 4_500).see(&path(1), 9_000);
-            states.seen.signed.insert(path(1), Some(sig(9_000, 50)));
+            states
+                .seen
+                .signed
+                .insert(keyed(&path(1)), Some(sig(9_000, 50)));
         }
         states.choose(choice);
         states.plan()
@@ -572,7 +604,7 @@ fn of_two_files_of_a_track_the_one_that_is_as_it_would_be_written_is_its_own() {
     let mp3 = path(1).replace(".flac", ".mp3");
     states.baselines.push(Baseline {
         object: 201,
-        path: mp3.clone(),
+        object_key: keyed(&mp3),
         key: file.key,
         signature: sig(3_000, 2),
         ..states.baselines[0].clone()
@@ -580,7 +612,7 @@ fn of_two_files_of_a_track_the_one_that_is_as_it_would_be_written_is_its_own() {
     states.see(&mp3, 3_000);
     let plan = states.plan();
     assert_eq!(told(&plan), [(Kind::Remove, Reason::NotWanted, 1)]);
-    assert_eq!(plan.actions[0].path, Some(path(1)));
+    assert_eq!(action_path(&plan.actions[0]), Some(path(1)));
     // Retagged since, it is still the one that has the audio.
     let mut retagged = file;
     retagged.key = key(1, "Lanterns", Codec::Mp3, 1);
@@ -593,11 +625,11 @@ fn of_two_files_of_a_track_the_one_that_is_as_it_would_be_written_is_its_own() {
             (Kind::Replace, Reason::Tags, 1)
         ]
     );
-    assert_eq!(plan.actions[1].path, Some(mp3));
+    assert_eq!(action_path(&plan.actions[1]), Some(mp3));
     // With nothing to choose by, the last written is.
     states.tracks.get_mut(&1).unwrap().file = Err(Unmade::NoMaster);
     let plan = states.plan();
-    assert_eq!(plan.actions[0].path, Some(path(1)));
+    assert_eq!(action_path(&plan.actions[0]), Some(path(1)));
     assert_eq!(plan.actions[0].kind, Kind::Remove);
 }
 
@@ -663,7 +695,7 @@ fn a_device_that_is_away_is_planned_from_what_was_recorded_of_it() {
 fn a_name_the_device_gives_in_another_composition_is_the_same_file() {
     let mut states = States::new();
     states.want(1, Ok(made(1, 4_500))).wrote(1, 4_500);
-    states.baselines[0].path = "Music/Caf\u{e9}/01.flac".to_owned();
+    states.baselines[0].object_key = keyed("Music/Caf\u{e9}/01.flac");
     states.see("Music/Cafe\u{301}/01.flac", 4_500);
     let plan = states.plan();
     assert!(plan.actions.is_empty() && plan.unmanaged.is_empty());
@@ -679,7 +711,7 @@ fn a_second_file_of_one_track_as_a_merge_leaves_is_removed() {
     states.baselines[1].appearance = 1;
     let plan = states.plan();
     assert_eq!(told(&plan), [(Kind::Remove, Reason::NotWanted, 1)]);
-    assert_eq!(plan.actions[0].path, Some(path(2)));
+    assert_eq!(action_path(&plan.actions[0]), Some(path(2)));
 }
 
 #[test]
@@ -951,7 +983,7 @@ fn an_unattended_sync_stops_where_many_files_went_or_are_wanted_no_more() {
                 appearance: n,
                 id: Id::from_bytes(u128::try_from(n).unwrap().to_be_bytes()),
                 album: None,
-                path: path(n),
+                object_key: keyed(&path(n)),
                 key: key(n, "Kites", Codec::Flac, 1),
                 signature: sig(10, 1),
             });
@@ -1020,7 +1052,7 @@ fn paths_do_not_depend_on_the_order_things_are_claimed_in() {
             .plan()
             .actions
             .into_iter()
-            .map(|action| (action.appearance, action.path.unwrap()))
+            .map(|action| (action.appearance, action_path(&action).unwrap()))
             .collect();
         paths.sort();
         paths
@@ -1029,4 +1061,213 @@ fn paths_do_not_depend_on_the_order_things_are_claimed_in() {
     let [(_, plain), (_, suffixed)] = paths([1, 2]).try_into().unwrap();
     assert_eq!(plain, path(1));
     assert_ne!(suffixed, plain);
+}
+
+#[test]
+fn persistent_keys_match_by_id_ignore_device_renames_and_allow_duplicate_filenames() {
+    let puoid = |n: u128| ObjectKey::Persistent(0x0100_0000 + n);
+    let mut states = States::new();
+    // Track 1 is already on the device, and the device rewrote its flat filename.
+    states.want(1, Ok(made(1, 4_500)));
+    states.baselines.push(Baseline {
+        object: 101,
+        appearance: 1,
+        id: id(1),
+        album: Some(id(99)),
+        object_key: puoid(1),
+        key: key(1, "Kites", Codec::Flac, 1),
+        signature: sig(4_500, 1),
+    });
+    states.seen.objects.push(Object {
+        key: puoid(1),
+        path: "01 - Kites (rewritten).flac".to_owned(),
+        bytes: 4_500,
+        modified_ms: Some(7),
+    });
+    // Track 2 & Track 3 are wanted with identical titles/track numbers (duplicate flat filenames),
+    // and two unmanaged tracks on the device also share that flat filename (plus one leading `._`).
+    for n in [2, 3] {
+        states.want(n, Ok(made(n, 4_500)));
+        states.tracks.get_mut(&n).unwrap().names.track = Some(1);
+    }
+    states.seen.objects.push(Object {
+        key: puoid(90),
+        path: "01 Kites.flac".to_owned(),
+        bytes: 3_000,
+        modified_ms: Some(7),
+    });
+    states.seen.objects.push(Object {
+        key: puoid(91),
+        path: "._01 Kites.flac".to_owned(),
+        bytes: 3_000,
+        modified_ms: Some(7),
+    });
+    // Track 4 is a baseline whose tags changed -> must emit Replace with Assigned destination.
+    let mut retagged = made(4, 4_600);
+    retagged.key = key(4, "Lanterns", Codec::Flac, 1);
+    states.want(4, Ok(retagged));
+    states.baselines.push(Baseline {
+        object: 104,
+        appearance: 4,
+        id: id(4),
+        album: Some(id(99)),
+        object_key: puoid(4),
+        key: key(4, "Kites", Codec::Flac, 1),
+        signature: sig(4_500, 4),
+    });
+    states.seen.objects.push(Object {
+        key: puoid(4),
+        path: "04 Kites.flac".to_owned(),
+        bytes: 4_500,
+        modified_ms: Some(7),
+    });
+    // Track 5 is an unwanted baseline -> Remove by persistent key.
+    states.baselines.push(Baseline {
+        object: 105,
+        appearance: 5,
+        id: id(5),
+        album: Some(id(99)),
+        object_key: puoid(5),
+        key: key(5, "Kites", Codec::Flac, 1),
+        signature: sig(4_500, 5),
+    });
+    states.seen.objects.push(Object {
+        key: puoid(5),
+        path: "05 Kites.flac".to_owned(),
+        bytes: 4_500,
+        modified_ms: Some(7),
+    });
+    // Track 6 is missing from inventory -> reads_needed asks for its persistent key.
+    states.baselines.push(Baseline {
+        object: 106,
+        appearance: 6,
+        id: id(6),
+        album: Some(id(99)),
+        object_key: puoid(6),
+        key: key(6, "Kites", Codec::Flac, 1),
+        signature: sig(4_500, 6),
+    });
+    let (ask, sign) = reads_needed(&states.baselines, &states.seen.objects, &BTreeSet::new());
+    assert_eq!(ask, [puoid(6)]);
+    assert!(sign.is_empty());
+    states.seen.asked.insert(puoid(6), None);
+
+    let plan = states.plan_with_kind(ObjectKeyKind::Persistent);
+    assert_eq!(
+        told(&plan),
+        [
+            (Kind::Remove, Reason::NotWanted, 5),
+            (Kind::Replace, Reason::Tags, 4),
+            (Kind::Add, Reason::Rule, 2),
+            (Kind::Add, Reason::Rule, 3),
+        ]
+    );
+    // Track 1 had zero churn despite its rewritten filename.
+    assert_eq!(
+        plan.close,
+        [Closing {
+            object: 106,
+            reason: EndReason::Missing
+        }]
+    );
+    // Unmanaged flat duplicates are both kept and not miscounted as macOS sidecars.
+    assert_eq!(plan.unmanaged.len(), 2);
+    assert_eq!(plan.sidecars, 0);
+    // Remove carries old persistent key; Replace carries old persistent key + Assigned destination.
+    assert_eq!(
+        plan.actions[0].destination,
+        Some(Destination::Key(puoid(5)))
+    );
+    assert_eq!(plan.actions[0].old, Some((105, puoid(5))));
+    assert!(matches!(
+        plan.actions[1].destination,
+        Some(Destination::Assigned(_))
+    ));
+    assert_eq!(plan.actions[1].old, Some((104, puoid(4))));
+    // Both Adds get Assigned destinations (never PathTaken) and distinct deterministic IDs.
+    assert!(matches!(
+        plan.actions[2].destination,
+        Some(Destination::Assigned(_))
+    ));
+    assert!(matches!(
+        plan.actions[3].destination,
+        Some(Destination::Assigned(_))
+    ));
+    assert_ne!(plan.actions[2].id, plan.actions[3].id);
+
+    // Offline (LastSeen) planning preserves persistent baselines without needing paths.
+    let mut offline = States::new();
+    offline.want(1, Ok(made(1, 4_500)));
+    offline.baselines.push(states.baselines[0].clone());
+    offline.seen = Seen::as_recorded(&offline.baselines, Vec::new());
+    let offline_plan = offline.plan_with_kind(ObjectKeyKind::Persistent);
+    assert!(offline_plan.actions.is_empty());
+    assert_eq!(offline_plan.managed, 1);
+}
+
+#[test]
+fn persistent_key_conflicts_resolve_by_key_and_drop_without_path_taken() {
+    let puoid = ObjectKey::Persistent(0xdead_beef);
+    let mut states = States::new();
+    states.want(1, Ok(made(1, 4_500)));
+    states.baselines.push(Baseline {
+        object: 101,
+        appearance: 1,
+        id: id(1),
+        album: Some(id(99)),
+        object_key: puoid.clone(),
+        key: key(1, "Kites", Codec::Flac, 1),
+        signature: sig(4_500, 1),
+    });
+    states.seen.objects.push(Object {
+        key: puoid.clone(),
+        path: "01 Kites.flac".to_owned(),
+        bytes: 9_000,
+        modified_ms: Some(7),
+    });
+    let (ask, sign) = reads_needed(&states.baselines, &states.seen.objects, &BTreeSet::new());
+    assert!(ask.is_empty());
+    assert_eq!(sign, std::slice::from_ref(&puoid));
+    states
+        .seen
+        .signed
+        .insert(puoid.clone(), Some(sig(9_000, 50)));
+
+    let conflict_plan = states.plan_with_kind(ObjectKeyKind::Persistent);
+    assert_eq!(
+        told(&conflict_plan),
+        [(Kind::Conflict, Reason::ChangedOnDevice, 1)]
+    );
+    let conflict = &conflict_plan.actions[0];
+    let choice_for = |choice| Choice {
+        action: conflict.id,
+        signature: signature_text(&conflict.conflict.as_ref().unwrap().signature.unwrap()),
+        choice,
+    };
+
+    // KeepLibrary -> Replace with Assigned destination + old persistent key.
+    states.choices = vec![choice_for(SyncDeviceChoice::KeepLibrary)];
+    let keep_lib = states.plan_with_kind(ObjectKeyKind::Persistent);
+    assert_eq!(
+        told(&keep_lib),
+        [(Kind::Replace, Reason::ChangedOnDevice, 1)]
+    );
+    assert_eq!(keep_lib.actions[0].old, Some((101, puoid.clone())));
+    assert!(matches!(
+        keep_lib.actions[0].destination,
+        Some(Destination::Assigned(_))
+    ));
+
+    // KeepDevice -> closes baseline as Unmanaged and adds a fresh copy (never PathTaken).
+    states.choices = vec![choice_for(SyncDeviceChoice::KeepDevice)];
+    let keep_dev = states.plan_with_kind(ObjectKeyKind::Persistent);
+    assert_eq!(told(&keep_dev), [(Kind::Add, Reason::Rule, 1)]);
+    assert_eq!(
+        keep_dev.close,
+        [Closing {
+            object: 101,
+            reason: EndReason::Unmanaged,
+        }]
+    );
+    assert_eq!(keep_dev.unmanaged.len(), 1);
 }

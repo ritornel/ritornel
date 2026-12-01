@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ritornel_device::mounted::folded;
-use ritornel_device::names_a_windows_device;
+use ritornel_device::{ObjectPath, names_a_windows_device};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::Id;
@@ -177,11 +177,7 @@ impl<'a> Allocator<'a> {
         let mut artist = name(&names.album_artist, "Unknown Artist");
         let mut album = name(&names.album, "Unknown Album");
         let mut title = name(&names.title, "Unknown Title");
-        let number = match (names.disc, names.track) {
-            (Some(disc), Some(track)) => format!("{disc}-{track:02} "),
-            (None, Some(track)) => format!("{track:02} "),
-            (_, None) => String::new(),
-        };
+        let number = number_prefix(names);
         // The title goes first, then the album, then the artist.
         for step in 0..4 {
             let folder = self.folder(self.naming.music_root, &artist);
@@ -212,6 +208,23 @@ fn join(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
+}
+
+fn number_prefix(names: &Names) -> String {
+    match (names.disc, names.track) {
+        (Some(disc), Some(track)) => format!("{disc}-{track:02} "),
+        (None, Some(track)) => format!("{track:02} "),
+        (_, None) => String::new(),
+    }
+}
+
+/// A single-component file name for a device that assigns its own persistent
+/// object key on write and does not address files by path.
+pub(super) fn file_name(names: &Names, extension: &str) -> Option<ObjectPath> {
+    let title = clean(names.title.as_deref().unwrap_or("Unknown Title"));
+    let number = number_prefix(names);
+    let stem = shortened(&title, 180);
+    ObjectPath::new(format!("{number}{stem}.{extension}"))
 }
 
 #[cfg(test)]

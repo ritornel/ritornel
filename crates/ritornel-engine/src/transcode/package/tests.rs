@@ -492,3 +492,24 @@ fn what_a_format_cannot_carry_is_refused() {
         assert!(!path.exists());
     }
 }
+
+#[test]
+fn projection_key_without_metadata_preserves_audio_and_triggers_tag_update() {
+    let key = projection_key(
+        AudioAsset {
+            scheme: 1,
+            hash: blake3::hash(b"audio"),
+        },
+        Sent::AsIs(Codec::Mp3),
+        &tags(),
+        Some((blake3::hash(b"cover"), 500)),
+        false,
+    )
+    .unwrap();
+    let unasserted = key.without_metadata();
+    assert_eq!(&unasserted.as_bytes()[..16], &key.as_bytes()[..16]);
+    assert_eq!(&unasserted.as_bytes()[16..], &[0; 16]);
+    assert!(key.same_audio(&unasserted));
+    assert_eq!(key.changed_since(&unasserted), Some(Changed::Tags));
+    assert_eq!(unasserted.without_metadata(), unasserted);
+}
