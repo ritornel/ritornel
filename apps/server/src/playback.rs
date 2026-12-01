@@ -466,9 +466,6 @@ pub(crate) struct Workers {
     /// This run of the server, the boot ID of last resort.
     run_id: Id,
     stop: Arc<AtomicBool>,
-    /// Ends a pull under way, which `stop` cannot reach while the pull
-    /// waits on the network.
-    cancel_pull: tokio::sync::watch::Sender<bool>,
     ticker: Option<JoinHandle<()>>,
     puller: Option<JoinHandle<()>>,
     deliverer: Option<JoinHandle<()>>,
@@ -479,13 +476,11 @@ impl Workers {
     /// its own, and the effect worker.
     pub(crate) fn start(core: Arc<Core>, run: PlaybackRun, run_id: Id) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let cancel_pull = tokio::sync::watch::Sender::new(false);
         let puller = if core.has_player() {
             let (pulling, stop_pulling) = (Arc::clone(&core), Arc::clone(&stop));
-            let cancel = cancel_pull.subscribe();
             let puller = std::thread::Builder::new()
                 .name("ritornel-pull".to_owned())
-                .spawn(move || pull(&pulling, &stop_pulling, &cancel))?;
+                .spawn(move || pull(&pulling, &stop_pulling))?;
             Some(puller)
         } else {
             None
@@ -509,7 +504,6 @@ impl Workers {
             core,
             run_id,
             stop,
-            cancel_pull,
             ticker: Some(ticker),
             puller,
             deliverer: Some(deliverer),
@@ -548,7 +542,6 @@ impl Workers {
 
     fn signal(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.cancel_pull.send_replace(true);
         self.core.deliveries().wake();
         self.core.ticks().wake();
         self.core.pulls().wake();
@@ -610,28 +603,35 @@ fn tick(core: &Core, stop: &AtomicBool) {
     }
 }
 
-/// Reads what the current entry shows and pulls what the player waits for,
+/// Reads what the current entry shows and fetches what the player waits for,
 /// one master at a time, with the player let go meanwhile, and hands each back
-/// to it. `cancel` ends a pull under
-/// way.
-fn pull(core: &Core, stop: &AtomicBool, cancel: &tokio::sync::watch::Receiver<bool>) {
+/// to it as soon as it can be opened. It ends with what is still being pulled
+/// let go of.
+fn pull(core: &Arc<Core>, stop: &Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
+        core.tend_masters();
         core.show_current();
-        match core.wanted_master() {
-            Some((fetch, hub)) => {
-                let outcome = hub
-                    .fetch(fetch.appearance, cancel)
-                    .map_err(|error| error.to_string());
-                if let Err(why) = &outcome {
-                    warn!(appearance = %fetch.appearance, %why, "a master could not be pulled from the hub");
-                }
-                if !stop.load(Ordering::SeqCst) {
-                    core.master_fetched(&hub, fetch, outcome);
-                }
+        let Some((fetch, hub)) = core.wanted_master() else {
+            core.pulls().wait(PULL_IDLE);
+            continue;
+        };
+        let wanted: crate::hub_catalog::Wanted = {
+            let (core, stop) = (Arc::clone(core), Arc::clone(stop));
+            Arc::new(move || !stop.load(Ordering::SeqCst) && core.awaits(fetch))
+        };
+        let outcome = hub.fetch(fetch, &wanted).map_err(|error| error.to_string());
+        if let Err(why) = &outcome {
+            // Let go of, or asked for again, meanwhile.
+            if !wanted() {
+                continue;
             }
-            None => core.pulls().wait(PULL_IDLE),
+            warn!(appearance = %fetch.appearance, %why, "a master could not be pulled from the hub");
+        }
+        if !stop.load(Ordering::SeqCst) {
+            core.master_fetched(&hub, fetch, outcome);
         }
     }
+    core.masters().stop();
 }
 
 fn deliver(core: &Core, stop: &AtomicBool, run_id: Id, fail_after_ingest: bool) {

@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use rtrb::{Consumer, Producer};
 
+use crate::playback::arriving::Starving;
 use crate::playback::renderer::{End, Event};
 
 /// How long a fade in or out lasts.
@@ -88,13 +89,15 @@ pub(crate) struct Marker {
     pub(crate) span: u64,
 }
 
-/// What a span plays from: its frames, where joined tracks begin, and the
-/// gate that says whether the next may be run into.
+/// What a span plays from: its frames, where joined tracks begin, the gate
+/// that says whether the next may be run into, and whether its decoder waits
+/// for its file to arrive, when running dry is no fault of the pipeline's.
 #[derive(Debug)]
 pub(crate) struct Feed {
     pub(crate) ring: Consumer<f32>,
     pub(crate) markers: Consumer<Marker>,
     pub(crate) gate: Arc<Gate>,
+    pub(crate) starving: Arc<Starving>,
 }
 
 /// Whether the output may run on into the track queued in a ring. It holds
@@ -583,8 +586,13 @@ impl Callback {
             .store(asked_until, Ordering::Relaxed);
         let channels = self.channels;
         let mut written = 0;
+        // Whether the decoder waited for its file as the ring was last looked
+        // at: read before it, so that one that fills the ring just after is
+        // not taken to have left it dry.
+        let mut waited = false;
         for frame in out.chunks_exact_mut(channels) {
             let at = self.time_of(now, written);
+            waited = (self.feed.as_ref()).is_some_and(|feed| feed.starving.waits());
             // The frame before its marker: a decoder writes a marker before
             // the frames past it, so a frame seen here has its marker seen.
             let ready = (self.feed.as_ref()).is_some_and(|feed| feed.ring.slots() >= channels);
@@ -664,10 +672,11 @@ impl Callback {
         self.check_gap = self.began && !self.ended && self.target > 0.0;
         let starved = written < requested
             && self.check_gap
+            && !waited
             && self
                 .feed
                 .as_ref()
-                .is_some_and(|feed| !feed.ring.is_abandoned());
+                .is_some_and(|feed| !feed.ring.is_abandoned() && !feed.starving.waits());
         let missing = if starved { requested - written } else { 0 };
         let late = late && (written > 0 || starved);
         let (ring_capacity, ring_fill) = self.feed.as_ref().map_or((0, 0), |feed| {
@@ -798,6 +807,7 @@ mod tests {
             ring,
             markers: markers_ring,
             gate,
+            starving: Arc::default(),
         };
         (feed, producer)
     }
@@ -850,6 +860,7 @@ mod tests {
             ring,
             markers,
             gate: Arc::clone(&gate),
+            starving: Arc::default(),
         };
         (feed, producer, marks, gate)
     }
@@ -964,6 +975,48 @@ mod tests {
         rig.send(Message::Play);
         rig.render(&mut out);
         assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_ring_dry_for_want_of_what_is_still_arriving_is_no_underrun() {
+        let mut rig = Rig::new(1);
+        let (feed, mut producer) = feed(&[0.5; 4], &[]);
+        let starving = Arc::clone(&feed.starving);
+        rig.install(1, feed, false);
+        rig.send(Message::Play);
+        rig.render(&mut [0.0; 4]);
+        starving.starves(None);
+        rig.render(&mut [0.0; 5]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        // What came is played on, and the ring run dry after it is one.
+        producer.push(0.5).unwrap();
+        starving.fed();
+        rig.render(&mut [0.0; 1]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        rig.render(&mut [0.0; 5]);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_ring_filled_just_after_it_was_found_dry_for_want_of_more_is_no_underrun() {
+        let mut rig = Rig::new(1);
+        let (feed, mut producer) = feed(&[0.5; 4], &[]);
+        let starving = Arc::clone(&feed.starving);
+        rig.install(1, feed, false);
+        rig.send(Message::Play);
+        rig.render(&mut [0.0; 4]);
+        starving.starves(None);
+        // The decoder hands over what came once the ring has been looked at.
+        rig.callback.meanwhile = Some(Box::new(move || {
+            producer.push(0.5).unwrap();
+            starving.fed();
+            std::mem::forget(producer);
+        }));
+        assert_eq!(rig.render(&mut [0.0; 5]), 0);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 0);
+        // Dry again with no wait, it is one.
+        assert_eq!(rig.render(&mut [0.0; 5]), 1);
+        assert_eq!(rig.shared.underruns.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1584,6 +1637,7 @@ mod tests {
                             ring: feed,
                             markers,
                             gate: Arc::clone(&gate),
+                            starving: Arc::default(),
                         };
                         rig.install(first, feed, draws.below(2) == 0);
                         reached.push(first);

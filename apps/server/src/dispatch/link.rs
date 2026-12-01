@@ -881,6 +881,7 @@ impl Core {
         };
         if let Some(before) = before {
             before.end();
+            self.masters.let_go_unlinked();
         }
         uplink.reconnect(&self.open_sessions());
     }

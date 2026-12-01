@@ -31,6 +31,7 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::media::audio_end;
+use crate::playback::arriving::{Arriving, Wait};
 use crate::playback::renderer::{FileFacts, Format, RenderError, ReplayGain};
 
 /// What the output takes: its rate and its channels.
@@ -103,6 +104,8 @@ pub(crate) struct Source {
     pub(crate) tags: GainTags,
     /// What every sample is multiplied by; 1 leaves the step out.
     pub(crate) gain: f32,
+    /// How its reads wait, where its file is still arriving.
+    pub(crate) wait: Arc<Wait>,
     /// For a test: a file named `unreadable-…` fails at its first packet.
     #[cfg(test)]
     fails: bool,
@@ -287,12 +290,44 @@ fn probe(source: Box<dyn MediaSource>, hint: &Hint) -> Result<Box<dyn FormatRead
 #[derive(Debug)]
 pub(crate) struct Opened {
     path: PathBuf,
-    file: Arc<File>,
+    bytes: Bytes,
     /// Its length when it was opened.
     len: u64,
     /// Where its audio ends: before any tag after the last frame.
     audio_end: u64,
-    facts: FileFacts,
+}
+
+/// What a track is read from.
+#[derive(Debug, Clone)]
+enum Bytes {
+    /// A file, which had these facts when it was opened.
+    Whole(Arc<File>, FileFacts),
+    /// One that is still arriving.
+    Arriving(Arc<Arriving>),
+}
+
+impl Bytes {
+    fn read_at(&self, buffer: &mut [u8], at: u64, wait: &Wait) -> std::io::Result<usize> {
+        match self {
+            Self::Whole(file, _) => crate::platform::read_at(file, buffer, at),
+            Self::Arriving(arriving) => arriving.read_at(buffer, at, wait),
+        }
+    }
+}
+
+/// What a track is refused with while bytes it needs to open have not come.
+/// No fault of the track's: it is opened again once they have.
+pub(crate) const NOT_ARRIVED: &str = "not_arrived";
+
+/// What came of reading, unless a read gave up on bytes that had not come.
+fn arrived<T>(wait: &Wait, read: Result<T, RenderError>) -> Result<T, RenderError> {
+    match wait.gave_up() {
+        Some(_) => Err(RenderError::new(
+            NOT_ARRIVED,
+            "what it needs of the file has not arrived",
+        )),
+        None => read,
+    }
 }
 
 fn unreadable(error: &std::io::Error) -> RenderError {
@@ -330,30 +365,55 @@ impl Opened {
         if expected.is_some_and(|expected| expected != facts) {
             return Err(changed(path));
         }
-        let mut probing = file.try_clone().map_err(|error| unreadable(&error))?;
-        let audio_end = audio_end(&mut probing).map_err(|error| unreadable(&error))?;
-        Ok(Self {
+        let bytes = Bytes::Whole(Arc::new(file), facts);
+        Self::of(path, bytes, facts.size_bytes, &Arc::default())
+    }
+
+    /// The master still arriving that is to be kept at `path`. Its end is read
+    /// here, as `wait` says.
+    pub(crate) fn arriving(
+        path: &Path,
+        arriving: Arc<Arriving>,
+        wait: &Arc<Wait>,
+    ) -> Result<Self, RenderError> {
+        let len = arriving.size_bytes();
+        arrived(wait, Self::of(path, Bytes::Arriving(arriving), len, wait))
+    }
+
+    fn of(path: &Path, bytes: Bytes, len: u64, wait: &Arc<Wait>) -> Result<Self, RenderError> {
+        let mut opened = Self {
             path: path.to_owned(),
-            file: Arc::new(file),
-            len: facts.size_bytes,
-            audio_end,
-            facts,
-        })
+            bytes,
+            len,
+            audio_end: len,
+        };
+        opened.audio_end =
+            audio_end(&mut opened.reader(len, wait)).map_err(|error| unreadable(&error))?;
+        Ok(opened)
     }
 
     /// Fails if the file held open has been written to since it was
-    /// opened, which would put other audio under the same listen.
+    /// opened, which would put other audio under the same listen. One still
+    /// arriving is, until it is whole, by what brings it alone.
     pub(crate) fn unchanged(&self) -> Result<(), RenderError> {
-        if facts_of(&self.file)? == self.facts {
+        let (now, then) = match &self.bytes {
+            Bytes::Whole(file, facts) => (facts_of(file)?, *facts),
+            Bytes::Arriving(arriving) => match arriving.facts() {
+                Some(facts) => (facts_of(arriving.file())?, facts),
+                None => return Ok(()),
+            },
+        };
+        if now == then {
             Ok(())
         } else {
             Err(changed(&self.path))
         }
     }
 
-    fn reader(&self, len: u64) -> Held {
+    fn reader(&self, len: u64, wait: &Arc<Wait>) -> Held {
         Held {
-            file: Arc::clone(&self.file),
+            bytes: self.bytes.clone(),
+            wait: Arc::clone(wait),
             at: 0,
             len,
         }
@@ -363,7 +423,8 @@ impl Opened {
 /// A reader of a file held open, with a place of its own in it.
 #[derive(Debug)]
 struct Held {
-    file: Arc<File>,
+    bytes: Bytes,
+    wait: Arc<Wait>,
     at: u64,
     len: u64,
 }
@@ -377,7 +438,7 @@ impl Read for Held {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let read = crate::platform::read_at(&self.file, buffer, self.at)?;
+        let read = self.bytes.read_at(buffer, self.at, &self.wait)?;
         self.at += read as u64;
         Ok(read)
     }
@@ -416,8 +477,23 @@ impl Source {
         Self::of(&Opened::open(path, None)?, start_ms)
     }
 
-    /// The file held open, to play from `start_ms`.
+    /// The file held open, to play from `start_ms`. Bytes that have not
+    /// arrived are not waited for.
     pub(crate) fn of(opened: &Opened, start_ms: u64) -> Result<Self, RenderError> {
+        Self::waiting(opened, start_ms, &Arc::default())
+    }
+
+    /// As [`of`](Self::of), waiting for bytes that have not arrived as `wait`
+    /// says.
+    pub(crate) fn waiting(
+        opened: &Opened,
+        start_ms: u64,
+        wait: &Arc<Wait>,
+    ) -> Result<Self, RenderError> {
+        arrived(wait, Self::at(opened, start_ms, wait))
+    }
+
+    fn at(opened: &Opened, start_ms: u64, wait: &Arc<Wait>) -> Result<Self, RenderError> {
         let mut hint = Hint::new();
         if let Some(extension) = opened
             .path
@@ -426,7 +502,7 @@ impl Source {
         {
             hint.with_extension(extension);
         }
-        let mut format = probe(Box::new(opened.reader(opened.len)), &hint)?;
+        let mut format = probe(Box::new(opened.reader(opened.len, wait)), &hint)?;
         let mut tags = gain_tags(format.as_mut());
         // As the scan reads them: a tag after the last frame of an MP3 or
         // a FLAC is hidden, or its frame scanner would play it as audio.
@@ -435,7 +511,7 @@ impl Source {
             "mp1" | "mp2" | "mp3" | "flac"
         ) && opened.audio_end < opened.len
         {
-            format = probe(Box::new(opened.reader(opened.audio_end)), &hint)?;
+            format = probe(Box::new(opened.reader(opened.audio_end, wait)), &hint)?;
             // The tags before the audio come first. One after it, where
             // mp3gain and foobar2000 write theirs, gives what they lack.
             tags = gain_tags(format.as_mut()).or(tags);
@@ -515,6 +591,7 @@ impl Source {
             skip: 0,
             tags,
             gain: 1.0,
+            wait: Arc::clone(wait),
         };
         if start_ms > 0 {
             if matches!(source.decoder, Decoder::Opus(_)) {

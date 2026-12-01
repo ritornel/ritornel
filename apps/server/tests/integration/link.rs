@@ -30,6 +30,8 @@ use super::support::{self, album, bounded, key};
 mod cache;
 /// Ending a link, joining again, and replacing a link's token.
 mod changes;
+/// Masters played as they come from the hub.
+mod progressive;
 
 /// How long a slow hub waits before each part of a master it sends: far
 /// longer than anything a test does while the pull is under way, so that
@@ -1103,10 +1105,10 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
                 .all(|entry| entry.failed_reason.is_none()),
             "{window:?}"
         );
-        let kept = std::fs::read_dir(scratch.data_dir("desk").join("cache").join("audio"))
-            .unwrap()
-            .count();
-        assert!((1..=2).contains(&kept), "{kept}");
+        while !(1..=2).contains(&cached(&scratch).len()) {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
     .await;
 }
@@ -1207,6 +1209,23 @@ fn partial(scratch: &Scratch) -> Vec<PathBuf> {
                 .is_some_and(|extension| extension == "part")
         })
         .collect()
+}
+
+/// Waits until a satellite keeps the masters of these tracks, as its index
+/// says: a track begins before its master is whole.
+async fn kept_masters(scratch: &Scratch, ids: &[ritornel_client::contract::Id]) {
+    let index = scratch.data_dir("desk").join("cache/audio-index.json");
+    loop {
+        let copies = std::fs::read(&index)
+            .ok()
+            .and_then(|index| serde_json::from_slice::<serde_json::Value>(&index).ok())
+            .map_or(serde_json::Value::Null, |index| index["copies"].clone());
+        if ids.iter().all(|id| copies[id.to_string()].is_array()) {
+            return;
+        }
+        // sleep: between looks; the test's WAIT bounds them.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A satellite's stop ends a pull under way and waits for it to remove
@@ -1329,12 +1348,13 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
             Some("unsupported_format")
         );
         assert!(window.entries[1].failed_reason.is_none());
-        let files: Vec<_> = std::fs::read_dir(scratch.data_dir("desk").join("cache/audio"))
-            .unwrap()
-            .map(|f| f.unwrap().path())
-            .collect();
-        assert_eq!(files.len(), 1, "{files:?}");
-        assert_eq!(files[0].extension().unwrap(), "flac");
+        let is_the_other = |files: &[PathBuf]| {
+            matches!(files, [file] if file.extension().is_some_and(|kind| kind == "flac"))
+        };
+        while !is_the_other(&cached(&scratch)) {
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
     .await;
 }
@@ -1361,6 +1381,7 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
         assert!(buffered);
 
         // Each master was pulled whole into the satellite's own cache.
+        kept_masters(&scratch, &ids).await;
         let kept = std::fs::read_dir(scratch.data_dir("desk").join("cache").join("audio"))
             .unwrap()
             .count();
@@ -1612,6 +1633,7 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
                 break event.state.entry_id;
             }
         };
+        kept_masters(&scratch, &ids[..1]).await;
         let port = hub.endpoint().port();
         drop(hub_client);
         hub.stop().await.unwrap();
@@ -2094,6 +2116,9 @@ struct Relay {
     heard: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Everything the satellite has sent through it, a connection each.
     asked: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// Whether the ranges the satellite asks for are kept from the hub, which
+    /// then answers as one of an older build does.
+    hides_ranges: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Relay {
@@ -2122,6 +2147,8 @@ impl Relay {
         let hearing = Arc::clone(&heard);
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let asking = Arc::clone(&asked);
+        let hides_ranges = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hiding = Arc::clone(&hides_ranges);
         tokio::spawn(async move {
             while let Ok((satellite, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
@@ -2129,6 +2156,7 @@ impl Relay {
                 let holding_after = Arc::clone(&holding_after);
                 let hearing = Arc::clone(&hearing);
                 let asking = Arc::clone(&asking);
+                let hiding = Arc::clone(&hiding);
                 tokio::spawn(async move {
                     let Ok(satellite) = acceptor.accept(satellite).await else {
                         return;
@@ -2148,6 +2176,15 @@ impl Relay {
                         let mut chunk = vec![0; 16 * 1024];
                         while let Ok(read @ 1..) = from_satellite.read(&mut chunk).await {
                             asking.lock().unwrap()[connection].extend_from_slice(&chunk[..read]);
+                            if hiding.load(Ordering::SeqCst) {
+                                let range = b"\r\nrange: ";
+                                let sent = &mut chunk[..read];
+                                if let Some(at) =
+                                    sent.windows(range.len()).position(|seen| seen == range)
+                                {
+                                    sent[at..at + range.len()].copy_from_slice(b"\r\nother: ");
+                                }
+                            }
                             if to_hub.write_all(&chunk[..read]).await.is_err() {
                                 break;
                             }
@@ -2184,6 +2221,7 @@ impl Relay {
             holds_after,
             heard,
             asked,
+            hides_ranges,
         }
     }
 
@@ -4418,6 +4456,7 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
             first_title
         );
 
+        kept_masters(&scratch, &[first]).await;
         // Pause before track 1 is prefetched/cached, stop hub, and restart the
         // satellite while the hub stays completely offline.
         desk_client
@@ -4659,6 +4698,9 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             tokio::task::yield_now().await;
         }
 
+        // All of it is here, so that it plays on while the hub is stalled.
+        kept_masters(&scratch, &[first]).await;
+
         // Freeze the proxy so the next `playback.play`'s `link.tracks` validation
         // RPC stalls in flight.
         pause_tx.send(true).unwrap();
@@ -4839,7 +4881,10 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             .unwrap()
             .set_modified(future)
             .unwrap();
-        let sources = hub_client.call_raw("sources.list", json!({})).await.unwrap();
+        let sources = hub_client
+            .call_raw("sources.list", json!({}))
+            .await
+            .unwrap();
         let source_id: ritornel_contract::Id =
             serde_json::from_value(sources["sources"][0]["sourceId"].clone()).unwrap();
         hub_client.subscribe(&[Topic::Jobs]).await.unwrap();
@@ -4894,18 +4939,22 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
             .data_dir("desk")
             .join("cache")
             .join("audio-index.json");
-        let index_json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
-        let copies = index_json["copies"][appearance.to_string()]
-            .as_array()
-            .expect("cached copies for appearance");
-        assert!(
-            copies.iter().any(|c| {
+        // Recorded once it has come whole, which its start did not wait for.
+        loop {
+            let index_json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+            let copies = index_json["copies"][appearance.to_string()]
+                .as_array()
+                .expect("cached copies for appearance");
+            if copies.iter().any(|c| {
                 c["revision"].as_i64().unwrap_or(0) >= 2
                     && c["sizeBytes"].as_u64() == Some(replacement_size)
-            }),
-            "expected revalidated revision >= 2 with size {replacement_size} in audio-index.json: {index_json}"
-        );
+            }) {
+                break;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         drop(desk_client);
         drop(hub_client);

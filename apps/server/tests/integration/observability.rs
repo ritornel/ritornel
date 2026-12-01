@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     InspectRuntime, LinkInvite, LinkJoin, LinkStatusCall, PlaybackGet, PlaybackPlay, ServerLogsCall,
@@ -531,12 +532,24 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         }
 
         // Hub-routed `inspect.runtime` returns the satellite's audio + link/master-pull metrics.
-        let remote_rt = hub_client
-            .call::<InspectRuntime>(&InspectRuntimeParams {
-                server_id: Some(sat_id),
-            })
-            .await
-            .unwrap();
+        // Its master is kept a little after it begins to play.
+        let remote_rt = loop {
+            let remote_rt = hub_client
+                .call::<InspectRuntime>(&InspectRuntimeParams {
+                    server_id: Some(sat_id),
+                })
+                .await
+                .unwrap();
+            if remote_rt
+                .link
+                .as_ref()
+                .is_some_and(|link| link.last_pull.is_some() && link.cached_entries >= 1)
+            {
+                break remote_rt;
+            }
+            // sleep: between looks; the test's WAIT bounds them.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(remote_rt.server_id, sat_id);
         assert_eq!(remote_rt.name, "living-room");
         assert_eq!(remote_rt.role, ServerRole::Satellite);

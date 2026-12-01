@@ -1,0 +1,746 @@
+//! The masters a satellite is pulling from its hub, each written to a partial
+//! file of the cache that its player reads as it comes, and kept once it is
+//! whole. See "Progressive masters" in docs/internals/playback.md.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use ritornel_contract::{HubCopy, Id, route};
+use ritornel_engine::playback::Arriving;
+use tracing::{info, warn};
+
+use crate::hub_catalog::{HubCache, digest_of, discard, facts_of, file_name};
+use crate::playback::Wake;
+use crate::uplink::Uplink;
+
+/// How much sound a decoder that ran out waits to have again before it goes
+/// on.
+const LEAD_MS: u64 = 2_000;
+
+/// What stands for [`LEAD_MS`] of a master whose length in time is not known,
+/// and the least it is of any.
+const LEAST_LEAD: u64 = 256 * 1024;
+
+/// How long a master that had begun to come may bring nothing more, its
+/// requests failing, before the hub counts as away. What has come plays on
+/// meanwhile.
+const LOST_AFTER: Duration = Duration::from_secs(10);
+
+/// How long after a request fails the next is made.
+const RETRY_AFTER: Duration = Duration::from_millis(500);
+
+/// How long a stop waits for what is being pulled to be let go of.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a wait for another master to come looks whether it is still
+/// wanted.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// Why no more of a master is coming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CutOff {
+    /// The hub does not answer. What has come stays, and more is asked for
+    /// when it is wanted again.
+    Unreachable(String),
+    /// The hub says it has no such master, or it cannot be kept here.
+    Gone(String),
+}
+
+impl CutOff {
+    fn why(&self) -> &str {
+        match self {
+            Self::Unreachable(why) | Self::Gone(why) => why,
+        }
+    }
+}
+
+/// How pulling a master stands.
+#[derive(Debug)]
+enum Stage {
+    Coming,
+    /// No more of it has come since then.
+    CutOff(CutOff, Instant),
+}
+
+/// One master being pulled.
+#[derive(Debug)]
+pub(crate) struct Master {
+    copy: HubCopy,
+    /// Where it is kept once it is whole, and where it is written until then.
+    kept: PathBuf,
+    part: PathBuf,
+    arriving: Arc<Arriving>,
+    through: Arc<Uplink>,
+    /// The track it is asked of the hub for, and every one it is pulled for.
+    appearance: Id,
+    appearances: Mutex<Vec<Id>>,
+    stage: Mutex<Stage>,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Master {
+    pub(crate) fn copy(&self) -> &HubCopy {
+        &self.copy
+    }
+
+    pub(crate) fn kept(&self) -> &Path {
+        &self.kept
+    }
+
+    pub(crate) fn arriving(&self) -> &Arc<Arriving> {
+        &self.arriving
+    }
+
+    /// Why no more of it is coming, if none is.
+    pub(crate) fn cut_off(&self) -> Option<CutOff> {
+        match &*lock(&self.stage) {
+            Stage::Coming => None,
+            Stage::CutOff(why, _) => Some(why.clone()),
+        }
+    }
+
+    /// No more of it is coming. Whoever its readers tell finds why here.
+    fn stopped(&self, cut: CutOff) {
+        let mut stage = lock(&self.stage);
+        self.arriving.cut_off(cut.why().to_owned());
+        *stage = Stage::CutOff(cut, Instant::now());
+    }
+
+    /// Goes on with it, if no more of it was coming. Whether it is to be begun.
+    fn goes_on(&self) -> bool {
+        let mut stage = lock(&self.stage);
+        let cut = matches!(*stage, Stage::CutOff(..));
+        if cut {
+            *stage = Stage::Coming;
+            self.arriving.resumed();
+        }
+        cut
+    }
+
+    /// Whether the hub may be asked for the rest of it again, some time after
+    /// it was lost.
+    fn may_go_on(&self) -> bool {
+        let lost = matches!(
+            &*lock(&self.stage),
+            Stage::CutOff(CutOff::Unreachable(_), since) if since.elapsed() >= LOST_AFTER
+        );
+        lost && self.is_read() && self.through.route().is_some() && !self.through.ended()
+    }
+
+    /// It is not to be kept, nor to come any further. Whether it still comes,
+    /// and so lets go of what it wrote itself.
+    fn reject(&self) -> bool {
+        // Held as one that has come whole takes its kept name, so that of the
+        // two, one sees the other's.
+        let stage = lock(&self.stage);
+        self.cancel.send_replace(true);
+        matches!(*stage, Stage::Coming)
+    }
+
+    fn is_rejected(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    /// Gives it its kept name, unless it has been rejected. Whether it did.
+    fn promote(&self) -> std::io::Result<bool> {
+        let _stage = lock(&self.stage);
+        if self.is_rejected() {
+            return Ok(false);
+        }
+        std::fs::rename(&self.part, &self.kept)?;
+        if let Some(facts) = facts_of(&self.kept) {
+            self.arriving.finished(facts);
+        }
+        Ok(true)
+    }
+
+    /// Whether anything but this reads it: the player, or the copy it is to
+    /// be handed.
+    fn is_read(&self) -> bool {
+        Arc::strong_count(&self.arriving) > 1
+    }
+}
+
+/// The masters being pulled.
+#[derive(Debug, Default)]
+pub(crate) struct Masters {
+    pulling: Mutex<Vec<Arc<Master>>>,
+    /// Those that came whole since they were last asked for.
+    whole: Mutex<Vec<PathBuf>>,
+    changed: Condvar,
+    /// The thread that pulls masters, which hears when one has come.
+    wake: Arc<Wake>,
+}
+
+impl Masters {
+    pub(crate) fn new(wake: Arc<Wake>) -> Self {
+        Self {
+            wake,
+            ..Self::default()
+        }
+    }
+
+    /// The master for `copy`, to be kept at `kept`: the one that is on its
+    /// way, or one that begins to come now.
+    pub(crate) fn pull(
+        self: &Arc<Self>,
+        appearance: Id,
+        copy: &HubCopy,
+        kept: &Path,
+        through: &Arc<Uplink>,
+        index: &Arc<HubCache>,
+    ) -> std::io::Result<Arc<Master>> {
+        let mut pulling = lock(&self.pulling);
+        let held = pulling
+            .iter()
+            .find(|held| held.kept == kept && Arc::ptr_eq(&held.through, through))
+            .filter(|held| !held.is_rejected())
+            .cloned();
+        if let Some(held) = held {
+            let mut appearances = lock(&held.appearances);
+            if !appearances.contains(&appearance) {
+                appearances.push(appearance);
+            }
+            drop(appearances);
+            if held.goes_on() {
+                self.begin(&held, index);
+            }
+            return Ok(held);
+        }
+        index.record_cache_miss();
+        let (part, file) = partial(kept)?;
+        let arriving = Arriving::new(file, copy.size_bytes, lead(copy)).inspect_err(|_| {
+            discard(&part);
+        })?;
+        let master = Arc::new(Master {
+            copy: copy.clone(),
+            kept: kept.to_owned(),
+            part,
+            arriving: Arc::new(arriving),
+            through: Arc::clone(through),
+            appearance,
+            appearances: Mutex::new(vec![appearance]),
+            stage: Mutex::new(Stage::Coming),
+            cancel: tokio::sync::watch::Sender::new(false),
+        });
+        pulling.push(Arc::clone(&master));
+        drop(pulling);
+        self.begin(&master, index);
+        Ok(master)
+    }
+
+    /// Goes on with the masters that were cut off and are still read, now that
+    /// the hub may answer: what plays of one then has the rest before it runs
+    /// out.
+    pub(crate) fn go_on(self: &Arc<Self>, index: &Arc<HubCache>) {
+        let held = lock(&self.pulling).clone();
+        for held in held {
+            if held.may_go_on() && held.goes_on() {
+                self.begin(&held, index);
+            }
+        }
+    }
+
+    /// The master on its way for `appearance` through the link `through`, if
+    /// there is one: what came through another is of a library this server may
+    /// have left.
+    pub(crate) fn of(&self, appearance: Id, through: &Arc<Uplink>) -> Option<Arc<Master>> {
+        let pulling = lock(&self.pulling);
+        pulling
+            .iter()
+            .find(|held| {
+                Arc::ptr_eq(&held.through, through)
+                    && !held.is_rejected()
+                    && lock(&held.appearances).contains(&appearance)
+            })
+            .cloned()
+    }
+
+    /// Lets go of every master on its way that nothing reads, but the one to
+    /// be kept at `kept`: what the player waits for has the link to itself.
+    pub(crate) fn let_go_unread(&self, kept: &Path) {
+        self.let_go(|held| held.kept != kept && !held.is_read());
+    }
+
+    /// Lets go of every master on its way that nothing reads and that is for
+    /// none of the tracks `awaited`: the player has left them.
+    pub(crate) fn let_go_left(&self, awaited: &[Id]) {
+        self.let_go(|held| {
+            !held.is_read()
+                && !lock(&held.appearances)
+                    .iter()
+                    .any(|id| awaited.contains(id))
+        });
+    }
+
+    /// Lets go of every master on its way through a link that is over.
+    pub(crate) fn let_go_unlinked(&self) {
+        self.let_go(|held| held.through.ended());
+    }
+
+    /// Lets go of the master `arriving` reads from, which the player could not
+    /// play: if it has come whole, its kept file goes.
+    pub(crate) fn let_go_of(&self, arriving: &Arc<Arriving>, kept: &Path) {
+        // Either this is first, and it is never kept, or it has been and says
+        // what it is.
+        self.let_go(|held| Arc::ptr_eq(&held.arriving, arriving));
+        if arriving.facts().is_some() && arriving.facts() == facts_of(kept) {
+            discard(kept);
+        }
+    }
+
+    fn let_go(&self, which: impl Fn(&Master) -> bool) {
+        lock(&self.pulling).retain(|held| {
+            if !which(held) {
+                return true;
+            }
+            // One that comes lets go of itself.
+            let coming = held.reject();
+            if !coming {
+                discard(&held.part);
+            }
+            coming
+        });
+    }
+
+    /// Waits until no master but the one to be kept at `kept` is coming, so
+    /// that the next track's slows none that plays. Whether it was `wanted`
+    /// to the end.
+    pub(crate) fn wait_for_others(&self, kept: &Path, wanted: &dyn Fn() -> bool) -> bool {
+        let mut pulling = lock(&self.pulling);
+        loop {
+            let others = pulling
+                .iter()
+                .any(|held| held.kept != kept && held.cut_off().is_none());
+            if !others {
+                return true;
+            }
+            (pulling, _) = self
+                .changed
+                .wait_timeout(pulling, LOOK)
+                .unwrap_or_else(PoisonError::into_inner);
+            // Not with it held: what is wanted is the player's to say.
+            drop(pulling);
+            if !wanted() {
+                return false;
+            }
+            pulling = lock(&self.pulling);
+        }
+    }
+
+    /// The masters that came whole since this was last asked.
+    pub(crate) fn take_whole(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *lock(&self.whole))
+    }
+
+    /// Lets go of every master on its way and waits until each has removed
+    /// what it wrote: the server is stopping.
+    pub(crate) fn stop(&self) {
+        self.let_go(|_| true);
+        let deadline = Instant::now() + STOP_WAIT;
+        let mut pulling = lock(&self.pulling);
+        while !pulling.is_empty() && Instant::now() < deadline {
+            (pulling, _) = self
+                .changed
+                .wait_timeout(pulling, LOOK)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Begins to pull a master, or goes on with one that was cut off.
+    fn begin(self: &Arc<Self>, master: &Arc<Master>, index: &Arc<HubCache>) {
+        let (masters, master, index) = (Arc::clone(self), Arc::clone(master), Arc::clone(index));
+        let through = Arc::clone(&master.through);
+        through.spawn(async move {
+            let started = Instant::now();
+            let mut cancelled = master.cancel.subscribe();
+            let fetched = tokio::select! {
+                biased;
+                () = master.through.stop_passed() => None,
+                _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+                fetched = fetch(&master) => Some(fetched),
+            };
+            match fetched {
+                Some(Ok(())) => {
+                    let finishing = Arc::clone(&master);
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let finished =
+                        tokio::task::spawn_blocking(move || keep(&finishing, &index, ms)).await;
+                    if let Ok(true) = finished {
+                        lock(&masters.whole).push(master.kept.clone());
+                    } else {
+                        discard(&master.part);
+                    }
+                    masters.ended(&master);
+                }
+                Some(Err(cut)) => {
+                    warn!(
+                        source_item = %master.copy.source_item_id,
+                        why = cut.why(),
+                        "a master could not be pulled from the hub"
+                    );
+                    // With nothing of it here, there is nothing to go on from.
+                    let gone = matches!(cut, CutOff::Gone(_)) || master.arriving.is_empty();
+                    master.stopped(cut);
+                    // After that, as whoever ends the link or lets go of it looks
+                    // for one that was cut off.
+                    if gone || master.is_rejected() || master.through.ended() {
+                        discard(&master.part);
+                        masters.ended(&master);
+                    } else {
+                        masters.notify();
+                    }
+                }
+                None => {
+                    let why = "it is no longer being pulled".to_owned();
+                    master.stopped(CutOff::Unreachable(why));
+                    discard(&master.part);
+                    masters.ended(&master);
+                }
+            }
+        });
+    }
+
+    fn ended(&self, master: &Arc<Master>) {
+        lock(&self.pulling).retain(|held| !Arc::ptr_eq(held, master));
+        self.notify();
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+        self.wake.wake();
+    }
+}
+
+/// How many bytes of a master are [`LEAD_MS`] of its sound.
+fn lead(copy: &HubCopy) -> u64 {
+    let duration_ms = u64::try_from(copy.duration_ms).unwrap_or(0);
+    copy.size_bytes
+        .saturating_mul(LEAD_MS)
+        .checked_div(duration_ms)
+        .unwrap_or(0)
+        .max(LEAST_LEAD)
+}
+
+/// A partial file for the master to be kept at `kept`, which no other pull of
+/// it writes.
+fn partial(kept: &Path) -> std::io::Result<(PathBuf, File)> {
+    static PULLS: AtomicU64 = AtomicU64::new(0);
+    if let Some(cache) = kept.parent() {
+        std::fs::create_dir_all(cache)?;
+    }
+    let pull = PULLS.fetch_add(1, Ordering::Relaxed);
+    let part = kept.with_extension(format!("{pull}.part"));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&part)?;
+    Ok((part, file))
+}
+
+/// Why one request for part of a master brought less than it asked for.
+enum Failed {
+    /// The hub could not be reached, or the connection was lost. `in_order`
+    /// says that the hub sends a master only from its start.
+    Lost { why: String, in_order: bool },
+    /// The hub's answer, or this machine's disk.
+    Refused(String),
+}
+
+/// Brings what has not come of a master, in the order its readers want it,
+/// until it has all come.
+async fn fetch(master: &Master) -> Result<(), CutOff> {
+    let copy = &master.copy;
+    let path = format!(
+        "{}/{}/{}/{}",
+        route::AUDIO,
+        master.appearance,
+        copy.source_item_id,
+        copy.revision
+    );
+    let mut writer = File::options()
+        .write(true)
+        .open(&master.part)
+        .map_err(|error| CutOff::Gone(error.to_string()))?;
+    let mut brought = false;
+    let mut failing: Option<Instant> = None;
+    while let Some(range) = master.arriving.next() {
+        let token = master.through.token();
+        let (came, done) = fetch_range(master, &path, range, &mut writer).await;
+        if came > 0 {
+            (brought, failing) = (true, None);
+        }
+        let Err(failed) = done else { continue };
+        // Ended with the token it was asked with, which has been replaced.
+        if master.through.token().hash() != token.hash() {
+            continue;
+        }
+        match failed {
+            Failed::Refused(why) => return Err(CutOff::Gone(why)),
+            Failed::Lost { why, in_order } => {
+                let since = *failing.get_or_insert_with(Instant::now);
+                if !brought || in_order || since.elapsed() >= LOST_AFTER {
+                    return Err(CutOff::Unreachable(why));
+                }
+                tokio::time::sleep(RETRY_AFTER).await;
+            }
+        }
+    }
+    let synced = tokio::task::spawn_blocking(move || writer.sync_all()).await;
+    match synced {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(CutOff::Gone(error.to_string())),
+        Err(error) => Err(CutOff::Gone(error.to_string())),
+    }
+}
+
+/// Brings `range` of a master, or leaves it for what a reader wants more. How
+/// many bytes came, and why no more did, if it was neither.
+async fn fetch_range(
+    master: &Master,
+    path: &str,
+    range: Range<u64>,
+    writer: &mut File,
+) -> (u64, Result<(), Failed>) {
+    let failed = |error: ritornel_client::Error, in_order| match error {
+        ritornel_client::Error::Transport(why) => Failed::Lost { why, in_order },
+        other => Failed::Refused(other.to_string()),
+    };
+    let asked = master.through.get_media_range(path, range.clone()).await;
+    let mut media = match asked {
+        Ok(media) => media,
+        Err(error) => return (0, Err(failed(error, false))),
+    };
+    let size = master.copy.size_bytes;
+    if media.body.total() != size {
+        let why = format!(
+            "the hub sent a master of {} bytes as one of {size}",
+            media.body.total()
+        );
+        return (0, Err(Failed::Refused(why)));
+    }
+    // A hub of an older build sends the whole, whatever it is asked for, and
+    // so in order.
+    let in_order = media.body.is_whole();
+    let (mut at, end) = match in_order {
+        true => (0, size),
+        false => (range.start, range.end),
+    };
+    let start = at;
+    let written = writer.seek(SeekFrom::Start(at));
+    if let Err(error) = written {
+        return (0, Err(Failed::Refused(error.to_string())));
+    }
+    while at < end {
+        let chunk = tokio::select! {
+            chunk = media.body.chunk() => chunk,
+            // A reader has begun to wait, perhaps for something else.
+            () = master.arriving.wanted() => {
+                if !in_order && master.arriving.is_wanted_elsewhere(at, end) {
+                    return (at - start, Ok(()));
+                }
+                continue;
+            }
+        };
+        let chunk = match chunk {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => {
+                let why = "the hub sent less of a master than it said".to_owned();
+                return (at - start, Err(Failed::Lost { why, in_order }));
+            }
+            Err(error) => return (at - start, Err(failed(error, in_order))),
+        };
+        let to = at + chunk.len() as u64;
+        if to > end {
+            let why = "the hub sent more of a master than it was asked for".to_owned();
+            return (at - start, Err(Failed::Refused(why)));
+        }
+        if let Err(error) = writer.write_all(&chunk) {
+            return (at - start, Err(Failed::Refused(error.to_string())));
+        }
+        master.arriving.arrived(at..to);
+        at = to;
+        if !in_order && at < end && master.arriving.is_wanted_elsewhere(at, end) {
+            return (at - start, Ok(()));
+        }
+    }
+    master.through.done_with(media);
+    (at - start, Ok(()))
+}
+
+/// Keeps a master that has come whole, with what its bytes hash to, unless the
+/// link it came through is over. Whether it was kept.
+fn keep(master: &Master, index: &HubCache, ms: u64) -> bool {
+    // Of what the file holds, so that the kept one is held to what was
+    // written.
+    let digest = match digest_of(&master.part) {
+        Ok(digest) => digest,
+        Err(error) => {
+            warn!(%error, "a master pulled from the hub could not be read");
+            return false;
+        }
+    };
+    let promoted = master.through.while_linked(|| {
+        if !master.promote()? {
+            return Ok(false);
+        }
+        let name = file_name(&master.kept);
+        for appearance in lock(&master.appearances).iter() {
+            let digest = Some((name.clone(), digest.clone()));
+            index.record_cached_copy(*appearance, master.copy.clone(), digest);
+        }
+        Ok::<_, std::io::Error>(true)
+    });
+    match promoted {
+        Some(Ok(true)) => {}
+        Some(Err(error)) => {
+            warn!(%error, "a master pulled from the hub could not be kept");
+            return false;
+        }
+        // Rejected, or of a link that is over.
+        Some(Ok(false)) | None => return false,
+    }
+    let bytes = master.copy.size_bytes;
+    index.record_pull(bytes, ms);
+    info!(
+        source_item = %master.copy.source_item_id,
+        bytes,
+        ms,
+        "a master was pulled from the hub"
+    );
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Scratch;
+    use crate::uplink::wait_tests::uplink;
+
+    const TRACK: Id = Id::from_bytes([7; 16]);
+
+    /// A master of 64 bytes to be kept in `scratch`, pulled through `through`,
+    /// whole but for its name, and held by `masters` as one that comes.
+    fn coming(masters: &Masters, scratch: &Scratch, through: &Arc<Uplink>) -> Arc<Master> {
+        let copy = HubCopy {
+            source_item_id: Id::from_bytes([1; 16]),
+            revision: 1,
+            asset_id: Id::from_bytes([2; 16]),
+            duration_ms: 1_000,
+            size_bytes: 64,
+            extension: "flac".to_owned(),
+        };
+        let kept = scratch.path().join("master.flac");
+        let (part, mut file) = partial(&kept).unwrap();
+        file.write_all(&[5; 64]).unwrap();
+        let arriving = Arriving::new(file, 64, 1).unwrap();
+        arriving.arrived(0..64);
+        let master = Arc::new(Master {
+            copy,
+            kept,
+            part,
+            arriving: Arc::new(arriving),
+            through: Arc::clone(through),
+            appearance: TRACK,
+            appearances: Mutex::new(vec![TRACK]),
+            stage: Mutex::new(Stage::Coming),
+            cancel: tokio::sync::watch::Sender::new(false),
+        });
+        lock(&masters.pulling).push(Arc::clone(&master));
+        master
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_master_rejected_as_it_is_kept_is_not_left_to_be_played() {
+        let through = Arc::new(uplink());
+        for round in 0..200 {
+            let scratch = Scratch::new();
+            let masters = Masters::default();
+            let index = HubCache::open(None);
+            let master = coming(&masters, &scratch, &through);
+            let start = std::sync::Barrier::new(2);
+            let keeps = std::thread::scope(|scope| {
+                let keeping = scope.spawn(|| {
+                    start.wait();
+                    keep(&master, &index, 0)
+                });
+                start.wait();
+                // Each first in some of the rounds.
+                for _ in 0..round * 1_000 {
+                    std::hint::spin_loop();
+                }
+                masters.let_go_of(&master.arriving, &master.kept);
+                keeping.join().unwrap()
+            });
+            assert!(!master.kept.exists(), "kept: {keeps}");
+            assert!(index.cached_copy(TRACK, scratch.path()).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_master_rejected_before_or_after_it_is_kept_is_gone() {
+        let through = Arc::new(uplink());
+        for first in [true, false] {
+            let scratch = Scratch::new();
+            let masters = Masters::default();
+            let index = HubCache::open(None);
+            let master = coming(&masters, &scratch, &through);
+            let reject = || masters.let_go_of(&master.arriving, &master.kept);
+            if first {
+                reject();
+                assert!(!keep(&master, &index, 0));
+            } else {
+                assert!(keep(&master, &index, 0));
+                assert!(master.kept.exists());
+                reject();
+            }
+            assert!(!master.kept.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_master_cut_off_is_of_its_own_link_and_goes_with_it() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let (first, second) = (Arc::new(uplink()), Arc::new(uplink()));
+        let master = coming(&masters, &scratch, &first);
+        master.stopped(CutOff::Unreachable("the hub has gone".to_owned()));
+        assert!(masters.of(TRACK, &first).is_some());
+        // Another link's library may name a track the same.
+        assert!(masters.of(TRACK, &second).is_none());
+        masters.let_go_unlinked();
+        assert!(master.part.exists());
+        first.end();
+        masters.let_go_unlinked();
+        assert!(masters.of(TRACK, &first).is_none());
+        assert!(lock(&masters.pulling).is_empty());
+        assert!(!master.part.exists());
+    }
+
+    #[tokio::test]
+    async fn a_master_the_player_has_left_is_let_go_of_unless_it_is_read_or_awaited() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let master = coming(&masters, &scratch, &through);
+        let read = Arc::clone(&master.arriving);
+        masters.let_go_left(&[]);
+        assert!(!master.is_rejected());
+        drop(read);
+        masters.let_go_left(&[TRACK]);
+        assert!(!master.is_rejected());
+        masters.let_go_left(&[Id::from_bytes([8; 16])]);
+        assert!(master.is_rejected());
+    }
+}

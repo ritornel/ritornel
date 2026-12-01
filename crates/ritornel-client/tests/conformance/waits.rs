@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ritornel_client::{Client, Error};
+use ritornel_client::{Client, Connection, Error};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::Instant;
@@ -137,37 +137,49 @@ async fn an_answer_cut_off_or_too_long_is_never_taken_for_a_whole_one() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_download_goes_on_while_anything_comes_and_is_given_up_when_nothing_does() {
-    let folder = tempfile::tempdir().unwrap();
+async fn a_range_goes_on_while_anything_comes_and_is_given_up_when_nothing_does() {
     let credential = credential();
-    for (chunks, whole) in [(4, true), (2, false)] {
-        let (ours, mut theirs) = pipe();
-        let to = folder.path().join(format!("{chunks}"));
-        let begun = Instant::now();
-        let pause = DOWNLOAD_IDLE - Duration::from_secs(1);
-        let (written, ()) = tokio::join!(
-            ritornel_client::download_over(ours, ENDPOINT, "/v1/audio", &credential, &to, 100),
-            async {
-                head(&mut theirs).await;
-                theirs
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\n")
-                    .await
-                    .unwrap();
-                for _ in 0..chunks {
-                    // sleep: a slow server, on time that stands still.
-                    tokio::time::sleep(pause).await;
-                    theirs.write_all(b"abcd").await.unwrap();
+    let part = "206 Partial Content\r\ncontent-range: bytes 16-31/100\r\ncontent-length: 16";
+    // As a server answers that takes no ranges.
+    let all = "200 OK\r\ncontent-length: 16";
+    for (answer, whole, total) in [(part, false, 100), (all, true, 16)] {
+        for (chunks, comes) in [(4, true), (2, false)] {
+            let (ours, mut theirs) = pipe();
+            let begun = Instant::now();
+            let pause = DOWNLOAD_IDLE - Duration::from_secs(1);
+            let (read, ()) = tokio::join!(
+                async {
+                    let mut connection = Connection::over(ours, ENDPOINT).await?;
+                    let mut ranged = connection
+                        .get_range("/v1/audio", &credential, 16..32)
+                        .await?;
+                    assert_eq!((ranged.is_whole(), ranged.total()), (whole, total));
+                    let mut read = Vec::new();
+                    while let Some(chunk) = ranged.chunk().await? {
+                        read.extend_from_slice(&chunk);
+                    }
+                    Ok::<_, Error>(read)
+                },
+                async {
+                    let asked = head(&mut theirs).await;
+                    assert!(asked.contains("range: bytes=16-31\r\n"), "{asked}");
+                    let answer = format!("HTTP/1.1 {answer}\r\n\r\n");
+                    theirs.write_all(answer.as_bytes()).await.unwrap();
+                    for _ in 0..chunks {
+                        // sleep: a slow server, on time that stands still.
+                        tokio::time::sleep(pause).await;
+                        theirs.write_all(b"abcd").await.unwrap();
+                    }
+                    let_go(&mut theirs).await;
                 }
-                let_go(&mut theirs).await;
+            );
+            if comes {
+                assert_eq!(read.unwrap(), b"abcdabcdabcdabcd");
+                assert_eq!(begun.elapsed(), pause * chunks);
+            } else {
+                assert!(matches!(read, Err(Error::Transport(_))), "{read:?}");
+                assert_eq!(begun.elapsed(), pause * chunks + DOWNLOAD_IDLE);
             }
-        );
-        if whole {
-            assert_eq!(written.unwrap(), 16);
-            assert_eq!(std::fs::read(&to).unwrap(), b"abcdabcdabcdabcd");
-            assert_eq!(begun.elapsed(), pause * chunks);
-        } else {
-            assert!(matches!(written, Err(Error::Transport(_))), "{written:?}");
-            assert_eq!(begun.elapsed(), pause * chunks + DOWNLOAD_IDLE);
         }
     }
 }

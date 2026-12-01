@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
+use hyper::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, HeaderValue, RANGE,
+};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use ritornel_contract::route::{self, Health};
@@ -86,67 +88,53 @@ impl Connection {
         within_deadline(self.exchange(Method::GET, path, credential, None, max_bytes)).await
     }
 
-    /// As [`download`]: fetches `GET <path>` into the file `to`, and returns
-    /// how many bytes it holds.
-    pub async fn download(
+    /// Asks for the bytes `range` of `GET <path>`, which are then read from
+    /// what it returns. A server that does not take ranges answers with the
+    /// whole from its first byte, which [`Ranged::is_whole`] says.
+    pub async fn get_range(
         &mut self,
         path: &str,
         credential: &Credential,
-        to: &std::path::Path,
-        max_bytes: u64,
-    ) -> Result<u64, Error> {
-        use std::io::Write;
-
-        let mut body = within_deadline(async {
+        range: std::ops::Range<u64>,
+    ) -> Result<Ranged, Error> {
+        within_deadline(async {
+            let last = range.end.saturating_sub(1);
             let request = self
                 .request(Method::GET, path, Some(credential))?
+                .header(RANGE, format!("bytes={}-{last}", range.start))
                 .body(Full::new(Bytes::new()))
                 .map_err(transport)?;
             let response = self.send(request).await?;
-            match response.status() {
-                StatusCode::OK => Ok(response.into_body()),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::Refused {
-                    status: response.status().as_u16(),
-                }),
-                other => Err(Error::Protocol(format!(
-                    "GET {path} was answered with HTTP {}",
-                    other.as_u16()
-                ))),
-            }
-        })
-        .await?;
-        let mut file = std::fs::File::create(to).map_err(|source| Error::File {
-            doing: "write",
-            path: to.to_owned(),
-            source,
-        })?;
-        let mut written = 0_u64;
-        loop {
-            let frame = tokio::time::timeout(DOWNLOAD_IDLE, body.frame())
-                .await
-                .map_err(|_| transport("the download stalled"))?;
-            let Some(frame) = frame else { break };
-            let frame = frame.map_err(transport)?;
-            if let Ok(data) = frame.into_data() {
-                file.write_all(&data).map_err(|source| Error::File {
-                    doing: "write",
-                    path: to.to_owned(),
-                    source,
-                })?;
-                written += data.len() as u64;
-                if written > max_bytes {
-                    return Err(Error::Protocol(format!(
-                        "GET {path} sent more than the {max_bytes} bytes it should"
-                    )));
+            let unexpected = |what: &str| Error::Protocol(format!("GET {path} {what}"));
+            let header = |name| response.headers().get(name)?.to_str().ok();
+            let length = header(CONTENT_LENGTH).and_then(|length| length.parse::<u64>().ok());
+            let (whole, total) = match response.status() {
+                StatusCode::PARTIAL_CONTENT => header(CONTENT_RANGE)
+                    .and_then(content_range)
+                    .filter(|(sent, _)| *sent == range)
+                    .map(|(_, total)| (false, total))
+                    .ok_or_else(|| unexpected("answered with another range"))?,
+                StatusCode::OK => {
+                    let total = length.ok_or_else(|| unexpected("did not say its length"))?;
+                    (true, total)
                 }
-            }
-        }
-        file.sync_all().map_err(|source| Error::File {
-            doing: "write",
-            path: to.to_owned(),
-            source,
-        })?;
-        Ok(written)
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    return Err(Error::Refused {
+                        status: response.status().as_u16(),
+                    });
+                }
+                other => {
+                    let status = other.as_u16();
+                    return Err(unexpected(&format!("was answered with HTTP {status}")));
+                }
+            };
+            Ok(Ranged {
+                whole,
+                total,
+                body: response.into_body(),
+            })
+        })
+        .await
     }
 
     /// Sends one request, with the credential if there is one and a JSON body
@@ -207,6 +195,52 @@ impl Connection {
         self.sender.ready().await.map_err(transport)?;
         self.sender.send_request(request).await.map_err(transport)
     }
+}
+
+/// What a request for a range was answered with, its bytes still to be read.
+#[derive(Debug)]
+pub struct Ranged {
+    whole: bool,
+    total: u64,
+    body: hyper::body::Incoming,
+}
+
+impl Ranged {
+    /// Whether its bytes are the whole from its beginning, and not the range
+    /// asked for.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    /// How long the whole is.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Its next bytes, or none once all have been read. It gives up when none
+    /// has come for 30 seconds.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
+        loop {
+            let frame = tokio::time::timeout(DOWNLOAD_IDLE, self.body.frame())
+                .await
+                .map_err(|_| transport("the download stalled"))?;
+            let Some(frame) = frame else { return Ok(None) };
+            if let Ok(data) = frame.map_err(transport)?.into_data() {
+                return Ok(Some(data));
+            }
+        }
+    }
+}
+
+/// What a `Content-Range` says: the bytes sent, and how long the whole is.
+fn content_range(value: &str) -> Option<(std::ops::Range<u64>, u64)> {
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let last: u64 = last.parse().ok()?;
+    Some((
+        first.parse().ok()?..last.checked_add(1)?,
+        total.parse().ok()?,
+    ))
 }
 
 /// What a request was answered with.
@@ -336,44 +370,6 @@ async fn post_bytes_over(
 /// How long a download may go without a byte before it is given up.
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(30);
 
-/// Fetches `GET <path>` from `endpoint` with the credential into the file
-/// `to`, which is made or replaced, and returns how many bytes it holds.
-/// The body is written as it comes, never held whole. It gives up when no
-/// byte has come for 30 seconds, or more than `max_bytes` have, and leaves
-/// what it wrote for the caller to remove.
-pub async fn download(
-    endpoint: SocketAddr,
-    path: &str,
-    credential: &Credential,
-    to: &std::path::Path,
-    max_bytes: u64,
-) -> Result<u64, Error> {
-    download_over(
-        connect(endpoint).await?,
-        endpoint,
-        path,
-        credential,
-        to,
-        max_bytes,
-    )
-    .await
-}
-
-/// As [`download`], over a connection that is already made to `endpoint`.
-pub async fn download_over(
-    stream: impl Stream,
-    endpoint: SocketAddr,
-    path: &str,
-    credential: &Credential,
-    to: &std::path::Path,
-    max_bytes: u64,
-) -> Result<u64, Error> {
-    Connection::over(stream, endpoint)
-        .await?
-        .download(path, credential, to, max_bytes)
-        .await
-}
-
 /// Sends one request on a connection that is already made, with the
 /// credential if there is one and a JSON body if there is one, and returns
 /// whatever came back. Nothing has been sent on the connection yet.
@@ -489,6 +485,15 @@ pub(crate) async fn ticket_over(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_content_range_is_read_whole_or_not_at_all() {
+        assert_eq!(content_range("bytes 0-99/100"), Some((0..100, 100)));
+        assert_eq!(content_range("bytes 10-19/*"), None);
+        assert_eq!(content_range("bytes */100"), None);
+        assert_eq!(content_range("items 0-9/100"), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn http_and_socket_upgrades_time_out_when_the_peer_never_answers() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
