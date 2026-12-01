@@ -148,6 +148,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The route where the hub last answered, while it does.
+fn route_of(reach: &Reach) -> Option<SocketAddr> {
+    if reach.answers != Some(true) {
+        return None;
+    }
+    reach.route.as_deref().and_then(|route| route.parse().ok())
+}
+
 impl Uplink {
     pub(crate) fn new(
         link: HubLink,
@@ -363,11 +371,7 @@ impl Uplink {
     /// socket, over a TLS connection of its own. `None` until a connection has been made, and
     /// while the hub does not answer.
     pub(crate) fn route(&self) -> Option<SocketAddr> {
-        let reach = lock(&self.reach);
-        if reach.answers != Some(true) {
-            return None;
-        }
-        reach.route.as_deref().and_then(|route| route.parse().ok())
+        route_of(&lock(&self.reach))
     }
 
     /// What changes each time the hub begins or stops answering.
@@ -1346,7 +1350,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
 }
 
 #[cfg(test)]
-mod wait_tests {
+pub(crate) mod wait_tests {
     use std::time::Duration;
 
     #[test]
@@ -1359,10 +1363,10 @@ mod wait_tests {
         );
     }
 
-    #[tokio::test]
-    async fn nothing_is_kept_through_a_link_that_is_over() {
+    /// A link to a hub that is not there.
+    pub(crate) fn uplink() -> super::Uplink {
         use ritornel_engine::{HubLink, Id, SessionToken, SystemClock};
-        let uplink = super::Uplink::new(
+        super::Uplink::new(
             HubLink {
                 hub: Id::from_bytes([1; 16]),
                 hub_public_key: [2; 32],
@@ -1377,7 +1381,12 @@ mod wait_tests {
             tokio::runtime::Handle::current(),
             std::sync::Arc::new(SystemClock),
             Duration::from_secs(8),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn nothing_is_kept_through_a_link_that_is_over() {
+        let uplink = uplink();
         assert_eq!(uplink.while_linked(|| 1), Some(1));
         uplink.end();
         assert!(uplink.ended() && uplink.stopped());

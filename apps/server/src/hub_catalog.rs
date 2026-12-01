@@ -253,8 +253,10 @@ impl HubCache {
                 warn!(%error, path = %kept.display(), "a kept master could not be read, and is let go");
             }
         }
+        // Its digest stays until the file is known to be gone, or is replaced
+        // by one with its own: one that cannot be removed is never taken for
+        // one that has none.
         discard(kept);
-        self.lock().digests.remove(&name);
         None
     }
 
@@ -363,7 +365,7 @@ impl HubCache {
             let digests = state.digests.len();
             state
                 .digests
-                .retain(|name, _| cache_dir.join(name).exists());
+                .retain(|name, _| cache_dir.join(name).try_exists().unwrap_or(true));
             changed |= state.digests.len() != digests;
             if changed {
                 trim_uncached_tracks(&mut state);
@@ -1130,9 +1132,12 @@ impl Catalog for LocalHubCatalog {
         )])
     }
 
+    fn could_not_play(&self, source_item: Id, revision_no: i64) {
+        self.index.note_undecodable(source_item, revision_no);
+    }
+
     fn discard_fetched(&self, copy: &Copy) {
-        self.index
-            .note_undecodable(copy.source_item(), copy.revision_no());
+        self.could_not_play(copy.source_item(), copy.revision_no());
         if let Some(path) = copy.path(&HashMap::new())
             && path.parent() == Some(self.cache.as_path())
             && facts_of(&path) == Some(copy.facts())
@@ -1164,7 +1169,9 @@ mod tests {
 
     use ritornel_contract::{HubCopy, Id};
 
-    use super::{Checked, HubCache, digest_of, file_name, kept_path, tidy, trim};
+    use ritornel_engine::playback::Catalog;
+
+    use super::{Checked, HubCache, LocalHubCatalog, digest_of, file_name, kept_path, tidy, trim};
     use crate::testing::Scratch;
 
     fn copy(item: u8, size_bytes: u64) -> HubCopy {
@@ -1205,6 +1212,49 @@ mod tests {
         assert!(!kept.exists());
     }
 
+    /// A damaged master in a folder nothing can be removed from stays refused,
+    /// though the cache is tidied and its index opened again.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_master_that_cannot_be_removed_is_never_played() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let index = scratch.path().join("audio-index.json");
+        let audio = scratch.path().join("audio");
+        std::fs::create_dir(&audio).unwrap();
+        let (appearance, copy) = (Id::from_bytes([9; 16]), copy(1, 64));
+        let kept = kept_path(&audio, &copy);
+        std::fs::write(&kept, [7; 64]).unwrap();
+        let cache = HubCache::open(Some(index.clone()));
+        let digest = (file_name(&kept), digest_of(&kept).unwrap());
+        cache.record_cached_copy(appearance, copy.clone(), Some(digest));
+        std::fs::write(&kept, [8; 64]).unwrap();
+
+        let allow = |mode| {
+            std::fs::set_permissions(&audio, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        for _ in 0..2 {
+            assert!(cache.check(&kept, &copy).is_none());
+            assert!(cache.cached_copy(appearance, &audio).is_none());
+            cache.prune_missing(&audio);
+        }
+        let reopened = HubCache::open(Some(index));
+        assert!(reopened.cached_copy(appearance, &audio).is_none());
+        allow(0o700);
+
+        // Pulled again, it plays.
+        std::fs::write(&kept, [7; 64]).unwrap();
+        let digest = (file_name(&kept), digest_of(&kept).unwrap());
+        cache.record_cached_copy(appearance, copy, Some(digest));
+        assert!(cache.cached_copy(appearance, &audio).is_some());
+        // Once it is gone, so is what it was held to.
+        std::fs::remove_file(&kept).unwrap();
+        cache.prune_missing(&audio);
+        assert!(cache.lock().digests.is_empty());
+    }
+
     #[test]
     fn a_copy_that_would_not_decode_is_tried_after_the_others() {
         let cache = HubCache::open(None);
@@ -1217,8 +1267,13 @@ mod tests {
         };
         cache.put_undecodable_last(&mut copies);
         assert_eq!(order(&copies), [1, 2, 3]);
-        cache.note_undecodable(copies[0].source_item_id, 1);
-        cache.put_undecodable_last(&mut copies);
+        // As the player says of one that failed as it played.
+        let local = LocalHubCatalog {
+            cache: std::path::PathBuf::new(),
+            index: std::sync::Arc::new(cache),
+        };
+        local.could_not_play(copies[0].source_item_id, 1);
+        local.index.put_undecodable_last(&mut copies);
         assert_eq!(order(&copies), [2, 3, 1]);
     }
 

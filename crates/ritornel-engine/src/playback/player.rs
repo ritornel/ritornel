@@ -1926,6 +1926,7 @@ impl Player {
         }
         match self.ran_out.take() {
             Some((End::Failed(failed), heard)) => {
+                self.blame_copy(library);
                 self.leave(server, EndReason::Error, &mut events);
                 if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
                     if !heard {
@@ -2207,6 +2208,14 @@ impl Player {
         server.save_place(self.setup.player_id, self.waits_at())
     }
 
+    /// Says which copy the track in hand was played from, as it is found that
+    /// it cannot be played on.
+    fn blame_copy(&self, library: Option<&dyn Catalog>) {
+        if let (Some(loaded), Some(library)) = (&self.loaded, library) {
+            library.could_not_play(loaded.listen.source_item, loaded.listen.source_revision);
+        }
+    }
+
     /// The track in hand cannot be played on: what it played is counted
     /// and its listen ends as an error, the entry is marked with why, and
     /// the player moves on. Where the output is what failed, the track is
@@ -2220,6 +2229,9 @@ impl Player {
     ) -> Result<(), Error> {
         if failure.is_output() {
             return self.lose_output(server, failure, events);
+        }
+        if failure.reason == "unreadable" {
+            self.blame_copy(library);
         }
         self.leave(server, EndReason::Error, events);
         if let Some(entry) = self.entry().map(|entry| entry.entry_id) {

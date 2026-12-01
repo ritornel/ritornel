@@ -15,25 +15,34 @@ use super::Uplink;
 const MAX_IDLE: usize = 6;
 
 /// The connections open and waiting for another request, all to one address
-/// of the hub and with one token of the link's.
+/// of the hub and with one token of the link's: it is emptied as either
+/// changes.
 #[derive(Debug, Default)]
 pub(super) struct Pool(Mutex<Idle>);
 
 #[derive(Debug, Default)]
 struct Idle {
-    /// How often the pool has been emptied: a connection lent before that is
-    /// not taken back after.
+    /// How often the pool has been emptied: what was asked before that takes
+    /// nothing from it after, and gives nothing back.
     emptied: u64,
-    route: Option<SocketAddr>,
     connections: Vec<Connection>,
+}
+
+/// Where a request goes: the hub's address, and the pool as it was when that
+/// was it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    route: SocketAddr,
+    emptied: u64,
 }
 
 /// A connection lent out for one request.
 #[derive(Debug)]
 struct Lent {
     connection: Connection,
-    route: SocketAddr,
     emptied: u64,
+    /// Whether it was kept from an earlier request.
+    kept: bool,
 }
 
 impl Pool {
@@ -49,33 +58,25 @@ impl Pool {
         idle.connections.clear();
     }
 
-    /// The connection to `route` used last, if one is still open.
-    fn take(&self, route: SocketAddr) -> Option<Lent> {
+    /// The connection used last, if one is still open and the pool has not
+    /// been emptied since `place` was read.
+    fn take(&self, place: Place) -> Option<Lent> {
         let mut idle = self.lock();
-        if idle.route != Some(route) {
-            idle.connections.clear();
+        if idle.emptied != place.emptied {
+            return None;
         }
         idle.connections.retain(|kept| !kept.is_closed());
-        let connection = idle.connections.pop()?;
-        let emptied = idle.emptied;
         Some(Lent {
-            connection,
-            route,
-            emptied,
+            connection: idle.connections.pop()?,
+            emptied: place.emptied,
+            kept: true,
         })
     }
 
     /// Keeps a connection whose request was answered whole.
     fn keep(&self, lent: Lent) {
         let mut idle = self.lock();
-        if idle.emptied != lent.emptied {
-            return;
-        }
-        if idle.route != Some(lent.route) {
-            idle.connections.clear();
-            idle.route = Some(lent.route);
-        }
-        if idle.connections.len() < MAX_IDLE {
+        if idle.emptied == lent.emptied && idle.connections.len() < MAX_IDLE {
             idle.connections.push(lent.connection);
         }
     }
@@ -85,44 +86,108 @@ impl Uplink {
     /// Fetches `GET <path>` from the hub on a connection kept open from an
     /// earlier request, or on a new one, over TLS pinned to the hub's key at
     /// the route where the hub last answered.
-    pub(crate) async fn get_media(&self, path: &str, max_bytes: usize) -> Result<Answer, String> {
-        let route = self
-            .route()
-            .filter(|_| !self.ended())
-            .ok_or_else(|| "the link has no route to the hub".to_owned())?;
-        if let Some(mut kept) = self.media.take(route) {
-            let credential = self.credential();
-            let answer = kept
+    pub(crate) async fn get_media(&self, path: &str, max_bytes: usize) -> Result<Answer, Error> {
+        let mut on = self.media_connection().await?;
+        let credential = self.credential();
+        let mut answer = on
+            .connection
+            .get_media(path, Some(&credential), max_bytes)
+            .await;
+        if self.was_stale(&on, &answer) {
+            on = self.media_connection().await?;
+            answer = on
                 .connection
                 .get_media(path, Some(&credential), max_bytes)
                 .await;
-            match answer {
-                Ok(answer) => {
-                    self.media.keep(kept);
-                    return Ok(answer);
-                }
-                // The hub closed it, or the network it was made on has gone,
-                // and so have those beside it.
-                Err(Error::Transport(_)) => self.media.empty(),
-                Err(error) => return Err(error.to_string()),
-            }
         }
-        let emptied = self.media.lock().emptied;
-        let credential = self.credential();
-        let stream = self.dial(route).await?;
-        let mut made = Lent {
-            connection: Connection::over(stream, route)
-                .await
-                .map_err(|error| error.to_string())?,
-            route,
-            emptied,
-        };
-        let answer = made
-            .connection
-            .get_media(path, Some(&credential), max_bytes)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.media.keep(made);
+        let answer = answer?;
+        self.media.keep(on);
         Ok(answer)
+    }
+
+    /// Where media is asked for now. The route is changed and the pool emptied
+    /// with `reach` held, so the two are read as one: a connection is never
+    /// kept as one to a route it was not made on.
+    fn media_place(&self) -> Option<Place> {
+        let reach = super::lock(&self.reach);
+        let route = super::route_of(&reach).filter(|_| !self.ended())?;
+        let emptied = self.media.lock().emptied;
+        Some(Place { route, emptied })
+    }
+
+    /// A connection to the hub for one request, kept from an earlier one or
+    /// made now.
+    async fn media_connection(&self) -> Result<Lent, Error> {
+        let place = self
+            .media_place()
+            .ok_or_else(|| Error::Transport("the link has no route to the hub".to_owned()))?;
+        if let Some(kept) = self.media.take(place) {
+            return Ok(kept);
+        }
+        let stream = self.dial(place.route).await.map_err(Error::Transport)?;
+        Ok(Lent {
+            connection: Connection::over(stream, place.route).await?,
+            emptied: place.emptied,
+            kept: false,
+        })
+    }
+
+    /// Whether a kept connection was asked on that the hub had closed, or that
+    /// went with the network it was made on. Those kept beside it have too, and
+    /// are let go.
+    fn was_stale<T>(&self, on: &Lent, answer: &Result<T, Error>) -> bool {
+        let stale = on.kept && matches!(answer, Err(Error::Transport(_)));
+        if stale {
+            self.media.empty();
+        }
+        stale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wait_tests::uplink;
+    use super::*;
+
+    /// A connection as one made at `place` is lent.
+    async fn lent(place: Place) -> Lent {
+        let (near, far) = tokio::io::duplex(64);
+        // Open for as long as the test.
+        std::mem::forget(far);
+        Lent {
+            connection: Connection::over(near, place.route).await.unwrap(),
+            emptied: place.emptied,
+            kept: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_made_on_a_route_since_changed_is_not_kept_and_evicts_none() {
+        let uplink = uplink();
+        let at = |uplink: &Uplink, port: u16| {
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            uplink.answered(Some((address.to_string(), address)));
+            uplink.media_place().unwrap()
+        };
+        assert_eq!(uplink.media_place(), None);
+        let first = at(&uplink, 1);
+        uplink.media.keep(lent(first).await);
+        // Answered there again, it is kept.
+        assert_eq!(at(&uplink, 1), first);
+        assert_eq!(uplink.media.lock().connections.len(), 1);
+
+        // The route changes as a request is under way on the first, and one
+        // is made on the second before that is done with.
+        let second = at(&uplink, 2);
+        assert_ne!(first.emptied, second.emptied);
+        uplink.media.keep(lent(second).await);
+        uplink.media.keep(lent(first).await);
+        assert_eq!(uplink.media.lock().connections.len(), 1);
+        // Nor does one that read its place before take one made since.
+        assert!(uplink.media.take(first).is_none());
+        assert!(uplink.media.take(second).is_some());
+
+        uplink.end();
+        assert_eq!(uplink.media_place(), None);
     }
 }
