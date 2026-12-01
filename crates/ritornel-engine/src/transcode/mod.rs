@@ -275,13 +275,15 @@ impl Encoder for FakeEncoder {
     }
 }
 
+fn output_dir(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn staged(output: &Path) -> io::Result<tempfile::NamedTempFile> {
-    tempfile::NamedTempFile::new_in(
-        output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )
+    tempfile::NamedTempFile::new_in(output_dir(output))
 }
 
 fn publish(stage: tempfile::NamedTempFile, output: &Path, cancel: &AtomicBool) -> io::Result<()> {

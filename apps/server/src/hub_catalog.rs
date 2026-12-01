@@ -743,7 +743,7 @@ fn link_over() -> Error {
 fn discard(part: &Path) {
     match std::fs::remove_file(part) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            warn!(%error, path = %part.display(), "a partial master could not be removed");
+            warn!(%error, path = %part.display(), "a cached audio file could not be removed");
         }
         _ => {}
     }
@@ -1023,6 +1023,15 @@ impl Catalog for LocalHubCatalog {
             Id::from_bytes([0; 16]),
             0,
         )])
+    }
+
+    fn discard_fetched(&self, copy: &Copy) {
+        if let Some(path) = copy.path(&HashMap::new())
+            && path.parent() == Some(self.cache.as_path())
+            && facts_of(&path) == Some(copy.facts())
+        {
+            discard(&path);
+        }
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {

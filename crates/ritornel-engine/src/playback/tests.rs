@@ -3857,6 +3857,44 @@ fn a_track_whose_master_is_elsewhere_buffers_and_plays_once_it_is_fetched() {
 }
 
 #[test]
+fn an_undecodable_satellite_master_is_retried_once_then_the_next_entry_plays() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0, 1]);
+    rig.fake.broken(file(0), "unsupported_format");
+    rig.play(0);
+    for _ in 0..2 {
+        let wanted = rig.player.wanted().unwrap();
+        assert_eq!(wanted.appearance, rig.tracks[0]);
+        rig.hand_back(wanted, Ok(()));
+    }
+    assert_eq!(rig.queue()[0].2.as_deref(), Some("unsupported_format"));
+    let next = rig.player.wanted().unwrap();
+    assert_eq!(next.appearance, rig.tracks[1]);
+    rig.hand_back(next, Ok(()));
+    assert_eq!(rig.player.state().status, Status::Playing);
+}
+
+#[test]
+fn an_undecodable_prefetch_waits_for_its_turn_after_one_replacement() {
+    let mut rig = Rig::new();
+    rig.fake.gapless();
+    rig.elsewhere(&[1]);
+    rig.fake.broken(file(1), "unsupported_format");
+    rig.play(0);
+    rig.pass(1_000);
+    for _ in 0..2 {
+        let wanted = rig.player.wanted().unwrap();
+        assert_eq!(wanted.appearance, rig.tracks[1]);
+        rig.hand_back(wanted, Ok(()));
+    }
+    assert_eq!(rig.player.wanted(), None);
+    assert_eq!(rig.entry(), rig.entry_at(0));
+    rig.pass(239_000);
+    assert_eq!(rig.queue()[1].2.as_deref(), Some("unsupported_format"));
+    assert_eq!(rig.entry(), rig.entry_at(2));
+}
+
+#[test]
 fn a_master_that_cannot_be_fetched_marks_its_entry_and_the_player_moves_on() {
     let mut rig = Rig::new();
     rig.elsewhere(&[0]);

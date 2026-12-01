@@ -1484,6 +1484,45 @@ async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
 }
 
 #[tokio::test]
+async fn five_consecutive_prepare_failures_stop_the_sync() {
+    bounded(async {
+        let rig = Rig::new().await;
+        for number in 4..=8 {
+            write_mp3(
+                &rig.music().join(format!("Tin Weather/{number:02}.mp3")),
+                "a.mp3",
+                &format!("Song {number}"),
+                "Moss Arcade",
+                number,
+            );
+        }
+        rig.scan().await;
+        let (device, _) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let tmp = rig.scratch.data_dir().join("cache/tmp");
+        std::fs::remove_dir(&tmp).unwrap();
+        let (outcome, detail) = rig.synced(device, |ask| ask.begin_again = true).await;
+        let run = detail.run.unwrap();
+        assert_eq!(outcome, SyncDeviceOutcome::Failed);
+        assert!(run.actions_total > 5);
+        assert_eq!((run.actions_done, run.actions_failed), (0, 5));
+        let rows = rig.rows(device, Of::Run(run.run_id)).await;
+        let errors: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.error.as_ref())
+            .filter(|e| e.code == SyncDeviceActionErrorCode::PrepareFailed)
+            .collect();
+        assert_eq!(errors.len(), 5);
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.detail.starts_with("I/O error:"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn what_cannot_be_written_is_said_and_a_run_that_did_the_rest_stays_one_that_did() {
     bounded(async {
         // Something is put where the second file goes, after it was planned.

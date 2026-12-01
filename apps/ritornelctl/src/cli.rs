@@ -249,9 +249,8 @@ Commands:
                    stored, and say for each file whether the result is
                    unchanged, would change, is pinned by your own
                    assignment or blocked by your exclusion. It writes
-                   nothing. It decides by the policy scans use, policy
-                   2, unless the values below ask what another policy or
-                   other values would change
+                   nothing. It uses the current scan policy unless you
+                   choose another policy or override individual values
   identity review  List the matches marked for review, grouped by cause:
                    each file, the one it nearly matched, the distance and
                    what made it up

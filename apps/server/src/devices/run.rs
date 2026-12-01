@@ -1004,6 +1004,9 @@ struct Asked {
     transfer: Option<PreparedTransfer>,
 }
 
+/// A failed prepare stays in action order with the writes for the failure cutoff.
+type WindowAction = Result<Asked, (Todo, String)>;
+
 /// The Copy step.
 struct Copying<'r, 'a> {
     run: &'r mut Run<'a>,
@@ -1153,7 +1156,7 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// The next few actions whose transfers are prepared. What cannot be
     /// asked for is left out, and said.
-    fn window(&mut self) -> Result<Vec<Asked>, Ended> {
+    fn window(&mut self) -> Result<Vec<WindowAction>, Ended> {
         if matches!(self.todo.front(), Some(one) if one.action.kind == Kind::Remove) {
             return self.removes();
         }
@@ -1212,18 +1215,11 @@ impl<'r, 'a> Copying<'r, 'a> {
         let mut rest = Vec::new();
         for (todo, _) in picked {
             match made.next() {
-                Some(Ok(transfer)) => window.push(Asked {
+                Some(Ok(transfer)) => window.push(Ok(Asked {
                     todo,
                     transfer: Some(transfer),
-                }),
-                Some(Err(failed)) => {
-                    self.left_out(
-                        &todo,
-                        "failed",
-                        SyncDeviceActionErrorCode::PrepareFailed,
-                        Some(failed.to_string()),
-                    );
-                }
+                })),
+                Some(Err(failed)) => window.push(Err((todo, failed.to_string()))),
                 None => rest.push(todo),
             }
         }
@@ -1235,7 +1231,7 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// The next removes, each of a file whose master is there now, or that a
     /// person chose to let go.
-    fn removes(&mut self) -> Result<Vec<Asked>, Ended> {
+    fn removes(&mut self) -> Result<Vec<WindowAction>, Ended> {
         let mut window = Vec::new();
         while window.len() < REMOVES
             && matches!(self.todo.front(), Some(one) if one.action.kind == Kind::Remove)
@@ -1245,10 +1241,10 @@ impl<'r, 'a> Copying<'r, 'a> {
             };
             match self.keeps(&next.action)? {
                 Some((state, code)) => self.left_out(&next, state, code, None),
-                None => window.push(Asked {
+                None => window.push(Ok(Asked {
                     todo: next,
                     transfer: None,
-                }),
+                })),
             }
         }
         Ok(window)
@@ -1466,9 +1462,10 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// Writes down what became of the window before, and that this one is
     /// asked for.
-    fn issue(&mut self, window: &[Asked]) -> Result<(), Ended> {
+    fn issue(&mut self, window: &[WindowAction]) -> Result<(), Ended> {
         let issue = window
             .iter()
+            .flatten()
             .map(|asked| Issue {
                 ordinal: asked.todo.ordinal,
                 expect_new: asked.transfer.as_ref().map(PreparedTransfer::expected),
@@ -1499,31 +1496,37 @@ impl<'r, 'a> Copying<'r, 'a> {
     }
 
     /// Asks the device for each action of a window.
-    fn carry_out(&mut self, window: Vec<Asked>) -> Result<(), Ended> {
+    fn carry_out(&mut self, window: Vec<WindowAction>) -> Result<(), Ended> {
         self.working(
-            window.iter().map(|asked| asked.todo.ordinal),
+            window.iter().flatten().map(|asked| asked.todo.ordinal),
             SyncDeviceActionState::Waiting,
         );
-        let mut window = VecDeque::from(window);
+        let mut window = window.into_iter();
         loop {
-            let went = match (self.run.go_on(), window.front()) {
-                (Err(ended), _) => Err(ended),
-                (Ok(()), None) => return Ok(()),
-                (Ok(()), Some(next)) if self.full && next.todo.action.kind == Kind::Add => {
-                    if let Some(next) = window.pop_front() {
+            let went = match self.run.go_on() {
+                Err(ended) => Err(ended),
+                Ok(()) => match window.next() {
+                    None => return Ok(()),
+                    Some(Err((todo, detail))) => {
+                        self.left_out(
+                            &todo,
+                            "failed",
+                            SyncDeviceActionErrorCode::PrepareFailed,
+                            Some(detail.clone()),
+                        );
+                        self.count_failure(SyncDeviceRunErrorCode::Engine, Some(detail))
+                    }
+                    Some(Ok(next)) if self.full && next.todo.action.kind == Kind::Add => {
                         self.not_asked(&next.todo, "skipped", SyncDeviceActionErrorCode::NoSpace);
                         self.copied.in_part = true;
+                        continue;
                     }
-                    continue;
-                }
-                (Ok(()), Some(_)) => match window.pop_front() {
-                    Some(next) => self.one(next),
-                    None => return Ok(()),
+                    Some(Ok(next)) => self.one(next),
                 },
             };
             if let Err(ended) = went {
                 if matches!(ended, Ended::Stopped) {
-                    for left in window {
+                    for left in window.flatten() {
                         self.not_asked(&left.todo, "skipped", SyncDeviceActionErrorCode::Stopped);
                     }
                 }
@@ -1569,7 +1572,6 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.run.at(RunPoint::AfterAction(todo.ordinal))?;
         match done {
             Ok(()) => {
-                self.in_a_row = 0;
                 if let Some(expected) = expected {
                     self.writes.spent += began.elapsed();
                     self.writes.bytes = self.writes.bytes.saturating_add(expected.signature.bytes);
@@ -1666,6 +1668,7 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     /// What became of an action the device was asked for and did.
     fn did(&mut self, todo: &Todo, path: &ObjectPath, expected: Option<Expected>, how: Settled) {
+        self.in_a_row = 0;
         self.results.push(WindowResult {
             ordinal: todo.ordinal,
             settled: Some(how),
@@ -1805,12 +1808,19 @@ impl<'r, 'a> Copying<'r, 'a> {
                 }
             }
             DeviceError::NoSpace | DeviceError::Conflict(_) => {}
-            _ => {
-                self.in_a_row += 1;
-                if self.in_a_row >= FAILED_IN_A_ROW {
-                    return Err(Ended::Failed(SyncDeviceRunErrorCode::WriteFailed, said));
-                }
-            }
+            _ => self.count_failure(SyncDeviceRunErrorCode::WriteFailed, said)?,
+        }
+        Ok(())
+    }
+
+    fn count_failure(
+        &mut self,
+        code: SyncDeviceRunErrorCode,
+        detail: Option<String>,
+    ) -> Result<(), Ended> {
+        self.in_a_row += 1;
+        if self.in_a_row >= FAILED_IN_A_ROW {
+            return Err(Ended::Failed(code, detail));
         }
         Ok(())
     }

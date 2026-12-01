@@ -126,6 +126,8 @@ pub struct Fetch {
     pub appearance: Id,
     /// The attempt, counted by the player.
     attempt: u64,
+    /// A replacement for a fetched copy that failed to open.
+    retry: bool,
 }
 
 /// What opening an entry came to.
@@ -135,7 +137,7 @@ enum Opened {
     /// None did, for this reason.
     Failed(RenderError),
     /// None is here yet, and one can be fetched.
-    Elsewhere,
+    Elsewhere { retry: bool },
     /// The catalog could not be reached right now; no track is to blame.
     Unavailable(String),
 }
@@ -398,7 +400,7 @@ pub struct Player {
     /// attempt asked for them: one is opened as it is when the hub offers
     /// none that is here, so a track fetched plays whether or not the hub
     /// still answers.
-    fetched: Vec<(Id, Copy)>,
+    fetched: Vec<(Fetch, Copy)>,
     /// Why the current entry's fetch failed, while the player moves on
     /// from it.
     unfetched: Option<(Id, String)>,
@@ -1142,10 +1144,10 @@ impl Player {
                 self.save(server, events);
             }
             match opened {
-                Opened::Elsewhere => {
+                Opened::Elsewhere { retry } => {
                     // It plays once its master is here: the fetch is done
                     // off the player, which answers meanwhile.
-                    self.fetching = Some(self.ask(&entry));
+                    self.fetching = Some(self.ask(&entry, retry));
                     self.status = Status::Buffering;
                     return server.save_place(self.setup.player_id, self.waits_at());
                 }
@@ -1289,6 +1291,7 @@ impl Player {
         let mut failure = RenderError::new("no_copy_reachable", "no file of this track is here");
         let from_ms = self.position_ms.max(0);
         let mut elsewhere = false;
+        let mut retry = false;
         for copy in copies {
             let Some(path) = copy.path(roots) else {
                 elsewhere |= copy.is_elsewhere();
@@ -1340,13 +1343,19 @@ impl Player {
                 // No other copy opens on an output that does not.
                 Err(error) if error.is_output() => return Ok(Opened::Failed(error)),
                 Err(error) => {
-                    self.forget_fetched(&copy);
+                    if let Some(fetch) = self.take_fetched(&copy) {
+                        library.discard_fetched(&copy);
+                        if fetch.retry {
+                            return Ok(Opened::Failed(error));
+                        }
+                        retry = true;
+                    }
                     failure = error;
                 }
             }
         }
         Ok(if elsewhere {
-            Opened::Elsewhere
+            Opened::Elsewhere { retry }
         } else if let Some(why) = hub_unreachable {
             Opened::Unavailable(why)
         } else {
@@ -2322,13 +2331,24 @@ impl Player {
             && copies.iter().all(|copy| copy.path(&roots).is_none())
         {
             // Fetched once the current track is heard, and joined then.
-            self.fetching_next = Some(self.ask(&entry));
+            self.fetching_next = Some(self.ask(&entry, false));
             return Ok(());
         }
         let display = library.track(entry.appearance)?;
         self.renderer.set_replay_gain(gain_for(&entry));
         let (mut opened, mut declined) = (None, false);
+        let mut retry = false;
         for copy in &copies {
+            // A replacement gets its definitive load when the entry plays.
+            // Keep it for open(), which can mark a failure and advance.
+            if self
+                .fetched
+                .iter()
+                .any(|(fetch, kept)| fetch.retry && kept == copy)
+            {
+                declined = true;
+                break;
+            }
             let Some(path) = copy.path(&roots) else {
                 continue;
             };
@@ -2337,7 +2357,7 @@ impl Player {
             let meta = meta(display.as_ref(), copy, &path);
             match self.renderer.queue_next(&path, copy.facts, &meta, span) {
                 Ok(Some(format)) => {
-                    self.forget_fetched(copy);
+                    self.take_fetched(copy);
                     let duration_ms = duration_of(copy, &format);
                     let listen = Started {
                         track_duration_ms: duration_ms,
@@ -2365,13 +2385,22 @@ impl Player {
                     break;
                 }
                 // Its turn tries every copy again and marks the entry.
-                Err(_) => self.forget_fetched(copy),
+                Err(error) if error.is_output() => {
+                    declined = true;
+                    break;
+                }
+                Err(_) => {
+                    if self.take_fetched(copy).is_some() {
+                        library.discard_fetched(copy);
+                        retry = true;
+                    }
+                }
             }
         }
         // What was here is gone, as a copy fetched and since let go of is,
         // and the hub has it: it is fetched, to be joined.
         if opened.is_none() && !declined && copies.iter().any(Copy::is_elsewhere) {
-            self.fetching_next = Some(self.ask(&entry));
+            self.fetching_next = Some(self.ask(&entry, retry));
             return Ok(());
         }
         self.prepared = Some(Prepared {
@@ -2463,7 +2492,7 @@ impl Player {
             return Err(no_library());
         }
         match outcome {
-            Ok(copy) => self.keep_fetched(fetch.appearance, copy),
+            Ok(copy) => self.keep_fetched(fetch, copy),
             Err(why) if waiting => self.unfetched = Some((fetch.entry, why)),
             // Fetched again when its turn comes.
             Err(_) if next_asked && asked_next => {
@@ -2544,40 +2573,42 @@ impl Player {
     fn fetched_copy(&self, appearance: Id) -> Vec<Copy> {
         self.fetched
             .iter()
-            .filter(|(kept, _)| *kept == appearance)
+            .filter(|(fetch, _)| fetch.appearance == appearance)
             .map(|(_, copy)| copy.clone())
             .collect()
     }
 
     /// Keeps a copy fetched, with the few fetched last, for its track to
     /// open while the hub does not answer.
-    fn keep_fetched(&mut self, appearance: Id, copy: Copy) {
+    fn keep_fetched(&mut self, fetch: Fetch, copy: Copy) {
         const KEPT: usize = 4;
-        self.fetched.retain(|(kept, _)| *kept != appearance);
+        self.forget_fetched_appearance(fetch.appearance);
         if self.fetched.len() >= KEPT {
             self.fetched.remove(0);
         }
-        self.fetched.push((appearance, copy));
+        self.fetched.push((fetch, copy));
     }
 
-    /// A copy fetched that did not open, its file let go of since, is
-    /// forgotten.
-    fn forget_fetched(&mut self, copy: &Copy) {
-        self.fetched.retain(|(_, kept)| kept != copy);
+    /// Takes the request that supplied this copy, if the player kept it.
+    fn take_fetched(&mut self, copy: &Copy) -> Option<Fetch> {
+        let at = self.fetched.iter().position(|(_, kept)| kept == copy)?;
+        Some(self.fetched.remove(at).0)
     }
 
     /// Consumes any one-shot fetched copy kept for `appearance` once opened.
     fn forget_fetched_appearance(&mut self, appearance: Id) {
-        self.fetched.retain(|(kept, _)| *kept != appearance);
+        self.fetched
+            .retain(|(fetch, _)| fetch.appearance != appearance);
     }
 
     /// A fetch of the master `entry` plays, as an attempt of its own.
-    fn ask(&mut self, entry: &Entry) -> Fetch {
+    fn ask(&mut self, entry: &Entry, retry: bool) -> Fetch {
         self.attempts += 1;
         Fetch {
             entry: entry.entry_id,
             appearance: entry.appearance,
             attempt: self.attempts,
+            retry,
         }
     }
 

@@ -3,7 +3,6 @@
 use super::PcmSpec;
 use super::quantise::Quantiser;
 use super::{Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, publish, staged};
-use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -283,18 +282,23 @@ fn version(family: &'static str, banner: &str) -> io::Result<EncoderId> {
 }
 
 fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
-    let mut banner = tempfile::tempfile()?;
+    let (banner, writer) = io::pipe()?;
     let mut cmd = Command::new(family);
     cmd.arg("--version")
         .stdin(Stdio::null())
-        .stdout(banner.try_clone()?)
-        .stderr(banner.try_clone()?);
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
     let child = crate::platform::spawn_hidden(&mut cmd);
+    drop(cmd);
     let mut child = match child {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
     let until = Instant::now() + Duration::from_secs(2);
+    let (send, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(diagnostic(banner));
+    });
     let status = wait(&mut child, || {
         if Instant::now() >= until {
             Err(io::Error::new(
@@ -310,12 +314,18 @@ fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
             "{family} probe exited with {status}"
         )));
     }
-    let banner = diagnostic(&mut banner)?;
+    let banner = read
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "encoder probe output did not close",
+            )
+        })??;
     version(family, &banner).map(Some)
 }
 
-fn diagnostic(file: &mut File) -> io::Result<String> {
-    file.rewind()?;
+fn diagnostic(file: impl Read) -> io::Result<String> {
     let mut bytes = Vec::new();
     file.take(4096).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
@@ -349,7 +359,7 @@ pub(super) fn encode(
         mut samples,
     } = feed;
     let stage = staged(output)?;
-    let mut stderr = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile_in(super::output_dir(output))?;
     files(cmd, &std::path::absolute(stage.path())?);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -392,6 +402,7 @@ pub(super) fn encode(
     if let Ok(status) = status
         && !status.success()
     {
+        stderr.rewind()?;
         return Err(io::Error::other(format!(
             "encoder exited with {status}: {}",
             diagnostic(&mut stderr)?
@@ -567,6 +578,45 @@ mod tests {
         let nice = std::fs::read_to_string(output).unwrap();
         assert!(nice.trim().parse::<i32>().unwrap() >= 10, "{nice}");
     }
+    #[test]
+    fn encoder_diagnostics_work_without_a_system_temp_directory() {
+        const ATTEMPT: &str = "RITORNEL_TEST_ENCODER_ATTEMPT";
+        if let Some(dir) = std::env::var_os(ATTEMPT) {
+            assert!(probe("ritornel-absent-test-encoder").unwrap().is_none());
+            let error = encode(
+                Command::new(std::env::current_exe().unwrap()).arg("--invalid-test-harness-option"),
+                from_stdin,
+                Feed {
+                    pcm: pcm(),
+                    profile: mp3(),
+                    samples: Quantiser::wide(),
+                },
+                &Path::new(&dir).join("audio"),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("encoder exited"), "{error}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let name =
+            "transcode::cli::tests::encoder_diagnostics_work_without_a_system_temp_directory";
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(ATTEMPT, dir.path())
+            .env("TMPDIR", &missing)
+            .env("TMP", &missing)
+            .env("TEMP", &missing)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
+
     #[test]
     fn child_failures_do_not_publish_partial_output() {
         let dir = tempfile::tempdir().unwrap();

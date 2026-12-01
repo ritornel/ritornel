@@ -4,7 +4,7 @@ The hub produces audio derivatives for linked clients, and tagged copies for the
 
 ## Profiles and capabilities
 
-A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. At startup the server probes `lame`, `opusenc` and `flac` on its search path. `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
+A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. Encoder stderr stays beside the staged audio in the cache attempt directory. At startup the server reads version banners through a pipe when it probes `lame`, `opusenc` and `flac` on its search path. `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
 
 Each server reports its local cache budget. The budget limits occupied bytes and reserves no disk space. The server reads these settings at startup. A flag takes precedence over the environment, then `config.toml`, then the default.
 
@@ -58,7 +58,7 @@ One track that is blocked or fails does not fail the batch: the job succeeds and
 
 ## Prepared transfers
 
-A device is sent a tagged copy, which `TranscodePool::prepare` makes for one transfer. A `PreparedTransfer` has an ID, the exact length, the BLAKE3 digest and the sampled digest of its bytes (`ritornel_device::Expected`), and as many readers as are asked for. Nothing outside the cache is given a path.
+A device is sent a tagged copy, which `TranscodePool::prepare` makes for one transfer. A `PreparedTransfer` has an ID, the exact length, the BLAKE3 digest and the sampled digest of its bytes (`ritornel_device::Expected`), and as many readers as are asked for. Nothing outside the cache is given a path. Five consecutive prepare or write failures stop the sync. A completed transfer resets the count.
 
 - **Its file** is a scratch file under `cache/tmp/`, owned by the transfer and held by each reader. It goes with the last of them, and a start clears what a stopped run left.
 - **Made again:** a copy whose file has gone is made again when a reader is asked for, once however many ask, and read only if its digest is the one promised. Otherwise the reader is refused as `TransferError::Changed`.
