@@ -31,8 +31,14 @@ mod log;
 const INFO: &str = ".rockbox/rockbox-info.txt";
 /// The settings that are not at their defaults.
 const CONFIG: &str = ".rockbox/config.cfg";
-/// The log of what was played.
+/// Each log's name, and its path under the storage root.
+type Logs = &'static [(&'static str, &'static str)];
+/// The log of what was played, whichever file holds it.
 const LOG: &str = "playback.log";
+/// Rockbox's own log.
+const ROCKBOX_LOG: Logs = &[(LOG, ".rockbox/playback.log")];
+/// The log of PodBox, which moves Rockbox's there as it starts.
+const PODBOX_LOG: Logs = &[(LOG, ".rockbox/library/user/playback.log")];
 /// The most that is read of either text.
 const TEXT_BYTES: usize = 256 * 1024;
 
@@ -81,6 +87,7 @@ impl DeviceDriver for RockboxDriver {
             volume,
             Rockbox {
                 mode: mode(volume).map(str::to_owned),
+                logs: logs(volume)?,
             },
             self.eject.clone(),
         )?;
@@ -110,8 +117,25 @@ fn mode(volume: &Volume) -> Option<&'static str> {
     }
 }
 
+/// The one log a player keeps. Both have one name, so that a log PodBox
+/// moved goes on from where it was read to rather than being read again as
+/// another. Where both are there, the firmware that runs is writing
+/// Rockbox's: PodBox would have moved it.
+fn logs(volume: &Volume) -> Result<Logs> {
+    let files = Files::under(&volume.root)?;
+    let there = |logs: &Logs| {
+        logs.iter()
+            .any(|(_, path)| files.text(path, 1).is_ok_and(|text| text.is_some()))
+    };
+    Ok([ROCKBOX_LOG, PODBOX_LOG]
+        .into_iter()
+        .find(there)
+        .unwrap_or(ROCKBOX_LOG))
+}
+
 struct Rockbox {
     mode: Option<String>,
+    logs: Logs,
 }
 
 /// The value of `key` in a text of `key: value` lines: the last, as Rockbox
@@ -180,7 +204,7 @@ impl Family for Rockbox {
     }
 
     fn logs(&self) -> &'static [(&'static str, &'static str)] {
-        &[(LOG, ".rockbox/playback.log")]
+        self.logs
     }
 }
 
@@ -328,5 +352,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(page.objects.len(), 1);
+    }
+    #[test]
+    fn a_log_podbox_moved_is_the_same_log_and_rockboxs_own_is_read_where_both_are() {
+        let dir = player();
+        let read = || {
+            let mut session = RockboxDriver::default()
+                .open(&volume(dir.path(), None))
+                .unwrap();
+            let logs = session.play_logs().unwrap();
+            let names: Vec<String> = logs.into_iter().map(|log| log.name).collect();
+            assert!(names.iter().all(|name| name == LOG), "{names:?}");
+            names
+                .first()
+                .map(|name| session.read_play_log(name, 0, 100).unwrap())
+        };
+        assert_eq!(read(), None);
+        let podbox = ".rockbox/library/user/playback.log";
+        let line = "1794776400:200000:240000:/<HDD0>/Music/a.mp3\n";
+        write(dir.path(), ".rockbox/playback.log", line);
+        assert_eq!(read().unwrap(), line.as_bytes());
+        // PodBox moves it as it starts, and adds to it there.
+        fs::create_dir_all(dir.path().join(".rockbox/library/user")).unwrap();
+        fs::rename(
+            dir.path().join(".rockbox/playback.log"),
+            dir.path().join(podbox),
+        )
+        .unwrap();
+        assert_eq!(read().unwrap(), line.as_bytes());
+        // Rockbox put back starts a log of its own.
+        write(dir.path(), ".rockbox/playback.log", "# Started\n");
+        assert_eq!(read().unwrap(), b"# Started\n");
+        assert_eq!(
+            RockboxDriver::default()
+                .play_lines(LOG, line.as_bytes())
+                .len(),
+            1
+        );
     }
 }

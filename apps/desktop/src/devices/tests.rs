@@ -1830,7 +1830,7 @@ fn eject_is_there_for_what_can_be_taken_away_and_waits_for_what_is_being_done(
     open.click("device-eject");
     assert_eq!(
         open.said().as_deref(),
-        Some("It couldn’t be ejected, and isn’t safe to unplug.")
+        Some("Player couldn’t be ejected, and isn’t safe to unplug.")
     );
 }
 
@@ -2901,12 +2901,15 @@ fn an_eject_that_is_refused_says_what_else_it_would_have_taken(cx: &mut TestAppC
         (ErrorCode::Conflict, "busy", "another device on its disk"),
         (ErrorCode::Unavailable, "disk_unknown", "can’t be told"),
         (ErrorCode::Conflict, "attached_again", "Press Eject again"),
+        (ErrorCode::Conflict, "not_attached", "It isn’t connected."),
     ] {
         open.fake
             .refuse("devices.eject", Some(refusal(code, reason)));
         open.click("device-eject");
         assert!(
-            open.said().is_some_and(|now| now.contains(said)),
+            open.said().is_some_and(
+                |now| now.starts_with("Player wasn’t ejected. ") && now.contains(said)
+            ),
             "{reason}"
         );
     }
@@ -4079,20 +4082,71 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
         "not_read",
         "ignored",
         "folder_taken",
-        "eject_failed",
-        "disk_unknown",
-        "attached_again",
         "log_too_long",
         "signature",
         "rules_stale",
         "actions_expired",
-        "not_removable",
         "replay_gain_unread",
         "hub_unreachable",
         "no_devices",
     ] {
         assert!(words::refused(refusal).is_some(), "{refusal}");
     }
+}
+
+/// A player whose database is updated by hand, connected before its last run.
+fn database_manual(name: &str) -> SyncDeviceDetail {
+    let mut device = player(1, name);
+    if let Some(probe) = &mut device.probe {
+        probe.notes = vec![SyncDeviceProbeNote::DatabaseManual];
+    }
+    device.device.connection.since_ms = Some(NOW - 60_000);
+    ended_as(&mut device, 4, "complete", 46, 46);
+    device
+}
+
+#[test]
+fn a_player_synced_since_it_was_connected_says_to_update_its_database() {
+    let hint = Some("On the player: Database → Update Now");
+    let synced = database_manual("Player");
+    assert_eq!(words::after_sync(&synced), hint);
+    let without = |change: fn(&mut SyncDeviceDetail)| {
+        let mut device = synced.clone();
+        change(&mut device);
+        words::after_sync(&device)
+    };
+    // Some of it was done.
+    assert_eq!(
+        without(|device| ended_as(device, 4, "stopped", 4, 47)),
+        hint
+    );
+    // Nothing was written.
+    assert_eq!(without(|device| ended_as(device, 4, "failed", 0, 47)), None);
+    // It updates its database by itself, or keeps none.
+    assert_eq!(without(|device| device.probe = None), None);
+    // Connected again since, away, or syncing.
+    assert_eq!(
+        without(|device| device.device.connection.since_ms = Some(NOW + 1)),
+        None
+    );
+    assert_eq!(
+        without(|device| device.device.connection.attached = false),
+        None
+    );
+    assert_eq!(without(|device| device.run = Some(running(5, true))), None);
+    assert_eq!(words::after_sync(&player(1, "Player")), None);
+}
+
+#[gpui::test]
+fn ejecting_a_player_just_synced_says_to_update_its_database(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![database_manual("Player")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.click("device-eject");
+    assert_eq!(
+        open.said().as_deref(),
+        Some("Player is safe to unplug. On the player: Database → Update Now")
+    );
 }
 
 #[test]

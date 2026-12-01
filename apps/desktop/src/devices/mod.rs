@@ -697,6 +697,7 @@ impl DevicesPage {
         let may_change = devices.may_change();
         let main = MainButton::of(detail, doing, open.skips_retags());
         let eject = model::may_eject(detail, doing);
+        let last = words::last_run(detail, clock);
         let gone = away(device, &state);
         let quiet = gone || device.setup == SyncDeviceSetup::Ignored;
         let name = self.field_for(Typing::Name, 260., cx).map_or_else(
@@ -901,7 +902,12 @@ impl DevicesPage {
                                                     .text_size(px(12.5))
                                                     .line_height(px(20.))
                                                     .text_color(theme::dim())
-                                                    .child(words::last_run(detail, clock)),
+                                                    .child(match words::after_sync(detail) {
+                                                        Some(then) => {
+                                                            format!("{last} · {then}")
+                                                        }
+                                                        None => last,
+                                                    }),
                                             )
                                             .child(div().relative().child(about).when(
                                                 card == Some(Card::About),

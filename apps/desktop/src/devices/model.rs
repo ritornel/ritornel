@@ -2104,9 +2104,15 @@ impl Devices {
             return;
         }
         let doing = self.doing();
-        let Some((id, name)) = self.open.as_ref().and_then(|open| {
+        let Some((id, name, then)) = self.open.as_ref().and_then(|open| {
             let detail = open.detail.as_ref()?;
-            (may_eject(detail, doing) == Some(true)).then(|| (open.id, self.name(&detail.device)))
+            (may_eject(detail, doing) == Some(true)).then(|| {
+                (
+                    open.id,
+                    self.name(&detail.device),
+                    words::after_sync(detail),
+                )
+            })
         }) else {
             return;
         };
@@ -2120,8 +2126,15 @@ impl Devices {
             move |devices, answer, cx| {
                 devices.doing.remove(&id);
                 match answer {
-                    Ok(_) => devices.say(format!("{name} is safe to unplug"), cx),
-                    Err(error) => devices.say_wrong(words::eject_refusal(&error), cx),
+                    Ok(_) => {
+                        let safe = format!("{name} is safe to unplug");
+                        let said = match then {
+                            Some(then) => format!("{safe}. {then}"),
+                            None => safe,
+                        };
+                        devices.say(said, cx);
+                    }
+                    Err(error) => devices.say_wrong(words::eject_refusal(&name, &error), cx),
                 }
                 devices.read_after(id, cx);
             },
