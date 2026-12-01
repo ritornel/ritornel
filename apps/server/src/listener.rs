@@ -727,8 +727,9 @@ async fn ticket(
 const AUDIO_CHUNK: usize = 256 * 1024;
 
 /// A master, for a satellite to play: `GET /v1/audio/{appearanceId}/
-/// {sourceItemId}/{revision}`, as `link.copies` named it. Only a link
-/// session reads it. The file is sent as it is read, and refused if it is
+/// {sourceItemId}/{revision}`, as `link.copies` named it, whole or a range of
+/// it. Only a link session reads it. The file is sent as it is read, and
+/// refused, each time it is asked for, if it is
 /// no longer what the scan read at that revision: its size or its time has
 /// changed, or a later scan has read it again.
 async fn audio(
@@ -736,6 +737,8 @@ async fn audio(
     Extension(Caller { grant, .. }): Extension<Caller>,
     Extension(peer): Extension<Option<Peer>>,
     Path((appearance, item, revision)): Path<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
 ) -> Response {
     if peer.is_none() || !grant.permissions.contains(Permission::LibraryRead) {
         return (
@@ -771,34 +774,18 @@ async fn audio(
         )
             .into_response();
     }
-    let chunks = futures_util::stream::unfold(Some(file), move |file| async move {
-        let mut file = file?;
-        if let Some(pace) = pace {
-            tokio::time::sleep(pace).await;
-        }
-        let read = tokio::task::spawn_blocking(move || {
-            let mut chunk = vec![0; AUDIO_CHUNK];
-            let read = std::io::Read::read(&mut file, &mut chunk)?;
-            chunk.truncate(read);
-            Ok::<_, std::io::Error>((file, chunk))
-        })
-        .await
-        .map_err(std::io::Error::other)
-        .and_then(|read| read);
-        match read {
-            Ok((_, chunk)) if chunk.is_empty() => None,
-            Ok((file, chunk)) => Some((Ok(axum::body::Bytes::from(chunk)), Some(file))),
-            Err(failed) => Some((Err(failed), None)),
-        }
-    });
-    (
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-            (header::CONTENT_LENGTH, size.to_string()),
-        ],
-        axum::body::Body::from_stream(chunks),
-    )
-        .into_response()
+    let response = Response::builder().header(header::CONTENT_TYPE, "application/octet-stream");
+    let file = async { Ok((tokio::fs::File::from_std(file), ())) };
+    let response = cache::ranged(response, size, None, method, &headers, file).await;
+    let Some(pace) = pace else { return response };
+    response.map(|body| {
+        let paced =
+            futures_util::StreamExt::then(body.into_data_stream(), move |chunk| async move {
+                tokio::time::sleep(pace).await;
+                chunk
+            });
+        axum::body::Body::from_stream(paced)
+    })
 }
 
 /// The largest body a satellite may send to join.

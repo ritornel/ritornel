@@ -47,6 +47,7 @@ mod link;
 mod listener;
 mod lock;
 mod logs;
+mod masters;
 mod media;
 #[cfg(feature = "media-session")]
 mod media_session;

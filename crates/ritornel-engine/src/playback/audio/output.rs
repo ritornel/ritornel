@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use rtrb::{Consumer, Producer};
 
+use crate::playback::arriving::Starving;
 use crate::playback::renderer::{End, Event};
 
 /// How long a fade in or out lasts.
@@ -88,13 +89,15 @@ pub(crate) struct Marker {
     pub(crate) span: u64,
 }
 
-/// What a span plays from: its frames, where joined tracks begin, and the
-/// gate that says whether the next may be run into.
+/// What a span plays from: its frames, where joined tracks begin, the gate
+/// that says whether the next may be run into, and whether its decoder waits
+/// for its file to arrive, when running dry is no fault of the pipeline's.
 #[derive(Debug)]
 pub(crate) struct Feed {
     pub(crate) ring: Consumer<f32>,
     pub(crate) markers: Consumer<Marker>,
     pub(crate) gate: Arc<Gate>,
+    pub(crate) starving: Arc<Starving>,
 }
 
 /// Whether the output may run on into the track queued in a ring. It holds
@@ -667,7 +670,7 @@ impl Callback {
             && self
                 .feed
                 .as_ref()
-                .is_some_and(|feed| !feed.ring.is_abandoned());
+                .is_some_and(|feed| !feed.ring.is_abandoned() && !feed.starving.waits());
         let missing = if starved { requested - written } else { 0 };
         let late = late && (written > 0 || starved);
         let (ring_capacity, ring_fill) = self.feed.as_ref().map_or((0, 0), |feed| {
@@ -798,6 +801,7 @@ mod tests {
             ring,
             markers: markers_ring,
             gate,
+            starving: Arc::default(),
         };
         (feed, producer)
     }
@@ -850,6 +854,7 @@ mod tests {
             ring,
             markers,
             gate: Arc::clone(&gate),
+            starving: Arc::default(),
         };
         (feed, producer, marks, gate)
     }
@@ -1584,6 +1589,7 @@ mod tests {
                             ring: feed,
                             markers,
                             gate: Arc::clone(&gate),
+                            starving: Arc::default(),
                         };
                         rig.install(first, feed, draws.below(2) == 0);
                         reached.push(first);

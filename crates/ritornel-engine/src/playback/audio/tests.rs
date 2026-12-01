@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use super::decode::{self, OutputSpec, Source};
 use super::{AudioRenderer, Output};
-use crate::playback::renderer::{End, Event, FileFacts, Progress, Renderer, ReplayGain, TrackMeta};
+use crate::playback::arriving::Arriving;
+use crate::playback::renderer::{
+    End, Event, FileFacts, Progress, RenderError, Renderer, ReplayGain, TrackMeta,
+};
 
 /// A track of which nothing is known: a renderer that decodes asks nothing.
 const NO_META: TrackMeta = TrackMeta {
@@ -345,6 +348,7 @@ fn a_seek_ends_the_span_with_its_count_and_the_next_plays_the_rest() {
             span: 3,
             frames: 0,
             waiting: false,
+            starved: false,
             lost: None
         }
     );
@@ -2332,4 +2336,302 @@ fn a_file_none_of_whose_packets_decodes_is_unreadable_and_not_a_track_that_ended
     // A file with no audio in it at all is no different.
     let mut empty = Source::open(&fixture("no-packets.m4a"), 0).unwrap();
     assert_eq!(empty.next().unwrap_err().reason, "unreadable");
+}
+
+/// A fixture on its way: brought a little at a time by a thread of the test's,
+/// as it is asked for, until `end` or it is dropped.
+struct Coming {
+    arriving: std::sync::Arc<Arriving>,
+    path: PathBuf,
+    _scratch: crate::testing::Scratch,
+}
+
+impl Coming {
+    fn of(name: &str, lead: u64) -> (Self, Vec<u8>) {
+        Self::holding(name, std::fs::read(fixture(name)).unwrap(), lead)
+    }
+
+    /// Ten seconds of it, so that the output can outrun it, each sample its
+    /// own.
+    fn long() -> (Self, Vec<u8>, Vec<f32>) {
+        let rate = AS_IS.rate;
+        let samples: Vec<i16> = (0..rate * 10).map(|at| (at % 30_000) as i16 + 1).collect();
+        let data = rate * 10 * 2;
+        let mut whole = Vec::new();
+        for part in [
+            &b"RIFF"[..],
+            &(36 + data).to_le_bytes(),
+            b"WAVEfmt ",
+            &16_u32.to_le_bytes(),
+            &1_u16.to_le_bytes(),
+            &1_u16.to_le_bytes(),
+            &rate.to_le_bytes(),
+            &(rate * 2).to_le_bytes(),
+            &2_u16.to_le_bytes(),
+            &16_u16.to_le_bytes(),
+            b"data",
+            &data.to_le_bytes(),
+        ] {
+            whole.extend_from_slice(part);
+        }
+        whole.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        let decoded = samples
+            .iter()
+            .map(|sample| f32::from(*sample) / 32_768.0)
+            .collect();
+        let (coming, whole) = Self::holding("long.wav", whole, 1);
+        (coming, whole, decoded)
+    }
+
+    fn holding(name: &str, whole: Vec<u8>, lead: u64) -> (Self, Vec<u8>) {
+        let scratch = crate::testing::Scratch::new();
+        let part = scratch.path().join("master.part");
+        let arriving = Arriving::made(&part, whole.len() as u64, lead, 512);
+        let coming = Self {
+            arriving: std::sync::Arc::new(arriving),
+            path: scratch.path().join(name),
+            _scratch: scratch,
+        };
+        (coming, whole)
+    }
+
+    fn ready(&self, start_ms: u64, ahead_ms: u64) -> super::Readied {
+        super::ready(&self.path, &self.arriving, (start_ms, ahead_ms), || true)
+    }
+
+    /// Brings what it takes to play it from its start, and no more.
+    fn bring_start(&self, whole: &[u8]) {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if self.arriving.is_waited_for() {
+                        self.arriving.bring(whole, 400);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let readied = self.ready(0, 20);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(readied, super::Readied::Ready);
+        });
+        assert!(self.arriving.come() < whole.len() as u64);
+    }
+
+    /// The decoder of it from `start_ms`, opened without waiting.
+    fn source(&self, start_ms: u64) -> Result<Source, RenderError> {
+        let opened = decode::Opened::arriving(
+            &self.path,
+            std::sync::Arc::clone(&self.arriving),
+            &Default::default(),
+        )?;
+        Source::of(&opened, start_ms)
+    }
+}
+
+/// The fixtures that play, one in each container.
+const CONTAINERS: [&str; 9] = [
+    "a.flac",
+    "a.id3v1.flac",
+    "a.mp3",
+    "a.retagged.mp3",
+    "a.m4a",
+    "a.alac.m4a",
+    "a.ogg",
+    "a.wav",
+    "a.aiff",
+];
+
+#[test]
+fn a_track_plays_as_it_arrives_to_the_sample_from_any_place_in_it() {
+    for name in CONTAINERS {
+        for start_ms in [0, 120, 430] {
+            for lead in [1, 4096] {
+                let whole = decoded(name, start_ms, AS_IS);
+                let (coming, bytes) = Coming::of(name, lead);
+                let stop = AtomicBool::new(false);
+                let samples = std::thread::scope(|scope| {
+                    // Only what is waited for is brought, so that each read
+                    // that can wait does.
+                    scope.spawn(|| {
+                        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            if coming.arriving.is_waited_for() {
+                                coming.arriving.bring(&bytes, 200);
+                            }
+                            std::thread::yield_now();
+                        }
+                    });
+                    let readied = coming.ready(start_ms, 20);
+                    let came = coming.arriving.come();
+                    let source = coming.source(start_ms).unwrap();
+                    // Opened with the player held, it waited for nothing.
+                    assert_eq!(coming.arriving.come(), came, "{name} at {start_ms}");
+                    source.wait.play(Default::default(), Default::default());
+                    let mut samples = Vec::new();
+                    decode::run(source, AS_IS, &AtomicBool::new(false), &mut |frames| {
+                        samples.extend_from_slice(frames);
+                        true
+                    })
+                    .unwrap();
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(readied, super::Readied::Ready, "{name} at {start_ms}");
+                    samples
+                });
+                assert!(samples == whole, "{name} at {start_ms}, a lead of {lead}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_track_not_here_yet_is_refused_and_not_blamed() {
+    for name in CONTAINERS {
+        let (coming, bytes) = Coming::of(name, 1);
+        // Whatever little of it is here, up to all of it.
+        loop {
+            match coming.source(0) {
+                Ok(_) => break,
+                Err(refused) => assert!(refused.is_not_arrived(), "{name}: {refused}"),
+            }
+            assert!(coming.arriving.bring(&bytes, 400), "{name}");
+        }
+    }
+    // One that is no track is told from one not here.
+    let (coming, bytes) = Coming::of("not-audio.flac", 1);
+    while coming.arriving.bring(&bytes, 400) {}
+    assert_eq!(coming.ready(0, 20), super::Readied::Unplayable);
+    let refused = coming.source(0).unwrap_err();
+    assert!(!refused.is_not_arrived(), "{refused}");
+}
+
+#[test]
+fn readying_ends_when_the_track_is_unwanted_or_no_more_comes() {
+    let (coming, _) = Coming::of("a.flac", 1);
+    let unwanted = super::ready(&coming.path, &coming.arriving, (0, 20), || false);
+    assert_eq!(unwanted, super::Readied::Unwanted);
+    coming.arriving.cut_off("the hub has gone".to_owned());
+    assert_eq!(
+        coming.ready(0, 20),
+        super::Readied::CutOff("the hub has gone".to_owned())
+    );
+}
+
+#[test]
+fn a_track_that_outruns_its_arrival_waits_and_loses_nothing() {
+    let (coming, bytes, whole) = Coming::long();
+    let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 100).unwrap();
+    coming.bring_start(&bytes);
+    let load = |renderer: &mut AudioRenderer| {
+        renderer.load_arriving(&coming.path, &coming.arriving, &NO_META, 0, 1)
+    };
+    load(&mut renderer).unwrap();
+    renderer.play();
+    let mut said = Vec::new();
+    let starved = |renderer: &AudioRenderer| renderer.progress().starved;
+    let look = || {
+        // sleep: between looks; the deadline bounds them.
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !starved(&renderer) {
+        assert!(Instant::now() < deadline, "the output never ran dry");
+        look();
+    }
+    assert!(renderer.progress().waiting);
+    assert_eq!(renderer.cut_off(), None);
+    coming.arriving.cut_off("the hub has gone".to_owned());
+    while renderer.cut_off().is_none() {
+        assert!(Instant::now() < deadline, "it never said why");
+        look();
+    }
+    while coming.arriving.bring(&bytes, 4_000) {
+        look();
+    }
+    until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
+    assert_eq!(ended(&said, 1).map(|(_, end)| end), Some(End::Drained));
+    // The gaps were heard as silence, between samples and in place of none.
+    let heard: Vec<f32> = tap
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|sample| *sample != 0.0)
+        .collect();
+    assert!(heard == whole);
+    // None of that was the pipeline's doing.
+    assert_eq!(renderer.pending_glitches().underruns, 0);
+}
+
+#[test]
+fn a_seek_to_what_is_not_here_is_refused_and_the_track_plays_on() {
+    let (coming, bytes) = Coming::of("a.flac", 1);
+    let (mut renderer, _tap) = AudioRenderer::tapped(AS_IS, 100).unwrap();
+    coming.bring_start(&bytes);
+    renderer
+        .load_arriving(&coming.path, &coming.arriving, &NO_META, 0, 1)
+        .unwrap();
+    let refused = renderer.seek(1, 430, 2).unwrap_err();
+    assert!(refused.is_not_arrived(), "{refused}");
+    renderer.play();
+    let mut said = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| while coming.arriving.bring(&bytes, 400) {});
+        until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
+    });
+    assert_eq!(ended(&said, 1).map(|(_, end)| end), Some(End::Drained));
+}
+
+#[test]
+fn a_track_let_go_of_as_it_waits_is_let_go_of_at_once() {
+    let (coming, bytes, _) = Coming::long();
+    let (mut renderer, _tap) = AudioRenderer::tapped(AS_IS, 100).unwrap();
+    coming.bring_start(&bytes);
+    renderer
+        .load_arriving(&coming.path, &coming.arriving, &NO_META, 0, 1)
+        .unwrap();
+    renderer.play();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !renderer.progress().starved {
+        assert!(Instant::now() < deadline, "the output never ran dry");
+        // sleep: between looks; the deadline bounds them.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    renderer.unload();
+    let (_, end) = ended(&renderer.drain(), 1).unwrap();
+    assert_eq!(end, End::Replaced);
+    assert!(!coming.arriving.is_waited_for());
+}
+
+#[test]
+fn a_track_still_arriving_is_joined_to_the_one_before_it() {
+    let first = decoded("a.wav", 0, AS_IS);
+    let second = decoded("a.flac", 0, AS_IS);
+    let (coming, bytes) = Coming::of("a.flac", 1);
+    while coming.source(0).is_err() {
+        coming.arriving.bring(&bytes, 400);
+    }
+    let (mut renderer, tap) = AudioRenderer::tapped(AS_IS, 50).unwrap();
+    let path = fixture("a.wav");
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    renderer.load(&path, facts, &NO_META, 0, 1).unwrap();
+    let queued = renderer
+        .queue_next_arriving(&coming.path, &coming.arriving, &NO_META, 2)
+        .unwrap();
+    assert!(queued.is_some());
+    renderer.play();
+    let mut said = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| while coming.arriving.bring(&bytes, 400) {});
+        until(&mut renderer, &mut said, |said| ended(said, 2).is_some());
+    });
+    let frames = ended(&said, 1).unwrap().0;
+    assert_eq!(frames, first.len() as u64);
+    assert_eq!(
+        ended(&said, 2).map(|(frames, _)| frames),
+        Some(second.len() as u64)
+    );
+    let heard = tap.lock().unwrap().clone();
+    let begins = heard.iter().position(|sample| *sample != 0.0).unwrap()
+        - first.iter().position(|sample| *sample != 0.0).unwrap();
+    assert!(heard[begins..begins + first.len()] == first);
 }

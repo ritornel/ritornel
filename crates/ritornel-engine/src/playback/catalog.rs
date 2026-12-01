@@ -12,9 +12,11 @@ use ritornel_domain::selection::{self, Candidate};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
+use crate::playback::arriving::Arriving;
 use crate::playback::renderer::FileFacts;
 use crate::{Error, Id, LibraryStore};
 
@@ -185,6 +187,9 @@ pub(crate) enum Location {
     /// A file of this server's own: on a satellite, a master pulled from
     /// the hub.
     File(PathBuf),
+    /// On its way to a file of this server's own, which it is to be kept at
+    /// once it is whole.
+    Arriving(PathBuf, Arc<Arriving>),
     /// Elsewhere: on a satellite, a master the hub has and this server has
     /// not pulled yet. It cannot be opened until it is fetched, which is
     /// done off the player ([`Player::wanted`](crate::playback::Player::wanted)).
@@ -228,7 +233,7 @@ impl Copy {
                 let root = roots.get(root)?;
                 crate::walk::confined(root, rel_path).then(|| crate::walk::under(root, rel_path))
             }
-            Location::File(path) => Some(path.clone()),
+            Location::File(path) | Location::Arriving(path, _) => Some(path.clone()),
             Location::Elsewhere => None,
         }
     }
@@ -243,7 +248,7 @@ impl Copy {
                 Some(crate::walk::open_under(roots.get(root)?, rel_path))
             }
             Location::File(path) => Some(File::open(path)),
-            Location::Elsewhere => None,
+            Location::Arriving(..) | Location::Elsewhere => None,
         }
     }
 
@@ -271,6 +276,34 @@ impl Copy {
             location: Location::File(path),
             facts,
             audio: AudioFormat::default(),
+        }
+    }
+
+    /// The master on its way that this copy is read from, where it is.
+    pub fn arriving(&self) -> Option<&Arc<Arriving>> {
+        match &self.location {
+            Location::Arriving(_, arriving) => Some(arriving),
+            _ => None,
+        }
+    }
+
+    /// As [`fetched`](Self::fetched), for a master still on its way that is to
+    /// be kept at `path`.
+    pub fn fetching(
+        source_item: Id,
+        revision_no: i64,
+        asset: Id,
+        duration_ms: i64,
+        path: PathBuf,
+        arriving: Arc<Arriving>,
+    ) -> Self {
+        Self {
+            facts: FileFacts {
+                size_bytes: arriving.size_bytes(),
+                mtime_ms: 0,
+            },
+            location: Location::Arriving(path, arriving),
+            ..Self::elsewhere(source_item, revision_no, asset, duration_ms)
         }
     }
 

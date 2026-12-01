@@ -33,9 +33,11 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+pub(crate) use self::decode::NOT_ARRIVED;
 use self::decode::{Opened, OutputSpec, Source};
 pub use self::output::VolumeCurve;
 use self::output::{Callback, EVENTS, Feed, Gate, Marker, Message, Shared};
+use crate::playback::arriving::{Arriving, GaveUp, Starving, Wait};
 use crate::playback::renderer::{
     End, Event, FileFacts, Format, OutputRuntime, PendingAudioGlitches, Progress, RenderError,
     Renderer, ReplayGain, TrackMeta, ran_on,
@@ -238,6 +240,7 @@ struct Decoder {
     stop: Arc<AtomicBool>,
     handoff: Arc<Handoff>,
     gate: Arc<Gate>,
+    starving: Arc<Starving>,
     unstarted: Option<(Source, RingStream)>,
     thread: Option<JoinHandle<Result<(), RenderError>>>,
     failed: Option<String>,
@@ -264,12 +267,14 @@ impl Decoder {
         let stop = Arc::new(AtomicBool::new(false));
         let handoff = Arc::new(Handoff::default());
         let gate = Arc::new(Gate::default());
+        let starving = Arc::new(Starving::default());
         let stream = RingStream {
             span,
             producer,
             marks,
             handoff: Arc::clone(&handoff),
             stop: Arc::clone(&stop),
+            starving: Arc::clone(&starving),
             channels: spec.channels,
         };
         let decoder = Self {
@@ -278,6 +283,7 @@ impl Decoder {
             stop,
             handoff,
             gate: Arc::clone(&gate),
+            starving: Arc::clone(&starving),
             unstarted: Some((source, stream)),
             thread: None,
             failed: None,
@@ -288,6 +294,7 @@ impl Decoder {
                 ring,
                 markers,
                 gate,
+                starving,
             },
         )
     }
@@ -298,6 +305,7 @@ impl Decoder {
             return;
         };
         let spec = self.spec;
+        stream.plays(&source);
         let spawned = std::thread::Builder::new()
             .name("ritornel-decode".to_owned())
             .spawn(move || {
@@ -855,6 +863,73 @@ impl AudioRenderer {
         }
         self.collect();
     }
+
+    /// Lets the loaded track go for the one to be loaded in its place.
+    fn make_way(&mut self) -> Result<(), RenderError> {
+        if self.decoding.is_some() {
+            self.unload();
+        }
+        if self.running.is_none() {
+            return Err(RenderError::new("output", "the output stopped answering"));
+        }
+        Ok(())
+    }
+
+    fn load_opened(
+        &mut self,
+        opened: Opened,
+        start_ms: u64,
+        span: u64,
+    ) -> Result<Format, RenderError> {
+        let source = Self::source(&opened, start_ms, self.gain)?;
+        let format = source.info.clone();
+        // A track is loaded paused. A seek keeps whatever the output was
+        // doing, so the pause is said here and not in the ring's change.
+        self.pause();
+        self.begin(span, Arc::new(opened), self.gain, source, start_ms > 0)?;
+        Ok(format)
+    }
+
+    /// What the decoder waits for more of its file with, once the output has
+    /// taken all that it decoded.
+    fn starved(&self) -> Option<&Starving> {
+        let starving = &self.decoding.as_ref()?.decoder.starving;
+        let (_, fill) = self.shared.ring_frames();
+        (starving.waits() && fill == 0).then_some(starving)
+    }
+
+    /// Whether a track can be queued to follow the one loaded.
+    fn takes_next(&mut self) -> bool {
+        self.collect();
+        self.decoding
+            .as_ref()
+            .is_some_and(|decoding| decoding.next.is_none())
+    }
+
+    fn queue_opened(&mut self, opened: Opened, span: u64) -> Result<Option<Format>, RenderError> {
+        let source = Self::source(&opened, 0, self.gain)?;
+        let format = source.info.clone();
+        let source_rate_hz = format.sample_rate_hz;
+        let gain = self.gain;
+        let Some(decoding) = &mut self.decoding else {
+            return Ok(None);
+        };
+        // A decoder that has finished takes nothing more: the track loads
+        // once this one's audio runs out.
+        decoding.decoder.gate.open(span);
+        if !decoding.decoder.handoff.offer(span, source) {
+            return Ok(None);
+        }
+        decoding.next = Some(Queued {
+            span,
+            opened: Arc::new(opened),
+            gain,
+            source_rate_hz,
+        });
+        self.given.push(span);
+        Ok(Some(format))
+    }
+
     /// Opens a track's file at `start_ms`, at the ReplayGain `gain` asks
     /// for.
     fn source(opened: &Opened, start_ms: u64, gain: ReplayGain) -> Result<Source, RenderError> {
@@ -905,7 +980,18 @@ struct RingStream {
     marks: Producer<Marker>,
     handoff: Arc<Handoff>,
     stop: Arc<AtomicBool>,
+    starving: Arc<Starving>,
     channels: usize,
+}
+
+impl RingStream {
+    /// `source` is read by this stream's thread from now on, which waits for
+    /// what has not arrived of it.
+    fn plays(&self, source: &Source) {
+        source
+            .wait
+            .play(Arc::clone(&self.starving), Arc::clone(&self.stop));
+    }
 }
 
 impl decode::Stream for RingStream {
@@ -917,7 +1003,11 @@ impl decode::Stream for RingStream {
         if self.stop.load(Ordering::SeqCst) {
             return None;
         }
-        self.handoff.take_or_close()
+        let next = self.handoff.take_or_close();
+        if let Some((_, source)) = &next {
+            self.plays(source);
+        }
+        next
     }
 
     fn skipped_packets(&mut self, count: u64) {
@@ -982,20 +1072,21 @@ impl Renderer for AudioRenderer {
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
-        if self.decoding.is_some() {
-            self.unload();
-        }
-        if self.running.is_none() {
-            return Err(RenderError::new("output", "the output stopped answering"));
-        }
-        let opened = Arc::new(Opened::open(path, Some(facts))?);
-        let source = Self::source(&opened, start_ms, self.gain)?;
-        let format = source.info.clone();
-        // A track is loaded paused. A seek keeps whatever the output was
-        // doing, so the pause is said here and not in the ring's change.
-        self.pause();
-        self.begin(span, opened, self.gain, source, start_ms > 0)?;
-        Ok(format)
+        self.make_way()?;
+        self.load_opened(Opened::open(path, Some(facts))?, start_ms, span)
+    }
+
+    fn load_arriving(
+        &mut self,
+        path: &Path,
+        arriving: &Arc<Arriving>,
+        _meta: &TrackMeta,
+        start_ms: u64,
+        span: u64,
+    ) -> Result<Format, RenderError> {
+        self.make_way()?;
+        let opened = Opened::arriving(path, Arc::clone(arriving), &Arc::default())?;
+        self.load_opened(opened, start_ms, span)
     }
 
     fn play(&mut self) {
@@ -1067,10 +1158,12 @@ impl Renderer for AudioRenderer {
 
     fn progress(&self) -> Progress {
         let (span, frames) = self.shared.progress();
+        let starved = span != 0 && self.starved().is_some();
         Progress {
             span,
             frames,
-            waiting: false,
+            waiting: starved,
+            starved,
             lost: self.lost(),
         }
     }
@@ -1111,36 +1204,28 @@ impl Renderer for AudioRenderer {
         _meta: &TrackMeta,
         span: u64,
     ) -> Result<Option<Format>, RenderError> {
-        self.collect();
-        if self
-            .decoding
-            .as_ref()
-            .is_none_or(|decoding| decoding.next.is_some())
-        {
+        if !self.takes_next() {
             return Ok(None);
         }
-        let opened = Arc::new(Opened::open(path, Some(facts))?);
-        let source = Self::source(&opened, 0, self.gain)?;
-        let format = source.info.clone();
-        let source_rate_hz = format.sample_rate_hz;
-        let gain = self.gain;
-        let Some(decoding) = &mut self.decoding else {
-            return Ok(None);
-        };
-        // A decoder that has finished takes nothing more: the track loads
-        // once this one's audio runs out.
-        decoding.decoder.gate.open(span);
-        if !decoding.decoder.handoff.offer(span, source) {
+        self.queue_opened(Opened::open(path, Some(facts))?, span)
+    }
+
+    fn queue_next_arriving(
+        &mut self,
+        path: &Path,
+        arriving: &Arc<Arriving>,
+        _meta: &TrackMeta,
+        span: u64,
+    ) -> Result<Option<Format>, RenderError> {
+        if !self.takes_next() {
             return Ok(None);
         }
-        decoding.next = Some(Queued {
-            span,
-            opened,
-            gain,
-            source_rate_hz,
-        });
-        self.given.push(span);
-        Ok(Some(format))
+        let opened = Opened::arriving(path, Arc::clone(arriving), &Arc::default())?;
+        self.queue_opened(opened, span)
+    }
+
+    fn cut_off(&self) -> Option<String> {
+        self.starved()?.cut_off()
     }
 
     fn cancel_next(&mut self) -> bool {
@@ -1270,6 +1355,53 @@ impl Drop for AudioRenderer {
     }
 }
 
+/// What became of readying a master that is still arriving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readied {
+    /// What it takes to play it from there is here.
+    Ready,
+    /// It is here, and cannot be played: opening it says why.
+    Unplayable,
+    /// It was no longer wanted.
+    Unwanted,
+    /// No more of it was coming, for this reason.
+    CutOff(String),
+}
+
+/// Waits until the master still arriving that is to be kept at `path` can be
+/// opened at `start_ms` and played for `ahead_ms` without waiting, for as long
+/// as it is `wanted`. It reads as opening and decoding it there read, so a
+/// renderer that then loads it finds all it needs here. It is called off the
+/// player.
+pub fn ready(
+    path: &Path,
+    arriving: &Arc<Arriving>,
+    (start_ms, ahead_ms): (u64, u64),
+    wanted: impl Fn() -> bool + Send + Sync + 'static,
+) -> Readied {
+    let wait = Arc::new(Wait::while_wanted(wanted));
+    let read = || -> Result<(), RenderError> {
+        let opened = Opened::arriving(path, Arc::clone(arriving), &wait)?;
+        let mut source = Source::waiting(&opened, start_ms, &wait)?;
+        let mut frames = 0;
+        while source.next()? {
+            let (rate, channels) = source.spec();
+            frames += source.frames().len() / channels.max(1);
+            if frames as u64 * 1000 >= ahead_ms * u64::from(rate) {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let read = read();
+    match (wait.gave_up(), read) {
+        (Some(GaveUp::CutOff(why)), _) => Readied::CutOff(why.clone()),
+        (Some(GaveUp::Unwanted | GaveUp::NotHere), _) => Readied::Unwanted,
+        (None, Ok(())) => Readied::Ready,
+        (None, Err(_)) => Readied::Unplayable,
+    }
+}
+
 /// An output that is opened the first time a track is loaded, so that a
 /// server restored paused, or one that is never asked to play, never opens
 /// a device. One that goes away, or that the player closes while nothing
@@ -1333,6 +1465,25 @@ impl OnDemand {
     }
 }
 
+impl OnDemand {
+    /// The output, opened if it is not open, to load a track on.
+    fn open(&mut self) -> Result<&mut AudioRenderer, RenderError> {
+        self.let_go_if_lost();
+        let opened = match self.opened.take() {
+            Some(opened) => opened,
+            None => {
+                let mut opened = AudioRenderer::open_with_curve(self.output, self.volume_curve)?;
+                opened.report = self.report.clone();
+                opened.set_volume(self.volume);
+                opened
+            }
+        };
+        let opened = self.opened.insert(opened);
+        opened.set_replay_gain(self.gain);
+        Ok(opened)
+    }
+}
+
 impl Renderer for OnDemand {
     fn rate(&self) -> u32 {
         match (&self.opened, &self.closed) {
@@ -1367,18 +1518,19 @@ impl Renderer for OnDemand {
         start_ms: u64,
         span: u64,
     ) -> Result<Format, RenderError> {
-        self.let_go_if_lost();
-        let opened = match &mut self.opened {
-            Some(opened) => opened,
-            None => {
-                let mut opened = AudioRenderer::open_with_curve(self.output, self.volume_curve)?;
-                opened.report = self.report.clone();
-                opened.set_volume(self.volume);
-                self.opened.insert(opened)
-            }
-        };
-        opened.set_replay_gain(self.gain);
-        opened.load(path, facts, meta, start_ms, span)
+        self.open()?.load(path, facts, meta, start_ms, span)
+    }
+
+    fn load_arriving(
+        &mut self,
+        path: &Path,
+        arriving: &Arc<Arriving>,
+        meta: &TrackMeta,
+        start_ms: u64,
+        span: u64,
+    ) -> Result<Format, RenderError> {
+        self.open()?
+            .load_arriving(path, arriving, meta, start_ms, span)
     }
 
     fn play(&mut self) {
@@ -1463,6 +1615,26 @@ impl Renderer for OnDemand {
             }
             None => Ok(None),
         }
+    }
+
+    fn queue_next_arriving(
+        &mut self,
+        path: &Path,
+        arriving: &Arc<Arriving>,
+        meta: &TrackMeta,
+        span: u64,
+    ) -> Result<Option<Format>, RenderError> {
+        match &mut self.opened {
+            Some(opened) => {
+                opened.set_replay_gain(self.gain);
+                opened.queue_next_arriving(path, arriving, meta, span)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn cut_off(&self) -> Option<String> {
+        self.opened.as_ref().and_then(Renderer::cut_off)
     }
 
     fn cancel_next(&mut self) -> bool {

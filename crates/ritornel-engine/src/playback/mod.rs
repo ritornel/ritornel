@@ -11,6 +11,7 @@
 //! - The store keeps the queue, the session and each listen until the hub
 //!   has it; the outbox delivers it ([`deliver_listens`]).
 
+pub(crate) mod arriving;
 pub(crate) mod audio;
 pub(crate) mod catalog;
 pub(crate) mod listen;
@@ -23,7 +24,10 @@ pub(crate) mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use audio::{AudioDiagnostic, AudioRenderer, CallbackGlitches, OnDemand, Output, VolumeCurve};
+pub use arriving::Arriving;
+pub use audio::{
+    AudioDiagnostic, AudioRenderer, CallbackGlitches, OnDemand, Output, Readied, VolumeCurve, ready,
+};
 pub use catalog::{Catalog, Copy, TrackDisplay};
 pub use move_store::PendingMove;
 pub use outbox::{

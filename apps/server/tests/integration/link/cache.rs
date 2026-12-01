@@ -19,7 +19,7 @@ fn picture(colour: &[u8; 12], crc: [u8; 4]) -> Vec<u8> {
 
 /// A track of `seconds` seconds, 16,000 bytes each, that holds one level
 /// throughout.
-fn write_track(path: &Path, seconds: u32, level: i16) {
+pub(super) fn write_track(path: &Path, seconds: u32, level: i16) {
     let data = seconds * 16_000;
     let mut bytes = Vec::new();
     for part in [
@@ -45,14 +45,14 @@ fn write_track(path: &Path, seconds: u32, level: i16) {
     std::fs::write(path, bytes).unwrap();
 }
 
-async fn state(client: &Client) -> PlaybackState {
+pub(super) async fn state(client: &Client) -> PlaybackState {
     client
         .call::<PlaybackGet>(&PlaybackGetParams::default())
         .await
         .unwrap()
 }
 
-async fn play(client: &Client, ids: &[Id]) {
+pub(super) async fn play(client: &Client, ids: &[Id]) {
     client
         .call::<PlaybackPlay>(&PlaybackPlayParams {
             player: None,
@@ -66,7 +66,7 @@ async fn play(client: &Client, ids: &[Id]) {
         .unwrap();
 }
 
-async fn pause(client: &Client) {
+pub(super) async fn pause(client: &Client) {
     client
         .call::<PlaybackPause>(&PlaybackCommandParams {
             player: None,
@@ -76,7 +76,7 @@ async fn pause(client: &Client) {
         .unwrap();
 }
 
-async fn resume(client: &Client) {
+pub(super) async fn resume(client: &Client) {
     client
         .call::<PlaybackResume>(&PlaybackCommandParams {
             player: None,
@@ -87,7 +87,10 @@ async fn resume(client: &Client) {
 }
 
 /// Waits until the player is as `wanted` says.
-async fn until(client: &Client, wanted: impl Fn(&PlaybackState) -> bool) -> PlaybackState {
+pub(super) async fn until(
+    client: &Client,
+    wanted: impl Fn(&PlaybackState) -> bool,
+) -> PlaybackState {
     loop {
         let state = state(client).await;
         if wanted(&state) {
@@ -99,7 +102,7 @@ async fn until(client: &Client, wanted: impl Fn(&PlaybackState) -> bool) -> Play
 }
 
 /// Waits until `client`'s player plays `track`, and some of it is heard.
-async fn heard(client: &Client, track: Id) {
+pub(super) async fn heard(client: &Client, track: Id) {
     until(client, |state| {
         state.status == PlaybackStatus::Playing
             && state.position_ms > 0
@@ -113,7 +116,7 @@ async fn heard(client: &Client, track: Id) {
 
 /// What the kept masters hold, without those being pulled, or let go of as
 /// this looks.
-fn kept(scratch: &Scratch) -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn kept(scratch: &Scratch) -> Vec<(PathBuf, Vec<u8>)> {
     let mut kept: Vec<_> = cached(scratch)
         .into_iter()
         .filter(|path| path.extension().is_some_and(|kind| kind != "part"))
@@ -124,6 +127,15 @@ fn kept(scratch: &Scratch) -> Vec<(PathBuf, Vec<u8>)> {
         .collect();
     kept.sort();
     kept
+}
+
+/// What the kept masters hold, once there are `count` and no other is coming.
+async fn kept_whole(scratch: &Scratch, count: usize) -> Vec<(PathBuf, Vec<u8>)> {
+    while !partial(scratch).is_empty() || kept(scratch).len() != count {
+        // sleep: between looks; the test's WAIT bounds them.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    kept(scratch)
 }
 
 /// A satellite restarted with its queue paused says what it is paused on at
@@ -298,8 +310,7 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
         let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
         let first = || PlaySource::Tracks { ids: vec![ids[0]] };
         play_to_the_end(&mut desk_client, first()).await;
-        let pulled = kept(&scratch);
-        assert_eq!(pulled.len(), 1, "{:?}", cached(&scratch));
+        let pulled = kept_whole(&scratch, 1).await;
         let (path, whole) = &pulled[0];
         let damage = || {
             let mut damaged = whole.clone();
@@ -313,7 +324,7 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
 
         damage();
         play_to_the_end(&mut desk_client, first()).await;
-        assert_eq!(kept(&scratch), pulled);
+        assert_eq!(kept_whole(&scratch, 1).await, pulled);
 
         // After a restart too: the digest is kept with the master.
         drop(desk_client);
@@ -322,7 +333,7 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
         let desk = start_playing_with(&scratch, "desk", 100, None).await;
         let mut desk_client = client(&scratch, "desk", &desk).await;
         play_to_the_end(&mut desk_client, first()).await;
-        assert_eq!(kept(&scratch), pulled);
+        assert_eq!(kept_whole(&scratch, 1).await, pulled);
 
         // With the hub away it is let go, and the track is not to blame.
         drop(hub_client);
@@ -370,17 +381,15 @@ async fn the_master_playing_outlasts_a_pull_that_trims_the_cache() {
         assert_eq!(ids.len(), 3);
         play(&desk_client, &ids[..1]).await;
         heard(&desk_client, ids[0]).await;
-        let oldest = kept(&scratch);
-        assert_eq!(oldest.len(), 1);
+        let oldest = kept_whole(&scratch, 1).await;
         play(&desk_client, &ids[1..2]).await;
         heard(&desk_client, ids[1]).await;
-        assert_eq!(kept(&scratch).len(), 2);
+        let second = kept_whole(&scratch, 2).await;
 
-        let second = kept(&scratch);
         // The first again, and the third after it, for which the second goes.
         play(&desk_client, &[ids[0], ids[2]]).await;
         heard(&desk_client, ids[0]).await;
-        while kept(&scratch) == second || kept(&scratch).len() != 2 {
+        while kept_whole(&scratch, 2).await == second {
             // sleep: between looks; the test's WAIT bounds them.
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
