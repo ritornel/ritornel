@@ -178,6 +178,14 @@ fn pending_slice<'a>(
     Ok((known, recorded.len(), shipped.as_slice()))
 }
 
+/// Checks the ledger before enabling WAL, including for a new or older database.
+pub(crate) fn check_compatible(
+    connection: &Connection,
+    migrations: &[Migration],
+) -> Result<(), Error> {
+    pending_slice(connection, migrations).map(|_| ())
+}
+
 /// Checks that an existing database is already at the newest of `migrations`
 /// without applying any migrations or writing to the database.
 pub(crate) fn verify(connection: &Connection, migrations: &[Migration]) -> Result<Migrated, Error> {

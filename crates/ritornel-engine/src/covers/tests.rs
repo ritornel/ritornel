@@ -210,6 +210,32 @@ fn a_picture_of_any_format_read_is_served_as_a_jpeg() {
 }
 
 #[test]
+fn a_jpeg_with_exif_orientation_is_rotated_before_scaling() {
+    use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+    let pixels = RgbImage::from_fn(80, 40, |x, _| {
+        if x < 40 {
+            Rgb([250, 0, 0])
+        } else {
+            Rgb([0, 0, 250])
+        }
+    });
+    let mut bytes = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut bytes);
+    // Little-endian TIFF with one SHORT: Orientation 6 (90 degrees clockwise).
+    encoder
+        .set_exif_metadata(vec![
+            0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+    encoder.encode_image(&pixels).unwrap();
+    let cover = rendered(&mut Rig::new(), "cover.jpg", &bytes).unwrap();
+    let image = image::load_from_memory(&cover.bytes).unwrap().to_rgb8();
+    assert_eq!(image.dimensions(), (32, 64));
+    assert!(image.get_pixel(16, 8)[0] > 200);
+    assert!(image.get_pixel(16, 56)[2] > 200);
+}
+
+#[test]
 fn a_picture_too_large_to_be_a_cover_is_refused() {
     use image::ImageFormat;
     for (format, width, height) in [(ImageFormat::Png, 8_193, 1), (ImageFormat::Gif, 1, 8_193)] {

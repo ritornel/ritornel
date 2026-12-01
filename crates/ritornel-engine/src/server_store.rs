@@ -206,7 +206,7 @@ impl ServerStore {
         let ro = location.open(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let migrated = migrate::verify(&ro, migrate::SERVER)?;
         drop(ro);
-        let writer = Writer::start(&location, "server.db writer")?;
+        let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
         let reader = Reader::open(&location)?;
         Ok(Self {
             writer,
@@ -230,7 +230,7 @@ impl ServerStore {
         entropy: Arc<dyn Entropy>,
     ) -> Result<Self, Error> {
         sqlite::assert_version()?;
-        let writer = Writer::start(&location, "server.db writer")?;
+        let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
         let migrated = {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| migrate::run(connection, migrate::SERVER, &*clock))?
@@ -1526,10 +1526,13 @@ mod tests {
             &path,
             "INSERT INTO schema_migration SELECT max(version) + 1, 'from_the_future', x'00', 0 FROM schema_migration",
         );
+        tamper(&path, "PRAGMA journal_mode = DELETE");
+        let before = std::fs::read(&path).unwrap();
         let refused = on_disk(&path);
         assert!(
             matches!(refused, Err(Error::NewerSchema { found, known }) if known == crate::SERVER_SCHEMA_VERSION && found == known + 1),
             "{refused:?}"
         );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

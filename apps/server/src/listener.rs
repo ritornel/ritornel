@@ -82,6 +82,9 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// of this contract are a line, a credential and a few headers.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 
+/// How long a peer may leave a socket write blocked, even on the final body chunk.
+const WRITE_IDLE: Duration = Duration::from_secs(60);
+
 /// The legacy webview `Origin` allowed on `/v1/ws` when paired with a
 /// ticket. Keeping this narrow allowlist blocks browser pages while still
 /// requiring a one-time ticket ("Query-string credentials and origin
@@ -378,8 +381,13 @@ async fn serve_http<S>(
     http.timer(TokioTimer::new())
         .header_read_timeout(header_wait)
         .max_buf_size(MAX_HEAD_BYTES);
+    let mut stream = tokio_io_timeout::TimeoutWriter::new(stream);
+    stream.set_timeout(Some(WRITE_IDLE));
     let connection = http
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .serve_connection(
+            TokioIo::new(Box::pin(stream)),
+            TowerToHyperService::new(router),
+        )
         .with_upgrades();
     tokio::pin!(connection);
     let mut waiting_for_first = true;
@@ -1100,5 +1108,51 @@ impl Wire for WebSocket {
     async fn close(&mut self) {
         // The client may have gone already.
         let _ = WebSocket::send(self, Message::Close(None)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_response_releases_the_connection() {
+        // One byte of capacity keeps the response blocked as soon as it starts.
+        let (mut client, stream) = tokio::io::duplex(1);
+        let (_stop, stopping) = watch::channel(false);
+        let router = Router::new().route("/", get(|| async { "audio response" }));
+        let header_wait = WRITE_IDLE * 4;
+        let served = tokio::spawn(serve_http(
+            stream,
+            Secure(false),
+            router,
+            tokio::time::Instant::now() + header_wait,
+            stopping,
+            header_wait,
+        ));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut client = BufReader::new(client);
+        let mut header = String::new();
+        loop {
+            header.clear();
+            assert_ne!(client.read_line(&mut header).await.unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+        }
+        // Even a transfer longer than the deadline stays open while bytes move.
+        for byte in b"aud" {
+            tokio::time::advance(WRITE_IDLE / 2).await;
+            assert_eq!(client.read_u8().await.unwrap(), *byte);
+        }
+        // Leave the last bytes blocked.
+        tokio::time::timeout(WRITE_IDLE * 2, served)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

@@ -16,7 +16,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -102,8 +101,7 @@ pub(crate) fn secret_of(text: &str) -> Option<[u8; 32]> {
 
 /// One request for a cover, waiting for a thread.
 struct Job {
-    /// Set when the client stopped waiting.
-    cancelled: Arc<AtomicBool>,
+    id: u64,
     work: Box<dyn FnOnce() + Send>,
 }
 
@@ -115,6 +113,7 @@ const COLORS_WAITING: usize = 64;
 struct Queue {
     /// Newest last: a thread takes from the end.
     waiting: Vec<Job>,
+    next_id: u64,
     /// The colours to work out, oldest first, each by the picture it is of.
     /// No one waits for one, so one is taken only when no request waits.
     colors: VecDeque<(Id, Box<dyn FnOnce() + Send>)>,
@@ -127,12 +126,10 @@ struct Queue {
 impl Queue {
     /// Takes the next work: the newest request that is still wanted, or
     /// else the oldest colour, unless one is being worked out. Those
-    /// cancelled are dropped on the way.
+    /// cancelled have already been removed.
     fn take(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
-        while let Some(job) = self.waiting.pop() {
-            if !job.cancelled.load(Ordering::SeqCst) {
-                return Some(job.work);
-            }
+        if let Some(job) = self.waiting.pop() {
+            return Some(job.work);
         }
         if self.coloring.is_some() {
             return None;
@@ -153,6 +150,17 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn stop(&self) {
+        let mut queue = self.lock();
+        queue.stopping = true;
+        // A closure can own another request guard. Drop it outside the queue lock.
+        let waiting = std::mem::take(&mut queue.waiting);
+        let colors = std::mem::take(&mut queue.colors);
+        drop(queue);
+        self.ready.notify_all();
+        drop((waiting, colors));
+    }
 }
 
 /// Threads that make covers, newest request first, and work out colours
@@ -168,12 +176,20 @@ impl std::fmt::Debug for CoverPool {
     }
 }
 
-/// Sets its flag when it is dropped: a request whose client has gone.
-pub(crate) struct CancelOnDrop(Arc<AtomicBool>);
+/// Removes a waiting request when its client goes away.
+pub(crate) struct CancelOnDrop {
+    shared: Arc<Shared>,
+    id: u64,
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        let mut queue = self.shared.lock();
+        if let Some(index) = queue.waiting.iter().position(|job| job.id == self.id) {
+            let job = queue.waiting.remove(index);
+            drop(queue);
+            drop(job);
+        }
     }
 }
 
@@ -199,17 +215,21 @@ impl CoverPool {
     /// Queues `work`, newest first. The guard it returns drops the work if
     /// it is dropped before a thread has started on it.
     pub(crate) fn submit(&self, work: impl FnOnce() + Send + 'static) -> CancelOnDrop {
-        let cancelled = Arc::new(AtomicBool::new(false));
         let mut queue = self.shared.lock();
+        let id = queue.next_id;
+        queue.next_id = id.wrapping_add(1);
         if !queue.stopping {
             queue.waiting.push(Job {
-                cancelled: Arc::clone(&cancelled),
+                id,
                 work: Box::new(work),
             });
         }
         drop(queue);
         self.shared.ready.notify_one();
-        CancelOnDrop(cancelled)
+        CancelOnDrop {
+            shared: Arc::clone(&self.shared),
+            id,
+        }
     }
 
     /// Queues `work`, which works out the colour of `art` and keeps it, to
@@ -229,12 +249,7 @@ impl CoverPool {
     /// Stops taking work, drops what is waiting, and waits for what is in
     /// hand to finish.
     pub(crate) fn stop(&self) {
-        let mut queue = self.shared.lock();
-        queue.stopping = true;
-        queue.waiting.clear();
-        queue.colors.clear();
-        drop(queue);
-        self.shared.ready.notify_all();
+        self.shared.stop();
         let threads =
             std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
         for thread in threads {
@@ -245,12 +260,7 @@ impl CoverPool {
 
 impl Drop for CoverPool {
     fn drop(&mut self) {
-        let mut queue = self.shared.lock();
-        queue.stopping = true;
-        queue.waiting.clear();
-        queue.colors.clear();
-        drop(queue);
-        self.shared.ready.notify_all();
+        self.shared.stop();
     }
 }
 
@@ -335,6 +345,7 @@ mod tests {
         }
         // The client of one went away.
         guards.retain(|(name, _)| *name != "left");
+        assert_eq!(pool.shared.lock().waiting.len(), 3);
         release.send(()).unwrap();
         let made: Vec<_> = (0..3)
             .map(|_| order.recv_timeout(Duration::from_secs(60)).unwrap())
