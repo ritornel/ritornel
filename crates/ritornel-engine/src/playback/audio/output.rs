@@ -1437,7 +1437,7 @@ mod tests {
             rig.render(&mut out[..14]);
             assert_eq!(rig.shared.progress(), (1, 11));
             rig.render(&mut out[14..]);
-            for (i, frame) in out.chunks_exact(2).enumerate() {
+            for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
                 let expected = if i < 20 {
                     0.8 * (20 - i) as f32 / 20.0
                 } else if seek {
