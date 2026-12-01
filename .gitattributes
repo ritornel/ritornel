@@ -4,5 +4,7 @@
 # A saved database is compared with what its migration makes, statement by
 # statement.
 /crates/**/saved/**/*.sql text eol=lf
-# The contract's TypeScript is generated and compared byte for byte too.
+# The contract's TypeScript and JSON Schema are generated and compared byte
+# for byte too.
 /contract/*.ts text eol=lf linguist-generated
+/contract/*.json text eol=lf linguist-generated

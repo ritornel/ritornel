@@ -11,7 +11,7 @@ pub const MAX_RATING: u32 = 100;
 
 /// The params of `ratings.set`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RatingSetParams {
     /// The command's ID, made by the client.
@@ -24,7 +24,7 @@ pub struct RatingSetParams {
 
 /// The result of `ratings.set`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RatingSet {
     /// The receipt, with the library revision of the write.

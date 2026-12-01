@@ -9,7 +9,7 @@ use crate::{Awake, Id};
 
 /// What gave a setting its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SetBy {
     /// Neither a start-up setting nor a call: the default, or for the
@@ -28,7 +28,10 @@ pub enum SetBy {
 
 /// A setting's value, and what gave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+// Named for what it holds: schemars would call each kind of setting
+// `Setting`, and number them in the order it met them.
+#[cfg_attr(test, schemars(rename = "Setting_of_{T}"))]
 #[serde(rename_all = "camelCase")]
 pub struct Setting<T> {
     /// The value the server, or the library, runs with.
@@ -39,7 +42,7 @@ pub struct Setting<T> {
 
 /// Which network a server listens on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ListenNetwork {
     /// This machine alone, on `127.0.0.1`.
@@ -61,7 +64,7 @@ impl ListenNetwork {
 
 /// Where a server is set to listen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListenOn {
     /// The network.
@@ -73,7 +76,7 @@ pub struct ListenOn {
 
 /// The least severe level the server logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     /// Errors only.
@@ -137,7 +140,7 @@ impl LogLevel {
 /// starts, by a flag, a `RITORNEL_*` variable or `config.toml`, and hold
 /// until it starts again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
     /// Encoder capabilities, effective profiles and cache usage on this server.
@@ -166,7 +169,7 @@ pub struct ServerSettings {
 /// The params of `server.setSettings`: the settings to change, each left
 /// out to keep it as it is. At least one is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SetServerSettingsParams {
     /// The command's ID, made by the client.
@@ -180,7 +183,7 @@ pub struct SetServerSettingsParams {
 /// The result of `server.setSettings`: the receipt, and the settings as
 /// `server.settings` now reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettingsSet {
     /// The receipt.
@@ -194,7 +197,7 @@ pub struct ServerSettingsSet {
 /// what gave it. They are kept with the library, on its hub, and a
 /// satellite reads its hub's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySettings {
     /// Whether MusicBrainz may be asked about the library's discs: one album
@@ -206,7 +209,7 @@ pub struct LibrarySettings {
 /// The params of `library.setSettings`: the settings to change, each left
 /// out to keep it as it is. At least one is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SetLibrarySettingsParams {
     /// The command's ID, made by the client.
@@ -222,7 +225,7 @@ pub struct SetLibrarySettingsParams {
 /// this change left them, at the receipt's revision. Sent again, it is
 /// answered as it was; `library.settings` says what they are now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySettingsSet {
     /// The receipt.

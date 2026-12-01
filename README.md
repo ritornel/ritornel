@@ -67,6 +67,7 @@ The server reads the file when it starts, so start it again: quit and reopen the
 | `crates/ritornel-device` | The traits a kind of portable player or synced folder implements |
 | `crates/ritornel-device-rockbox` | Players running Rockbox |
 | `contract/contract.ts` | The contract as TypeScript, generated from the Rust |
+| `contract/contract.json` | The contract as JSON Schema, generated from the Rust |
 | `schema/` | The databases' schemas, generated from the migrations |
 | `fixtures/` | Small synthetic audio files for the tests |
 

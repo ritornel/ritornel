@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 /// What went wrong, from a closed set. A client decides what to do by this
 /// and never by the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// The call is wrong: its frame, its params, or its place in the
@@ -106,7 +106,7 @@ const APPLICATION_ERROR: i32 = -32000;
 
 /// The `data` of an error: what a client acts on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorData {
     /// What went wrong.
@@ -120,7 +120,7 @@ pub struct ErrorData {
 
 /// A JSON-RPC error object.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RpcError {
     /// The JSON-RPC number. It says less than `data.code` and nothing
     /// should be decided by it.

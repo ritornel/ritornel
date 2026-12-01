@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// One capability a session token may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 pub enum Permission {
     /// Read the library, listening history, covers, servers and players.
     #[serde(rename = "library:read")]
@@ -99,7 +99,7 @@ impl Permission {
 ///
 /// Separate from [`crate::ServerRole`] (whether a server is a hub or satellite).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TokenRole {
     /// All permissions: local owner credential and owner browser sessions.

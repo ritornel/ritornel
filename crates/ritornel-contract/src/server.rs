@@ -18,7 +18,7 @@ use crate::{Id, ListSupport, LogLevel, Permission, TokenRole};
 /// which server is the hub ("Server identity and hub role" in
 /// docs/internals/linking.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ServerRole {
     /// It has no library and is linked to none.
@@ -43,7 +43,7 @@ impl ServerRole {
 /// What sort of program a client is. It is for logs and for display, and
 /// never decides access: the session does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
     /// The desktop app.
@@ -76,7 +76,7 @@ impl ClientKind {
 
 /// The params of `server.hello`: who is calling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HelloParams {
     /// The program's name, such as `ritornelctl`. At most
@@ -98,7 +98,7 @@ pub struct HelloParams {
 
 /// What a satellite announces on its own connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PresenceHello {
     /// Whether this satellite drives an output.
@@ -117,7 +117,7 @@ pub struct PresenceHello {
 
 /// The fields shown for a reachable player.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSummary {
     /// What the player is doing.
@@ -134,7 +134,7 @@ pub struct PlayerSummary {
 
 /// What drives a player. It does not depend on which server is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerKind {
     /// A Ritornel server, whatever its role, through an output of its own.
@@ -145,7 +145,7 @@ pub enum PlayerKind {
 
 /// One place the library can play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerInfo {
     /// Stable ID for this place. Clients use the ID returned by the list.
@@ -188,7 +188,7 @@ pub struct PlayerInfo {
 
 /// The result of `players.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlayersList {
     /// The places this library can play.
@@ -203,7 +203,7 @@ pub const MAX_CLIENT_TEXT: usize = 100;
 /// asks, with no credential, at [`route::DESCRIPTOR`](crate::route). A
 /// client reads it to check which server answered before it sends one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PublicDescriptor {
     /// The server's ID: made on first start and never changed.
@@ -268,7 +268,7 @@ impl PublicDescriptor {
 
 /// The limits a client must stay within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Limits {
     /// The largest frame the server reads, in bytes. It closes a socket
@@ -291,7 +291,7 @@ pub struct Limits {
 /// The descriptor: the result of `server.hello`. It is the public
 /// descriptor, and what the server says to this session alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Descriptor {
     /// What anyone may know.
@@ -312,13 +312,13 @@ pub struct Descriptor {
 /// The params of a method that takes none: an empty object, which may also
 /// be left out of the frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct NoParams {}
 
 /// The result of `server.status`. See "Configuration and logging" in
 /// docs/internals/server.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerStatus {
     /// Encoder capabilities, effective profiles and cache usage on this server.
@@ -383,7 +383,7 @@ pub struct ServerStatus {
 /// into history, each scrobble answered, each import done. Music can go on
 /// playing while it does not, so this is said wherever the status is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RecordStatus {
     /// The warnings: what is wrong now and can be put right, oldest first.
@@ -398,7 +398,7 @@ pub struct RecordStatus {
 /// A warning, one thing that has stopped the record advancing, or a note,
 /// one thing that happened that no one can act on; and since when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RecordProblem {
     pub kind: RecordProblemKind,
@@ -418,7 +418,7 @@ pub struct RecordProblem {
 
 /// What a warning or a note is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecordProblemKind {
     /// The player cannot save the listen it is recording.
@@ -468,7 +468,7 @@ impl RecordProblemKind {
 
 /// The params of `record.dismiss`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DismissParams {
     /// The command's ID, made by the client.
@@ -478,7 +478,7 @@ pub struct DismissParams {
 /// The result of `record.dismiss`: the receipt, and the record as the
 /// status now says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Dismissed {
     /// The receipt.
@@ -493,7 +493,7 @@ pub struct Dismissed {
 /// there is no backup. See "Backups and pre-migration snapshots" in
 /// docs/internals/server.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatus {
     /// The folder backups are written to, on the server's own disk. Left
@@ -514,7 +514,7 @@ pub struct BackupStatus {
 
 /// A backup that was written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackupMade {
     /// When it was taken, as Unix milliseconds.
@@ -532,7 +532,7 @@ pub struct BackupMade {
 
 /// Why a backup was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BackupReason {
     /// Someone asked for it, with `server.backup`.
@@ -562,7 +562,7 @@ impl BackupReason {
 
 /// A backup that could not be written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackupFailure {
     /// When it failed, as Unix milliseconds.
@@ -576,7 +576,7 @@ pub struct BackupFailure {
 
 /// The params of `server.backup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackupParams {
     /// The command's ID, made by the client.
@@ -585,7 +585,7 @@ pub struct BackupParams {
 
 /// The result of `server.backup`: the receipt, and the backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackedUp {
     /// The receipt.
@@ -599,7 +599,7 @@ pub struct BackedUp {
 /// music root or imports a picture folder once changes settle, and rescans
 /// on a timer as well. See "Watching" in docs/internals/identity.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchStatus {
     /// Whether this server is noticing changes on its own now.
@@ -618,7 +618,7 @@ pub struct WatchStatus {
 
 /// The params of `library.setWatching`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchingParams {
     /// The command's ID, made by the client.
@@ -630,7 +630,7 @@ pub struct WatchingParams {
 /// The result of `library.setWatching`: the receipt, and watching as the
 /// status now says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchingSet {
     /// The receipt.
@@ -642,7 +642,7 @@ pub struct WatchingSet {
 
 /// A folder a hub watches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchedFolder {
     /// The root's name.
@@ -668,7 +668,7 @@ pub struct WatchedFolder {
 
 /// What a watched folder holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WatchedKind {
     /// Music: a source's root, rescanned.
@@ -689,7 +689,7 @@ impl WatchedKind {
 
 /// How changes to a watched folder are noticed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WatchState {
     /// The system tells the server of changes as they happen.
@@ -714,7 +714,7 @@ impl WatchState {
 
 /// A rescan or an import the server started on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AutoRun {
     /// What started it.
@@ -735,7 +735,7 @@ pub struct AutoRun {
 
 /// What starts a rescan or an import on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AutoTrigger {
     /// Files changed, and the changes settled.
@@ -765,7 +765,7 @@ impl AutoTrigger {
 
 /// The library a server holds, as a status reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryStatus {
     /// The library's ID: made when the library was created and never
@@ -780,7 +780,7 @@ pub struct LibraryStatus {
 
 /// The versions a status reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Versions {
     /// The server program.
@@ -800,7 +800,7 @@ pub struct Versions {
 
 /// Free disk space, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FreeDisk {
     /// What this server may still write on the disk that holds its data
@@ -812,7 +812,7 @@ pub struct FreeDisk {
 
 /// The result of `servers.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServersList {
     /// Every server this one knows, itself included.
@@ -822,7 +822,7 @@ pub struct ServersList {
 /// One server's full status: a row of `servers.list`, and what an event on
 /// the `servers` topic carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerInfo {
     /// The server's ID.
@@ -851,7 +851,7 @@ pub const MAX_LOG_LIMIT: u32 = 500;
 
 /// The params of `server.logs`: bounded tail of structured server logs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerLogsParams {
     /// Target satellite server ID when asking a hub for a linked satellite's
@@ -878,7 +878,7 @@ pub struct ServerLogsParams {
 
 /// One structured JSONL log entry returned by `server.logs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
     /// Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).
@@ -905,7 +905,7 @@ pub struct LogEntry {
 /// The result of `server.logs`: bounded tail of structured log entries in
 /// chronological order (oldest first, ending with the most recent match).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerLogs {
     /// Server ID of the server whose logs were read.

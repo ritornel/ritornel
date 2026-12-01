@@ -13,7 +13,7 @@ use crate::{Id, Job, JobState, Receipt};
 
 /// The result of `lastfm.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LastfmStatus {
     /// Whether this server was built with Last.fm.
@@ -61,7 +61,7 @@ pub struct LastfmStatus {
 /// last import ended more than an hour before, and six hours after the
 /// last import ended. A sync by hand counts as an import.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSchedule {
     /// The last sync of the history to end, started by hand or on its own.
@@ -91,7 +91,7 @@ pub struct ImportSchedule {
 
 /// How the last sync of a history ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LastImport {
     /// When it ended.
@@ -106,7 +106,7 @@ pub struct LastImport {
 
 /// How many scrobbles are in one state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveryCount {
     /// The state.
@@ -117,7 +117,7 @@ pub struct DeliveryCount {
 
 /// The result of `lastfm.signInStart`: where to approve the sign-in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SignInStarted {
     /// The sign-in, for `lastfm.signInFinish`.
@@ -129,7 +129,7 @@ pub struct SignInStarted {
 
 /// The params of `lastfm.signInFinish`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SignInFinishParams {
     /// The command's ID, made by the client.
@@ -140,7 +140,7 @@ pub struct SignInFinishParams {
 
 /// The result of `lastfm.signInFinish`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SignInFinished {
     /// The receipt: `accepted` while the listener has not approved yet,
@@ -155,7 +155,7 @@ pub struct SignInFinished {
 
 /// The params of a command that takes nothing but its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct KeyParams {
     /// The command's ID, made by the client.
@@ -164,7 +164,7 @@ pub struct KeyParams {
 
 /// The result of `lastfm.signOut`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SignedOut {
     /// The receipt.
@@ -176,7 +176,7 @@ pub struct SignedOut {
 
 /// The params of `lastfm.sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LastfmSyncParams {
     /// The command's ID, made by the client.
@@ -189,7 +189,7 @@ pub struct LastfmSyncParams {
 
 /// The result of `lastfm.sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LastfmSyncStarted {
     /// The receipt.
@@ -201,7 +201,7 @@ pub struct LastfmSyncStarted {
 
 /// What a sync of an account's history read and stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncSummary {
     /// Scrobbles read.
@@ -230,7 +230,7 @@ pub struct SyncSummary {
 
 /// The params of `lastfm.setScrobbling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ScrobblingParams {
     /// The command's ID, made by the client.
@@ -241,7 +241,7 @@ pub struct ScrobblingParams {
 
 /// The result of `lastfm.setScrobbling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ScrobblingSet {
     /// The receipt.
@@ -255,7 +255,7 @@ pub struct ScrobblingSet {
 
 /// The params of `lastfm.report`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LastfmReportParams {
     /// How many doubtful tracks to list, at most 1000. The default is 50.
@@ -266,7 +266,7 @@ pub struct LastfmReportParams {
 
 /// A track a doubtful scrobble nearly matched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct NearlyMatched {
     /// Its title.
@@ -281,7 +281,7 @@ pub struct NearlyMatched {
 
 /// A scrobbled track the matcher was not sure of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DoubtfulTrack {
     /// The artist, as Last.fm spells it.
@@ -307,7 +307,7 @@ pub struct DoubtfulTrack {
 /// The result of `lastfm.report`: how much of the imported history matched
 /// the library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LastfmReport {
     /// The account.
@@ -354,7 +354,7 @@ pub struct LastfmReport {
 
 /// One stretch of time the listener spent in one zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ZonePeriod {
     /// The zone, by its IANA name, such as `Europe/London`.
@@ -374,7 +374,7 @@ pub struct ZonePeriod {
 /// The result of `history.zones`. Where periods overlap, the one that
 /// began last holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ZonePeriods {
     /// The periods.
@@ -386,7 +386,7 @@ pub struct ZonePeriods {
 
 /// The params of `history.setZones`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SetZonesParams {
     /// The command's ID, made by the client.
@@ -404,7 +404,7 @@ pub struct SetZonesParams {
 
 /// The result of `history.setZones`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ZonesSet {
     /// The receipt.
@@ -416,7 +416,7 @@ pub struct ZonesSet {
 
 /// The params of `tracks.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackGetParams {
     /// The track.
@@ -425,7 +425,7 @@ pub struct TrackGetParams {
 
 /// A love that reaches a track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackLove {
     /// Who said it: a service and account, as `lastfm:name`, or `you`.
@@ -436,7 +436,7 @@ pub struct TrackLove {
 
 /// The result of `tracks.get`: one track, its plays and its loves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackDetail {
     /// The track.

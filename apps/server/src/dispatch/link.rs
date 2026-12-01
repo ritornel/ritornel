@@ -11,11 +11,12 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{LinkJoin, LinkListen, LinkRenew, LinkRotate, LinkUnlink, Method};
 use ritornel_contract::{
-    CONTRACT_VERSION, ErrorCode, HubCopy, HubStatus, Id, InviteLink, LinkCopies, LinkCopiesParams,
-    LinkGranted, LinkInvite, LinkInviteParams, LinkJoinParams, LinkListenParams, LinkListened,
-    LinkPingParams, LinkPinged, LinkRenewParams, LinkRenewed, LinkRequest, LinkRotateParams,
-    LinkStatus, LinkTracks, LinkTracksParams, LinkUnlinkParams, ListenTaken, MAX_CLIENT_TEXT,
-    RpcError, SatelliteStatus, ServerRole, hex, link_renew_proof, link_request_proof,
+    CONTRACT_VERSION, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink, LinkCopies,
+    LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkJoinParams, LinkListenParams,
+    LinkListened, LinkPingParams, LinkPinged, LinkRenewParams, LinkRenewed, LinkRequest,
+    LinkRotateParams, LinkStatus, LinkTracks, LinkTracksParams, LinkUnlinkParams, ListenTaken,
+    MAX_CLIENT_TEXT, MethodInfo, OnSatellite, RpcError, SatelliteStatus, ServerRole, hex,
+    link_renew_proof, link_request_proof,
 };
 use ritornel_engine::playback::{Catalog, Copy, Delivered, Destination, deliver_listens_to};
 use ritornel_engine::{
@@ -61,178 +62,30 @@ fn plausible(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Where a call is answered on a satellite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Route {
-    /// On the satellite: what is its own, such as its player.
-    Here,
-    /// At the hub, forwarded unchanged: reading and changing the library.
-    Hub,
-    /// Nowhere: it names folders, services or caches of the hub's machine,
-    /// which a satellite does not manage. It is made on the hub.
-    Refused(&'static str),
-}
-
-/// Where `method` is answered on a satellite: library calls go to the
-/// hub; playback, output and pairing are local. `None` for a method no one
-/// has placed, which is refused: each new call is placed here on purpose,
-/// and a test fails until it is. See "Hub and satellites" in
-/// docs/internals/linking.md.
-pub(super) fn classify_on_satellite(method: &str) -> Option<Route> {
-    const FOLDERS: &str = "the library's folders are on its hub's machine: do this on the hub";
-    const TRANSCODES: &str = "manage the transcode cache on the library hub";
-    const DEVICE_FOLDERS: &str = "add a folder to sync to on the library hub";
-    const LASTFM: &str = "connect or configure Last.fm on the library hub";
-    Some(match method {
-        // The satellite's own: its session, status, settings, backups,
-        // player, queue and link.
-        "server.hello"
-        | "server.status"
-        | "server.logs"
-        | "servers.list"
-        | "players.list"
-        | "events.subscribe"
-        | "events.unsubscribe"
-        | "media.token"
-        | "server.backup"
-        | "server.settings"
-        | "server.setSettings"
-        | "inspect.db"
-        | "inspect.table"
-        | "inspect.runtime"
-        | "playback.get"
-        | "playback.setMediaTarget"
-        | "playback.play"
-        | "playback.pause"
-        | "playback.resume"
-        | "playback.stop"
-        | "playback.seek"
-        | "playback.skip"
-        | "playback.jump"
-        | "playback.set"
-        | "queue.window"
-        | "queue.add"
-        | "queue.remove"
-        | "queue.move"
-        | "queue.clear"
-        | "link.invite"
-        | "link.join"
-        | "link.unlink"
-        | "link.rotate"
-        | "link.status"
-        | "link.tracks"
-        | "link.copies"
-        | "link.listen"
-        | "link.event"
-        | "link.handoff"
-        | "link.ping"
-        | "link.renew"
-        | "link.confirm" => Route::Here,
-        // The hub's library: read, changed and scanned there.
-        "sources.list"
-        | "scan.start"
-        | "jobs.list"
-        | "jobs.get"
-        | "jobs.cancel"
-        | "library.stats"
-        | "list.open"
-        | "list.window"
-        | "list.sections"
-        | "list.locate"
-        | "list.close"
-        | "library.search"
-        | "album.get"
-        | "artist.get"
-        | "playback.move"
-        | "history.recent"
-        | "history.onThisDay"
-        | "history.artist"
-        | "history.album"
-        | "history.artists"
-        | "history.albums"
-        | "history.track"
-        | "history.stream"
-        | "history.rebuild"
-        | "history.zones"
-        | "history.setZones"
-        | "tracks.get"
-        | "ratings.set"
-        | "lastfm.status"
-        | "lastfm.sync"
-        | "lastfm.report"
-        | "imports.stage"
-        | "imports.dryRun"
-        | "imports.apply"
-        | "imports.undo"
-        | "imports.get"
-        | "imports.list"
-        | "library.settings"
-        | "library.setSettings"
-        | "record.dismiss"
-        | "corrections.lookup"
-        | "corrections.summary"
-        | "corrections.list"
-        | "corrections.get"
-        | "corrections.preview"
-        | "corrections.confirm"
-        | "corrections.undo"
-        | "corrections.decline"
-        | "corrections.keepApart"
-        | "corrections.answers"
-        | "corrections.answer"
-        | "inspect.entity"
-        | "inspect.play"
-        | "inspect.conflicts"
-        | "library.revisions"
-        | "devices.list"
-        | "devices.get"
-        | "devices.formats"
-        | "devices.actions"
-        | "devices.music"
-        | "devices.unmanaged"
-        | "devices.plays"
-        | "devices.set"
-        | "devices.resolve"
-        | "devices.sync"
-        | "devices.eject"
-        | "devices.forget" => Route::Hub,
-        "devices.addFolder" => Route::Refused(DEVICE_FOLDERS),
-        "transcode.start" | "transcode.prune" => Route::Refused(TRANSCODES),
-        "lastfm.signInStart"
-        | "lastfm.signInFinish"
-        | "lastfm.signOut"
-        | "lastfm.setScrobbling" => Route::Refused(LASTFM),
-        "library.create"
-        | "sources.add"
-        | "library.setWatching"
-        | "artists.importPictures"
-        | "artists.pictureFolders"
-        | "sources.tracks"
-        | "history.export"
-        | "identity.dryRun"
-        | "identity.review"
-        | "corrections.discs" => Route::Refused(FOLDERS),
-        _ => return None,
-    })
-}
-
-/// Where `method` is answered on a satellite, a method no one has placed
-/// being refused ([`classify_on_satellite`]).
-pub(super) fn on_a_satellite(method: &str) -> Route {
-    classify_on_satellite(method).unwrap_or(Route::Refused(
-        "this call is not available through a satellite",
-    ))
+/// What a satellite says of a call it refuses because it is about
+/// something on its hub's machine. Where each call is answered on a
+/// satellite is the method table's to say
+/// ([`OnSatellite`](ritornel_contract::OnSatellite)). See "Hub and
+/// satellites" in docs/internals/linking.md.
+pub(super) fn on_the_hub(what: HubOnly) -> &'static str {
+    match what {
+        HubOnly::Folders => "the library's folders are on its hub's machine: do this on the hub",
+        HubOnly::Transcodes => "manage the transcode cache on the library hub",
+        HubOnly::DeviceFolders => "add a folder to sync to on the library hub",
+        HubOnly::Lastfm => "connect or configure Last.fm on the library hub",
+    }
 }
 
 /// Whether a satellite's link session may make the call `method`, with
 /// `params`, at its hub: only what the link carries. That is its hello and
 /// its subscriptions to what it forwards; what the satellite asks for its
 /// player and its listens; what its clients' calls forward
-/// ([`Route::Hub`]); and a call for one player, named by its ID, as Play On
-/// sends. Everything else is refused, whatever the link's permissions.
-pub(super) fn from_a_link(method: &str, params: Option<&serde_json::Value>) -> bool {
+/// ([`OnSatellite::Forward`]); and a call for one player, named by its ID,
+/// as Play On sends. Everything else is refused, whatever the link's
+/// permissions.
+pub(super) fn from_a_link(method: &MethodInfo, params: Option<&serde_json::Value>) -> bool {
     use ritornel_contract::{Topic, TopicsParams};
-    match method {
+    match method.name {
         "server.hello" | "players.list" => true,
         "link.tracks" | "link.copies" | "link.listen" | "link.event" | "link.ping"
         | "link.renew" | "link.confirm" => true,
@@ -245,10 +98,10 @@ pub(super) fn from_a_link(method: &str, params: Option<&serde_json::Value>) -> b
                             && matches!(topic, Topic::Playback | Topic::Progress | Topic::Queue))
                 })
             }),
-        _ if super::players::is_player_method(method) => params
+        _ if super::players::is_player_method(method.name) => params
             .and_then(|params| params.get("player"))
             .is_some_and(|player| serde_json::from_value::<Id>(player.clone()).is_ok()),
-        _ => classify_on_satellite(method) == Some(Route::Hub),
+        _ => method.on_satellite == OnSatellite::Forward,
     }
 }
 
@@ -1622,18 +1475,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn every_method_is_placed_on_a_satellite() {
-        for row in ritornel_contract::methods::METHODS {
-            assert!(
-                classify_on_satellite(row.name).is_some(),
-                "{} has no place on a satellite: say whether it is answered there, at the hub, \
-                 or not at all",
-                row.name
-            );
-        }
-        assert_eq!(classify_on_satellite("library.wipe"), None);
-        assert!(matches!(on_a_satellite("library.wipe"), Route::Refused(_)));
+    /// Whether a link carries the call named `method` with `params`. A
+    /// name that is no method is carried by nothing.
+    fn carried(method: &str, params: Option<&serde_json::Value>) -> bool {
+        ritornel_contract::methods::method(method).is_some_and(|row| from_a_link(row, params))
     }
 
     #[test]
@@ -1666,7 +1511,7 @@ mod tests {
             ),
             ("events.unsubscribe", json!({ "topics": ["library"] })),
         ] {
-            assert!(from_a_link(method, Some(&params)), "{method} {params}");
+            assert!(carried(method, Some(&params)), "{method} {params}");
         }
     }
 
@@ -1703,9 +1548,9 @@ mod tests {
             ("events.subscribe", json!({ "topics": ["playback"] })),
             ("events.subscribe", json!({})),
         ] {
-            assert!(!from_a_link(method, Some(&params)), "{method} {params}");
+            assert!(!carried(method, Some(&params)), "{method} {params}");
         }
-        assert!(!from_a_link("playback.pause", None));
+        assert!(!carried("playback.pause", None));
     }
 
     #[test]
