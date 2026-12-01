@@ -24,10 +24,11 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     AlbumShape, Answer, AnswerGot, AnswerList, AnswerParams, AnswerVerb, Answered, AnswersParams,
-    Choice, ConfirmParams, Confirmation, DeclineParams, Disc, DiscList, DiscsParams, FileValue, Id,
-    KeepApartParams, LayoutMethod, LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams,
-    NoParams, PreviewParams, PreviewShown, Proposal, ProposalCandidate, ProposalChange,
-    ProposalGetParams, ProposalGot, ProposalList, SetLibrarySettingsParams, UndoParams,
+    Choice, ConfirmParams, Confirmation, DeclineParams, Disc, DiscList, DiscsParams, ErrorCode,
+    FileValue, Id, KeepApartParams, LayoutMethod, LibrarySettingsSet, LookupDone, LookupOutcome,
+    LookupParams, NoParams, PreviewParams, PreviewShown, Proposal, ProposalCandidate,
+    ProposalChange, ProposalGetParams, ProposalGot, ProposalList, RpcError,
+    SetLibrarySettingsParams, UndoParams,
 };
 use ritornel_client::local;
 
@@ -325,7 +326,7 @@ pub(crate) fn confirm(
                 release_group: chosen
                     .map(|one| one.release_group.clone())
                     .or_else(|| candidate.clone())
-                    .unwrap_or_default(),
+                    .ok_or_else(|| no_matching_candidate(proposal_id))?,
                 release: chosen
                     .and_then(|one| one.release.clone())
                     .or_else(|| release.clone()),
@@ -346,6 +347,15 @@ pub(crate) fn confirm(
         serde_json::to_string_pretty,
         render_answered,
     )
+}
+
+fn no_matching_candidate(proposal: Id) -> ritornel_client::Error {
+    ritornel_client::Error::Call(RpcError::new(
+        ErrorCode::Invalid,
+        format!(
+            "proposal {proposal} has no matching candidate; confirm it alone with --candidate <release group>"
+        ),
+    ))
 }
 
 /// Answer IDs, as typed.

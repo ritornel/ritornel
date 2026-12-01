@@ -104,7 +104,7 @@ impl Pcm {
         dsp.validate()?;
         let (rate, channels) = self.source.spec();
         if channels == 0 {
-            return Err(io::Error::other("unknown source channel count"));
+            return Err(master_error("unknown source channel count"));
         }
         Ok(PcmSpec {
             rate: rate.min(dsp.max_rate_hz.unwrap_or(rate)),
@@ -139,14 +139,21 @@ impl Pcm {
     }
 }
 
+/// This master cannot be used for this transfer. Sync records the failure on
+/// the track and leaves the consecutive systemic failure count alone.
+fn master_error(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
 fn decode_error(error: crate::playback::RenderError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+    master_error(error.to_string())
 }
 
 fn copy(
     reader: &mut impl io::Read,
     writer: &mut impl Write,
     cancel: &AtomicBool,
+    read_error: impl FnOnce(io::Error) -> io::Error,
 ) -> io::Result<()> {
     use io::BufRead;
     let mut input = io::BufReader::with_capacity(64 * 1024, reader);
@@ -156,7 +163,7 @@ fn copy(
             Ok([]) => return Ok(()),
             Ok(block) => block,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(read_error(error)),
         };
         writer.write_all(block)?;
         let count = block.len();
@@ -275,13 +282,15 @@ impl Encoder for FakeEncoder {
     }
 }
 
+fn output_dir(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn staged(output: &Path) -> io::Result<tempfile::NamedTempFile> {
-    tempfile::NamedTempFile::new_in(
-        output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )
+    tempfile::NamedTempFile::new_in(output_dir(output))
 }
 
 fn publish(stage: tempfile::NamedTempFile, output: &Path, cancel: &AtomicBool) -> io::Result<()> {

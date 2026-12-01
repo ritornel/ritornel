@@ -108,7 +108,7 @@ pub enum Error {
     },
     /// Publishing external state before committing a transaction failed.
     Publish(std::io::Error),
-    /// Reading a root failed.
+    /// A filesystem operation failed.
     Io(std::io::Error),
     /// Something stored as JSON could not be written or read back.
     Json(serde_json::Error),
@@ -249,7 +249,7 @@ impl fmt::Display for Error {
                 path.display()
             ),
             Self::Publish(error) => write!(f, "publishing before commit: {error}"),
-            Self::Io(error) => write!(f, "reading a root: {error}"),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
             Self::Json(error) => write!(f, "stored JSON: {error}"),
             Self::Corrupt(what) => {
                 write!(f, "the database holds {what} this program did not write")

@@ -403,6 +403,7 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
         )
     };
     let refused = encode(flac).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     assert!(refused.to_string().contains("more bits"), "{refused}");
     assert!(!out.exists());
     if FlacEncoder.probe().unwrap().is_some() {
@@ -503,6 +504,7 @@ fn floating_point_is_too_deep_whatever_the_decoder_says_of_its_bits() {
                 &AtomicBool::new(false),
             )
             .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
         assert!(refused.to_string().contains("more bits"), "{refused}");
         assert!(!out.exists());
     }

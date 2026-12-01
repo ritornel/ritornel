@@ -110,7 +110,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          packages: pkg-config libasound2-dev libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+          packages: lame pkg-config libasound2-dev libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
           workspaces: |
             .
             apps/desktop

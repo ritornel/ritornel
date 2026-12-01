@@ -1153,6 +1153,64 @@ async fn a_satellites_stop_ends_its_pull_and_leaves_nothing_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let music = scratch.data_dir("music");
+        std::fs::create_dir(&music).unwrap();
+        for name in ["a.opus", "b.no-artist.flac"] {
+            std::fs::copy(fixtures.join(name), music.join(name)).unwrap();
+        }
+        let hub = start(&scratch, "hub").await;
+        let mut hub_client = client(&scratch, "hub", &hub).await;
+        hub_client.create_library(key()).await.unwrap();
+        scan_folder(&mut hub_client, &music).await;
+        let desk = start_playing_with(&scratch, "desk", 100, None).await;
+        let mut client = client(&scratch, "desk", &desk).await;
+        join(&client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        let songs = client.list_open(&songs()).await.unwrap();
+        let id = |title| {
+            songs
+                .rows
+                .iter()
+                .find_map(|row| match row {
+                    Row::Song(song) if song.title.as_deref() == Some(title) => {
+                        Some(song.appearance_id)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let ids = vec![id("Paper Kites"), id("Salt Road")];
+        play_to_the_end(&mut client, PlaySource::Tracks { ids }).await;
+        let window = client
+            .call::<QueueWindow>(&QueueWindowParams {
+                player: None,
+                offset: 0,
+                limit: None,
+                order: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            window.entries[0].failed_reason.as_deref(),
+            Some("unsupported_format")
+        );
+        assert!(window.entries[1].failed_reason.is_none());
+        let files: Vec<_> = std::fs::read_dir(scratch.data_dir("desk").join("cache/audio"))
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].extension().unwrap(), "flac");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
     bounded(async {
         let scratch = Scratch::new();

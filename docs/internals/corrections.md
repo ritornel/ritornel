@@ -111,6 +111,8 @@ An answer is one library write, and the ledger is append-only. Each row names wh
 
 ### Saying yes
 
+The CLI selects the first matching candidate or uses the release group named by `--candidate`. If neither supplies a group, it reports the proposal ID before sending any confirmations.
+
 `corrections.confirm` (command, `full` session) takes proposals, each with a candidate and the fingerprint it was shown. While a scan is running it is refused as `unavailable` (`scan_running`), as an undo and a keep-apart are: a scan between two of its batches has read files it has not yet judged as moved, missing or replaced. The job worker claims no job between that check and the answer's write (`Core::answering`). In one write (`answer_store::confirm`):
 
 1. Layouts a scan left due are worked out first, and with them the proposals, so that a change a scan made since the proposals were shown is seen. Each proposal is then read as it is now. One whose fingerprint differs is refused as `conflict` with the reason `plan_stale`, and nothing is written. A proposal named twice, or answers that give one field of one file different values, are refused as `invalid`.
