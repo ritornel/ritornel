@@ -18,6 +18,7 @@ use ritornel_contract::{ActiveOutputRuntime, AudioRuntime, OutputProblem, Runtim
 use ritornel_engine::playback::{
     AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, OnDemand,
     Output, PendingAudioGlitches, Player, PlayerSetup, VolumeCurve, deliver_listens,
+    forget_superseded_resumes,
 };
 use ritornel_engine::{
     Clock, Entropy, Error as EngineError, Id, LibraryStore, SendStamps, ServerStore,
@@ -299,6 +300,16 @@ pub(crate) fn restore(
             crashed = crashed.len(),
             "listens an earlier run left open are closed as crashes"
         );
+    }
+    if let Some(library) = library {
+        let forgotten = forget_superseded_resumes(server, library).map_err(crate::Error::Store)?;
+        if !forgotten.is_empty() {
+            warn!(
+                listens = forgotten.len(),
+                "the library holds another record of listens this server would have continued, \
+                 as after a restore from a backup: what is played next is a play of its own"
+            );
+        }
     }
     let Some(output) = run.output else {
         return Ok(None);

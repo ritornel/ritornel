@@ -2147,6 +2147,31 @@ impl LibraryStore {
         self.ingest_listen_with(record, stamps, rule, None, None)
     }
 
+    /// The payload this library holds of the listen `record` is of.
+    fn stored_payload(&self, record: &ListenRecord) -> Result<Option<String>, Error> {
+        let (player, key) = (record.played_by(), record.listen_id);
+        self.read(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT o.payload_json FROM history_observation o
+                     JOIN history_endpoint e ON e.id = o.endpoint_id
+                     WHERE e.kind = 'player' AND e.player_pid = ?1 AND o.source_key = ?2",
+                    (player.as_bytes(), key.as_bytes()),
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Whether this library holds the listen `record` is of as another
+    /// record, so that ingesting this one would be a conflict.
+    pub(crate) fn holds_another_record(&self, record: &ListenRecord) -> Result<bool, Error> {
+        let payload = serde_json::to_string(record)?;
+        Ok(self
+            .stored_payload(record)?
+            .is_some_and(|stored| stored != payload))
+    }
+
     fn ingest_listen_with(
         &self,
         record: &ListenRecord,
@@ -2165,19 +2190,7 @@ impl LibraryStore {
         let payload = serde_json::to_string(record)?;
         // Sent again as it was: answered from a read, so that no library
         // revision is taken for nothing.
-        let (player, key, check) = (record.played_by(), record.listen_id, payload.clone());
-        let stored: Option<String> = self.read(|connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT o.payload_json FROM history_observation o
-                     JOIN history_endpoint e ON e.id = o.endpoint_id
-                     WHERE e.kind = 'player' AND e.player_pid = ?1 AND o.source_key = ?2",
-                    (player.as_bytes(), key.as_bytes()),
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })?;
-        if stored.as_deref() == Some(check.as_str()) {
+        if self.stored_payload(record)?.as_deref() == Some(payload.as_str()) {
             return Ok(Ingested::Duplicate);
         }
         let record = record.clone();
