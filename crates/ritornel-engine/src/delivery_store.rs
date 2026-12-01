@@ -728,7 +728,8 @@ enum Rechecked {
 enum Sends {
     /// Not until an import has run, after a backup restore.
     Held,
-    /// No: scrobbling is off, or another account is signed in, or none.
+    /// No: scrobbling is off, the session was refused, or the account is not
+    /// the one signed in.
     Off,
     /// Those played from then on.
     From(i64),
@@ -790,7 +791,10 @@ fn recheck(
         let from_ms = match sends {
             Sends::From(from_ms) => from_ms,
             Sends::Off if waiting => {
-                found.push((delivery, Rechecked::Kept("scrobbling is off")));
+                found.push((
+                    delivery,
+                    Rechecked::Kept("scrobbling was off, or needed a new sign-in"),
+                ));
                 continue;
             }
             Sends::Off | Sends::Held => continue,

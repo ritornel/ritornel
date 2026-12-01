@@ -1111,7 +1111,7 @@ mod enabled {
             Err(failed) => return Some(Err(failed)),
         };
         let from_ms = session
-            .filter(|session| session.account == account)
+            .filter(|session| session.account == account && !session.sign_in_again)
             .and_then(|session| session.scrobble_from_ms);
         core.with_library(|_, library| {
             library.recheck_unknown_deliveries(account, read, from_ms, Some(cancel.clone()))

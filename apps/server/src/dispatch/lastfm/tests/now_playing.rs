@@ -75,9 +75,13 @@ impl Hub {
     }
 
     pub(super) fn sign_in(&self) {
+        self.sign_in_again(5);
+    }
+
+    pub(super) fn sign_in_again(&self, byte: u8) {
         self.fake.approve_after(0);
         let start = call(&self.core, &self.cli, "lastfm.signInStart", json!({})).unwrap();
-        let mut finish = key(5);
+        let mut finish = key(byte);
         finish["signIn"] = start["signIn"].clone();
         let done = call(&self.core, &self.cli, "lastfm.signInFinish", finish).unwrap();
         assert_eq!(done["account"], "someone");

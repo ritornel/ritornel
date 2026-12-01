@@ -471,6 +471,10 @@ impl LastfmSource<'_> {
         // The last span pushed is the next one read, so the history is read
         // oldest first and each span's end is a cursor that holds.
         let mut spans = vec![(start, now, to_read)];
+        // The spans that were halved and are not read to their ends yet, the
+        // narrowest last: where each ends, what was counted in it, and what
+        // had been read before it.
+        let mut halved: Vec<(u64, u64, u64)> = Vec::new();
         let mut as_counted = true;
         while let Some((from, to, counted)) = spans.pop() {
             if from >= to {
@@ -490,6 +494,7 @@ impl LastfmSource<'_> {
             // scan of a single page, and handed over: what the core holds
             // there and Last.fm no longer has is what has gone.
             if theirs > settings.chunk && to - from > 1 {
+                halved.push((to, theirs, synced.read));
                 let middle = from + (to - from) / 2;
                 spans.push((middle, to, None));
                 spans.push((from, middle, None));
@@ -516,6 +521,10 @@ impl LastfmSource<'_> {
                 cursor: cursor(to.max(previous_cursor.unwrap_or(0))),
             })?;
             synced.read += read_count;
+            // What the halves held, between them, is what the whole did.
+            while let Some((_, whole, before)) = halved.pop_if(|(end, ..)| *end <= to) {
+                as_counted &= synced.read - before == whole;
+            }
             synced.new += stored.new;
             synced.gone += stored.gone;
             sink.progress(Progress {
@@ -543,8 +552,7 @@ impl LastfmSource<'_> {
             return Ok(synced);
         }
         synced.loves = Some(sink.loves(loves)?);
-        // The whole, too: a span that was halved counts again for each half.
-        synced.as_counted = as_counted && to_read == Some(synced.read);
+        synced.as_counted = as_counted;
         Ok(synced)
     }
 }

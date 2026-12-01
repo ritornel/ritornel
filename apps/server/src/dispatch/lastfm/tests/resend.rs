@@ -118,8 +118,8 @@ fn scrobble(hub: &Hub) {
     );
 }
 
-#[test]
-fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_without_it() {
+/// A hub with one play that was lost on its way, and when it began.
+fn lost() -> (Hub, i64) {
     let hub = Hub::new();
     hub.sign_in();
     hub.switch(0x60, true);
@@ -140,6 +140,12 @@ fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_wi
             assert_eq!(library.abandon_sending().unwrap(), 1);
         })
         .unwrap();
+    (hub, start)
+}
+
+#[test]
+fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_without_it() {
+    let (hub, start) = lost();
     scrobble(&hub);
     // An import that lists nothing at all shows nothing.
     import(&hub, 0x61);
@@ -180,4 +186,39 @@ fn a_scrobble_lost_on_its_way_is_sent_again_once_after_an_import_lists_others_wi
     assert_eq!(counts(&hub), [("accepted".to_owned(), 1)]);
     let plays = call(&hub.core, &hub.cli, "lastfm.report", json!({})).unwrap();
     assert_eq!(plays["echoes"], 1, "{plays}");
+}
+
+#[test]
+fn a_scrobble_to_be_sent_again_is_not_once_the_session_is_refused() {
+    let (hub, start) = lost();
+    let before = u64::try_from(T0 / 1000).unwrap() - 3_600;
+    hub.fake.add([FakeScrobble::new(
+        before,
+        "Calla Brandt",
+        "Glasshouse",
+        "Low Tide",
+    )]);
+    // It is to be sent again, and Last.fm refuses the session first.
+    import(&hub, 0x61);
+    hub.core
+        .with_stores(|stores| {
+            let server = stores.server();
+            let key = server.service_session(SERVICE).unwrap().unwrap().key;
+            server
+                .refuse_service_session(SERVICE, key.expose())
+                .unwrap();
+        })
+        .unwrap();
+    import(&hub, 0x62);
+    // Signed in again, it waits for an import to show it is missing still.
+    hub.sign_in_again(0x65);
+    scrobble(&hub);
+    assert!(hub.fake.scrobbled().is_empty());
+    assert_eq!(counts(&hub), [("unknown".to_owned(), 1)]);
+    import(&hub, 0x63);
+    scrobble(&hub);
+    assert_eq!(
+        hub.fake.scrobbled()[0].at_s,
+        u64::try_from(start / 1000).unwrap()
+    );
 }
