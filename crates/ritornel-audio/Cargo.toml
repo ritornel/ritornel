@@ -1,0 +1,16 @@
+[package]
+name = "ritornel-audio"
+description = "Audio probing, packet hashes, metadata and gain tags."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-domain.workspace = true
+blake3.workspace = true
+symphonia = { workspace = true, features = ["all-formats", "all-meta", "aac", "flac", "mpa"] }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true

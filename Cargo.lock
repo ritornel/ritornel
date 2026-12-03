@@ -2355,6 +2355,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-audio"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ritornel-domain",
+ "serde",
+ "symphonia",
+]
+
+[[package]]
 name = "ritornel-build"
 version = "0.1.0"
 
@@ -2452,6 +2462,7 @@ dependencies = [
  "jiff",
  "lofty",
  "opus1",
+ "ritornel-audio",
  "ritornel-contract",
  "ritornel-device",
  "ritornel-device-rockbox",

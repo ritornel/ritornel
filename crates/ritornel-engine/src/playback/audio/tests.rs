@@ -658,7 +658,7 @@ fn seeking_into_the_final_page_of_a_longer_opus_file_keeps_both_stereo_channels_
 fn opus_header_gain_applies_with_replaygain_on_or_off() {
     // Remux of a.opus with ffmpeg -c:a copy -bsf:a opus_metadata=gain=-1536
     // and comments REPLAYGAIN_TRACK_GAIN="-3.00 dB", R128_ALBUM_GAIN=-2304.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/playback/audio/gain.opus");
+    let path = fixture("gain.opus");
     let reference = decoded("a.opus", 0, OPUS_MONO);
     for (mode, db) in [
         (ReplayGain::Off, -6.0),

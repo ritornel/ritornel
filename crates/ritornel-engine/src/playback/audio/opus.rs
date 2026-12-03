@@ -2,11 +2,9 @@
 
 use opus1::SampleRate;
 use opus1::multistream::{ChannelMappingTable, MultistreamDecoder};
+use ritornel_audio::gain::OpusHead;
 use symphonia::core::errors::Error;
-use symphonia::core::meta::{RawTag, RawValue};
 use symphonia::core::packet::Packet;
-
-use super::decode::GainTags;
 
 use crate::playback::renderer::RenderError;
 
@@ -25,39 +23,26 @@ pub(super) struct Decoder {
 impl Decoder {
     pub(super) fn new(header: Option<&[u8]>, channels: usize) -> Result<Self, RenderError> {
         // The Ogg reader has already identified the header and its channel positions.
-        let (head, tail) = header
-            .and_then(|head| head.strip_prefix(b"OpusHead"))
-            .and_then(<[u8]>::split_first_chunk::<11>)
+        let head = header
+            .and_then(OpusHead::parse)
             .ok_or_else(|| RenderError::new("unreadable", "incomplete OpusHead"))?;
-        let [
-            _,
-            count,
-            skip_lo,
-            skip_hi,
-            _,
-            _,
-            _,
-            _,
-            gain_lo,
-            gain_hi,
-            family,
-        ] = *head;
-        if channels != usize::from(count) {
+        if channels != usize::from(head.channels) {
             return Err(RenderError::new(
                 "unreadable",
                 "inconsistent Opus channel count",
             ));
         }
         let rate = SampleRate::Hz48000;
-        let mut inner = match family {
+        let mut inner = match head.mapping_family {
             0 if matches!(channels, 1 | 2) => {
                 MultistreamDecoder::new(rate, channels, 1, channels - 1, &[0, 1])
             }
             1 => {
                 let mut table =
-                    ChannelMappingTable::parse(family, count, tail).ok_or_else(|| {
-                        RenderError::new("unreadable", "missing Opus channel mapping")
-                    })?;
+                    ChannelMappingTable::parse(head.mapping_family, head.channels, head.mapping)
+                        .ok_or_else(|| {
+                            RenderError::new("unreadable", "missing Opus channel mapping")
+                        })?;
                 // Family 1 names speakers in Vorbis order. The player's buffers
                 // use Symphonia's order (front left/right first, then center/LFE).
                 table.mapping = match table.mapping.as_slice() {
@@ -78,12 +63,12 @@ impl Decoder {
             }
         }
         .map_err(|error| RenderError::new("unreadable", error.to_string()))?;
-        inner.set_gain(i16::from_le_bytes([gain_lo, gain_hi]));
+        inner.set_gain(head.output_gain_q8);
         Ok(Self {
             inner,
             channels,
             decode_from: 0,
-            pre_skip: u16::from_le_bytes([skip_lo, skip_hi]),
+            pre_skip: head.pre_skip,
         })
     }
 
@@ -104,23 +89,5 @@ impl Decoder {
         // The demuxer gets the final packet's padding from the EOS granule.
         samples.truncate(decoded.saturating_sub(packet.trim_end.get() as usize) * self.channels);
         Ok(self.channels)
-    }
-}
-
-/// Opus R128 gains are signed Q7.8 dB relative to the header gain. Translate
-/// their -23 LUFS reference to ReplayGain's -18 LUFS before the usual limiter.
-pub(super) fn read_r128(tag: &RawTag, tags: &mut GainTags) {
-    let slot = if tag.key.eq_ignore_ascii_case("R128_TRACK_GAIN") {
-        &mut tags.track.gain_db
-    } else if tag.key.eq_ignore_ascii_case("R128_ALBUM_GAIN") {
-        &mut tags.album.gain_db
-    } else {
-        return;
-    };
-    if let RawValue::String(value) = &tag.value
-        && value.len() <= 6
-        && let Ok(q8) = value.parse::<i16>()
-    {
-        slot.get_or_insert(f32::from(q8) / 256.0 + 5.0);
     }
 }

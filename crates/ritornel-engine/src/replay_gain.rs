@@ -6,8 +6,8 @@ use ritornel_domain::payload::Tag;
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::library_store::Write;
-use crate::playback::audio::decode::{GainTag, GainTags, gain_number};
 use crate::{Error, Id, LibraryStore, WriteRequest};
+use ritornel_audio::gain::{GainTag, GainTags, of_tags};
 
 /// The method the one-time pass over files scanned before this is stored
 /// under.
@@ -23,63 +23,22 @@ const NOT_READ: &str = "FROM source_item si
      WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM revision_replay_gain rg WHERE rg.revision_id = sr.id)";
 
-/// The blocks of tags that come after the audio. What comes before it is
-/// taken first, as the decoder takes it.
-const TRAILING: [&str; 2] = ["apev2", "id3v1"];
-
 /// What a stored payload says of its tags: the rest of it is not read.
 #[derive(serde::Deserialize)]
 struct StoredTags {
     #[serde(default)]
     tags: Vec<Tag>,
+    audio: Option<StoredCodec>,
 }
 
-/// What a tag is called, whichever container it is in: a Vorbis comment's
-/// or an APE item's key, a `TXXX` frame's description, or the name of a
-/// freeform MP4 atom.
-fn name(tag: &Tag) -> String {
-    let name = tag.sub.as_deref().unwrap_or(&tag.key).to_ascii_lowercase();
-    let name = name.strip_prefix("----:").unwrap_or(&name);
-    name.strip_prefix("com.apple.itunes:")
-        .unwrap_or(name)
-        .to_owned()
-}
-
-/// The ReplayGain tags among those a scan read: what the decoder finds in
-/// the file itself.
-fn of_tags(tags: &[Tag]) -> GainTags {
-    let mut blocks: Vec<(&str, GainTags)> = Vec::new();
-    for tag in tags {
-        let block = tag.block.as_deref().unwrap_or_default();
-        let at = blocks
-            .iter()
-            .position(|(name, _)| *name == block)
-            .unwrap_or_else(|| {
-                blocks.push((block, GainTags::default()));
-                blocks.len() - 1
-            });
-        let Some((_, found)) = blocks.get_mut(at) else {
-            continue;
-        };
-        let slot = match name(tag).as_str() {
-            "replaygain_track_gain" => &mut found.track.gain_db,
-            "replaygain_track_peak" => &mut found.track.peak,
-            "replaygain_album_gain" => &mut found.album.gain_db,
-            "replaygain_album_peak" => &mut found.album.peak,
-            _ => continue,
-        };
-        *slot = slot.or_else(|| tag.values.first().and_then(|value| gain_number(value)));
-    }
-    blocks.sort_by_key(|(block, _)| TRAILING.contains(block));
-    blocks
-        .into_iter()
-        .fold(GainTags::default(), |tags, (_, found)| tags.or(found))
+#[derive(serde::Deserialize)]
+struct StoredCodec {
+    codec: String,
 }
 
 /// Keeps a revision's ReplayGain, unless it is kept already.
-pub(crate) fn keep(write: &Write<'_>, revision: i64, tags: &[Tag]) -> Result<(), Error> {
+pub(crate) fn keep(write: &Write<'_>, revision: i64, tags: GainTags) -> Result<(), Error> {
     let kept = |number: Option<f32>| number.map(f64::from);
-    let tags = of_tags(tags);
     write
         .connection()
         .prepare_cached(
@@ -176,7 +135,8 @@ impl LibraryStore {
                 for revision in revisions {
                     let json: String = payload.query_row([revision], |row| row.get(0))?;
                     let stored: StoredTags = serde_json::from_str(&json)?;
-                    keep(write, revision, &stored.tags)?;
+                    let opus = stored.audio.is_some_and(|audio| audio.codec == "opus");
+                    keep(write, revision, of_tags(&stored.tags, opus))?;
                 }
                 Ok(String::new())
             })?;
@@ -218,7 +178,10 @@ mod tests {
     fn scanned(root: &Path, name: &str) -> GainTags {
         let payload = crate::media::read_file(root, name, 0, 0, Vec::new());
         assert!(payload.error.is_none(), "{name}: {:?}", payload.error);
-        of_tags(&payload.tags)
+        of_tags(
+            &payload.tags,
+            payload.audio.is_some_and(|audio| audio.codec == "opus"),
+        )
     }
 
     fn decoded(path: &Path) -> GainTags {
@@ -246,7 +209,7 @@ mod tests {
     #[test]
     fn what_a_scan_kept_says_what_the_decoder_reads_in_every_format() {
         let fixtures = crate::media_fixtures::fixtures();
-        for name in ["a.flac", "a.mp3", "a.wav", "rg.flac", "rg.mp3"] {
+        for name in ["a.flac", "a.mp3", "a.wav", "rg.flac", "rg.mp3", "gain.opus"] {
             assert_eq!(
                 scanned(&fixtures, name),
                 decoded(&fixtures.join(name)),
@@ -291,59 +254,6 @@ mod tests {
                 },
                 "{name} {kinds:?}"
             );
-        }
-    }
-
-    fn written(block: &str, key: &str, value: &str) -> Tag {
-        Tag {
-            key: key.to_owned(),
-            block: Some(block.to_owned()),
-            sub: None,
-            values: vec![value.to_owned()],
-            binary_len: None,
-        }
-    }
-
-    #[test]
-    fn a_peak_with_no_gain_is_kept_and_never_paired_with_another_blocks_gain() {
-        let peak = written("id3v2", "REPLAYGAIN_TRACK_PEAK", "0.75");
-        // A later block that says nothing of it takes nothing away.
-        for other in ["id3v1", "apev2"] {
-            let alone = of_tags(&[peak.clone(), written(other, "GENRE", "Folk")]);
-            assert_eq!(
-                alone.track,
-                GainTag {
-                    gain_db: None,
-                    peak: Some(0.75),
-                }
-            );
-        }
-        // A block with a gain is taken whole, its peak or its lack of one.
-        let gain = written("apev2", "REPLAYGAIN_TRACK_GAIN", "-3 dB");
-        for tags in [[peak.clone(), gain.clone()], [gain, peak]] {
-            assert_eq!(
-                of_tags(&tags).track,
-                GainTag {
-                    gain_db: Some(-3.0),
-                    peak: None,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn what_is_no_number_does_not_stand_in_the_way_of_one_that_is() {
-        for corrupt in ["NaN", "inf", "-inf dB", "1e39", "loud"] {
-            assert_eq!(gain_number(corrupt), None, "{corrupt}");
-            let tags = [
-                written("flac", "REPLAYGAIN_TRACK_GAIN", corrupt),
-                written("flac", "REPLAYGAIN_TRACK_GAIN", "-5.5 dB"),
-                written("id3v2", "REPLAYGAIN_ALBUM_GAIN", corrupt),
-                written("apev2", "REPLAYGAIN_ALBUM_GAIN", "-4 dB"),
-            ];
-            let found = of_tags(&tags);
-            assert_eq!(found.track.gain_db, Some(-5.5), "{corrupt}");
-            assert_eq!(found.album.gain_db, Some(-4.0), "{corrupt}");
         }
     }
 

@@ -800,6 +800,7 @@ mod tests {
                 packets: 1,
                 payload_bytes: 1,
                 flac_md5: None,
+                opus_output_gain_q8: None,
             }),
             tags,
             pictures: Vec::new(),

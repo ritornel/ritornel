@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/ritornel-audio",
     "crates/ritornel-build",
     "crates/ritornel-contract",
     "crates/ritornel-domain",
@@ -27,11 +28,15 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Dependencies point one way: contract <- domain <- engine <- server, and
+# Dependencies point one way: contract <- domain <- audio <- engine <- server, and
 # contract <- client <- each client program. A plugin stands beside them:
 # source <- engine, and source <- each plugin <- server, and no plugin
 # depends on the engine. A device family stands the same way on device. `scripts/check-deps.py` enforces it. See "Workspace and tooling" in docs/internals/server.md.
 [workspace.dependencies]
+# Scheme 1 hashes the packets and codec headers delivered by these demuxers.
+symphonia = { version = "=0.6.1", default-features = false }
+blake3 = "=1.8.7"
+ritornel-audio = { path = "crates/ritornel-audio" }
 ritornel-build = { path = "crates/ritornel-build" }
 ritornel-contract = { path = "crates/ritornel-contract" }
 ritornel-domain = { path = "crates/ritornel-domain" }

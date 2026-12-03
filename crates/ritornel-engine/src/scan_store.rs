@@ -262,7 +262,15 @@ impl<'a> Recorder<'a> {
                 revision
             }
         };
-        crate::replay_gain::keep(self.write, revision, &payload.tags)?;
+        let opus = payload
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.codec == "opus");
+        crate::replay_gain::keep(
+            self.write,
+            revision,
+            ritornel_audio::gain::of_tags(&payload.tags, opus),
+        )?;
         connection
             .prepare_cached(
                 "UPDATE source_item
