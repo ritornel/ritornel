@@ -61,4 +61,25 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-contract-") as scratch:
         print("error: check-contract.py should fail with no base to read", file=sys.stderr)
         failed = True
 
+    # Default trunk resolution: disjoint origin/main and origin/v0.2.
+    def check_default() -> bool:
+        env = {k: v for k, v in os.environ.items() if k != "RITORNEL_CONTRACT_BASE"}
+        done = subprocess.run(
+            [sys.executable, str(scratch / "scripts" / "check-contract.py")],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return done.returncode == 0
+
+    git("update-ref", "refs/remotes/origin/main", "base")
+    git("checkout", "--quiet", "--orphan", "v0.2")
+    version_file(12, "vvvv")
+    git("add", "contract")
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "v0.2")
+    git("update-ref", "refs/remotes/origin/v0.2", "HEAD")
+    if not check_default():
+        print("error: check-contract.py should resolve origin/v0.2 on disjoint history", file=sys.stderr)
+        failed = True
+
 sys.exit(1 if failed else 0)

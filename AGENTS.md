@@ -9,7 +9,7 @@ Ritornel is a music player for a collection you own: a server, `ritornel-server`
 - `mise run check` runs the local equivalent of pull-request CI, on macOS, Linux and Windows.
 - `mise run docs` checks `docs/internals/` citations, doc structure and rustdoc intra-doc links.
 - `mise run test` runs the tests. Some run `ritornelctl` against `ritornel-server` and take the server from the whole workspace's build, which `cargo test --package` alone does not rebuild.
-- `mise run schema` writes `schema/` again after a migration is added, and `mise run contract` writes `contract/contract.ts` and `contract/contract.json` again after a call or a wire type changes. A test fails when either is out of date. A wire that differs from main's needs `CONTRACT_VERSION` one above main's, and one raise covers every pull request of a change: `mise run contract-version` checks it.
+- `mise run schema` writes `schema/` again after a migration is added, and `mise run contract` writes `contract/contract.ts` and `contract/contract.json` again after a call or a wire type changes. A test fails when either is out of date. A wire that differs from the trunk branch's needs `CONTRACT_VERSION` one above it, and one raise covers every pull request of a change: `mise run contract-version` checks it.
 - `mise run desktop:run` runs the desktop app on an invented library. `scripts/desktop.sh tones` runs it on a small one that plays. On Windows, use PowerShell 7 or later. `pwsh -File scripts/desktop.ps1 run`, `tones` and `app` do the same, building the server too, and `check` and `release` are what `mise run desktop:check` and `mise run desktop:release` run there.
 
 ## Good to know
@@ -48,6 +48,6 @@ CI runs the tests in parallel on small, busy machines, Windows' slowest of all, 
 
 ## Pull requests
 
-An agent opens a pull request when the person it works for asks. The title is `type(scope): what changed`, and the body ends with the model and harness that did the work. [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest.
+An agent opens a pull request when the person it works for asks. The title is `type(scope): what changed`, and the body ends with the model and harness that did the work. Never add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges (reserve `Co-Authored-By:` for human co-authors). [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest.
 
 Keep partial work on its branch until it works end to end rather than merging something half-built onto `main`. For a feature that changes the contract or adds migrations, use one `CONTRACT_VERSION` bump and collapse migrations not yet on `main` into as few files as it needs. Changes that write the library, listening history, or backups, or send scrobbles or Now Playing, get extra review.

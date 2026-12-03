@@ -2,17 +2,18 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
-    branches: [main]
+    branches: [main, v0.2]
     tags: ["v*"]
 
 permissions:
   contents: read
 
-# A newer push to a PR cancels its older run. Each run on main has a group of
-# its own, so none is cancelled or held back, and main's caches always save.
+# A newer push to a PR cancels its older run. Each run on main or v0.2 has a
+# group of its own, so none is cancelled or held back, and branch caches always save.
 concurrency:
-  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  group: ci-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2') && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -23,7 +24,7 @@ env:
   NEXTEST_PROFILE: ci
 
 # Every PR runs a fast `checks` job and one job per system (`linux`, `macos`,
-# `windows`), unless every file changed since merge-base(origin/main, HEAD) is
+# `windows`), unless every file changed since its trunk merge-base is
 # documentation, an agent skill or a licence file. Release desktop builds and
 # the arm64 player run after merge in post-merge.yml, and prune-caches.yml
 # prunes caches each time this workflow or that one finishes a push run on
@@ -36,8 +37,9 @@ jobs:
     outputs:
       docs_only: ${{ steps.docs_only.outputs.docs_only }}
     steps:
-      # Full history, so both the cumulative docs-only check and the contract
-      # check find where a pull request (stacked or standalone) leaves main.
+      # Full history and all branch refs, so the cumulative docs-only, contract,
+      # and commit-trailer checks find where a PR (stacked or standalone) leaves
+      # its trunk branch (`main` or `v0.2`).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -47,26 +49,70 @@ jobs:
           disable-tools: conda:ffmpeg,aqua:nextest-rs/nextest/cargo-nextest
           rust-cache: none
       # Skip the three OS jobs only for a PR whose cumulative changes since
-      # origin/main are strictly documentation, Markdown under .agents/ (the
-      # agent skills) or licence files. A push to main
-      # always runs every job so its caches stay warm. Uses NUL-delimited raw
-      # paths and fails closed on empty diffs or git errors.
+      # its trunk branch (`main` or `v0.2`) are strictly documentation,
+      # Markdown under .agents/ (the agent skills) or licence files. Pushes and
+      # merge groups always run every job. Uses NUL-delimited raw paths and
+      # fails closed on empty diffs, ambiguous bases, or git errors.
       - id: docs_only
+        env:
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
-          set -euo pipefail
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          fi
           python3 - <<'PY'
           import os, re, subprocess
+
+          def git_ok(*args):
+              res = subprocess.run(
+                  ["git", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+              )
+              return res.stdout.strip() if res.returncode == 0 else ""
 
           event = os.environ.get("GITHUB_EVENT_NAME", "")
           docs_only = False
           base = ""
           if event == "pull_request":
-              base = subprocess.check_output(
-                  ["git", "merge-base", "origin/main", "HEAD"], text=True
-              ).strip()
+              base_ref = os.environ.get("GITHUB_BASE_REF") or "main"
+              if base_ref in ("main", "v0.2"):
+                  base = subprocess.check_output(
+                      ["git", "merge-base", f"origin/{base_ref}", "HEAD"], text=True
+                  ).strip()
+              else:
+                  candidates = [
+                      (b, mb)
+                      for b in ("main", "v0.2")
+                      if (mb := git_ok("merge-base", f"origin/{b}", "HEAD"))
+                  ]
+                  if len(candidates) == 1:
+                      base = candidates[0][1]
+                  elif len(candidates) == 2:
+                      (_, mb_main), (_, mb_v02) = candidates
+                      if mb_main == mb_v02:
+                          base = mb_main
+                      elif (
+                          subprocess.run(
+                              ["git", "merge-base", "--is-ancestor", mb_main, mb_v02]
+                          ).returncode
+                          == 0
+                      ):
+                          base = mb_v02
+                      elif (
+                          subprocess.run(
+                              ["git", "merge-base", "--is-ancestor", mb_v02, mb_main]
+                          ).returncode
+                          == 0
+                      ):
+                          base = mb_main
+                      else:
+                          raise RuntimeError(
+                              f"ambiguous trunk base for base_ref={base_ref}: "
+                              f"origin/main ({mb_main[:12]}) and origin/v0.2 ({mb_v02[:12]}) are incomparable"
+                          )
+                  else:
+                      raise RuntimeError(
+                          f"cannot find trunk merge-base for base_ref={base_ref}"
+                      )
               raw = subprocess.check_output(
                   ["git", "diff", "-z", "--name-only", "--no-renames", base, "HEAD"]
               )
@@ -76,9 +122,14 @@ jobs:
                   ("\n" not in p and "\r" not in p) and doc_re.match(p) is not None
                   for p in paths
               )
+          elif event == "merge_group":
+              base = os.environ.get("MERGE_GROUP_BASE_SHA", "").strip()
+              if not base:
+                  raise RuntimeError("missing github.event.merge_group.base_sha")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"docs_only={'true' if docs_only else 'false'}\n")
+              out.write(f"base_sha={base}\n")
           if docs_only:
               msg = f"Docs-only change since {base}: skipping platform builds.\n"
               print(msg, end="")
@@ -91,10 +142,16 @@ jobs:
       - run: mise run deps
       - run: mise run sleeps
       - run: mise run build-version
-      # A pull request's contract version is checked against main's, where the
-      # pull request leaves it. origin/main was fetched in the step above.
-      - if: github.event_name == 'pull_request'
+      # A pull request's contract version is checked against its trunk branch,
+      # where the pull request (or stack) leaves it.
+      - if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          RITORNEL_CONTRACT_BASE: ${{ steps.docs_only.outputs.base_sha }}
         run: mise run contract-version
+      - if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          RITORNEL_TRAILERS_BASE: ${{ steps.docs_only.outputs.base_sha }}
+        run: mise run commit-trailers
       - run: python scripts/check-docs.py
       - run: mise run licenses
 
