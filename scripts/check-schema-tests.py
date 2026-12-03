@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
         '    "SELECT id FROM obs WHERE id IN (SELECT value FROM json_each(?1, \'$.ids\'))"\n'
         '}\n'
         'pub fn log_arrow() -> &\'static str {\n'
-        '    "transition from Idle -> Playing"\n'
+        '    "Select a folder -> Library"\n'
         '}\n'
         'pub fn sql_literal_mention() -> &\'static str {\n'
         '    "SELECT \'json_extract(x)\' FROM obs"\n'
@@ -77,7 +77,9 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
         ('pub const Q: &str = "SELECT doc ->> k FROM obs";\n', "->> column operand"),
         ('pub const Q: &str = "SELECT \'[17]\' ->> 0";\n', "->> without FROM clause"),
         ('pub const Q: &str = "SELECT \\"a--b\\", json_extract(doc, \'$[0]\') FROM obs";\n', "quoted identifier with -- before json_extract"),
+        ('pub const Q: &str = "SELECT [a--b], json_extract(doc, \'$[0]\') FROM obs";\n', "bracket identifier with -- before json_extract"),
         ('pub const COLS: &str = "payload ->> \'$.a\'";\n', "bare column fragment with ->>"),
+        ('pub const COLS: &str = "doc -> \'$[0]\'";\n', "bare column fragment with -> path"),
         ('pub const COLS: &str = "json_extract(payload, \'$.a\') AS a";\n', "SelectSpec column fragment without FROM"),
         (
             '#[cfg(test)]\nmod t { fn x() { let _b = "{"; } }\n'

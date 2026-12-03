@@ -27,9 +27,10 @@ SURFACE_FILES = {"budgets.toml", "clippy.template.toml"}
 
 
 def is_ignore_attr(line: str) -> bool:
-    if DIRECT_IGNORE_RE.match(line):
+    code = line.split("//", 1)[0]
+    if DIRECT_IGNORE_RE.match(code):
         return True
-    m = CFG_ATTR_RE.match(line)
+    m = CFG_ATTR_RE.match(code)
     if not m:
         return False
     items = gl.split_top_level_commas(m.group(1))

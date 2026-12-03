@@ -403,12 +403,12 @@ def count_cargo_toml_allows(cargo_toml: pathlib.Path) -> int:
 
 
 def strip_sql_comments(sql: str) -> str:
-    """Remove SQL `--` and `/* ... */` comments without touching single- or double-quoted SQL tokens."""
+    """Remove SQL `--` and `/* ... */` comments without touching quoted SQL tokens."""
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
-        if sql[i] in ("'", '"'):
+        if sql[i] in ("'", '"', "`"):
             quote = sql[i]
             out.append(quote)
             i += 1
@@ -424,6 +424,12 @@ def strip_sql_comments(sql: str) -> str:
                     out.append(sql[i])
                     i += 1
             continue
+        if sql[i] == "[":
+            end = sql.find("]", i + 1)
+            if end != -1:
+                out.append(sql[i : end + 1])
+                i = end + 1
+                continue
         if sql[i : i + 2] == "--":
             nl = sql.find("\n", i)
             if nl == -1:
@@ -444,26 +450,33 @@ def strip_sql_comments(sql: str) -> str:
 
 
 def mask_sql_string_literals(sql: str) -> str:
-    """Replace contents of SQL `'...'` literals with `''` while preserving double-quoted identifiers."""
+    """Replace contents of SQL `'...'` literals with `''` while preserving quoted identifiers."""
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
-        if sql[i] == '"':
-            out.append('"')
+        if sql[i] in ('"', "`"):
+            quote = sql[i]
+            out.append(quote)
             i += 1
             while i < n:
-                if sql[i : i + 2] == '""':
-                    out.append('""')
+                if sql[i : i + 2] == quote * 2:
+                    out.append(quote * 2)
                     i += 2
-                elif sql[i] == '"':
-                    out.append('"')
+                elif sql[i] == quote:
+                    out.append(quote)
                     i += 1
                     break
                 else:
                     out.append(sql[i])
                     i += 1
             continue
+        if sql[i] == "[":
+            end = sql.find("]", i + 1)
+            if end != -1:
+                out.append(sql[i : end + 1])
+                i = end + 1
+                continue
         if sql[i] == "'":
             out.append("''")
             i += 1

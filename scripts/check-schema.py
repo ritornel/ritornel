@@ -20,9 +20,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Legacy v0.1 monolith retired during the v0.2 storage rewrite.
 LEGACY_SQL_JSON_DIRS = ("crates/ritornel-engine/",)
 
+# Require uppercase SQL keywords (or paired SELECT...FROM / UPDATE...SET) so
+# ordinary UI/log copy like "Select a folder -> Library" never false-positives.
 SQL_CLAUSE_HINT_RE = re.compile(
     r"(?:\bSELECT\b|\bINSERT\s+(?:OR\s+\w+\s+)?INTO\b|\bUPDATE\s+\w+\s+SET\b|\bDELETE\s+FROM\b|\bCREATE\s+(?:VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\b|\bWITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\(|\bWHERE\b|\bAS\s+[A-Za-z_])",
-    re.IGNORECASE | re.DOTALL,
+    re.DOTALL,
 )
 
 JSON_EXTRACT_RE = re.compile(
@@ -39,6 +41,8 @@ JSON_EACH_RE = re.compile(
 )
 JSON_DOUBLE_ARROW_RE = re.compile(r"->>")
 JSON_SINGLE_ARROW_RE = re.compile(r"(?<!-)->(?!>)")
+# Unambiguous JSON path arrow even in bare column fragments without SQL keywords.
+JSON_PATH_SINGLE_ARROW_RE = re.compile(r"(?<!-)->(?!>)\s*''")
 BOUND_PARAM_RE = re.compile(r"^(?:\?\d*|[:@$][A-Za-z_][A-Za-z0-9_]*)$")
 
 
@@ -50,7 +54,7 @@ def check_sql_fragment(raw_sql: str, location: str, errors: list[str], check_sin
         errors.append(f"{location}: forbidden SQL json_tree()/jsonb_tree() in production query")
     if JSON_DOUBLE_ARROW_RE.search(cleaned):
         errors.append(f"{location}: forbidden SQL JSON arrow operator (->>) in production query")
-    elif check_single_arrow and JSON_SINGLE_ARROW_RE.search(cleaned):
+    elif JSON_PATH_SINGLE_ARROW_RE.search(cleaned) or (check_single_arrow and JSON_SINGLE_ARROW_RE.search(cleaned)):
         errors.append(f"{location}: forbidden SQL JSON arrow operator (->) in production query")
     for m in JSON_EACH_RE.finditer(cleaned):
         first_arg = m.group(1).strip()
