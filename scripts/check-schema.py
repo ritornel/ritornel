@@ -21,7 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LEGACY_SQL_JSON_DIRS = ("crates/ritornel-engine/",)
 
 SQL_CLAUSE_HINT_RE = re.compile(
-    r"(?:\bSELECT\b.+\bFROM\b|\bINSERT\s+(?:OR\s+\w+\s+)?INTO\b|\bUPDATE\s+\w+\s+SET\b|\bDELETE\s+FROM\b|\bCREATE\s+(?:VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\b|\bWITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\(|\bWHERE\b|\bAS\s+[A-Za-z_])",
+    r"(?:\bSELECT\b|\bINSERT\s+(?:OR\s+\w+\s+)?INTO\b|\bUPDATE\s+\w+\s+SET\b|\bDELETE\s+FROM\b|\bCREATE\s+(?:VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\b|\bWITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\(|\bWHERE\b|\bAS\s+[A-Za-z_])",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -37,18 +37,21 @@ JSON_EACH_RE = re.compile(
     r'(?:(?<!\w)|["`\[]\s*)jsonb?_each(?:["`\]]\s*|\b)\s*\(\s*([^,)]+?)(?:\s*,\s*[^)]+)?\s*\)',
     re.IGNORECASE,
 )
-JSON_ARROW_RE = re.compile(r"(?:->>|->)\s*(?:['\"?:@$]|[0-9]+\b)")
+JSON_DOUBLE_ARROW_RE = re.compile(r"->>")
+JSON_SINGLE_ARROW_RE = re.compile(r"(?<!-)->(?!>)")
 BOUND_PARAM_RE = re.compile(r"^(?:\?\d*|[:@$][A-Za-z_][A-Za-z0-9_]*)$")
 
 
-def check_sql_fragment(raw_sql: str, location: str, errors: list[str], check_arrows: bool) -> None:
+def check_sql_fragment(raw_sql: str, location: str, errors: list[str], check_single_arrow: bool) -> None:
     cleaned = gl.mask_sql_string_literals(gl.strip_sql_comments(raw_sql))
     if JSON_EXTRACT_RE.search(cleaned):
         errors.append(f"{location}: forbidden SQL json_extract()/jsonb_extract() in production query")
     if JSON_TREE_RE.search(cleaned):
         errors.append(f"{location}: forbidden SQL json_tree()/jsonb_tree() in production query")
-    if check_arrows and JSON_ARROW_RE.search(cleaned):
-        errors.append(f"{location}: forbidden SQL JSON arrow operator (-> or ->>) in production query")
+    if JSON_DOUBLE_ARROW_RE.search(cleaned):
+        errors.append(f"{location}: forbidden SQL JSON arrow operator (->>) in production query")
+    elif check_single_arrow and JSON_SINGLE_ARROW_RE.search(cleaned):
+        errors.append(f"{location}: forbidden SQL JSON arrow operator (->) in production query")
     for m in JSON_EACH_RE.finditer(cleaned):
         first_arg = m.group(1).strip()
         if not BOUND_PARAM_RE.match(first_arg):
@@ -72,7 +75,7 @@ def main() -> None:
         rel = p.relative_to(root).as_posix()
         if any(rel.startswith(prefix) for prefix in LEGACY_SQL_JSON_DIRS):
             continue
-        check_sql_fragment(p.read_text(encoding="utf-8"), rel, errors, check_arrows=True)
+        check_sql_fragment(p.read_text(encoding="utf-8"), rel, errors, check_single_arrow=True)
 
     for p in sorted(root.rglob("*.rs")):
         if "target" in p.parts:
@@ -85,10 +88,10 @@ def main() -> None:
             continue
         _, _, literals = gl.scan_non_test_rust(p.read_text(encoding="utf-8").splitlines())
         for start_line, lit in literals:
-            # Always check explicit SQLite JSON function calls even in SelectSpec column fragments;
-            # gate arrow operators (-> / ->>) on SQL clause hints to avoid matching log arrows.
-            check_arrows = SQL_CLAUSE_HINT_RE.search(lit) is not None
-            check_sql_fragment(lit, f"{posix}:{start_line}", errors, check_arrows=check_arrows)
+            # Always check explicit SQLite JSON functions and `->>` (including column fragments);
+            # gate single `->` on SQL clause hints to avoid matching log arrows.
+            check_single_arrow = SQL_CLAUSE_HINT_RE.search(lit) is not None
+            check_sql_fragment(lit, f"{posix}:{start_line}", errors, check_single_arrow=check_single_arrow)
 
     if errors:
         for e in errors:

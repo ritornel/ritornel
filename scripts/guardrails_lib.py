@@ -13,15 +13,15 @@ CFG_TEST_RE = re.compile(r"^#\[cfg\((?:test|all\(test\s*,.*\))\)\]$")
 MOD_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\b")
 
 SQL_TABLE_RE = re.compile(
-    r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)',
+    r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)',
     re.IGNORECASE,
 )
 SQL_VTABLE_RE = re.compile(
-    r'\bCREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)',
+    r'\bCREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)',
     re.IGNORECASE,
 )
 SQL_VIEW_RE = re.compile(
-    r'\bCREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)',
+    r'\bCREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)',
     re.IGNORECASE,
 )
 
@@ -296,7 +296,7 @@ def scan_non_test_rust(lines: list[str]) -> tuple[int, str, list[tuple[int, str]
     return loc, "\n".join(code_lines), literals
 
 
-def _split_top_level_commas(text: str) -> list[str]:
+def split_top_level_commas(text: str) -> list[str]:
     parts: list[str] = []
     depth = 0
     start = 0
@@ -319,7 +319,7 @@ def _split_top_level_commas(text: str) -> list[str]:
 def _count_lint_items_in_args(args_str: str) -> int:
     """Count lint names inside `allow(...)` / `expect(...)`, ignoring `reason = ...`."""
     count = 0
-    for item in _split_top_level_commas(args_str):
+    for item in split_top_level_commas(args_str):
         if re.match(r"^reason\s*=", item):
             continue
         count += 1
@@ -327,10 +327,13 @@ def _count_lint_items_in_args(args_str: str) -> int:
 
 
 def _is_test_only_cfg(cond: str) -> bool:
-    c = re.sub(r"\s+", "", cond)
-    return c == "test" or (c.startswith("all(") and c.endswith(")") and (
-        "test," in c[4:-1] or ",test" in c[4:-1] or c[4:-1] == "test"
-    ))
+    c = cond.strip()
+    if c == "test":
+        return True
+    m = re.match(r"^all\s*\((.*)\)\s*$", c, re.DOTALL)
+    if m:
+        return any(arg.strip() == "test" for arg in split_top_level_commas(m.group(1)))
+    return False
 
 
 def count_lint_exemptions(code_text: str) -> int:
@@ -373,7 +376,7 @@ def _count_exemptions_in_attr(inner: str) -> int:
 
     m_cfg = re.match(r"^cfg_attr\s*\((.*)\)\s*$", inner, re.DOTALL)
     if m_cfg:
-        items = _split_top_level_commas(m_cfg.group(1))
+        items = split_top_level_commas(m_cfg.group(1))
         if len(items) >= 2 and not _is_test_only_cfg(items[0]):
             return sum(_count_exemptions_in_attr(sub) for sub in items[1:])
     return 0
@@ -400,20 +403,21 @@ def count_cargo_toml_allows(cargo_toml: pathlib.Path) -> int:
 
 
 def strip_sql_comments(sql: str) -> str:
-    """Remove SQL `--` line comments and `/* ... */` block comments without touching single-quoted literals."""
+    """Remove SQL `--` and `/* ... */` comments without touching single- or double-quoted SQL tokens."""
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
-        if sql[i] == "'":
-            out.append("'")
+        if sql[i] in ("'", '"'):
+            quote = sql[i]
+            out.append(quote)
             i += 1
             while i < n:
-                if sql[i : i + 2] == "''":
-                    out.append("''")
+                if sql[i : i + 2] == quote * 2:
+                    out.append(quote * 2)
                     i += 2
-                elif sql[i] == "'":
-                    out.append("'")
+                elif sql[i] == quote:
+                    out.append(quote)
                     i += 1
                     break
                 else:
@@ -440,11 +444,26 @@ def strip_sql_comments(sql: str) -> str:
 
 
 def mask_sql_string_literals(sql: str) -> str:
-    """Replace contents of SQL `'...'` string literals with empty `''` (preserving `-> ''` shape)."""
+    """Replace contents of SQL `'...'` literals with `''` while preserving double-quoted identifiers."""
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
+        if sql[i] == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if sql[i : i + 2] == '""':
+                    out.append('""')
+                    i += 2
+                elif sql[i] == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                else:
+                    out.append(sql[i])
+                    i += 1
+            continue
         if sql[i] == "'":
             out.append("''")
             i += 1

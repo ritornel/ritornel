@@ -40,9 +40,12 @@ import sys, tomllib
 data = tomllib.loads(open(sys.argv[1], encoding="utf-8").read())
 v = data.get("binaries", {}).get(sys.argv[2])
 if v is not None:
-    print(int(v))
+    if isinstance(v, bool) or not isinstance(v, int):
+        sys.stderr.write(f"error: [binaries].{sys.argv[2]} must be an integer MiB value, got {v!r}\n")
+        sys.exit(1)
+    print(v)
 PY
-    )
+    ) || return 1
   else
     val=$(awk -F= -v k="$key" '
       /^[[:space:]]*\[binaries\][[:space:]]*(#.*)?$/ { in_bin=1; next }

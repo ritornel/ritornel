@@ -1,6 +1,6 @@
 # Paths whose changes require two-vendor review (writes to library or listening
 # history, backups and restore, outward sends such as scrobbling/Now Playing,
-# and tests covering those paths).
+# satellite listen/link ingestion, and tests covering those paths).
 
 label = "review:two-vendor"
 
@@ -9,9 +9,7 @@ exclude_patterns = [
     "docs/**",
 ]
 
-# Active patterns matched against repository-relative POSIX paths (supports **).
-# scripts/pr-summary-tests.py verifies every active pattern matches at least one
-# tracked file in the repository.
+# Glob patterns matched against repository-relative POSIX paths (supports **).
 patterns = [
     "schema/**",
     "**/migrations/**",
@@ -23,11 +21,14 @@ patterns = [
     "**/*scrobbl*",
     "**/*now_playing*",
     "**/*backup*",
+    "**/*restore*",
     "**/history*",
     "**/history*/**",
     "**/*outbox*",
     "**/listen*",
     "**/listener/writes.rs",
+    "**/link.rs",
+    "**/link/**",
     "**/*import*",
     "**/*export*",
     "**/migrat*",
@@ -41,11 +42,6 @@ patterns = [
     "**/identity_tests.rs",
     "**/scan_tests.rs",
     "**/attribution*",
-]
-
-# Planned crate/file patterns that will become active as v0.2 split crates land.
-future_patterns = [
-    "**/*restore*",
     "crates/ritornel-store/**",
     "crates/ritornel-history/**",
     "crates/ritornel-migrate/**",

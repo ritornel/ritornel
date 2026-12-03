@@ -13,15 +13,27 @@ import subprocess
 import sys
 import tomllib
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import guardrails_lib as gl
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[A-Za-z0-9_]+::)*test\b")
 ASSERT_RE = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?!\s*\(")
-IGNORE_ATTR_RE = re.compile(
-    r"^\s*#\[(?:ignore(?:\s*=|\s*\(|\s*\])|cfg_attr\s*\([^)]*\bignore\b)"
-)
+DIRECT_IGNORE_RE = re.compile(r"^\s*#\[ignore(?:\s*=|\s*\(|\s*\])")
+CFG_ATTR_RE = re.compile(r"^\s*#\[cfg_attr\s*\((.*)\)\s*\]\s*$")
 SURFACE_PREFIXES = ("contract/", "schema/")
 SURFACE_FILES = {"budgets.toml", "clippy.template.toml"}
+
+
+def is_ignore_attr(line: str) -> bool:
+    if DIRECT_IGNORE_RE.match(line):
+        return True
+    m = CFG_ATTR_RE.match(line)
+    if not m:
+        return False
+    items = gl.split_top_level_commas(m.group(1))
+    return any(re.match(r"^ignore(?:\s*=|\s*\(|$)", item.strip()) for item in items[1:])
 
 
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -61,7 +73,7 @@ def analyze_rust_test_deltas(
 ) -> tuple[list[tuple[str, int]], list[tuple[str, int]], list[tuple[str, str]]]:
     """Return (net_removed_tests, net_removed_asserts, added_ignores) from unified diff."""
     diff = subprocess.check_output(
-        ["git", "-C", str(root), "diff", "-U0", "--no-renames", base, "HEAD", "--", "*.rs"],
+        ["git", "-c", "core.quotePath=false", "-C", str(root), "diff", "-U0", "--no-renames", base, "HEAD", "--", "*.rs"],
         text=True,
         errors="replace",
     )
@@ -100,7 +112,7 @@ def analyze_rust_test_deltas(
                 test_delta[current_file] = test_delta.get(current_file, 0) + 1
             if ASSERT_RE.search(content):
                 assert_delta[current_file] = assert_delta.get(current_file, 0) + len(ASSERT_RE.findall(content))
-            if IGNORE_ATTR_RE.match(content):
+            if is_ignore_attr(content):
                 added_ignores.append((current_file, content.strip()))
         elif line.startswith("-") and not line.startswith("---"):
             content = line[1:]
@@ -122,7 +134,7 @@ def match_review_tiers(root: pathlib.Path, paths: list[str]) -> tuple[str, list[
     cfg = tomllib.loads(tiers_path.read_text(encoding="utf-8"))
     label = str(cfg.get("label", "review:two-vendor"))
     excludes = [glob_to_regex(p) for p in cfg.get("exclude_patterns", [])]
-    patterns = list(cfg.get("patterns", [])) + list(cfg.get("future_patterns", []))
+    patterns = list(cfg.get("patterns", []))
     compiled = [glob_to_regex(p) for p in patterns]
     matched = [
         path

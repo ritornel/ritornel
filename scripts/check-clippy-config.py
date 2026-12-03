@@ -68,7 +68,7 @@ LAYER_TYPE_BANS: dict[str, set[str]] = {
     },
 }
 
-PROTECTED_CLIPPY_LINTS = ("disallowed_methods", "disallowed_types")
+PROTECTED_CLIPPY_LINTS = ("disallowed_methods", "disallowed_types", "style", "all")
 
 
 def extract_paths(entries: list[object]) -> set[str]:

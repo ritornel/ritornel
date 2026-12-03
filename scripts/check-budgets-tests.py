@@ -124,14 +124,19 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     expect(False, "when a raw string fakes #[cfg(test)] mod tests { to hide production LOC")
     (root / "crates/alpha/src/raw.rs").unlink()
 
-    # Non-test cfg_attr(..., allow(...)) is counted.
+    # Non-test cfg_attr(..., allow(...)) is counted, including nested all(any(test, unix), ...).
     write(
         root / "crates/alpha/src/cfg_ex.rs",
-        '#[cfg_attr(not(feature = "foo"), allow(dead_code))]\npub fn x() {}\n',
+        '#[cfg_attr(all(any(test, unix), debug_assertions), allow(dead_code))]\npub fn x() {}\n',
     )
     write(root / "budgets.toml", base_budgets(max_shipped=20, max_exemptions=0))
-    expect(False, "when non-test cfg_attr(..., allow(...)) exceeds max_lint_exemptions")
+    expect(False, "when cfg_attr(all(any(test, unix), ...), allow(...)) exceeds max_lint_exemptions")
     (root / "crates/alpha/src/cfg_ex.rs").unlink()
+
+    # Double-quoted identifier containing `--` must NOT swallow a second same-line CREATE TABLE.
+    write(root / "schema/library.sql", 'CREATE TABLE "a--b" (id INTEGER); CREATE TABLE b (id INTEGER);\n')
+    expect(False, "when same-line quoted table containing -- hides a second CREATE TABLE")
+    write(root / "schema/library.sql", '-- CREATE TABLE commented (id INTEGER);\nCREATE TABLE "a" (id INTEGER);\n')
 
     # Multi-lint #[allow(a, b)] counts as 2, not 1.
     write(root / "crates/alpha/src/multi.rs", "#[allow(dead_code, unused_variables)]\npub fn m() {}\n")

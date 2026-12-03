@@ -71,13 +71,21 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     expect(False, "when a crate Cargo.toml sets disallowed_methods = allow")
     write(root / "crates/ritornel-domain/Cargo.toml", '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n')
 
-    # Workspace Cargo.toml disabling `disallowed_types` fails.
+    # Crate Cargo.toml disabling `style` group (silencing disallowed_methods) fails.
+    write(
+        root / "crates/ritornel-domain/Cargo.toml",
+        '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n[lints.clippy]\nstyle = "allow"\n',
+    )
+    expect(False, "when a crate Cargo.toml sets clippy style = allow")
+    write(root / "crates/ritornel-domain/Cargo.toml", '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n')
+
+    # Workspace Cargo.toml disabling `all` group fails.
     write(
         root / "Cargo.toml",
         '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n'
-        '[workspace.lints.clippy]\ndisallowed_types = { level = "allow", priority = 1 }\n',
+        '[workspace.lints.clippy]\nall = { level = "allow", priority = 1 }\n',
     )
-    expect(False, "when workspace Cargo.toml sets disallowed_types = allow")
+    expect(False, "when workspace Cargo.toml sets clippy all = allow")
     write(root / "Cargo.toml", '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n')
 
     # Dropping a root ban in a crate clippy.toml fails.

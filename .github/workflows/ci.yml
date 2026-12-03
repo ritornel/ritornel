@@ -182,7 +182,6 @@ jobs:
       needs.checks.outputs.two_vendor == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
-      issues: write
       pull-requests: write
     runs-on: ubuntu-slim
     timeout-minutes: 5
