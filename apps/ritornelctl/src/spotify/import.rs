@@ -7,7 +7,6 @@
 
 use std::fmt::Write as _;
 use std::io::Write;
-use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
@@ -31,9 +30,6 @@ const READER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSIO
 /// How large one piece may be on the wire: half a message's limit, so that
 /// the envelope and any long names never take it over.
 const PIECE_BYTES: usize = 512 * 1024;
-
-/// How long this program waits between two looks at the dry run.
-const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// The streams cut into pieces, each at most [`MAX_STREAMS_PER_PIECE`]
 /// streams and about [`PIECE_BYTES`] on the wire.
@@ -103,7 +99,7 @@ pub(crate) fn import(
 }
 
 /// Starts a run's job and waits for it to end.
-async fn run_job<M>(client: &Client, run_id: Id) -> Result<Job, ritornel_client::Error>
+async fn run_job<M>(client: &mut Client, run_id: Id) -> Result<Job, ritornel_client::Error>
 where
     M: Method<Params = ImportsRunParams, Result = ImportsJobStarted>,
 {
@@ -113,12 +109,7 @@ where
             run_id,
         })
         .await?;
-    let mut job = started.job;
-    while !job.state.ended() {
-        tokio::time::sleep(LOOK_EVERY).await;
-        job = client.job(job.job_id).await?.job;
-    }
-    Ok(job)
+    crate::jobs::wait(client, started.job.job_id, async |_, _| Ok(())).await
 }
 
 fn run_id(args: &SpotifyRunArgs) -> Result<Id, Error> {

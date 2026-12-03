@@ -11,9 +11,13 @@ use std::io::Write;
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum TranscodeCommand {
+    /// List detected audio encoders.
     Encoders(ServerArgs),
+    /// Show cache usage, workers and profiles.
     Stats(ServerArgs),
+    /// Remove unpinned encodings.
     Prune(ServerArgs),
+    /// Encode the selected tracks with a profile.
     Run {
         #[arg(long)]
         profile: String,
@@ -93,13 +97,8 @@ pub(crate) fn run(
                     .await?
             }
         };
-        loop {
-            let job = client.job(started.job.job_id).await?;
-            if job.job.state.ended() {
-                return Ok(job);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
+        crate::jobs::wait(client, started.job.job_id, async |_, _| Ok(())).await?;
+        client.job(started.job.job_id).await
     })?;
     server::print(&args, out, &detail, serde_json::to_string_pretty, |d| {
         let mut text = format!("{} {}\n", d.job.kind, d.job.state.as_str());

@@ -1,74 +1,5 @@
-//! The command line.
-//!
-//! ```text
-//! ritornelctl status [--dismiss] [--data-dir <dir>] [--json]
-//! ritornelctl server stop [--data-dir <dir>] [--json]
-//! ritornelctl backup [--data-dir <dir>] [--json]
-//! ritornelctl export <folder> [--data-dir <dir>] [--json]
-//! ritornelctl library create [--data-dir <dir>] [--json]
-//! ritornelctl library stats [--data-dir <dir>] [--json]
-//! ritornelctl scan <folder> [--name <name>] [--no-wait] [--data-dir <dir>] [--json]
-//! ritornelctl artists pictures <folder> [--name <name>] [--data-dir <dir>] [--json]
-//! ritornelctl jobs [<job>] [--cancel] [--data-dir <dir>] [--json]
-//! ritornelctl identity re-resolve --dry-run [--detail] [<policy values>] [--data-dir <dir>] [--json]
-//! ritornelctl identity review [--data-dir <dir>] [--json]
-//! ritornelctl corrections discs [<folder>] [--data-dir <dir>] [--json]
-//! ritornelctl corrections musicbrainz <on | off> [--data-dir <dir>] [--json]
-//! ritornelctl corrections lookup <folder> [--root <name>] | --album <release> [--again] [--data-dir <dir>] [--json]
-//! ritornelctl corrections list [--data-dir <dir>] [--json]
-//! ritornelctl corrections show <proposal> [--data-dir <dir>] [--json]
-//! ritornelctl corrections preview <proposal>... [--candidate <release group>] [--release <release>] [--data-dir <dir>] [--json]
-//! ritornelctl corrections preview --undo <answer>... [--data-dir <dir>] [--json]
-//! ritornelctl corrections confirm <proposal>... [--candidate <release group>] [--release <release>] [--fingerprint <f>] [--data-dir <dir>] [--json]
-//! ritornelctl corrections undo <answer>... [--data-dir <dir>] [--json]
-//! ritornelctl corrections decline <proposal> [--candidate <release group>] [--release <release>] [--data-dir <dir>] [--json]
-//! ritornelctl corrections stop <proposal> [--data-dir <dir>] [--json]
-//! ritornelctl corrections apart <release> <release> [--data-dir <dir>] [--json]
-//! ritornelctl corrections answers [--before <answer>] [--limit <n>] [--data-dir <dir>] [--json]
-//! ritornelctl corrections answer <answer> [--data-dir <dir>] [--json]
-//! ritornelctl play <folder | track>... [--album <release>] [--start <n>] [--follow] [--on <player>]
-//! ritornelctl pause | resume | stop | next | previous | now | queue [--on <player>]
-//! ritornelctl players
-//! ritornelctl devices list
-//! ritornelctl devices get | formats | actions | plays | unmanaged <device>
-//! ritornelctl devices add-folder <folder> [--name <name>] [--purpose <purpose>]
-//! ritornelctl devices set <device> [<settings>]
-//! ritornelctl devices resolve <device> <choice> <conflict>... | --all
-//! ritornelctl devices sync <device> [--begin-again] [--accept-cut] [--skip-retags] [--no-wait]
-//! ritornelctl devices eject | forget <device>
-//! ritornelctl seek <position> [--on <player>]
-//! ritornelctl volume [<level> | mute | unmute] [--on <player>]
-//! ritornelctl history [--limit <n>]
-//! ritornelctl history artist | album <name or ID>
-//! ritornelctl history artists | albums [--by <plays | first | last>] [--limit <n>]
-//! ritornelctl history on-this-day [--day <MM-DD>]
-//! ritornelctl history rebuild [--dry-run]
-//! ritornelctl history zones
-//! ritornelctl history zone add <zone> [--from <YYYY-MM-DD>] [--until <YYYY-MM-DD>]
-//! ritornelctl history zone clear
-//! ritornelctl show <track>
-//! ritornelctl lastfm status | signin | signout
-//! ritornelctl lastfm sync [--full] [--no-wait]
-//! ritornelctl lastfm report [--limit <n>]
-//! ritornelctl lastfm scrobbling <on | off>
-//! ritornelctl link invite [--route <host:port>]... [--role <role>]
-//! ritornelctl link join --link-file <path> | <link>
-//! ritornelctl link unlink [<server>]
-//! ritornelctl link rotate
-//! ritornelctl link status
-//! ritornelctl settings
-//! ritornelctl settings awake <while-active [<minutes>] | always | never>
-//! ritornelctl spotify read <archive>
-//! ritornelctl spotify import <archive> [--samples]
-//! ritornelctl spotify apply | undo <run>
-//! ritornelctl spotify runs
-//! ```
-//!
-//! Every command takes `--json`, and every command that talks to a server
-//! `--data-dir <dir>`.
-//!
-//! clap parses it. The help is [`USAGE`] and the messages are the fixed
-//! ones in [`usage`], so nothing a person typed is ever printed back.
+//! Clap parses the command line and renders help. Parse failures go through
+//! [`usage`] so arguments containing paths or credentials stay private.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -84,498 +15,6 @@ use crate::{
     artists, backup, corrections, export, history, identity, inspect, jobs, lastfm, library, link,
     logs, playback, players, scan, settings, spotify, status,
 };
-
-const USAGE: &str = "\
-The command-line client of a Ritornel server. It talks to the server that is
-running on a data directory, and never starts one.
-
-Usage:
-  ritornelctl status [--dismiss] [--data-dir <dir>] [--json]
-  ritornelctl inspect runtime [--on <machine>] [--data-dir <dir>] [--json]
-  ritornelctl logs [--on <machine>] [--limit <n>] [--level <level>] [--since <ms>]
-                   [--data-dir <dir>] [--json]
-  ritornelctl server stop [--data-dir <dir>] [--json]
-  ritornelctl transcode encoders | stats | prune [--data-dir <dir>] [--json]
-  ritornelctl transcode run --profile <name> <appearance>... [--data-dir <dir>] [--json]
-  ritornelctl backup [--data-dir <dir>] [--json]
-  ritornelctl export <folder> [--data-dir <dir>] [--json]
-  ritornelctl library create [--data-dir <dir>] [--json]
-  ritornelctl library stats [--data-dir <dir>] [--json]
-  ritornelctl scan <folder> [--name <name>] [--no-wait] [--data-dir <dir>] [--json]
-  ritornelctl artists pictures <folder> [--name <name>] [--data-dir <dir>] [--json]
-  ritornelctl jobs [<job>] [--cancel] [--data-dir <dir>] [--json]
-  ritornelctl identity re-resolve --dry-run [--detail] [<policy values>]
-                                  [--data-dir <dir>] [--json]
-  ritornelctl identity review [--data-dir <dir>] [--json]
-  ritornelctl corrections discs [<folder>] [--data-dir <dir>] [--json]
-  ritornelctl corrections musicbrainz <on | off> [--data-dir <dir>] [--json]
-  ritornelctl corrections lookup <folder> [--root <name>] | --album <release>
-                                 [--again] [--data-dir <dir>] [--json]
-  ritornelctl corrections list [--data-dir <dir>] [--json]
-  ritornelctl corrections show <proposal> [--data-dir <dir>] [--json]
-  ritornelctl corrections preview <proposal>... [--candidate <release group>]
-                                  [--release <release>] [--data-dir <dir>] [--json]
-  ritornelctl corrections preview --undo <answer>... [--data-dir <dir>] [--json]
-  ritornelctl corrections confirm <proposal>... [--candidate <release group>]
-                                  [--release <release>] [--fingerprint <f>]
-                                  [--data-dir <dir>] [--json]
-  ritornelctl corrections undo <answer>... [--data-dir <dir>] [--json]
-  ritornelctl corrections decline <proposal> [--candidate <release group>]
-                                  [--release <release>] [--data-dir <dir>]
-                                  [--json]
-  ritornelctl corrections stop <proposal> [--data-dir <dir>] [--json]
-  ritornelctl corrections apart <release> <release> [--data-dir <dir>] [--json]
-  ritornelctl corrections answers [--before <answer>] [--limit <n>]
-                                  [--data-dir <dir>] [--json]
-  ritornelctl corrections answer <answer> [--data-dir <dir>] [--json]
-  ritornelctl play <folder | track>... [--album <release>] [--start <n>]
-                   [--follow] [--on <player>] [--data-dir <dir>] [--json]
-  ritornelctl pause | resume | stop | next | previous [--on <player>]
-                    [--data-dir <dir>] [--json]
-  ritornelctl seek <position> [--on <player>] [--data-dir <dir>] [--json]
-  ritornelctl volume [<level> | mute | unmute] [--on <player>]
-                     [--data-dir <dir>] [--json]
-  ritornelctl now | queue [--on <player>] [--data-dir <dir>] [--json]
-  ritornelctl players [--data-dir <dir>] [--json]
-  ritornelctl devices list [--data-dir <dir>] [--json]
-  ritornelctl devices get | formats <device> [--data-dir <dir>] [--json]
-  ritornelctl devices actions <device> [--run] [--group-by <what> [--parent <group>]]
-                              [--kind <kind>] [--state <state>] [--offset <n>]
-                              [--limit <n>] [--data-dir <dir>] [--json]
-  ritornelctl devices plays | unmanaged <device> [--offset <n>] [--limit <n>]
-                              [--data-dir <dir>] [--json]
-  ritornelctl devices add-folder <folder> [--name <name>] [--purpose <purpose>]
-                              [--data-dir <dir>] [--json]
-  ritornelctl devices set <device> [--name <name>] [--icon <key | default>]
-                              [--ignored <on | off>] [--rules <file | ->]
-                              [--format <format>] [--purpose <purpose>]
-                              [--cover <pixels | none>] [--id3v1 <on | off>]
-                              [--reserve <bytes | default>] [--limit <bytes | none>]
-                              [--when-full <ask | fill>]
-                              [--on-connect <nothing | ask | sync>]
-                              [--on-library-change <nothing | sync>]
-                              [--read-plays <on | off>] [--scrobble-plays <on | off>]
-                              [--log-clock <local | utc>]
-                              [--remind <days | never>] [--data-dir <dir>] [--json]
-  ritornelctl devices resolve <device> <keep-library | keep-device | skip>
-                              <conflict>... | --all [--data-dir <dir>] [--json]
-  ritornelctl devices sync <device> [--plan <n>] [--begin-again] [--accept-cut]
-                              [--skip-retags] [--no-wait] [--data-dir <dir>] [--json]
-  ritornelctl devices eject | forget <device> [--data-dir <dir>] [--json]
-  ritornelctl history [--limit <n>] [--data-dir <dir>] [--json]
-  ritornelctl history artist | album <name or ID> [--data-dir <dir>] [--json]
-  ritornelctl history artists | albums [--by <plays | first | last>] [--limit <n>]
-                                       [--data-dir <dir>] [--json]
-  ritornelctl history on-this-day [--day <MM-DD>] [--data-dir <dir>] [--json]
-  ritornelctl history rebuild [--dry-run] [--data-dir <dir>] [--json]
-  ritornelctl history zones [--data-dir <dir>] [--json]
-  ritornelctl history zone add <zone> [--from <YYYY-MM-DD>] [--until <YYYY-MM-DD>]
-                               [--data-dir <dir>] [--json]
-  ritornelctl history zone clear [--data-dir <dir>] [--json]
-  ritornelctl show <track> [--data-dir <dir>] [--json]
-  ritornelctl lastfm status | signin | signout [--data-dir <dir>] [--json]
-  ritornelctl lastfm sync [--full] [--no-wait] [--data-dir <dir>] [--json]
-  ritornelctl lastfm report [--limit <n>] [--data-dir <dir>] [--json]
-  ritornelctl lastfm scrobbling <on | off> [--data-dir <dir>] [--json]
-  ritornelctl link invite [--route <host:port>]... [--role <role>] [--data-dir <dir>] [--json]
-  ritornelctl link join --link-file <path> | <link> [--data-dir <dir>] [--json]
-  ritornelctl link unlink [<server>] [--data-dir <dir>] [--json]
-  ritornelctl link rotate [--data-dir <dir>] [--json]
-  ritornelctl link status [--data-dir <dir>] [--json]
-  ritornelctl settings [--data-dir <dir>] [--json]
-  ritornelctl settings awake <while-active [<minutes>] | always | never>
-                             [--data-dir <dir>] [--json]
-  ritornelctl spotify read <archive> [--json]
-  ritornelctl spotify import <archive> [--samples] [--data-dir <dir>] [--json]
-  ritornelctl spotify apply | undo <run> [--data-dir <dir>] [--json]
-  ritornelctl spotify runs [--data-dir <dir>] [--json]
-
-Commands:
-  status           Show the running server's ID, name and role, the versions
-                   it is built from, the library it holds, the free disk
-                   space, where its logs are, its last backup, and whether
-                   the listening record advances: each listen saved and
-                   in history, each scrobble answered, each import done.
-                   Scrobbles that ended unanswered or were not sent are
-                   said until --dismiss sets them aside
-  inspect runtime  Show an on-demand snapshot of process uptime, outbox
-                   depths, audio pipeline health and active output, and on
-                   a satellite, master-pull and cache metrics. Use --on
-                   from a hub to inspect a linked satellite
-  logs             Tail recent structured server log entries in
-                   chronological order, capped at 500 entries. Use --on
-                   from a hub to read a linked satellite's logs
-  server stop      Stop the server on the data directory, cleanly, as the
-                   system does at shutdown: the player pauses and keeps its
-                   place. Only the user's own server, on this machine. The
-                   desktop app starts it again when it opens
-  backup           Copy the server's databases, with the listening history,
-                   into a new folder in the server's backup folder, while
-                   it goes on playing. The backup folder is named when the
-                   server starts (`ritornel-server serve --backup-dir`), and
-                   with none named there is no backup
-  export <folder>  Write the listening record into a new folder in
-                   <folder>, to be read without Ritornel: every listen,
-                   imported scrobble and correction, and every rating and
-                   love, as JSON Lines, and the plays as a CSV table.
-                   manifest.json says what each file holds
-  library create   Create a library on the server and make the server its
-                   hub. A server holds one library, and one that has a
-                   library already refuses
-  library stats    Show what the library holds and what the scans made of
-                   it: files, what could not be read and why, artists,
-                   albums and songs, how each file was matched, and how
-                   many matches want a look
-  scan <folder>    Scan a folder of music into the library, and show the
-                   scan until it ends. The folder is added as a source if
-                   it is not one. The server only ever reads it. The scan
-                   is the server's: it carries on if this program stops
-  artists pictures <folder>
-                   Take each artist's portrait from a picture folder, by
-                   MusicBrainz ID, or by name for an artist with none. The
-                   folder is added as a root, and the server only ever
-                   reads it. Run it again after the folder changes: what it
-                   no longer chooses is dropped
-  transcode encoders, transcode stats
-                   Show detected encoders or cache usage, workers and profiles
-  transcode run    Encode each appearance ID into the hub's cache with --profile,
-                   and print what came of each. It fails if any was blocked
-                   or could not be encoded
-  transcode prune  Remove unpinned derivatives
-  jobs [<job>]     List the server's jobs, newest first, or show one with
-                   what its scan found and what could not be read
-  identity re-resolve --dry-run
-                   Run the resolver again over what the library has
-                   stored, and say for each file whether the result is
-                   unchanged, would change, is pinned by your own
-                   assignment or blocked by your exclusion. It writes
-                   nothing. It uses the current scan policy unless you
-                   choose another policy or override individual values
-  identity review  List the matches marked for review, grouped by cause:
-                   each file, the one it nearly matched, the distance and
-                   what made it up
-  corrections discs [<folder>]
-                   List the CD layouts read from the rip logs, CUE sheets
-                   and checksum reports beside the audio, each with its
-                   MusicBrainz disc ID and how it was found. With a
-                   folder, under its root, show that folder's alone, with
-                   the file at each track
-  corrections musicbrainz on | off
-                   Let `corrections lookup` ask MusicBrainz about this
-                   library's discs, or stop it. It is off until it is
-                   turned on, and even on, nothing is asked by itself:
-                   only the album or folder a lookup names. What is sent
-                   is disc IDs, never a path, a file or anything about you
-  corrections lookup <folder>
-                   Ask MusicBrainz about the discs of a folder, under its
-                   root, or of a release with --album, and keep each
-                   reply. A disc asked about before is not asked again
-                   unless --again says to
-  corrections list Show what MusicBrainz's replies propose each disc is,
-                   by group: the album each disc's files may be on, and
-                   whether saying yes would move files
-  corrections show <proposal>
-                   Show one proposal whole: its files, the discs it rests
-                   on, and each candidate with the tag values a yes would
-                   put on each file
-  corrections preview <proposal>...
-                   Show what saying yes to proposals together would
-                   change: the albums now and after, and the songs it
-                   would join or part. With --undo, show what undoing
-                   answers would give back, and every answer that rests
-                   on them and would go with them. It writes nothing
-  corrections confirm <proposal>...
-                   Say yes to proposals together, each with its likeliest
-                   candidate or the one --candidate names: the album's ID,
-                   kind and first year go on the files, and a bonus disc
-                   joins its album. A yes to an edition, with its
-                   likeliest release or the one --release names, puts the
-                   discs on that release, each file at its disc and track;
-                   it is said with or after the album's yeses. Each
-                   proposal is read as it is when this runs, or, for one,
-                   as --fingerprint says `show` printed it, and the answer
-                   is refused if it changed since. Every answer can be
-                   undone
-  corrections undo <answer>...
-                   Undo answers, each alone or together: the files go back
-                   to what they were, on the albums they were on. An
-                   answer that took its album's title or credit from one
-                   undone rests on it, and is undone with it: those are
-                   listed first
-  corrections decline <proposal>
-                   Say no to a proposal's likeliest candidate, or the one
-                   --candidate or --release names: it is not offered these
-                   files again. It moves nothing, and can be undone
-  corrections stop <proposal>
-                   Ask no more about a proposal's files, by any proposal,
-                   until the answer is undone
-  corrections apart <release> <release>
-                   Keep two albums apart: the files on each are never put
-                   on one release or in one release group with the
-                   other's, by a proposal or by the catalog. Undone like
-                   any answer
-  corrections answers
-                   Show the answers, newest first, a page at a time: 50,
-                   or --limit, and the next page with the --before it
-                   names
-  corrections answer <answer>
-                   Show one answer whole: the album it said yes to and the
-                   others it was chosen among, the discs and replies it
-                   rested on, and the values it put on each file, as they
-                   were when it was given
-  play             Play the scanned tracks in a folder, album by album in
-                   disc and track order, or tracks by their IDs, or a
-                   release with --album. It replaces the queue. The server
-                   plays on when this program ends
-  pause, resume    Pause, and play on. After the server restarts, resume
-                   carries on where the last run stopped
-  stop             Stop playing. Resume plays the track from its beginning.
-                   The server runs on; `server stop` stops it
-  next, previous   Skip forward, or back. Previous starts the track again
-                   when it is more than three seconds in
-  seek <position>  Move the playing track to a position: seconds, or m:ss
-  volume [<level>] Show the player's own volume, or set it from 0 to 100,
-                   or mute or unmute it. It is not the system's volume
-  now              Show what is playing, where, from which copy and output
-  queue            Show the queue, the current entry marked
-  players          List the players, for --on: each one's name, whether it
-                   is this server, another or external, what it plays,
-                   what is wrong with it, what else it is in use by and
-                   whether its volume is fixed
-  devices list     List the players and folders the library is synced to,
-                   each with its ID, what it does and what it asks for
-  devices get <device>
-                   Show one, by its name or ID: what it holds and has room
-                   for, what the next sync would do, and the last one
-  devices formats <device>
-                   List the formats it can be given, and what it would hold
-                   comes to in each
-  devices actions <device>
-                   List what the next sync would do, or with --run what the
-                   last did, flat or with --group-by album, artist or rule
-  devices plays <device>, devices unmanaged <device>
-                   List the plays read from it and what became of sending
-                   each, or the files on it that are not Ritornel's
-  devices add-folder <folder>
-                   Make a folder of the server's machine a device. One that
-                   was a device before and moved is the same one again
-  devices set <device>
-                   Change its settings. --rules takes a JSON list of what
-                   it holds, as `devices get --json` prints it
-  devices resolve <device> <choice>
-                   Choose what is done about conflicts, by their IDs, or
-                   with --all about every one: keep-library, keep-device or
-                   skip. A choice is on the file as it is now
-  devices sync <device>
-                   Sync it, and show the sync until it ends. --begin-again is
-                   needed the first time (or to start a new epoch), and
-                   --accept-cut where not all of it fits. The sync is the
-                   server's: it carries on if this program stops, and
-                   `jobs --cancel` stops it
-  devices eject <device>
-                   Eject it, and say when it is safe to unplug
-  devices forget <device>
-                   Forget it. Its files and the plays read from it stay
-  history          Show recent listening, newest first: each play, what
-                   became of it, and whether it counts
-  history artist <artist>, history album <album>
-                   Show what an artist's page or an album's says of your
-                   history with it: its sentence, its plays by year and,
-                   for an artist, the records played most. Only plays
-                   matched to a song in the library count. Name it by its
-                   ID, or by its name when that names one
-  history artists, history albums
-                   List every artist or album you have heard, with files
-                   or not: how often, and from when to when. Only plays
-                   that count are counted
-  history on-this-day
-                   Show what you listened to on this day in every year
-  history rebuild  Drop the plays and derive them again from every listen
-                   recorded, in one transaction
-  history zones    Show where you were, by date: the zone a play is dated
-                   in when its source gave none, as Last.fm does not
-  history zone add <zone>
-                   Say you were in a zone, by its IANA name such as
-                   Europe/London, from a day and until a day, or always.
-                   The plays are dated again with it
-  history zone clear
-                   Forget every zone
-  show <track>     Show a track by its ID: what it is, how often it was
-                   played, and who loved it
-  lastfm status    Show whether the server has Last.fm, the account it is
-                   signed in to, what was imported and what scrobbled
-  lastfm signin    Sign the server in to Last.fm: open the address it
-                   prints and approve it there. The session is kept on the
-                   server. It needs the server to have an API key and
-                   secret, in SCROBL_API_KEY and SCROBL_API_SECRET where it
-                   was started, or in lastfm.env in its data directory
-  lastfm signout   Forget the session. What was imported stays
-  lastfm sync      Import what is new in your Last.fm history, and your
-                   loved tracks, and show it until it ends. The first sync
-                   reads all of it; each after reads from a fortnight
-                   before the last. It is the server's job: it carries on
-                   if this program stops, and after a restart
-  lastfm report    Show how much of the imported history matched the
-                   library, and the tracks it was not sure of
-  lastfm scrobbling on | off
-                   Send the plays that count to Last.fm from now on, or
-                   stop
-  link invite      On a library's hub that listens on the private network
-                   (`ritornel-server serve --listen private:<port>`), make a
-                   link another server joins with to become its satellite:
-                   it browses this library, plays its music and sends its
-                   listens here. The link works once, for ten minutes, and
-                   holds a secret. Defaults to the `player` role (read-only
-                   library and playback presence); pass --role personal for
-                   an interactive satellite. --route names where the hub is
-                   reached, an address or a name such as a tailnet's, in
-                   place of the routes it finds: its .local name and its
-                   addresses
-  link join --link-file <path>
-                   Make this server, which holds no library, the satellite
-                   of the hub that made the link. The link is read from the
-                   file, or with - from the standard input, so its secret is
-                   in no command line: `link join <link>` works too, and
-                   leaves it in the shell's history and the list of
-                   processes. A satellite joins its own hub again, as after
-                   the hub unlinked it or was restored
-  link unlink [<server>]
-                   On a hub, end the link of the satellite of that name or
-                   ID: its token opens nothing more, and its listens stay.
-                   On a satellite, with no server named, end its own link,
-                   whether or not the hub answers, so that it may join
-                   again. The hub lists it until it is unlinked there too
-  link rotate      On a satellite, replace its link's token with a new one
-                   from its hub, which then ends the old one
-  link status      Show this server's hub, or its satellites, and when it
-                   keeps its machine awake
-  settings         Show the running server's settings, a satellite's own on
-                   a satellite, each with what gave it: the default, the
-                   server's command line, its environment, config.toml in
-                   its data directory, or a call such as `settings awake`
-  settings awake   When this server keeps its machine from sleeping for its
-                   linked servers: while one plays or has made a call
-                   within the minutes given, 30 unless said, which is the
-                   default; always; or never. The display may sleep. The
-                   server keeps it
-  spotify read <archive>
-                   Read Spotify's extended streaming history, the zip file
-                   Spotify sent or the folder it was unpacked to, where it
-                   is, and say what it holds: its streams of music, the
-                   rows that are not music, repeats and platforms. It keeps
-                   when each stream ended, how long it played, the track
-                   and its names, why it began and ended, shuffle, skips,
-                   offline and private sessions, and the kind of device as
-                   one word. It never keeps the IP address, user agent,
-                   account name, country or the device. It needs no server,
-                   and stores and sends nothing
-  spotify import <archive>
-                   Read the history as `spotify read` does, send what it
-                   keeps to the library's hub, and show what importing it
-                   would do, worked out without writing anything: which
-                   streams are the same listens as Last.fm's scrobbles,
-                   how many of the rest count, and the plays by year
-                   before and after. The hub keeps what was sent for a day
-  spotify apply <run>
-                   Import a run that `spotify import` sent: store its
-                   streams that the library does not have, and record the
-                   run, in one change. A run applied again changes nothing
-  spotify undo <run>
-                   Take an applied run out of force. Its streams stay
-                   stored, and those another run in force holds stay in
-                   force. Importing the archive again brings it back
-  spotify runs     List the runs applied to the library, and whether each
-                   is in force
-
-Options:
-  --on <name>           playback, queue, inspect runtime, logs: choose a
-                        player or linked server by name or ID
-  --name <name>         scan, artists pictures: the name the folder is
-                        added under. With none it is the folder's own name
-  --no-wait             scan: start the scan and return at once
-  --cancel              jobs: ask the job to stop. It stops after the files
-                        it is reading, and what it has recorded stays
-  --detail              re-resolve: list every file that is not unchanged
-  --album <release>     corrections lookup: a release instead of a folder
-  --again               corrections lookup: ask about discs that have a reply
-  --root <name>         corrections lookup: the root the folder is in, when
-                        more than one root has it
-  --candidate <release group>
-                        corrections preview, confirm: the candidate, for one
-                        proposal
-
-Policy values, for re-resolve --dry-run. A switch is on or off, and on
-when given alone:
-  --policy <n>          Start from policy 1, 2 or 3
-  --bind-max <d>        A match by tags binds at this distance or less
-  --min-gap <d>         and only this far ahead of the runner-up
-  --review-below <d>    A new recording is marked for review if a candidate
-                        was nearer than this
-  --duration-grace-ms <ms>
-                        A difference in length costs nothing up to this
-  --fold-accents [on|off]
-                        Take accents off names before comparing them
-  --discs-from-folders [on|off]
-                        Sibling folders of one album whose track numbers
-                        collide, which share no title and no year, and
-                        whose names each give a disc, are its discs
-  --disc-from-album-title [on|off]
-                        A trailing \"Disc 2\" or \"CD 2\" in an album title is
-                        the disc number
-  --tags-across-albums [on|off]
-                        A match by tags and length alone may bind a file
-                        to a recording on another album
-  --across-albums-within-ms <ms>
-                        When it may not, it still may if the lengths are
-                        this close; 0 for never
-  --tracks-of-one-release-differ [on|off]
-                        A match by tags never binds a file to the
-                        recording of another track of its own release
-  --marker-list <n>     The version markers: 1, or 2 with every spelling
-                        of \"a cappella\" and part numbers
-  --album <release>     play: a release, by its ID
-  --start <n>           play: the track to start at, from 1
-  --follow              play: show each track as it starts, until the
-                        queue ends
-  --limit <n>           history: how many plays. The default is 20
-  --day <MM-DD>         history on-this-day: the day. The default is today
-  --by <order>          history artists, albums: plays, most first, the
-                        default; first, first heard longest ago first; or
-                        last, last heard most recently first
-  --limit <n>           history artists, albums: how many. The default is
-                        100
-  --run                 devices actions: the last sync's rows
-  --skip-retags         devices sync: leave files whose tags or picture
-                        alone changed for another day
-  --dry-run             history rebuild: say what would change, and change
-                        nothing
-  --from <YYYY-MM-DD>   history zone add: the first day
-  --until <YYYY-MM-DD>  history zone add: the day after the last
-  --full                lastfm sync: read the whole history again
-  --no-wait             lastfm sync: start it and return at once
-  --limit <n>           lastfm report: how many doubtful tracks. The
-                        default is 50
-  --samples             spotify import: show a sample of what tiers B and C
-                        join, for judging them
-  --data-dir <dir>      The data directory of the server to talk to
-  --json                Print the answer as JSON, in the shape the server
-                        sends it in
-  -h, --help            Show this help
-  -V, --version         Show the version
-
-Environment:
-  RITORNEL_DATA_DIR     The data directory, when --data-dir is not given.
-                        With neither it is
-                        ~/Library/Application Support/Ritornel on macOS,
-                        and $XDG_DATA_HOME/ritornel elsewhere, which is
-                        ~/.local/share/ritornel unless you moved it
-
-Exit codes:
-  0    Done
-  1    Failed
-  2    The command line was wrong
-  4    No server is running on the data directory
-";
 
 /// The exit code of a command that failed for a reason with no code of its
 /// own.
@@ -676,11 +115,15 @@ impl From<ritornel_client::Error> for Error {
     }
 }
 
-/// The command line, as clap reads it.
+/// Control a running Ritornel server.
 #[derive(Debug, PartialEq, Eq, Parser)]
 #[command(name = "ritornelctl", version = env!("RITORNEL_VERSION_DISPLAY"), propagate_version = true)]
-#[command(disable_help_subcommand = true)]
+#[command(
+    disable_help_subcommand = true,
+    after_help = "Exit codes: 0 success, 1 failure, 2 invalid arguments, 4 no running server."
+)]
 struct Cli {
+    /// Select a player by name, or a machine for logs and runtime inspection.
     #[arg(long, global = true, value_name = "name")]
     on: Option<String>,
     #[command(subcommand)]
@@ -689,56 +132,92 @@ struct Cli {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Command {
+    /// Show server health and listening activity.
     Status(StatusArgs),
+    /// Inspect a server's runtime.
     #[command(subcommand)]
     Inspect(InspectCommand),
+    /// Show recent server log entries.
     Logs(LogsArgs),
+    /// Back up the server's databases.
     Backup(ServerArgs),
+    /// Manage cached audio encodings.
     #[command(subcommand)]
     Transcode(crate::transcode::TranscodeCommand),
+    /// Export listening history, ratings and loves to a folder.
     Export(ExportArgs),
+    /// Create a library or inspect its contents.
     #[command(subcommand)]
     Library(LibraryCommand),
+    /// Scan a music folder into the library.
     Scan(ScanArgs),
+    /// Manage artist portraits.
     #[command(subcommand)]
     Artists(ArtistsCommand),
+    /// List jobs, inspect a job or cancel it.
     Jobs(JobsArgs),
+    /// Inspect how files match recordings.
     #[command(subcommand)]
     Identity(IdentityCommand),
+    /// Review and correct album matches.
     #[command(subcommand)]
     Corrections(CorrectionsCommand),
+    /// Replace the queue and play tracks, a folder or an album.
     Play(PlayArgs),
+    /// Pause playback.
     Pause(ServerArgs),
+    /// Resume playback.
     Resume(ServerArgs),
+    /// Stop playback.
     Stop(ServerArgs),
+    /// Skip to the next track.
     Next(ServerArgs),
+    /// Restart the current track or skip back.
     Previous(ServerArgs),
+    /// Move to a position in the current track.
     Seek(SeekArgs),
+    /// Show or set player volume.
     Volume(VolumeArgs),
+    /// Show the current track and playback state.
     Now(ServerArgs),
+    /// Show the queue and its current entry.
     Queue(ServerArgs),
+    /// List available players.
     Players(ServerArgs),
+    /// Manage portable players and synced folders.
     #[command(subcommand)]
     Devices(crate::devices::DevicesCommand),
+    /// Show recent listening or explore play history.
     History(HistoryArgs),
+    /// Show a track and its listening history.
     Show(ShowArgs),
+    /// Manage Last.fm history and scrobbling.
     #[command(subcommand)]
     Lastfm(LastfmCommand),
+    /// Manage links between servers.
     #[command(subcommand)]
     Link(LinkCommand),
+    /// Control the local server.
     #[command(subcommand)]
     Server(ServerCommand),
+    /// Show or change server settings.
     Settings(SettingsArgs),
+    /// Read and import Spotify listening history.
     #[command(subcommand)]
     Spotify(SpotifyCommand),
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum SpotifyCommand {
+    /// Summarize an archive without contacting a server.
     Read(SpotifyReadArgs),
+    /// Stage an archive and preview its matches.
     Import(SpotifyImportArgs),
+    /// Apply a staged import.
     Apply(SpotifyRunArgs),
+    /// Undo an import.
     Undo(SpotifyRunArgs),
+    /// List import runs.
     Runs(ServerArgs),
 }
 
@@ -768,12 +247,14 @@ pub(crate) struct SpotifyImportArgs {
 pub(crate) struct SpotifyReadArgs {
     /// The zip file Spotify sent, or the folder it was unpacked to.
     pub(crate) archive: PathBuf,
+    /// Print the result as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum InspectCommand {
+    /// Show process, playback and connection diagnostics.
     Runtime(ServerArgs),
 }
 
@@ -805,15 +286,21 @@ pub(crate) struct LogsArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum ServerCommand {
+    /// Shut down the local server cleanly.
     Stop(ServerArgs),
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum LinkCommand {
+    /// Create a single-use invitation valid for ten minutes.
     Invite(InviteArgs),
+    /// Join the hub that issued the invitation.
     Join(JoinArgs),
+    /// Disconnect a satellite from its hub.
     Unlink(UnlinkArgs),
+    /// Replace this satellite's link token.
     Rotate(ServerArgs),
+    /// Show the hub or its linked satellites.
     Status(ServerArgs),
 }
 
@@ -830,6 +317,7 @@ pub(crate) struct SettingsArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum SettingsCommand {
+    /// Set when linked servers keep this machine awake.
     Awake(AwakeArgs),
 }
 
@@ -868,7 +356,7 @@ pub(crate) struct InviteArgs {
 /// What `link join` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct JoinArgs {
-    /// The link `link invite` made on the hub.
+    /// Invitation from the hub. Prefer --link-file to keep its secret out of shell history.
     #[arg(required_unless_present = "link_file", conflicts_with = "link_file")]
     pub(crate) link: Option<String>,
     /// The file the link is in, or `-` for the standard input.
@@ -918,11 +406,17 @@ pub(crate) struct ShowArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum LastfmCommand {
+    /// Show the account, sync and scrobble status.
     Status(ServerArgs),
+    /// Sign in by approving the printed address in a browser.
     Signin(ServerArgs),
+    /// Forget the Last.fm session and keep imported history.
     Signout(ServerArgs),
+    /// Import listening history and loved tracks.
     Sync(SyncArgs),
+    /// Show how imported tracks matched the library.
     Report(ReportArgs),
+    /// Turn scrobble delivery on or off.
     Scrobbling(ScrobblingArgs),
 }
 
@@ -1011,20 +505,30 @@ pub(crate) struct HistoryArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum HistoryCommand {
+    /// Show listening history for one artist.
     Artist(OfArgs),
+    /// Show listening history for one album.
     Album(OfArgs),
+    /// List artists you have heard.
     Artists(HeardArgs),
+    /// List albums you have heard.
     Albums(HeardArgs),
+    /// Show plays on this date across the years.
     OnThisDay(DayArgs),
+    /// Rebuild plays from recorded listens.
     Rebuild(RebuildArgs),
+    /// List the time zones used to date plays.
     Zones(ServerArgs),
+    /// Change the time zones used to date plays.
     #[command(subcommand)]
     Zone(ZoneCommand),
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum ZoneCommand {
+    /// Set the time zone for a date range.
     Add(ZoneArgs),
+    /// Forget all time zone assignments.
     Clear(ServerArgs),
 }
 
@@ -1087,24 +591,39 @@ pub(crate) struct RebuildArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum LibraryCommand {
+    /// Create a library on this server.
     Create(ServerArgs),
+    /// Show library contents and scan statistics.
     Stats(ServerArgs),
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum CorrectionsCommand {
+    /// List disc layouts found beside the music files.
     Discs(DiscsArgs),
+    /// Allow or disable disc lookups on MusicBrainz.
     Musicbrainz(SwitchArgs),
+    /// Look up the discs of a folder or release.
     Lookup(LookupArgs),
+    /// List proposed disc matches.
     List(ServerArgs),
+    /// Show a proposal and its candidates.
     Show(ProposalArgs),
+    /// Preview the effect of accepting or undoing answers.
     Preview(PreviewArgs),
+    /// Accept the selected proposals.
     Confirm(ConfirmArgs),
+    /// Undo answers and the answers that depend on them.
     Undo(UndoArgs),
+    /// Reject a candidate for these files.
     Decline(DeclineArgs),
+    /// Suppress further proposals for these files.
     Stop(ProposalArgs),
+    /// Keep two releases apart.
     Apart(ApartArgs),
+    /// List previous answers, newest first.
     Answers(AnswersArgs),
+    /// Show the evidence and changes for one answer.
     Answer(AnswerArgs),
 }
 
@@ -1253,7 +772,9 @@ pub(crate) struct DiscsArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum IdentityCommand {
+    /// Preview how the resolver would match stored files.
     ReResolve(Box<ReResolveArgs>),
+    /// List uncertain matches and why they need review.
     Review(ServerArgs),
 }
 
@@ -1315,6 +836,7 @@ pub(crate) struct ScanArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum ArtistsCommand {
+    /// Import artist portraits from a folder.
     Pictures(PicturesArgs),
 }
 
@@ -1346,11 +868,10 @@ pub(crate) struct JobsArgs {
 /// what it answers.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ServerArgs {
-    /// A token that looks like an option is never the value: `--data-dir
-    /// --json` is a missing directory, not a directory named `--json`.
-    /// One whose name does begin with a hyphen is written `./-name`.
+    /// Server data directory (defaults to RITORNEL_DATA_DIR or the platform default).
     #[arg(long)]
     pub(crate) data_dir: Option<PathBuf>,
+    /// Print the result as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -1417,9 +938,8 @@ fn try_run(
 ) -> Result<(), Error> {
     let cli = match parse(args) {
         Ok(cli) => cli,
-        // Help wins wherever it is, and it is the same help.
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
-            return out.write_all(USAGE.as_bytes()).map_err(Error::Output);
+            return write!(out, "{error}").map_err(Error::Output);
         }
         Err(error) if error.kind() == ErrorKind::DisplayVersion => {
             return writeln!(
@@ -2071,13 +1591,25 @@ mod tests {
     fn help_and_version_print_and_succeed() {
         let (code, out, err) = program(&["--help"]);
         assert_eq!((code, err.as_str()), (0, ""));
-        assert!(out.contains("ritornelctl status"), "{out}");
-        assert!(out.contains("ritornelctl library create"), "{out}");
-        assert!(out.contains("4    No server is running"), "{out}");
-        // Help wins wherever it is.
-        assert_eq!(program(&["status", "--json", "-h"]).1, out);
-        assert_eq!(program(&["library", "--help"]).1, out);
-        assert_eq!(program(&["library", "create", "-h"]).1, out);
+        assert!(out.contains("Usage: ritornelctl"), "{out}");
+        assert!(out.contains("Exit codes:"), "{out}");
+        for (args, usage, option) in [
+            (
+                &["status", "--json", "-h"][..],
+                "ritornelctl status",
+                "--dismiss",
+            ),
+            (&["library", "--help"], "ritornelctl library", "create"),
+            (
+                &["library", "create", "-h"],
+                "ritornelctl library create",
+                "--data-dir",
+            ),
+        ] {
+            let (code, out, err) = program(args);
+            assert_eq!((code, err.as_str()), (0, ""));
+            assert!(out.contains(usage) && out.contains(option), "{out}");
+        }
 
         for line in [&["--version"][..], &["-V"], &["status", "-V"]] {
             let (code, out, _) = program(line);

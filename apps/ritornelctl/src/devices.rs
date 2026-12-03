@@ -7,7 +7,6 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use ritornel_client::Client;
@@ -37,25 +36,34 @@ use crate::cli::{Error, ServerArgs};
 use crate::server::{self, facts, safe_text};
 use crate::status::size;
 
-/// How long this program waits between two looks at a sync.
-const LOOK_EVERY: Duration = Duration::from_millis(500);
-
 /// How many rows a page is where nothing says.
 const PAGE: u64 = 50;
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum DevicesCommand {
+    /// List portable players and synced folders.
     List(ServerArgs),
+    /// Show device space, sync plan and last run.
     Get(DeviceArgs),
+    /// List supported formats and estimated sizes.
     Formats(DeviceArgs),
+    /// List planned or completed sync actions.
     Actions(ActionsArgs),
+    /// Show plays read from the device.
     Plays(PageArgs),
+    /// List files outside the sync.
     Unmanaged(PageArgs),
+    /// Use a folder on the server as a device.
     AddFolder(AddFolderArgs),
+    /// Change device settings or sync rules.
     Set(Box<SetArgs>),
+    /// Choose how to resolve sync conflicts.
     Resolve(ResolveArgs),
+    /// Sync a device and follow its progress.
     Sync(SyncArgs),
+    /// Eject a device for safe removal.
     Eject(DeviceArgs),
+    /// Forget the device and keep its files and recorded plays.
     Forget(DeviceArgs),
 }
 
@@ -201,12 +209,16 @@ pub(crate) struct SyncArgs {
     /// The plan that was read, where another is not to be carried out.
     #[arg(long)]
     pub(crate) plan: Option<u64>,
+    /// Start a new sync epoch, including the first sync.
     #[arg(long)]
     pub(crate) begin_again: bool,
+    /// Accept a plan that leaves out tracks to fit the device.
     #[arg(long)]
     pub(crate) accept_cut: bool,
+    /// Leave tag-only and artwork-only changes for a later sync.
     #[arg(long)]
     pub(crate) skip_retags: bool,
+    /// Return as soon as the sync starts.
     #[arg(long)]
     pub(crate) no_wait: bool,
     #[command(flatten)]
@@ -792,15 +804,11 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
         args.no_wait.then_some(server::ANSWER_WAIT),
         async |client| {
             let device_id = find(client, &args.device).await?;
-            let get = async || {
-                client
-                    .call::<DevicesGet>(&SyncDeviceParams { device_id })
-                    .await
-            };
             let plan_revision = match args.plan {
                 Some(plan) => plan,
                 None => {
-                    get()
+                    client
+                        .call::<DevicesGet>(&SyncDeviceParams { device_id })
                         .await?
                         .plan
                         .ok_or_else(|| not_found("what a sync would do is not known yet"))?
@@ -821,56 +829,61 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                 return Ok((started, None));
             }
             let mut last = String::new();
-            loop {
-                let detail = get().await?;
+            let job = crate::jobs::wait(client, started.job.job_id, async |client, _| {
+                if quiet {
+                    return Ok(());
+                }
+                let detail = client
+                    .call::<DevicesGet>(&SyncDeviceParams { device_id })
+                    .await?;
                 let of_run = detail
                     .run
                     .as_ref()
                     .is_some_and(|run| run.run_id == started.run_id);
                 let line = progress(&detail);
-                if of_run && !quiet && line != last {
+                if of_run && line != last {
                     // Nothing useful can be done if the terminal is gone.
                     let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
                     last = line;
                 }
-                let job = client.job(started.job.job_id).await?.job;
-                if job.state.ended() {
-                    let detail = get().await?;
-                    // Tie the partial-failure exit code strictly to `started.run_id`,
-                    // even if another sync began before our final `devices.get`.
-                    let outcome = match detail.run.as_ref().filter(|r| r.run_id == started.run_id) {
-                        Some(run) => run.outcome,
-                        None if job.state == JobState::Succeeded => {
-                            let failed = client
-                                .call::<DevicesActions>(&SyncDeviceActionsParams {
-                                    device_id,
-                                    plan_revision: None,
-                                    run_id: Some(started.run_id),
-                                    kind: None,
-                                    state: Some(SyncDeviceActionState::Failed),
-                                    exclude_done: false,
-                                    rule_id: None,
-                                    group_by: None,
-                                    parent_id: None,
-                                    offset: 0,
-                                    limit: 1,
-                                })
-                                .await
-                                .ok()
-                                .map(|page| page.total)
-                                .unwrap_or(0);
-                            Some(if failed > 0 {
-                                SyncDeviceOutcome::FailedInPart
-                            } else {
-                                SyncDeviceOutcome::Complete
-                            })
-                        }
-                        None => None,
-                    };
-                    return Ok((started, Some((detail, job, outcome))));
+                Ok(())
+            })
+            .await?;
+            let detail = client
+                .call::<DevicesGet>(&SyncDeviceParams { device_id })
+                .await?;
+            // Tie the partial-failure exit code strictly to `started.run_id`,
+            // even if another sync began before our final `devices.get`.
+            let outcome = match detail.run.as_ref().filter(|r| r.run_id == started.run_id) {
+                Some(run) => run.outcome,
+                None if job.state == JobState::Succeeded => {
+                    let failed = client
+                        .call::<DevicesActions>(&SyncDeviceActionsParams {
+                            device_id,
+                            plan_revision: None,
+                            run_id: Some(started.run_id),
+                            kind: None,
+                            state: Some(SyncDeviceActionState::Failed),
+                            exclude_done: false,
+                            rule_id: None,
+                            group_by: None,
+                            parent_id: None,
+                            offset: 0,
+                            limit: 1,
+                        })
+                        .await
+                        .ok()
+                        .map(|page| page.total)
+                        .unwrap_or(0);
+                    Some(if failed > 0 {
+                        SyncDeviceOutcome::FailedInPart
+                    } else {
+                        SyncDeviceOutcome::Complete
+                    })
                 }
-                tokio::time::sleep(LOOK_EVERY).await;
-            }
+                None => None,
+            };
+            Ok((started, Some((detail, job, outcome))))
         },
     )?;
     let Some((detail, job, outcome)) = done else {

@@ -382,7 +382,7 @@ fn a_wrong_command_line_exits_with_2_and_help_with_0() {
     let help = run(ritornelctl(&["--help"]));
     assert_eq!((help.code, help.stderr.as_str()), (Some(0), ""));
     assert!(
-        help.stdout.contains("ritornelctl status"),
+        help.stdout.contains("Usage: ritornelctl") && help.stdout.contains("status"),
         "{}",
         help.stdout
     );
