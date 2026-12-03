@@ -36,6 +36,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       docs_only: ${{ steps.docs_only.outputs.docs_only }}
+      two_vendor: ${{ steps.pr_summary.outputs.two_vendor }}
+      review_tier_label: ${{ steps.pr_summary.outputs.review_tier_label }}
     steps:
       # Full history and all branch refs, so the cumulative docs-only, contract,
       # and commit-trailer checks find where a PR (stacked or standalone) leaves
@@ -152,8 +154,36 @@ jobs:
         env:
           RITORNEL_TRAILERS_BASE: ${{ steps.docs_only.outputs.base_sha }}
         run: mise run commit-trailers
+      - run: mise run budgets
+      - run: mise run clippy-config
+      - run: mise run schema-check
+      - run: python scripts/pr-summary-tests.py
+      - id: pr_summary
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ steps.docs_only.outputs.base_sha }}
+        run: python scripts/pr-summary.py --base "$BASE_SHA"
       - run: python scripts/check-docs.py
       - run: mise run licenses
+
+  review-tier:
+    name: Review tier label
+    needs: checks
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.checks.outputs.two_vendor == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LABEL: ${{ needs.checks.outputs.review_tier_label }}
+        run: gh pr edit "$PR_NUMBER" --add-label "$LABEL"
 
   linux:
     name: Linux

@@ -5,7 +5,7 @@
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
-# Runs the checks in scripts/ (`deps`, `sleeps`, `build-version`, `contract-version`, `commit-trailers`, `docs`),
+# Runs the checks in scripts/ (`deps`, `sleeps`, `build-version`, `contract-version`, `commit-trailers`, `budgets`, `clippy-config`, `schema-check`, `docs`),
 # the same code on macOS, Linux and Windows.
 python = "3.15.1"
 # For making the audio fixtures again, and the tones `scripts/desktop.sh
@@ -38,6 +38,9 @@ run = [
     { task = "build-version" },
     { task = "contract-version" },
     { task = "commit-trailers" },
+    { task = "budgets" },
+    { task = "clippy-config" },
+    { task = "schema-check" },
     { task = "docs" },
     { task = "licenses" },
     { task = "lint" },
@@ -68,6 +71,18 @@ run = ["python scripts/check-contract-tests.py", "python scripts/check-contract.
 [tasks.commit-trailers]
 description = "Check that commits since the trunk branch do not carry AI/agent Co-Authored-By trailers"
 run = ["python scripts/check-commit-trailers-tests.py", "python scripts/check-commit-trailers.py"]
+
+[tasks.budgets]
+description = "Check crate registration, non-test LOC, lint exemptions, table/RPC/dep caps against budgets.toml"
+run = ["python scripts/check-budgets-tests.py", "python scripts/check-budgets.py"]
+
+[tasks.clippy-config]
+description = "Check per-crate clippy.toml files against clippy.template.toml and layer bans"
+run = ["python scripts/check-clippy-config-tests.py", "python scripts/check-clippy-config.py"]
+
+[tasks.schema-check]
+description = "Check schema/tables.toml invariants and SQL JSON extraction ban"
+run = ["python scripts/check-schema-tests.py", "python scripts/check-schema.py"]
 
 [tasks.docs]
 description = "Check docs/internals citations, doc rules and rustdoc intra-doc links"
@@ -133,7 +148,9 @@ run_windows = "pwsh -NoProfile -File scripts/desktop.ps1 release"
 [tasks."desktop:run"]
 description = "Run the desktop app against an invented library, never a real one"
 run = "scripts/desktop.sh run"
+run_windows = "pwsh -NoProfile -File scripts/desktop.ps1 run"
 
 [tasks."desktop:app"]
 description = "Build Ritornel.app, with its own server, or on Linux a folder of the two"
 run = "scripts/desktop.sh app"
+run_windows = "pwsh -NoProfile -File scripts/desktop.ps1 app"

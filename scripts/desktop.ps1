@@ -107,7 +107,15 @@ switch ($Command) {
         Assert-Exit
         cargo clippy --locked --manifest-path "$app\Cargo.toml" --all-targets '--' -D warnings
         Assert-Exit
-        cargo test --locked --manifest-path "$app\Cargo.toml"
+        $prevRustdocFlags = $env:RUSTDOCFLAGS
+        try {
+            $env:RUSTDOCFLAGS = '-D rustdoc::broken_intra_doc_links'
+            cargo doc --locked --manifest-path "$app\Cargo.toml" --no-deps --document-private-items
+            Assert-Exit
+        } finally {
+            $env:RUSTDOCFLAGS = $prevRustdocFlags
+        }
+        cargo nextest run --locked --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml"
         Assert-Exit
         $tree = cargo tree --locked --manifest-path "$app\Cargo.toml" --target x86_64-unknown-linux-gnu --edges normal --invert gpui-pre-linux --depth 0
         Assert-Exit

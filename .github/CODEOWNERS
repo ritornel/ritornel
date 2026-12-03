@@ -1,0 +1,6 @@
+# Guardrail, budget, and contract-floor files require maintainer approval.
+/budgets.toml @kelchm
+/contract/version.toml @kelchm
+/clippy.template.toml @kelchm
+/.github/CODEOWNERS @kelchm
+/.github/review-tiers.toml @kelchm

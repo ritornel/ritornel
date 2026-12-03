@@ -105,6 +105,7 @@ missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 
 [lints.clippy]
+await_holding_lock = "deny"
 dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
@@ -113,6 +114,9 @@ unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 indexing_slicing = "warn"
+
+[profile.dev.package.image]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

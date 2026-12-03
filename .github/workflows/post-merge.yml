@@ -2,7 +2,7 @@ name: Post-merge
 
 on:
   push:
-    branches: [main]
+    branches: [main, v0.2]
 
 permissions:
   contents: read

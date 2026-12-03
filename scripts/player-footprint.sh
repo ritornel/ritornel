@@ -24,6 +24,13 @@ fi
 
 kib() { echo "$(($1 / 1024)) KiB"; }
 
+budget_mib() {
+  local key=$1 file
+  file="$(cd "$(dirname "$0")/.." && pwd)/budgets.toml"
+  [[ -f "$file" ]] || return 0
+  awk -F= -v k="$key" '$1 ~ "^[[:space:]]*" k "[[:space:]]*$" { gsub(/[^0-9]/, "", $2); print $2; exit }' "$file"
+}
+
 work=$(mktemp -d)
 cleanup() {
   if [[ -n "${pid:-}" ]]; then
@@ -34,13 +41,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
+budget_failed=0
 echo "== Size"
 for program in ritornel-server ritornelctl; do
   size="$(kib "$(stat -c %s "$bin/$program")") as built"
   # A board may have no strip: the size as built is still said.
   if command -v strip >/dev/null; then
     strip -o "$work/$program" "$bin/$program"
-    size="$size, $(kib "$(stat -c %s "$work/$program")") stripped"
+    stripped_bytes=$(stat -c %s "$work/$program")
+    size="$size, $(kib "$stripped_bytes") stripped"
+    case $program in
+      ritornel-server) cap_mib=$(budget_mib max_player_server_mib) ;;
+      ritornelctl) cap_mib=$(budget_mib max_ritornelctl_mib) ;;
+      *) cap_mib="" ;;
+    esac
+    if [[ -n "$cap_mib" ]] && (( stripped_bytes > cap_mib * 1024 * 1024 )); then
+      echo "error: stripped $program ($(kib "$stripped_bytes")) exceeds budgets.toml cap (${cap_mib} MiB)" >&2
+      budget_failed=1
+    fi
   fi
   echo "$program: $size"
 done
@@ -64,3 +82,4 @@ grep -q . "$work/ready" || { echo "the server was not ready in 10 seconds" >&2; 
 sleep "$idle_seconds"
 grep -E '^(VmRSS|VmHWM|RssAnon|RssFile|Threads):' "/proc/$pid/status"
 grep -E '^Pss:' "/proc/$pid/smaps_rollup"
+(( budget_failed == 0 )) || exit 1
