@@ -18,6 +18,15 @@ public struct RitornelID<Kind: RitornelIDKind>: RawRepresentable, Codable, Hasha
     }
 }
 
+// Redacted wire secret string (bearer token, socket ticket, media token, invite URL, or approval URL).
+public struct SecretString: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let rawValue: String
+    public var description: String { "[redacted]" }
+    public var debugDescription: String { "[redacted]" }
+    public var customMirror: Mirror { Mirror(self, children: EmptyCollection()) }
+    public init(rawValue: String) { self.rawValue = rawValue }
+}
+
 // The v12 UUID spelling on the wire is lowercase.
 public struct Id: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
     public var description: String { rawValue }
@@ -119,8 +128,17 @@ public struct MethodInfo: Sendable {
     public let kind: MethodKind
     public let needs: Set<String>
     public let linkOnly: Bool
+    public let linkAccess: LinkAccess
+    public let playerRouted: Bool
+    public let requiresHub: Bool
+    public let requiresCapability: Capability?
     public let onSatellite: OnSatellite
     public let since: Int
+}
+
+public struct CapabilityInfo: Sendable {
+    public let since: Int
+    public let forwarded: Bool
 }
 
 public struct TopicInfo: Sendable {
@@ -142,13 +160,16 @@ public struct ContractPeer: Sendable {
     }
 
     fileprivate func supports(_ since: Int) -> Bool {
-        version >= max(MIN_CONTRACT_VERSION, since) && CONTRACT_VERSION >= minVersion
+        let maxVersion = Int(UInt32.max)
+        return minVersion >= 1 && minVersion <= version && version <= maxVersion
+            && version >= max(MIN_CONTRACT_VERSION, since) && CONTRACT_VERSION >= minVersion
     }
 }
 
 public enum ContractEndpoint: Sendable {
     case hub(ContractPeer)
     case satellite(ContractPeer, hub: ContractPeer?)
+    case unassigned(ContractPeer)
 }
 
 public func can(method: MethodName, on endpoint: ContractEndpoint, link: Bool = false) -> Bool {
@@ -156,24 +177,38 @@ public func can(method: MethodName, on endpoint: ContractEndpoint, link: Bool = 
     func supports(_ peer: ContractPeer) -> Bool {
         peer.supports(row.since) && row.needs.isSubset(of: peer.permissions)
     }
+    func hasCapability(_ peer: ContractPeer, required: Capability?) -> Bool {
+        required.map { peer.capabilities.contains($0.rawValue) } ?? true
+    }
     switch endpoint {
-    case let .hub(peer): return supports(peer)
+    case let .hub(peer):
+        if link && row.linkAccess != .satelliteToHub && row.linkAccess != .bidirectional { return false }
+        let required = (link && row.playerRouted) ? Capability.players : row.requiresCapability
+        return supports(peer) && hasCapability(peer, required: required)
+    case let .unassigned(peer):
+        if link || row.requiresHub { return false }
+        return supports(peer) && hasCapability(peer, required: row.requiresCapability)
     case let .satellite(peer, hub):
+        if link && row.linkAccess != .hubToSatellite && row.linkAccess != .bidirectional { return false }
+        if row.requiresHub { return false }
         guard supports(peer) else { return false }
         switch row.onSatellite {
-        case .local: return true
-        case .forward: return hub.map(supports) == true
+        case .local: return hasCapability(peer, required: row.requiresCapability)
+        case .forward: return hub.map { supports($0) && hasCapability($0, required: row.requiresCapability) } == true
         case .refused: return false
         }
     }
 }
 
-public func canFeature(_ feature: Capability, since: Int, on endpoint: ContractEndpoint, forwarded: Bool = false) -> Bool {
-    func supports(_ peer: ContractPeer) -> Bool {
-        peer.supports(since) && peer.capabilities.contains(feature.rawValue)
+public func canFeature(_ feature: Capability, on endpoint: ContractEndpoint) -> Bool {
+    guard let info = CAPABILITY_INFO[feature] else { return false }
+    func supportsFeature(_ peer: ContractPeer) -> Bool {
+        peer.supports(info.since) && peer.capabilities.contains(feature.rawValue)
     }
     switch endpoint {
-    case let .hub(peer): return supports(peer)
-    case let .satellite(peer, hub): return supports(peer) && (!forwarded || hub.map(supports) == true)
+    case let .hub(peer), let .unassigned(peer): return supportsFeature(peer)
+    case let .satellite(peer, hub):
+        guard peer.supports(info.since) else { return false }
+        return info.forwarded ? hub.map(supportsFeature) == true : peer.capabilities.contains(feature.rawValue)
     }
 }

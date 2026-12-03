@@ -5,7 +5,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{ClickEvent, Context, Div, InteractiveElement, ParentElement, Styled, div, px};
 use ritornel_contract::{
-    SyncDeviceAttentionCode, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceLogClock,
+    Patch, SyncDeviceAttentionCode, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceLogClock,
     SyncDeviceLogging, SyncDeviceNotSent, SyncDevicePlay, SyncDeviceSettings,
 };
 
@@ -163,7 +163,10 @@ impl DevicesPage {
                                                 id,
                                                 cx,
                                                 |settings| settings.remind_after_days = days,
-                                                |params| params.remind_after_days = Some(days),
+                                                |params| {
+                                                    params.remind_after_days =
+                                                        Patch::from_option(days)
+                                                },
                                             );
                                         });
                                     })

@@ -100,5 +100,10 @@ pub(crate) fn desk(revision: u64, reachable: bool) -> ServerInfo {
 pub(crate) fn seen(revision: u64, reachable: bool) -> Event {
     Event::Servers(ServersEvent {
         server: desk(revision, reachable),
+        capabilities: Vec::new(),
+        hub_permissions: None,
+        hub_contract_version: None,
+        hub_min_contract_version: None,
+        hub_capabilities: None,
     })
 }

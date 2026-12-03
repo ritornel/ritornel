@@ -1,6 +1,9 @@
-//! UUIDv7 IDs: what a server, a session and every stored entity is named by.
+//! UUIDv7 IDs and typed prefixed entity IDs.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -117,40 +120,215 @@ impl<'de> Deserialize<'de> for Id {
     }
 }
 
-/// In TypeScript an ID is a `string`, as it is on the wire, wherever a field
-/// holds one.
-#[cfg(test)]
-impl ts_rs::TS for Id {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
+/// A wire entity kind with a lowercase ASCII prefix token (`[a-z]+`).
+pub trait IdKind: 'static {
+    /// The prefix written before `_` on the wire (for example `"track"` or `"play"`).
+    const PREFIX: &'static str;
+}
 
-    fn name(_: &ts_rs::Config) -> String {
-        "string".to_owned()
+/// Whether `prefix` is a valid non-empty lowercase ASCII `[a-z]+` token.
+const fn is_valid_prefix(prefix: &str) -> bool {
+    let mut rest = prefix.as_bytes();
+    if rest.is_empty() {
+        return false;
+    }
+    while let Some((&byte, tail)) = rest.split_first() {
+        if !byte.is_ascii_lowercase() {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+/// Compile-time assertion enforcing `[a-z]+` on every `IdKind::PREFIX`.
+const fn assert_valid_prefix(prefix: &str) {
+    assert!(
+        is_valid_prefix(prefix),
+        "IdKind::PREFIX must be a non-empty lowercase ASCII [a-z]+ token"
+    );
+}
+
+/// A typed, self-describing 16-byte entity ID serialized as `<prefix>_<32 lowercase hex>`.
+///
+/// Parsing always splits on `_` (`split_once('_')`) so prefixes that share a leading
+/// substring (`play`/`player`, `release`/`releasegroup`, `source`/`sourceitem`) never alias.
+pub struct EntityId<K: IdKind>([u8; 16], PhantomData<fn() -> K>);
+
+impl<K: IdKind> EntityId<K> {
+    /// Builds a time-ordered UUIDv7 entity ID from `unix_ms` and 10 random bytes.
+    pub fn new_v7(unix_ms: i64, random: [u8; 10]) -> Self {
+        const { assert_valid_prefix(K::PREFIX) };
+        Self(*Id::new_v7(unix_ms, random).as_bytes(), PhantomData)
     }
 
-    fn inline(config: &ts_rs::Config) -> String {
-        Self::name(config)
+    /// Wraps raw 16-byte storage form (for example a SQLite `BLOB(16)`).
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        const { assert_valid_prefix(K::PREFIX) };
+        Self(bytes, PhantomData)
+    }
+
+    /// Returns the raw 16 bytes for storage.
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
     }
 }
 
-/// In JSON Schema an ID is one definition, a string, that every field
-/// holding one refers to.
+impl<K: IdKind> Clone for EntityId<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: IdKind> Copy for EntityId<K> {}
+
+impl<K: IdKind> PartialEq for EntityId<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<K: IdKind> Eq for EntityId<K> {}
+
+impl<K: IdKind> Hash for EntityId<K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<K: IdKind> PartialOrd for EntityId<K> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: IdKind> Ord for EntityId<K> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl<K: IdKind> fmt::Display for EntityId<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const { assert_valid_prefix(K::PREFIX) };
+        write!(f, "{}_{}", K::PREFIX, crate::hex::encode(&self.0))
+    }
+}
+
+impl<K: IdKind> fmt::Debug for EntityId<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EntityId({self})")
+    }
+}
+
+impl<K: IdKind> FromStr for EntityId<K> {
+    type Err = NotAnId;
+
+    fn from_str(text: &str) -> Result<Self, NotAnId> {
+        const { assert_valid_prefix(K::PREFIX) };
+        let (prefix, hex_part) = text.split_once('_').ok_or(NotAnId)?;
+        if prefix != K::PREFIX
+            || hex_part.len() != 32
+            || !hex_part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(NotAnId);
+        }
+        crate::hex::decode_array::<16>(hex_part)
+            .map(Self::from_bytes)
+            .ok_or(NotAnId)
+    }
+}
+
+impl<K: IdKind> Serialize for EntityId<K> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de, K: IdKind> Deserialize<'de> for EntityId<K> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
-impl schemars::JsonSchema for Id {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "Id".into()
+mod schema {
+    use super::{EntityId, Id, IdKind};
+
+    /// In TypeScript an ID is a `string`, as it is on the wire, wherever a
+    /// field holds one.
+    impl ts_rs::TS for Id {
+        type WithoutGenerics = Self;
+        type OptionInnerType = Self;
+
+        fn name(_: &ts_rs::Config) -> String {
+            "string".to_owned()
+        }
+
+        fn inline(config: &ts_rs::Config) -> String {
+            Self::name(config)
+        }
     }
 
-    fn schema_id() -> std::borrow::Cow<'static, str> {
-        concat!(module_path!(), "::Id").into()
+    /// In JSON Schema an ID is one definition, a string, that every field
+    /// holding one refers to.
+    impl schemars::JsonSchema for Id {
+        fn schema_name() -> std::borrow::Cow<'static, str> {
+            "Id".into()
+        }
+
+        fn schema_id() -> std::borrow::Cow<'static, str> {
+            concat!(module_path!(), "::Id").into()
+        }
+
+        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({
+                "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. \
+                                A client treats it as opaque and only compares it.",
+                "type": "string",
+            })
+        }
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "description": "An ID: a UUIDv7 as a string, the usual hyphenated form in lower case. \
-                            A client treats it as opaque and only compares it.",
-            "type": "string",
-        })
+    impl<K: IdKind> ts_rs::TS for EntityId<K> {
+        type WithoutGenerics = Self;
+        type OptionInnerType = Self;
+
+        fn name(_: &ts_rs::Config) -> String {
+            format!("`{}_${{string}}`", K::PREFIX)
+        }
+
+        fn inline(config: &ts_rs::Config) -> String {
+            Self::name(config)
+        }
+    }
+
+    impl<K: IdKind> schemars::JsonSchema for EntityId<K> {
+        fn inline_schema() -> bool {
+            true
+        }
+
+        fn schema_name() -> std::borrow::Cow<'static, str> {
+            format!("EntityId_{}", K::PREFIX).into()
+        }
+
+        fn schema_id() -> std::borrow::Cow<'static, str> {
+            format!("{}::EntityId<{}>", module_path!(), K::PREFIX).into()
+        }
+
+        fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            const { super::assert_valid_prefix(K::PREFIX) };
+            let pattern = format!("^{}_[0-9a-f]{{32}}$", K::PREFIX);
+            schemars::json_schema!({
+                "type": "string",
+                "pattern": pattern,
+                "x-ritornel-id-prefix": K::PREFIX,
+            })
+        }
     }
 }
 
@@ -225,5 +403,117 @@ mod tests {
         assert_eq!(serde_json::from_str::<Id>(text).unwrap(), id);
         assert!(serde_json::from_str::<Id>("\"not an id\"").is_err());
         assert!(serde_json::from_str::<Id>("17").is_err());
+    }
+
+    enum PlayKind {}
+    impl IdKind for PlayKind {
+        const PREFIX: &'static str = "play";
+    }
+
+    enum PlayerKind {}
+    impl IdKind for PlayerKind {
+        const PREFIX: &'static str = "player";
+    }
+
+    enum ReleaseKind {}
+    impl IdKind for ReleaseKind {
+        const PREFIX: &'static str = "release";
+    }
+
+    enum ReleaseGroupKind {}
+    impl IdKind for ReleaseGroupKind {
+        const PREFIX: &'static str = "releasegroup";
+    }
+
+    enum SourceKindId {}
+    impl IdKind for SourceKindId {
+        const PREFIX: &'static str = "source";
+    }
+
+    enum SourceItemKind {}
+    impl IdKind for SourceItemKind {
+        const PREFIX: &'static str = "sourceitem";
+    }
+
+    #[test]
+    fn entity_id_splits_strictly_on_underscore_and_round_trips() {
+        let play = EntityId::<PlayKind>::new_v7(0x0123_4567_89ab, RANDOM);
+        let text = play.to_string();
+        assert_eq!(text, "play_0123456789ab70018203040506070809");
+        assert_eq!(text.parse::<EntityId<PlayKind>>(), Ok(play));
+        assert_eq!(format!("{play:?}"), format!("EntityId({text})"));
+        assert_eq!(serde_json::to_string(&play).unwrap(), format!("\"{text}\""));
+        assert_eq!(
+            serde_json::from_str::<EntityId<PlayKind>>(&format!("\"{text}\"")).unwrap(),
+            play
+        );
+
+        let hex = "0123456789abcdef0123456789abcdef";
+        // Shared prefix pairs never alias.
+        assert!(
+            format!("player_{hex}")
+                .parse::<EntityId<PlayKind>>()
+                .is_err()
+        );
+        assert!(
+            format!("play_{hex}")
+                .parse::<EntityId<PlayerKind>>()
+                .is_err()
+        );
+        assert!(
+            format!("releasegroup_{hex}")
+                .parse::<EntityId<ReleaseKind>>()
+                .is_err()
+        );
+        assert!(
+            format!("release_{hex}")
+                .parse::<EntityId<ReleaseGroupKind>>()
+                .is_err()
+        );
+        assert!(
+            format!("sourceitem_{hex}")
+                .parse::<EntityId<SourceKindId>>()
+                .is_err()
+        );
+        assert!(
+            format!("source_{hex}")
+                .parse::<EntityId<SourceItemKind>>()
+                .is_err()
+        );
+
+        for bad in [
+            String::new(),
+            hex.to_owned(),
+            format!("play_{}", hex.to_ascii_uppercase()),
+            format!("play__{hex}"),
+            format!("play_{hex}0"),
+            format!("play_{}", &hex[..31]),
+            format!("play_{}g", &hex[..31]),
+            "play_01234567-89ab-cdef-0123-456789abcdef".to_owned(),
+            format!("PLAY_{hex}"),
+        ] {
+            assert_eq!(bad.parse::<EntityId<PlayKind>>(), Err(NotAnId), "{bad:?}");
+        }
+
+        assert_eq!(
+            <EntityId<PlayKind> as ts_rs::TS>::name(&ts_rs::Config::new()),
+            "`play_${string}`"
+        );
+        let mut generator = schemars::SchemaGenerator::default();
+        let schema = <EntityId<PlayKind> as schemars::JsonSchema>::json_schema(&mut generator);
+        assert_eq!(schema.get("type").and_then(|v| v.as_str()), Some("string"));
+        assert_eq!(
+            schema.get("x-ritornel-id-prefix").and_then(|v| v.as_str()),
+            Some("play")
+        );
+        assert_eq!(
+            schema.get("pattern").and_then(|v| v.as_str()),
+            Some("^play_[0-9a-f]{32}$")
+        );
+        assert!(is_valid_prefix("track"));
+        assert!(is_valid_prefix("releasegroup"));
+        for invalid in ["", "Play", "release_group", "track1", "track-id"] {
+            assert!(!is_valid_prefix(invalid), "{invalid}");
+        }
     }
 }

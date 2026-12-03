@@ -430,7 +430,8 @@ fn a_network_speaker_is_listed_and_on_names_it() {
 fn on_routes_playback_and_queue_commands_to_one_named_player() {
     use ritornel_client::contract::local::{SERVER_JSON, ServerJson};
     use ritornel_client::contract::{
-        CONTRACT_VERSION, ClientKind, HelloParams, NoParams, Topic, methods::PlayersListCall,
+        CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION, NoParams, Topic,
+        methods::PlayersListCall,
     };
 
     let scratch = scratch();
@@ -466,6 +467,7 @@ fn on_routes_playback_and_queue_commands_to_one_named_player() {
             kind: ClientKind::Cli,
             version: "1".into(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
             presence: None,
         })
         .await

@@ -30,7 +30,7 @@ use std::time::Duration;
 /// How a program reads an environment variable.
 pub use ritornel_contract::local::Env;
 use ritornel_contract::local::{self, Preparing, PreparingJson, ServerJson};
-use ritornel_contract::{CONTRACT_VERSION, PublicDescriptor, SocketTicket};
+use ritornel_contract::{ContractRange, PublicDescriptor, SocketTicket};
 use tokio::net::TcpStream;
 
 use crate::{Client, Credential, Error, NotRunning, http};
@@ -248,9 +248,11 @@ pub async fn find(data_dir: &Path) -> Result<LocalServer, Error> {
         why,
     };
     let named = alive(data_dir)?;
-    if named.contract_version != CONTRACT_VERSION {
+    let named_min = named.effective_min_contract_version();
+    if !ContractRange::CURRENT.overlaps(ContractRange::new(named.contract_version, named_min)) {
         return Err(Error::ContractVersion {
             server: named.contract_version,
+            server_min: named_min,
         });
     }
 
@@ -262,9 +264,13 @@ pub async fn find(data_dir: &Path) -> Result<LocalServer, Error> {
         }
         Ok(Err(_)) | Err(_) => return Err(not_running(NotRunning::NoAnswer(endpoint))),
     };
-    if descriptor.contract_version != CONTRACT_VERSION {
+    if !ContractRange::CURRENT.overlaps(ContractRange::new(
+        descriptor.contract_version,
+        descriptor.min_contract_version,
+    )) {
         return Err(Error::ContractVersion {
             server: descriptor.contract_version,
+            server_min: descriptor.min_contract_version,
         });
     }
 
@@ -336,6 +342,8 @@ pub fn stop(data_dir: &Path, wait: Duration) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+
+    use ritornel_contract::{CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 
     use super::*;
 
@@ -416,7 +424,7 @@ mod tests {
 
     fn server_json(pid: u32, endpoint: &str) -> String {
         format!(
-            r#"{{"pid":{pid},"endpoint":"{endpoint}","serverId":"11111111-1111-1111-1111-111111111111","contractVersion":{CONTRACT_VERSION}}}"#
+            r#"{{"pid":{pid},"endpoint":"{endpoint}","serverId":"11111111-1111-1111-1111-111111111111","contractVersion":{CONTRACT_VERSION},"minContractVersion":{MIN_CONTRACT_VERSION}}}"#
         )
     }
 
@@ -527,10 +535,15 @@ mod tests {
             serde_json::from_str(&server_json(1, &listener.local_addr().unwrap().to_string()))
                 .unwrap();
         named["contractVersion"] = (CONTRACT_VERSION + 1).into();
+        named["minContractVersion"] = (CONTRACT_VERSION + 1).into();
         std::fs::write(scratch.0.join(local::SERVER_JSON), named.to_string()).unwrap();
         let result = find(&scratch.0).await;
         assert!(
-            matches!(result, Err(Error::ContractVersion {server}) if server == CONTRACT_VERSION + 1),
+            matches!(
+                result,
+                Err(Error::ContractVersion { server, server_min })
+                    if server == CONTRACT_VERSION + 1 && server_min == CONTRACT_VERSION + 1
+            ),
             "{result:?}"
         );
     }

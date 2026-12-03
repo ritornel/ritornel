@@ -43,6 +43,63 @@ pub enum ReceiptStatus {
     Done,
 }
 
+/// Implemented by every `MethodKind::Command` result so the method table can
+/// require a [`Receipt`] at compile time.
+pub trait CommandResult {
+    /// The command's receipt.
+    fn receipt(&self) -> &Receipt;
+}
+
+impl CommandResult for Receipt {
+    fn receipt(&self) -> &Receipt {
+        self
+    }
+}
+
+macro_rules! impl_command_result {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl CommandResult for crate::$ty {
+                fn receipt(&self) -> &Receipt {
+                    &self.receipt
+                }
+            }
+        )*
+    };
+}
+
+impl_command_result!(
+    Answered,
+    BackedUp,
+    Dismissed,
+    HistoryExported,
+    HistoryRebuilt,
+    ImportsJobStarted,
+    ImportsStaged,
+    JobCancelled,
+    JobStarted,
+    LastfmSyncStarted,
+    LibraryCreated,
+    LibrarySettingsSet,
+    LinkListened,
+    LinkManaged,
+    LookupDone,
+    PicturesImported,
+    PlaybackChanged,
+    RatingSet,
+    ScanStarted,
+    ScrobblingSet,
+    ServerSettingsSet,
+    SignInFinished,
+    SignedOut,
+    SourceAdded,
+    SyncDeviceDone,
+    SyncDeviceStarted,
+    SyncDeviceUpdated,
+    WatchingSet,
+    ZonesSet,
+);
+
 /// The params of `library.create`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]

@@ -71,6 +71,7 @@ async fn hello(client: &Client) {
             kind: ClientKind::Desktop,
             version: "1".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();

@@ -62,12 +62,53 @@ struct ContractChecks {
         }
 
         let peer = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
-                                capabilities: ["playback"], permissions: Set(PERMISSIONS))
+                                capabilities: ["playback", "lists"], permissions: Set(PERMISSIONS))
+        let headless = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
+                                    capabilities: ["players"], permissions: Set(PERMISSIONS))
+        let hubWithLookup = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
+                                         capabilities: ["lists", "corrections.lookup"], permissions: Set(PERMISSIONS))
+        let hubWithLastfm = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
+                                         capabilities: ["lastfm"], permissions: Set(PERMISSIONS))
         var older = peer
         older.version -= 1
+        var inverted = peer
+        inverted.minVersion = CONTRACT_VERSION + 1
+        var overflow = peer
+        overflow.version = Int(UInt32.max) + 1
+        precondition(NONCE_PARAM == "nonce")
         precondition(can(method: .sourcesList, on: .satellite(peer, hub: peer)))
         precondition(!can(method: .sourcesList, on: .satellite(peer, hub: older)))
+        precondition(!can(method: .sourcesList, on: .satellite(peer, hub: inverted)))
+        precondition(!can(method: .sourcesList, on: .satellite(peer, hub: overflow)))
         precondition(!can(method: .sourcesList, on: .satellite(peer, hub: nil)))
-        precondition(!canFeature(.playback, since: CONTRACT_VERSION, on: .satellite(peer, hub: older), forwarded: true))
+        precondition(!can(method: .linkHandoff, on: .hub(peer), link: true))
+        precondition(can(method: .linkHandoff, on: .satellite(peer, hub: peer), link: true))
+        precondition(!can(method: .linkHandoff, on: .satellite(headless, hub: peer), link: true))
+        precondition(!can(method: .serverStatus, on: .hub(peer), link: true))
+        precondition(can(method: .linkPing, on: .hub(peer), link: true))
+        precondition(!can(method: .linkPing, on: .unassigned(peer), link: true))
+        precondition(can(method: .linkInvite, on: .hub(peer)))
+        precondition(!can(method: .linkInvite, on: .satellite(peer, hub: peer)))
+        precondition(!can(method: .linkInvite, on: .unassigned(peer)))
+        precondition(!can(method: .playbackGet, on: .hub(headless)))
+        precondition(can(method: .playbackGet, on: .hub(headless), link: true))
+        precondition(can(method: .playbackGet, on: .hub(peer)))
+        precondition(!can(method: .lastfmSignInStart, on: .hub(peer)))
+        precondition(can(method: .lastfmSignInStart, on: .hub(hubWithLastfm)))
+        precondition(canFeature(.playback, on: .satellite(peer, hub: older)))
+        precondition(canFeature(.lists, on: .satellite(peer, hub: hubWithLookup)))
+        precondition(!canFeature(.lists, on: .satellite(peer, hub: nil)))
+        precondition(!can(method: .listOpen, on: .satellite(peer, hub: nil)))
+        precondition(canFeature(.correctionsLookup, on: .satellite(peer, hub: hubWithLookup)))
+        precondition(!canFeature(.correctionsLookup, on: .satellite(peer, hub: peer)))
+        precondition(!canFeature(.correctionsLookup, on: .satellite(peer, hub: nil)))
+
+        let ticket = try read(SocketTicket.self, #"{"ticket":"SENTINEL_SWIFT_TICKET","expiresInMs":60000}"#)
+        precondition(ticket.ticket.rawValue == "SENTINEL_SWIFT_TICKET")
+        precondition(!String(describing: ticket).contains("SENTINEL_SWIFT_TICKET"))
+        precondition(!String(reflecting: ticket).contains("SENTINEL_SWIFT_TICKET"))
+        var dumped = ""
+        dump(ticket, to: &dumped)
+        precondition(!dumped.contains("SENTINEL_SWIFT_TICKET"))
     }
 }

@@ -238,8 +238,14 @@ class GitChecks(unittest.TestCase):
         doc = dict(fixture(), contractVersion=version, minContractVersion=floor, **updates)
         self.write("contract/contract.json", json.dumps(doc))
         self.write("contract/contract.version", f"version {version}\ndigest aaaa\n")
-        self.write("contract/contract.ts", f"export const CONTRACT_VERSION = {version};\n")
-        self.write("crates/ritornel-contract/src/lib.rs", f"pub const CONTRACT_VERSION: u32 = {version};\n")
+        self.write(
+            "contract/contract.ts",
+            f"export const CONTRACT_VERSION = {version};\nexport const MIN_CONTRACT_VERSION = {floor};\n",
+        )
+        self.write(
+            "crates/ritornel-contract/src/lib.rs",
+            f"pub const CONTRACT_VERSION: u32 = {version};\npub const MIN_CONTRACT_VERSION: u32 = {floor};\n",
+        )
         self.write("contract/RitornelContract.swift",
                    f"public let CONTRACT_VERSION = {version}\npublic let MIN_CONTRACT_VERSION = {floor}\n")
         self.write("contract/version.toml", f'min_contract_version = {floor}\nfloor_commit = ""\n')

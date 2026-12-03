@@ -752,7 +752,13 @@ mod tests {
             core.set_catalogue(catalogue);
         }
         let session = core.open_session(SessionGrant::OWNER).unwrap();
-        let hello = json!({ "name": "test", "kind": "cli", "version": "1", "contractVersion": CONTRACT_VERSION });
+        let hello = json!({
+            "name": "test",
+            "kind": "cli",
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+        });
         call(&core, &session, "server.hello", hello).unwrap();
         call(
             &core,

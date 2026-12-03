@@ -56,6 +56,7 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
                 kind: ClientKind::Cli,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();

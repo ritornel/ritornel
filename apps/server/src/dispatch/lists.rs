@@ -389,7 +389,9 @@ impl Core {
             .media_tokens
             .of(session.id(), &*self.entropy)
             .map_err(failed)?;
-        Ok(MediaToken { token })
+        Ok(MediaToken {
+            token: ritornel_contract::SecretString::new(token),
+        })
     }
 
     /// Whether a media token presented on a media route is one a session

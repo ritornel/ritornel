@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    InspectRuntime, LinkInvite, LinkJoin, LinkStatusCall, PlaybackGet, PlaybackPlay, ServerLogsCall,
+    InspectRuntime, LinkInvite, LinkManage, LinkStatusCall, PlaybackGet, PlaybackPlay,
+    ServerLogsCall,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InspectRuntimeParams,
-    LinkInviteParams, LinkJoinParams, ListKind, ListOpenParams, LogLevel, NoParams, Permission,
+    LinkInviteParams, LinkManageParams, ListKind, ListOpenParams, LogLevel, NoParams, Permission,
     PermissionSet, PlaySource, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, Query, Row,
     ServerLogsParams, ServerRole, TokenRole, Topic, Window,
 };
@@ -40,6 +41,7 @@ async fn connect_owner(server: &Server, data_dir: &std::path::Path) -> Client {
             kind: ClientKind::Cli,
             version: "1.0.0".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -56,6 +58,7 @@ async fn connect_role(server: &Server, role: TokenRole) -> Client {
             kind: ClientKind::Cli,
             version: "1.0.0".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -72,6 +75,7 @@ async fn connect_permissions(server: &Server, permissions: PermissionSet) -> Cli
             kind: ClientKind::Cli,
             version: "1.0.0".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -458,7 +462,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
             .unwrap();
         hub_client.subscribe(&[Topic::Players]).await.unwrap();
         sat_client
-            .call::<LinkJoin>(&LinkJoinParams {
+            .call::<LinkManage>(&LinkManageParams::Join {
                 idempotency_key: key(),
                 link: invite.link,
             })
@@ -637,6 +641,7 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
                 kind: ClientKind::Server,
                 version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();

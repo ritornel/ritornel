@@ -85,7 +85,7 @@ impl Tickets {
             made: now,
         });
         Ok(SocketTicket {
-            ticket: secret.iter().map(|byte| format!("{byte:02x}")).collect(),
+            ticket: ritornel_contract::SecretString::new(ritornel_contract::hex::encode(&secret)),
             expires_in_ms: u64::try_from(self.life.as_millis()).unwrap_or(u64::MAX),
         })
     }
@@ -187,21 +187,27 @@ mod tests {
     #[test]
     fn a_ticket_is_64_hex_digits_and_says_how_long_it_works_for() {
         let issued = tickets().issue(OWNER).unwrap();
-        assert_eq!(issued.ticket.len(), 64);
-        assert!(issued.ticket.bytes().all(|digit| hex(digit).is_some()));
+        assert_eq!(issued.ticket.expose().len(), 64);
+        assert!(
+            issued
+                .ticket
+                .expose()
+                .bytes()
+                .all(|digit| hex(digit).is_some())
+        );
         assert_eq!(issued.expires_in_ms, 10_000);
     }
 
     #[test]
     fn a_ticket_works_once_and_is_the_caller_it_was_made_for() {
         let tickets = tickets();
-        let owner = tickets.issue(OWNER).unwrap().ticket;
+        let owner = tickets.issue(OWNER).unwrap().ticket.into_inner();
         let guest_caller = caller(
             2,
             SubjectKind::Agent,
             SessionGrant::for_role(TokenRole::Guest),
         );
-        let guest = tickets.issue(guest_caller).unwrap().ticket;
+        let guest = tickets.issue(guest_caller).unwrap().ticket.into_inner();
         assert_ne!(owner, guest);
 
         assert_eq!(tickets.redeem(&guest), Some(guest_caller));
@@ -215,8 +221,8 @@ mod tests {
     fn a_ticket_stops_working_when_its_time_is_up() {
         let tickets = tickets();
         let made = Instant::now();
-        let just_in_time = tickets.issue_at(OWNER, made).unwrap().ticket;
-        let too_late = tickets.issue_at(OWNER, made).unwrap().ticket;
+        let just_in_time = tickets.issue_at(OWNER, made).unwrap().ticket.into_inner();
+        let too_late = tickets.issue_at(OWNER, made).unwrap().ticket.into_inner();
 
         let last_instant = made + LIFE - Duration::from_nanos(1);
         assert_eq!(tickets.redeem_at(&just_in_time, last_instant), Some(OWNER));
@@ -232,13 +238,13 @@ mod tests {
         let tickets = Tickets::new(Arc::new(OsEntropy), Duration::ZERO);
         let issued = tickets.issue(OWNER).unwrap();
         assert_eq!(issued.expires_in_ms, 0);
-        assert_eq!(tickets.redeem(&issued.ticket), None);
+        assert_eq!(tickets.redeem(issued.ticket.expose()), None);
     }
 
     #[test]
     fn what_was_never_issued_opens_nothing_and_spends_nothing() {
         let tickets = tickets();
-        let real = tickets.issue(OWNER).unwrap().ticket;
+        let real = tickets.issue(OWNER).unwrap().ticket.into_inner();
         let mut one_digit_off = real.clone().into_bytes();
         one_digit_off[63] = if one_digit_off[63] == b'0' {
             b'1'
@@ -264,14 +270,14 @@ mod tests {
     #[test]
     fn with_the_list_full_the_oldest_ticket_gives_way() {
         let tickets = tickets();
-        let oldest = tickets.issue(OWNER).unwrap().ticket;
-        let second = tickets.issue(OWNER).unwrap().ticket;
+        let oldest = tickets.issue(OWNER).unwrap().ticket.into_inner();
+        let second = tickets.issue(OWNER).unwrap().ticket.into_inner();
         for _ in 2..MAX_WAITING {
             tickets.issue(OWNER).unwrap();
         }
         assert_eq!(tickets.waiting(), MAX_WAITING);
 
-        let newest = tickets.issue(OWNER).unwrap().ticket;
+        let newest = tickets.issue(OWNER).unwrap().ticket.into_inner();
         assert_eq!(tickets.waiting(), MAX_WAITING);
         assert_eq!(tickets.redeem(&oldest), None);
         assert_eq!(tickets.redeem(&second), Some(OWNER));
@@ -294,7 +300,7 @@ mod tests {
         let tickets = tickets();
         let issued = tickets.issue(OWNER).unwrap();
         let printed = format!("{tickets:?}");
-        assert!(!printed.contains(&issued.ticket), "{printed}");
+        assert!(!printed.contains(issued.ticket.expose()), "{printed}");
         assert_eq!(printed, "Tickets { life: 10s, .. }");
     }
 }

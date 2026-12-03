@@ -855,8 +855,7 @@ async fn join(
         // older release shows this rather than calling the invite spent.
         return (StatusCode::CONFLICT, why).into_response();
     }
-    let asked = serde_json::from_slice::<ritornel_contract::LinkRequest>(&body);
-    let Ok(asked) = asked else {
+    let Ok(asked) = serde_json::from_slice::<ritornel_contract::LinkRequest>(&body) else {
         return (StatusCode::BAD_REQUEST, "that is not a request to link\n").into_response();
     };
     // It writes both databases.

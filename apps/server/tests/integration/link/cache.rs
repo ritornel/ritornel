@@ -266,7 +266,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             .await
             .unwrap()
             .link;
-        join(&desk_client, &link).await.unwrap();
+        join(&desk_client, link.expose()).await.unwrap();
         let albums = desk_client
             .list_open(&ListOpenParams {
                 kind: ListKind::Albums,
@@ -283,7 +283,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             })
             .collect();
         assert_eq!(arts.len(), 2, "{albums:?}");
-        let token = desk_client.media_token().await.unwrap().token;
+        let token = desk_client.media_token().await.unwrap().token.into_inner();
         let cover = async |art: Id, size: u32| {
             let path = format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::ART);
             let answer = ritornel_client::get_media(desk.endpoint(), &path, None, 1 << 20)

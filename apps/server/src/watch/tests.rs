@@ -144,7 +144,11 @@ impl Rig {
             mtimes: 0,
         };
         let hello = json!({
-            "name": "test", "kind": "cli", "version": "1", "contractVersion": CONTRACT_VERSION
+            "name": "test",
+            "kind": "cli",
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         });
         rig.call("server.hello", hello);
         let key = rig.key();
@@ -1295,6 +1299,7 @@ mod running {
                 kind: ClientKind::Cli,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();

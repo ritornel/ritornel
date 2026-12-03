@@ -48,31 +48,24 @@ impl Core {
         &self,
         _stores: &Stores,
         _session: &Session,
-        method: &str,
+        method: super::DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        macro_rules! devices {
-            ($($call:ident),+) => {
-                match method {
-                    $(methods::$call::NAME => unavailable::<methods::$call>(params),)+
-                    _ => Err(RpcError::new(ErrorCode::Unsupported, "this server has no such method")),
-                }
-            };
+        use super::DeviceMethod;
+        match method {
+            DeviceMethod::List => unavailable::<methods::DevicesList>(params),
+            DeviceMethod::Get => unavailable::<methods::DevicesGet>(params),
+            DeviceMethod::Formats => unavailable::<methods::DevicesFormats>(params),
+            DeviceMethod::Actions => unavailable::<methods::DevicesActions>(params),
+            DeviceMethod::Music => unavailable::<methods::DevicesMusic>(params),
+            DeviceMethod::Unmanaged => unavailable::<methods::DevicesUnmanaged>(params),
+            DeviceMethod::Plays => unavailable::<methods::DevicesPlays>(params),
+            DeviceMethod::Set => unavailable::<methods::DevicesSet>(params),
+            DeviceMethod::AddFolder => unavailable::<methods::DevicesAddFolder>(params),
+            DeviceMethod::Resolve => unavailable::<methods::DevicesResolve>(params),
+            DeviceMethod::Sync => unavailable::<methods::DevicesSync>(params),
+            DeviceMethod::Eject => unavailable::<methods::DevicesEject>(params),
+            DeviceMethod::Forget => unavailable::<methods::DevicesForget>(params),
         }
-        devices!(
-            DevicesList,
-            DevicesGet,
-            DevicesFormats,
-            DevicesActions,
-            DevicesMusic,
-            DevicesUnmanaged,
-            DevicesPlays,
-            DevicesSet,
-            DevicesAddFolder,
-            DevicesResolve,
-            DevicesSync,
-            DevicesEject,
-            DevicesForget
-        )
     }
 }

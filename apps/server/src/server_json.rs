@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use ritornel_contract::{CONTRACT_VERSION, Id, local};
+use ritornel_contract::{CONTRACT_VERSION, Id, MIN_CONTRACT_VERSION, local};
 
 use crate::Error;
 use crate::error::io_error;
@@ -34,6 +34,7 @@ impl ServerJson {
             endpoint,
             server_id,
             contract_version: CONTRACT_VERSION,
+            min_contract_version: Some(MIN_CONTRACT_VERSION),
         };
         write_whole(path, &contents)?;
         Ok(Self {
@@ -122,6 +123,7 @@ mod tests {
                 "endpoint": "127.0.0.1:51234",
                 "serverId": "11111111-1111-1111-1111-111111111111",
                 "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": MIN_CONTRACT_VERSION,
             })
         );
         assert!(!scratch.path().join("server.json.tmp").exists());

@@ -128,6 +128,21 @@ pub struct ServerJson {
     pub server_id: Id,
     /// The [contract version](crate::CONTRACT_VERSION) the server speaks.
     pub contract_version: u32,
+    /// The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server
+    /// accepts. Absent in files written by older releases, which fall back to
+    /// `contract_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_contract_version: Option<u32>,
+}
+
+impl ServerJson {
+    /// The server's effective compatibility floor.
+    pub const fn effective_min_contract_version(&self) -> u32 {
+        match self.min_contract_version {
+            Some(version) => version,
+            None => self.contract_version,
+        }
+    }
 }
 
 /// What `preparing.json` holds: the server's process, and what it is doing.
@@ -236,19 +251,30 @@ pub(crate) mod tests {
             pid: 4312,
             endpoint: SocketAddr::from(([127, 0, 0, 1], 4747)),
             server_id: Id::from_bytes([0x11; 16]),
-            contract_version: 0,
+            contract_version: 14,
+            min_contract_version: Some(14),
         };
         let wire = json!({
             "pid": 4312,
             "endpoint": "127.0.0.1:4747",
             "serverId": "11111111-1111-1111-1111-111111111111",
-            "contractVersion": 0,
+            "contractVersion": 14,
+            "minContractVersion": 14,
         });
         assert_eq!(serde_json::to_value(&contents).unwrap(), wire);
         assert_eq!(
             serde_json::from_value::<ServerJson>(wire).unwrap(),
             contents
         );
+        // Older server.json without minContractVersion still parses and falls back.
+        let legacy: ServerJson = serde_json::from_value(json!({
+            "pid": 4312,
+            "endpoint": "127.0.0.1:4747",
+            "serverId": "11111111-1111-1111-1111-111111111111",
+            "contractVersion": 12,
+        }))
+        .unwrap();
+        assert_eq!(legacy.effective_min_contract_version(), 12);
     }
 
     #[test]

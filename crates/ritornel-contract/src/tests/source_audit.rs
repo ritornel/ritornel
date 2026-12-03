@@ -20,6 +20,63 @@ fn rust_sources() -> Vec<PathBuf> {
     files
 }
 
+fn to_camel_case(ident: &str) -> String {
+    let mut words = ident.trim_start_matches("r#").split('_');
+    let mut wire = words.next().unwrap().to_owned();
+    for word in words {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            wire.push(first.to_ascii_uppercase());
+            wire.push_str(chars.as_str());
+        }
+    }
+    wire
+}
+
+fn type_ident(ty: &syn::Type) -> Option<&syn::Ident> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    Some(&path.path.segments.last()?.ident)
+}
+
+fn wrapped_inner<'a>(ty: &'a syn::Type, outer: &str) -> Option<&'a syn::Type> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if last.ident != outer {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    let syn::GenericArgument::Type(inner) = args.args.first()? else {
+        return None;
+    };
+    Some(inner)
+}
+
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .meta
+                .require_list()
+                .is_ok_and(|list| list.tokens.to_string() == "test")
+    })
+}
+
+fn derives_serde(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("derive")
+            && attr.meta.require_list().is_ok_and(|list| {
+                let text = list.tokens.to_string();
+                text.contains("Serialize") || text.contains("Deserialize")
+            })
+    })
+}
+
 /// Without `ts(optional)`, ts-rs lets a field that serde leaves out be
 /// `null`, which it never is on the wire. Nothing but the source says which
 /// fields serde leaves out, so this reads the source.
@@ -27,6 +84,13 @@ fn rust_sources() -> Vec<PathBuf> {
 fn a_field_serde_leaves_out_is_marked_optional_for_typescript() {
     let mut skipped = 0;
     for path in rust_sources() {
+        // `local.rs` defines local discovery files (`server.json`, `preparing.json`),
+        // and `src/tests/` holds test fixtures rather than exported wire types.
+        if path.file_name().is_some_and(|name| name == "local.rs")
+            || path.components().any(|c| c.as_os_str() == "tests")
+        {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = text.lines().map(str::trim);
         while let Some(line) = lines.next() {
@@ -45,58 +109,293 @@ fn a_field_serde_leaves_out_is_marked_optional_for_typescript() {
     assert!(skipped >= 1);
 }
 
-/// Read Rust syntax rather than matching type spellings in comments, function
-/// returns or strings. Moving a field to another request changes its path.
 #[derive(Default)]
-struct ResetFields(BTreeSet<String>);
-
-fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
-    let syn::Type::Path(path) = ty else {
-        return None;
-    };
-    let last = path.path.segments.last()?;
-    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
-        return None;
-    };
-    let syn::GenericArgument::Type(inner) = args.args.first()? else {
-        return None;
-    };
-    (last.ident == "Option").then_some(inner)
+struct PatchAndSecretAudit {
+    patch_paths: BTreeSet<String>,
+    bad_patch_attrs: Vec<String>,
+    nested_optionals: Vec<String>,
+    raw_secret_fields: Vec<String>,
 }
 
-impl ResetFields {
-    fn collect(&mut self, owner: &syn::Ident, fields: &syn::Fields) {
+fn skip_meta_value(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
+    if meta.input.peek(syn::Token![=]) {
+        let _: syn::Expr = meta.value()?.parse()?;
+    } else if meta.input.peek(syn::token::Paren) {
+        meta.parse_nested_meta(|nested| skip_meta_value(&nested))?;
+    }
+    Ok(())
+}
+
+fn serde_has_flatten(attrs: &[syn::Attribute]) -> bool {
+    let mut found = false;
+    for attr in attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("flatten") {
+                found = true;
+            }
+            skip_meta_value(&meta)
+        })
+        .unwrap();
+    }
+    found
+}
+
+fn serde_field_has_default_and_skip_omit(attrs: &[syn::Attribute]) -> bool {
+    let mut has_default = false;
+    let mut has_skip = false;
+    for attr in attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("default") {
+                has_default = true;
+                skip_meta_value(&meta)?;
+            } else if meta.path.is_ident("skip_serializing_if") {
+                let value: syn::LitStr = meta.value()?.parse()?;
+                if value.value() == "Patch::is_omit" {
+                    has_skip = true;
+                }
+            } else {
+                skip_meta_value(&meta)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    has_default && has_skip
+}
+
+#[derive(Default)]
+struct Directional {
+    serialize: Option<String>,
+    deserialize: Option<String>,
+}
+
+fn serde_rename_all(attrs: &[syn::Attribute]) -> Directional {
+    let mut found = Directional::default();
+    for attr in attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rename_all") {
+                if meta.input.peek(syn::Token![=]) {
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    found.serialize = Some(value.value());
+                    found.deserialize = Some(value.value());
+                } else if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|nested| {
+                        if nested.path.is_ident("serialize") {
+                            let value: syn::LitStr = nested.value()?.parse()?;
+                            found.serialize = Some(value.value());
+                        } else if nested.path.is_ident("deserialize") {
+                            let value: syn::LitStr = nested.value()?.parse()?;
+                            found.deserialize = Some(value.value());
+                        } else {
+                            skip_meta_value(&nested)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            } else {
+                skip_meta_value(&meta)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    found
+}
+
+#[derive(Default)]
+struct DirectionalField {
+    serialize: Vec<String>,
+    deserialize: Vec<String>,
+}
+
+fn serde_field_renames_and_aliases(attrs: &[syn::Attribute]) -> (DirectionalField, Vec<String>) {
+    let mut renames = DirectionalField::default();
+    let mut aliases = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rename") {
+                if meta.input.peek(syn::Token![=]) {
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    let text = value.value();
+                    renames.serialize.push(text.clone());
+                    renames.deserialize.push(text);
+                } else if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|nested| {
+                        if nested.path.is_ident("serialize") {
+                            let value: syn::LitStr = nested.value()?.parse()?;
+                            renames.serialize.push(value.value());
+                        } else if nested.path.is_ident("deserialize") {
+                            let value: syn::LitStr = nested.value()?.parse()?;
+                            renames.deserialize.push(value.value());
+                        } else {
+                            skip_meta_value(&nested)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            } else if meta.path.is_ident("alias") {
+                let value: syn::LitStr = meta.value()?.parse()?;
+                aliases.push(value.value());
+            } else {
+                skip_meta_value(&meta)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    (renames, aliases)
+}
+
+fn apply_rename_rule(ident: &str, rule: Option<&str>) -> String {
+    match rule {
+        None | Some("snake_case") => ident.to_owned(),
+        Some("camelCase") => to_camel_case(ident),
+        Some(other) => panic!("unsupported serde rename_all rule `{other}` in source_audit"),
+    }
+}
+
+fn effective_wire_names(field: &syn::Field, rename_all: &Directional) -> Vec<String> {
+    let (renames, aliases) = serde_field_renames_and_aliases(&field.attrs);
+    let raw = field.ident.as_ref().unwrap().to_string();
+    let ident = raw.trim_start_matches("r#");
+    let mut names = Vec::new();
+    let mut push_unique = |name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    if renames.serialize.is_empty() {
+        push_unique(apply_rename_rule(ident, rename_all.serialize.as_deref()));
+    } else {
+        for name in renames.serialize {
+            push_unique(name);
+        }
+    }
+    if renames.deserialize.is_empty() {
+        push_unique(apply_rename_rule(ident, rename_all.deserialize.as_deref()));
+    } else {
+        for name in renames.deserialize {
+            push_unique(name);
+        }
+    }
+    for alias in aliases {
+        push_unique(alias);
+    }
+    names
+}
+
+impl PatchAndSecretAudit {
+    fn visit_fields(
+        &mut self,
+        owner: &syn::Ident,
+        variant_name: Option<&syn::Ident>,
+        fields: &syn::Fields,
+        serde_type: bool,
+        rename_all: &Directional,
+    ) {
         for field in fields {
-            if option_inner(&field.ty).and_then(option_inner).is_some() {
-                let name = field
-                    .ident
-                    .as_ref()
-                    .expect("a reset field needs a wire name")
-                    .to_string();
-                let mut words = name.trim_start_matches("r#").split('_');
-                let mut wire = words.next().unwrap().to_owned();
-                for word in words {
-                    let mut chars = word.chars();
-                    if let Some(first) = chars.next() {
-                        wire.push(first.to_ascii_uppercase());
-                        wire.push_str(chars.as_str());
+            let Some(ident) = field.ident.as_ref() else {
+                continue;
+            };
+            let name = ident.to_string();
+            if wrapped_inner(&field.ty, "Option")
+                .and_then(|inner| wrapped_inner(inner, "Option"))
+                .is_some()
+            {
+                self.nested_optionals.push(format!("{owner}::{name}"));
+            }
+            if wrapped_inner(&field.ty, "Patch").is_some() {
+                let wire = to_camel_case(&name);
+                self.patch_paths
+                    .insert(format!("/$defs/toServer/$defs/{owner}/properties/{wire}"));
+                if !serde_field_has_default_and_skip_omit(&field.attrs) {
+                    self.bad_patch_attrs.push(format!("{owner}::{name}"));
+                }
+            }
+            if serde_type {
+                let mut candidates = vec![name.trim_start_matches("r#").to_ascii_lowercase()];
+                for wire in effective_wire_names(field, rename_all) {
+                    candidates.push(wire.to_ascii_lowercase());
+                }
+                let is_invite_link = candidates.iter().any(|c| c == "link")
+                    && (owner == "LinkInvite"
+                        || (owner == "LinkManageParams"
+                            && variant_name.is_some_and(|v| v == "Join")));
+                let is_secret_name = is_invite_link
+                    || candidates.iter().any(|lower| {
+                        lower != "token_role"
+                            && lower != "tokenrole"
+                            && (lower.contains("token")
+                                || lower.contains("secret")
+                                || lower.contains("password")
+                                || lower.contains("ticket")
+                                || lower.contains("approval_url")
+                                || lower.contains("approvalurl"))
+                    });
+                if is_secret_name {
+                    let unwrapped = wrapped_inner(&field.ty, "Option").unwrap_or(&field.ty);
+                    let wrapped_secret = type_ident(unwrapped)
+                        .is_some_and(|id| id == "SecretString" || id == "SecretUrl");
+                    if !wrapped_secret {
+                        self.raw_secret_fields.push(format!("{owner}::{name}"));
                     }
                 }
-                self.0
-                    .insert(format!("/$defs/toServer/$defs/{owner}/properties/{wire}"));
             }
         }
     }
 }
 
-impl<'ast> Visit<'ast> for ResetFields {
+impl<'ast> Visit<'ast> for PatchAndSecretAudit {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_cfg_test(&item.attrs) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, item);
+    }
+
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        self.collect(&item.ident, &item.fields);
+        if is_cfg_test(&item.attrs) {
+            return;
+        }
+        let serde_type = derives_serde(&item.attrs);
+        let rename_all = if serde_type {
+            serde_rename_all(&item.attrs)
+        } else {
+            Directional::default()
+        };
+        self.visit_fields(&item.ident, None, &item.fields, serde_type, &rename_all);
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if is_cfg_test(&item.attrs) {
+            return;
+        }
+        let serde_type = derives_serde(&item.attrs);
+        let rename_all = if serde_type {
+            serde_rename_all(&item.attrs)
+        } else {
+            Directional::default()
+        };
         for variant in &item.variants {
-            self.collect(&item.ident, &variant.fields);
+            self.visit_fields(
+                &item.ident,
+                Some(&variant.ident),
+                &variant.fields,
+                serde_type,
+                &rename_all,
+            );
         }
     }
 }
@@ -121,15 +420,298 @@ fn patch_paths(value: &Value, path: &str, found: &mut BTreeSet<String>) {
 }
 
 #[test]
-fn exactly_the_nested_optional_fields_have_patch_schemas() {
-    let mut expected = ResetFields::default();
+fn exactly_the_patch_fields_have_patch_schemas_and_zero_nested_optionals() {
+    let mut audit = PatchAndSecretAudit::default();
     for path in rust_sources() {
         let source = std::fs::read_to_string(&path).unwrap();
         let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        expected.visit_file(&file);
+        audit.visit_file(&file);
     }
-    assert!(!expected.0.is_empty(), "no reset fields found");
+    assert!(
+        audit.nested_optionals.is_empty(),
+        "use Patch<T> instead of Option<Option<T>>: {:?}",
+        audit.nested_optionals
+    );
+    assert!(
+        audit.bad_patch_attrs.is_empty(),
+        "every Patch<T> field must carry #[serde(default, skip_serializing_if = \"Patch::is_omit\")]: {:?}",
+        audit.bad_patch_attrs
+    );
+    assert!(
+        audit.raw_secret_fields.is_empty(),
+        "secret wire fields must use SecretString or SecretUrl: {:?}",
+        audit.raw_secret_fields
+    );
+    assert!(!audit.patch_paths.is_empty(), "no Patch<T> fields found");
     let mut annotated = BTreeSet::new();
     patch_paths(&super::document(false), "", &mut annotated);
-    assert_eq!(annotated, expected.0);
+    assert_eq!(annotated, audit.patch_paths);
+
+    // Negative check: a Patch<T> field missing #[serde(default)] is caught by the audit.
+    let bad = syn::parse_file(
+        r#"
+        #[derive(Serialize, Deserialize)]
+        struct Bad {
+            #[serde(skip_serializing_if = "Patch::is_omit")]
+            icon_key: Patch<String>,
+        }
+        "#,
+    )
+    .unwrap();
+    let mut neg = PatchAndSecretAudit::default();
+    neg.visit_file(&bad);
+    assert_eq!(neg.bad_patch_attrs, vec!["Bad::icon_key"]);
+}
+
+fn collect_secret_properties(ty_name: &str, node: &Value, found: &mut BTreeSet<(String, String)>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(props) = map.get("properties").and_then(Value::as_object) {
+                for (prop, child) in props {
+                    let lower = prop.to_ascii_lowercase();
+                    if lower.contains("token")
+                        || lower.contains("secret")
+                        || lower.contains("password")
+                        || lower.contains("ticket")
+                        || lower.contains("approvalurl")
+                    {
+                        found.insert((ty_name.to_owned(), prop.clone()));
+                    }
+                    collect_secret_properties(ty_name, child, found);
+                }
+            }
+            for (key, child) in map {
+                if key != "properties" {
+                    collect_secret_properties(ty_name, child, found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_properties(ty_name, item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn wire_secret_field_names_stay_within_audited_auth_types() {
+    let doc = super::document(false);
+    let allowed: BTreeSet<(String, String)> = [
+        ("Descriptor", "tokenRole"),
+        ("LinkGranted", "token"),
+        ("LinkRenewed", "token"),
+        ("LinkRequest", "secret"),
+        ("MediaToken", "token"),
+        ("SatelliteStatus", "tokenRole"),
+        ("SignInStarted", "approvalUrl"),
+        ("SocketTicket", "ticket"),
+    ]
+    .into_iter()
+    .map(|(ty, prop)| (ty.to_owned(), prop.to_owned()))
+    .collect();
+    let mut found = BTreeSet::new();
+    for side in doc["$defs"].as_object().unwrap().values() {
+        for (ty_name, def) in side["$defs"].as_object().unwrap() {
+            collect_secret_properties(ty_name, def, &mut found);
+        }
+    }
+    assert_eq!(
+        found, allowed,
+        "unaudited or missing secret-like wire fields"
+    );
+}
+
+#[test]
+fn capabilities_and_routes_constants_match_rust_modules() {
+    let lib_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let file = syn::parse_file(&std::fs::read_to_string(&lib_path).unwrap()).unwrap();
+    let mod_consts = |mod_name: &str| -> BTreeSet<String> {
+        let mut values = BTreeSet::new();
+        for item in &file.items {
+            if let syn::Item::Mod(module) = item
+                && module.ident == mod_name
+                && let Some((_, items)) = &module.content
+            {
+                for inner in items {
+                    if let syn::Item::Const(constant) = inner
+                        && let syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(lit),
+                            ..
+                        }) = &*constant.expr
+                    {
+                        values.insert(lit.value());
+                    }
+                }
+            }
+        }
+        values
+    };
+    let rust_caps = mod_consts("capability");
+    let ts_caps: BTreeSet<String> = crate::typescript::CAPABILITIES
+        .iter()
+        .map(|(_, v)| (*v).to_owned())
+        .collect();
+    let enum_caps: BTreeSet<String> = crate::Capability::ALL
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    assert_eq!(rust_caps, ts_caps, "capability constants diverged from TS");
+    assert_eq!(
+        rust_caps, enum_caps,
+        "Capability::ALL diverged from capability constants"
+    );
+
+    let rust_routes = mod_consts("route");
+    let ts_routes: BTreeSet<String> = crate::typescript::ROUTES
+        .iter()
+        .map(|(_, v)| (*v).to_owned())
+        .collect();
+    assert_eq!(rust_routes, ts_routes, "route constants diverged from TS");
+}
+
+fn receipt_wire_fields() -> BTreeSet<String> {
+    let schema = serde_json::to_value(schemars::schema_for!(crate::Receipt)).unwrap();
+    schema["properties"]
+        .as_object()
+        .expect("Receipt schema must define object properties")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+fn receipt_collision_errors(
+    file: &syn::File,
+    receipt_fields: &BTreeSet<String>,
+) -> (usize, Vec<String>) {
+    let mut checked = 0;
+    let mut errors = Vec::new();
+    for item in &file.items {
+        let syn::Item::Struct(st) = item else {
+            continue;
+        };
+        if is_cfg_test(&st.attrs) || !derives_serde(&st.attrs) {
+            continue;
+        }
+        let syn::Fields::Named(named) = &st.fields else {
+            continue;
+        };
+        let receipt_field = named
+            .named
+            .iter()
+            .find(|field| type_ident(&field.ty).is_some_and(|id| id == "Receipt"));
+        let Some(receipt_field) = receipt_field else {
+            continue;
+        };
+        if !serde_has_flatten(&receipt_field.attrs) {
+            errors.push(format!(
+                "{}.{} must carry #[serde(flatten)]",
+                st.ident,
+                receipt_field.ident.as_ref().unwrap()
+            ));
+            continue;
+        }
+        checked += 1;
+        let rename_all = serde_rename_all(&st.attrs);
+        for field in &named.named {
+            if std::ptr::eq(field, receipt_field) {
+                continue;
+            }
+            if serde_has_flatten(&field.attrs) {
+                errors.push(format!(
+                    "{}.{} uses #[serde(flatten)] alongside Receipt; flatten conflicts cannot be verified statically",
+                    st.ident,
+                    field.ident.as_ref().unwrap()
+                ));
+                continue;
+            }
+            for wire in effective_wire_names(field, &rename_all) {
+                if receipt_fields.contains(&wire) {
+                    errors.push(format!(
+                        "{}.{} (wire `{wire}`) collides with flattened Receipt field `{wire}`",
+                        st.ident,
+                        field.ident.as_ref().unwrap()
+                    ));
+                }
+            }
+        }
+    }
+    (checked, errors)
+}
+
+#[test]
+fn flattened_receipt_structs_never_collide_with_receipt_fields() {
+    let receipt_fields = receipt_wire_fields();
+    assert!(
+        receipt_fields.contains("commandId") && receipt_fields.contains("status"),
+        "unexpected Receipt schema fields: {receipt_fields:?}"
+    );
+    let mut checked = 0;
+    let mut errors = Vec::new();
+    for path in rust_sources() {
+        let file = syn::parse_file(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let (count, mut file_errors) = receipt_collision_errors(&file, &receipt_fields);
+        checked += count;
+        errors.append(&mut file_errors);
+    }
+    assert!(
+        errors.is_empty(),
+        "flattened Receipt audit failed: {errors:?}"
+    );
+    assert!(
+        checked >= 25,
+        "expected at least 25 flattened-Receipt structs, found {checked}"
+    );
+
+    // Negative checks: rename after key=value attrs, directional rename/rename_all,
+    // alias, second #[serde(flatten)], and non-flattened Receipt.
+    let bad = syn::parse_file(
+        r#"
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all(serialize = "camelCase"))]
+        struct RenamedCollision {
+            #[serde(flatten)]
+            pub receipt: Receipt,
+            #[serde(default, skip_serializing_if = "Option::is_none", rename = "status")]
+            pub link_status: Option<LinkStatus>,
+            #[serde(rename(serialize = "revision"))]
+            pub rev: u64,
+            #[serde(rename(serialize = "outerStatus"))]
+            pub status: Option<LinkStatus>,
+            #[serde(rename(deserialize = "commandId", deserialize = "outerCommandId"))]
+            pub repeated_de: String,
+            pub command_id: Id,
+            #[serde(alias = "status")]
+            pub extra: String,
+            #[serde(flatten)]
+            pub nested: Other,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct NestedReceipt {
+            pub receipt: Receipt,
+        }
+        "#,
+    )
+    .unwrap();
+    let (_, neg_errors) = receipt_collision_errors(&bad, &receipt_fields);
+    assert_eq!(neg_errors.len(), 8, "{neg_errors:?}");
+
+    // Positive directional override: serialize-only rename overrides the
+    // serialize-only `rename_all` without falsely colliding with `commandId`.
+    let good = syn::parse_file(
+        r#"
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all(serialize = "camelCase"))]
+        struct DirectionalOverrideOk {
+            #[serde(flatten)]
+            pub receipt: Receipt,
+            #[serde(rename(serialize = "outerCommandId"))]
+            pub command_id: Id,
+        }
+        "#,
+    )
+    .unwrap();
+    let (_, pos_errors) = receipt_collision_errors(&good, &receipt_fields);
+    assert!(pos_errors.is_empty(), "{pos_errors:?}");
 }

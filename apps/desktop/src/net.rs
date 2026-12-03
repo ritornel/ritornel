@@ -19,7 +19,7 @@ use ritornel_client::Client;
 use ritornel_client::local::LocalServer;
 use ritornel_contract::{
     CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, Id, MEDIA_TOKEN_PARAM,
-    Permission, ServerRole, ServerStatus, Topic, Versions, capability, route,
+    MIN_CONTRACT_VERSION, Permission, ServerRole, ServerStatus, Topic, Versions, capability, route,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Runtime};
@@ -116,6 +116,7 @@ impl Net {
                 kind: ClientKind::Desktop,
                 version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await?;
         let events = client.take_events();
@@ -142,7 +143,7 @@ impl Net {
         // A folder is this server's own: the link has nothing to do with it.
         let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
         client.subscribe(&topics).await?;
-        let token = client.media_token().await?.token;
+        let token = client.media_token().await?.token.into_inner();
         // A session of the local owner is `full`, and may read the status.
         let status = client.status().await.ok();
         let art = Arc::new(ArtHttp {

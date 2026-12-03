@@ -6,7 +6,8 @@ use std::path::Path;
 #[test]
 fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     use ritornel_client::contract::{
-        CONTRACT_VERSION, ClientKind, HelloParams, ListKind, ListOpenParams, Row,
+        CONTRACT_VERSION, ClientKind, HelloParams, ListKind, ListOpenParams, MIN_CONTRACT_VERSION,
+        Row,
     };
 
     let scratch = Scratch::new("ritornelctl-transcode-");
@@ -49,6 +50,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
                 version: "1".into(),
                 kind: ClientKind::Cli,
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
                 presence: None,
             })
             .await

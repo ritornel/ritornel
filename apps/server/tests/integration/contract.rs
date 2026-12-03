@@ -78,7 +78,9 @@ fn public_descriptor(running: &Running) -> PublicDescriptor {
         server_id: running.server.server_id(),
         name: "Ritornel server".to_owned(),
         role: ServerRole::Unassigned,
+        revision: 1,
         contract_version: CONTRACT_VERSION,
+        min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         capabilities: [
             capability::EVENTS_SERVERS,
             capability::EVENTS_LIBRARY,
@@ -123,6 +125,7 @@ fn hello() -> HelloParams {
         kind: ClientKind::Cli,
         version: "1.2.3".to_owned(),
         contract_version: CONTRACT_VERSION,
+        min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
     }
 }
 
@@ -218,6 +221,9 @@ async fn hello_answers_with_the_descriptor(via: Via) {
             server: public_descriptor(&running),
             permissions: TokenRole::Owner.permissions().to_vec(),
             token_role: Some(TokenRole::Owner),
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
             hub_permissions: None,
         }
     );
@@ -248,9 +254,11 @@ async fn hello_answers_with_the_descriptor(via: Via) {
             "contractVersion",
             "limits",
             "lists",
+            "minContractVersion",
             "name",
             "permissions",
             "publicKey",
+            "revision",
             "role",
             "serverId",
             "tokenRole"
@@ -810,6 +818,7 @@ async fn a_client_built_for_another_contract_version_is_refused(via: Via) {
     let client = running.connect(via).await;
     let other = HelloParams {
         contract_version: CONTRACT_VERSION + 1,
+        min_contract_version: CONTRACT_VERSION + 1,
         ..hello()
     };
     assert_eq!(
@@ -817,10 +826,22 @@ async fn a_client_built_for_another_contract_version_is_refused(via: Via) {
         (
             ErrorCode::Unsupported,
             false,
-            json!({ "contractVersion": CONTRACT_VERSION })
+            json!({
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+            })
         )
     );
     assert_eq!(refused(client.servers().await).0, ErrorCode::Invalid);
+
+    // An overlapping range is accepted and updates the client's descriptor cache.
+    let compatible = HelloParams {
+        contract_version: CONTRACT_VERSION + 1,
+        min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+        ..hello()
+    };
+    client.hello(&compatible).await.unwrap();
+    assert!(client.descriptor().is_some());
 }
 
 /// A connection that carries whatever text a test gives it, for the frames
@@ -1231,11 +1252,36 @@ async fn the_descriptor_signs_a_nonce_with_the_key_it_gives() {
         let key: [u8; 32] = hex::decode_array(descriptor.public_key.as_deref().unwrap()).unwrap();
         let proof: [u8; 64] = hex::decode_array(descriptor.proof.as_deref().unwrap()).unwrap();
         assert_eq!(hex::encode(&key), running.server.public_key());
-        let message = descriptor_proof(running.server.server_id(), &nonce);
+        let message = descriptor_proof(
+            running.server.server_id(),
+            descriptor.contract_version,
+            descriptor.min_contract_version,
+            &nonce,
+        );
         assert!(ritornel_engine::verify_signature(&key, &message, &proof));
-        // It proves this nonce, and no other.
-        let other = descriptor_proof(running.server.server_id(), &[0xa5; 16]);
-        assert!(!ritornel_engine::verify_signature(&key, &other, &proof));
+        // It proves this nonce and contract range, and no other.
+        for other in [
+            descriptor_proof(
+                running.server.server_id(),
+                descriptor.contract_version,
+                descriptor.min_contract_version,
+                &[0xa5; 16],
+            ),
+            descriptor_proof(
+                running.server.server_id(),
+                descriptor.contract_version + 1,
+                descriptor.min_contract_version,
+                &nonce,
+            ),
+            descriptor_proof(
+                running.server.server_id(),
+                descriptor.contract_version,
+                descriptor.min_contract_version.saturating_sub(1),
+                &nonce,
+            ),
+        ] {
+            assert!(!ritornel_engine::verify_signature(&key, &other, &proof));
+        }
         // Without a nonce it proves nothing, and a nonce too short, too long
         // or not hex is refused.
         assert_eq!(
@@ -1549,6 +1595,7 @@ async fn a_taken_default_port_falls_back_to_one_the_system_picks() {
                 "endpoint": format!("127.0.0.1:{}", endpoint.port()),
                 "serverId": server.server_id(),
                 "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
             })
         );
         let found = local::find(&scratch.data_dir()).await.unwrap();
@@ -1777,6 +1824,7 @@ async fn what_answers_for_a_live_server_and_is_not_it_is_sent_no_credential() {
                 "endpoint": endpoint,
                 "serverId": server_id,
                 "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
             });
             std::fs::write(dir.data_dir().join("server.json"), contents.to_string()).unwrap();
         };
@@ -1870,6 +1918,7 @@ async fn a_server_that_speaks_another_contract_version_is_not_connected_to() {
             "name": "from the future",
             "role": "hub",
             "contractVersion": CONTRACT_VERSION + 1,
+            "minContractVersion": CONTRACT_VERSION + 1,
             "capabilities": [],
             "limits": { "maxMessageBytes": 1024 },
         });
@@ -1882,6 +1931,7 @@ async fn a_server_that_speaks_another_contract_version_is_not_connected_to() {
             "endpoint": stranger.endpoint,
             "serverId": server_id,
             "contractVersion": CONTRACT_VERSION + 1,
+            "minContractVersion": CONTRACT_VERSION + 1,
         });
         std::fs::write(scratch.data_dir().join("server.json"), named.to_string()).unwrap();
 
@@ -1892,9 +1942,12 @@ async fn a_server_that_speaks_another_contract_version_is_not_connected_to() {
         assert_eq!(
             error.to_string(),
             format!(
-                "the server speaks contract version {} and this program version \
-                 {CONTRACT_VERSION}: use the two from one release",
-                CONTRACT_VERSION + 1
+                "the server speaks contract version {} (minimum {}) and this program speaks \
+                 {CONTRACT_VERSION} (minimum {}): update this program, which is older than the \
+                 server's minimum",
+                CONTRACT_VERSION + 1,
+                CONTRACT_VERSION + 1,
+                ritornel_contract::MIN_CONTRACT_VERSION,
             )
         );
     })

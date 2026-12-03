@@ -1180,37 +1180,38 @@ impl Core {
         &self,
         stores: &Stores,
         session: &Session,
-        method: &str,
+        method: super::DeviceMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
+        use super::DeviceMethod;
         let show_paths = session.has(Permission::FoldersManage);
         match method {
-            DevicesList::NAME => {
+            DeviceMethod::List => {
                 self.on_the_hub::<DevicesList>(stores, params, |at, _| self.devices_list(at))
             }
-            DevicesGet::NAME => self.on_the_hub::<DevicesGet>(stores, params, |at, p| {
+            DeviceMethod::Get => self.on_the_hub::<DevicesGet>(stores, params, |at, p| {
                 self.devices_get(at, p, show_paths)
             }),
-            DevicesFormats::NAME => self
+            DeviceMethod::Formats => self
                 .on_the_hub::<DevicesFormats>(stores, params, |at, p| self.devices_formats(at, p)),
-            DevicesActions::NAME => self.on_the_hub::<DevicesActions>(stores, params, |at, p| {
+            DeviceMethod::Actions => self.on_the_hub::<DevicesActions>(stores, params, |at, p| {
                 self.devices_actions(at, &p, show_paths)
             }),
-            DevicesMusic::NAME => {
+            DeviceMethod::Music => {
                 self.on_the_hub::<DevicesMusic>(stores, params, |at, p| self.devices_music(at, &p))
             }
-            DevicesUnmanaged::NAME => {
+            DeviceMethod::Unmanaged => {
                 self.on_the_hub::<DevicesUnmanaged>(stores, params, |at, p| {
                     self.devices_unmanaged(at, p)
                 })
             }
-            DevicesPlays::NAME => {
+            DeviceMethod::Plays => {
                 self.on_the_hub::<DevicesPlays>(stores, params, |at, p| self.devices_plays(at, p))
             }
-            DevicesSet::NAME => self.on_the_hub::<DevicesSet>(stores, params, |at, p| {
+            DeviceMethod::Set => self.on_the_hub::<DevicesSet>(stores, params, |at, p| {
                 self.devices_set(at, session, &p)
             }),
-            DevicesAddFolder::NAME => {
+            DeviceMethod::AddFolder => {
                 // Before the library, as `sources.add` takes the two: one
                 // folder is registered at a time, for a device or as a
                 // source, and what it is checked against stays so until it
@@ -1221,24 +1222,20 @@ impl Core {
                     self.devices_add_folder(at, &registering, session, &p)
                 })
             }
-            DevicesResolve::NAME => self
+            DeviceMethod::Resolve => self
                 .on_the_hub::<DevicesResolve>(stores, params, |at, p| self.devices_resolve(at, &p)),
-            DevicesSync::NAME => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
+            DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
                 self.devices_sync(at, stores, session, p, show_paths)
             }),
-            DevicesEject::NAME => {
+            DeviceMethod::Eject => {
                 self.on_the_hub::<DevicesEject>(stores, params, |at, p| self.devices_eject(at, p))
             }
-            DevicesForget::NAME => {
+            DeviceMethod::Forget => {
                 let both = self.backups().map(Backups::writing_both);
                 self.on_the_hub::<DevicesForget>(stores, params, |at, p| {
                     self.devices_forget(at, both, session, p)
                 })
             }
-            _ => Err(RpcError::new(
-                ErrorCode::Unsupported,
-                "this server has no such method",
-            )),
         }
     }
 
@@ -1674,16 +1671,16 @@ impl Core {
         let folder = target.kind == SyncDeviceKind::Folder;
         let mut changes = TargetChanges {
             id3v1: params.id3v1,
-            reserve_bytes: params.reserve_bytes,
+            reserve_bytes: params.reserve_bytes.into_change(),
             when_full: params.when_full,
             ..TargetChanges::default()
         };
         changes.name = params.name.as_deref().map(name).transpose()?;
-        if let Some(icon) = &params.icon_key {
-            if icon.as_deref().is_some_and(|key| !is_icon_key(key)) {
+        if let Some(icon) = params.icon_key.as_change() {
+            if icon.is_some_and(|key| !is_icon_key(key)) {
                 return Err(invalid("iconKey", "an icon's key is a lowercase word path"));
             }
-            changes.icon_key = Some(icon.clone());
+            changes.icon_key = Some(icon.cloned());
         }
         if let Some(ignored) = params.ignored {
             let was = target.setup == SyncDeviceSetup::Ignored;
@@ -1709,7 +1706,7 @@ impl Core {
         let known = crate::devices::known_description(self, &described);
         let family_edit = params.format.is_some()
             || params.id3v1.is_some()
-            || params.cover_px.is_some()
+            || !params.cover_px.is_omit()
             || params.read_plays.is_some()
             || params.scrobble_plays.is_some()
             || params.log_clock.is_some();
@@ -1733,7 +1730,7 @@ impl Core {
             Policy::of(format, &description.plays)
                 .map_err(|bad| invalid("format", bad.to_string()))?;
         }
-        if let Some(px) = params.cover_px {
+        if let Some(px) = params.cover_px.into_change() {
             if px.is_some_and(|px| !description.cover_px.contains(&px)) {
                 return Err(invalid(
                     "coverPx",
@@ -1742,7 +1739,7 @@ impl Core {
             }
             changes.cover_px = Some(px);
         }
-        if let Some(limit) = params.limit_bytes {
+        if let Some(limit) = params.limit_bytes.into_change() {
             if target.removable {
                 return Err(invalid(
                     "limitBytes",
@@ -1786,7 +1783,7 @@ impl Core {
             }
             changes.log_clock = Some(clock);
         }
-        if let Some(days) = params.remind_after_days {
+        if let Some(days) = params.remind_after_days.into_change() {
             if days == Some(0) {
                 return Err(invalid("remindAfterDays", "it is at least one day"));
             }

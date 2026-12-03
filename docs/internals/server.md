@@ -68,7 +68,7 @@ A sleeping hub is one its satellites cannot reach, but a satellite or a player s
 ```text
 <data-dir>/
   server.lock    exclusive lock held while running; contains the server PID
-  server.json    endpoint, PID, server ID, contract version; rewritten at each start
+  server.json    endpoint, PID, server ID, contract version, min contract version; rewritten at each start
   preparing.json PID and step, while a slow step runs before the server listens
   credential     local session token, readable only by the OS user
   config.toml    optional settings needed before a database opens

@@ -12,7 +12,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Permission, ServerRole, TokenRole, TrackSummary, hex};
+use crate::{
+    Id, Permission, Receipt, SecretString, SecretUrl, ServerRole, TokenRole, TrackSummary, hex,
+};
 
 /// The params of `link.invite`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,49 +44,89 @@ pub struct LinkInviteParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkInvite {
-    /// The link to give the satellite: `link.join` takes it. It holds a
-    /// secret, and works once.
-    pub link: String,
+    /// The link to give the satellite: `link.manage` (`join`) takes it. It
+    /// holds a secret, and works once.
+    pub link: SecretUrl,
     /// When it stops working, as Unix milliseconds.
     pub expires_at_ms: i64,
 }
 
-/// The params of `link.join`.
+/// The params of `link.manage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LinkManageParams {
+    /// Makes this server, which holds no library, the satellite of the hub
+    /// that made `link`. It checks that the hub holds the key the link names
+    /// before sending anything. A satellite joins its own hub again, as after
+    /// the hub was restored or unlinked it, and its link is replaced in one
+    /// step: the link it holds works until the new one is kept and used.
+    /// Another hub is refused until this server is unlinked.
+    Join {
+        /// The command's ID, made by the client.
+        idempotency_key: Id,
+        /// The link `link.invite` gave on the hub.
+        link: SecretUrl,
+    },
+    /// On a hub, ends a satellite's link: its sessions are revoked and its
+    /// connections closed, and its listens and its place in the library's
+    /// registry stay. On a satellite, ends its own link to its hub, whether or
+    /// not the hub answers: it holds no library again, and may join one. The
+    /// hub is not told, and takes the satellite's token until it is unlinked
+    /// there too.
+    Unlink {
+        /// The command's ID, made by the client.
+        idempotency_key: Id,
+        /// On a hub, the satellite to unlink. On a satellite, left out or its
+        /// hub's ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        server_id: Option<Id>,
+    },
+    /// On a satellite, replaces its link's token with a new one from its hub,
+    /// over the link's pinned TLS. The old token ends once the hub has seen
+    /// the new one used. Answers `unavailable`, with the reason
+    /// `rotation_unconfirmed`, when the new token is kept and the hub has not
+    /// yet seen it: it will at the next connection.
+    Rotate {
+        /// The command's ID, made by the client.
+        idempotency_key: Id,
+    },
+}
+
+impl LinkManageParams {
+    /// The command's idempotency key.
+    pub const fn idempotency_key(&self) -> Id {
+        match self {
+            Self::Join {
+                idempotency_key, ..
+            }
+            | Self::Unlink {
+                idempotency_key, ..
+            }
+            | Self::Rotate { idempotency_key } => *idempotency_key,
+        }
+    }
+}
+
+/// The result of `link.manage`: the receipt and this server's link status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LinkJoinParams {
-    /// The command's ID, made by the client.
-    pub idempotency_key: Id,
-    /// The link `link.invite` gave on the hub.
-    pub link: String,
+pub struct LinkManaged {
+    /// The receipt.
+    #[serde(flatten)]
+    pub receipt: Receipt,
+    /// This server's link status after the command.
+    pub link_status: LinkStatus,
 }
 
-/// The params of `link.unlink`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct LinkUnlinkParams {
-    /// The command's ID, made by the client.
-    pub idempotency_key: Id,
-    /// On a hub, the satellite to unlink. On a satellite, left out or its
-    /// hub's ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub server_id: Option<Id>,
-}
-
-/// The params of `link.rotate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct LinkRotateParams {
-    /// The command's ID, made by the client.
-    pub idempotency_key: Id,
-}
-
-/// The result of `link.status`, `link.join`, `link.unlink` and
-/// `link.rotate`.
+/// The result of `link.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -332,6 +374,9 @@ pub enum ListenTaken {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkListened {
+    /// The receipt.
+    #[serde(flatten)]
+    pub receipt: Receipt,
     /// What became of it.
     pub taken: ListenTaken,
 }
@@ -402,20 +447,13 @@ pub struct LinkRenewParams {
 }
 
 /// The result of `link.renew`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRenewed {
     /// The new link session's token. The one the satellite holds works
     /// until this one is used.
-    pub token: String,
-}
-
-/// The token is a secret.
-impl fmt::Debug for LinkRenewed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LinkRenewed").finish_non_exhaustive()
-    }
+    pub token: SecretString,
 }
 
 /// What a satellite signs to renew its link session: a fixed label, the
@@ -439,7 +477,7 @@ pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32], attempt: 
 #[serde(rename_all = "camelCase")]
 pub struct LinkRequest {
     /// The invite's secret, as hex.
-    pub secret: String,
+    pub secret: SecretString,
     /// The satellite's server ID.
     pub server_id: Id,
     /// The satellite's name.
@@ -447,12 +485,14 @@ pub struct LinkRequest {
     /// The satellite's public key, as 64 hex digits.
     pub public_key: String,
     /// The signature, as 128 hex digits, of [`link_request_proof`] for the
-    /// hub, this server, this contract version and this secret: proof that
+    /// hub, this server, its contract range, and this secret: proof that
     /// the satellite holds its key, which also binds what it asks to it.
     pub proof: String,
-    /// The [contract version](crate::CONTRACT_VERSION) the satellite
-    /// speaks. A hub refuses another.
+    /// The [contract version](crate::CONTRACT_VERSION) the satellite speaks.
     pub contract_version: u32,
+    /// The minimum [contract version](crate::MIN_CONTRACT_VERSION) the
+    /// satellite accepts.
+    pub min_contract_version: u32,
 }
 
 /// What the hub answers a satellite that joined.
@@ -461,7 +501,7 @@ pub struct LinkRequest {
 #[serde(rename_all = "camelCase")]
 pub struct LinkGranted {
     /// The link session's token, which the satellite presents from now on.
-    pub token: String,
+    pub token: SecretString,
     /// The library the hub holds.
     pub library_id: Id,
     /// The hub epoch.
@@ -469,17 +509,24 @@ pub struct LinkGranted {
 }
 
 /// What a satellite signs to prove it holds its key when it joins: a fixed
-/// label, the hub's ID, the satellite's own ID, the contract version it
-/// speaks and the invite's secret. The signature is good for this hub, this
-/// invite and this request alone: whoever reads a join cannot send it again
-/// as another server or another release.
-pub fn link_request_proof(hub: Id, satellite: Id, contract_version: u32, secret: &[u8]) -> Vec<u8> {
-    const LABEL: &[u8] = b"ritornel link request proof v2\0";
-    let mut message = Vec::with_capacity(LABEL.len() + 16 + 16 + 4 + secret.len());
+/// label, the hub's ID, the satellite's own ID, its contract version and
+/// compatibility floor, and the invite's secret. The signature is good for
+/// this hub, this invite and this request alone: whoever reads a join cannot
+/// send it again as another server or another contract range.
+pub fn link_request_proof(
+    hub: Id,
+    satellite: Id,
+    contract_version: u32,
+    min_contract_version: u32,
+    secret: &[u8],
+) -> Vec<u8> {
+    const LABEL: &[u8] = b"ritornel link request proof v3\0";
+    let mut message = Vec::with_capacity(LABEL.len() + 16 + 16 + 4 + 4 + secret.len());
     message.extend_from_slice(LABEL);
     message.extend_from_slice(hub.as_bytes());
     message.extend_from_slice(satellite.as_bytes());
     message.extend_from_slice(&contract_version.to_be_bytes());
+    message.extend_from_slice(&min_contract_version.to_be_bytes());
     message.extend_from_slice(secret);
     message
 }
@@ -559,20 +606,23 @@ mod tests {
         let hub = Id::from_bytes([1; 16]);
         let satellite = Id::from_bytes([2; 16]);
         let secret = [9; 32];
-        let proof = link_request_proof(hub, satellite, 8, &secret);
-        assert!(proof.starts_with(b"ritornel link request proof v2\0"));
+        let proof = link_request_proof(hub, satellite, 14, 13, &secret);
+        assert!(proof.starts_with(b"ritornel link request proof v3\0"));
         for other in [
-            link_request_proof(Id::from_bytes([3; 16]), satellite, 8, &secret),
-            link_request_proof(hub, Id::from_bytes([3; 16]), 8, &secret),
-            link_request_proof(hub, satellite, 7, &secret),
-            link_request_proof(hub, satellite, 8, &[8; 32]),
+            link_request_proof(Id::from_bytes([3; 16]), satellite, 14, 13, &secret),
+            link_request_proof(hub, Id::from_bytes([3; 16]), 14, 13, &secret),
+            link_request_proof(hub, satellite, 15, 13, &secret),
+            link_request_proof(hub, satellite, 14, 14, &secret),
+            link_request_proof(hub, satellite, 14, 13, &[8; 32]),
         ] {
             assert_ne!(proof, other);
         }
-        // What a satellite of the release before signed is not this.
+        // What a satellite of an earlier proof version signed is not this.
         let before = [
-            b"ritornel link request proof v1\0".as_slice(),
+            b"ritornel link request proof v2\0".as_slice(),
             hub.as_bytes(),
+            satellite.as_bytes(),
+            &14u32.to_be_bytes(),
             &secret,
         ]
         .concat();
@@ -595,9 +645,61 @@ mod tests {
             assert_ne!(proof, other);
         }
         let renewed = LinkRenewed {
-            token: "secret".to_owned(),
+            token: SecretString::new("secret"),
         };
         assert!(!format!("{renewed:?}").contains("secret"));
+        let granted = LinkGranted {
+            token: SecretString::new("SENTINEL_GRANTED"),
+            library_id: hub,
+            epoch: 1,
+        };
+        assert!(!format!("{granted:?}").contains("SENTINEL"));
+        let invite_wire = LinkInvite {
+            link: SecretUrl::new("ritornel://link/hub#SENTINEL_INVITE"),
+            expires_at_ms: 1,
+        };
+        assert!(!format!("{invite_wire:?}").contains("SENTINEL"));
+    }
+
+    #[test]
+    fn link_managed_and_listened_round_trip_with_flattened_receipt() {
+        let managed = LinkManaged {
+            receipt: Receipt {
+                command_id: Id::from_bytes([7; 16]),
+                status: crate::ReceiptStatus::Done,
+                revision: None,
+            },
+            link_status: LinkStatus {
+                role: ServerRole::Unassigned,
+                hub: None,
+                satellites: Vec::new(),
+                awake: Awake::Never,
+                kept_awake: false,
+            },
+        };
+        let encoded = serde_json::to_value(&managed).unwrap();
+        assert_eq!(encoded["status"], "done");
+        assert_eq!(encoded["linkStatus"]["role"], "unassigned");
+        assert_eq!(
+            serde_json::from_value::<LinkManaged>(encoded).unwrap(),
+            managed
+        );
+
+        let listened = LinkListened {
+            receipt: Receipt {
+                command_id: Id::from_bytes([8; 16]),
+                status: crate::ReceiptStatus::Done,
+                revision: None,
+            },
+            taken: ListenTaken::Stored,
+        };
+        let encoded = serde_json::to_value(listened).unwrap();
+        assert_eq!(encoded["status"], "done");
+        assert_eq!(encoded["taken"], "stored");
+        assert_eq!(
+            serde_json::from_value::<LinkListened>(encoded).unwrap(),
+            listened
+        );
     }
 
     fn invite() -> InviteLink {

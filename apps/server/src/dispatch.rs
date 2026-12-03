@@ -12,31 +12,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use ritornel_contract::methods::{
-    self, AlbumGet, ArtistGet, ArtistsImportPictures, ArtistsPictureFolders, CorrectionsAnswer,
-    CorrectionsAnswers, CorrectionsConfirm, CorrectionsDecline, CorrectionsDiscs, CorrectionsGet,
-    CorrectionsKeepApart, CorrectionsList, CorrectionsLookup, CorrectionsPreview,
-    CorrectionsSummaryCall, CorrectionsUndo, DevicesEject, DevicesForget, DevicesFormats,
-    EventsSubscribe, EventsUnsubscribe, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
-    HistoryExport, HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetZones,
-    HistoryStreamCall, HistoryTrack, HistoryZones, IdentityDryRun, IdentityReview, ImportsApply,
-    ImportsDryRun, ImportsGet, ImportsList, ImportsStage, ImportsUndo, InspectConflicts,
-    InspectDbCall, InspectEntity, InspectPlay, InspectRuntime, InspectTable, JobsCancel, JobsGet,
-    JobsList, LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart,
-    LastfmSignOut, LastfmStatusCall, LastfmSync, LibraryCreate, LibraryRevisions, LibrarySearch,
-    LibrarySetSettings, LibrarySetWatching, LibrarySettingsCall, LibraryStats, LinkConfirm,
-    LinkCopiesCall, LinkInvite, LinkJoin, LinkListen, LinkPing, LinkRenew, LinkRotate,
-    LinkStatusCall, LinkTracksCall, LinkUnlink, ListClose, ListLocate, ListOpen, ListSectionsCall,
-    ListWindowCall, MediaTokenCall, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay,
-    PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSkip, PlaybackStop, QueueAdd, QueueClear,
-    QueueMove, QueueRemove, QueueWindow, RatingsSet, RecordDismiss, ScanStart, ServerBackup,
-    ServerHello, ServerLogsCall, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
-    SourcesAdd, SourcesList, SourcesTracks, TracksGet,
+    self, CorrectionsLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport,
+    ImportsStage, InspectRuntime, LibraryCreate, Method, MethodId, ServerBackup, ServerLogsCall,
 };
 use ritornel_contract::{
-    ART_SIZES, CONTRACT_VERSION, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams, Id,
-    LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport, MAX_CLIENT_TEXT,
-    OnSatellite, Permission, PublicDescriptor, Receipt, ReceiptStatus, Request, Response, RpcError,
-    ServerInfo, ServerRole, ServersEvent, Versions, capability, descriptor_proof, hex,
+    ART_SIZES, CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, Event, Frame, FreeDisk,
+    HelloParams, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport,
+    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor, Receipt,
+    ReceiptStatus, Request, Response, RpcError, ServerInfo, ServerRole, ServersEvent, Topic,
+    Versions, capability, descriptor_proof, hex, legacy_contract_version,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION, ServerIdentity,
@@ -63,6 +47,25 @@ mod devices;
 #[cfg(not(feature = "portable-sync"))]
 #[path = "dispatch/no_devices.rs"]
 mod devices;
+
+/// Exhaustive discriminant for `devices.*` calls shared by both portable-sync
+/// and headless builds.
+#[derive(Debug, Clone, Copy)]
+enum DeviceMethod {
+    List,
+    Get,
+    Formats,
+    Actions,
+    Music,
+    Unmanaged,
+    Plays,
+    Set,
+    AddFolder,
+    Resolve,
+    Sync,
+    Eject,
+    Forget,
+}
 mod export;
 mod external;
 mod handoff;
@@ -294,6 +297,8 @@ pub(crate) struct Core {
     /// changes made, so that a join, which does wait on the hub, finds out
     /// whether one was made meanwhile.
     own_link: Mutex<u64>,
+    #[cfg(test)]
+    own_link_waiters: std::sync::atomic::AtomicUsize,
     /// Held by a rotation of this server's link token from its first call to
     /// the hub to its last, so that there is one at a time.
     rotating: Mutex<()>,
@@ -335,6 +340,10 @@ struct This {
     role: ServerRole,
     /// Counts the changes to this server's status since it started.
     revision: u64,
+    /// Last hub device-sync support reflected in `revision`.
+    hub_syncs_devices: Option<bool>,
+    /// Last hub metadata snapshot reflected in `revision`.
+    hub_info: Option<crate::uplink::HubInfo>,
 }
 
 #[derive(Debug, Default)]
@@ -446,6 +455,8 @@ impl Core {
             naming: Mutex::default(),
             linking: Mutex::default(),
             own_link: Mutex::default(),
+            #[cfg(test)]
+            own_link_waiters: std::sync::atomic::AtomicUsize::new(0),
             rotating: Mutex::default(),
             clock,
             entropy,
@@ -462,6 +473,8 @@ impl Core {
                 name: identity.name.clone(),
                 role: role(identity.role),
                 revision: 1,
+                hub_syncs_devices: None,
+                hub_info: None,
             }),
             stores: RwLock::new(Some(stores)),
             sessions: Mutex::default(),
@@ -659,6 +672,18 @@ impl Core {
         lock(&self.sessions).open.get(&session.id()).cloned()
     }
 
+    /// Acquires `self.own_link` to serialize server role and hub-link changes.
+    fn lock_own_link(&self) -> MutexGuard<'_, u64> {
+        #[cfg(test)]
+        self.own_link_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let guard = lock(&self.own_link);
+        #[cfg(test)]
+        self.own_link_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        guard
+    }
+
     /// Tells every session that follows this server's status that its hub
     /// began or stopped answering: their status, which carries the hub's,
     /// has changed.
@@ -779,10 +804,31 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// What the server says about itself to anyone who asks. With a
-    /// nonce, it proves it holds its key by signing it.
-    pub(crate) fn public_descriptor(&self, nonce: Option<&[u8]>) -> PublicDescriptor {
-        let this = lock(&self.this);
+    /// Synchronizes `this` with the current uplink snapshot when this server is
+    /// a satellite, advancing `this.revision` if the hub's device-sync flag or
+    /// advertised metadata changed since the last observation. Returns whether
+    /// anything changed.
+    fn sync_hub(&self, this: &mut This) -> bool {
+        let (syncs, info) = if this.role == ServerRole::Satellite {
+            self.uplink()
+                .as_deref()
+                .map_or((None, None), crate::uplink::Uplink::snapshot)
+        } else {
+            (None, None)
+        };
+        if this.hub_syncs_devices != syncs || this.hub_info != info {
+            this.hub_syncs_devices = syncs;
+            this.hub_info = info;
+            this.revision += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The capability flags this server currently advertises for a consistent
+    /// `this` topology snapshot.
+    fn capabilities_for(&self, this: &This) -> Vec<String> {
         let mut capabilities = [
             capability::EVENTS_SERVERS,
             capability::EVENTS_LIBRARY,
@@ -801,9 +847,7 @@ impl Core {
             ServerRole::Hub => cfg!(feature = "portable-sync"),
             // Clients read this descriptor at hello and keep it while the hub
             // reconnects. Only a hub that has answered can rule devices out.
-            ServerRole::Satellite => {
-                self.uplink().and_then(|link| link.hub_syncs_devices()) != Some(false)
-            }
+            ServerRole::Satellite => this.hub_syncs_devices != Some(false),
             ServerRole::Unassigned => false,
         };
         if syncs_devices {
@@ -815,11 +859,21 @@ impl Core {
         if self.catalogue().is_some() {
             capabilities.push(capability::CORRECTIONS_LOOKUP.to_owned());
         }
+        if cfg!(feature = "lastfm") && matches!(this.role, ServerRole::Hub) {
+            capabilities.push(capability::LASTFM.to_owned());
+        }
+        capabilities
+    }
+
+    fn public_descriptor_for(&self, this: &This, nonce: Option<&[u8]>) -> PublicDescriptor {
+        let capabilities = self.capabilities_for(this);
         PublicDescriptor {
             server_id: self.server_id,
             name: this.name.clone(),
             role: this.role,
+            revision: this.revision,
             contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
             capabilities,
             limits: Limits {
                 max_message_bytes: MAX_MESSAGE_BYTES as u64,
@@ -831,9 +885,34 @@ impl Core {
             art_sizes: ART_SIZES.to_vec(),
             public_key: Some(self.public_key()),
             proof: nonce.map(|nonce| {
-                hex::encode(&self.signer.sign(&descriptor_proof(self.server_id, nonce)))
+                hex::encode(&self.signer.sign(&descriptor_proof(
+                    self.server_id,
+                    CONTRACT_VERSION,
+                    MIN_CONTRACT_VERSION,
+                    nonce,
+                )))
             }),
         }
+    }
+
+    fn servers_event_for(&self, this: &This) -> ServersEvent {
+        let hub = this.hub_info.as_ref();
+        ServersEvent {
+            server: self.info(this),
+            capabilities: self.capabilities_for(this),
+            hub_permissions: hub.map(|info| info.permissions.clone()),
+            hub_contract_version: hub.map(|info| info.contract_version),
+            hub_min_contract_version: hub.map(|info| info.min_contract_version),
+            hub_capabilities: hub.map(|info| info.capabilities.clone()),
+        }
+    }
+
+    /// What the server says about itself to anyone who asks. With a
+    /// nonce, it proves it holds its key by signing it.
+    pub(crate) fn public_descriptor(&self, nonce: Option<&[u8]>) -> PublicDescriptor {
+        let mut this = lock(&self.this);
+        self.sync_hub(&mut this);
+        self.public_descriptor_for(&this, nonce)
     }
 
     /// Attaches the shared audio telemetry collector created when restoring
@@ -1098,10 +1177,10 @@ impl Core {
     /// every session that subscribed to the `servers` topic. The event is a
     /// hint sent after the commit.
     fn changed(&self, this: &mut This) {
-        this.revision += 1;
-        let event = Event::Servers(ServersEvent {
-            server: self.info(this),
-        });
+        if !self.sync_hub(this) {
+            this.revision += 1;
+        }
+        let event = Event::Servers(self.servers_event_for(this));
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
         }
@@ -1207,12 +1286,13 @@ impl Core {
         mut params: Option<Value>,
         tracks_known: bool,
     ) -> Result<Value, RpcError> {
-        let Some(row) = methods::method(method) else {
+        let Some(method_id) = MethodId::from_name(method) else {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
                 "this server has no such method",
             ));
         };
+        let row = method_id.info();
         // A call that was waiting its turn as its link session was revoked.
         if session.peer().is_some() && session.is_closed() {
             return Err(RpcError::new(
@@ -1220,7 +1300,7 @@ impl Core {
                 "the session has closed",
             ));
         }
-        if !session.greeted() && row.name != ServerHello::NAME {
+        if !session.greeted() && method_id != MethodId::ServerHello {
             return Err(
                 RpcError::new(ErrorCode::Invalid, "the first call is server.hello")
                     .with_detail("reason", "hello_required"),
@@ -1261,8 +1341,10 @@ impl Core {
             }
         }
         // Route diagnostic calls targeting a linked satellite before taking the stores.
-        if matches!(method, InspectRuntime::NAME | ServerLogsCall::NAME)
-            && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
+        if matches!(
+            method_id,
+            MethodId::InspectRuntime | MethodId::ServerLogsCall
+        ) && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
             && !target.is_null()
         {
             let target: Id = serde_json::from_value(target.clone())
@@ -1287,7 +1369,7 @@ impl Core {
         // Route before taking the stores: a player may need this hub to answer
         // a library call before it can answer the controller.
         let mut external = None;
-        if players::is_player_method(method)
+        if row.player_routed
             && let Some(target) = params.as_ref().and_then(|p| p.get("player"))
             && !target.is_null()
         {
@@ -1327,379 +1409,644 @@ impl Core {
                 }
             }
         }
-        match method {
-            CorrectionsLookup::NAME => {
-                return run::<CorrectionsLookup>(params, |params| {
-                    self.corrections_lookup(session, &params)
-                });
+        let show_paths = session.has(Permission::FoldersManage);
+        // The player a call to one is carried out on, once its params are read.
+        let on = |stores: &Stores| match external {
+            Some(id) => self.external_player(stores, id),
+            None => Ok(Arc::clone(&self.own)),
+        };
+        match method_id {
+            // Calls that do not acquire the stores lock (network/disk walks,
+            // session subscriptions, or cross-player coordination).
+            MethodId::CorrectionsLookup => run::<methods::CorrectionsLookup>(params, |params| {
+                self.corrections_lookup(session, &params)
+            }),
+            MethodId::LinkHandoff => Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "only the verified hub can hand off a queue",
+            )),
+            MethodId::PlaybackMove => {
+                run::<methods::PlaybackMove>(params, |p| self.move_playback(p))
             }
-            methods::LinkHandoff::NAME => {
-                return Err(RpcError::new(
-                    ErrorCode::Forbidden,
-                    "only the verified hub can hand off a queue",
-                ));
-            }
-            methods::PlaybackMove::NAME => {
-                return run::<methods::PlaybackMove>(params, |p| self.move_playback(p));
-            }
-            methods::PlaybackSetMediaTarget::NAME => {
-                return run::<methods::PlaybackSetMediaTarget>(params, |p| {
+            MethodId::PlaybackSetMediaTarget => {
+                run::<methods::PlaybackSetMediaTarget>(params, |p| {
                     self.set_media_target(session, p)
-                });
+                })
             }
-            EventsSubscribe::NAME => {
-                return run::<EventsSubscribe>(params, |p| {
-                    self.change_subscription(session, p, true)
-                });
+            MethodId::EventsSubscribe => run::<methods::EventsSubscribe>(params, |p| {
+                self.change_subscription(session, p, true)
+            }),
+            MethodId::EventsUnsubscribe => run::<methods::EventsUnsubscribe>(params, |p| {
+                self.change_subscription(session, p, false)
+            }),
+            MethodId::InspectRuntime => {
+                run::<methods::InspectRuntime>(params, |_| self.inspect_runtime())
             }
-            EventsUnsubscribe::NAME => {
-                return run::<EventsUnsubscribe>(params, |p| {
-                    self.change_subscription(session, p, false)
-                });
+            MethodId::ServerLogsCall => {
+                run::<methods::ServerLogsCall>(params, |params| self.server_logs(&params))
             }
-            InspectRuntime::NAME => {
-                return run::<InspectRuntime>(params, |_| self.inspect_runtime());
+            MethodId::ServerHello => self.run_hello(session, params),
+            MethodId::ServerStatus => {
+                self.run_stored::<methods::ServerStatus>(external, params, |stores, _| {
+                    self.status(stores, show_paths)
+                })
             }
-            ServerLogsCall::NAME => {
-                return run::<ServerLogsCall>(params, |params| self.server_logs(&params));
+            MethodId::PlayersListCall => {
+                self.run_stored::<methods::PlayersListCall>(external, params, |_, _| {
+                    self.players_list()
+                })
             }
-            _ => {}
+            MethodId::ServersList => {
+                self.run_stored::<methods::ServersList>(external, params, |_, _| {
+                    let mut this = lock(&self.this);
+                    self.sync_hub(&mut this);
+                    Ok(ritornel_contract::ServersList {
+                        servers: vec![self.info(&this)],
+                    })
+                })
+            }
+            // Each of these may give the hub a folder to watch.
+            MethodId::LibraryCreate => {
+                self.run_stored::<methods::LibraryCreate>(external, params, |stores, params| {
+                    let created = self.create_library(stores, session, &params);
+                    self.wake_watch();
+                    self.look_at_devices();
+                    created
+                })
+            }
+            MethodId::SourcesList => {
+                self.run_stored::<methods::SourcesList>(external, params, |stores, _| {
+                    self.sources_list(stores, show_paths)
+                })
+            }
+            MethodId::SourcesAdd => {
+                self.run_stored::<methods::SourcesAdd>(external, params, |stores, params| {
+                    let added = self.sources_add(stores, session, &params);
+                    self.wake_watch();
+                    added
+                })
+            }
+            MethodId::TranscodeStart => {
+                self.run_stored::<methods::TranscodeStart>(external, params, |stores, p| {
+                    self.start_transcode(stores, session, p, show_paths)
+                })
+            }
+            MethodId::TranscodePrune => {
+                self.run_stored::<methods::TranscodePrune>(external, params, |stores, p| {
+                    self.enqueue_transcode::<methods::TranscodePrune>(
+                        stores,
+                        session,
+                        &p,
+                        p.idempotency_key,
+                        show_paths,
+                        || Ok("{}".into()),
+                    )
+                })
+            }
+            MethodId::DevicesList => self.run_device(session, DeviceMethod::List, params),
+            MethodId::DevicesGet => self.run_device(session, DeviceMethod::Get, params),
+            MethodId::DevicesFormats => self.run_device(session, DeviceMethod::Formats, params),
+            MethodId::DevicesActions => self.run_device(session, DeviceMethod::Actions, params),
+            MethodId::DevicesMusic => self.run_device(session, DeviceMethod::Music, params),
+            MethodId::DevicesUnmanaged => self.run_device(session, DeviceMethod::Unmanaged, params),
+            MethodId::DevicesPlays => self.run_device(session, DeviceMethod::Plays, params),
+            MethodId::DevicesSet => self.run_device(session, DeviceMethod::Set, params),
+            MethodId::DevicesAddFolder => self.run_device(session, DeviceMethod::AddFolder, params),
+            MethodId::DevicesResolve => self.run_device(session, DeviceMethod::Resolve, params),
+            MethodId::DevicesSync => self.run_device(session, DeviceMethod::Sync, params),
+            MethodId::DevicesEject => self.run_device(session, DeviceMethod::Eject, params),
+            MethodId::DevicesForget => self.run_device(session, DeviceMethod::Forget, params),
+            MethodId::ScanStart => {
+                self.run_stored::<methods::ScanStart>(external, params, |stores, params| {
+                    self.scan_start(stores, session, &params, show_paths)
+                })
+            }
+            MethodId::LibrarySetWatching => self.run_stored::<methods::LibrarySetWatching>(
+                external,
+                params,
+                |stores, params| self.library_set_watching(stores, &params),
+            ),
+            MethodId::ServerBackup => {
+                self.run_stored::<methods::ServerBackup>(external, params, |stores, params| {
+                    self.server_backup(stores, &params, show_paths)
+                })
+            }
+            MethodId::ArtistsPictureFolders => {
+                self.run_stored::<methods::ArtistsPictureFolders>(external, params, |stores, _| {
+                    self.artists_picture_folders(stores)
+                })
+            }
+            MethodId::ArtistsImportPictures => self.run_stored::<methods::ArtistsImportPictures>(
+                external,
+                params,
+                |stores, params| {
+                    let imported = self.artists_import_pictures(stores, session, &params);
+                    self.wake_watch();
+                    imported
+                },
+            ),
+            MethodId::JobsList => {
+                self.run_stored::<methods::JobsList>(external, params, |stores, _| {
+                    self.jobs_list(stores, show_paths)
+                })
+            }
+            MethodId::JobsGet => {
+                self.run_stored::<methods::JobsGet>(external, params, |stores, params| {
+                    self.jobs_get(stores, &params, show_paths)
+                })
+            }
+            MethodId::JobsCancel => {
+                self.run_stored::<methods::JobsCancel>(external, params, |stores, params| {
+                    self.jobs_cancel(stores, &params, session)
+                })
+            }
+            MethodId::LibraryStats => {
+                self.run_stored::<methods::LibraryStats>(external, params, |stores, _| {
+                    self.library_stats(stores)
+                })
+            }
+            MethodId::IdentityDryRun => {
+                self.run_stored::<methods::IdentityDryRun>(external, params, |stores, params| {
+                    self.identity_dry_run(stores, &params)
+                })
+            }
+            MethodId::IdentityReview => {
+                self.run_stored::<methods::IdentityReview>(external, params, |stores, _| {
+                    self.identity_review(stores)
+                })
+            }
+            MethodId::CorrectionsDiscs => {
+                self.run_stored::<methods::CorrectionsDiscs>(external, params, |stores, params| {
+                    self.corrections_discs(stores, &params)
+                })
+            }
+            MethodId::LibrarySettingsCall => {
+                self.run_stored::<methods::LibrarySettingsCall>(external, params, |stores, _| {
+                    self.library_settings(stores)
+                })
+            }
+            MethodId::LibrarySetSettings => self.run_stored::<methods::LibrarySetSettings>(
+                external,
+                params,
+                |stores, params| self.library_set_settings(stores, session, &params),
+            ),
+            MethodId::CorrectionsSummaryCall => {
+                self.run_stored::<methods::CorrectionsSummaryCall>(external, params, |stores, _| {
+                    self.corrections_summary(stores)
+                })
+            }
+            MethodId::CorrectionsList => {
+                self.run_stored::<methods::CorrectionsList>(external, params, |stores, _| {
+                    self.corrections_list(stores)
+                })
+            }
+            MethodId::CorrectionsGet => {
+                self.run_stored::<methods::CorrectionsGet>(external, params, |stores, params| {
+                    self.corrections_get(stores, &params)
+                })
+            }
+            MethodId::CorrectionsPreview => self.run_stored::<methods::CorrectionsPreview>(
+                external,
+                params,
+                |stores, params| self.corrections_preview(stores, &params),
+            ),
+            MethodId::CorrectionsConfirm => self.run_stored::<methods::CorrectionsConfirm>(
+                external,
+                params,
+                |stores, params| self.corrections_confirm(stores, session, &params),
+            ),
+            MethodId::CorrectionsUndo => {
+                self.run_stored::<methods::CorrectionsUndo>(external, params, |stores, params| {
+                    self.corrections_undo(stores, session, &params)
+                })
+            }
+            MethodId::CorrectionsDecline => self.run_stored::<methods::CorrectionsDecline>(
+                external,
+                params,
+                |stores, params| self.corrections_decline(stores, session, &params),
+            ),
+            MethodId::CorrectionsKeepApart => self.run_stored::<methods::CorrectionsKeepApart>(
+                external,
+                params,
+                |stores, params| self.corrections_keep_apart(stores, session, &params),
+            ),
+            MethodId::CorrectionsAnswers => self.run_stored::<methods::CorrectionsAnswers>(
+                external,
+                params,
+                |stores, params| self.corrections_answers(stores, params),
+            ),
+            MethodId::CorrectionsAnswer => {
+                self.run_stored::<methods::CorrectionsAnswer>(external, params, |stores, params| {
+                    self.corrections_answer(stores, &params)
+                })
+            }
+            MethodId::ListOpen => {
+                self.run_stored::<methods::ListOpen>(external, params, |stores, params| {
+                    self.list_open(stores, session, params)
+                })
+            }
+            MethodId::ListWindowCall => {
+                self.run_stored::<methods::ListWindowCall>(external, params, |stores, params| {
+                    Self::list_window(stores, session, params)
+                })
+            }
+            MethodId::ListSectionsCall => {
+                self.run_stored::<methods::ListSectionsCall>(external, params, |_, params| {
+                    Self::list_sections(session, &params)
+                })
+            }
+            MethodId::ListLocate => {
+                self.run_stored::<methods::ListLocate>(external, params, |stores, params| {
+                    Self::list_locate(stores, session, &params)
+                })
+            }
+            MethodId::ListClose => {
+                self.run_stored::<methods::ListClose>(external, params, |_, params| {
+                    Ok(Self::list_close(session, &params))
+                })
+            }
+            MethodId::LibrarySearch => {
+                self.run_stored::<methods::LibrarySearch>(external, params, |stores, params| {
+                    Self::library_search(stores, &params)
+                })
+            }
+            MethodId::AlbumGet => {
+                self.run_stored::<methods::AlbumGet>(external, params, |stores, params| {
+                    self.album_get(stores, &params)
+                })
+            }
+            MethodId::ArtistGet => {
+                self.run_stored::<methods::ArtistGet>(external, params, |stores, params| {
+                    self.artist_get(stores, &params)
+                })
+            }
+            MethodId::MediaTokenCall => {
+                self.run_stored::<methods::MediaTokenCall>(external, params, |_, _| {
+                    self.media_token(session)
+                })
+            }
+            MethodId::PlaybackGet => {
+                self.run_stored::<methods::PlaybackGet>(external, params, |stores, _| {
+                    self.playback_get(&*on(stores)?)
+                })
+            }
+            MethodId::PlaybackPlay => {
+                self.run_stored::<methods::PlaybackPlay>(external, params, |stores, params| {
+                    self.playback_play(stores, &*on(stores)?, session, &params, tracks_known)
+                })
+            }
+            MethodId::PlaybackPause => {
+                self.run_stored::<methods::PlaybackPause>(external, params, |stores, params| {
+                    self.playback_pause(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::PlaybackResume => {
+                self.run_stored::<methods::PlaybackResume>(external, params, |stores, params| {
+                    self.playback_resume(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::PlaybackStop => {
+                self.run_stored::<methods::PlaybackStop>(external, params, |stores, params| {
+                    self.playback_stop(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::PlaybackSeek => {
+                self.run_stored::<methods::PlaybackSeek>(external, params, |stores, params| {
+                    self.playback_seek(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::PlaybackSkip => {
+                self.run_stored::<methods::PlaybackSkip>(external, params, |stores, params| {
+                    self.playback_skip(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::PlaybackJump => {
+                self.run_stored::<methods::PlaybackJump>(external, params, |stores, params| {
+                    self.playback_jump(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::PlaybackSet => {
+                self.run_stored::<methods::PlaybackSet>(external, params, |stores, params| {
+                    match self.fixed_volume_answer(stores, external, &params)? {
+                        Some(answer) => Ok(answer),
+                        None => self.playback_set(stores, &*on(stores)?, &params),
+                    }
+                })
+            }
+            MethodId::QueueWindow => {
+                self.run_stored::<methods::QueueWindow>(external, params, |stores, params| {
+                    self.queue_window(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::QueueAdd => {
+                self.run_stored::<methods::QueueAdd>(external, params, |stores, params| {
+                    self.queue_add(stores, &*on(stores)?, session, &params, tracks_known)
+                })
+            }
+            MethodId::QueueRemove => {
+                self.run_stored::<methods::QueueRemove>(external, params, |stores, params| {
+                    self.queue_remove(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::QueueMove => {
+                self.run_stored::<methods::QueueMove>(external, params, |stores, params| {
+                    self.queue_move(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::QueueClear => {
+                self.run_stored::<methods::QueueClear>(external, params, |stores, params| {
+                    self.queue_clear(stores, &*on(stores)?, &params)
+                })
+            }
+            MethodId::RatingsSet => {
+                self.run_stored::<methods::RatingsSet>(external, params, |stores, params| {
+                    self.ratings_set(stores, session, &params)
+                })
+            }
+            MethodId::SourcesTracks => {
+                self.run_stored::<methods::SourcesTracks>(external, params, |stores, params| {
+                    self.sources_tracks(stores, &params)
+                })
+            }
+            MethodId::HistoryRecent => {
+                self.run_stored::<methods::HistoryRecent>(external, params, |stores, params| {
+                    self.history_recent(stores, &params)
+                })
+            }
+            MethodId::HistoryOnThisDay => {
+                self.run_stored::<methods::HistoryOnThisDay>(external, params, |stores, params| {
+                    self.history_on_this_day(stores, &params)
+                })
+            }
+            MethodId::HistoryArtist => {
+                self.run_stored::<methods::HistoryArtist>(external, params, |stores, params| {
+                    self.history_artist(stores, &params)
+                })
+            }
+            MethodId::HistoryAlbum => {
+                self.run_stored::<methods::HistoryAlbum>(external, params, |stores, params| {
+                    self.history_album(stores, &params)
+                })
+            }
+            MethodId::HistoryArtists => {
+                self.run_stored::<methods::HistoryArtists>(external, params, |stores, params| {
+                    self.history_artists(stores, &params)
+                })
+            }
+            MethodId::HistoryAlbums => {
+                self.run_stored::<methods::HistoryAlbums>(external, params, |stores, params| {
+                    self.history_albums(stores, &params)
+                })
+            }
+            MethodId::HistoryTrack => {
+                self.run_stored::<methods::HistoryTrack>(external, params, |stores, params| {
+                    self.history_track(stores, &params)
+                })
+            }
+            MethodId::HistoryStreamCall => {
+                self.run_stored::<methods::HistoryStreamCall>(external, params, |stores, _| {
+                    self.history_stream(stores)
+                })
+            }
+            MethodId::HistoryRebuild => {
+                self.run_stored::<methods::HistoryRebuild>(external, params, |stores, params| {
+                    self.history_rebuild(stores, session, &params)
+                })
+            }
+            MethodId::HistoryExport => {
+                self.run_stored::<methods::HistoryExport>(external, params, |stores, params| {
+                    self.history_export(stores, &params)
+                })
+            }
+            MethodId::RecordDismiss => {
+                self.run_stored::<methods::RecordDismiss>(external, params, |stores, params| {
+                    self.record_dismiss(stores, &params)
+                })
+            }
+            MethodId::LinkInvite => {
+                self.run_stored::<methods::LinkInvite>(external, params, |stores, params| {
+                    self.link_invite(stores, session, &params)
+                })
+            }
+            MethodId::LinkManage => {
+                self.run_stored::<methods::LinkManage>(external, params, |stores, params| {
+                    self.link_manage(stores, session, &params)
+                })
+            }
+            MethodId::LinkStatusCall => {
+                self.run_stored::<methods::LinkStatusCall>(external, params, |stores, _| {
+                    self.link_status(stores)
+                })
+            }
+            MethodId::LinkTracksCall => {
+                self.run_stored::<methods::LinkTracksCall>(external, params, |stores, params| {
+                    self.link_tracks(stores, &params)
+                })
+            }
+            MethodId::LinkCopiesCall => {
+                self.run_stored::<methods::LinkCopiesCall>(external, params, |stores, params| {
+                    self.link_copies(stores, &params)
+                })
+            }
+            MethodId::LinkListen => {
+                self.run_stored::<methods::LinkListen>(external, params, |stores, params| {
+                    self.link_listen(stores, session, params)
+                })
+            }
+            MethodId::LinkEvent => {
+                self.run_stored::<methods::LinkEvent>(external, params, |_, report| {
+                    self.link_event(session, report)
+                })
+            }
+            MethodId::LinkPing => {
+                self.run_stored::<methods::LinkPing>(external, params, |_, params| {
+                    self.link_ping(session, params)
+                })
+            }
+            MethodId::LinkRenew => {
+                self.run_stored::<methods::LinkRenew>(external, params, |stores, params| {
+                    self.link_renew(stores, session, &params)
+                })
+            }
+            MethodId::LinkConfirm => {
+                self.run_stored::<methods::LinkConfirm>(external, params, |stores, _| {
+                    self.link_confirm(stores, session)?;
+                    Ok(ritornel_contract::NoParams {})
+                })
+            }
+            MethodId::ServerSettingsCall => {
+                self.run_stored::<methods::ServerSettingsCall>(external, params, |stores, _| {
+                    self.server_settings(stores, show_paths)
+                })
+            }
+            MethodId::ServerSetSettings => {
+                self.run_stored::<methods::ServerSetSettings>(external, params, |stores, params| {
+                    self.server_set_settings(stores, &params, show_paths)
+                })
+            }
+            MethodId::HistoryZones => {
+                self.run_stored::<methods::HistoryZones>(external, params, |stores, _| {
+                    self.history_zones(stores)
+                })
+            }
+            MethodId::HistorySetZones => {
+                self.run_stored::<methods::HistorySetZones>(external, params, |stores, params| {
+                    self.history_set_zones(stores, session, &params)
+                })
+            }
+            MethodId::TracksGet => {
+                self.run_stored::<methods::TracksGet>(external, params, |stores, params| {
+                    self.tracks_get(stores, &params)
+                })
+            }
+            MethodId::LastfmStatusCall => {
+                self.run_stored::<methods::LastfmStatusCall>(external, params, |stores, _| {
+                    self.lastfm_status(stores)
+                })
+            }
+            MethodId::LastfmSignInStart => {
+                self.run_stored::<methods::LastfmSignInStart>(external, params, |_, _| {
+                    self.lastfm_sign_in_start()
+                })
+            }
+            MethodId::LastfmSignInFinish => self.run_stored::<methods::LastfmSignInFinish>(
+                external,
+                params,
+                |stores, params| self.lastfm_sign_in_finish(stores, session, &params),
+            ),
+            MethodId::LastfmSignOut => {
+                self.run_stored::<methods::LastfmSignOut>(external, params, |stores, params| {
+                    self.lastfm_sign_out(stores, &params)
+                })
+            }
+            MethodId::LastfmSync => {
+                self.run_stored::<methods::LastfmSync>(external, params, |stores, params| {
+                    self.lastfm_sync(stores, session, &params, show_paths)
+                })
+            }
+            MethodId::LastfmSetScrobbling => self.run_stored::<methods::LastfmSetScrobbling>(
+                external,
+                params,
+                |stores, params| self.lastfm_set_scrobbling(stores, &params),
+            ),
+            MethodId::ImportsStage => {
+                self.run_stored::<methods::ImportsStage>(external, params, |stores, params| {
+                    self.imports_stage(stores, &params)
+                })
+            }
+            MethodId::ImportsDryRun => {
+                self.run_stored::<methods::ImportsDryRun>(external, params, |stores, params| {
+                    self.imports_dry_run(stores, session, &params, show_paths)
+                })
+            }
+            MethodId::ImportsApply => {
+                self.run_stored::<methods::ImportsApply>(external, params, |stores, params| {
+                    self.imports_apply(stores, session, &params, show_paths)
+                })
+            }
+            MethodId::ImportsUndo => {
+                self.run_stored::<methods::ImportsUndo>(external, params, |stores, params| {
+                    self.imports_undo(stores, session, &params, show_paths)
+                })
+            }
+            MethodId::ImportsGet => {
+                self.run_stored::<methods::ImportsGet>(external, params, |stores, params| {
+                    self.imports_get(stores, &params)
+                })
+            }
+            MethodId::ImportsList => {
+                self.run_stored::<methods::ImportsList>(external, params, |stores, _| {
+                    self.imports_list(stores)
+                })
+            }
+            MethodId::LastfmReportCall => {
+                self.run_stored::<methods::LastfmReportCall>(external, params, |stores, params| {
+                    self.lastfm_report(stores, &params)
+                })
+            }
+            MethodId::InspectDbCall => {
+                self.run_stored::<methods::InspectDbCall>(external, params, |stores, _| {
+                    self.inspect_db(stores)
+                })
+            }
+            MethodId::InspectTable => {
+                self.run_stored::<methods::InspectTable>(external, params, |stores, params| {
+                    self.inspect_table(stores, &params, show_paths)
+                })
+            }
+            MethodId::InspectEntity => {
+                self.run_stored::<methods::InspectEntity>(external, params, |stores, params| {
+                    self.inspect_entity(stores, &params, show_paths)
+                })
+            }
+            MethodId::InspectPlay => {
+                self.run_stored::<methods::InspectPlay>(external, params, |stores, params| {
+                    self.inspect_play(stores, &params)
+                })
+            }
+            MethodId::InspectConflicts => {
+                self.run_stored::<methods::InspectConflicts>(external, params, |stores, params| {
+                    self.inspect_conflicts(stores, &params, show_paths)
+                })
+            }
+            MethodId::LibraryRevisions => {
+                self.run_stored::<methods::LibraryRevisions>(external, params, |stores, params| {
+                    self.library_revisions(stores, &params)
+                })
+            }
         }
-        // Shutdown waits for local handlers to finish using the stores.
-        // Calls routed to the hub or another player, and local diagnostics that
-        // do disk walks outside the stores lock, have already returned.
+    }
+
+    /// Acquires the stores lock (which shutdown waits on) and runs `work` for
+    /// one typed method.
+    fn run_stored<M: Method>(
+        &self,
+        external: Option<Id>,
+        params: Option<Value>,
+        work: impl FnOnce(&Stores, M::Params) -> Result<M::Result, RpcError>,
+    ) -> Result<Value, RpcError> {
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores
             .as_ref()
             .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
-        let show_paths = session.has(Permission::FoldersManage);
         if let Some(id) = external
-            && let Some(answer) = self.read_unused(id, method, params.as_ref())
+            && let Some(answer) = self.read_unused(id, M::NAME, params.as_ref())
         {
             return answer;
         }
-        // The player a call to one is carried out on, once its params are read.
-        let on = || match external {
-            Some(id) => self.external_player(stores, id),
-            None => Ok(Arc::clone(&self.own)),
-        };
-        match row.name {
-            ServerHello::NAME => {
-                run::<ServerHello>(params, |hello| self.hello(stores, session, &hello))
-            }
-            ServerStatus::NAME => run::<ServerStatus>(params, |_| self.status(stores, show_paths)),
-            methods::PlayersListCall::NAME => {
-                run::<methods::PlayersListCall>(params, |_| self.players_list())
-            }
-            ServersList::NAME => run::<ServersList>(params, |_| {
-                Ok(ritornel_contract::ServersList {
-                    servers: vec![self.info(&lock(&self.this))],
-                })
-            }),
-            // Each of these may give the hub a folder to watch.
-            LibraryCreate::NAME => run::<LibraryCreate>(params, |params| {
-                let created = self.create_library(stores, session, &params);
-                self.wake_watch();
-                self.look_at_devices();
-                created
-            }),
-            SourcesList::NAME => {
-                run::<SourcesList>(params, |_| self.sources_list(stores, show_paths))
-            }
-            SourcesAdd::NAME => run::<SourcesAdd>(params, |params| {
-                let added = self.sources_add(stores, session, &params);
-                self.wake_watch();
-                added
-            }),
-            methods::TranscodeStart::NAME => run::<methods::TranscodeStart>(params, |p| {
-                self.start_transcode(stores, session, p, show_paths)
-            }),
-            methods::TranscodePrune::NAME => run::<methods::TranscodePrune>(params, |p| {
-                self.enqueue_transcode::<methods::TranscodePrune>(
-                    stores,
-                    session,
-                    &p,
-                    p.idempotency_key,
-                    show_paths,
-                    || Ok("{}".into()),
-                )
-            }),
-            name if name.starts_with("devices.") => {
-                self.devices_call(stores, session, name, params)
-            }
-            ScanStart::NAME => run::<ScanStart>(params, |params| {
-                self.scan_start(stores, session, &params, show_paths)
-            }),
-            LibrarySetWatching::NAME => run::<LibrarySetWatching>(params, |params| {
-                self.library_set_watching(stores, &params)
-            }),
-            ServerBackup::NAME => run::<ServerBackup>(params, |params| {
-                self.server_backup(stores, &params, show_paths)
-            }),
-            ArtistsPictureFolders::NAME => {
-                run::<ArtistsPictureFolders>(params, |_| self.artists_picture_folders(stores))
-            }
-            ArtistsImportPictures::NAME => run::<ArtistsImportPictures>(params, |params| {
-                let imported = self.artists_import_pictures(stores, session, &params);
-                self.wake_watch();
-                imported
-            }),
-            JobsList::NAME => run::<JobsList>(params, |_| self.jobs_list(stores, show_paths)),
-            JobsGet::NAME => {
-                run::<JobsGet>(params, |params| self.jobs_get(stores, &params, show_paths))
-            }
-            JobsCancel::NAME => {
-                run::<JobsCancel>(params, |params| self.jobs_cancel(stores, &params, session))
-            }
-            LibraryStats::NAME => run::<LibraryStats>(params, |_| self.library_stats(stores)),
-            IdentityDryRun::NAME => {
-                run::<IdentityDryRun>(params, |params| self.identity_dry_run(stores, &params))
-            }
-            IdentityReview::NAME => run::<IdentityReview>(params, |_| self.identity_review(stores)),
-            CorrectionsDiscs::NAME => {
-                run::<CorrectionsDiscs>(params, |params| self.corrections_discs(stores, &params))
-            }
-            LibrarySettingsCall::NAME => {
-                run::<LibrarySettingsCall>(params, |_| self.library_settings(stores))
-            }
-            LibrarySetSettings::NAME => run::<LibrarySetSettings>(params, |params| {
-                self.library_set_settings(stores, session, &params)
-            }),
-            CorrectionsSummaryCall::NAME => {
-                run::<CorrectionsSummaryCall>(params, |_| self.corrections_summary(stores))
-            }
-            CorrectionsList::NAME => {
-                run::<CorrectionsList>(params, |_| self.corrections_list(stores))
-            }
-            CorrectionsGet::NAME => {
-                run::<CorrectionsGet>(params, |params| self.corrections_get(stores, &params))
-            }
-            CorrectionsPreview::NAME => run::<CorrectionsPreview>(params, |params| {
-                self.corrections_preview(stores, &params)
-            }),
-            CorrectionsConfirm::NAME => run::<CorrectionsConfirm>(params, |params| {
-                self.corrections_confirm(stores, session, &params)
-            }),
-            CorrectionsUndo::NAME => run::<CorrectionsUndo>(params, |params| {
-                self.corrections_undo(stores, session, &params)
-            }),
-            CorrectionsDecline::NAME => run::<CorrectionsDecline>(params, |params| {
-                self.corrections_decline(stores, session, &params)
-            }),
-            CorrectionsKeepApart::NAME => run::<CorrectionsKeepApart>(params, |params| {
-                self.corrections_keep_apart(stores, session, &params)
-            }),
-            CorrectionsAnswers::NAME => {
-                run::<CorrectionsAnswers>(params, |params| self.corrections_answers(stores, params))
-            }
-            CorrectionsAnswer::NAME => {
-                run::<CorrectionsAnswer>(params, |params| self.corrections_answer(stores, &params))
-            }
-            ListOpen::NAME => {
-                run::<ListOpen>(params, |params| self.list_open(stores, session, params))
-            }
-            ListWindowCall::NAME => {
-                run::<ListWindowCall>(params, |params| Self::list_window(stores, session, params))
-            }
-            ListSectionsCall::NAME => {
-                run::<ListSectionsCall>(params, |params| Self::list_sections(session, &params))
-            }
-            ListLocate::NAME => {
-                run::<ListLocate>(params, |params| Self::list_locate(stores, session, &params))
-            }
-            ListClose::NAME => {
-                run::<ListClose>(params, |params| Ok(Self::list_close(session, &params)))
-            }
-            LibrarySearch::NAME => {
-                run::<LibrarySearch>(params, |params| Self::library_search(stores, &params))
-            }
-            AlbumGet::NAME => run::<AlbumGet>(params, |params| self.album_get(stores, &params)),
-            ArtistGet::NAME => run::<ArtistGet>(params, |params| self.artist_get(stores, &params)),
-            MediaTokenCall::NAME => run::<MediaTokenCall>(params, |_| self.media_token(session)),
-            PlaybackGet::NAME => run::<PlaybackGet>(params, |_| self.playback_get(&*on()?)),
-            PlaybackPlay::NAME => run::<PlaybackPlay>(params, |params| {
-                self.playback_play(stores, &*on()?, session, &params, tracks_known)
-            }),
-            PlaybackPause::NAME => run::<PlaybackPause>(params, |params| {
-                self.playback_pause(stores, &*on()?, &params)
-            }),
-            PlaybackResume::NAME => run::<PlaybackResume>(params, |params| {
-                self.playback_resume(stores, &*on()?, &params)
-            }),
-            PlaybackStop::NAME => run::<PlaybackStop>(params, |params| {
-                self.playback_stop(stores, &*on()?, &params)
-            }),
-            PlaybackSeek::NAME => run::<PlaybackSeek>(params, |params| {
-                self.playback_seek(stores, &*on()?, &params)
-            }),
-            PlaybackSkip::NAME => run::<PlaybackSkip>(params, |params| {
-                self.playback_skip(stores, &*on()?, &params)
-            }),
-            PlaybackJump::NAME => run::<PlaybackJump>(params, |params| {
-                self.playback_jump(stores, &*on()?, &params)
-            }),
-            PlaybackSet::NAME => run::<PlaybackSet>(params, |params| {
-                match self.fixed_volume_answer(stores, external, &params)? {
-                    Some(answer) => Ok(answer),
-                    None => self.playback_set(stores, &*on()?, &params),
-                }
-            }),
-            QueueWindow::NAME => {
-                run::<QueueWindow>(params, |params| self.queue_window(stores, &*on()?, &params))
-            }
-            QueueAdd::NAME => run::<QueueAdd>(params, |params| {
-                self.queue_add(stores, &*on()?, session, &params, tracks_known)
-            }),
-            QueueRemove::NAME => {
-                run::<QueueRemove>(params, |params| self.queue_remove(stores, &*on()?, &params))
-            }
-            QueueMove::NAME => {
-                run::<QueueMove>(params, |params| self.queue_move(stores, &*on()?, &params))
-            }
-            QueueClear::NAME => {
-                run::<QueueClear>(params, |params| self.queue_clear(stores, &*on()?, &params))
-            }
-            RatingsSet::NAME => {
-                run::<RatingsSet>(params, |params| self.ratings_set(stores, session, &params))
-            }
-            SourcesTracks::NAME => {
-                run::<SourcesTracks>(params, |params| self.sources_tracks(stores, &params))
-            }
-            HistoryRecent::NAME => {
-                run::<HistoryRecent>(params, |params| self.history_recent(stores, &params))
-            }
-            HistoryOnThisDay::NAME => {
-                run::<HistoryOnThisDay>(params, |params| self.history_on_this_day(stores, &params))
-            }
-            HistoryArtist::NAME => {
-                run::<HistoryArtist>(params, |params| self.history_artist(stores, &params))
-            }
-            HistoryAlbum::NAME => {
-                run::<HistoryAlbum>(params, |params| self.history_album(stores, &params))
-            }
-            HistoryArtists::NAME => {
-                run::<HistoryArtists>(params, |params| self.history_artists(stores, &params))
-            }
-            HistoryAlbums::NAME => {
-                run::<HistoryAlbums>(params, |params| self.history_albums(stores, &params))
-            }
-            HistoryTrack::NAME => {
-                run::<HistoryTrack>(params, |params| self.history_track(stores, &params))
-            }
-            HistoryStreamCall::NAME => {
-                run::<HistoryStreamCall>(params, |_| self.history_stream(stores))
-            }
-            HistoryRebuild::NAME => run::<HistoryRebuild>(params, |params| {
-                self.history_rebuild(stores, session, &params)
-            }),
-            HistoryExport::NAME => {
-                run::<HistoryExport>(params, |params| self.history_export(stores, &params))
-            }
-            RecordDismiss::NAME => {
-                run::<RecordDismiss>(params, |params| self.record_dismiss(stores, &params))
-            }
-            LinkInvite::NAME => {
-                run::<LinkInvite>(params, |params| self.link_invite(stores, session, &params))
-            }
-            LinkJoin::NAME => {
-                run::<LinkJoin>(params, |params| self.link_join(stores, session, &params))
-            }
-            LinkUnlink::NAME => {
-                run::<LinkUnlink>(params, |params| self.link_unlink(stores, session, &params))
-            }
-            LinkRotate::NAME => {
-                run::<LinkRotate>(params, |params| self.link_rotate(stores, session, &params))
-            }
-            LinkStatusCall::NAME => run::<LinkStatusCall>(params, |_| self.link_status(stores)),
-            LinkTracksCall::NAME => {
-                run::<LinkTracksCall>(params, |params| self.link_tracks(stores, &params))
-            }
-            LinkCopiesCall::NAME => {
-                run::<LinkCopiesCall>(params, |params| self.link_copies(stores, &params))
-            }
-            LinkListen::NAME => {
-                run::<LinkListen>(params, |params| self.link_listen(stores, session, params))
-            }
-            methods::LinkEvent::NAME => {
-                run::<methods::LinkEvent>(params, |report| self.link_event(session, report))
-            }
-            LinkPing::NAME => run::<LinkPing>(params, |params| self.link_ping(session, params)),
-            LinkRenew::NAME => {
-                run::<LinkRenew>(params, |params| self.link_renew(stores, session, &params))
-            }
-            LinkConfirm::NAME => run::<LinkConfirm>(params, |_| {
-                self.link_confirm(stores, session)?;
-                Ok(ritornel_contract::NoParams {})
-            }),
-            ServerSettingsCall::NAME => {
-                run::<ServerSettingsCall>(params, |_| self.server_settings(stores, show_paths))
-            }
-            ServerSetSettings::NAME => run::<ServerSetSettings>(params, |params| {
-                self.server_set_settings(stores, &params, show_paths)
-            }),
-            HistoryZones::NAME => run::<HistoryZones>(params, |_| self.history_zones(stores)),
-            HistorySetZones::NAME => run::<HistorySetZones>(params, |params| {
-                self.history_set_zones(stores, session, &params)
-            }),
-            TracksGet::NAME => run::<TracksGet>(params, |params| self.tracks_get(stores, &params)),
-            LastfmStatusCall::NAME => {
-                run::<LastfmStatusCall>(params, |_| self.lastfm_status(stores))
-            }
-            LastfmSignInStart::NAME => {
-                run::<LastfmSignInStart>(params, |_| self.lastfm_sign_in_start())
-            }
-            LastfmSignInFinish::NAME => run::<LastfmSignInFinish>(params, |params| {
-                self.lastfm_sign_in_finish(stores, session, &params)
-            }),
-            LastfmSignOut::NAME => {
-                run::<LastfmSignOut>(params, |params| self.lastfm_sign_out(stores, &params))
-            }
-            LastfmSync::NAME => run::<LastfmSync>(params, |params| {
-                self.lastfm_sync(stores, session, &params, show_paths)
-            }),
-            LastfmSetScrobbling::NAME => run::<LastfmSetScrobbling>(params, |params| {
-                self.lastfm_set_scrobbling(stores, &params)
-            }),
-            ImportsStage::NAME => {
-                run::<ImportsStage>(params, |params| self.imports_stage(stores, &params))
-            }
-            ImportsDryRun::NAME => run::<ImportsDryRun>(params, |params| {
-                self.imports_dry_run(stores, session, &params, show_paths)
-            }),
-            ImportsApply::NAME => run::<ImportsApply>(params, |params| {
-                self.imports_apply(stores, session, &params, show_paths)
-            }),
-            ImportsUndo::NAME => run::<ImportsUndo>(params, |params| {
-                self.imports_undo(stores, session, &params, show_paths)
-            }),
-            ImportsGet::NAME => {
-                run::<ImportsGet>(params, |params| self.imports_get(stores, &params))
-            }
-            ImportsList::NAME => run::<ImportsList>(params, |_| self.imports_list(stores)),
-            LastfmReportCall::NAME => {
-                run::<LastfmReportCall>(params, |params| self.lastfm_report(stores, &params))
-            }
-            InspectDbCall::NAME => run::<InspectDbCall>(params, |_| self.inspect_db(stores)),
-            InspectTable::NAME => run::<InspectTable>(params, |params| {
-                self.inspect_table(stores, &params, show_paths)
-            }),
-            InspectEntity::NAME => run::<InspectEntity>(params, |params| {
-                self.inspect_entity(stores, &params, show_paths)
-            }),
-            InspectPlay::NAME => {
-                run::<InspectPlay>(params, |params| self.inspect_play(stores, &params))
-            }
-            InspectConflicts::NAME => run::<InspectConflicts>(params, |params| {
-                self.inspect_conflicts(stores, &params, show_paths)
-            }),
-            LibraryRevisions::NAME => {
-                run::<LibraryRevisions>(params, |params| self.library_revisions(stores, &params))
-            }
-            _ => Err(RpcError::new(
-                ErrorCode::Internal,
-                format!("{} is in the method table and has no handler", row.name),
-            )),
+        run::<M>(params, |params| work(stores, params))
+    }
+
+    fn run_device(
+        &self,
+        session: &Session,
+        method: DeviceMethod,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
+        let stores = stores
+            .as_ref()
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+        self.devices_call(stores, session, method, params)
+    }
+
+    fn run_hello(&self, session: &Session, params: Option<Value>) -> Result<Value, RpcError> {
+        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
+        let stores = stores
+            .as_ref()
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
+        // Older peers (< v14) omit `minContractVersion`. Surface an explicit
+        // incompatible-version refusal so they report "update this server"
+        // instead of a generic parameter parse error.
+        if params.as_ref().and_then(legacy_contract_version).is_some() {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "this server speaks an incompatible version of the contract",
+            )
+            .with_detail("contractVersion", CONTRACT_VERSION)
+            .with_detail("minContractVersion", MIN_CONTRACT_VERSION));
         }
+        run::<methods::ServerHello>(params, |hello| self.hello(stores, session, &hello))
     }
 
     fn change_subscription(
@@ -1745,9 +2092,15 @@ impl Core {
                 uplink.unsubscribe(&shared, player, &params.topics);
             }
         }
+        let server = (add && player.is_none() && topics.contains(&Topic::Servers)).then(|| {
+            let mut this = lock(&self.this);
+            self.sync_hub(&mut this);
+            self.servers_event_for(&this)
+        });
         Ok(ritornel_contract::Subscriptions {
             player: params.player,
             topics,
+            server,
         })
     }
 
@@ -1770,12 +2123,21 @@ impl Core {
         session: &Session,
         hello: &HelloParams,
     ) -> Result<Descriptor, RpcError> {
-        if hello.contract_version != CONTRACT_VERSION {
+        let peer_range = ContractRange::new(hello.contract_version, hello.min_contract_version);
+        if !peer_range.is_valid() {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                "minContractVersion must be between 1 and contractVersion",
+            )
+            .with_detail("field", "minContractVersion"));
+        }
+        if !ContractRange::CURRENT.overlaps(peer_range) {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
-                "this server speaks another version of the contract",
+                "this server speaks an incompatible version of the contract",
             )
-            .with_detail("contractVersion", CONTRACT_VERSION));
+            .with_detail("contractVersion", CONTRACT_VERSION)
+            .with_detail("minContractVersion", MIN_CONTRACT_VERSION));
         }
         for (field, text) in [("name", &hello.name), ("version", &hello.version)] {
             if text.is_empty() || text.chars().count() > MAX_CLIENT_TEXT {
@@ -1817,11 +2179,19 @@ impl Core {
         {
             lastfm.client_opened();
         }
+        let mut this = lock(&self.this);
+        self.sync_hub(&mut this);
+        let server = self.public_descriptor_for(&this, None);
+        let hub = this.hub_info.clone();
+        drop(this);
         Ok(Descriptor {
-            server: self.public_descriptor(None),
+            server,
             permissions: session.permissions().to_vec(),
             token_role: session.grant().effective_role(),
-            hub_permissions: self.uplink().and_then(|uplink| uplink.hub_permissions()),
+            hub_permissions: hub.as_ref().map(|info| info.permissions.clone()),
+            hub_contract_version: hub.as_ref().map(|info| info.contract_version),
+            hub_min_contract_version: hub.as_ref().map(|info| info.min_contract_version),
+            hub_capabilities: hub.map(|info| info.capabilities),
         })
     }
 
@@ -1941,6 +2311,11 @@ impl Core {
                 }
             })?,
             None => {
+                // Serialize server role transitions with `link_join` and
+                // `leave_hub` so a concurrent unlink cannot overwrite
+                // `this.role` back to `Unassigned` after `library.create`
+                // records `Hub`.
+                let changing = self.lock_own_link();
                 let (created, written) = self
                     .new_library(stores, request, params.idempotency_key)
                     .map_err(failed)?;
@@ -1951,6 +2326,7 @@ impl Core {
                 this.role = ServerRole::Hub;
                 self.changed(&mut this);
                 drop(this);
+                drop(changing);
                 self.start_discovery();
                 written
             }
@@ -2106,7 +2482,13 @@ mod tests {
     use crate::testing::core;
 
     fn hello() -> Value {
-        json!({ "name": "test", "kind": "cli", "version": "1.2.3", "contractVersion": CONTRACT_VERSION })
+        json!({
+            "name": "test",
+            "kind": "cli",
+            "version": "1.2.3",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": MIN_CONTRACT_VERSION,
+        })
     }
 
     /// Calls a method and returns its result, or the contract's code and
@@ -2321,7 +2703,9 @@ mod tests {
                 "serverId": core.server_id().to_string(),
                 "name": "desk",
                 "role": "unassigned",
+                "revision": 1,
                 "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": MIN_CONTRACT_VERSION,
                 "capabilities": ["events.servers", "events.library", "lists", "media.art", "link"],
                 "limits": {
                     "maxMessageBytes": 1_048_576,
@@ -2369,14 +2753,47 @@ mod tests {
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         let mut other = hello();
         other["contractVersion"] = json!(CONTRACT_VERSION + 1);
+        other["minContractVersion"] = json!(CONTRACT_VERSION + 1);
         assert_eq!(
             call(&core, &session, "server.hello", Some(other)),
             Err((
                 ErrorCode::Unsupported,
-                json!({ "contractVersion": CONTRACT_VERSION })
+                json!({
+                    "contractVersion": CONTRACT_VERSION,
+                    "minContractVersion": MIN_CONTRACT_VERSION,
+                })
             ))
         );
         assert!(!session.greeted());
+    }
+
+    #[test]
+    fn hello_accepts_overlapping_contract_range_and_rejects_inverted_range() {
+        let (core, _scratch) = core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let mut inverted = hello();
+        inverted["minContractVersion"] = json!(CONTRACT_VERSION + 1);
+        assert_eq!(
+            call(&core, &session, "server.hello", Some(inverted))
+                .unwrap_err()
+                .0,
+            ErrorCode::Invalid
+        );
+        let mut zero_floor = hello();
+        zero_floor["minContractVersion"] = json!(0);
+        assert_eq!(
+            call(&core, &session, "server.hello", Some(zero_floor))
+                .unwrap_err()
+                .0,
+            ErrorCode::Invalid
+        );
+        assert!(!session.greeted());
+
+        let mut overlapping = hello();
+        overlapping["contractVersion"] = json!(CONTRACT_VERSION + 1);
+        overlapping["minContractVersion"] = json!(MIN_CONTRACT_VERSION);
+        call(&core, &session, "server.hello", Some(overlapping)).unwrap();
+        assert!(session.greeted());
     }
 
     #[test]
@@ -3386,10 +3803,9 @@ mod tests {
         let subscribed = greeted(&core, SessionGrant::OWNER);
         let other = greeted(&core, SessionGrant::OWNER);
         let subscribe = Some(json!({ "topics": ["servers"] }));
-        assert_eq!(
-            call(&core, &subscribed, "events.subscribe", subscribe.clone()).unwrap(),
-            json!({ "topics": ["servers"] })
-        );
+        let sub = call(&core, &subscribed, "events.subscribe", subscribe.clone()).unwrap();
+        assert_eq!(sub["topics"], json!(["servers"]));
+        assert_eq!(sub["server"]["server"]["revision"], json!(1));
 
         core.rename("attic").unwrap();
         other.reply(marker());
@@ -3408,6 +3824,13 @@ mod tests {
                         "reachable": true,
                         "revision": 2,
                     },
+                    "capabilities": [
+                        capability::EVENTS_SERVERS,
+                        capability::EVENTS_LIBRARY,
+                        capability::LISTS,
+                        capability::MEDIA_ART,
+                        capability::LINK,
+                    ],
                 })),
             })
             .encode()
@@ -3687,5 +4110,234 @@ mod tests {
         unknown["archivePath"] = json!("MARKED_PATH");
         let refused = run::<ImportsStage>(Some(unknown), |_| unreachable!()).unwrap_err();
         assert!(!refused.message.contains("MARKED"), "{}", refused.message);
+    }
+
+    #[tokio::test]
+    async fn satellite_descriptor_snapshots_uplink_and_advances_revision() {
+        let (core, _scratch) = core();
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        *core.uplink.write().unwrap() = Some(Arc::clone(&uplink));
+        lock(&core.this).role = ServerRole::Satellite;
+
+        let greet = || {
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            let value = call(&core, &session, "server.hello", Some(hello())).unwrap();
+            serde_json::from_value::<Descriptor>(value).unwrap()
+        };
+
+        // Before the hub has answered, the satellite assumes devices until told
+        // otherwise and reports no hub metadata at revision 1.
+        let before = greet();
+        assert_eq!(before.server.revision, 1);
+        assert!(
+            before
+                .server
+                .capabilities
+                .contains(&capability::DEVICES.to_owned())
+        );
+        assert!(before.hub_capabilities.is_none());
+
+        // Hub answers without `devices`; even before `hub_changed()` runs, the
+        // next hello advances revision and reflects both fields consistently.
+        uplink.answered_for_test(crate::uplink::HubInfo {
+            permissions: vec![Permission::LibraryRead],
+            contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
+            capabilities: vec![capability::LISTS.to_owned()],
+        });
+        let answered = greet();
+        assert_eq!(answered.server.revision, 2);
+        assert!(
+            !answered
+                .server
+                .capabilities
+                .contains(&capability::DEVICES.to_owned())
+        );
+        assert_eq!(
+            answered.hub_capabilities.as_deref(),
+            Some(&[capability::LISTS.to_owned()][..])
+        );
+        assert_eq!(core.public_descriptor(None).revision, 2);
+
+        // A follow-up `hub_changed()` after the read path already synced still
+        // advances revision by exactly 1 so subscribers and coalescing see it.
+        core.hub_changed();
+        assert_eq!(core.public_descriptor(None).revision, 3);
+
+        // Losing the hub clears hub metadata and advances revision immediately,
+        // while retaining the last-known absence of `devices`.
+        uplink.lost_for_test("down");
+        let lost = greet();
+        assert_eq!(lost.server.revision, 4);
+        assert!(
+            !lost
+                .server
+                .capabilities
+                .contains(&capability::DEVICES.to_owned())
+        );
+        assert!(lost.hub_capabilities.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_unlink_cannot_overwrite_library_create_role() {
+        let (core, _scratch) = core();
+        let core = Arc::new(core);
+        let link = ritornel_engine::HubLink {
+            hub: Id::from_bytes([1; 16]),
+            hub_public_key: [2; 32],
+            hub_name: "attic".to_owned(),
+            library_id: Id::from_bytes([3; 16]),
+            hub_epoch: 1,
+            routes: Vec::new(),
+            token: SessionToken::new("held"),
+            linked_at_ms: 0,
+        };
+        let cmd = Command {
+            id: Id::from_bytes([0xaa; 16]),
+            fingerprint: Fingerprint::of("link.manage", b"join"),
+        };
+        core.with_stores(|s| s.server.link_to_hub(&link, cmd).unwrap())
+            .unwrap();
+        let uplink = Arc::new(crate::uplink::wait_tests::uplink());
+        *core.uplink.write().unwrap() = Some(Arc::clone(&uplink));
+        lock(&core.this).role = ServerRole::Satellite;
+
+        // Hold `while_linked` so `leave_hub` pauses inside `uplink.end()` after
+        // committing `unlink_from_hub` and detaching `self.uplink`.
+        let (in_link_tx, in_link_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let held_uplink = Arc::clone(&uplink);
+        let holder = std::thread::spawn(move || {
+            held_uplink.while_linked(|| {
+                in_link_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        in_link_rx.recv().unwrap();
+
+        let unlink_core = Arc::clone(&core);
+        let unlink_session = greeted(&core, SessionGrant::OWNER);
+        let unlink = std::thread::spawn(move || {
+            call(
+                &unlink_core,
+                &unlink_session,
+                "link.manage",
+                Some(
+                    serde_json::to_value(ritornel_contract::LinkManageParams::Unlink {
+                        idempotency_key: Id::from_bytes([0xbb; 16]),
+                        server_id: None,
+                    })
+                    .unwrap(),
+                ),
+            )
+            .unwrap()
+        });
+
+        // Wait until `leave_hub` has detached `self.uplink` and published
+        // `Unassigned`, so it is now paused in `uplink.end()` while still
+        // holding `own_link`.
+        let started = std::time::Instant::now();
+        while core.uplink().is_some() || core.public_descriptor(None).role != ServerRole::Unassigned
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "leave_hub never detached uplink and published Unassigned"
+            );
+            // sleep: waiting on the unlink thread to detach uplink and publish role.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Start `library.create` while unlink teardown is paused in `uplink.end()`.
+        let (create_done_tx, create_done_rx) = std::sync::mpsc::channel();
+        let create_core = Arc::clone(&core);
+        let create_session = greeted(&core, SessionGrant::OWNER);
+        let create = std::thread::spawn(move || {
+            let result = call(
+                &create_core,
+                &create_session,
+                "library.create",
+                Some(json!({ "idempotencyKey": Id::from_bytes([0xcc; 16]) })),
+            )
+            .unwrap();
+            let _ = create_done_tx.send(());
+            result
+        });
+
+        // Wait until `create_library` contends on `own_link` (or finishes
+        // prematurely without synchronizing with unlink teardown).
+        let started = std::time::Instant::now();
+        let mut finished_early = false;
+        loop {
+            if create_done_rx.try_recv().is_ok() {
+                finished_early = true;
+                break;
+            }
+            if core
+                .own_link_waiters
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "library.create never contended on own_link"
+            );
+            // sleep: waiting on library.create to block on own_link.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !finished_early
+                && core
+                    .own_link_waiters
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+                && create_done_rx.try_recv().is_err(),
+            "library.create completed while unlink teardown still held own_link"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        unlink.join().unwrap();
+        create.join().unwrap();
+
+        let stored_role = core
+            .with_stores(|s| s.server.identity().unwrap().unwrap().role)
+            .unwrap();
+        assert_eq!(stored_role, Role::Hub);
+        assert_eq!(core.public_descriptor(None).role, ServerRole::Hub);
+    }
+
+    #[test]
+    fn hub_to_satellite_registry_rows_match_answer_hub_call() {
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        for row in methods::METHODS {
+            let reply = core.answer_hub_call(
+                &session,
+                Request {
+                    id: ritornel_contract::RequestId::Number(1),
+                    method: row.name.to_owned(),
+                    params: None,
+                },
+            );
+            if row.link_access.allows_hub_to_satellite() {
+                if let Err(err) = reply.outcome {
+                    assert_ne!(
+                        err.kind(),
+                        ErrorCode::Forbidden,
+                        "hub-to-satellite method rejected by answer_hub_call: {}: {err:?}",
+                        row.name
+                    );
+                }
+            } else {
+                assert_eq!(
+                    reply.outcome.unwrap_err().kind(),
+                    ErrorCode::Forbidden,
+                    "non-hub-to-satellite method allowed by answer_hub_call: {}",
+                    row.name
+                );
+            }
+        }
     }
 }

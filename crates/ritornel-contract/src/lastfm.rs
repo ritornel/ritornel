@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Job, JobState, Receipt};
+use crate::{Id, Job, JobState, Receipt, SecretUrl};
 
 /// The result of `lastfm.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +124,7 @@ pub struct SignInStarted {
     pub sign_in: Id,
     /// The address at Last.fm where the listener approves it. It carries
     /// the API key and a one-hour token, as Last.fm's desktop flow has it.
-    pub approval_url: String,
+    pub approval_url: SecretUrl,
 }
 
 /// The params of `lastfm.signInFinish`.

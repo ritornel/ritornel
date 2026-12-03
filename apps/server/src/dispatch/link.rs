@@ -1,22 +1,22 @@
-//! `link.invite`, `link.join`, `link.unlink`, `link.rotate` and
-//! `link.status`, the hub's side of a satellite joining and of replacing its
-//! token (`link.renew` and `link.confirm`), what a hub tells a satellite's
-//! player (`link.tracks` and `link.copies`), and the listens it takes from
-//! one (`link.listen`).
+//! `link.invite`, `link.manage`, and `link.status`, the hub's side of a
+//! satellite joining and of replacing its token (`link.renew` and
+//! `link.confirm`), what a hub tells a satellite's player (`link.tracks` and
+//! `link.copies`), and the listens it takes from one (`link.listen`).
 //! See "Hub and satellites" in docs/internals/linking.md.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 
-use ritornel_contract::methods::{LinkJoin, LinkListen, LinkRenew, LinkRotate, LinkUnlink, Method};
+use ritornel_contract::methods::{LinkListen, LinkManage, LinkRenew, Method};
 use ritornel_contract::{
-    CONTRACT_VERSION, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink, LinkCopies,
-    LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkJoinParams, LinkListenParams,
-    LinkListened, LinkPingParams, LinkPinged, LinkRenewParams, LinkRenewed, LinkRequest,
-    LinkRotateParams, LinkStatus, LinkTracks, LinkTracksParams, LinkUnlinkParams, ListenTaken,
-    MAX_CLIENT_TEXT, MethodInfo, OnSatellite, RpcError, SatelliteStatus, ServerRole, hex,
-    link_renew_proof, link_request_proof,
+    CONTRACT_VERSION, ContractRange, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink,
+    LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkListenParams,
+    LinkListened, LinkManageParams, LinkManaged, LinkPingParams, LinkPinged, LinkRenewParams,
+    LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, ListenTaken,
+    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, Receipt, ReceiptStatus, RpcError,
+    SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
+    link_request_proof,
 };
 use ritornel_engine::playback::{Catalog, Copy, Delivered, Destination, deliver_listens_to};
 use ritornel_engine::{
@@ -65,7 +65,7 @@ fn plausible(value: &serde_json::Value) -> bool {
 /// What a satellite says of a call it refuses because it is about
 /// something on its hub's machine. Where each call is answered on a
 /// satellite is the method table's to say
-/// ([`OnSatellite`](ritornel_contract::OnSatellite)). See "Hub and
+/// ([`ritornel_contract::OnSatellite`]). See "Hub and
 /// satellites" in docs/internals/linking.md.
 pub(super) fn on_the_hub(what: HubOnly) -> &'static str {
     match what {
@@ -77,19 +77,17 @@ pub(super) fn on_the_hub(what: HubOnly) -> &'static str {
 }
 
 /// Whether a satellite's link session may make the call `method`, with
-/// `params`, at its hub: only what the link carries. That is its hello and
-/// its subscriptions to what it forwards; what the satellite asks for its
-/// player and its listens; what its clients' calls forward
-/// ([`OnSatellite::Forward`]); and a call for one player, named by its ID,
-/// as Play On sends. Everything else is refused, whatever the link's
-/// permissions.
+/// `params`, at its hub: only what the link carries, derived from the contract
+/// method registry (`MethodInfo::link_access`) plus parameter checks for
+/// subscription topics and named-player routing. Everything else is refused,
+/// whatever the link's permissions.
 pub(super) fn from_a_link(method: &MethodInfo, params: Option<&serde_json::Value>) -> bool {
     use ritornel_contract::{Topic, TopicsParams};
-    match method.name {
-        "server.hello" | "players.list" => true,
-        "link.tracks" | "link.copies" | "link.listen" | "link.event" | "link.ping"
-        | "link.renew" | "link.confirm" => true,
-        "events.subscribe" | "events.unsubscribe" => params
+    if !method.link_access.allows_satellite_to_hub() {
+        return false;
+    }
+    if matches!(method.name, "events.subscribe" | "events.unsubscribe") {
+        return params
             .and_then(|params| serde_json::from_value::<TopicsParams>(params.clone()).ok())
             .is_some_and(|asked| {
                 asked.topics.iter().all(|topic| {
@@ -97,12 +95,14 @@ pub(super) fn from_a_link(method: &MethodInfo, params: Option<&serde_json::Value
                         || (asked.player.is_some()
                             && matches!(topic, Topic::Playback | Topic::Progress | Topic::Queue))
                 })
-            }),
-        _ if super::players::is_player_method(method.name) => params
-            .and_then(|params| params.get("player"))
-            .is_some_and(|player| serde_json::from_value::<Id>(player.clone()).is_ok()),
-        _ => method.on_satellite == OnSatellite::Forward,
+            });
     }
+    if method.player_routed {
+        return params
+            .and_then(|params| params.get("player"))
+            .is_some_and(|player| serde_json::from_value::<Id>(player.clone()).is_ok());
+    }
+    true
 }
 
 /// Why a satellite was refused at `POST /v1/link`: the HTTP status and what
@@ -408,7 +408,7 @@ impl Core {
         // cannot reach any of them, this is where to look.
         info!(routes = ?invite.routes, "an invite was made");
         Ok(LinkInvite {
-            link: invite.to_string(),
+            link: SecretUrl::new(invite.to_string()),
             expires_at_ms: self
                 .clock
                 .now_ms()
@@ -422,21 +422,33 @@ impl Core {
         self.invites.redeem(secret).is_some()
     }
 
-    /// The hub's side of `POST /v1/link`: checks the secret and the
-    /// satellite's version, registers it in the library, and issues its
-    /// link session. It writes both databases, so it runs where waiting is
-    /// allowed.
+    /// The hub's side of `POST /v1/link`: checks the satellite's contract
+    /// compatibility and proof before redeeming the invite, registers it in the
+    /// library, and issues its link session. It writes both databases, so it
+    /// runs where waiting is allowed.
     pub(crate) fn grant_link(&self, asked: &LinkRequest) -> Result<LinkGranted, Refusal> {
         let refused = |status: u16, why: &str| (status, format!("{why}\n"));
-        if asked.contract_version != CONTRACT_VERSION {
+        let peer_range = ContractRange::new(asked.contract_version, asked.min_contract_version);
+        if !peer_range.is_valid() {
             return Err(refused(
-                409,
-                &link::versions_differ(CONTRACT_VERSION, asked.contract_version),
+                400,
+                "the satellite advertised an invalid contract version range",
             ));
         }
-        let secret = hex::decode(&asked.secret).unwrap_or_default();
-        // The satellite proves it holds the key it names, for this hub and
-        // this invite, before the invite is spent.
+        if !ContractRange::CURRENT.overlaps(peer_range) {
+            return Err(refused(
+                409,
+                &link::versions_incompatible(
+                    CONTRACT_VERSION,
+                    MIN_CONTRACT_VERSION,
+                    asked.contract_version,
+                    asked.min_contract_version,
+                ),
+            ));
+        }
+        let secret = hex::decode(asked.secret.expose()).unwrap_or_default();
+        // The satellite proves it holds the key it names, for this hub, its
+        // contract range, and this invite, before the invite is spent.
         let key = hex::decode_array::<32>(&asked.public_key);
         let proved = key
             .zip(hex::decode_array::<64>(&asked.proof))
@@ -447,6 +459,7 @@ impl Core {
                         self.server_id,
                         asked.server_id,
                         asked.contract_version,
+                        asked.min_contract_version,
                         &secret,
                     ),
                     &proof,
@@ -525,38 +538,65 @@ impl Core {
         self.linked_server_called(asked.server_id);
         info!(satellite = %asked.server_id, name = %name, "a satellite joined");
         Ok(LinkGranted {
-            token: token.expose().to_owned(),
+            token: SecretString::new(token.expose()),
             library_id: meta.library_id,
             epoch: meta.hub_epoch,
         })
     }
 
-    /// `link.join`: makes this server the satellite of the hub that made
-    /// the link. A satellite of that hub already has its link replaced, and
-    /// keeps the one it has until the hub has granted another.
-    pub(super) fn link_join(
+    /// `link.manage`: joins a hub, unlinks a satellite or this server, or
+    /// rotates this satellite's link token.
+    pub(super) fn link_manage(
         &self,
         stores: &Stores,
         session: &Session,
-        params: &LinkJoinParams,
-    ) -> Result<LinkStatus, RpcError> {
-        not_through_a_link(session, "link.join")?;
+        params: &LinkManageParams,
+    ) -> Result<LinkManaged, RpcError> {
+        not_through_a_link(session, "link.manage")?;
         let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<LinkJoin>(params)?,
+            id: params.idempotency_key(),
+            fingerprint: fingerprint::<LinkManage>(params)?,
         };
+        let status = match params {
+            LinkManageParams::Join { link, .. } => {
+                self.link_join(stores, command, link.expose())?
+            }
+            LinkManageParams::Unlink { server_id, .. } => {
+                self.link_unlink(stores, command, *server_id)?
+            }
+            LinkManageParams::Rotate { .. } => self.link_rotate(stores, command)?,
+        };
+        Ok(LinkManaged {
+            receipt: Receipt {
+                command_id: command.id,
+                status: ReceiptStatus::Done,
+                revision: None,
+            },
+            link_status: status,
+        })
+    }
+
+    /// `link.manage` (`join`): makes this server the satellite of the hub that
+    /// made the link. A satellite of that hub already has its link replaced,
+    /// and keeps the one it has until the hub has granted another.
+    fn link_join(
+        &self,
+        stores: &Stores,
+        command: Command,
+        link: &str,
+    ) -> Result<LinkStatus, RpcError> {
         // Sent again after it joined, and so after the invite was spent.
         if carried_out(stores, command)? {
             return self.link_status(stores);
         }
-        let invite = InviteLink::parse(&params.link).ok_or_else(|| {
+        let invite = InviteLink::parse(link).ok_or_else(|| {
             RpcError::new(
                 ErrorCode::Invalid,
                 "that is not a link from `ritornelctl link invite`",
             )
         })?;
         let (changes, before) = {
-            let changing = lock(&self.own_link);
+            let changing = self.lock_own_link();
             (*changing, stores.server.hub_link().map_err(internal)?)
         };
         match &before {
@@ -630,11 +670,11 @@ impl Core {
             // Kept as the invite named them: which is best is decided again
             // at each dial (`link::candidates`).
             routes: invite.routes,
-            token: SessionToken::new(granted.token),
+            token: SessionToken::new(granted.token.into_inner()),
             linked_at_ms: self.clock.now_ms(),
         };
         {
-            let mut changing = lock(&self.own_link);
+            let mut changing = self.lock_own_link();
             // Carried out by another call meanwhile.
             if carried_out(stores, command)? {
                 return self.link_status(stores);
@@ -653,7 +693,8 @@ impl Core {
             // Checked again as it is written: the library the hub holds is
             // known only now, and this server may have been unlinked, or
             // linked elsewhere, meanwhile.
-            let link_up = || -> Result<bool, RpcError> {
+            let mut linked_role = None;
+            let mut link_up = || -> Result<bool, RpcError> {
                 let Some(identity) =
                     stores
                         .server
@@ -672,7 +713,7 @@ impl Core {
                     return Ok(false);
                 };
                 info!(hub = %link.hub, library_id = %link.library_id, %address, again, "linked to a hub");
-                lock(&self.this).role = super::role(identity.role);
+                linked_role = Some(super::role(identity.role));
                 Ok(true)
             };
             let linked = if again {
@@ -691,6 +732,9 @@ impl Core {
             }
             *changing += 1;
             let mut this = lock(&self.this);
+            if let Some(new_role) = linked_role {
+                this.role = new_role;
+            }
             self.changed(&mut this);
         }
         // The hub ends what it issued before, if anything, once the new token
@@ -739,29 +783,24 @@ impl Core {
         uplink.reconnect(&self.open_sessions());
     }
 
-    /// `link.unlink`: on a hub, ends a satellite's link; on a satellite, its
-    /// own, whether or not its hub answers.
-    pub(super) fn link_unlink(
+    /// `link.manage` (`unlink`): on a hub, ends a satellite's link; on a
+    /// satellite, its own, whether or not its hub answers.
+    fn link_unlink(
         &self,
         stores: &Stores,
-        session: &Session,
-        params: &LinkUnlinkParams,
+        command: Command,
+        server_id: Option<Id>,
     ) -> Result<LinkStatus, RpcError> {
-        not_through_a_link(session, "link.unlink")?;
-        let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<LinkUnlink>(params)?,
-        };
         // The receipt and the role are read with the link held still, so that
         // the command sent twice at once is carried out once and answered
         // twice.
-        let mut changing = lock(&self.own_link);
+        let mut changing = self.lock_own_link();
         if !carried_out(stores, command)? {
             let role = lock(&self.this).role;
             if role == ServerRole::Satellite {
-                self.leave_hub(stores, params.server_id, command)?;
+                self.leave_hub(stores, server_id, command)?;
                 *changing += 1;
-            } else if let Some(satellite) = params.server_id {
+            } else if let Some(satellite) = server_id {
                 self.unlink_satellite(stores, satellite, command)?;
             } else if role == ServerRole::Hub {
                 return Err(
@@ -805,20 +844,31 @@ impl Core {
                 // Carried out by another call meanwhile.
                 return Ok(None);
             };
-            lock(&self.this).role = super::role(identity.role);
-            Ok(self
+            let uplink = self
                 .uplink
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take())
+                .take();
+            Ok(Some((uplink, super::role(identity.role))))
         })?;
-        let Some(uplink) = left else { return Ok(()) };
-        info!(hub = %uplink.hub(), "this server is no longer linked to its hub");
-        uplink.end();
+        let Some((uplink, new_role)) = left else {
+            return Ok(());
+        };
+        // Publish the unlinked role before `uplink.end()` waits on active
+        // holders; `own_link` remains held across teardown so `library.create`
+        // cannot overtake this transition.
+        let mut this = lock(&self.this);
+        this.role = new_role;
+        self.changed(&mut this);
+        drop(this);
+        self.publish(&ritornel_contract::Event::Players);
+        if let Some(uplink) = uplink {
+            info!(hub = %uplink.hub(), "this server is no longer linked to its hub");
+            uplink.end();
+        }
         #[cfg(feature = "media-session")]
         self.media_left_hub();
         self.forget_hub_library();
-        self.hub_changed();
         Ok(())
     }
 
@@ -924,22 +974,12 @@ impl Core {
         self.link_sessions.ended(session)
     }
 
-    /// `link.rotate`, on a satellite: asks the hub for another token, keeps
-    /// it, and only then has the hub end the one before. A stop at any point
-    /// leaves the satellite with a token the hub takes: the old one until the
-    /// new is kept, and the new one after, which the hub's next hello
-    /// confirms.
-    pub(super) fn link_rotate(
-        &self,
-        stores: &Stores,
-        session: &Session,
-        params: &LinkRotateParams,
-    ) -> Result<LinkStatus, RpcError> {
-        not_through_a_link(session, "link.rotate")?;
-        let command = Command {
-            id: params.idempotency_key,
-            fingerprint: fingerprint::<LinkRotate>(params)?,
-        };
+    /// `link.manage` (`rotate`), on a satellite: asks the hub for another
+    /// token, keeps it, and only then has the hub end the one before. A stop
+    /// at any point leaves the satellite with a token the hub takes: the old
+    /// one until the new is kept, and the new one after, which the hub's next
+    /// hello confirms.
+    fn link_rotate(&self, stores: &Stores, command: Command) -> Result<LinkStatus, RpcError> {
         let _one_at_a_time = lock(&self.rotating);
         let kept = carried_out(stores, command)?;
         let Some(uplink) = self.uplink() else {
@@ -1010,8 +1050,8 @@ impl Core {
             Err(error) if reason(&error) == Some(ATTEMPT_USED) => ask()?,
             asked => asked?,
         };
-        let new = SessionToken::new(renewed.token);
-        let mut changing = lock(&self.own_link);
+        let new = SessionToken::new(renewed.token.into_inner());
+        let mut changing = self.lock_own_link();
         if !self.follows(uplink) {
             return Err(link_changed());
         }
@@ -1097,7 +1137,7 @@ impl Core {
         );
         info!(satellite = %peer, "a satellite asked for a new token");
         Ok(LinkRenewed {
-            token: token.expose().to_owned(),
+            token: SecretString::new(token.expose()),
         })
     }
 
@@ -1345,7 +1385,14 @@ impl Core {
                 ListenTaken::Conflict
             }
         };
-        Ok(LinkListened { taken })
+        Ok(LinkListened {
+            receipt: Receipt {
+                command_id: params.idempotency_key,
+                status: ReceiptStatus::Done,
+                revision: None,
+            },
+            taken,
+        })
     }
 
     /// On a satellite, delivers the listens whose turn has come to its hub,
@@ -1519,9 +1566,7 @@ mod tests {
     fn a_link_carries_nothing_else() {
         for (method, params) in [
             ("link.invite", json!({})),
-            ("link.join", json!({})),
-            ("link.unlink", json!({})),
-            ("link.rotate", json!({})),
+            ("link.manage", json!({})),
             ("link.status", json!({})),
             // The hub hands a queue off to a satellite, never the other way.
             ("link.handoff", json!({})),

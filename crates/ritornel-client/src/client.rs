@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -16,11 +16,12 @@ use ritornel_contract::methods::{
     ScanStart, ServerHello, ServerStatus, ServersList, SourcesAdd, SourcesList,
 };
 use ritornel_contract::{
-    Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Id, JobCancelParams, JobCancelled,
-    JobDetail, JobGetParams, LibraryCreateParams, LibraryCreated, ListClosed, ListLocateParams,
-    ListLocated, ListOpenParams, ListOpened, ListSections, ListWindow, ListWindowParams,
-    MediaToken, NoParams, Request, RequestId, Response, ScanStartParams, ScanStarted, SourceAdded,
-    SourcesAddParams, Subscriptions, Topic, TopicsParams, ViewParams,
+    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Id,
+    JobCancelParams, JobCancelled, JobDetail, JobGetParams, LibraryCreateParams, LibraryCreated,
+    ListClosed, ListLocateParams, ListLocated, ListOpenParams, ListOpened, ListSections,
+    ListWindow, ListWindowParams, MediaToken, NoParams, Request, RequestId, Response,
+    ScanStartParams, ScanStarted, SourceAdded, SourcesAddParams, Subscriptions, Topic,
+    TopicsParams, ViewParams,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -67,12 +68,23 @@ impl PeerRequests {
     }
 }
 
-type Answer = oneshot::Sender<Result<Value, Error>>;
+#[derive(Debug, Clone, Copy)]
+enum ResponseHook {
+    None,
+    Hello(ContractRange),
+    Subscribe,
+}
+
+#[derive(Debug)]
+struct PendingAnswer {
+    sender: oneshot::Sender<Result<Value, Error>>,
+    hook: ResponseHook,
+}
 
 #[derive(Debug, Default)]
 struct Waiting {
     next: i64,
-    answers: HashMap<i64, Answer>,
+    answers: HashMap<i64, PendingAnswer>,
 }
 
 fn lock(waiting: &Mutex<Waiting>) -> MutexGuard<'_, Waiting> {
@@ -106,6 +118,7 @@ impl Drop for Pending<'_> {
 #[derive(Debug)]
 pub struct Client {
     error_observer: OnceLock<fn(&str, &Error)>,
+    descriptor: Arc<RwLock<Option<Descriptor>>>,
     calls: UnboundedSender<String>,
     // The connection task owns pending senders. Its runtime may stop while callers live elsewhere.
     waiting: Weak<Mutex<Waiting>>,
@@ -194,6 +207,7 @@ impl Client {
         let (calls, queued) = mpsc::unbounded_channel();
         let (events, received) = mpsc::unbounded_channel();
         let waiting = Arc::new(Mutex::new(Waiting::default()));
+        let descriptor = Arc::new(RwLock::new(None));
         let (lifetime, dropped) = oneshot::channel();
         tokio::spawn(run(
             transport,
@@ -204,10 +218,12 @@ impl Client {
                 replies: calls.clone(),
             }),
             waiting.clone(),
+            Arc::clone(&descriptor),
             dropped,
         ));
         Self {
             error_observer: OnceLock::new(),
+            descriptor,
             calls,
             waiting: Arc::downgrade(&waiting),
             _close_on_drop: lifetime,
@@ -238,6 +254,23 @@ impl Client {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
+        let hook = match method {
+            ServerHello::NAME => {
+                let version = params
+                    .get("contractVersion")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(ContractRange::CURRENT.version);
+                let min = params
+                    .get("minContractVersion")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(ContractRange::CURRENT.min);
+                ResponseHook::Hello(ContractRange::new(version, min))
+            }
+            EventsSubscribe::NAME => ResponseHook::Subscribe,
+            _ => ResponseHook::None,
+        };
         let (answer, answered) = oneshot::channel();
         let id = {
             let shared = self
@@ -247,7 +280,13 @@ impl Client {
             let mut waiting = lock(&shared);
             waiting.next += 1;
             let id = waiting.next;
-            waiting.answers.insert(id, answer);
+            waiting.answers.insert(
+                id,
+                PendingAnswer {
+                    sender: answer,
+                    hook,
+                },
+            );
             id
         };
         let mut pending = Pending {
@@ -283,10 +322,42 @@ impl Client {
         self.observed(M::NAME, result)
     }
 
-    /// `server.hello`: says who this program is, and returns the server's
-    /// descriptor. It is the first call on a connection.
+    /// `server.hello`: says who this program is, checks symmetric contract
+    /// compatibility against the server's reply, stores the negotiated
+    /// descriptor on this client in wire order, and returns it. It is the
+    /// first call on a connection.
     pub async fn hello(&self, hello: &HelloParams) -> Result<Descriptor, Error> {
         self.call::<ServerHello>(hello).await
+    }
+
+    /// The descriptor returned by the most recent successful [`hello`](Self::hello).
+    pub fn descriptor(&self) -> Option<Descriptor> {
+        self.descriptor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether this session's negotiated server (and hub, for forwarded calls
+    /// through a satellite) can serve method `M`. Returns `false` before
+    /// [`hello`](Self::hello) succeeds.
+    pub fn can<M: Method>(&self) -> bool {
+        self.descriptor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(Descriptor::can::<M>)
+    }
+
+    /// Whether this session's negotiated server (and hub, for hub-served
+    /// capabilities on a satellite) supports `capability`. Returns `false`
+    /// before [`hello`](Self::hello) succeeds.
+    pub fn can_feature(&self, capability: Capability) -> bool {
+        self.descriptor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|descriptor| descriptor.can_feature(capability))
     }
 
     /// `server.status`: the health of the server.
@@ -469,6 +540,7 @@ async fn run(
     events: UnboundedSender<Event>,
     requests: Option<PeerRequests>,
     waiting: Arc<Mutex<Waiting>>,
+    descriptor: Arc<RwLock<Option<Descriptor>>>,
     dropped: oneshot::Receiver<()>,
 ) {
     let (mut writer, mut reader) = connection.split();
@@ -488,8 +560,55 @@ async fn run(
                     id: Some(RequestId::Number(id)),
                     outcome,
                 }) => {
-                    if let Some(answer) = lock(&waiting).answers.remove(&id) {
-                        let _ = answer.send(outcome.map_err(Error::Call));
+                    let pending = lock(&waiting).answers.remove(&id);
+                    if let Some(pending) = pending {
+                        let delivered = match (pending.hook, outcome) {
+                            (ResponseHook::Hello(client_range), Ok(value)) => {
+                                match serde_json::from_value::<Descriptor>(value.clone()) {
+                                    Ok(desc) => {
+                                        let server_range = ContractRange::new(
+                                            desc.server.contract_version,
+                                            desc.server.min_contract_version,
+                                        );
+                                        if !client_range.overlaps(server_range) {
+                                            Err(Error::ContractVersion {
+                                                server: desc.server.contract_version,
+                                                server_min: desc.server.min_contract_version,
+                                            })
+                                        } else {
+                                            let mut held = descriptor
+                                                .write()
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            let stale = held.as_ref().is_some_and(|current| {
+                                                current.server.server_id == desc.server.server_id
+                                                    && current.server.revision
+                                                        > desc.server.revision
+                                            });
+                                            if !stale {
+                                                *held = Some(desc);
+                                            }
+                                            Ok(value)
+                                        }
+                                    }
+                                    Err(_) => Ok(value),
+                                }
+                            }
+                            (ResponseHook::Subscribe, Ok(value)) => {
+                                if let Ok(subscribed) =
+                                    serde_json::from_value::<Subscriptions>(value.clone())
+                                    && let Some(snapshot) = subscribed.server
+                                    && let Some(desc) = descriptor
+                                        .write()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .as_mut()
+                                {
+                                    desc.apply_servers_event(&snapshot);
+                                }
+                                Ok(value)
+                            }
+                            (_, outcome) => outcome.map_err(Error::Call),
+                        };
+                        let _ = pending.sender.send(delivered);
                     }
                 }
                 Frame::Response(Response { id: None, .. }) => {
@@ -504,6 +623,14 @@ async fn run(
                 }
                 Frame::Notification(note) if note.method == EVENT_METHOD => {
                     if let Some(event) = note.params.and_then(known) {
+                        if let Event::Servers(ref servers) = event
+                            && let Some(desc) = descriptor
+                                .write()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .as_mut()
+                        {
+                            desc.apply_servers_event(servers);
+                        }
                         let _ = events.send(event);
                     }
                 }
@@ -529,8 +656,8 @@ async fn run(
     };
     calls.close();
     if let Some(lost) = lost {
-        for (_, answer) in lock(&waiting).answers.drain() {
-            let _ = answer.send(Err(lost.clone().into()));
+        for (_, pending) in lock(&waiting).answers.drain() {
+            let _ = pending.sender.send(Err(lost.clone().into()));
         }
     } else {
         let _ = tokio::time::timeout(CLOSE_WAIT, writer.close()).await;
@@ -643,13 +770,17 @@ mod tests {
     #[tokio::test]
     async fn a_typed_call_sends_the_tables_name_and_params_and_reads_its_result() {
         let (client, mut from_client, to_client) = pair();
+        assert!(!client.can::<LibraryStats>());
+        let version = ritornel_contract::CONTRACT_VERSION;
+        let floor = ritornel_contract::MIN_CONTRACT_VERSION;
         let call = tokio::spawn(async move {
             let hello = HelloParams {
                 presence: None,
                 name: "test".to_owned(),
                 kind: ClientKind::Cli,
                 version: "1.2.3".to_owned(),
-                contract_version: 0,
+                contract_version: version,
+                min_contract_version: floor,
             };
             (client.hello(&hello).await, client)
         });
@@ -658,21 +789,381 @@ mod tests {
         assert_eq!(method, "server.hello");
         assert_eq!(
             params,
-            json!({ "name": "test", "kind": "cli", "version": "1.2.3", "contractVersion": 0 })
+            json!({
+                "name": "test",
+                "kind": "cli",
+                "version": "1.2.3",
+                "contractVersion": version,
+                "minContractVersion": floor,
+            })
         );
         let descriptor = json!({
             "serverId": "11111111-1111-1111-1111-111111111111",
             "name": "desk",
             "role": "hub",
-            "contractVersion": 0,
-            "capabilities": [],
+            "contractVersion": version,
+            "minContractVersion": floor,
+            "capabilities": ["playback"],
             "limits": { "maxMessageBytes": 1024 },
             "permissions": ["library:read"],
             "tokenRole": "guest",
         });
         to_client.send(result(id, descriptor)).await.unwrap();
-        let (answer, _client) = call.await.unwrap();
+        let (answer, client) = call.await.unwrap();
         assert_eq!(answer.unwrap().server.name, "desk");
+        assert!(client.can::<LibraryStats>());
+        assert!(!client.can::<ServerStatus>());
+        assert!(client.can_feature(Capability::Playback));
+        assert!(!client.can_feature(Capability::Devices));
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_an_incompatible_server_floor_and_accepts_an_overlapping_range() {
+        let version = ritornel_contract::CONTRACT_VERSION;
+        let floor = ritornel_contract::MIN_CONTRACT_VERSION;
+
+        // Server is one version ahead but still supports our floor: compatible.
+        let (client, mut from_client, to_client) = pair();
+        let call = tokio::spawn(async move {
+            let hello = HelloParams {
+                presence: None,
+                name: "test".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1.2.3".to_owned(),
+                contract_version: version,
+                min_contract_version: floor,
+            };
+            (client.hello(&hello).await, client)
+        });
+        let (id, _, _) = sent(&mut from_client).await;
+        to_client
+            .send(result(
+                id,
+                json!({
+                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "name": "desk",
+                    "role": "hub",
+                    "contractVersion": version + 1,
+                    "minContractVersion": floor,
+                    "capabilities": [],
+                    "limits": { "maxMessageBytes": 1024 },
+                    "permissions": ["library:read"],
+                }),
+            ))
+            .await
+            .unwrap();
+        let (answer, client) = call.await.unwrap();
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(client.can::<LibraryStats>());
+
+        // Server raised its floor past our version: rejected, descriptor stays unset.
+        let (client, mut from_client, to_client) = pair();
+        let call = tokio::spawn(async move {
+            let hello = HelloParams {
+                presence: None,
+                name: "test".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1.2.3".to_owned(),
+                contract_version: version,
+                min_contract_version: floor,
+            };
+            (client.hello(&hello).await, client)
+        });
+        let (id, _, _) = sent(&mut from_client).await;
+        to_client
+            .send(result(
+                id,
+                json!({
+                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "name": "desk",
+                    "role": "hub",
+                    "contractVersion": version + 2,
+                    "minContractVersion": version + 1,
+                    "capabilities": [],
+                    "limits": { "maxMessageBytes": 1024 },
+                    "permissions": ["library:read"],
+                }),
+            ))
+            .await
+            .unwrap();
+        let (answer, client) = call.await.unwrap();
+        assert!(matches!(
+            answer,
+            Err(Error::ContractVersion { server, server_min })
+                if server == version + 2 && server_min == version + 1
+        ));
+        assert!(client.descriptor().is_none());
+        assert!(!client.can::<LibraryStats>());
+    }
+
+    #[tokio::test]
+    async fn servers_events_update_the_held_descriptor_for_this_server() {
+        let version = ritornel_contract::CONTRACT_VERSION;
+        let floor = ritornel_contract::MIN_CONTRACT_VERSION;
+        let (client, mut from_client, to_client) = pair();
+        let hello_call = tokio::spawn(async move {
+            let hello = HelloParams {
+                presence: None,
+                name: "test".to_owned(),
+                kind: ClientKind::Cli,
+                version: "1.2.3".to_owned(),
+                contract_version: version,
+                min_contract_version: floor,
+            };
+            let _ = client.hello(&hello).await.unwrap();
+            client
+        });
+        let (id, _, _) = sent(&mut from_client).await;
+        to_client
+            .send(result(
+                id,
+                json!({
+                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "name": "sat",
+                    "role": "satellite",
+                    "contractVersion": version,
+                    "minContractVersion": floor,
+                    "capabilities": ["playback"],
+                    "limits": { "maxMessageBytes": 1024 },
+                    "permissions": ["library:read"],
+                    "hubPermissions": ["library:read"],
+                    "hubContractVersion": version,
+                    "hubMinContractVersion": floor,
+                    "hubCapabilities": ["corrections.lookup"],
+                }),
+            ))
+            .await
+            .unwrap();
+        let mut client = hello_call.await.unwrap();
+        assert!(client.can::<LibraryStats>());
+        assert!(client.can_feature(Capability::CorrectionsLookup));
+        assert!(client.can_feature(Capability::Playback));
+
+        // An event for a different server does not disturb this descriptor.
+        to_client
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "topic": "servers",
+                        "server": {
+                            "serverId": "22222222-2222-2222-2222-222222222222",
+                            "name": "other",
+                            "role": "hub",
+                            "isThisServer": false,
+                            "reachable": true,
+                            "revision": 1,
+                        },
+                    },
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(client.can::<LibraryStats>());
+        assert!(client.can_feature(Capability::CorrectionsLookup));
+
+        // Hub goes away: forwarded calls and features flip false without a new hello.
+        to_client
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "topic": "servers",
+                        "server": {
+                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "name": "sat",
+                            "role": "satellite",
+                            "isThisServer": true,
+                            "reachable": true,
+                            "revision": 2,
+                        },
+                        "capabilities": ["playback"],
+                    },
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(!client.can::<LibraryStats>());
+        assert!(!client.can_feature(Capability::CorrectionsLookup));
+        assert!(client.can_feature(Capability::Playback));
+
+        // Hub returns with updated capabilities; open client picks them up live.
+        to_client
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "topic": "servers",
+                        "server": {
+                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "name": "sat-renamed",
+                            "role": "satellite",
+                            "isThisServer": true,
+                            "reachable": true,
+                            "revision": 3,
+                        },
+                        "capabilities": ["playback", "devices"],
+                        "hubPermissions": ["library:read"],
+                        "hubContractVersion": version,
+                        "hubMinContractVersion": floor,
+                        "hubCapabilities": ["corrections.lookup", "devices"],
+                    },
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert_eq!(client.descriptor().unwrap().server.name, "sat-renamed");
+        assert!(client.can::<LibraryStats>());
+        assert!(client.can_feature(Capability::CorrectionsLookup));
+        assert!(client.can_feature(Capability::Devices));
+    }
+
+    #[tokio::test]
+    async fn hello_subscribe_and_servers_events_apply_in_wire_order_without_races() {
+        let version = ritornel_contract::CONTRACT_VERSION;
+        let floor = ritornel_contract::MIN_CONTRACT_VERSION;
+        let (client, mut from_client, to_client) = pair();
+        let hello = HelloParams {
+            presence: None,
+            name: "test".to_owned(),
+            kind: ClientKind::Cli,
+            version: "1.2.3".to_owned(),
+            contract_version: version,
+            min_contract_version: floor,
+        };
+        let hello_call = {
+            let hello = hello.clone();
+            tokio::spawn(async move {
+                let _ = client.hello(&hello).await.unwrap();
+                client
+            })
+        };
+        let (id, _, _) = sent(&mut from_client).await;
+        // Send the hello reply AND a hub-loss event back-to-back before the
+        // hello caller can even resume; the reader installs the descriptor in
+        // wire order and applies the hub-loss event on top of it.
+        to_client
+            .send(result(
+                id,
+                json!({
+                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "name": "sat",
+                    "role": "satellite",
+                    "revision": 1,
+                    "contractVersion": version,
+                    "minContractVersion": floor,
+                    "capabilities": ["playback"],
+                    "limits": { "maxMessageBytes": 1024 },
+                    "permissions": ["library:read"],
+                    "hubPermissions": ["library:read"],
+                    "hubContractVersion": version,
+                    "hubMinContractVersion": floor,
+                    "hubCapabilities": ["lists"],
+                }),
+            ))
+            .await
+            .unwrap();
+        to_client
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "topic": "servers",
+                        "server": {
+                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "name": "sat",
+                            "role": "satellite",
+                            "isThisServer": true,
+                            "reachable": true,
+                            "revision": 2,
+                        },
+                        "capabilities": ["playback"],
+                    },
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let mut client = hello_call.await.unwrap();
+        assert!(matches!(client.next_event().await, Some(Event::Servers(_))));
+        assert!(
+            !client.can::<LibraryStats>(),
+            "hello returning must not overwrite a hub-loss event sent behind it"
+        );
+        assert_eq!(client.descriptor().unwrap().server.revision, 2);
+
+        // Subscribing to `servers` carries a fresh snapshot that updates the
+        // descriptor in wire order even without an event frame.
+        let sub_call = tokio::spawn(async move {
+            client.subscribe(&[Topic::Servers]).await.unwrap();
+            client
+        });
+        let (sub_id, method, _) = sent(&mut from_client).await;
+        assert_eq!(method, "events.subscribe");
+        to_client
+            .send(result(
+                sub_id,
+                json!({
+                    "topics": ["servers"],
+                    "server": {
+                        "server": {
+                            "serverId": "11111111-1111-1111-1111-111111111111",
+                            "name": "sat",
+                            "role": "satellite",
+                            "isThisServer": true,
+                            "reachable": true,
+                            "revision": 3,
+                        },
+                        "capabilities": ["playback"],
+                        "hubPermissions": ["library:read"],
+                        "hubContractVersion": version,
+                        "hubMinContractVersion": floor,
+                        "hubCapabilities": ["lists"],
+                    },
+                }),
+            ))
+            .await
+            .unwrap();
+        let client = sub_call.await.unwrap();
+        assert!(client.can::<LibraryStats>());
+        assert_eq!(client.descriptor().unwrap().server.revision, 3);
+
+        // A repeated hello carrying an older revision cannot clobber revision 3.
+        let stale_hello = tokio::spawn(async move {
+            let _ = client.hello(&hello).await.unwrap();
+            client
+        });
+        let (id2, _, _) = sent(&mut from_client).await;
+        to_client
+            .send(result(
+                id2,
+                json!({
+                    "serverId": "11111111-1111-1111-1111-111111111111",
+                    "name": "sat-stale",
+                    "role": "satellite",
+                    "revision": 2,
+                    "contractVersion": version,
+                    "minContractVersion": floor,
+                    "capabilities": ["playback"],
+                    "limits": { "maxMessageBytes": 1024 },
+                    "permissions": ["library:read"],
+                }),
+            ))
+            .await
+            .unwrap();
+        let client = stale_hello.await.unwrap();
+        assert_eq!(client.descriptor().unwrap().server.revision, 3);
+        assert!(client.can::<LibraryStats>());
     }
 
     #[tokio::test]

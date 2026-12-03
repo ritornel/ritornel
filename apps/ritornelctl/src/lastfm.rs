@@ -326,13 +326,13 @@ pub(crate) fn lastfm(
             let account = server::ask_for(args, env, Some(SIGN_IN_WAIT), async |client| {
                 let started = client.call::<LastfmSignInStart>(&NoParams {}).await?;
                 let printed = if args.json {
-                    writeln!(err, "{}", started.approval_url).and_then(|()| err.flush())
+                    writeln!(err, "{}", started.approval_url.expose()).and_then(|()| err.flush())
                 } else {
                     writeln!(
                         out,
                         "Open this address, sign in to Last.fm there and allow access:\n\n  {}\n\n\
                          Waiting for Last.fm to say it is allowed…",
-                        started.approval_url
+                        started.approval_url.expose()
                     )
                     .and_then(|()| out.flush())
                 };

@@ -10,12 +10,12 @@ use std::sync::Arc;
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     CorrectionsKeepApart, CorrectionsUndo, HistorySetZones, HistoryZones, ImportsApply,
-    ImportsDryRun, ImportsStage, ImportsUndo, LinkInvite, LinkJoin, Method, QueueAdd, RatingsSet,
+    ImportsDryRun, ImportsStage, ImportsUndo, LinkInvite, LinkManage, Method, QueueAdd, RatingsSet,
     ScanStart,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, Id, ImportsRunParams, ImportsStageParams,
-    JobGetParams, JobState, KeepApartParams, LinkInviteParams, LinkJoinParams, NoParams,
+    JobGetParams, JobState, KeepApartParams, LinkInviteParams, LinkManageParams, NoParams,
     PermissionSet, PlaySource, QueueAddParams, QueuePlace, RatingSetParams, SetZonesParams,
     SourcesList, SpotifyStream, TokenRole, UndoParams, ZonePeriod,
 };
@@ -81,6 +81,7 @@ fn hello(name: &str) -> HelloParams {
         kind: ClientKind::Cli,
         version: "1".to_owned(),
         contract_version: CONTRACT_VERSION,
+        min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
     }
 }
 
@@ -382,7 +383,7 @@ async fn what_a_satellite_sends_is_attributed_to_the_satellite_by_its_link_sessi
             .unwrap()
             .link;
         desk_client
-            .call::<LinkJoin>(&LinkJoinParams {
+            .call::<LinkManage>(&LinkManageParams::Join {
                 idempotency_key: key(),
                 link,
             })

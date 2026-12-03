@@ -56,6 +56,7 @@ async fn greet(client: Client) -> Client {
             kind: ClientKind::Cli,
             version: "1".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -667,7 +668,12 @@ async fn a_satellite_lists_plays_and_moves_to_the_speakers_of_its_hub() {
             "routes": [hub.server.endpoint().to_string()], "role": "personal"
         });
         let invite = hub.client.call_raw("link.invite", routes).await.unwrap();
-        call(&d, "link.join", json!({ "link": invite["link"] })).await;
+        call(
+            &d,
+            "link.manage",
+            json!({ "type": "join", "link": invite["link"] }),
+        )
+        .await;
 
         let row = until("the satellite lists the speaker", || async {
             row(&d).await.filter(|row| row.reachable)

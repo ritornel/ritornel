@@ -497,7 +497,11 @@ mod tests {
             &session,
             "server.hello",
             json!({
-                "name": "test", "kind": "cli", "version": "1", "contractVersion": CONTRACT_VERSION
+                "name": "test",
+                "kind": "cli",
+                "version": "1",
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
             }),
         );
         call(

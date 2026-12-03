@@ -133,7 +133,9 @@ class Contract:
 def check_versions(current):
     for file, pattern, expected in [
         ("crates/ritornel-contract/src/lib.rs", r"^pub const CONTRACT_VERSION: u32 = (\d+);$", current.version),
+        ("crates/ritornel-contract/src/lib.rs", r"^pub const MIN_CONTRACT_VERSION: u32 = (\d+);$", current.floor),
         ("contract/contract.ts", r"^export const CONTRACT_VERSION = (\d+);$", current.version),
+        ("contract/contract.ts", r"^export const MIN_CONTRACT_VERSION = (\d+);$", current.floor),
         ("contract/RitornelContract.swift", r"^public let CONTRACT_VERSION = (\d+)$", current.version),
         ("contract/RitornelContract.swift", r"^public let MIN_CONTRACT_VERSION = (\d+)$", current.floor),
     ]:

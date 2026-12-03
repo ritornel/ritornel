@@ -20,8 +20,8 @@
 //!   TypeScript. Without the second, ts-rs lets the field be `null`, and
 //!   unless serde's `default` is there too it calls the field always
 //!   present. Neither is what is on the wire.
-//! - A frame is written by hand in `frame.rs`, so its types are written by
-//!   hand in [`FRAMES`].
+//! - A frame is written by hand in `frame.rs`, so its types and the runtime
+//!   compatibility helpers live in [`SUPPORT`] (`ts-support.ts`).
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
@@ -29,11 +29,11 @@ use std::path::Path;
 
 use ts_rs::{Config, TS, TypeVisitor};
 
-use crate::methods::{Method, MethodKind, MethodVisitor, visit_methods};
+use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
 use crate::{
     ART_SIZES, CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, MAX_CLIENT_TEXT,
-    MEDIA_TOKEN_PARAM, Permission, PublicDescriptor, Receipt, RpcError, SocketTicket, TICKET_PARAM,
-    TokenRole, Topic, capability, route,
+    MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission, PublicDescriptor, Receipt,
+    RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, capability, route,
 };
 
 /// The file, from the repository root.
@@ -63,9 +63,12 @@ pub(super) const CAPABILITIES: &[(&str, &str)] = &[
     ("eventsLibrary", capability::EVENTS_LIBRARY),
     ("lists", capability::LISTS),
     ("mediaArt", capability::MEDIA_ART),
+    ("link", capability::LINK),
     ("playback", capability::PLAYBACK),
     ("players", capability::PLAYERS),
     ("devices", capability::DEVICES),
+    ("correctionsLookup", capability::CORRECTIONS_LOOKUP),
+    ("lastfm", capability::LASTFM),
 ];
 
 const HEADER: &str = "\
@@ -81,42 +84,14 @@ const HEADER: &str = "\
 // Every integer fits in 53 bits, so each is a `number`.
 ";
 
-/// The frames. `frame.rs` reads and writes them by hand, so there is no
-/// Rust type to write these from. A test below holds them to what
-/// [`Frame::encode`](crate::Frame::encode) writes.
-const FRAMES: &str = r#"
-/**
- * What a client names a request by, and a response names its request by: a
- * whole number or a string.
- */
-export type RequestId = number | string;
+/// The hand-written TypeScript frames and capability helpers. `frame.rs` reads
+/// and writes frames by hand, so their types live in `ts-support.ts` alongside
+/// `contractsCompatible`, `can`, and `canFeature`.
+const SUPPORT: &str = include_str!("ts-support.ts");
 
-/**
- * A call: a JSON-RPC 2.0 request. It gets exactly one response, which
- * carries its `id`. A method that takes no params is sent `{}`.
- */
-export type RequestFrame<M extends MethodName = MethodName> = {
-  [K in M]: { jsonrpc: "2.0"; id: RequestId; method: K; params: MethodMap[K]["params"] };
-}[M];
-
-/**
- * The answer to a call: its result, or why there is none. The `id` is the
- * request's, and is `null` only when the request was too broken to read one
- * from.
- */
-export type ResponseFrame<M extends MethodName = MethodName> =
-  | { jsonrpc: "2.0"; id: RequestId; result: MethodMap[M]["result"]; error?: never }
-  | { jsonrpc: "2.0"; id: RequestId | null; error: RpcError; result?: never };
-
-/**
- * An event: a notification, which gets no response. A client ignores one
- * whose topic it does not know.
- */
-export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: Event };
-
-/** A frame a server sends a client. */
-export type ServerFrame = ResponseFrame | EventFrame;
-"#;
+fn support() -> String {
+    SUPPORT.replace("\r\n", "\n")
+}
 
 /// How ts-rs writes a type. Every integer of the contract fits in 53 bits,
 /// so the 64-bit ones are a `number` and never a `bigint`.
@@ -191,6 +166,12 @@ struct Row {
     kind: MethodKind,
     needs: &'static [Permission],
     link_only: bool,
+    link_access: crate::LinkAccess,
+    player_routed: bool,
+    requires_hub: bool,
+    requires_capability: Option<crate::Capability>,
+    on_satellite: OnSatellite,
+    since: u32,
     params: String,
     result: String,
 }
@@ -211,6 +192,12 @@ impl MethodVisitor for Table {
             kind: M::KIND,
             needs: M::NEEDS,
             link_only: M::LINK_ONLY,
+            link_access: M::LINK_ACCESS,
+            player_routed: M::PLAYER_ROUTED,
+            requires_hub: M::REQUIRES_HUB,
+            requires_capability: M::REQUIRES_CAPABILITY,
+            on_satellite: M::ON_SATELLITE,
+            since: M::SINCE,
             params: M::Params::name(&self.declarations.config),
             result: M::Result::name(&self.declarations.config),
         });
@@ -282,10 +269,19 @@ fn generate() -> String {
         MethodKind::Query => "query",
         MethodKind::Command => "command",
     };
+    let on_satellite = |place| match place {
+        OnSatellite::Local => "local",
+        OnSatellite::Forward => "forward",
+        OnSatellite::Refused(_) => "refused",
+    };
     let methods: String = rows
         .iter()
         .map(|row| {
-            let (name, kind) = (quoted(row.name), quoted(kind(row.kind)));
+            let (name, kind, place) = (
+                quoted(row.name),
+                quoted(kind(row.kind)),
+                quoted(on_satellite(row.on_satellite)),
+            );
             let needs: String = row
                 .needs
                 .iter()
@@ -293,7 +289,27 @@ fn generate() -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             let link_only = row.link_only;
-            format!("  {name}: {{ kind: {kind}, needs: [{needs}], linkOnly: {link_only} }},\n")
+            let link_access = quoted(row.link_access.as_str());
+            let player_routed = row.player_routed;
+            let requires_hub = row.requires_hub;
+            let requires_capability = row
+                .requires_capability
+                .map_or_else(|| "null".to_owned(), |cap| quoted(cap.as_str()));
+            let since = row.since;
+            format!(
+                "  {name}: {{ kind: {kind}, needs: [{needs}], linkOnly: {link_only}, linkAccess: {link_access}, playerRouted: {player_routed}, requiresHub: {requires_hub}, requiresCapability: {requires_capability}, onSatellite: {place}, since: {since} }},\n"
+            )
+        })
+        .collect();
+    let capability_info: String = crate::Capability::ALL
+        .iter()
+        .map(|cap| {
+            format!(
+                "  {}: {{ since: {}, forwarded: {} }},\n",
+                quoted(cap.as_str()),
+                cap.since(),
+                cap.is_forwarded()
+            )
         })
         .collect();
     let permissions_const: String = Permission::ALL
@@ -330,6 +346,9 @@ fn generate() -> String {
 /** The version of the contract these types are. */
 export const CONTRACT_VERSION = {CONTRACT_VERSION};
 
+/** The oldest contract version this build accepts from a peer. */
+export const MIN_CONTRACT_VERSION = {MIN_CONTRACT_VERSION};
+
 /** The HTTP routes. Each is a `GET` but `ticket` and `link`, which are `POST`s. */
 export const ROUTES = {{
 {routes}}} as const;
@@ -340,9 +359,19 @@ export const ROUTES = {{
  */
 export const TICKET_PARAM = {ticket_param};
 
+/** The name of the query parameter that carries a nonce on the descriptor route. */
+export const NONCE_PARAM = {nonce_param};
+
 /** The capability flags a server may list in its descriptor. */
 export const CAPABILITIES = {{
 {capabilities}}} as const;
+
+/** A known capability flag from {{@link CAPABILITIES}}. */
+export type Capability = (typeof CAPABILITIES)[keyof typeof CAPABILITIES];
+
+/** Version floor and hub-forwarding metadata for each capability flag. */
+export const CAPABILITY_INFO = {{
+{capability_info}}} as const;
 
 /** The method of every event notification. */
 export const EVENT_METHOD = {event_method};
@@ -374,7 +403,8 @@ export const TOKEN_ROLES = {{
 
 /**
  * Every method, in the order of the method table: what kind of call it is,
- * which permissions it needs, and whether it is restricted to link sessions.
+ * which permissions it needs, whether it is restricted to link sessions,
+ * where a satellite answers it, and the contract version it was added in.
  */
 export const METHODS = {{
 {methods}}} as const;
@@ -395,11 +425,12 @@ export type MethodName = keyof MethodMap;
  */
 export type EventMap = {{
 {event_map}}};
-{FRAMES}",
+{support}",
         routes = constants(ROUTES),
         capabilities = constants(CAPABILITIES),
         event_method = quoted(EVENT_METHOD),
         ticket_param = quoted(TICKET_PARAM),
+        nonce_param = quoted(NONCE_PARAM),
         media_token_param = quoted(MEDIA_TOKEN_PARAM),
         art_sizes = ART_SIZES
             .iter()
@@ -407,6 +438,7 @@ export type EventMap = {{
             .collect::<Vec<_>>()
             .join(", "),
         topics = topics.join(", "),
+        support = support(),
     );
     for declaration in declarations.by_name.values() {
         text.push('\n');
@@ -571,15 +603,33 @@ fn the_maps_follow_the_method_table_and_the_topics() {
         );
         assert!(text.contains(&row), "{row}");
     }
-    assert!(text.contains(
-        "  \"server.status\": { kind: \"query\", needs: [\"status:read\"], linkOnly: false },\n"
-    ));
-    assert!(text.contains(
-        "  \"library.create\": { kind: \"command\", needs: [\"server:manage\"], linkOnly: false },\n"
-    ));
-    assert!(text.contains(
-        "  \"link.tracks\": { kind: \"query\", needs: [\"library:read\"], linkOnly: true },\n"
-    ));
+    assert!(text.contains(&format!(
+        "  \"server.status\": {{ kind: \"query\", needs: [\"status:read\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "  \"library.create\": {{ kind: \"command\", needs: [\"server:manage\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: \"refused\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "  \"link.invite\": {{ kind: \"session\", needs: [\"access:manage\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "  \"link.tracks\": {{ kind: \"query\", needs: [\"library:read\"], linkOnly: true, linkAccess: \"satellite_to_hub\", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "  \"link.handoff\": {{ kind: \"session\", needs: [\"playback:control\"], linkOnly: true, linkAccess: \"hub_to_satellite\", playerRouted: false, requiresHub: false, requiresCapability: \"playback\", onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "  \"playback.get\": {{ kind: \"query\", needs: [\"playback:control\"], linkOnly: false, linkAccess: \"bidirectional\", playerRouted: true, requiresHub: false, requiresCapability: \"playback\", onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "  \"lastfm.signInStart\": {{ kind: \"session\", needs: [\"services:connect\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: false, requiresCapability: \"lastfm\", onSatellite: \"refused\", since: {MIN_CONTRACT_VERSION} }},\n"
+    )));
+    assert!(text.contains(&format!(
+        "export const MIN_CONTRACT_VERSION = {MIN_CONTRACT_VERSION};\n"
+    )));
+    assert!(text.contains("export const NONCE_PARAM = \"nonce\";\n"));
+    assert!(text.contains("export function can("));
+    assert!(text.contains("export function canFeature("));
     assert!(text.contains("  \"servers\": Extract<Event, { topic: \"servers\" }>;\n"));
     assert!(text.contains("  \"jobs\": Extract<Event, { topic: \"jobs\" }>;\n"));
     assert!(text.contains("  \"list\": Extract<Event, { topic: \"list\" }>;\n"));
@@ -605,12 +655,14 @@ fn the_frame_types_have_the_members_a_frame_is_written_with() {
 
     /// The members of the frame type `name` that ends at `end`, one
     /// alternative at a time.
-    fn alternatives(name: &str, end: &str) -> Vec<&'static str> {
-        let start = FRAMES.find(&format!("export type {name}")).unwrap();
-        let (declaration, _) = FRAMES[start..].split_once(end).unwrap();
+    fn alternatives(name: &str, end: &str) -> Vec<String> {
+        let support = support();
+        let start = support.find(&format!("export type {name}")).unwrap();
+        let (declaration, _) = support[start..].split_once(end).unwrap();
         declaration
             .lines()
             .filter(|line| line.contains("jsonrpc: \"2.0\";"))
+            .map(str::to_owned)
             .collect()
     }
 

@@ -18,9 +18,9 @@
 //! token and never a ticket, and it stays the same for as long as its
 //! session lasts, so that the URLs a page built stay the same too.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
+
+use crate::SecretString;
 
 /// The name of the query parameter that carries a media token on a media
 /// route.
@@ -33,22 +33,13 @@ pub const ART_SIZES: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024];
 
 /// The result of `media.token`: what a page puts in the query string of a
 /// media URL.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MediaToken {
     /// The token. It reads media and nothing else, and works until the
     /// session that asked for it ends.
-    pub token: String,
-}
-
-/// The token reads media, so it is not printed.
-impl fmt::Debug for MediaToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MediaToken")
-            .field("token", &"<redacted>")
-            .finish()
-    }
+    pub token: SecretString,
 }
 
 #[cfg(test)]
@@ -60,13 +51,14 @@ mod tests {
     #[test]
     fn a_media_token_is_its_text_and_debug_does_not_print_it() {
         let token = MediaToken {
-            token: "SENTINEL_MEDIA_TOKEN".to_owned(),
+            token: SecretString::new("SENTINEL_MEDIA_TOKEN"),
         };
         assert_eq!(
             serde_json::to_value(&token).unwrap(),
             json!({ "token": "SENTINEL_MEDIA_TOKEN" })
         );
         assert!(!format!("{token:?}").contains("SENTINEL"));
+        assert!(format!("{token:?}").contains("[redacted]"));
     }
 
     #[test]

@@ -865,7 +865,18 @@ mod tests {
             let controller = async |s: &Server| {
                 let (out, incoming) = s.connect_in_memory(TokenRole::Owner);
                 let c = Client::over_memory(out, incoming);
-                c.call_raw("server.hello", json!({"name":"listener", "kind":"cli", "version":"1", "contractVersion":ritornel_contract::CONTRACT_VERSION})).await.unwrap();
+                c.call_raw(
+                    "server.hello",
+                    json!({
+                        "name": "listener",
+                        "kind": "cli",
+                        "version": "1",
+                        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+                        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
                 c
             };
             let key = || ritornel_client::idempotency_key().unwrap();
@@ -908,8 +919,8 @@ mod tests {
                 .await
                 .unwrap();
             d.call_raw(
-                "link.join",
-                json!({"idempotencyKey":key(),"link":invite["link"]}),
+                "link.manage",
+                json!({"type":"join","idempotencyKey":key(),"link":invite["link"]}),
             )
             .await
             .unwrap();
@@ -1117,6 +1128,7 @@ mod tests {
             "kind": "cli",
             "version": "1",
             "contractVersion": ritornel_contract::CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         });
         request(id, "server.hello", &params)
     }
