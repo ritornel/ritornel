@@ -19,7 +19,8 @@ public struct RitornelID<Kind: RitornelIDKind>: RawRepresentable, Codable, Hasha
 }
 
 // The v12 UUID spelling on the wire is lowercase.
-public struct Id: RawRepresentable, Codable, Hashable, Sendable {
+public struct Id: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public var description: String { rawValue }
     public let rawValue: String
     public init?(rawValue: String) {
         guard let uuid = UUID(uuidString: rawValue) else { return nil }
@@ -45,14 +46,14 @@ public enum Patch<T: Codable & Hashable & Sendable>: Codable, Hashable, Sendable
     }
 }
 
-extension KeyedDecodingContainer {
+public extension KeyedDecodingContainer {
     func decode<T>(_ type: Patch<T>.Type, forKey key: Key) throws -> Patch<T> {
         guard contains(key) else { return .omit }
         return try decodeNil(forKey: key) ? .clear : .set(decode(T.self, forKey: key))
     }
 }
 
-extension KeyedEncodingContainer {
+public extension KeyedEncodingContainer {
     mutating func encode<T>(_ patch: Patch<T>, forKey key: Key) throws {
         switch patch {
         case .omit: break
@@ -115,10 +116,10 @@ public enum RequestId: Codable, Hashable, Sendable {
 }
 
 public struct MethodInfo: Sendable {
-    public let kind: String
+    public let kind: MethodKind
     public let needs: Set<String>
     public let linkOnly: Bool
-    public let onSatellite: String
+    public let onSatellite: OnSatellite
     public let since: Int
 }
 
@@ -150,7 +151,7 @@ public enum ContractEndpoint: Sendable {
     case satellite(ContractPeer, hub: ContractPeer?)
 }
 
-public func can(method: String, on endpoint: ContractEndpoint, link: Bool = false) -> Bool {
+public func can(method: MethodName, on endpoint: ContractEndpoint, link: Bool = false) -> Bool {
     guard let row = METHODS[method], !row.linkOnly || link else { return false }
     func supports(_ peer: ContractPeer) -> Bool {
         peer.supports(row.since) && row.needs.isSubset(of: peer.permissions)
@@ -160,16 +161,16 @@ public func can(method: String, on endpoint: ContractEndpoint, link: Bool = fals
     case let .satellite(peer, hub):
         guard supports(peer) else { return false }
         switch row.onSatellite {
-        case "local": return true
-        case "forward": return hub.map(supports) == true
-        default: return false
+        case .local: return true
+        case .forward: return hub.map(supports) == true
+        case .refused: return false
         }
     }
 }
 
-public func canFeature(_ feature: String, since: Int, on endpoint: ContractEndpoint, forwarded: Bool = false) -> Bool {
+public func canFeature(_ feature: Capability, since: Int, on endpoint: ContractEndpoint, forwarded: Bool = false) -> Bool {
     func supports(_ peer: ContractPeer) -> Bool {
-        peer.supports(since) && peer.capabilities.contains(feature)
+        peer.supports(since) && peer.capabilities.contains(feature.rawValue)
     }
     switch endpoint {
     case let .hub(peer): return supports(peer)

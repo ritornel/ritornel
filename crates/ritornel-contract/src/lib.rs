@@ -78,6 +78,7 @@ mod search;
 mod server;
 mod settings;
 #[cfg(test)]
+#[path = "tests/swift.rs"]
 mod swift;
 mod sync_device;
 mod ticket;

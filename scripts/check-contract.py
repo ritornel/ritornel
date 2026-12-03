@@ -78,6 +78,7 @@ def source(path, ref=None):
 class Contract:
     version: int
     floor: int
+    pin: str
     wire: dict
     replica: dict
     digest: str
@@ -89,9 +90,20 @@ class Contract:
             raise ValueError(f"cannot read {SCHEMA} at {ref or 'HEAD'}")
         doc = json.loads(text)
         version = doc["contractVersion"]
-        floor = doc.get("minContractVersion", version)
+        metadata = source(META, ref)
+        if metadata is None and ref is not None and git("log", "-1", "--format=%H", ref, "--", META) == "":
+            floor, pin = version, ""  # Historical contracts predate explicit floor policy.
+        else:
+            policy = tomllib.loads(metadata or "")
+            if policy.keys() != {"min_contract_version", "floor_commit"}:
+                raise ValueError(f"{META} must specify min_contract_version and floor_commit")
+            floor, pin = policy["min_contract_version"], policy["floor_commit"]
         if type(version) is not int or type(floor) is not int or not 0 < floor <= version:
-            raise ValueError("invalid contractVersion/minContractVersion")
+            raise ValueError("invalid contract version or minimum supported version")
+        if "minContractVersion" in doc and doc["minContractVersion"] != floor:
+            raise ValueError(f"{SCHEMA} disagrees with {META} about the floor")
+        if not isinstance(pin, str) or pin.startswith("-") or pin.strip() != pin:
+            raise ValueError("invalid floor_commit")
         schemas.validate(doc)
         wire = schemas.wire(doc)
         ddl = replica.catalog(source(SQL, ref))
@@ -99,8 +111,8 @@ class Contract:
         fingerprint = re.search(r"^digest ([0-9a-f]+)$", legacy, re.M)
         if not fingerprint or f"version {version}" not in legacy.splitlines():
             raise ValueError(f"{LEGACY} disagrees with {SCHEMA}")
-        data = schemas.canonical([wire, ddl, fingerprint[1]]).encode()
-        return cls(version, floor, wire, ddl, hashlib.sha256(data).hexdigest())
+        data = schemas.canonical([wire, sorted(ddl.items()), fingerprint[1]]).encode()
+        return cls(version, floor, pin, wire, ddl, hashlib.sha256(data).hexdigest())
 
     def compare(self, old, ref, trunk):
         changed = (self.digest, self.floor) != (old.digest, old.floor)
@@ -130,23 +142,10 @@ def check_versions(current):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write-version", action="store_true")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     current = Contract.read()
     check_versions(current)
-    meta = tomllib.loads(source(META) or "")
-    pin = meta.get("floor_commit", "")
-    if not isinstance(pin, str) or pin.startswith("-") or pin.strip() != pin:
-        raise ValueError("invalid floor_commit")
-    expected = dict(contract_version=current.version, min_contract_version=current.floor,
-                    floor_commit=pin, wire_digest=current.digest)
-    if args.write_version:
-        pathlib.Path(META).write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in expected.items()),
-                                      encoding="utf-8", newline="\n")
-        return
-    if meta != expected:
-        raise ValueError(f"{META} disagrees with the generated contract; run mise run contract")
+    pin = current.pin
     ref = os.environ.get("RITORNEL_CONTRACT_BASE")
     if ref is None:
         ref = resolve_trunk_base()
@@ -154,8 +153,7 @@ def main():
         raise ValueError("empty RITORNEL_CONTRACT_BASE")
     old = Contract.read(ref)
     current.compare(old, ref, trunk=True)
-    previous_pin = tomllib.loads(source(META, ref) or "").get("floor_commit", "")
-    if previous_pin and not pin:
+    if old.pin and not pin:
         raise ValueError("cannot clear the released floor_commit")
     if pin:
         floor = Contract.read(pin)

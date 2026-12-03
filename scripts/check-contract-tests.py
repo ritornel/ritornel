@@ -110,12 +110,28 @@ class Compatibility(unittest.TestCase):
             narrow = {keyword: [{"type": "string"}, {"type": "boolean"}]}
             wide = {keyword: narrow[keyword] + [{"type": "integer"}]}
             for side in ("fromServer", "toServer"):
-                self.check(narrow, wide, side=side, ok=side == "toServer")
-                self.check(wide, narrow, side=side, ok=side == "fromServer")
+                self.check(narrow, wide, side=side, ok=False)
+                self.check(wide, narrow, side=side, ok=False)
+            wide[keyword][-1]["since"] = 13
+            self.check(narrow, wide, side="toServer", ok=False)
+            del wide[keyword][-1]["since"]
+            wide[keyword][-1]["x-ritornel-since"] = 13
+            self.check(narrow, wide, side="toServer", ok=True)
             self.check(narrow, {keyword: narrow[keyword] + [{"type": "integer", "const": 1}]}, ok=False)
             nullable = {keyword: narrow[keyword] + [{"type": "null"}]}
             self.check(nullable, narrow, ok=False)
             self.check(narrow, nullable, side="toServer", ok=False)
+
+    def test_external_union_tags(self):
+        def variant(name):
+            return {**fieldset(**{name: {"type": "integer"}}), "required": [name], "additionalProperties": False}
+        old = {"oneOf": [variant("first")]}
+        new = {"oneOf": [variant("first"), variant("second")]}
+        self.check(old, new, ok=True)
+        self.check(new, old, ok=False)
+        self.check(old, new, side="toServer", ok=False)
+        new["oneOf"][1]["x-ritornel-since"] = 13
+        self.check(old, new, side="toServer", ok=True)
 
     def test_invalid_reference_or_stamp(self):
         for value in (13, 0, False, "12"):
@@ -154,6 +170,14 @@ class Compatibility(unittest.TestCase):
             new["methods"]["demo"][k] = v
             self.assertTrue(problems(old, new), k)
         self.assertTrue(problems(old, fixture()))
+        new = fixture()
+        new["routes"]["demo"] = "/v1/demo"
+        self.assertTrue(problems(fixture(), new))
+        old["methods"]["demo"]["onSatellite"] = "refused"
+        for placement in ("forward", "local"):
+            new = copy.deepcopy(old)
+            new["methods"]["demo"]["onSatellite"] = placement
+            self.assertTrue(problems(old, new))
 
     def test_replica(self):
         def changes(sql):
@@ -161,6 +185,13 @@ class Compatibility(unittest.TestCase):
                                         replica.catalog(sql)))
         self.assertFalse(changes("create table t (id integer primary key, a text, b text);"))
         self.assertFalse(changes("create table t(id integer primary key,a text); create table u(id int not null);"))
+        for default in ("CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "(1 + 2)"):
+            self.assertTrue(changes(f"create table t(id integer primary key,a text,b text default {default})"))
+        self.assertFalse(changes("create table t(id integer primary key,a text,b text default 'constant')"))
+        trigger = "create trigger t after insert on t begin select 1; end;"
+        old = replica.catalog("create table t(id integer);" + trigger)
+        self.assertEqual(set(old), {("table", "t"), ("trigger", "t")})
+        self.assertTrue(list(replica.changes(old, replica.catalog("create table t(id text);" + trigger))))
         for ddl in ("create table t(id integer primary key)", "create table t(id text primary key,a text)",
                     "create table t(id integer primary key,a text,b text not null default '')",
                     "create table t(id integer primary key,a text check(length(a)>1))",
@@ -201,6 +232,7 @@ class GitChecks(unittest.TestCase):
         result = subprocess.run([sys.executable, "scripts/check-contract.py", *args], cwd=self.root,
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result.stderr
 
     def snapshot(self, version, floor, **updates):
         doc = dict(fixture(), contractVersion=version, minContractVersion=floor, **updates)
@@ -210,7 +242,7 @@ class GitChecks(unittest.TestCase):
         self.write("crates/ritornel-contract/src/lib.rs", f"pub const CONTRACT_VERSION: u32 = {version};\n")
         self.write("contract/RitornelContract.swift",
                    f"public let CONTRACT_VERSION = {version}\npublic let MIN_CONTRACT_VERSION = {floor}\n")
-        self.check(True, "--write-version")
+        self.write("contract/version.toml", f'min_contract_version = {floor}\nfloor_commit = ""\n')
 
     def test_single_bump_and_floor(self):
         self.check(True)
@@ -227,6 +259,44 @@ class GitChecks(unittest.TestCase):
         self.check(True)
         self.write("contract/contract.ts", "export const CONTRACT_VERSION = 14;\n")
         self.check(False)
+
+    def test_real_wire_version_bump_preserves_owner_floor(self):
+        path = "contract/contract.json"
+        real = json.loads((pathlib.Path(__file__).resolve().parents[1] / path).read_text())
+        version = real["contractVersion"]
+        floor = real.get("minContractVersion", version)
+        self.snapshot(version, floor)
+        self.write(path, json.dumps(real))
+        self.git("add", path)
+        self.git("commit", "-qam", "real schema")
+        self.snapshot(version + 1, floor)
+        real["contractVersion"] = version + 1
+        method = next(name for name in ("album.get", "albums.get") if name in real["methods"])
+        for change in ("removed", "permissions", "required"):
+            with self.subTest(change=change):
+                doc = copy.deepcopy(real)
+                row = doc["methods"][method]
+                if change == "removed":
+                    del doc["methods"][method]
+                elif change == "permissions":
+                    row["needs"].append("new:permission")
+                else:
+                    name = row["result"]["$ref"].rsplit("/", 1)[-1]
+                    result = doc["$defs"]["fromServer"]["$defs"][name]
+                    result["properties"]["newField"] = {"type": "string"}
+                    result["required"].append("newField")
+                self.write(path, json.dumps(doc))
+                self.assertIn(f"breaks supported version {version}", self.check(False, base="HEAD"))
+
+    def test_floor_policy_required_only_in_current_checkout(self):
+        path = "contract/version.toml"
+        self.git("checkout", "--quiet", "--orphan", "historical")
+        (self.root / path).unlink()
+        self.git("add", "-u")
+        self.git("commit", "-qm", "historical release without floor policy")
+        self.assertIn(path, self.check(False, base="HEAD"))
+        self.write(path, 'min_contract_version = 12\nfloor_commit = ""\n')
+        self.check(True, base="HEAD")
 
     def test_floor_independent_of_trunk(self):
         # An already committed trunk mistakenly removed a released feature.

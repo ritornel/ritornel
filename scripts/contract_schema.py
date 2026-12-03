@@ -107,6 +107,8 @@ def validate(doc):
         for row in doc[key].values():
             if isinstance(row, dict):
                 stamp(row, "since")
+                if key == "routes" and not isinstance(row.get("path"), str):
+                    raise ValueError("route descriptor requires a string path")
                 if key == "methods":
                     visit(row["params"])
                     visit(row["result"])
@@ -145,10 +147,10 @@ class Comparison:
             pending.extend(references(old))
         return True
 
-    def stamped(self, row):
+    def stamped(self, row, key):
         if not isinstance(row, dict):
             return False
-        stamp = row.get("since", row.get("x-ritornel-since"))
+        stamp = row.get(key)
         return type(stamp) is int and self.base_version < stamp <= self.version
 
     def compare(self, a, b, side, path, seen=frozenset()):
@@ -184,7 +186,7 @@ class Comparison:
                 return issue
         if side == "toServer":
             for key in new_props.keys() - props.keys():
-                if not self.stamped(new_props[key]):
+                if not self.stamped(new_props[key], "x-ritornel-since"):
                     return f"{path}.{key} needs x-ritornel-since"
         closed = enum_class(b, path.rsplit(".", 1)[-1]) == "closed"
         if "enum" in a and a["enum"] != b.get("enum"):
@@ -226,9 +228,7 @@ class Comparison:
                     remaining.pop(i)
                     break
             else:
-                shape = variant_shape(self.old, branch)
-                if closed or side == "toServer" or discriminator(shape) or shape.get("type") == "null":
-                    return path + "." + keyword
+                return path + "." + keyword
         for branch in remaining:
             shape = variant_shape(self.new, branch)
             tag = discriminator(shape)
@@ -242,7 +242,7 @@ class Comparison:
                     return path + "." + keyword
             if keyword == "oneOf" and not all(disjoint(shape, variant_shape(self.old, other)) for other in old):
                 return path + ".oneOf (overlapping branches)"
-            if side == "toServer" and tag and not self.stamped(branch):
+            if side == "toServer" and not self.stamped(branch, "x-ritornel-since"):
                 return path + " variant needs x-ritornel-since"
         return None
 
@@ -272,13 +272,11 @@ class Comparison:
                         if issue:
                             yield issue
                     row, current = without(row, "params", "result"), without(current, "params", "result")
-                    if row.get("onSatellite") == "refused" and current.get("onSatellite") in ("forward", "local"):
-                        row = {**row, "onSatellite": current["onSatellite"]}
                 if row != current:
                     yield path
             if key in ("methods", "topics", "routes"):
                 for name in b[key].keys() - a[key].keys():
-                    if not self.stamped(b[key][name]):
+                    if not self.stamped(b[key][name], "since"):
                         yield f"{key}.{name} needs since"
         if not set(a["permissions"]) <= set(b["permissions"]):
             yield "permissions"
@@ -309,6 +307,10 @@ def discriminator(branch):
         field = branch.get("properties", {}).get(key, {})
         if "const" in field:
             return (key, field["const"])
+    required = branch.get("required", [])
+    if (branch.get("type") == "object" and branch.get("additionalProperties") is False and len(required) == 1
+            and set(branch.get("properties", {})) == set(required)):
+        return (None, required[0])  # Externally tagged object keyed by the variant name.
     return None
 
 

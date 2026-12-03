@@ -26,7 +26,7 @@ def catalog(sql):
             return sqlite3.SQLITE_OK
         db.set_authorizer(authorize)
         db.executescript(sql)
-        return {name: (kind, table, tokens(ddl)) for kind, name, table, ddl in db.execute(
+        return {(kind, name): (table, tokens(ddl)) for kind, name, table, ddl in db.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL"
         )}
 
@@ -63,17 +63,24 @@ def additive_table(old, new):
     if [c for c in clauses if c[0] in constraints] != [c for c in existing if c[0] in constraints]:
         return False
     unsafe = constraints | {"not", "references", "generated", "as"}
-    return all(not unsafe.intersection(c[1:]) for c in additions[len(columns):])
+    for column in additions[len(columns):]:
+        if unsafe.intersection(column[1:]):
+            return False
+        if any(t == "default" and value in {"(", "current_timestamp", "current_date", "current_time"}
+               for t, value in zip(column, column[1:])):
+            return False
+    return True
 
 
 def changes(old, new):
-    for name, entry in old.items():
-        if entry == new.get(name):
+    for key, (table, ddl) in old.items():
+        if (table, ddl) == new.get(key):
             continue
-        if name in new and entry[0] == new[name][0] == "table" and additive_table(entry[2], new[name][2]):
+        kind, name = key
+        if kind == "table" and key in new and additive_table(ddl, new[key][1]):
             continue
-        yield f"replica schema changed {entry[0]} {name}"
-    for name in new.keys() - old.keys():
-        kind, table, _ = new[name]
-        if kind != "table" and (kind != "index" or table in old):
+        yield f"replica schema changed {kind} {name}"
+    for kind, name in new.keys() - old.keys():
+        table, _ = new[kind, name]
+        if kind != "table" and (kind != "index" or ("table", table) in old):
             yield f"replica schema added {kind} {name}"
