@@ -24,7 +24,7 @@ Every pull request runs the full CI check across Linux, macOS, and Windows (skip
 
 ## Using AI
 
-Ritornel was written with coding agents, and contributions made the same way are welcome. End the pull request with the model and harness that did the work. What matters is that you can say what the change does for someone using the app, that you ran it, and how you checked it.
+Ritornel was written with coding agents, and contributions made the same way are welcome. End the pull request with the model and harness that did the work, and do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges (reserve `Co-Authored-By:` for human co-authors). What matters is that you can say what the change does for someone using the app, that you ran it, and how you checked it.
 
 ## Two rules
 
