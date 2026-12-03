@@ -5,12 +5,65 @@
 
 use std::io::Write;
 
-use ritornel_client::contract::{Id, Job, JobDetail, JobsList};
+use ritornel_client::Client;
+use ritornel_client::contract::{
+    Event, Id, Job, JobDetail, JobsList, ServerRole, SyncDevicesEvent, Topic,
+};
 use ritornel_client::local;
 
 use crate::cli::{Error, JobsArgs};
 use crate::server;
 use crate::status::size;
+
+/// Print a progress line when it changes. JSON commands print only their final result.
+pub(crate) fn progress<T>(
+    out: &mut dyn Write,
+    json: bool,
+    render: impl Fn(&T) -> String,
+) -> impl FnMut(&T) {
+    let mut last = String::new();
+    move |value| {
+        if json {
+            return;
+        }
+        let line = render(value);
+        if line != last {
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            last = line;
+        }
+    }
+}
+
+/// Subscribe before reading the job so even a job that has already ended is observed.
+pub(crate) async fn wait(
+    client: &mut Client,
+    id: Id,
+    mut progress: impl FnMut(&Job),
+    mut device_changed: impl FnMut(&SyncDevicesEvent),
+) -> Result<Job, ritornel_client::Error> {
+    client.subscribe(&[Topic::Jobs, Topic::Servers]).await?;
+    let mut job = client.job(id).await?.job;
+    progress(&job);
+    while !job.state.ended() {
+        job = match server::next_event(client).await? {
+            Event::Jobs(event) if event.job.job_id == id => event.job,
+            // A satellite can lose its uplink while our local connection
+            // stays open. Reconcile when it reports a change in reachability.
+            Event::Servers(event)
+                if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
+            {
+                client.job(id).await?.job
+            }
+            Event::Devices(event) => {
+                device_changed(&event);
+                continue;
+            }
+            _ => continue,
+        };
+        progress(&job);
+    }
+    Ok(job)
+}
 
 pub(crate) fn jobs(args: &JobsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     let job_id = match &args.job {
@@ -138,6 +191,134 @@ pub(crate) mod tests {
     use ritornel_client::contract::{JobItem, JobState, JobTarget, ScanSummary};
 
     use super::*;
+
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    /// The responses and notifications a wait receives after subscribing.
+    pub(crate) enum Frame {
+        Snapshot(JobState),
+        Event(Value),
+    }
+
+    pub(crate) async fn scripted_wait(
+        frames: Vec<Frame>,
+        device_changed: impl FnMut(&SyncDevicesEvent),
+    ) -> (Result<Job, ritornel_client::Error>, Vec<JobState>) {
+        let id = job().job_id;
+        let (outgoing, mut requests) = mpsc::channel::<String>(4);
+        let (replies, incoming) = mpsc::channel(4);
+        let mut client = Client::over_memory(outgoing, incoming);
+        let serve = async move {
+            let mut answer = async |method: &str, params: Value, result: Value| {
+                let call: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+                assert_eq!(call["method"], method);
+                assert_eq!(call["params"], params);
+                let reply = json!({"jsonrpc": "2.0", "id": call["id"], "result": result});
+                replies.send(reply.to_string()).await.unwrap();
+            };
+            let topics = json!({"topics": ["jobs", "servers"]});
+            answer("events.subscribe", topics.clone(), topics).await;
+            for frame in frames {
+                match frame {
+                    Frame::Snapshot(state) => {
+                        let result = json!({"job": Job { state, ..job() }, "failedItems": []});
+                        answer("jobs.get", json!({"jobId": id}), result).await;
+                    }
+                    Frame::Event(params) => {
+                        let frame = json!({"jsonrpc": "2.0", "method": "event", "params": params});
+                        replies.send(frame.to_string()).await.unwrap();
+                    }
+                }
+            }
+        };
+        let mut states = Vec::new();
+        let observe = |job: &Job| {
+            assert_eq!(job.job_id, id);
+            states.push(job.state);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(wait(&mut client, id, observe, device_changed), serve)
+        })
+        .await
+        .expect("job wait did not finish");
+        (result, states)
+    }
+
+    pub(crate) fn completion() -> Frame {
+        Frame::Event(json!({"topic": "jobs", "job": job()}))
+    }
+
+    #[tokio::test]
+    async fn already_finished_job_needs_only_the_snapshot() {
+        let (result, states) =
+            scripted_wait(vec![Frame::Snapshot(JobState::Succeeded)], |_| {}).await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Succeeded]);
+    }
+
+    #[tokio::test]
+    async fn completion_queued_before_the_snapshot_reply_is_observed() {
+        let unrelated = Job {
+            job_id: Id::from_bytes([42; 16]),
+            ..job()
+        };
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Event(json!({"topic": "jobs", "job": unrelated})),
+                completion(),
+                Frame::Snapshot(JobState::Running),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    #[tokio::test]
+    async fn closed_stream_ends_a_running_wait() {
+        let (result, states) =
+            scripted_wait(vec![Frame::Snapshot(JobState::Running)], |_| {}).await;
+        assert!(matches!(result, Err(ritornel_client::Error::Transport(_))));
+        assert_eq!(states, [JobState::Running]);
+    }
+
+    fn satellite(is_this_server: bool) -> Frame {
+        Frame::Event(json!({"topic": "servers", "server": {
+            "serverId": Id::from_bytes([23; 16]), "name": "Desk", "role": "satellite",
+            "isThisServer": is_this_server, "reachable": true, "revision": 2
+        }}))
+    }
+
+    #[tokio::test]
+    async fn local_satellite_status_reconciles_the_job() {
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                satellite(true),
+                Frame::Snapshot(JobState::Succeeded),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    #[tokio::test]
+    async fn another_satellites_status_needs_no_new_snapshot() {
+        let (result, _) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                satellite(false),
+                completion(),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+    }
 
     #[test]
     fn a_sync_job_reports_its_scrobbles() {

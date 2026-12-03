@@ -57,7 +57,7 @@ pub(crate) fn stop(
 pub(crate) fn ask<T>(
     args: &ServerArgs,
     env: local::Env<'_>,
-    call: impl AsyncFnOnce(&Client) -> Result<T, ritornel_client::Error>,
+    call: impl AsyncFnOnce(&mut Client) -> Result<T, ritornel_client::Error>,
 ) -> Result<T, Error> {
     ask_for(args, env, Some(ANSWER_WAIT), call)
 }
@@ -68,7 +68,7 @@ pub(crate) fn ask_for<T>(
     args: &ServerArgs,
     env: local::Env<'_>,
     wait: Option<Duration>,
-    call: impl AsyncFnOnce(&Client) -> Result<T, ritornel_client::Error>,
+    call: impl AsyncFnOnce(&mut Client) -> Result<T, ritornel_client::Error>,
 ) -> Result<T, Error> {
     let data_dir = local::data_dir(args.data_dir.as_deref(), env)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -78,7 +78,7 @@ pub(crate) fn ask_for<T>(
     let answer = runtime.block_on(async {
         let asked = async {
             // Finding the server and saying hello never take long.
-            let client = tokio::time::timeout(FIND_WAIT, async {
+            let mut client = tokio::time::timeout(FIND_WAIT, async {
                 let client = local::find(&data_dir).await?.connect().await?;
                 client
                     .hello(&HelloParams {
@@ -94,7 +94,7 @@ pub(crate) fn ask_for<T>(
             .await
             .map_err(|_| None)?
             .map_err(Some)?;
-            call(&client).await.map_err(Some)
+            call(&mut client).await.map_err(Some)
         };
         match wait {
             Some(wait) => tokio::time::timeout(wait, asked).await.unwrap_or(Err(None)),
@@ -102,6 +102,15 @@ pub(crate) fn ask_for<T>(
         }
     });
     answer.map_err(|failed| failed.map_or(Error::TimedOut, Error::Client))
+}
+
+pub(crate) async fn next_event(
+    client: &mut Client,
+) -> Result<ritornel_client::contract::Event, ritornel_client::Error> {
+    client
+        .next_event()
+        .await
+        .ok_or_else(|| ritornel_client::Error::Transport("the connection closed".into()))
 }
 
 /// Escapes control characters and Unicode bidirectional/line-separator

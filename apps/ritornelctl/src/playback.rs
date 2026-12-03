@@ -9,22 +9,21 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesTracks,
+    EventsSubscribe, PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
+    PlaybackSet, PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod,
+    SourcesTracks,
 };
 use ritornel_client::contract::{
-    ContextKind, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason, PlayContext,
-    PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSeekParams,
-    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerInfo, QueueWindow,
-    QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams, TrackSummary,
+    ContextKind, Event, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason,
+    PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams,
+    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
+    PlayerInfo, QueueWindow, QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams, Topic,
+    TopicsParams, TrackSummary,
 };
 use ritornel_client::local;
 
 use crate::cli::{Error, PlayArgs, SeekArgs, ServerArgs, VolumeArgs};
 use crate::server;
-
-/// How often `play --follow` looks at the player.
-const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// A time as minutes and seconds.
 pub(crate) fn clock(ms: u64) -> String {
@@ -231,7 +230,7 @@ fn ask_player<T>(
     on: Option<&str>,
     env: local::Env<'_>,
     wait: Option<Duration>,
-    call: impl AsyncFnOnce(&Client, Option<Id>) -> Result<T, ritornel_client::Error>,
+    call: impl AsyncFnOnce(&mut Client, Option<Id>) -> Result<T, ritornel_client::Error>,
 ) -> Result<T, Error> {
     server::ask_for(args, env, wait, async |client| {
         let player = if let Some(name) = on {
@@ -344,6 +343,17 @@ pub(crate) fn play(
                 shuffle: None,
             })
             .await?;
+        if follow {
+            client
+                .call::<EventsSubscribe>(&TopicsParams {
+                    player,
+                    topics: vec![Topic::Playback],
+                })
+                .await?;
+            if player.is_some() {
+                client.subscribe(&[Topic::Players]).await?;
+            }
+        }
         let mut now = state(client, player).await?;
         if !follow {
             return Ok(Some(now));
@@ -363,8 +373,13 @@ pub(crate) fn play(
             if now.status == PlaybackStatus::Stopped {
                 return Ok(Some(now));
             }
-            tokio::time::sleep(LOOK_EVERY).await;
-            now = state(client, player).await?;
+            now = match server::next_event(client).await? {
+                // This connection follows one player. Older snapshots may
+                // already be queued when playback.get returns.
+                Event::Playback(event) if event.state.revision > now.revision => event.state,
+                Event::Players => state(client, player).await?,
+                _ => continue,
+            };
         }
     })?
     .ok_or(Error::Nothing(

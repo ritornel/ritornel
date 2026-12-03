@@ -12,21 +12,18 @@ use std::io::Write;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    JobsGet, LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart,
-    LastfmSignOut, LastfmStatusCall, LastfmSync, TracksGet,
+    LastfmReportCall, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart, LastfmSignOut,
+    LastfmStatusCall, LastfmSync, TracksGet,
 };
 use ritornel_client::contract::{
-    Id, Job, JobGetParams, JobState, KeyParams, LastfmReport, LastfmReportParams, LastfmStatus,
-    LastfmSyncParams, NoParams, ReceiptStatus, ScrobblingParams, ScrobblingSet, SignInFinishParams,
-    SignedOut, SyncSummary, TrackDetail, TrackGetParams,
+    Id, Job, JobState, KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams,
+    NoParams, ReceiptStatus, ScrobblingParams, ScrobblingSet, SignInFinishParams, SignedOut,
+    SyncSummary, TrackDetail, TrackGetParams,
 };
 use ritornel_client::local;
 
 use crate::cli::{Error, LastfmCommand, ShowArgs};
 use crate::server;
-
-/// How long this program waits between two looks at a sync.
-const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// How long between two asks whether a sign-in is approved.
 const ASK_EVERY: Duration = Duration::from_secs(3);
@@ -386,40 +383,33 @@ pub(crate) fn lastfm(
         }
         LastfmCommand::Sync(args) => {
             let (full, wait, quiet) = (args.full, !args.no_wait, args.server.json);
-            let mut last = String::new();
             let job = server::ask_for(
                 &args.server,
                 env,
                 args.no_wait.then_some(server::ANSWER_WAIT),
                 async |client| {
-                    let mut job = client
+                    let job = client
                         .call::<LastfmSync>(&LastfmSyncParams {
                             idempotency_key: ritornel_client::idempotency_key()?,
                             full,
                         })
                         .await?
                         .job;
-                    while wait && !job.state.ended() {
-                        tokio::time::sleep(LOOK_EVERY).await;
-                        job = client
-                            .call::<JobsGet>(&JobGetParams { job_id: job.job_id })
-                            .await?
-                            .job;
+                    if !wait {
+                        return Ok(job);
+                    }
+                    let show = crate::jobs::progress(out, quiet, |job: &Job| {
                         let total = job
                             .total
                             .map_or_else(|| "?".to_owned(), |total| total.to_string());
-                        let line = format!(
+                        format!(
                             "{}: {} of {total} read  {}\n",
                             job.state.as_str(),
                             job.done,
                             job.label.as_deref().unwrap_or("")
-                        );
-                        if !quiet && line != last {
-                            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-                            last = line;
-                        }
-                    }
-                    Ok(job)
+                        )
+                    });
+                    crate::jobs::wait(client, job.job_id, show, |_| {}).await
                 },
             )?;
             server::print(

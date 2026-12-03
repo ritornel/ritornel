@@ -8,7 +8,6 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::{Id, Job, JobDetail, JobState};
@@ -17,9 +16,6 @@ use ritornel_client::local;
 use crate::cli::{Error, ScanArgs};
 use crate::jobs;
 use crate::server;
-
-/// How long this program waits between two looks at the job.
-const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// One line of progress, as a person reads it.
 fn progress(job: &Job) -> String {
@@ -80,36 +76,22 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
             .unwrap_or("root")
             .to_owned(),
     };
-    let quiet = args.server.json;
-    let mut last = String::new();
     let detail = server::ask_for(
         &args.server,
         env,
         args.no_wait.then_some(server::ANSWER_WAIT),
         async |client| {
             let job = start(client, path, &name).await?;
-            let mut detail = JobDetail {
-                transcodes: Vec::new(),
-                job,
-                failed_items: Vec::new(),
-            };
             if args.no_wait {
-                return Ok(detail);
+                return Ok(JobDetail {
+                    job,
+                    failed_items: Vec::new(),
+                    transcodes: Vec::new(),
+                });
             }
-            loop {
-                detail = client.job(detail.job.job_id).await?;
-                let line = progress(&detail.job);
-                if !quiet && line != last {
-                    // Nothing useful can be done if the terminal is gone.
-                    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-                    last = line;
-                }
-                if detail.job.state.ended() {
-                    break;
-                }
-                tokio::time::sleep(LOOK_EVERY).await;
-            }
-            Ok(detail)
+            let show = jobs::progress(out, args.server.json, progress);
+            jobs::wait(client, job.job_id, show, |_| {}).await?;
+            client.job(job.job_id).await
         },
     )?;
     server::print(
