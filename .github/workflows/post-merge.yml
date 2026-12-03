@@ -14,11 +14,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   NEXTEST_PROFILE: ci
 
-# Builds that run only after merge, on `push: main`, apart from pull-request
-# CI: the desktop app in release on each system and the headless player on
-# arm64 Linux. No run is cancelled, so each one saves its caches.
-# prune-caches.yml prunes caches each time this workflow or CI finishes a
-# push run on main.
+# Builds that run only after merge, on pushes to `main` or `v0.2`, apart from
+# pull-request CI: the desktop app in release on each system and the headless
+# player on arm64 Linux. No run is cancelled, so each one saves its caches.
+# prune-caches.yml prunes caches after push runs on the default branch.
 jobs:
   desktop-release:
     # Release build of the desktop app (thin LTO, single CGU) on each system,

@@ -25,10 +25,40 @@ fi
 kib() { echo "$(($1 / 1024)) KiB"; }
 
 budget_mib() {
-  local key=$1 file
+  local key=$1 file val
   file="$(cd "$(dirname "$0")/.." && pwd)/budgets.toml"
-  [[ -f "$file" ]] || return 0
-  awk -F= -v k="$key" '$1 ~ "^[[:space:]]*" k "[[:space:]]*$" { gsub(/[^0-9]/, "", $2); print $2; exit }' "$file"
+  if [[ ! -f "$file" ]]; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "error: missing $file in CI" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if command -v python3 >/dev/null; then
+    val=$(python3 - "$file" "$key" <<'PY'
+import sys, tomllib
+data = tomllib.loads(open(sys.argv[1], encoding="utf-8").read())
+v = data.get("binaries", {}).get(sys.argv[2])
+if v is not None:
+    print(int(v))
+PY
+    )
+  else
+    val=$(awk -F= -v k="$key" '
+      /^[[:space:]]*\[binaries\][[:space:]]*(#.*)?$/ { in_bin=1; next }
+      /^[[:space:]]*\[/ { in_bin=0 }
+      in_bin && $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
+        sub(/#.*$/, "", $2)
+        gsub(/[[:space:]]/, "", $2)
+        if ($2 ~ /^[0-9]+$/) { print $2; exit }
+      }
+    ' "$file")
+  fi
+  if [[ -z "$val" && -n "${CI:-}" ]]; then
+    echo "error: missing [binaries].$key in $file" >&2
+    return 1
+  fi
+  [[ -z "$val" ]] || echo "$val"
 }
 
 work=$(mktemp -d)
@@ -45,20 +75,23 @@ budget_failed=0
 echo "== Size"
 for program in ritornel-server ritornelctl; do
   size="$(kib "$(stat -c %s "$bin/$program")") as built"
-  # A board may have no strip: the size as built is still said.
+  # A board may have no strip: the size as built is still said; CI requires strip.
   if command -v strip >/dev/null; then
     strip -o "$work/$program" "$bin/$program"
     stripped_bytes=$(stat -c %s "$work/$program")
     size="$size, $(kib "$stripped_bytes") stripped"
     case $program in
-      ritornel-server) cap_mib=$(budget_mib max_player_server_mib) ;;
-      ritornelctl) cap_mib=$(budget_mib max_ritornelctl_mib) ;;
+      ritornel-server) cap_mib=$(budget_mib max_player_server_mib) || budget_failed=1 ;;
+      ritornelctl) cap_mib=$(budget_mib max_ritornelctl_mib) || budget_failed=1 ;;
       *) cap_mib="" ;;
     esac
-    if [[ -n "$cap_mib" ]] && (( stripped_bytes > cap_mib * 1024 * 1024 )); then
+    if [[ -n "${cap_mib:-}" ]] && (( stripped_bytes > cap_mib * 1024 * 1024 )); then
       echo "error: stripped $program ($(kib "$stripped_bytes")) exceeds budgets.toml cap (${cap_mib} MiB)" >&2
       budget_failed=1
     fi
+  elif [[ -n "${CI:-}" ]]; then
+    echo "error: strip is required in CI to enforce [binaries] size budgets" >&2
+    budget_failed=1
   fi
   echo "$program: $size"
 done

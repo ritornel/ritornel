@@ -27,8 +27,7 @@ env:
 # `windows`), unless every file changed since its trunk merge-base is
 # documentation, an agent skill or a licence file. Release desktop builds and
 # the arm64 player run after merge in post-merge.yml, and prune-caches.yml
-# prunes caches each time this workflow or that one finishes a push run on
-# main.
+# prunes caches after push runs on the default branch.
 jobs:
   checks:
     name: Formatting, dependencies, test sleeps, docs, licences and advisories
@@ -140,6 +139,17 @@ jobs:
                   with open(summary, "a", encoding="utf-8") as out:
                       out.write(msg)
           PY
+      - id: pr_summary
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ steps.docs_only.outputs.base_sha }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          args=(--base "$BASE_SHA")
+          if [[ "$IS_FORK" == "true" ]]; then
+            args+=(--is-fork)
+          fi
+          python scripts/pr-summary.py "${args[@]}"
       - run: mise run fmt
       - run: mise run deps
       - run: mise run sleeps
@@ -154,15 +164,12 @@ jobs:
         env:
           RITORNEL_TRAILERS_BASE: ${{ steps.docs_only.outputs.base_sha }}
         run: mise run commit-trailers
-      - run: mise run budgets
+      - run: |
+          python scripts/check-budgets-tests.py
+          python scripts/check-budgets.py --summary-out "$GITHUB_STEP_SUMMARY"
       - run: mise run clippy-config
       - run: mise run schema-check
-      - run: python scripts/pr-summary-tests.py
-      - id: pr_summary
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ steps.docs_only.outputs.base_sha }}
-        run: python scripts/pr-summary.py --base "$BASE_SHA"
+      - run: mise run pr-summary-tests
       - run: python scripts/check-docs.py
       - run: mise run licenses
 
@@ -170,10 +177,12 @@ jobs:
     name: Review tier label
     needs: checks
     if: >-
+      (success() || failure()) &&
       github.event_name == 'pull_request' &&
       needs.checks.outputs.two_vendor == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
+      issues: write
       pull-requests: write
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -183,7 +192,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LABEL: ${{ needs.checks.outputs.review_tier_label }}
-        run: gh pr edit "$PR_NUMBER" --add-label "$LABEL"
+        run: gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f "labels[]=$LABEL" > /dev/null
 
   linux:
     name: Linux

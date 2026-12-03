@@ -51,6 +51,7 @@ unreachable_pub = "warn"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
 dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"

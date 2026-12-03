@@ -1,19 +1,25 @@
 # Enforces the Clippy no-merge guard across all crates.
 #
-# Clippy stops searching at the first clippy.toml it finds in a crate directory
-# and does not merge it with a workspace-root file. Every strict crate must
-# therefore keep a clippy.toml containing every ban from clippy.template.toml
-# plus any layer-specific bans for that crate.
+# Clippy stops searching at the first clippy.toml (or .clippy.toml) it finds
+# and does not merge it with a workspace-root file. This script verifies:
+#   1. No `.clippy.toml` dotfile exists anywhere (it silently shadows clippy.toml).
+#   2. No Cargo.toml sets `disallowed_methods` or `disallowed_types` to `allow`.
+#   3. Every strict or newly added crate carries a clippy.toml containing every
+#      ban from clippy.template.toml plus its layer-specific bans.
 
 import argparse
 import pathlib
 import sys
 import tomllib
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import guardrails_lib as gl
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Legacy v0.1 crates scheduled for v0.2 rewrite lanes; remove each crate from
-# this list as its lane lands and adopts clippy.template.toml.
+# Legacy v0.1 crates pending rewrite; remove each crate from this list as it is
+# rewritten to adopt clippy.template.toml. Every newly created crate is strict
+# from its first commit.
 LEGACY_UNMIGRATED_CRATES = {
     "apps/desktop",
     "apps/ritornelctl",
@@ -62,6 +68,8 @@ LAYER_TYPE_BANS: dict[str, set[str]] = {
     },
 }
 
+PROTECTED_CLIPPY_LINTS = ("disallowed_methods", "disallowed_types")
+
 
 def extract_paths(entries: list[object]) -> set[str]:
     paths: set[str] = set()
@@ -73,17 +81,27 @@ def extract_paths(entries: list[object]) -> set[str]:
     return paths
 
 
-def discover_crates(root: pathlib.Path) -> list[str]:
-    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    members = list(manifest.get("workspace", {}).get("members", []))
-    if (root / "apps" / "desktop" / "Cargo.toml").exists() and "apps/desktop" not in members:
-        members.append("apps/desktop")
-    return sorted(members)
+def check_manifest_disallowed_overrides(manifest_path: pathlib.Path, root: pathlib.Path, errors: list[str]) -> None:
+    if not manifest_path.exists():
+        return
+    data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    for scope_name, clippy_tbl in (
+        ("lints.clippy", data.get("lints", {}).get("clippy", {})),
+        ("workspace.lints.clippy", data.get("workspace", {}).get("lints", {}).get("clippy", {})),
+    ):
+        if not isinstance(clippy_tbl, dict):
+            continue
+        for lint in PROTECTED_CLIPPY_LINTS:
+            val = clippy_tbl.get(lint)
+            if val == "allow" or (isinstance(val, dict) and val.get("level") == "allow"):
+                rel = manifest_path.relative_to(root).as_posix()
+                errors.append(f"{rel}: [{scope_name}] must not allow `{lint}`")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Check per-crate clippy.toml files against clippy.template.toml")
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
+    parser.add_argument("--skip-cargo", action="store_true", help="Skip cargo metadata call (scratch tests)")
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -97,14 +115,26 @@ def main() -> None:
     required_types = extract_paths(template.get("disallowed-types", []))
 
     errors: list[str] = []
-    checked = 0
 
-    for crate in discover_crates(root):
+    # Reject any `.clippy.toml` dotfile because Clippy prefers it over `clippy.toml`.
+    for dotfile in sorted(root.rglob(".clippy.toml")):
+        if "target" in dotfile.parts:
+            continue
+        errors.append(
+            f"{dotfile.relative_to(root).as_posix()}: forbidden `.clippy.toml` dotfile shadows `clippy.toml`"
+        )
+
+    check_manifest_disallowed_overrides(root / "Cargo.toml", root, errors)
+
+    checked = 0
+    for crate in gl.discover_crates(root, use_cargo=not args.skip_cargo):
+        check_manifest_disallowed_overrides(root / crate / "Cargo.toml", root, errors)
+
         cfg_path = root / crate / "clippy.toml"
         if not cfg_path.exists():
             if crate not in LEGACY_UNMIGRATED_CRATES:
                 errors.append(
-                    f"{crate}: missing clippy.toml (every strict or new v0.2 crate must copy clippy.template.toml)"
+                    f"{crate}: missing clippy.toml (every strict or newly added crate must copy clippy.template.toml)"
                 )
             continue
 

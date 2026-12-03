@@ -41,6 +41,7 @@ run = [
     { task = "budgets" },
     { task = "clippy-config" },
     { task = "schema-check" },
+    { task = "pr-summary-tests" },
     { task = "docs" },
     { task = "licenses" },
     { task = "lint" },
@@ -81,8 +82,12 @@ description = "Check per-crate clippy.toml files against clippy.template.toml an
 run = ["python scripts/check-clippy-config-tests.py", "python scripts/check-clippy-config.py"]
 
 [tasks.schema-check]
-description = "Check schema/tables.toml invariants and SQL JSON extraction ban"
+description = "Check production SQL JSON extraction ban"
 run = ["python scripts/check-schema-tests.py", "python scripts/check-schema.py"]
+
+[tasks.pr-summary-tests]
+description = "Run PR summary and review-tier classifier self-tests"
+run = "python scripts/pr-summary-tests.py"
 
 [tasks.docs]
 description = "Check docs/internals citations, doc rules and rustdoc intra-doc links"

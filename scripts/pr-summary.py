@@ -1,10 +1,9 @@
 # Generates a lean PR step summary and review-tier classification:
-#   1. Test-delta check: reports files with net-removed tests/assertions and any
-#      newly added `#[ignore]` attributes in Rust diffs.
-#   2. Surface/budget summary: when touching contract/, schema/, budgets.toml,
-#      or Rust source, appends the budget table from scripts/check-budgets.py.
-#   3. Review-tier check: matches changed paths against .github/review-tiers.toml
+#   1. Review-tier check: matches changed paths against .github/review-tiers.toml
 #      and sets `two_vendor=true|false` and `review_tier_label` in GITHUB_OUTPUT.
+#   2. Test-hygiene delta: reports files with net-removed tests/assertions
+#      (including deleted test files) and newly added #[ignore] / cfg_attr ignore.
+#   3. Surface diff note: reports changed contract/, schema/, or budgets.toml files.
 
 import argparse
 import os
@@ -18,9 +17,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[A-Za-z0-9_]+::)*test\b")
 ASSERT_RE = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?!\s*\(")
-IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=|\s*\(|\s*\])")
+IGNORE_ATTR_RE = re.compile(
+    r"^\s*#\[(?:ignore(?:\s*=|\s*\(|\s*\])|cfg_attr\s*\([^)]*\bignore\b)"
+)
 SURFACE_PREFIXES = ("contract/", "schema/")
-SURFACE_FILES = {"budgets.toml"}
+SURFACE_FILES = {"budgets.toml", "clippy.template.toml"}
 
 
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -55,7 +56,9 @@ def changed_paths(root: pathlib.Path, base: str) -> list[str]:
     return [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
 
 
-def analyze_rust_test_deltas(root: pathlib.Path, base: str) -> tuple[list[tuple[str, int]], list[tuple[str, int]], list[tuple[str, str]]]:
+def analyze_rust_test_deltas(
+    root: pathlib.Path, base: str
+) -> tuple[list[tuple[str, int]], list[tuple[str, int]], list[tuple[str, str]]]:
     """Return (net_removed_tests, net_removed_asserts, added_ignores) from unified diff."""
     diff = subprocess.check_output(
         ["git", "-C", str(root), "diff", "-U0", "--no-renames", base, "HEAD", "--", "*.rs"],
@@ -63,21 +66,31 @@ def analyze_rust_test_deltas(root: pathlib.Path, base: str) -> tuple[list[tuple[
         errors="replace",
     )
     current_file = ""
+    old_file = ""
     test_delta: dict[str, int] = {}
     assert_delta: dict[str, int] = {}
     added_ignores: list[tuple[str, str]] = []
 
     for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            current_file = ""
+            old_file = ""
+            continue
+        if line.startswith("--- a/"):
+            old_file = line[6:]
+            current_file = old_file
+            continue
+        if line.startswith("--- /dev/null"):
+            old_file = ""
+            continue
         if line.startswith("+++ b/"):
             current_file = line[6:]
             continue
         if line.startswith("+++ /dev/null"):
-            current_file = ""
+            # Deleted file: retain the `--- a/<path>` path so removed tests are attributed.
+            current_file = old_file
             continue
-        if line.startswith("--- ") or line.startswith("@@ ") or line.startswith("diff --git "):
-            if line.startswith("--- a/"):
-                # Track deleted files under their old path so removed tests still show up.
-                current_file = line[6:]
+        if line.startswith("@@ "):
             continue
         if not current_file:
             continue
@@ -104,11 +117,18 @@ def analyze_rust_test_deltas(root: pathlib.Path, base: str) -> tuple[list[tuple[
 def match_review_tiers(root: pathlib.Path, paths: list[str]) -> tuple[str, list[str]]:
     tiers_path = root / ".github" / "review-tiers.toml"
     if not tiers_path.exists():
-        return "review:two-vendor", []
+        print(f"error: missing {tiers_path}", file=sys.stderr)
+        sys.exit(1)
     cfg = tomllib.loads(tiers_path.read_text(encoding="utf-8"))
     label = str(cfg.get("label", "review:two-vendor"))
-    compiled = [glob_to_regex(p) for p in cfg.get("patterns", [])]
-    matched = [path for path in paths if any(rx.match(path) for rx in compiled)]
+    excludes = [glob_to_regex(p) for p in cfg.get("exclude_patterns", [])]
+    patterns = list(cfg.get("patterns", [])) + list(cfg.get("future_patterns", []))
+    compiled = [glob_to_regex(p) for p in patterns]
+    matched = [
+        path
+        for path in paths
+        if not any(ex.match(path) for ex in excludes) and any(rx.match(path) for rx in compiled)
+    ]
     return label, matched
 
 
@@ -116,7 +136,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate lean PR step summary and review-tier output")
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
     parser.add_argument("--base", required=True, help="Base commit SHA to diff HEAD against")
-    parser.add_argument("--skip-deps", action="store_true", help="Pass --skip-deps to check-budgets.py")
+    parser.add_argument("--is-fork", action="store_true", help="Note that auto-labeling is skipped on fork PRs")
     parser.add_argument("--github-output", type=pathlib.Path, default=None)
     parser.add_argument("--summary-out", type=pathlib.Path, default=None)
     args = parser.parse_args()
@@ -125,11 +145,19 @@ def main() -> None:
     paths = changed_paths(root, args.base)
     label, matched_two_vendor = match_review_tiers(root, paths)
     removed_tests, removed_asserts, added_ignores = analyze_rust_test_deltas(root, args.base)
+    surface_paths = sorted(
+        p for p in paths if p in SURFACE_FILES or p.startswith(SURFACE_PREFIXES)
+    )
 
     sections: list[str] = []
 
     if matched_two_vendor:
-        lines = [f"### Review tier: `{label}`\n", "Matched irreversible/outward-send paths:\n"]
+        lines = [f"### Review tier: `{label}`\n"]
+        if args.is_fork:
+            lines.append(
+                f"> Fork pull request: GitHub tokens are read-only on forks, so apply `{label}` manually.\n"
+            )
+        lines.append("Matched irreversible/outward-send paths:\n")
         for p in matched_two_vendor[:20]:
             lines.append(f"- `{p}`")
         if len(matched_two_vendor) > 20:
@@ -147,27 +175,22 @@ def main() -> None:
             for f, count in removed_asserts:
                 lines.append(f"- `{f}`: -{count}")
         if added_ignores:
-            lines.append("\n**Newly added `#[ignore]` attributes:**")
+            lines.append("\n**Newly added ignore attributes:**")
             for f, text in added_ignores:
                 lines.append(f"- `{f}`: `{text}`")
         sections.append("\n".join(lines))
 
-    touches_surface = any(
-        p in SURFACE_FILES or p.startswith(SURFACE_PREFIXES) or p.endswith(".rs")
-        for p in paths
-    )
-    budgets_script = root / "scripts" / "check-budgets.py"
-    if touches_surface and budgets_script.exists() and (root / "budgets.toml").exists():
-        cmd = [sys.executable, str(budgets_script), "--root", str(root), "--markdown"]
-        if args.skip_deps:
-            cmd.append("--skip-deps")
-        done = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if done.stdout.strip():
-            sections.append(done.stdout.strip())
+    if surface_paths:
+        lines = ["### Surface / budget files changed\n"]
+        for p in surface_paths:
+            lines.append(f"- `{p}`")
+        sections.append("\n".join(lines))
 
     summary_text = ("\n\n".join(sections) + "\n") if sections else ""
 
-    gh_out = args.github_output or (pathlib.Path(os.environ["GITHUB_OUTPUT"]) if os.environ.get("GITHUB_OUTPUT") else None)
+    gh_out = args.github_output or (
+        pathlib.Path(os.environ["GITHUB_OUTPUT"]) if os.environ.get("GITHUB_OUTPUT") else None
+    )
     if gh_out is not None:
         with gh_out.open("a", encoding="utf-8") as fh:
             fh.write(f"two_vendor={'true' if matched_two_vendor else 'false'}\n")

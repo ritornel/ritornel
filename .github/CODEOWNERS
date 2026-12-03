@@ -1,6 +1,12 @@
-# Guardrail, budget, and contract-floor files require maintainer approval.
+# Guardrail, budget, enforcement script, workflow, and contract-floor files
+# require maintainer review.
 /budgets.toml @kelchm
 /contract/version.toml @kelchm
 /clippy.template.toml @kelchm
+**/clippy.toml @kelchm
+/scripts/guardrails_lib.py @kelchm
+/scripts/check-*.py @kelchm
+/scripts/pr-summary.py @kelchm
 /.github/CODEOWNERS @kelchm
 /.github/review-tiers.toml @kelchm
+/.github/workflows/ @kelchm

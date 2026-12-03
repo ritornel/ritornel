@@ -115,7 +115,8 @@ switch ($Command) {
         } finally {
             $env:RUSTDOCFLAGS = $prevRustdocFlags
         }
-        cargo nextest run --locked --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml"
+        $nextestProfile = if ($env:NEXTEST_PROFILE) { $env:NEXTEST_PROFILE } else { 'ci' }
+        cargo nextest run --locked --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
         Assert-Exit
         $tree = cargo tree --locked --manifest-path "$app\Cargo.toml" --target x86_64-unknown-linux-gnu --edges normal --invert gpui-pre-linux --depth 0
         Assert-Exit

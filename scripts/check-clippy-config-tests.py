@@ -1,5 +1,6 @@
-# Tests scripts/check-clippy-config.py: no-merge guard, new v0.2 crate
-# requirement, and layer-specific bans (domain clock, store Row::get, async block_on).
+# Tests scripts/check-clippy-config.py: no-merge guard, new crate requirement,
+# layer-specific bans, `.clippy.toml` shadowing bypass, and Cargo.toml
+# `disallowed_methods = "allow"` bypass.
 
 import pathlib
 import subprocess
@@ -23,7 +24,7 @@ def write(path: pathlib.Path, content: str) -> None:
 
 def run_check(root: pathlib.Path) -> bool:
     done = subprocess.run(
-        [sys.executable, str(script), "--root", str(root)],
+        [sys.executable, str(script), "--root", str(root), "--skip-cargo"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -34,6 +35,8 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     root = pathlib.Path(tmp)
     write(root / "clippy.template.toml", TEMPLATE)
     write(root / "Cargo.toml", '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n')
+    write(root / "crates/ritornel-domain/Cargo.toml", '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n')
+    write(root / "crates/ritornel-store/Cargo.toml", '[package]\nname = "ritornel-store"\nversion = "0.1.0"\n')
     write(
         root / "crates/ritornel-domain/clippy.toml",
         TEMPLATE[:-2]
@@ -55,6 +58,28 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
 
     expect(True, "when every strict crate carries root and layer bans")
 
+    # Shadowing `.clippy.toml` dotfile fails.
+    write(root / "crates/ritornel-domain/.clippy.toml", "")
+    expect(False, "when a crate adds a shadowing `.clippy.toml`")
+    (root / "crates/ritornel-domain/.clippy.toml").unlink()
+
+    # Crate Cargo.toml disabling `disallowed_methods` fails.
+    write(
+        root / "crates/ritornel-domain/Cargo.toml",
+        '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n[lints.clippy]\ndisallowed_methods = "allow"\n',
+    )
+    expect(False, "when a crate Cargo.toml sets disallowed_methods = allow")
+    write(root / "crates/ritornel-domain/Cargo.toml", '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n')
+
+    # Workspace Cargo.toml disabling `disallowed_types` fails.
+    write(
+        root / "Cargo.toml",
+        '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n'
+        '[workspace.lints.clippy]\ndisallowed_types = { level = "allow", priority = 1 }\n',
+    )
+    expect(False, "when workspace Cargo.toml sets disallowed_types = allow")
+    write(root / "Cargo.toml", '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n')
+
     # Dropping a root ban in a crate clippy.toml fails.
     write(
         root / "crates/ritornel-store/clippy.toml",
@@ -65,32 +90,12 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     )
     expect(False, "when a crate clippy.toml drops root bans")
 
-    # Restoring root bans but dropping a layer ban fails.
+    # Dropping a layer ban fails.
     write(root / "crates/ritornel-store/clippy.toml", TEMPLATE)
     expect(False, "when ritornel-store drops Row::get/get_ref bans")
 
-    # Missing clippy.toml on a new v0.2 crate fails.
+    # Missing clippy.toml on a new crate fails.
     (root / "crates/ritornel-store/clippy.toml").unlink()
-    expect(False, "when a new v0.2 crate has no clippy.toml")
-
-    # Async crate missing block_on / sleep ban fails; adding them passes.
-    write(
-        root / "crates/ritornel-store/clippy.toml",
-        TEMPLATE[:-2]
-        + '    { path = "rusqlite::Row::get", reason = "use sql_row!" },\n'
-        + '    { path = "rusqlite::Row::get_ref", reason = "use sql_row!" },\n]\n',
-    )
-    write(root / "Cargo.toml", '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store", "crates/ritornel-catalog"]\n')
-    write(root / "crates/ritornel-catalog/clippy.toml", TEMPLATE)
-    expect(False, "when an async crate misses block_on / thread::sleep bans")
-    write(
-        root / "crates/ritornel-catalog/clippy.toml",
-        TEMPLATE[:-2]
-        + '    { path = "tokio::runtime::Handle::block_on", reason = "async" },\n'
-        + '    { path = "tokio::runtime::Runtime::block_on", reason = "async" },\n'
-        + '    { path = "futures::executor::block_on", reason = "async" },\n'
-        + '    { path = "std::thread::sleep", reason = "async" },\n]\n',
-    )
-    expect(True, "when an async crate includes all root and async bans")
+    expect(False, "when a new crate has no clippy.toml")
 
 sys.exit(1 if failed else 0)

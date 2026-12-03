@@ -9,7 +9,7 @@ on:
   workflow_run:
     workflows: [CI, Post-merge]
     types: [completed]
-    branches: [main, v0.2]
+    branches: [main]
 
 permissions:
   actions: write
@@ -31,7 +31,7 @@ jobs:
     # have. On the job, not the workflow, so a run whose job is skipped never
     # takes the waiting place from one that prunes.
     concurrency:
-      group: prune-caches-${{ github.event.workflow_run.head_branch }}
+      group: prune-caches
       cancel-in-progress: false
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -39,15 +39,10 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          case "$HEAD_BRANCH" in
-            main|v0.2) ;;
-            *) echo "skipping unexpected branch: $HEAD_BRANCH"; exit 0 ;;
-          esac
           declare -A kept
-          gh api --paginate "repos/$GH_REPO/actions/caches?ref=refs/heads/$HEAD_BRANCH&per_page=100" \
+          gh api --paginate "repos/$GH_REPO/actions/caches?ref=refs/heads/main&per_page=100" \
             --jq '.actions_caches[] | "\(.created_at) \(.id) \(.key)"' |
             sort -r |
             while read -r created id key; do

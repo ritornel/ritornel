@@ -4,45 +4,50 @@
 
 label = "review:two-vendor"
 
-# Glob patterns matched against repository-relative POSIX paths (supports **).
+# Documentation-only edits do not trigger code-write review tiers.
+exclude_patterns = [
+    "docs/**",
+]
+
+# Active patterns matched against repository-relative POSIX paths (supports **).
+# scripts/pr-summary-tests.py verifies every active pattern matches at least one
+# tracked file in the repository.
 patterns = [
-    # Schema, migrations, and storage writers
     "schema/**",
+    "**/migrations/**",
+    "**/sqlite.rs",
+    "**/*store*.rs",
+    "**/*store*/**",
+    "**/*lastfm*",
+    "**/*lastfm*/**",
+    "**/*scrobbl*",
+    "**/*now_playing*",
+    "**/*backup*",
+    "**/history*",
+    "**/history*/**",
+    "**/*outbox*",
+    "**/listen*",
+    "**/listener/writes.rs",
+    "**/*import*",
+    "**/*export*",
+    "**/migrat*",
+    "**/*rating*",
+    "**/*correction*",
+    "**/device_log*",
+    "**/device_log/**",
+    "**/device_counter*",
+    "**/device_counter/**",
+    "**/answer_tests.rs",
+    "**/identity_tests.rs",
+    "**/scan_tests.rs",
+    "**/attribution*",
+]
+
+# Planned crate/file patterns that will become active as v0.2 split crates land.
+future_patterns = [
+    "**/*restore*",
     "crates/ritornel-store/**",
-    "crates/ritornel-engine/migrations/**",
-    "crates/ritornel-engine/src/sqlite.rs",
-    "crates/ritornel-engine/src/*store*.rs",
-    "crates/ritornel-engine/src/*store*/**",
-    "crates/ritornel-engine/src/answer_tests.rs",
-    "crates/ritornel-engine/src/identity_tests.rs",
-    "crates/ritornel-engine/src/scan_tests.rs",
-    # History, identity, and device-play ingestion
     "crates/ritornel-history/**",
-    "crates/ritornel-engine/src/history*.rs",
-    "crates/ritornel-engine/src/device_log*",
-    "crates/ritornel-engine/src/device_log/**",
-    "crates/ritornel-engine/src/device_counter*",
-    "crates/ritornel-engine/src/device_counter/**",
-    "crates/ritornel-engine/src/stream_import*.rs",
-    "crates/ritornel-domain/src/history*.rs",
-    "crates/ritornel-domain/src/identity*.rs",
-    # Backups, export, and restore
-    "crates/ritornel-engine/src/backup*.rs",
-    "crates/ritornel-engine/src/export*.rs",
-    "apps/server/src/backup*.rs",
-    # Outward sends (scrobbles and Now Playing)
-    "crates/ritornel-lastfm/**",
-    "apps/server/src/lastfm*.rs",
-    # Migration / parity cutover tools
     "crates/ritornel-migrate/**",
     "crates/ritornel-diff/**",
-    # Integration tests covering irreversible writes and outward sends
-    "apps/server/tests/integration/attribution*",
-    "apps/server/tests/integration/backup*",
-    "apps/server/tests/integration/history*",
-    "apps/server/tests/integration/identity*",
-    "apps/server/tests/integration/import*",
-    "apps/server/tests/integration/lastfm*",
-    "apps/server/tests/integration/scrobble*",
-    "apps/server/tests/integration/corrections*",
 ]
