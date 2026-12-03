@@ -1,0 +1,336 @@
+"""Compare the generated JSON Schema vocabulary and the two projection directions."""
+
+import json
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def children(node):
+    if not isinstance(node, dict):
+        return
+    for key in ("properties", "$defs", "patternProperties"):
+        yield from node.get(key, {}).values()
+    for key in ("oneOf", "anyOf", "allOf", "prefixItems"):
+        yield from node.get(key, [])
+    for key in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
+        if key in node:
+            yield node[key]
+
+
+def references(node):
+    if isinstance(node, dict) and "$ref" in node:
+        yield node["$ref"]
+    for child in children(node):
+        yield from references(child)
+
+
+def schema(s):
+    """Strip documentation only at schema nodes. Property names and defaults are data."""
+    if not isinstance(s, dict):
+        return s
+    out = dict(s)
+    for key in ("description", "title", "$comment", "examples"):
+        out.pop(key, None)
+    for key in ("properties", "$defs", "patternProperties"):
+        if key in out:
+            out[key] = {name: schema(v) for name, v in out[key].items()}
+    for key in ("oneOf", "anyOf", "allOf", "prefixItems"):
+        if key in out:
+            out[key] = [schema(v) for v in out[key]]
+            if key != "prefixItems":
+                out[key].sort(key=canonical)
+    for key in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
+        if key in out:
+            out[key] = schema(out[key])
+    for key in ("type", "enum", "required"):
+        if isinstance(out.get(key), list):
+            out[key] = sorted(out[key], key=canonical)
+    return out
+
+
+def wire(doc):
+    out = dict(doc)
+    for key in ("contractVersion", "minContractVersion", "description"):
+        out.pop(key, None)
+    out["$defs"] = {
+        side: schema(group) for side, group in doc["$defs"].items()
+    }
+    for key in ("event", "error"):
+        if key in out:
+            out[key] = schema(out[key])
+    out["methods"] = {
+        name: {**row, "params": schema(row["params"]), "result": schema(row["result"]),
+               "needs": sorted(row["needs"])}
+        for name, row in doc["methods"].items()
+    }
+    out["permissions"] = sorted(doc["permissions"])
+    out["topics"] = {k: {**r, "needsAny": sorted(r["needsAny"])} for k, r in doc["topics"].items()}
+    out["tokenRoles"] = {k: sorted(v) for k, v in doc["tokenRoles"].items()}
+    return out
+
+
+def without(mapping, *keys):
+    return {k: v for k, v in mapping.items() if k not in keys}
+
+
+CLOSED = {"Frame", "HealthStatus", "LinkHandoffParams", "HandoffResult"}
+
+
+def enum_class(node, name):
+    return node.get("x-ritornel-enum-class", "closed" if name in CLOSED else "open")
+
+
+def validate(doc):
+    version = doc["contractVersion"]
+
+    def stamp(node, key):
+        if key in node and (type(node[key]) is not int or not 0 < node[key] <= version):
+            raise ValueError(f"invalid {key} {node[key]!r} at version {version}")
+
+    def visit(node):
+        if isinstance(node, bool):
+            return
+        stamp(node, "x-ritornel-since")
+        if "$ref" in node:
+            resolve(doc, node["$ref"])
+        for child in children(node):
+            visit(child)
+
+    for group in doc["$defs"].values():
+        visit(group)
+    for key in ("event", "error"):
+        if key in doc:
+            visit(doc[key])
+    for key in ("methods", "topics", "routes"):
+        for row in doc[key].values():
+            if isinstance(row, dict):
+                stamp(row, "since")
+                if key == "methods":
+                    visit(row["params"])
+                    visit(row["result"])
+
+
+def resolve(doc, ref):
+    if not ref.startswith("#/"):
+        raise ValueError(f"unsupported schema reference {ref}")
+    for key in ref[2:].split("/"):
+        doc = doc[key.replace("~1", "/").replace("~0", "~")]
+    return doc
+
+
+class Comparison:
+    def __init__(self, old, new, base_version, version):
+        self.old = old
+        self.new = new
+        self.base_version = base_version
+        self.version = version
+
+    def unchanged(self, a, b):
+        if canonical(a) != canonical(b):
+            return False
+        # An unchanged oneOf can acquire overlapping branches through a
+        # change to a referenced definition, including a recursive one.
+        pending = list(references(a))
+        visited = set()
+        while pending:
+            ref = pending.pop()
+            if ref in visited:
+                continue
+            visited.add(ref)
+            old, new = resolve(self.old, ref), resolve(self.new, ref)
+            if canonical(old) != canonical(new):
+                return False
+            pending.extend(references(old))
+        return True
+
+    def stamped(self, row):
+        if not isinstance(row, dict):
+            return False
+        stamp = row.get("since", row.get("x-ritornel-since"))
+        return type(stamp) is int and self.base_version < stamp <= self.version
+
+    def compare(self, a, b, side, path, seen=frozenset()):
+        if self.unchanged(a, b):
+            return None
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return path
+        pair = (id(a), id(b), side)
+        if pair in seen:
+            return None
+        seen = seen | {pair}
+        if "$ref" in a and "$ref" in b:
+            left = resolve(self.old, a["$ref"])
+            right = resolve(self.new, b["$ref"])
+            if a["$ref"] != b["$ref"]:
+                old_name = a["$ref"].rsplit("/", 1)[-1]
+                new_name = b["$ref"].rsplit("/", 1)[-1]
+                if isinstance(left, dict) and isinstance(right, dict) and enum_class(left, old_name) != enum_class(right, new_name):
+                    return path + ".$ref enum class"
+                issue = self.compare(left, right, side, path + "." + new_name, seen)
+                if issue:
+                    return issue
+            # Draft 2020-12 applies siblings of $ref as constraints too.
+            a, b = without(a, "$ref"), without(b, "$ref")
+        if a.get("required", []) != b.get("required", []):
+            return path + ".required"
+        props, new_props = a.get("properties", {}), b.get("properties", {})
+        for key in props:
+            if key not in new_props:
+                return f"{path}.{key} removed"
+            issue = self.compare(props[key], new_props[key], side, f"{path}.{key}", seen)
+            if issue:
+                return issue
+        if side == "toServer":
+            for key in new_props.keys() - props.keys():
+                if not self.stamped(new_props[key]):
+                    return f"{path}.{key} needs x-ritornel-since"
+        closed = enum_class(b, path.rsplit(".", 1)[-1]) == "closed"
+        if "enum" in a and a["enum"] != b.get("enum"):
+            old_values = {canonical(v) for v in a["enum"]}
+            new_values = {canonical(v) for v in b.get("enum", [])}
+            if closed or not old_values <= new_values or side == "toServer":
+                return path + ".enum"
+        for keyword in ("oneOf", "anyOf"):
+            if keyword in a or keyword in b:
+                issue = self.union(a.get(keyword, []), b.get(keyword, []), side, path, seen, closed, keyword)
+                if issue:
+                    return issue
+        for key in ("items", "additionalProperties"):
+            if key in a and key in b:
+                issue = self.compare(a[key], b[key], side, f"{path}.{key}", seen)
+                if issue:
+                    return issue
+        handled = ["properties", "required", "enum", "anyOf", "oneOf"]
+        handled += [k for k in ("items", "additionalProperties") if k in a and k in b]
+        if ("enum" in a) != ("enum" in b) or canonical(without(a, *handled)) != canonical(without(b, *handled)):
+            return path
+        return None
+
+    def union(self, old, new, side, path, seen, closed, keyword):
+        """Match alternatives independent of order. Preserve tag and payload."""
+        if not old or not new:
+            return path + "." + keyword
+        remaining = list(new)
+        for branch in old:
+            for i, candidate in enumerate(remaining):
+                if not self.compare(branch, candidate, side, path + "." + keyword, seen):
+                    if keyword == "oneOf" and not self.unchanged(branch, candidate):
+                        doc, choices, match = ((self.new, new, candidate) if side == "toServer"
+                                               else (self.old, old, branch))
+                        shape = variant_shape(doc, match)
+                        if any(other is not match and not disjoint(shape, variant_shape(doc, other))
+                               for other in choices):
+                            return path + ".oneOf (changed branches may overlap)"
+                    remaining.pop(i)
+                    break
+            else:
+                shape = variant_shape(self.old, branch)
+                if closed or side == "toServer" or discriminator(shape) or shape.get("type") == "null":
+                    return path + "." + keyword
+        for branch in remaining:
+            shape = variant_shape(self.new, branch)
+            tag = discriminator(shape)
+            # Old readers can receive a new branch only through an open enum.
+            # For oneOf, an overlapping addition can invalidate *old* inputs.
+            if closed or shape.get("type") == "null":
+                return path + "." + keyword
+            if side == "fromServer":
+                tags = [discriminator(variant_shape(self.old, other)) for other in old]
+                if not tag or not all(t and t[0] == tag[0] and t[1] != tag[1] for t in tags):
+                    return path + "." + keyword
+            if keyword == "oneOf" and not all(disjoint(shape, variant_shape(self.old, other)) for other in old):
+                return path + ".oneOf (overlapping branches)"
+            if side == "toServer" and tag and not self.stamped(branch):
+                return path + " variant needs x-ritornel-since"
+        return None
+
+    def changes(self):
+        a, b = self.old, self.new
+        for side, group in a["$defs"].items():
+            defs = group["$defs"]
+            current = b["$defs"].get(side, {}).get("$defs", {})
+            for name, definition in defs.items():
+                path = f"{side}.{name}"
+                if name not in current:
+                    yield path + " removed"
+                else:
+                    issue = self.compare(definition, current[name], side, path)
+                    if issue:
+                        yield issue
+        for key in ("methods", "topics", "routes", "capabilities", "tokenRoles"):
+            for name, row in a[key].items():
+                path = f"{key}.{name}"
+                if name not in b[key]:
+                    yield path + " removed"
+                    continue
+                current = b[key][name]
+                if key == "methods":
+                    for field, side in (("params", "toServer"), ("result", "fromServer")):
+                        issue = self.compare(row[field], current[field], side, path + "." + field)
+                        if issue:
+                            yield issue
+                    row, current = without(row, "params", "result"), without(current, "params", "result")
+                    if row.get("onSatellite") == "refused" and current.get("onSatellite") in ("forward", "local"):
+                        row = {**row, "onSatellite": current["onSatellite"]}
+                if row != current:
+                    yield path
+            if key in ("methods", "topics", "routes"):
+                for name in b[key].keys() - a[key].keys():
+                    if not self.stamped(b[key][name]):
+                        yield f"{key}.{name} needs since"
+        if not set(a["permissions"]) <= set(b["permissions"]):
+            yield "permissions"
+        for key in ("event", "error"):
+            issue = self.compare(a.get(key), b.get(key), "fromServer", key)
+            if issue:
+                yield issue
+        rest = ("$defs", "methods", "topics", "routes", "capabilities", "tokenRoles", "permissions", "event", "error")
+        if canonical(without(a, *rest)) != canonical(without(b, *rest)):
+            yield "contract constants"
+
+
+def variant_shape(doc, branch):
+    """Find a branch's discriminator through local references without unfolding a cycle."""
+    seen = set()
+    while isinstance(branch, dict) and "$ref" in branch and branch["$ref"] not in seen:
+        if discriminator(branch):
+            break
+        seen.add(branch["$ref"])
+        branch = resolve(doc, branch["$ref"])
+    return branch if isinstance(branch, dict) else {}
+
+
+def discriminator(branch):
+    if "const" in branch:
+        return ("", branch["const"])
+    for key in branch.get("required", []):
+        field = branch.get("properties", {}).get(key, {})
+        if "const" in field:
+            return (key, field["const"])
+    return None
+
+
+def literal_values(schema):
+    if "const" in schema:
+        return {canonical(schema["const"])}
+    if "enum" in schema:
+        return {canonical(v) for v in schema["enum"]}
+    for key in ("oneOf", "anyOf"):
+        if key in schema:
+            parts = [literal_values(branch) if isinstance(branch, dict) else None for branch in schema[key]]
+            if all(part is not None for part in parts):
+                return set().union(*parts)
+    return None
+
+
+def disjoint(a, b):
+    values, other = literal_values(a), literal_values(b)
+    if values is not None and other is not None:
+        return values.isdisjoint(other)
+    left, right = discriminator(a), discriminator(b)
+    if left and right and left[0] == right[0] and left[1] != right[1]:
+        return True
+    x, y = a.get("type"), b.get("type")
+    return isinstance(x, str) and isinstance(y, str) and x != y and {x, y} != {"integer", "number"}

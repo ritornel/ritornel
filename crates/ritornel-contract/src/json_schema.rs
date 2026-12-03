@@ -177,7 +177,7 @@ fn in_name_order(value: Value) -> Value {
 /// time or the place. `backwards` defines the methods' types in the table's
 /// order reversed, which a test uses to show that no name depends on the
 /// order.
-fn document(backwards: bool) -> Value {
+pub(super) fn document(backwards: bool) -> Value {
     let mut table = Table::default();
     visit_methods(&mut table);
     let mut sides = Sides::new();
@@ -250,16 +250,10 @@ fn document(backwards: bool) -> Value {
     }))
 }
 
-/// The file's text.
-fn generate() -> String {
-    let mut text = serde_json::to_string_pretty(&document(false)).unwrap();
-    text.push('\n');
-    text
-}
-
 #[test]
 fn the_committed_json_schema_is_what_the_contract_generates() {
-    committed_is(FILE, &generate());
+    let doc = serde_json::to_string_pretty(&document(false)).unwrap();
+    committed_is(FILE, &format!("{doc}\n"));
 }
 
 /// schemars gives two types of one name a number each, in the order it

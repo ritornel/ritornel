@@ -77,6 +77,8 @@ mod rating;
 mod search;
 mod server;
 mod settings;
+#[cfg(test)]
+mod swift;
 mod sync_device;
 mod ticket;
 #[cfg(test)]

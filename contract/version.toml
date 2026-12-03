@@ -1,0 +1,4 @@
+contract_version = 12
+min_contract_version = 12
+floor_commit = ""
+wire_digest = "71ebbaf65a2d4f4c60fb9a9bbd884a12d56f8200ea6b33cb3ee5d9f368c8c3f1"

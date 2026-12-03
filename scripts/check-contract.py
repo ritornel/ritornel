@@ -1,23 +1,26 @@
-# Checks the contract version against the trunk branch's: a wire that differs
-# from it is a new version, one above it, however many commits or pull
-# requests it takes to land. So builds with one number speak one wire, and a
-# change made in several steps still lands as one raise.
-#
-# contract/contract.version holds the version and a digest of the wire, and a
-# test checks that it is this build's (`mise run contract` writes it). This
-# compares it with the trunk branch as this work builds on it: the commit where
-# it leaves origin/main or origin/v0.2. $RITORNEL_CONTRACT_BASE names another
-# base.
+"""Check the wire against its trunk merge-base and released compatibility floor."""
 
+import argparse
+import hashlib
+import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
+import sqlite3
+from dataclasses import dataclass
+
+import contract_schema as schemas
+import contract_replica as replica
 
 os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
-FILE = "contract/contract.version"
+META = "contract/version.toml"
+SCHEMA = "contract/contract.json"
+SQL = "schema/replica.sql"
+LEGACY = "contract/contract.version"
 TRUNKS = ("origin/main", "origin/v0.2")
 
 
@@ -64,45 +67,106 @@ def resolve_trunk_base() -> str:
     )
 
 
-def field(text: str, name: str) -> str:
-    """The value of each line `<name> <value>`, one a line, or nothing."""
-    values = []
-    for line in text.splitlines():
-        words = line.split()
-        if words and words[0] == name:
-            values.append(words[1] if len(words) > 1 else "")
-    return "\n".join(values)
+def source(path, ref=None):
+    if ref:
+        return git("show", f"{ref}:{path}")
+    p = pathlib.Path(path)
+    return p.read_text(encoding="utf-8") if p.is_file() else None
 
 
-if "RITORNEL_CONTRACT_BASE" in os.environ:
-    base = os.environ["RITORNEL_CONTRACT_BASE"].strip()
-    if not base:
-        fail("RITORNEL_CONTRACT_BASE is set but empty")
-else:
-    base = resolve_trunk_base()
+@dataclass
+class Contract:
+    version: int
+    floor: int
+    wire: dict
+    replica: dict
+    digest: str
 
-theirs = git("show", f"{base}:{FILE}")
-if theirs is None:
-    fail(f"cannot read {FILE} at {base}: fetch origin/main or origin/v0.2, or set RITORNEL_CONTRACT_BASE")
-ours = pathlib.Path(FILE).read_text(encoding="utf-8")
+    @classmethod
+    def read(cls, ref=None):
+        text = source(SCHEMA, ref)
+        if not text:
+            raise ValueError(f"cannot read {SCHEMA} at {ref or 'HEAD'}")
+        doc = json.loads(text)
+        version = doc["contractVersion"]
+        floor = doc.get("minContractVersion", version)
+        if type(version) is not int or type(floor) is not int or not 0 < floor <= version:
+            raise ValueError("invalid contractVersion/minContractVersion")
+        schemas.validate(doc)
+        wire = schemas.wire(doc)
+        ddl = replica.catalog(source(SQL, ref))
+        legacy = source(LEGACY, ref) or ""
+        fingerprint = re.search(r"^digest ([0-9a-f]+)$", legacy, re.M)
+        if not fingerprint or f"version {version}" not in legacy.splitlines():
+            raise ValueError(f"{LEGACY} disagrees with {SCHEMA}")
+        data = schemas.canonical([wire, ddl, fingerprint[1]]).encode()
+        return cls(version, floor, wire, ddl, hashlib.sha256(data).hexdigest())
 
-base_version, base_digest = field(theirs, "version"), field(theirs, "digest")
-version, digest = field(ours, "version"), field(ours, "digest")
+    def compare(self, old, ref, trunk):
+        changed = (self.digest, self.floor) != (old.digest, old.floor)
+        if trunk and self.version != old.version + int(changed):
+            raise ValueError(f"expected CONTRACT_VERSION {old.version + int(changed)} against {ref}, got {self.version}")
+        if not trunk and self.version == old.version and changed:
+            raise ValueError(f"version {self.version} differs from pinned release {ref}")
+        if self.floor < old.floor or self.version < old.version:
+            raise ValueError(f"contract version or floor moved backwards against {ref}")
+        if self.floor > old.version:
+            return  # Peers at that revision are outside the supported range.
+        diff = schemas.Comparison(old.wire, self.wire, old.version, self.version)
+        problems = list(diff.changes()) + list(replica.changes(old.replica, self.replica))
+        if problems:
+            raise ValueError(f"breaks supported version {old.version} at {ref}: " + "; ".join(problems[:10]))
 
-if not (re.fullmatch(r"[0-9]+", base_version) and re.fullmatch(r"[0-9]+", version) and base_digest and digest):
-    fail(f"{FILE} here or at {base} does not hold a version and a digest")
-base_version, version = int(base_version), int(version)
 
-if version < base_version:
-    fail(f"the contract is at version {version}, behind {base}'s {base_version}: rebase")
-if version == base_version and digest != base_digest:
-    fail(
-        f"the wire differs from {base}'s and CONTRACT_VERSION is still {base_version}: raise it to "
-        f"{base_version + 1} in crates/ritornel-contract/src/lib.rs, then run `mise run contract`"
-    )
-if version > base_version + 1:
-    fail(
-        f"the contract is at version {version}, and {base}'s is {base_version}: "
-        f"a change lands as one raise, to {base_version + 1}"
-    )
-print(f"Contract version: ok ({version}, {base} at {base_version}).")
+def check_versions(current):
+    for file, pattern, expected in [
+        ("crates/ritornel-contract/src/lib.rs", r"^pub const CONTRACT_VERSION: u32 = (\d+);$", current.version),
+        ("contract/contract.ts", r"^export const CONTRACT_VERSION = (\d+);$", current.version),
+        ("contract/RitornelContract.swift", r"^public let CONTRACT_VERSION = (\d+)$", current.version),
+        ("contract/RitornelContract.swift", r"^public let MIN_CONTRACT_VERSION = (\d+)$", current.floor),
+    ]:
+        if re.findall(pattern, source(file) or "", re.M) != [str(expected)]:
+            raise ValueError(f"{file} does not declare expected version {expected}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write-version", action="store_true")
+    args = parser.parse_args()
+    current = Contract.read()
+    check_versions(current)
+    meta = tomllib.loads(source(META) or "")
+    pin = meta.get("floor_commit", "")
+    if not isinstance(pin, str) or pin.startswith("-") or pin.strip() != pin:
+        raise ValueError("invalid floor_commit")
+    expected = dict(contract_version=current.version, min_contract_version=current.floor,
+                    floor_commit=pin, wire_digest=current.digest)
+    if args.write_version:
+        pathlib.Path(META).write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in expected.items()),
+                                      encoding="utf-8", newline="\n")
+        return
+    if meta != expected:
+        raise ValueError(f"{META} disagrees with the generated contract; run mise run contract")
+    ref = os.environ.get("RITORNEL_CONTRACT_BASE")
+    if ref is None:
+        ref = resolve_trunk_base()
+    if not ref.strip():
+        raise ValueError("empty RITORNEL_CONTRACT_BASE")
+    old = Contract.read(ref)
+    current.compare(old, ref, trunk=True)
+    previous_pin = tomllib.loads(source(META, ref) or "").get("floor_commit", "")
+    if previous_pin and not pin:
+        raise ValueError("cannot clear the released floor_commit")
+    if pin:
+        floor = Contract.read(pin)
+        if floor.version > current.floor:
+            raise ValueError(f"floor_commit {pin} has version {floor.version}, above compatibility floor {current.floor}")
+        current.compare(floor, pin, trunk=False)
+    print(f"Contract version: ok ({current.version}, {ref} at {old.version}, floor {current.floor}).")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, sqlite3.Error) as error:
+        fail(str(error))

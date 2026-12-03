@@ -6,6 +6,7 @@
 **/clippy.toml @kelchm
 /scripts/guardrails_lib.py @kelchm
 /scripts/check-*.py @kelchm
+/scripts/contract_*.py @kelchm
 /scripts/pr-summary.py @kelchm
 /.github/CODEOWNERS @kelchm
 /.github/review-tiers.toml @kelchm
