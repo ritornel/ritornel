@@ -1,8 +1,5 @@
-# Canonical Clippy ban template for Ritornel crates (protected by .github/CODEOWNERS).
-#
-# Clippy does not merge crate-level clippy.toml files with a workspace-root file,
-# so `scripts/check-clippy-config.py` verifies every strict crate carries every
-# root ban listed here plus any layer-specific bans for that crate.
+# Root bans from clippy.template.toml.
+# Checked by scripts/check-clippy-config.py.
 
 disallowed-methods = [
     { path = "tokio::runtime::Runtime::new", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },

@@ -49,15 +49,20 @@ fn syncsafe(n: usize) -> [u8; 4] {
     [21, 14, 7, 0].map(|shift| ((n >> shift) & 127) as u8)
 }
 
-fn id3_frames(frames: &[(&str, &[u8])]) -> Vec<Tag> {
+fn id3_frames(version: u8, frames: &[(&str, &[u8])]) -> Vec<Tag> {
     let mut body = Vec::new();
     for (key, value) in frames {
         body.extend(key.as_bytes());
-        body.extend(syncsafe(value.len()));
-        body.extend([0, 0]);
+        if version == 2 {
+            body.extend(&(value.len() as u32).to_be_bytes()[1..]);
+        } else {
+            body.extend(syncsafe(value.len()));
+            body.extend([0, 0]);
+        }
         body.extend_from_slice(value);
     }
-    let mut bytes = b"ID3\x04\0\0".to_vec();
+    let mut bytes = b"ID3".to_vec();
+    bytes.extend([version, 0, 0]);
     bytes.extend(syncsafe(body.len()));
     bytes.extend(body);
     bytes.extend(include_bytes!("../../../fixtures/audio/a.flac"));
@@ -72,16 +77,19 @@ fn id3_frames(frames: &[(&str, &[u8])]) -> Vec<Tag> {
 #[test]
 fn a_split_frame_is_stored_once_and_the_original_order_is_preserved() {
     let people = b"\x03producer\0Dawn\0engineer\0Ash";
-    let tags = id3_frames(&[
-        ("TIPL", people),
-        ("IPLS", people),
-        ("TRCK", b"\x032/9"),
-        ("TRCK", b"\x033/9"),
-        ("TPOS", b"\x031/2"),
-        ("TRCK", b"\x032/9"),
-        ("TCOM", b"\x03A"),
-        ("TCOM", b"\x03A"),
-    ]);
+    let tags = id3_frames(
+        4,
+        &[
+            ("TIPL", people),
+            ("IPLS", people),
+            ("TRCK", b"\x032/9"),
+            ("TRCK", b"\x033/9"),
+            ("TPOS", b"\x031/2"),
+            ("TRCK", b"\x032/9"),
+            ("TCOM", b"\x03A"),
+            ("TCOM", b"\x03A"),
+        ],
+    );
     assert_eq!(
         tags.iter().map(|tag| tag.key.as_str()).collect::<Vec<_>>(),
         [
@@ -98,6 +106,95 @@ fn a_split_frame_is_stored_once_and_the_original_order_is_preserved() {
 }
 
 #[test]
+fn distinct_identical_frames_survive_even_when_each_frame_splits() {
+    let tags = id3_frames(
+        4,
+        &[
+            ("MVIN", b"\x032/4"),
+            ("TRCK", b"\x032/9"),
+            ("TRCK", b"\x032/9"),
+        ],
+    );
+    assert_eq!(
+        tags,
+        [
+            written("id3v2", "MVIN", "2/4"),
+            written("id3v2", "TRCK", "2/9"),
+            written("id3v2", "TRCK", "2/9")
+        ]
+    );
+}
+
+#[test]
+fn legacy_id3_frames_keep_their_raw_ids_and_values() {
+    let tags = id3_frames(
+        2,
+        &[
+            ("TRK", b"\x002/9"),
+            ("TPA", b"\x001/2"),
+            ("IPL", b"\x00producer\0Dawn\0engineer\0Ash"),
+        ],
+    );
+    assert_eq!(
+        tags.iter().map(|tag| tag.key.as_str()).collect::<Vec<_>>(),
+        ["TRK", "TPA", "IPL"]
+    );
+    assert_eq!(tags[0].values, ["2/9"]);
+    assert_eq!(tags[1].values, ["1/2"]);
+    assert_eq!(tags[2].values, ["producer", "Dawn", "engineer", "Ash"]);
+}
+
+#[test]
+fn vorbis_comment_track_and_disc_pairs_stay_verbatim() {
+    let (tags, _) = metadata(fixture("a.flac").as_mut());
+    for (key, expected) in [("TRACKNUMBER", "2/9"), ("DISCNUMBER", "1/1")] {
+        let mut matching = tags.iter().filter(|tag| tag.key == key);
+        assert_eq!(matching.next().unwrap().values, [expected]);
+        assert_eq!(matching.next(), None);
+    }
+}
+
+#[test]
+fn ape_track_pairs_stay_verbatim() {
+    let mut bytes = include_bytes!("../../../fixtures/audio/a.flac").to_vec();
+    // One text item followed by its 32-byte APEv2 footer.
+    let item = b"\x04\0\0\0\0\0\0\0Track\x003/12";
+    let size = item.len() as u32 + 32;
+    bytes.extend(item);
+    bytes.extend(b"APETAGEX");
+    for word in [2000_u32, size, 1, 0x40000000, 0, 0] {
+        bytes.extend(word.to_le_bytes());
+    }
+    let mut format = probe(Box::new(Cursor::new(bytes)), &Hint::new()).unwrap();
+    let tags: Vec<_> = metadata(format.as_mut())
+        .0
+        .into_iter()
+        .filter(|tag| tag.key == "Track")
+        .collect();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].values, ["3/12"]);
+}
+
+#[test]
+fn an_mp4_track_number_equal_to_the_total_keeps_both_fields() {
+    let mut bytes = include_bytes!("../../../fixtures/audio/a.m4a").to_vec();
+    let trkn = bytes.windows(4).position(|w| w == b"trkn").unwrap();
+    assert_eq!(&bytes[trkn + 8..trkn + 12], b"data");
+    // In this atom the data payload holds a reserved u16, number, total, then padding.
+    bytes[trkn + 22..trkn + 26].copy_from_slice(&[0, 12, 0, 12]);
+    let mut format = probe(Box::new(Cursor::new(bytes)), &Hint::new()).unwrap();
+    let tags: Vec<_> = metadata(format.as_mut())
+        .0
+        .into_iter()
+        .filter(|tag| tag.key == "trkn")
+        .collect();
+    assert_eq!(tags.len(), 2);
+    for tag in tags {
+        assert_eq!(tag.values, ["12"]);
+    }
+}
+
+#[test]
 fn credits_dates_work_and_lyrics_survive_id3_reading() {
     let keys = [
         "TCOM", "TEXT", "TPE3", "TPE4", "TPUB", "TDOR", "TDRC", "TDRL", "TSRC", "TSST", "GRP1",
@@ -108,7 +205,7 @@ fn credits_dates_work_and_lyrics_survive_id3_reading() {
         ("TMCL", &b"\x03cello\0River"[..]),
         ("USLT", &b"\x03engNotes\0First line\nSecond"[..]),
     ]);
-    let tags = id3_frames(&frames);
+    let tags = id3_frames(4, &frames);
     assert_eq!(tags.len(), frames.len());
     for (tag, key) in tags.iter().zip(keys) {
         assert_eq!(tag.key, key);
@@ -123,7 +220,7 @@ fn credits_dates_work_and_lyrics_survive_id3_reading() {
 
 #[test]
 fn binary_lyrics_over_256_bytes_only_keep_the_length() {
-    let tags = id3_frames(&[("SYLT", &[0xab; 256]), ("SYLT", &[0xab; 257])]);
+    let tags = id3_frames(4, &[("SYLT", &[0xab; 256]), ("SYLT", &[0xab; 257])]);
     assert_eq!(tags.len(), 2);
     assert_eq!(tags[0].values, ["ab".repeat(256)]);
     assert_eq!(tags[0].binary_len, Some(256));
@@ -223,5 +320,96 @@ fn what_is_no_number_does_not_stand_in_the_way_of_one_that_is() {
         let found = of_tags(&tags, false);
         assert_eq!(found.track.gain_db, Some(-5.5), "{corrupt}");
         assert_eq!(found.album.gain_db, Some(-4.0), "{corrupt}");
+    }
+}
+
+#[test]
+fn a_url_description_and_hex_encoded_bytes_cannot_set_playback_gain() {
+    let urls = id3_frames(4, &[("WXXX", b"\x03REPLAYGAIN_TRACK_GAIN\x0012")]);
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls[0].sub.as_deref(), Some("REPLAYGAIN_TRACK_GAIN"));
+    assert_eq!(of_tags(&urls, false), gain::GainTags::default());
+
+    let mut binary = written("apev2", "REPLAYGAIN_TRACK_GAIN", "12");
+    binary.binary_len = Some(1);
+    assert_eq!(of_tags(&[binary], false), gain::GainTags::default());
+}
+
+#[test]
+fn r128_limits_the_width_of_the_text_as_well_as_the_number() {
+    for (value, expected) in [
+        ("0000001", None),
+        ("000001", Some(5.0 + 1.0 / 256.0)),
+        ("32768", None),
+    ] {
+        assert_eq!(
+            of_tags(&[written("vorbis", "R128_TRACK_GAIN", value)], true)
+                .track
+                .gain_db,
+            expected
+        );
+    }
+}
+
+#[test]
+fn the_size_of_an_image_is_read_from_its_header() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend([0, 0, 1, 0x2c, 0, 0, 0, 0xc8]);
+    assert_eq!(image_size(&png), Some((300, 200)));
+    let jpeg = [
+        0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xc0, 0, 11, 8, 0, 0x40, 0, 0x80, 3,
+    ];
+    assert_eq!(image_size(&jpeg), Some((128, 64)));
+    assert_eq!(image_size(b"GIF89a\x10\0\x08\0"), Some((16, 8)));
+    // Lossy WebP, whose sides have a scale in their top two bits, and
+    // extended WebP, whose sides are of 24 bits.
+    let lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\x10\0\0\x9d\x01\x2a\x2c\x41\xc8\x80";
+    assert_eq!(image_size(lossy), Some((300, 200)));
+    let extended = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x2b\x01\0\xc7\0\x01";
+    assert_eq!(image_size(extended), Some((300, 65_736)));
+    assert_eq!(image_size(b"RIFF\0\0\0\0WEBPOTHER"), None);
+    // BMP: its oldest header, and one whose top row is first.
+    let mut oldest = b"BM".to_vec();
+    oldest.resize(14, 0);
+    oldest.extend([12, 0, 0, 0, 0x2c, 1, 0xc8, 0]);
+    assert_eq!(image_size(&oldest), Some((300, 200)));
+    let mut top_first = b"BM".to_vec();
+    top_first.resize(14, 0);
+    for word in [40_i32, 300, -200] {
+        top_first.extend(word.to_le_bytes());
+    }
+    assert_eq!(image_size(&top_first), Some((300, 200)));
+    assert_eq!(image_size(b"not an image"), None);
+    assert_eq!(image_size(&[0xff, 0xd8, 0xff]), None);
+    for cut in [
+        &lossy[..28],
+        &extended[..29],
+        &oldest[..20],
+        &top_first[..24],
+    ] {
+        assert_eq!(image_size(cut), None);
+    }
+}
+
+#[test]
+fn an_image_is_told_by_its_bytes_as_its_decoder_tells_it() {
+    use image::ImageFormat;
+    for format in [
+        ImageFormat::Png,
+        ImageFormat::Jpeg,
+        ImageFormat::Gif,
+        ImageFormat::WebP,
+        ImageFormat::Bmp,
+    ] {
+        let mut written = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(30, 20)
+            .write_to(&mut written, format)
+            .unwrap();
+        let bytes = written.into_inner();
+        assert_eq!(mime_of(&bytes), format.to_mime_type());
+        assert_eq!(image_size(&bytes), Some((30, 20)), "{format:?}");
+    }
+    for other in [&b"not an image"[..], b"RIFF\0\0\0\0WAVE", b""] {
+        assert_eq!(mime_of(other), "application/octet-stream");
     }
 }

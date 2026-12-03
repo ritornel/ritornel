@@ -10,7 +10,9 @@ publish.workspace = true
 ritornel-domain.workspace = true
 blake3.workspace = true
 symphonia = { workspace = true, features = ["all-formats", "all-meta", "aac", "flac", "mpa"] }
-serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 
 [lints]
 workspace = true

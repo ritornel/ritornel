@@ -471,7 +471,7 @@ impl Source {
 
     /// Plays the track at the ReplayGain `mode` asks for.
     pub(crate) fn set_replay_gain(&mut self, mode: ReplayGain) {
-        self.gain = self.tags.factor(mode);
+        self.gain = mode.select(self.tags).factor();
     }
 
     fn seek_opus(&mut self, start_ms: u64, end: Option<u64>) -> Result<(), RenderError> {

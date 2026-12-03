@@ -206,7 +206,7 @@ impl EncoderId {
     ) -> io::Result<blake3::Hash> {
         profile.validate()?;
         const EPOCH: u32 = 1;
-        let gain = tags.selected(profile.dsp.replay_gain);
+        let gain = profile.dsp.replay_gain.select(tags);
         let bytes = serde_json::to_vec(&(
             "ritornel-derivative-v1",
             asset.scheme,

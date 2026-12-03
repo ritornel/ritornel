@@ -1041,30 +1041,30 @@ fn a_gain_is_held_under_full_scale_by_its_peak_and_never_raised_with_none() {
         track: tag(-6.0, Some(0.5)),
         album: tag(12.0, Some(0.5)),
     };
-    assert_eq!(tags.factor(ReplayGain::Off), 1.0);
-    assert!((tags.factor(ReplayGain::Track) - 0.501).abs() < 0.001);
+    assert_eq!(ReplayGain::Off.select(tags).factor(), 1.0);
+    assert!((ReplayGain::Track.select(tags).factor() - 0.501).abs() < 0.001);
     // Twelve decibels would take a peak of one half to two: it is held to a
     // decibel under full scale.
-    assert!((tags.factor(ReplayGain::Album) - 1.782).abs() < 0.001);
+    assert!((ReplayGain::Album.select(tags).factor() - 1.782).abs() < 0.001);
     let no_peak = decode::GainTags {
         track: tag(6.0, None),
         album: decode::GainTag::default(),
     };
-    assert_eq!(no_peak.factor(ReplayGain::Track), 1.0);
+    assert_eq!(ReplayGain::Track.select(no_peak).factor(), 1.0);
     // An album with no album gain plays at its track's.
-    assert_eq!(no_peak.factor(ReplayGain::Album), 1.0);
+    assert_eq!(ReplayGain::Album.select(no_peak).factor(), 1.0);
     let quieter = decode::GainTags {
         track: tag(-20.0, None),
         album: decode::GainTag::default(),
     };
-    assert!((quieter.factor(ReplayGain::Album) - 0.1).abs() < 1e-6);
+    assert!((ReplayGain::Album.select(quieter).factor() - 0.1).abs() < 1e-6);
     // Tags that would take the gain past what a float holds leave the
     // track as it is.
     let absurd = decode::GainTags {
         track: tag(800.0, Some(1e-40)),
         album: decode::GainTag::default(),
     };
-    assert_eq!(absurd.factor(ReplayGain::Track), 1.0);
+    assert_eq!(ReplayGain::Track.select(absurd).factor(), 1.0);
 }
 
 fn peak(samples: &[f32]) -> f32 {

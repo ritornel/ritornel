@@ -8,6 +8,7 @@ pub mod gain;
 
 use ritornel_domain::payload::{Audio, Picture, ReadError, Tag};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
     CODEC_ID_OPUS, CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE,
@@ -120,7 +121,7 @@ pub fn audio_end(file: &mut (impl Read + Seek)) -> std::io::Result<u64> {
     Ok(end)
 }
 
-/// Probe a media source with the scan’s embedded-picture limit.
+/// Probe a media source with the scan's embedded-picture limit.
 pub fn probe(
     source: Box<dyn MediaSource>,
     hint: &Hint,
@@ -375,29 +376,40 @@ fn tag(block: &str, tag: &symphonia::core::meta::Tag) -> Tag {
 /// Every tag and picture the reader has, across every block of metadata
 /// the file holds, each tag with the block it came from.
 pub fn metadata(format: &mut dyn FormatReader) -> (Vec<Tag>, Vec<Picture>) {
-    let (mut tags, mut pictures) = (Vec::new(), Vec::new());
+    let mut pictures = Vec::new();
+    let tags = read_tags(format, Some(&mut pictures));
+    (tags, pictures)
+}
+
+/// Playback needs only the tags. Scanning also hashes embedded artwork.
+fn read_tags(format: &mut dyn FormatReader, mut pictures: Option<&mut Vec<Picture>>) -> Vec<Tag> {
+    let mut tags = Vec::new();
     let mut log = format.metadata();
     loop {
         if let Some(revision) = log.current() {
             let block = revision.info.short_name;
             let per_track = revision.per_track.iter().map(|track| &track.metadata);
             for container in std::iter::once(&revision.media).chain(per_track) {
-                // Symphonia gives each standard interpretation of a split ID3
-                // frame the same raw text. Keep that text once, in source order.
+                // A split tag shares its raw text between the standard tags
+                // derived from it. Separate source tags have separate allocations.
                 let frames = container.tags.chunk_by(|a, b| {
-                    block == "id3v2"
-                        && matches!(a.raw.key.as_str(), "TIPL" | "IPLS" | "TRCK" | "TPOS")
-                        && a.raw.key == b.raw.key
+                    a.raw.key == b.raw.key
                         && a.raw.sub_fields.is_none()
                         && b.raw.sub_fields.is_none()
-                        && a.raw.value == b.raw.value
+                        && match (&a.raw.value, &b.raw.value) {
+                            (RawValue::String(x), RawValue::String(y)) => Arc::ptr_eq(x, y),
+                            (RawValue::StringList(x), RawValue::StringList(y)) => Arc::ptr_eq(x, y),
+                            _ => false,
+                        }
                 });
                 tags.extend(
                     frames
                         .filter_map(|frame| frame.first())
                         .map(|read| tag(block, read)),
                 );
-                pictures.extend(container.visuals.iter().map(visual));
+                if let Some(pictures) = pictures.as_deref_mut() {
+                    pictures.extend(container.visuals.iter().map(visual));
+                }
             }
         }
         if log.is_latest() {
@@ -405,7 +417,7 @@ pub fn metadata(format: &mut dyn FormatReader) -> (Vec<Tag>, Vec<Picture>) {
         }
         log.pop();
     }
-    (tags, pictures)
+    tags
 }
 
 /// Find the embedded picture recorded under this content hash.

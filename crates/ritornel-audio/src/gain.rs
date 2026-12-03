@@ -3,21 +3,6 @@
 use ritornel_domain::payload::Tag;
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::formats::{FormatReader, TrackType};
-use symphonia::core::meta::{RawValue, StandardTag};
-
-/// Which ReplayGain tag a track plays at. See "Audio pipeline" in
-/// docs/internals/playback.md.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplayGain {
-    /// None: the samples as they are.
-    #[default]
-    Off,
-    /// The track's gain.
-    Track,
-    /// The album's gain, or the track's where the album has none.
-    Album,
-}
 
 /// How far under full scale a gain held by its peak takes that peak: a
 /// decibel, the usual allowance for the peaks resampling makes between the
@@ -53,6 +38,25 @@ impl GainTag {
             },
         }
     }
+
+    /// The factor applied to decoded samples. Limited by the peak, less a
+    /// decibel for what resampling adds between the samples, and with no
+    /// peak tag never above unity, since then nothing says how far it may
+    /// go. An untagged file plays unchanged.
+    pub fn factor(self) -> f32 {
+        let Some(db) = self.gain_db.filter(|db| db.is_finite()) else {
+            return 1.0;
+        };
+        let gain = 10_f32.powf(db / 20.0);
+        let ceiling = match self.peak {
+            Some(peak) if peak > 0.0 && peak.is_finite() => PEAK_HEADROOM / peak,
+            _ => 1.0,
+        };
+        // Tags past any real level can take it past what a float holds.
+        Some(gain.min(ceiling))
+            .filter(|factor| factor.is_finite())
+            .unwrap_or(1.0)
+    }
 }
 
 impl GainTags {
@@ -64,38 +68,33 @@ impl GainTags {
         }
     }
 
-    pub fn selected(&self, mode: ReplayGain) -> GainTag {
-        match mode {
-            ReplayGain::Off => GainTag::default(),
-            ReplayGain::Track => self.track,
-            ReplayGain::Album => self.album.or(self.track),
-        }
+    /// Album normalization falls back to the track when album gain is absent.
+    pub fn album_or_track(self) -> GainTag {
+        self.album.or(self.track)
     }
 
-    /// The factor a track plays at for `mode`. Limited by the peak, less a
-    /// decibel for what resampling adds between the samples, and with no
-    /// peak tag never above unity, since then nothing says how far it may
-    /// go. An untagged file plays unchanged.
-    pub fn factor(&self, mode: ReplayGain) -> f32 {
-        let tag = self.selected(mode);
-        let Some(db) = tag.gain_db.filter(|db| db.is_finite()) else {
-            return 1.0;
+    /// Opus gains are relative to the decoded samples (after OpusHead gain).
+    /// Convert signed Q7.8 dB at -23 LUFS to ReplayGain's -18 LUFS.
+    fn read_r128(&mut self, key: &str, value: &str) {
+        let slot = if key.eq_ignore_ascii_case("R128_TRACK_GAIN") {
+            &mut self.track.gain_db
+        } else if key.eq_ignore_ascii_case("R128_ALBUM_GAIN") {
+            &mut self.album.gain_db
+        } else {
+            return;
         };
-        let gain = 10_f32.powf(db / 20.0);
-        let ceiling = match tag.peak {
-            Some(peak) if peak > 0.0 && peak.is_finite() => PEAK_HEADROOM / peak,
-            _ => 1.0,
-        };
-        // Tags past any real level can take it past what a float holds.
-        Some(gain.min(ceiling))
-            .filter(|factor| factor.is_finite())
-            .unwrap_or(1.0)
+        // RFC 7845 §5.2.1 also limits the text width, including leading zeros.
+        if value.len() <= 6
+            && let Ok(q8) = value.parse::<i16>()
+        {
+            slot.get_or_insert(f32::from(q8) / 256.0 + 5.0);
+        }
     }
 }
 
 /// A ReplayGain value as taggers write it: "-6.02 dB", "+3.1", "0.988". What
 /// is no finite number is no value, and leaves room for one that is.
-pub(super) fn gain_number(text: &str) -> Option<f32> {
+pub(crate) fn gain_number(text: &str) -> Option<f32> {
     let text = text.trim();
     let text = text
         .strip_suffix("dB")
@@ -114,7 +113,11 @@ const TRAILING: [&str; 2] = ["apev2", "id3v1"];
 /// or an APE item's key, a `TXXX` frame's description, or the name of a
 /// freeform MP4 atom.
 fn name(tag: &Tag) -> String {
-    let name = tag.sub.as_deref().unwrap_or(&tag.key).to_ascii_lowercase();
+    let name = match tag.key.as_str() {
+        "TXXX" | "TXX" | "----" => tag.sub.as_deref().unwrap_or(&tag.key),
+        _ => &tag.key,
+    }
+    .to_ascii_lowercase();
     let name = name.strip_prefix("----:").unwrap_or(&name);
     name.strip_prefix("com.apple.itunes:")
         .unwrap_or(name)
@@ -126,7 +129,7 @@ fn name(tag: &Tag) -> String {
 pub fn of_tags(tags: &[Tag], opus: bool) -> GainTags {
     let mut blocks: Vec<(&str, GainTags)> = Vec::new();
     let mut r128 = GainTags::default();
-    for tag in tags {
+    for tag in tags.iter().filter(|tag| tag.binary_len.is_none()) {
         let block = tag.block.as_deref().unwrap_or_default();
         if opus
             && block == "vorbis"
@@ -160,73 +163,13 @@ pub fn of_tags(tags: &[Tag], opus: bool) -> GainTags {
         .or(r128)
 }
 
-impl GainTags {
-    /// Opus gains are relative to the decoded samples (after OpusHead gain).
-    /// Convert signed Q7.8 dB at -23 LUFS to ReplayGain's -18 LUFS.
-    fn read_r128(&mut self, key: &str, value: &str) {
-        let slot = if key.eq_ignore_ascii_case("R128_TRACK_GAIN") {
-            &mut self.track.gain_db
-        } else if key.eq_ignore_ascii_case("R128_ALBUM_GAIN") {
-            &mut self.album.gain_db
-        } else {
-            return;
-        };
-        if value.len() <= 6
-            && let Ok(q8) = value.parse::<i16>()
-        {
-            slot.get_or_insert(f32::from(q8) / 256.0 + 5.0);
-        }
-    }
-}
-
 /// The ReplayGain tags the reader found, in any block of metadata.
 pub fn from_metadata(format: &mut dyn FormatReader) -> GainTags {
     let opus = format
         .default_track(TrackType::Audio)
         .and_then(|track| track.codec_params.as_ref()?.audio())
         .is_some_and(|audio| audio.codec == CODEC_ID_OPUS);
-    let mut tags = GainTags::default();
-    let mut r128 = GainTags::default();
-    let mut log = format.metadata();
-    loop {
-        if let Some(revision) = log.current() {
-            // Each block of tags gives its own pairs, which the first block
-            // with a gain wins.
-            let mut found = GainTags::default();
-            let per_track = revision.per_track.iter().map(|track| &track.metadata);
-            for container in std::iter::once(&revision.media).chain(per_track) {
-                for tag in &container.tags {
-                    let (slot, value) = match &tag.std {
-                        Some(StandardTag::ReplayGainTrackGain(value)) => {
-                            (&mut found.track.gain_db, value)
-                        }
-                        Some(StandardTag::ReplayGainTrackPeak(value)) => {
-                            (&mut found.track.peak, value)
-                        }
-                        Some(StandardTag::ReplayGainAlbumGain(value)) => {
-                            (&mut found.album.gain_db, value)
-                        }
-                        Some(StandardTag::ReplayGainAlbumPeak(value)) => {
-                            (&mut found.album.peak, value)
-                        }
-                        _ => {
-                            if opus && let RawValue::String(value) = &tag.raw.value {
-                                r128.read_r128(&tag.raw.key, value);
-                            }
-                            continue;
-                        }
-                    };
-                    *slot = slot.or_else(|| gain_number(value));
-                }
-            }
-            tags = tags.or(found);
-        }
-        if log.is_latest() {
-            break;
-        }
-        log.pop();
-    }
-    tags.or(r128)
+    of_tags(&crate::read_tags(format, None), opus)
 }
 
 /// Fixed fields used by the decoder and the scanner.

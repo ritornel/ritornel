@@ -20,6 +20,7 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
 
+use ritornel_audio::gain::{GainTag, GainTags};
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
 use crate::playback::arriving::Arriving;
@@ -251,7 +252,29 @@ pub struct Progress {
     pub lost: Option<&'static str>,
 }
 
-pub use ritornel_audio::gain::ReplayGain;
+/// Which ReplayGain tag a track plays at. See "Audio pipeline" in
+/// docs/internals/playback.md.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayGain {
+    /// None: the samples as they are.
+    #[default]
+    Off,
+    /// The track's gain.
+    Track,
+    /// The album's gain, or the track's where the album has none.
+    Album,
+}
+
+impl ReplayGain {
+    pub(crate) fn select(self, tags: GainTags) -> GainTag {
+        match self {
+            Self::Off => GainTag::default(),
+            Self::Track => tags.track,
+            Self::Album => tags.album_or_track(),
+        }
+    }
+}
 
 /// Why an output cannot be played through, where that is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
