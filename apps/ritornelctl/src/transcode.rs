@@ -19,9 +19,11 @@ pub(crate) enum TranscodeCommand {
     Prune(ServerArgs),
     /// Encode the selected tracks with a profile.
     Run {
-        #[arg(long)]
+        /// Encoding profile to use.
+        #[arg(long, value_name = "profile")]
         profile: String,
-        #[arg(required = true)]
+        /// Track appearance IDs to encode.
+        #[arg(required = true, value_name = "id")]
         appearances: Vec<Id>,
         #[command(flatten)]
         server: ServerArgs,
@@ -97,7 +99,7 @@ pub(crate) fn run(
                     .await?
             }
         };
-        crate::jobs::wait(client, started.job.job_id, async |_, _| Ok(())).await?;
+        crate::jobs::wait(client, started.job.job_id, |_| {}, |_| {}).await?;
         client.job(started.job.job_id).await
     })?;
     server::print(&args, out, &detail, serde_json::to_string_pretty, |d| {

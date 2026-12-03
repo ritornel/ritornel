@@ -383,7 +383,6 @@ pub(crate) fn lastfm(
         }
         LastfmCommand::Sync(args) => {
             let (full, wait, quiet) = (args.full, !args.no_wait, args.server.json);
-            let mut last = String::new();
             let job = server::ask_for(
                 &args.server,
                 env,
@@ -399,23 +398,18 @@ pub(crate) fn lastfm(
                     if !wait {
                         return Ok(job);
                     }
-                    crate::jobs::wait(client, job.job_id, async |_, job| {
+                    let show = crate::jobs::progress(out, quiet, |job: &Job| {
                         let total = job
                             .total
                             .map_or_else(|| "?".to_owned(), |total| total.to_string());
-                        let line = format!(
+                        format!(
                             "{}: {} of {total} read  {}\n",
                             job.state.as_str(),
                             job.done,
                             job.label.as_deref().unwrap_or("")
-                        );
-                        if !quiet && line != last {
-                            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-                            last = line;
-                        }
-                        Ok(())
-                    })
-                    .await
+                        )
+                    });
+                    crate::jobs::wait(client, job.job_id, show, |_| {}).await
                 },
             )?;
             server::print(

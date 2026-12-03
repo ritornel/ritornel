@@ -123,11 +123,26 @@ impl From<ritornel_client::Error> for Error {
     after_help = "Exit codes: 0 success, 1 failure, 2 invalid arguments, 4 no running server."
 )]
 struct Cli {
-    /// Select a player by name, or a machine for logs and runtime inspection.
-    #[arg(long, global = true, value_name = "name")]
+    // Accept the prefix form in scripts, e.g. ritornelctl --on Desk play.
+    /// Select the target for a playback or diagnostic command.
+    #[arg(long, hide = true, value_name = "name")]
     on: Option<String>,
     #[command(subcommand)]
     command: Command,
+}
+
+const PLAYER_TARGET: &str = "Select the player by name.";
+const SERVER_TARGET: &str = "Select the server by name or ID.";
+const ON_NEEDS_TARGET: &str = "--on needs a playback, queue, inspect, or logs command";
+
+// A target belongs to this command and its children. Clap propagates the
+// selected value back to Cli::on, including when it follows "inspect runtime".
+fn on_arg(help: &'static str) -> clap::Arg {
+    clap::Arg::new("on")
+        .long("on")
+        .value_name("name")
+        .help(help)
+        .global(true)
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
@@ -135,11 +150,14 @@ enum Command {
     /// Show server health and listening activity.
     Status(StatusArgs),
     /// Inspect a server's runtime.
-    #[command(subcommand)]
+    #[command(subcommand, arg = on_arg(SERVER_TARGET))]
     Inspect(InspectCommand),
     /// Show recent server log entries.
+    #[command(arg = on_arg(SERVER_TARGET))]
     Logs(LogsArgs),
     /// Back up the server's databases.
+    ///
+    /// Start the server with --backup-dir to choose where it writes backups.
     Backup(ServerArgs),
     /// Manage cached audio encodings.
     #[command(subcommand)]
@@ -150,6 +168,8 @@ enum Command {
     #[command(subcommand)]
     Library(LibraryCommand),
     /// Scan a music folder into the library.
+    ///
+    /// The server continues the scan if this program stops.
     Scan(ScanArgs),
     /// Manage artist portraits.
     #[command(subcommand)]
@@ -163,24 +183,34 @@ enum Command {
     #[command(subcommand)]
     Corrections(CorrectionsCommand),
     /// Replace the queue and play tracks, a folder or an album.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Play(PlayArgs),
     /// Pause playback.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Pause(ServerArgs),
     /// Resume playback.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Resume(ServerArgs),
     /// Stop playback.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Stop(ServerArgs),
     /// Skip to the next track.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Next(ServerArgs),
     /// Restart the current track or skip back.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Previous(ServerArgs),
     /// Move to a position in the current track.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Seek(SeekArgs),
     /// Show or set player volume.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Volume(VolumeArgs),
     /// Show the current track and playback state.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Now(ServerArgs),
     /// Show the queue and its current entry.
+    #[command(arg = on_arg(PLAYER_TARGET))]
     Queue(ServerArgs),
     /// List available players.
     Players(ServerArgs),
@@ -210,6 +240,8 @@ enum Command {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum SpotifyCommand {
     /// Summarize an archive without contacting a server.
+    ///
+    /// The reader discards the IP address, user agent, account name and country. It stores and sends nothing.
     Read(SpotifyReadArgs),
     /// Stage an archive and preview its matches.
     Import(SpotifyImportArgs),
@@ -221,19 +253,19 @@ pub(crate) enum SpotifyCommand {
     Runs(ServerArgs),
 }
 
-/// What `spotify apply` and `spotify undo` take.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SpotifyRunArgs {
     /// The run, by its ID.
+    #[arg(value_name = "run")]
     pub(crate) run: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `spotify import` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SpotifyImportArgs {
     /// The zip file Spotify sent, or the folder it was unpacked to.
+    #[arg(value_name = "archive")]
     pub(crate) archive: PathBuf,
     /// Show a sample of what tiers B and C join.
     #[arg(long)]
@@ -242,10 +274,10 @@ pub(crate) struct SpotifyImportArgs {
     pub(crate) server: ServerArgs,
 }
 
-/// What `spotify read` takes. It talks to no server.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SpotifyReadArgs {
     /// The zip file Spotify sent, or the folder it was unpacked to.
+    #[arg(value_name = "archive")]
     pub(crate) archive: PathBuf,
     /// Print the result as JSON.
     #[arg(long)]
@@ -268,17 +300,16 @@ pub(crate) enum LogLevelArg {
     Trace,
 }
 
-/// What `logs` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct LogsArgs {
     /// Maximum entries to return (1..=500, default 100).
-    #[arg(long)]
+    #[arg(long, value_name = "n")]
     pub(crate) limit: Option<u32>,
     /// Minimum severity: error, warn, info, debug, or trace.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, value_name = "level")]
     pub(crate) level: Option<LogLevelArg>,
     /// Only return entries at or after this Unix-millisecond timestamp.
-    #[arg(long)]
+    #[arg(long, value_name = "ms")]
     pub(crate) since: Option<i64>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -293,6 +324,8 @@ pub(crate) enum ServerCommand {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum LinkCommand {
     /// Create a single-use invitation valid for ten minutes.
+    ///
+    /// Start the hub with `--listen private:<port>` so the joining server can reach it.
     Invite(InviteArgs),
     /// Join the hub that issued the invitation.
     Join(JoinArgs),
@@ -321,13 +354,14 @@ pub(crate) enum SettingsCommand {
     Awake(AwakeArgs),
 }
 
-/// What `settings awake` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct AwakeArgs {
     /// `while-active`, `always` or `never`.
+    #[arg(value_name = "mode")]
     pub(crate) mode: String,
     /// For `while-active`, how many minutes after a linked server's last
     /// call.
+    #[arg(value_name = "minutes")]
     pub(crate) minutes: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -340,42 +374,43 @@ pub(crate) enum InviteRole {
     Personal,
 }
 
-/// What `link invite` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct InviteArgs {
     /// Where the hub is reached, in order.
-    #[arg(long)]
+    #[arg(long, value_name = "route")]
     pub(crate) route: Vec<String>,
-    /// The role to grant the joining satellite: `player` (default) or `personal`.
-    #[arg(long, value_enum)]
+    /// Role to grant the joining satellite (default: player).
+    #[arg(long, value_enum, value_name = "role")]
     pub(crate) role: Option<InviteRole>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `link join` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct JoinArgs {
     /// Invitation from the hub. Prefer --link-file to keep its secret out of shell history.
-    #[arg(required_unless_present = "link_file", conflicts_with = "link_file")]
+    #[arg(
+        required_unless_present = "link_file",
+        conflicts_with = "link_file",
+        value_name = "link"
+    )]
     pub(crate) link: Option<String>,
     /// The file the link is in, or `-` for the standard input.
-    #[arg(long)]
+    #[arg(long, value_name = "path")]
     pub(crate) link_file: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `link unlink` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct UnlinkArgs {
     /// The satellite, by its name or its ID.
+    #[arg(value_name = "server")]
     pub(crate) target: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `status` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct StatusArgs {
     /// Set aside every scrobble note and warning first: the scrobbles that
@@ -386,19 +421,19 @@ pub(crate) struct StatusArgs {
     pub(crate) server: ServerArgs,
 }
 
-/// What `export` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ExportArgs {
     /// The folder the export's own folder is made in.
+    #[arg(value_name = "folder")]
     pub(crate) folder: PathBuf,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `show` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ShowArgs {
     /// The track, by its ID.
+    #[arg(value_name = "track")]
     pub(crate) track: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -409,10 +444,14 @@ pub(crate) enum LastfmCommand {
     /// Show the account, sync and scrobble status.
     Status(ServerArgs),
     /// Sign in by approving the printed address in a browser.
+    ///
+    /// Set SCROBL_API_KEY and SCROBL_API_SECRET for the server, or put them in lastfm.env in its data directory.
     Signin(ServerArgs),
     /// Forget the Last.fm session and keep imported history.
     Signout(ServerArgs),
     /// Import listening history and loved tracks.
+    ///
+    /// The server continues the sync if this program stops.
     Sync(SyncArgs),
     /// Show how imported tracks matched the library.
     Report(ReportArgs),
@@ -420,7 +459,6 @@ pub(crate) enum LastfmCommand {
     Scrobbling(ScrobblingArgs),
 }
 
-/// What `lastfm sync` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SyncArgs {
     /// Read the whole history again.
@@ -433,35 +471,34 @@ pub(crate) struct SyncArgs {
     pub(crate) server: ServerArgs,
 }
 
-/// What `lastfm report` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ReportArgs {
     /// How many doubtful tracks.
-    #[arg(long)]
+    #[arg(long, value_name = "n")]
     pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `lastfm scrobbling` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ScrobblingArgs {
     /// `on` or `off`.
+    #[arg(value_name = "state")]
     pub(crate) state: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `play` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct PlayArgs {
     /// A folder, or track IDs.
+    #[arg(value_name = "folder-or-track")]
     pub(crate) what: Vec<String>,
     /// A release, by its ID.
-    #[arg(long)]
+    #[arg(long, value_name = "album")]
     pub(crate) album: Option<String>,
     /// The track to start at, from 1.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) start: Option<u32>,
     /// Show each track as it starts, until the queue ends.
     #[arg(long)]
@@ -470,19 +507,19 @@ pub(crate) struct PlayArgs {
     pub(crate) server: ServerArgs,
 }
 
-/// What `seek` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SeekArgs {
     /// Seconds, or m:ss.
+    #[arg(value_name = "position")]
     pub(crate) position: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `volume` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct VolumeArgs {
     /// 0 to 100, `mute` or `unmute`. With none, the volume is shown.
+    #[arg(value_name = "level")]
     pub(crate) level: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -497,7 +534,7 @@ pub(crate) struct HistoryArgs {
     #[command(subcommand)]
     pub(crate) command: Option<HistoryCommand>,
     /// How many plays.
-    #[arg(long)]
+    #[arg(long, value_name = "n")]
     pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -532,54 +569,51 @@ pub(crate) enum ZoneCommand {
     Clear(ServerArgs),
 }
 
-/// What `history zone add` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ZoneArgs {
     /// The zone, by its IANA name.
+    #[arg(value_name = "zone")]
     pub(crate) zone: String,
     /// The first day, as YYYY-MM-DD.
-    #[arg(long)]
+    #[arg(long, value_name = "from")]
     pub(crate) from: Option<String>,
     /// The day after the last, as YYYY-MM-DD.
-    #[arg(long)]
+    #[arg(long, value_name = "until")]
     pub(crate) until: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `history artist` and `history album` take.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct OfArgs {
     /// The artist or the album, by its ID or by its name.
+    #[arg(value_name = "name")]
     pub(crate) name: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `history artists` and `history albums` take.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct HeardArgs {
     /// The order: plays, first or last.
-    #[arg(long, value_parser = ["plays", "first", "last"])]
+    #[arg(long, value_parser = ["plays", "first", "last"], value_name = "by")]
     pub(crate) by: Option<String>,
     /// How many.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), value_name = "n")]
     pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `history on-this-day` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct DayArgs {
     /// The day, as MM-DD.
-    #[arg(long)]
+    #[arg(long, value_name = "day")]
     pub(crate) day: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `history rebuild` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct RebuildArgs {
     /// Say what would change, and change nothing.
@@ -602,6 +636,8 @@ enum CorrectionsCommand {
     /// List disc layouts found beside the music files.
     Discs(DiscsArgs),
     /// Allow or disable disc lookups on MusicBrainz.
+    ///
+    /// Lookups send only disc IDs. File paths stay on the server, and a lookup runs only when you request one.
     Musicbrainz(SwitchArgs),
     /// Look up the discs of a folder or release.
     Lookup(LookupArgs),
@@ -627,85 +663,81 @@ enum CorrectionsCommand {
     Answer(AnswerArgs),
 }
 
-/// What `corrections decline` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct DeclineArgs {
     /// The proposal, by its ID.
+    #[arg(value_name = "proposal")]
     pub(crate) proposal: String,
     /// The candidate to say no to, by its release group ID: the likeliest
     /// when left out.
-    #[arg(long)]
+    #[arg(long, value_name = "candidate")]
     pub(crate) candidate: Option<String>,
     /// For an edition: the release to say no to.
-    #[arg(long)]
+    #[arg(long, value_name = "release")]
     pub(crate) release: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections apart` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ApartArgs {
     /// Two releases, by their IDs.
-    #[arg(required = true, num_args = 2)]
+    #[arg(required = true, num_args = 2, value_name = "release")]
     pub(crate) releases: Vec<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections answers` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct AnswersArgs {
     /// The answers older than this one, as the last page's `--before`
     /// said; from the newest when left out.
-    #[arg(long)]
+    #[arg(long, value_name = "answer")]
     pub(crate) before: Option<String>,
     /// How many at most.
-    #[arg(long)]
+    #[arg(long, value_name = "n")]
     pub(crate) limit: Option<u32>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections answer` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct AnswerArgs {
     /// The answer, by its ID.
+    #[arg(value_name = "answer")]
     pub(crate) answer: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections undo` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct UndoArgs {
     /// The answers, by their IDs.
-    #[arg(required = true)]
+    #[arg(required = true, value_name = "answer")]
     pub(crate) answers: Vec<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections show` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ProposalArgs {
     /// The proposal, by its ID.
+    #[arg(value_name = "proposal")]
     pub(crate) proposal: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections preview` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct PreviewArgs {
     /// The proposals, by their IDs, or with `--undo` the answers.
-    #[arg(required = true)]
+    #[arg(required = true, value_name = "proposal")]
     pub(crate) proposals: Vec<String>,
     /// The candidate, by its release group ID, for one proposal.
-    #[arg(long)]
+    #[arg(long, value_name = "candidate")]
     pub(crate) candidate: Option<String>,
     /// For one edition: the candidate release, by its ID.
-    #[arg(long)]
+    #[arg(long, value_name = "release")]
     pub(crate) release: Option<String>,
     /// Preview undoing these answers instead.
     #[arg(long)]
@@ -714,57 +746,56 @@ pub(crate) struct PreviewArgs {
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections confirm` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ConfirmArgs {
     /// The proposals, by their IDs.
-    #[arg(required = true)]
+    #[arg(required = true, value_name = "proposal")]
     pub(crate) proposals: Vec<String>,
     /// The candidate, by its release group ID, for one proposal.
-    #[arg(long)]
+    #[arg(long, value_name = "candidate")]
     pub(crate) candidate: Option<String>,
     /// For one edition: the candidate release, by its ID.
-    #[arg(long)]
+    #[arg(long, value_name = "release")]
     pub(crate) release: Option<String>,
     /// The fingerprint `corrections show` printed, for one proposal: the
     /// answer is refused if the proposal changed since.
-    #[arg(long)]
+    #[arg(long, value_name = "fingerprint")]
     pub(crate) fingerprint: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections musicbrainz` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SwitchArgs {
     /// `on` or `off`.
+    #[arg(value_name = "state")]
     pub(crate) state: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections lookup` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct LookupArgs {
     /// A folder, by its path under its root.
+    #[arg(value_name = "folder")]
     pub(crate) folder: Option<String>,
     /// A release, by its ID.
-    #[arg(long)]
+    #[arg(long, value_name = "album")]
     pub(crate) album: Option<String>,
     /// Ask again about discs that have a reply.
     #[arg(long)]
     pub(crate) again: bool,
     /// The root the folder is in, when more than one has it.
-    #[arg(long)]
+    #[arg(long, value_name = "root")]
     pub(crate) root: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `corrections discs` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct DiscsArgs {
     /// One folder, by its path under its root.
+    #[arg(value_name = "folder")]
     pub(crate) folder: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -773,6 +804,8 @@ pub(crate) struct DiscsArgs {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum IdentityCommand {
     /// Preview how the resolver would match stored files.
+    ///
+    /// Each policy switch accepts on or off. Giving a switch without a value turns it on.
     ReResolve(Box<ReResolveArgs>),
     /// List uncertain matches and why they need review.
     Review(ServerArgs),
@@ -790,42 +823,52 @@ pub(crate) struct ReResolveArgs {
     pub(crate) detail: bool,
     /// The named policy to start from: 1, 2 or 3. The one scans use when it
     /// is left out.
-    #[arg(long)]
+    #[arg(long, value_name = "policy")]
     pub(crate) policy: Option<String>,
-    #[arg(long)]
+    /// Maximum tag distance for accepting a match.
+    #[arg(long, value_name = "distance")]
     pub(crate) bind_max: Option<String>,
-    #[arg(long)]
+    /// Minimum distance advantage over the next candidate.
+    #[arg(long, value_name = "distance")]
     pub(crate) min_gap: Option<String>,
-    #[arg(long)]
+    /// Flag a new recording for review if a candidate was closer than this.
+    #[arg(long, value_name = "distance")]
     pub(crate) review_below: Option<String>,
-    #[arg(long)]
+    /// Ignore duration differences up to this many milliseconds.
+    #[arg(long, value_name = "ms")]
     pub(crate) duration_grace_ms: Option<String>,
-    #[arg(long)]
+    /// Allow cross-album matches within this duration difference (0 disables the exception).
+    #[arg(long, value_name = "ms")]
     pub(crate) across_albums_within_ms: Option<String>,
-    /// Each switch is `on` or `off`, and on when given alone.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on")]
+    /// Ignore accents when comparing names.
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
     pub(crate) fold_accents: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "on")]
+    /// Infer disc numbers from sibling folders with conflicting track numbers.
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
     pub(crate) discs_from_folders: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "on")]
+    /// Read a trailing disc number from the album title.
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
     pub(crate) disc_from_album_title: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "on")]
+    /// Allow tags and duration alone to match tracks across albums.
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
     pub(crate) tags_across_albums: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "on")]
+    /// Keep different tracks of the same release from matching by tags.
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_name = "on-or-off")]
     pub(crate) tracks_of_one_release_differ: Option<String>,
-    #[arg(long)]
+    /// Choose marker list 1 or 2. List 2 includes part numbers and a cappella variants.
+    #[arg(long, value_name = "version")]
     pub(crate) marker_list: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `scan` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ScanArgs {
     /// The folder to scan.
+    #[arg(value_name = "folder")]
     pub(crate) folder: PathBuf,
     /// The name the folder is added under, if it is not a source yet.
-    #[arg(long)]
+    #[arg(long, value_name = "name")]
     pub(crate) name: Option<String>,
     /// Start the scan and return at once.
     #[arg(long)]
@@ -840,24 +883,24 @@ pub(crate) enum ArtistsCommand {
     Pictures(PicturesArgs),
 }
 
-/// What `artists pictures` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct PicturesArgs {
     /// The picture folder.
+    #[arg(value_name = "folder")]
     pub(crate) folder: PathBuf,
     /// The name the folder is added under.
-    #[arg(long)]
+    #[arg(long, value_name = "name")]
     pub(crate) name: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `jobs` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct JobsArgs {
     /// The job to show. With none, the jobs are listed.
+    #[arg(value_name = "job")]
     pub(crate) job: Option<String>,
-    /// Ask the job to stop.
+    /// Ask the job to stop. Work already recorded stays.
     #[arg(long)]
     pub(crate) cancel: bool,
     #[command(flatten)]
@@ -868,8 +911,12 @@ pub(crate) struct JobsArgs {
 /// what it answers.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ServerArgs {
-    /// Server data directory (defaults to RITORNEL_DATA_DIR or the platform default).
-    #[arg(long)]
+    /// Server data directory (defaults to RITORNEL_DATA_DIR).
+    ///
+    /// When unset, use ~/Library/Application Support/Ritornel on macOS,
+    /// %LOCALAPPDATA%\Ritornel on Windows, or $XDG_DATA_HOME/ritornel
+    /// elsewhere (normally ~/.local/share/ritornel).
+    #[arg(long, value_name = "dir")]
     pub(crate) data_dir: Option<PathBuf>,
     /// Print the result as JSON.
     #[arg(long)]
@@ -880,6 +927,13 @@ pub(crate) struct ServerArgs {
 /// repeat no argument: clap's own would print back what was typed.
 fn usage(error: &clap::Error) -> Error {
     Error::Usage(match error.kind() {
+        ErrorKind::UnknownArgument
+            if error
+                .get(ContextKind::InvalidArg)
+                .is_some_and(|arg| arg.to_string() == "--on") =>
+        {
+            ON_NEEDS_TARGET
+        }
         ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand => {
             "unknown argument; try `ritornelctl --help`"
         }
@@ -966,9 +1020,7 @@ fn try_run(
         Command::Queue(args) => playback::queue(&args, on, env, out),
         Command::Inspect(command) => inspect::inspect(&command, on, env, out),
         Command::Logs(args) => logs::logs(&args, on, env, out),
-        _ if on.is_some() => Err(Error::Usage(
-            "--on needs a playback, queue, inspect, or logs command",
-        )),
+        _ if on.is_some() => Err(Error::Usage(ON_NEEDS_TARGET)),
         Command::Players(args) => players::players(&args, env, out),
         Command::Devices(command) => crate::devices::run(command, env, out),
         Command::Status(args) => status::status(&args, env, out),
@@ -1585,6 +1637,131 @@ mod tests {
             err.starts_with("ritornelctl: cannot read that archive: "),
             "{err}"
         );
+    }
+
+    #[test]
+    fn on_accepts_prefix_and_command_forms_and_rejects_an_unsupported_command() {
+        for line in [
+            &["--on", "Desk", "now"][..],
+            &["now", "--on", "Desk"],
+            &["inspect", "--on", "Desk", "runtime"],
+            &["inspect", "runtime", "--on", "Desk"],
+        ] {
+            assert_eq!(
+                parse(args(line)).unwrap().on.as_deref(),
+                Some("Desk"),
+                "{line:?}"
+            );
+        }
+        for line in [
+            &["--on", "private-name", "status"][..],
+            &["status", "--on", "private-name"],
+        ] {
+            let (code, out, err) = program(line);
+            assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+            assert_eq!(err, format!("ritornelctl: {ON_NEEDS_TARGET}\n"));
+        }
+    }
+
+    #[test]
+    fn every_operand_has_help_and_only_targetable_commands_advertise_on() {
+        use clap::CommandFactory;
+
+        fn check(command: &clap::Command, path: &str) {
+            let mut offers_on = false;
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                if matches!(id, "help" | "version") {
+                    continue;
+                }
+                assert!(
+                    arg.get_help()
+                        .is_some_and(|text| !text.to_string().trim().is_empty()),
+                    "{path} {id}"
+                );
+                offers_on |= id == "on" && !arg.is_hide_set();
+                if !arg.get_action().takes_values() {
+                    continue;
+                }
+                for label in arg.get_value_names().unwrap_or_default() {
+                    assert_eq!(label.as_str().to_lowercase(), label.as_str(), "{path} {id}");
+                }
+            }
+            let targetable = matches!(
+                path,
+                "play"
+                    | "pause"
+                    | "resume"
+                    | "stop"
+                    | "next"
+                    | "previous"
+                    | "seek"
+                    | "volume"
+                    | "now"
+                    | "queue"
+                    | "inspect"
+                    | "inspect runtime"
+                    | "logs"
+            );
+            assert_eq!(offers_on, targetable, "{path}");
+            for sub in command.get_subcommands() {
+                check(sub, format!("{path} {}", sub.get_name()).trim_start());
+            }
+        }
+        let mut cli = Cli::command();
+        cli.build();
+        check(&cli, "");
+    }
+
+    #[test]
+    fn long_help_explains_privacy_prerequisites_and_job_lifetime() {
+        for (path, promised) in [
+            (
+                "spotify read",
+                &[
+                    "IP address",
+                    "user agent",
+                    "account name",
+                    "country",
+                    "stores and sends nothing",
+                ][..],
+            ),
+            (
+                "corrections musicbrainz",
+                &["only disc IDs", "File paths stay", "only when you request"],
+            ),
+            ("link invite", &["--listen private:<port>"]),
+            (
+                "lastfm signin",
+                &["SCROBL_API_KEY", "SCROBL_API_SECRET", "lastfm.env"],
+            ),
+            ("backup", &["--backup-dir"]),
+            ("scan", &["continues the scan"]),
+            ("devices sync", &["continues the sync"]),
+            ("lastfm sync", &["continues the sync"]),
+            (
+                "jobs",
+                &[
+                    "Work already recorded stays",
+                    "RITORNEL_DATA_DIR",
+                    "Application Support/Ritornel",
+                    "%LOCALAPPDATA%",
+                    "$XDG_DATA_HOME/ritornel",
+                    "~/.local/share/ritornel",
+                ],
+            ),
+            (
+                "identity re-resolve",
+                &["Each policy switch accepts on or off"],
+            ),
+        ] {
+            let args: Vec<_> = path.split_whitespace().chain(["--help"]).collect();
+            let (code, out, err) = program(&args);
+            assert_eq!((code, err.as_str()), (0, ""), "{path}");
+            for expected in promised {
+                assert!(out.contains(expected), "{path} missing {expected}: {out}");
+            }
+        }
     }
 
     #[test]

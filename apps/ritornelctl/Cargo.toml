@@ -11,7 +11,8 @@ ritornel-build.workspace = true
 
 [dependencies]
 ritornel-client.workspace = true
-# Clap renders help. Error context selects fixed messages for invalid arguments.
+# Clap renders help, including the command synopsis with its usage feature.
+# Error context selects fixed messages for invalid arguments.
 clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # `--json` prints what the server sent as JSON. It also parses Spotify's
 # history, whose rows are read field by field through serde.

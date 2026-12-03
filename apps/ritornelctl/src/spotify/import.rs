@@ -109,7 +109,7 @@ where
             run_id,
         })
         .await?;
-    crate::jobs::wait(client, started.job.job_id, async |_, _| Ok(())).await
+    crate::jobs::wait(client, started.job.job_id, |_| {}, |_| {}).await
 }
 
 fn run_id(args: &SpotifyRunArgs) -> Result<Id, Error> {

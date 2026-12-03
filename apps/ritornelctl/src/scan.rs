@@ -76,8 +76,6 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
             .unwrap_or("root")
             .to_owned(),
     };
-    let quiet = args.server.json;
-    let mut last = String::new();
     let detail = server::ask_for(
         &args.server,
         env,
@@ -91,15 +89,8 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
                     transcodes: Vec::new(),
                 });
             }
-            jobs::wait(client, job.job_id, async |_, job| {
-                let line = progress(job);
-                if !quiet && line != last {
-                    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-                    last = line;
-                }
-                Ok(())
-            })
-            .await?;
+            let show = jobs::progress(out, args.server.json, progress);
+            jobs::wait(client, job.job_id, show, |_| {}).await?;
             client.job(job.job_id).await
         },
     )?;

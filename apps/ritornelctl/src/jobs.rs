@@ -6,33 +6,61 @@
 use std::io::Write;
 
 use ritornel_client::Client;
-use ritornel_client::contract::{Event, Id, Job, JobDetail, JobsList, ServerRole, Topic};
+use ritornel_client::contract::{
+    Event, Id, Job, JobDetail, JobsList, ServerRole, SyncDevicesEvent, Topic,
+};
 use ritornel_client::local;
 
 use crate::cli::{Error, JobsArgs};
 use crate::server;
 use crate::status::size;
 
+/// Print a progress line when it changes. JSON commands print only their final result.
+pub(crate) fn progress<T>(
+    out: &mut dyn Write,
+    json: bool,
+    render: impl Fn(&T) -> String,
+) -> impl FnMut(&T) {
+    let mut last = String::new();
+    move |value| {
+        if json {
+            return;
+        }
+        let line = render(value);
+        if line != last {
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            last = line;
+        }
+    }
+}
+
 /// Subscribe before reading the job so even a job that has already ended is observed.
 pub(crate) async fn wait(
     client: &mut Client,
     id: Id,
-    mut progress: impl AsyncFnMut(&Client, &Job) -> Result<(), ritornel_client::Error>,
+    mut progress: impl FnMut(&Job),
+    mut device_changed: impl FnMut(&SyncDevicesEvent),
 ) -> Result<Job, ritornel_client::Error> {
     client.subscribe(&[Topic::Jobs, Topic::Servers]).await?;
     let mut job = client.job(id).await?.job;
-    progress(client, &job).await?;
+    progress(&job);
     while !job.state.ended() {
         job = match server::next_event(client).await? {
             Event::Jobs(event) if event.job.job_id == id => event.job,
             // A satellite can lose its uplink while our local connection
             // stays open. Reconcile when it reports a change in reachability.
-            Event::Servers(event) if event.server.role == ServerRole::Satellite => {
+            Event::Servers(event)
+                if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
+            {
                 client.job(id).await?.job
+            }
+            Event::Devices(event) => {
+                device_changed(&event);
+                continue;
             }
             _ => continue,
         };
-        progress(client, &job).await?;
+        progress(&job);
     }
     Ok(job)
 }
@@ -164,72 +192,132 @@ pub(crate) mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn wait_handles_completion_before_the_read_or_before_its_reply_and_a_closed_stream() {
-        use serde_json::{Value, json};
-        use tokio::sync::mpsc;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
 
-        for (initial, sends_completion) in [
-            (JobState::Succeeded, false),
-            (JobState::Running, true),
-            (JobState::Running, false),
-        ] {
-            let finished = job();
-            let id = finished.job_id;
-            let (outgoing, mut requests) = mpsc::channel::<String>(4);
-            let (replies, incoming) = mpsc::channel(4);
-            let mut client = Client::over_memory(outgoing, incoming);
-            let serve = async move {
-                for method in ["events.subscribe", "jobs.get"] {
-                    let call: Value =
-                        serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
-                    assert_eq!(call["method"], method);
-                    let result = if method == "events.subscribe" {
-                        assert!(
-                            call["params"]["topics"]
-                                .as_array()
-                                .unwrap()
-                                .contains(&json!("jobs"))
-                        );
-                        call["params"].clone()
-                    } else {
-                        assert_eq!(call["params"]["jobId"], json!(id));
-                        let other = Job {
-                            job_id: Id::from_bytes([42; 16]),
-                            ..finished.clone()
-                        };
-                        for update in
-                            std::iter::once(other).chain(sends_completion.then(|| finished.clone()))
-                        {
-                            replies.send(json!({"jsonrpc":"2.0","method":"event","params":{"topic":"jobs","job":update}}).to_string()).await.unwrap();
-                        }
-                        json!({"job": Job { state: initial, ..finished.clone() }, "failedItems":[]})
-                    };
-                    replies
-                        .send(json!({"jsonrpc":"2.0","id":call["id"],"result":result}).to_string())
-                        .await
-                        .unwrap();
-                }
+    /// The responses and notifications a wait receives after subscribing.
+    pub(crate) enum Frame {
+        Snapshot(JobState),
+        Event(Value),
+    }
+
+    pub(crate) async fn scripted_wait(
+        frames: Vec<Frame>,
+        device_changed: impl FnMut(&SyncDevicesEvent),
+    ) -> (Result<Job, ritornel_client::Error>, Vec<JobState>) {
+        let id = job().job_id;
+        let (outgoing, mut requests) = mpsc::channel::<String>(4);
+        let (replies, incoming) = mpsc::channel(4);
+        let mut client = Client::over_memory(outgoing, incoming);
+        let serve = async move {
+            let mut answer = async |method: &str, params: Value, result: Value| {
+                let call: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+                assert_eq!(call["method"], method);
+                assert_eq!(call["params"], params);
+                let reply = json!({"jsonrpc": "2.0", "id": call["id"], "result": result});
+                replies.send(reply.to_string()).await.unwrap();
             };
-            let mut states = Vec::new();
-            let (result, ()) = tokio::join!(
-                wait(&mut client, id, async |_, job| {
-                    assert_eq!(job.job_id, id);
-                    states.push(job.state);
-                    Ok(())
-                }),
-                serve
-            );
-            if initial.ended() || sends_completion {
-                assert_eq!(result.unwrap().state, JobState::Succeeded);
-            } else {
-                assert!(matches!(result, Err(ritornel_client::Error::Transport(_))));
+            let topics = json!({"topics": ["jobs", "servers"]});
+            answer("events.subscribe", topics.clone(), topics).await;
+            for frame in frames {
+                match frame {
+                    Frame::Snapshot(state) => {
+                        let result = json!({"job": Job { state, ..job() }, "failedItems": []});
+                        answer("jobs.get", json!({"jobId": id}), result).await;
+                    }
+                    Frame::Event(params) => {
+                        let frame = json!({"jsonrpc": "2.0", "method": "event", "params": params});
+                        replies.send(frame.to_string()).await.unwrap();
+                    }
+                }
             }
-            let expected: Vec<_> = std::iter::once(initial)
-                .chain(sends_completion.then_some(JobState::Succeeded))
-                .collect();
-            assert_eq!(states, expected);
-        }
+        };
+        let mut states = Vec::new();
+        let observe = |job: &Job| {
+            assert_eq!(job.job_id, id);
+            states.push(job.state);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(wait(&mut client, id, observe, device_changed), serve)
+        })
+        .await
+        .expect("job wait did not finish");
+        (result, states)
+    }
+
+    pub(crate) fn completion() -> Frame {
+        Frame::Event(json!({"topic": "jobs", "job": job()}))
+    }
+
+    #[tokio::test]
+    async fn already_finished_job_needs_only_the_snapshot() {
+        let (result, states) =
+            scripted_wait(vec![Frame::Snapshot(JobState::Succeeded)], |_| {}).await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Succeeded]);
+    }
+
+    #[tokio::test]
+    async fn completion_queued_before_the_snapshot_reply_is_observed() {
+        let unrelated = Job {
+            job_id: Id::from_bytes([42; 16]),
+            ..job()
+        };
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Event(json!({"topic": "jobs", "job": unrelated})),
+                completion(),
+                Frame::Snapshot(JobState::Running),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    #[tokio::test]
+    async fn closed_stream_ends_a_running_wait() {
+        let (result, states) =
+            scripted_wait(vec![Frame::Snapshot(JobState::Running)], |_| {}).await;
+        assert!(matches!(result, Err(ritornel_client::Error::Transport(_))));
+        assert_eq!(states, [JobState::Running]);
+    }
+
+    fn satellite(is_this_server: bool) -> Frame {
+        Frame::Event(json!({"topic": "servers", "server": {
+            "serverId": Id::from_bytes([23; 16]), "name": "Desk", "role": "satellite",
+            "isThisServer": is_this_server, "reachable": true, "revision": 2
+        }}))
+    }
+
+    #[tokio::test]
+    async fn local_satellite_status_reconciles_the_job() {
+        let (result, states) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                satellite(true),
+                Frame::Snapshot(JobState::Succeeded),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
+        assert_eq!(states, [JobState::Running, JobState::Succeeded]);
+    }
+
+    #[tokio::test]
+    async fn another_satellites_status_needs_no_new_snapshot() {
+        let (result, _) = scripted_wait(
+            vec![
+                Frame::Snapshot(JobState::Running),
+                satellite(false),
+                completion(),
+            ],
+            |_| {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), job());
     }
 
     #[test]

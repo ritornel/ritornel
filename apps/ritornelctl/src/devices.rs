@@ -24,9 +24,9 @@ use ritornel_client::contract::{
     SyncDeviceHiRes, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceLogging, SyncDeviceLossyTarget,
     SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome, SyncDevicePageParams,
     SyncDeviceParams, SyncDevicePlays, SyncDevicePurpose, SyncDeviceResolution, SyncDeviceRow,
-    SyncDeviceRuleSpec, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceStepName,
+    SyncDeviceRuleSpec, SyncDeviceRun, SyncDeviceRunState, SyncDeviceSetup, SyncDeviceStepName,
     SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceUnmanaged, SyncDeviceUpdated,
-    SyncDeviceWhenFull, SyncDevicesList,
+    SyncDeviceWhenFull, SyncDevicesList, Topic,
 };
 use ritornel_client::local;
 use serde::Serialize;
@@ -60,6 +60,8 @@ pub(crate) enum DevicesCommand {
     /// Choose how to resolve sync conflicts.
     Resolve(ResolveArgs),
     /// Sync a device and follow its progress.
+    ///
+    /// The server continues the sync if this program stops.
     Sync(SyncArgs),
     /// Eject a device for safe removal.
     Eject(DeviceArgs),
@@ -67,62 +69,70 @@ pub(crate) enum DevicesCommand {
     Forget(DeviceArgs),
 }
 
-/// What a command about one device takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct DeviceArgs {
     /// The device, by its name or its ID.
+    #[arg(value_name = "device")]
     pub(crate) device: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What a command that pages takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct PageArgs {
+    /// Device name or ID.
+    #[arg(value_name = "device")]
     pub(crate) device: String,
-    #[arg(long)]
+    /// Number of rows to skip.
+    #[arg(long, value_name = "n")]
     pub(crate) offset: Option<u64>,
-    #[arg(long)]
+    /// Maximum number of rows to show.
+    #[arg(long, value_name = "n")]
     pub(crate) limit: Option<u64>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `devices actions` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ActionsArgs {
+    /// Device name or ID.
+    #[arg(value_name = "device")]
     pub(crate) device: String,
     /// The last run's rows, in place of the next plan's.
     #[arg(long)]
     pub(crate) run: bool,
     /// album, artist, track or rule.
-    #[arg(long)]
+    #[arg(long, value_name = "group")]
     pub(crate) group_by: Option<String>,
     /// The group whose rows are shown.
-    #[arg(long)]
+    #[arg(long, value_name = "parent")]
     pub(crate) parent: Option<String>,
     /// add, replace, retag, remove, conflict or blocked.
-    #[arg(long)]
+    #[arg(long, value_name = "kind")]
     pub(crate) kind: Option<String>,
     /// waiting, done, failed and so on.
-    #[arg(long)]
+    #[arg(long, value_name = "state")]
     pub(crate) state: Option<String>,
-    #[arg(long)]
+    /// Number of rows to skip.
+    #[arg(long, value_name = "n")]
     pub(crate) offset: Option<u64>,
-    #[arg(long)]
+    /// Maximum number of rows to show.
+    #[arg(long, value_name = "n")]
     pub(crate) limit: Option<u64>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `devices add-folder` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct AddFolderArgs {
+    /// Folder on the server to use as a device.
+    #[arg(value_name = "folder")]
     pub(crate) folder: PathBuf,
-    #[arg(long)]
+    /// Display name for the device.
+    #[arg(long, value_name = "name")]
     pub(crate) name: Option<String>,
-    /// car-stereo, phone, other-player or plain-copy.
-    #[arg(long)]
+    /// Device purpose: car-stereo, phone, other-player or plain-copy.
+    #[arg(long, value_name = "purpose")]
     pub(crate) purpose: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
@@ -135,79 +145,91 @@ pub(crate) enum Switch {
     Off,
 }
 
-/// What `devices set` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SetArgs {
+    /// Device name or ID.
+    #[arg(value_name = "device")]
     pub(crate) device: String,
-    #[arg(long)]
+    /// Display name for the device.
+    #[arg(long, value_name = "name")]
     pub(crate) name: Option<String>,
     /// A key, or `default`.
-    #[arg(long)]
+    #[arg(long, value_name = "icon")]
     pub(crate) icon: Option<String>,
-    #[arg(long, value_enum)]
+    /// Ignore this device when it connects.
+    #[arg(long, value_enum, value_name = "on-or-off")]
     pub(crate) ignored: Option<Switch>,
     /// A JSON file of the whole list of rules, or `-` for standard input.
-    #[arg(long)]
+    #[arg(long, value_name = "file")]
     pub(crate) rules: Option<PathBuf>,
     /// A format's name, as `devices formats` prints it.
-    #[arg(long)]
+    #[arg(long, value_name = "format")]
     pub(crate) format: Option<String>,
-    #[arg(long)]
+    /// Device purpose: car-stereo, phone, other-player or plain-copy.
+    #[arg(long, value_name = "purpose")]
     pub(crate) purpose: Option<String>,
     /// Pixels, or `none`.
-    #[arg(long)]
+    #[arg(long, value_name = "pixels")]
     pub(crate) cover: Option<String>,
-    #[arg(long, value_enum)]
+    /// Write ID3v1 tags when copying MP3 files.
+    #[arg(long, value_enum, value_name = "on-or-off")]
     pub(crate) id3v1: Option<Switch>,
     /// Bytes, or `default`.
-    #[arg(long)]
+    #[arg(long, value_name = "bytes")]
     pub(crate) reserve: Option<String>,
     /// Bytes, or `none`.
-    #[arg(long)]
+    #[arg(long, value_name = "bytes")]
     pub(crate) limit: Option<String>,
     /// ask or fill.
-    #[arg(long)]
+    #[arg(long, value_name = "action")]
     pub(crate) when_full: Option<String>,
     /// nothing, ask or sync.
-    #[arg(long)]
+    #[arg(long, value_name = "action")]
     pub(crate) on_connect: Option<String>,
     /// nothing or sync.
-    #[arg(long)]
+    #[arg(long, value_name = "action")]
     pub(crate) on_library_change: Option<String>,
-    #[arg(long, value_enum)]
+    /// Read listening history from the device.
+    #[arg(long, value_enum, value_name = "on-or-off")]
     pub(crate) read_plays: Option<Switch>,
-    #[arg(long, value_enum)]
+    /// Send eligible device plays to Last.fm.
+    #[arg(long, value_enum, value_name = "on-or-off")]
     pub(crate) scrobble_plays: Option<Switch>,
     /// local or utc.
-    #[arg(long)]
+    #[arg(long, value_name = "clock")]
     pub(crate) log_clock: Option<String>,
     /// Days, or `never`.
-    #[arg(long)]
+    #[arg(long, value_name = "remind")]
     pub(crate) remind: Option<String>,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `devices resolve` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ResolveArgs {
+    /// Device name or ID.
+    #[arg(value_name = "device")]
     pub(crate) device: String,
     /// keep-library, keep-device or skip.
+    #[arg(value_name = "choice")]
     pub(crate) choice: String,
     /// The conflicts, by their IDs. With none, every one needs `--all`.
+    #[arg(value_name = "conflict")]
     pub(crate) conflicts: Vec<Id>,
+    /// Apply the choice to every conflict.
     #[arg(long)]
     pub(crate) all: bool,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
 
-/// What `devices sync` takes.
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct SyncArgs {
+    /// Device name or ID.
+    #[arg(value_name = "device")]
     pub(crate) device: String,
     /// The plan that was read, where another is not to be carried out.
-    #[arg(long)]
+    #[arg(long, value_name = "revision")]
     pub(crate) plan: Option<u64>,
     /// Start a new sync epoch, including the first sync.
     #[arg(long)]
@@ -761,16 +783,13 @@ fn resolve(args: &ResolveArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
 }
 
 /// One line of a run, as a person reads it.
-fn progress(detail: &SyncDeviceDetail) -> String {
-    let Some(run) = &detail.run else {
-        return String::new();
-    };
+fn progress(run: &SyncDeviceRun) -> String {
     let active = run
         .steps
         .iter()
         .find(|step| step.state == SyncDeviceStepState::Running)
         .map(|step| step.step);
-    let step = active.map_or_else(|| said(&detail.device.activity), |step| said(&step));
+    let step = active.map_or_else(|| said(&run.state), |step| said(&step));
     if run.actions_total == 0
         && matches!(
             active,
@@ -794,6 +813,25 @@ fn progress(detail: &SyncDeviceDetail) -> String {
         size(run.bytes_done),
         size(run.bytes_total),
     )
+}
+
+/// Draw only new progress from the device and run this command started.
+fn sync_progress(
+    device: Id,
+    run_id: Id,
+    out: &mut dyn Write,
+) -> impl FnMut(Id, u64, Option<&SyncDeviceRun>) {
+    let mut last_revision = None;
+    let mut draw = crate::jobs::progress(out, false, progress);
+    move |id, revision, run| {
+        if id != device || last_revision.is_some_and(|seen| seen >= revision) {
+            return;
+        }
+        last_revision = Some(revision);
+        if let Some(run) = run.filter(|run| run.run_id == run_id) {
+            draw(run);
+        }
+    }
 }
 
 fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
@@ -828,26 +866,26 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
             if args.no_wait {
                 return Ok((started, None));
             }
-            let mut last = String::new();
-            let job = crate::jobs::wait(client, started.job.job_id, async |client, _| {
-                if quiet {
-                    return Ok(());
-                }
-                let detail = client
+            let mut show = sync_progress(device_id, started.run_id, out);
+            if !quiet {
+                client.subscribe(&[Topic::Devices]).await?;
+                let snapshot = client
                     .call::<DevicesGet>(&SyncDeviceParams { device_id })
                     .await?;
-                let of_run = detail
-                    .run
-                    .as_ref()
-                    .is_some_and(|run| run.run_id == started.run_id);
-                let line = progress(&detail);
-                if of_run && line != last {
-                    // Nothing useful can be done if the terminal is gone.
-                    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-                    last = line;
-                }
-                Ok(())
-            })
+                show(
+                    device_id,
+                    snapshot.device.device_revision,
+                    snapshot.run.as_ref(),
+                );
+            }
+            let job = crate::jobs::wait(
+                client,
+                started.job.job_id,
+                |_| {},
+                |event| {
+                    show(event.device_id, event.device_revision, event.run.as_ref());
+                },
+            )
             .await?;
             let detail = client
                 .call::<DevicesGet>(&SyncDeviceParams { device_id })
@@ -1301,6 +1339,46 @@ fn render_unmanaged(files: &SyncDeviceUnmanaged) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sync_redraws_the_current_runs_step_from_device_events() {
+        use crate::jobs::tests::{Frame, completion, job, scripted_wait};
+        use serde_json::json;
+
+        let device = Id::from_bytes([1; 16]);
+        let run = Id::from_bytes([2; 16]);
+        let other = Id::from_bytes([3; 16]);
+        let step = |device, run, revision, step| {
+            Frame::Event(json!({
+                "topic": "devices", "deviceId": device, "deviceRevision": revision, "changed": ["state"],
+                "run": {"runId": run, "jobId": job().job_id, "state": "running", "steps": [{"step": step, "state":"running"}],
+                        "actionsDone":0, "actionsTotal":0, "actionsFailed":0, "bytesDone":0, "bytesTotal":0, "working":[]}
+            }))
+        };
+        let mut out = Vec::new();
+        let frames = vec![
+            Frame::Snapshot(JobState::Running),
+            step(device, run, 4, "read"),
+            step(other, run, 5, "plan"),
+            step(device, other, 5, "plan"),
+            step(device, run, 6, "begin_again"),
+            step(device, run, 4, "read"),
+            step(device, run, 7, "plan"),
+            completion(),
+        ];
+        let (result, _) = {
+            let mut draw = sync_progress(device, run, &mut out);
+            scripted_wait(frames, |event| {
+                draw(event.device_id, event.device_revision, event.run.as_ref())
+            })
+            .await
+        };
+        assert_eq!(result.unwrap().state, JobState::Succeeded);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "read...\nbegin again...\nplan...\n"
+        );
+    }
 
     #[test]
     fn a_format_is_named_as_it_is_printed() {
