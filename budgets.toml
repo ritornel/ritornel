@@ -2,22 +2,36 @@
 #
 # Every crate in the root Cargo workspace and apps/desktop must appear under
 # [crates]; an unlisted crate fails CI. Caps start at the exact v0.1 baseline on
-# the v0.2 branch so surface area and code size can only shrink from here, then
-# tighten to the final v0.2 ceilings (60/14/16 tables, 0 views, 117 RPCs, 0
-# non-test lint exemptions, strictly < 211,455 shipped LOC, and per-crate
+# the v0.2 branch so surface area can only shrink from here, then tighten to the
+# final v0.2 ceilings (60/14/16 tables, 0 views, 117 RPCs, 0 non-test lint
+# exemptions, shipped code lines strictly below v0.1's 167,068, and per-crate
 # max_loc locks) as each subsystem rewrite lands. Test code is unbudgeted so
 # caps never reward deleting tests.
+#
+# "Code lines" are lines holding code or part of a literal, outside test files,
+# `#[cfg(test)]` modules (inline or in their own files) and `#[cfg(test)]`
+# items; blank and comment lines never count. The v0.1 figures below are
+# scripts/check-budgets.py's measurements of v0.1 (10eebaf9).
 
 [workspace]
-# Outer non-test Rust LOC ceiling across shipped crates (v0.1 baseline: 211,455).
-max_shipped_loc = 211455
+# Shipped code lines across shipped crates. v0.1 measures 167,068.
+# The v0.2 -> main cutover must land strictly below v0.1:
+# 167,068 - 1 = 167,067 (enforced by `check-budgets.py --cutover`).
+cutover_max_shipped_loc = 167067
+# While v0.2 is built, new code may land before the old code it replaces is
+# deleted, so the ceiling is v0.1 plus 2.5%:
+# 167,068 + round(167,068 * 0.025) = 167,068 + 4,177 = 171,245.
+max_shipped_loc = 171245
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
-max_lint_exemptions = 58
-# Unique normal dependency packages across all targets.
-max_workspace_deps = 375
-max_headless_hub_deps = 286
-max_desktop_deps = 560
+# v0.1 measures 57, and so does v0.2 at a2333053.
+max_lint_exemptions = 57
+# Unique third-party normal dependency packages across all targets: every
+# package but the members of the root and apps/desktop workspaces (a path
+# crate outside both counts). Set to the exact counts at a2333053.
+max_workspace_deps = 361
+max_headless_hub_deps = 276
+max_desktop_deps = 556
 
 [schema]
 # Final v0.2 targets: 60 library base tables (+ 1 FTS5), 0 views, 14 server
@@ -41,61 +55,61 @@ max_player_server_mib = 27
 max_ritornelctl_mib = 8
 
 [crates."apps/desktop"]
-baseline_loc = 49401
+baseline_loc = 41243
 shipped = true
 
 [crates."apps/ritornelctl"]
-baseline_loc = 9331
+baseline_loc = 8152
 shipped = true
 
 [crates."apps/server"]
-baseline_loc = 46776
+baseline_loc = 37911
 shipped = true
 
 [crates."crates/ritornel-build"]
-baseline_loc = 145
+baseline_loc = 127
 shipped = true
 
 [crates."crates/ritornel-client"]
-baseline_loc = 2463
+baseline_loc = 1701
 shipped = true
 
 [crates."crates/ritornel-contract"]
-baseline_loc = 14207
+baseline_loc = 7641
 shipped = true
 
 [crates."crates/ritornel-device"]
-baseline_loc = 2662
+baseline_loc = 1811
 shipped = true
 
 [crates."crates/ritornel-device-rockbox"]
-baseline_loc = 308
+baseline_loc = 235
 shipped = true
 
 [crates."crates/ritornel-device-zune"]
-baseline_loc = 4043
+baseline_loc = 3437
 shipped = true
 
 [crates."crates/ritornel-domain"]
-baseline_loc = 12556
+baseline_loc = 9709
 shipped = true
 
 [crates."crates/ritornel-engine"]
-baseline_loc = 66103
+baseline_loc = 52670
 shipped = true
 
 [crates."crates/ritornel-lastfm"]
-baseline_loc = 1235
+baseline_loc = 891
 shipped = true
 
 [crates."crates/ritornel-musicbrainz"]
-baseline_loc = 269
+baseline_loc = 207
 shipped = true
 
 [crates."crates/ritornel-source"]
-baseline_loc = 268
+baseline_loc = 126
 shipped = true
 
 [crates."crates/ritornel-windows"]
-baseline_loc = 1688
+baseline_loc = 1207
 shipped = true

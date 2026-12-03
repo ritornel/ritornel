@@ -3,11 +3,17 @@
 # Every crate in the root Cargo workspace (via `cargo metadata`) and
 # apps/desktop must appear under [crates] in budgets.toml; an unlisted crate
 # fails CI. Per-crate `max_loc` is enforced when set; otherwise per-crate
-# non-test LOC is printed against `baseline_loc`. Test code is excluded from
-# LOC and exemption counts so size budgets never reward deleting tests.
+# shipped code lines are printed against `baseline_loc`. Test code (files,
+# `#[cfg(test)]` modules and items) is excluded from code-line and exemption
+# counts so size budgets never reward deleting tests, and blank and comment
+# lines are never counted. Shipped code lines are held to `max_shipped_loc`,
+# or with `--cutover` to `cutover_max_shipped_loc`. Dependency caps count
+# third-party packages only: a package is first-party only when its path is a
+# member of the root or apps/desktop workspace.
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -19,25 +25,62 @@ import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TS_TYPE_RE = re.compile(r"^export\s+(?:type|interface)\s+(\w+)", re.MULTILINE)
+# A trailing `(*)` or `(proc-macro)` marker, which cargo may colour.
+TREE_MARKER_RE = re.compile(r"\s*(?:\x1b\[[0-9;]*m)*\((?:\*|proc-macro)\)(?:\x1b\[[0-9;]*m)*\s*$")
+TREE_PACKAGE_RE = re.compile(r"^([A-Za-z0-9_-]+) v(\S+)(?: \((.*)\))?$")
 
 
-def measure_crate(crate_dir: pathlib.Path) -> tuple[int, int]:
-    """Return (non_test_loc, non_test_lint_exemptions) for one crate directory."""
+def measure_crate(crate_dir: pathlib.Path, target_roots: set[str] | None = None) -> tuple[int, int]:
+    """Return (shipped code lines, non-test lint exemptions) for one crate directory."""
     loc = 0
     exemptions = gl.count_cargo_toml_allows(crate_dir / "Cargo.toml")
-    for p in sorted(crate_dir.rglob("*.rs")):
-        rel = p.relative_to(crate_dir)
-        if gl.is_excluded_test_file(rel):
-            continue
-        file_loc, code_text, _ = gl.scan_non_test_rust(p.read_text(encoding="utf-8").splitlines())
-        loc += file_loc
-        exemptions += gl.count_lint_exemptions(code_text)
+    for scan in gl.shipped_rust_files(crate_dir, target_roots).values():
+        loc += scan.loc
+        exemptions += gl.count_lint_exemptions(scan.code_text)
     return loc, exemptions
 
 
-def count_tree_packages(root: pathlib.Path, args: list[str]) -> int:
+def parse_tree_line(line: str) -> tuple[str, str, str] | None:
+    """Parse one `cargo tree --prefix none --format {p}` line into `(name, version, source)`.
+
+    `source` is what follows the version in parentheses (a path, a git URL, or
+    empty for crates.io). Trailing `(*)` and `(proc-macro)` markers are
+    removed with any colour around them; nothing else is unescaped, so a path
+    holding an escape sequence stays a different path. Returns None for a
+    blank line and raises ValueError for anything else unexpected.
+    """
+    text = line.strip()
+    if not text:
+        return None
+    while (m := TREE_MARKER_RE.search(text)) is not None:
+        text = text[: m.start()]
+    m = TREE_PACKAGE_RE.match(text)
+    if not m:
+        raise ValueError(f"unexpected cargo tree line: {line!r}")
+    return m.group(1), m.group(2), m.group(3) or ""
+
+
+def count_external_packages(tree_output: str, first_party: set[tuple[str, str, str]]) -> int:
+    """Count unique packages in `cargo tree` output that are not first-party.
+
+    `first_party` holds `(name, version, real directory)` of each workspace
+    member; a package is first-party only when all three match exactly.
+    """
+    pkgs: set[tuple[str, str, str]] = set()
+    for line in tree_output.splitlines():
+        pkg = parse_tree_line(line)
+        if pkg is None:
+            continue
+        name, version, source = pkg
+        if source and os.path.isabs(source) and (name, version, os.path.realpath(source)) in first_party:
+            continue
+        pkgs.add(pkg)
+    return len(pkgs)
+
+
+def count_tree_packages(root: pathlib.Path, args: list[str], first_party: set[tuple[str, str, str]]) -> int:
     done = subprocess.run(
-        ["cargo", "tree", *args, "--prefix", "none", "--format", "{p}"],
+        ["cargo", "tree", *args, "--color", "never", "--prefix", "none", "--format", "{p}"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -46,17 +89,21 @@ def count_tree_packages(root: pathlib.Path, args: list[str]) -> int:
     if done.returncode != 0:
         print(f"error: cargo tree failed ({' '.join(args)}):\n{done.stderr}", file=sys.stderr)
         sys.exit(done.returncode)
-    pkgs: set[tuple[str, str]] = set()
-    for line in done.stdout.splitlines():
-        parts = line.split()
-        if parts:
-            pkgs.add((parts[0], parts[1] if len(parts) > 1 else ""))
-    return len(pkgs)
+    try:
+        return count_external_packages(done.stdout, first_party)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def loc_line(shipped_loc: int, cap: int) -> str:
+    return f"{shipped_loc:,}/{cap:,} ({shipped_loc - cap:+,})"
 
 
 def format_markdown(
     shipped_loc: int,
     max_shipped_loc: int,
+    cutover_max_shipped_loc: int,
     total_exemptions: int,
     max_exemptions: int,
     lib_counts: tuple[int, int, int],
@@ -74,7 +121,8 @@ def format_markdown(
         "### Budgets\n",
         "| Metric | Actual | Cap |",
         "|---|---:|---:|",
-        f"| Shipped non-test LOC | {shipped_loc:,} | {max_shipped_loc:,} |",
+        f"| Shipped code lines (buildout cap) | {shipped_loc:,} | {max_shipped_loc:,} ({shipped_loc - max_shipped_loc:+,}) |",
+        f"| Shipped code lines (cutover target) | {shipped_loc:,} | {cutover_max_shipped_loc:,} ({shipped_loc - cutover_max_shipped_loc:+,}) |",
         f"| Non-test lint exemptions | {total_exemptions} | {max_exemptions} |",
         f"| `library.sql` tables / vtables / views | {lib_t} / {lib_v} / {lib_views} | "
         f"{schema_budget['max_library_tables']} / {schema_budget['max_library_virtual_tables']} / {schema_budget['max_library_views']} |",
@@ -94,7 +142,7 @@ def format_markdown(
 
     lines.extend([
         "",
-        "<details><summary>Per-crate non-test LOC vs. v0.1 baseline</summary>",
+        "<details><summary>Per-crate shipped code lines vs. v0.1 baseline</summary>",
         "",
         "| Crate | Actual | Baseline | Delta | Cap |",
         "|---|---:|---:|---:|---:|",
@@ -114,6 +162,11 @@ def main() -> None:
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
     parser.add_argument("--skip-cargo", action="store_true", help="Skip cargo metadata/tree calls (scratch tests)")
     parser.add_argument("--summary-out", type=pathlib.Path, default=None, help="Append Markdown budget table to path")
+    parser.add_argument(
+        "--cutover",
+        action="store_true",
+        help="Hold shipped code lines to cutover_max_shipped_loc instead of max_shipped_loc",
+    )
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -130,6 +183,10 @@ def main() -> None:
 
     errors: list[str] = []
 
+    members: list[gl.Member] = []
+    if not args.skip_cargo:
+        members = gl.workspace_members(root) + gl.workspace_members(root, "apps/desktop/Cargo.toml")
+    target_roots = {m.dir: m.target_roots for m in members}
     actual_crates = gl.discover_crates(root, use_cargo=not args.skip_cargo)
     budget_crates = sorted(crate_budgets.keys())
     for c in actual_crates:
@@ -144,7 +201,7 @@ def main() -> None:
     total_exemptions = gl.count_cargo_toml_allows(root / "Cargo.toml")
 
     for c in actual_crates:
-        loc, exemptions = measure_crate(root / c)
+        loc, exemptions = measure_crate(root / c, target_roots.get(os.path.realpath(root / c)))
         total_exemptions += exemptions
         entry = crate_budgets.get(c, {})
         baseline = int(entry.get("baseline_loc", 0))
@@ -153,12 +210,18 @@ def main() -> None:
         if shipped:
             shipped_loc += loc
         if max_loc is not None and loc > max_loc:
-            errors.append(f"{c}: non-test LOC {loc} exceeds locked max_loc {max_loc}")
+            errors.append(f"{c}: shipped code lines {loc} exceed locked max_loc {max_loc}")
         rows.append((c, loc, baseline, max_loc, shipped))
 
     max_shipped_loc = int(ws_budget["max_shipped_loc"])
-    if shipped_loc > max_shipped_loc:
-        errors.append(f"shipped non-test LOC {shipped_loc} exceeds max_shipped_loc {max_shipped_loc}")
+    cutover_max_shipped_loc = int(ws_budget["cutover_max_shipped_loc"])
+    loc_key, loc_cap = (
+        ("cutover_max_shipped_loc", cutover_max_shipped_loc)
+        if args.cutover
+        else ("max_shipped_loc", max_shipped_loc)
+    )
+    if shipped_loc > loc_cap:
+        errors.append(f"shipped code lines {shipped_loc} exceed {loc_key} {loc_cap}")
 
     max_exemptions = int(ws_budget["max_lint_exemptions"])
     if total_exemptions > max_exemptions:
@@ -227,7 +290,12 @@ def main() -> None:
 
     dep_counts: dict[str, tuple[int, int]] = {}
     if not args.skip_cargo:
-        ws_deps = count_tree_packages(root, ["--locked", "--workspace", "--edges", "normal", "--target", "all", "--all-features"])
+        first_party = {(m.name, m.version, m.dir) for m in members}
+        ws_deps = count_tree_packages(
+            root,
+            ["--locked", "--workspace", "--edges", "normal", "--target", "all", "--all-features"],
+            first_party,
+        )
         hub_deps = count_tree_packages(
             root,
             [
@@ -235,10 +303,12 @@ def main() -> None:
                 "--features", "musicbrainz,portable-sync,extra-image-formats",
                 "--edges", "normal", "--target", "all",
             ],
+            first_party,
         )
         desktop_deps = count_tree_packages(
             root,
             ["--locked", "--manifest-path", "apps/desktop/Cargo.toml", "--edges", "normal", "--target", "all"],
+            first_party,
         )
         dep_counts = {
             "workspace": (ws_deps, int(ws_budget["max_workspace_deps"])),
@@ -247,7 +317,7 @@ def main() -> None:
         }
         for name, (val, limit) in dep_counts.items():
             if val > limit:
-                errors.append(f"{name} normal dependencies ({val}) exceed budget ({limit})")
+                errors.append(f"{name} external normal dependencies ({val}) exceed budget ({limit})")
 
     print(f"{'Crate':34s} {'Actual':>8s} {'Baseline':>8s} {'Delta':>8s} {'Cap':>10s}")
     for c, loc, baseline, max_loc, _ in rows:
@@ -255,18 +325,23 @@ def main() -> None:
         cap_str = str(max_loc) if max_loc is not None else "tracking"
         print(f"{c:34s} {loc:8d} {baseline:8d} {delta:+8d} {cap_str:>10s}")
     print(
-        f"Budgets: shipped_loc={shipped_loc}/{max_shipped_loc}, "
+        f"Shipped code lines: {loc_line(shipped_loc, max_shipped_loc)} against max_shipped_loc, "
+        f"{loc_line(shipped_loc, cutover_max_shipped_loc)} against cutover_max_shipped_loc"
+        + (" (enforced: --cutover)" if args.cutover else "")
+    )
+    print(
+        f"Budgets: shipped_loc={shipped_loc}/{loc_cap}, "
         f"exemptions={total_exemptions}/{max_exemptions}, "
         f"tables={lib_counts[0]}+{srv_tables}, rpcs={rpcs}/{contract_budget['max_rpcs']}, "
         f"wire_types={wire_types}/{contract_budget['max_wire_types']}"
     )
     if dep_counts:
         summary = ", ".join(f"{k}={v}/{lim}" for k, (v, lim) in dep_counts.items())
-        print(f"Dependencies: {summary}")
+        print(f"External dependencies: {summary}")
 
     if args.summary_out is not None:
         md = format_markdown(
-            shipped_loc, max_shipped_loc, total_exemptions, max_exemptions,
+            shipped_loc, max_shipped_loc, cutover_max_shipped_loc, total_exemptions, max_exemptions,
             lib_counts, srv_tables, rep_counts, schema_budget,
             rpcs, wire_types, contract_budget, dep_counts, rows,
         )
