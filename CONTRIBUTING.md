@@ -20,11 +20,11 @@ A change to the database schema is a new numbered migration plus `mise run schem
 
 Keep partial work on its branch until it works end to end rather than merging something half-built onto `main`. A feature that changes the contract or adds migrations should use one `CONTRACT_VERSION` bump and collapse migrations not yet on `main` into as few files as it needs.
 
-Every pull request runs the full CI check across Linux, macOS, and Windows (skipping platform builds only when every change since `main` is documentation, an agent skill or a licence file).
+Every pull request runs the full CI check across Linux, macOS, and Windows (skipping platform builds only when every change since its trunk branch is documentation, an agent skill or a licence file).
 
 ## Using AI
 
-Ritornel was written with coding agents, and contributions made the same way are welcome. End the pull request with the model and harness that did the work, and do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges (reserve `Co-Authored-By:` for human co-authors). What matters is that you can say what the change does for someone using the app, that you ran it, and how you checked it.
+Ritornel was written with coding agents, and contributions made the same way are welcome. End the pull request with the model and harness that did the work. Do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges; reserve `Co-Authored-By:` for human co-authors. What matters is that you can say what the change does for someone using the app, that you ran it, and how you checked it.
 
 ## Two rules
 

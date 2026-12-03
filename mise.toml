@@ -5,7 +5,7 @@
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
-# Runs the checks in scripts/ (`deps`, `sleeps`, `build-version`, `contract-version`, `docs`),
+# Runs the checks in scripts/ (`deps`, `sleeps`, `build-version`, `contract-version`, `commit-trailers`, `docs`),
 # the same code on macOS, Linux and Windows.
 python = "3.15.1"
 # For making the audio fixtures again, and the tones `scripts/desktop.sh
@@ -37,6 +37,7 @@ run = [
     { task = "sleeps" },
     { task = "build-version" },
     { task = "contract-version" },
+    { task = "commit-trailers" },
     { task = "docs" },
     { task = "licenses" },
     { task = "lint" },
@@ -61,8 +62,12 @@ description = "Check package versions and release tags"
 run = "python scripts/check-build-version.py"
 
 [tasks.contract-version]
-description = "Check that a change to the contract raises its version once, against main's"
+description = "Check that a change to the contract raises its version once, against the trunk branch's"
 run = ["python scripts/check-contract-tests.py", "python scripts/check-contract.py"]
+
+[tasks.commit-trailers]
+description = "Check that commits since the trunk branch do not carry AI/agent Co-Authored-By trailers"
+run = ["python scripts/check-commit-trailers-tests.py", "python scripts/check-commit-trailers.py"]
 
 [tasks.docs]
 description = "Check docs/internals citations, doc rules and rustdoc intra-doc links"

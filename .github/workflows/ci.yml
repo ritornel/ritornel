@@ -37,8 +37,9 @@ jobs:
     outputs:
       docs_only: ${{ steps.docs_only.outputs.docs_only }}
     steps:
-      # Full history, so both the cumulative docs-only check and the contract
-      # check find where a pull request (stacked or standalone) leaves main.
+      # Full history and all branch refs, so the cumulative docs-only, contract,
+      # and commit-trailer checks find where a PR (stacked or standalone) leaves
+      # its trunk branch (`main` or `v0.2`).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -51,19 +52,11 @@ jobs:
       # its trunk branch (`main` or `v0.2`) are strictly documentation,
       # Markdown under .agents/ (the agent skills) or licence files. Pushes and
       # merge groups always run every job. Uses NUL-delimited raw paths and
-      # fails closed on empty diffs or git errors.
+      # fails closed on empty diffs, ambiguous bases, or git errors.
       - id: docs_only
         env:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
-          set -euo pipefail
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            refs=$(git ls-remote --heads origin main v0.2 | awk '{print $2}')
-            for ref in $refs; do
-              branch="${ref#refs/heads/}"
-              git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
-            done
-          fi
           python3 - <<'PY'
           import os, re, subprocess
 
@@ -87,27 +80,35 @@ jobs:
                   ).strip()
               else:
                   candidates = [
-                      mb
-                      for mb in (
-                          git_ok("merge-base", f"origin/{b}", "HEAD")
-                          for b in ("main", "v0.2")
-                      )
-                      if mb
+                      (b, mb)
+                      for b in ("main", "v0.2")
+                      if (mb := git_ok("merge-base", f"origin/{b}", "HEAD"))
                   ]
                   if len(candidates) == 1:
-                      base = candidates[0]
+                      base = candidates[0][1]
                   elif len(candidates) == 2:
-                      mb_main, mb_v02 = candidates
-                      if (
-                          mb_main != mb_v02
-                          and subprocess.run(
+                      (_, mb_main), (_, mb_v02) = candidates
+                      if mb_main == mb_v02:
+                          base = mb_main
+                      elif (
+                          subprocess.run(
                               ["git", "merge-base", "--is-ancestor", mb_main, mb_v02]
                           ).returncode
                           == 0
                       ):
                           base = mb_v02
-                      else:
+                      elif (
+                          subprocess.run(
+                              ["git", "merge-base", "--is-ancestor", mb_v02, mb_main]
+                          ).returncode
+                          == 0
+                      ):
                           base = mb_main
+                      else:
+                          raise RuntimeError(
+                              f"ambiguous trunk base for base_ref={base_ref}: "
+                              f"origin/main ({mb_main[:12]}) and origin/v0.2 ({mb_v02[:12]}) are incomparable"
+                          )
                   else:
                       raise RuntimeError(
                           f"cannot find trunk merge-base for base_ref={base_ref}"
@@ -123,6 +124,8 @@ jobs:
               )
           elif event == "merge_group":
               base = os.environ.get("MERGE_GROUP_BASE_SHA", "").strip()
+              if not base:
+                  raise RuntimeError("missing github.event.merge_group.base_sha")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"docs_only={'true' if docs_only else 'false'}\n")
@@ -145,48 +148,10 @@ jobs:
         env:
           RITORNEL_CONTRACT_BASE: ${{ steps.docs_only.outputs.base_sha }}
         run: mise run contract-version
-      - name: Check commit trailers
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ steps.docs_only.outputs.base_sha }}
-        run: |
-          python3 - <<'PY'
-          import os, re, subprocess, sys
-
-          base = os.environ.get("BASE_SHA", "").strip()
-          if not base:
-              print("ERROR: missing BASE_SHA for commit-trailer check", file=sys.stderr)
-              sys.exit(1)
-
-          ai_trailer_re = re.compile(
-              r"^co-authored-by:\s*.*(?:"
-              r"noreply@(?:anthropic|google|openai|x|deepseek|moonshot|zhipu|mistral)\.[a-z]+"
-              r"|noreply@github\.com.*\bcopilot\b"
-              r"|\b(?:claude|gemini|gpt-[0-9]|codex|grok|copilot|cursor|antigravity|opencode|glm-[0-9]|deepseek|kimi|sonnet|opus|haiku|fable)\b"
-              r")",
-              re.IGNORECASE,
-          )
-
-          raw = subprocess.check_output(
-              ["git", "log", "--format=%H%x1f%B%x1e", f"{base}..HEAD"], text=True
-          )
-          bad = []
-          for entry in raw.split("\x1e"):
-              entry = entry.strip("\n")
-              if not entry:
-                  continue
-              sha, body = entry.split("\x1f", 1)
-              for line in body.splitlines():
-                  if ai_trailer_re.match(line.strip()):
-                      bad.append((sha[:12], line.strip()))
-
-          if bad:
-              print("ERROR: AI/agent Co-Authored-By trailers are forbidden on commits (see CONTRIBUTING.md):", file=sys.stderr)
-              for sha, line in bad:
-                  print(f"  {sha}: {line}", file=sys.stderr)
-              sys.exit(1)
-          print(f"Commit trailers ok ({base[:12]}..HEAD).")
-          PY
+          RITORNEL_TRAILERS_BASE: ${{ steps.docs_only.outputs.base_sha }}
+        run: mise run commit-trailers
       - run: python scripts/check-docs.py
       - run: mise run licenses
 
