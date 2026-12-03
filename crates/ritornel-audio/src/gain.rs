@@ -147,11 +147,17 @@ pub fn of_tags(tags: &[Tag], opus: bool) -> GainTags {
         let Some((_, found)) = blocks.get_mut(at) else {
             continue;
         };
-        let slot = match name(tag).as_str() {
-            "replaygain_track_gain" => &mut found.track.gain_db,
-            "replaygain_track_peak" => &mut found.track.peak,
-            "replaygain_album_gain" => &mut found.album.gain_db,
-            "replaygain_album_peak" => &mut found.album.peak,
+        let slot = match (block, name(tag).as_str()) {
+            (_, "replaygain_track_gain")
+            | ("mkv", "track@replaygain_gain" | "song@replaygain_gain") => &mut found.track.gain_db,
+            (_, "replaygain_track_peak")
+            | ("mkv", "track@replaygain_peak" | "song@replaygain_peak") => &mut found.track.peak,
+            (_, "replaygain_album_gain") | ("mkv", "album@replaygain_gain") => {
+                &mut found.album.gain_db
+            }
+            (_, "replaygain_album_peak") | ("mkv", "album@replaygain_peak") => {
+                &mut found.album.peak
+            }
             _ => continue,
         };
         *slot = slot.or_else(|| tag.values.first().and_then(|value| gain_number(value)));

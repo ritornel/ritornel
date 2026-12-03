@@ -394,8 +394,6 @@ fn read_tags(format: &mut dyn FormatReader, mut pictures: Option<&mut Vec<Pictur
                 // derived from it. Separate source tags have separate allocations.
                 let frames = container.tags.chunk_by(|a, b| {
                     a.raw.key == b.raw.key
-                        && a.raw.sub_fields.is_none()
-                        && b.raw.sub_fields.is_none()
                         && match (&a.raw.value, &b.raw.value) {
                             (RawValue::String(x), RawValue::String(y)) => Arc::ptr_eq(x, y),
                             (RawValue::StringList(x), RawValue::StringList(y)) => Arc::ptr_eq(x, y),

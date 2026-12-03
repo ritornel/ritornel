@@ -61,10 +61,14 @@ fn id3_frames(version: u8, frames: &[(&str, &[u8])]) -> Vec<Tag> {
         }
         body.extend_from_slice(value);
     }
+    id3_tags(version, &body)
+}
+
+fn id3_tags(version: u8, body: &[u8]) -> Vec<Tag> {
     let mut bytes = b"ID3".to_vec();
     bytes.extend([version, 0, 0]);
     bytes.extend(syncsafe(body.len()));
-    bytes.extend(body);
+    bytes.extend_from_slice(body);
     bytes.extend(include_bytes!("../../../fixtures/audio/a.flac"));
     let mut format = probe(Box::new(Cursor::new(bytes)), &Hint::new()).unwrap();
     metadata(format.as_mut())
@@ -123,6 +127,15 @@ fn distinct_identical_frames_survive_even_when_each_frame_splits() {
             written("id3v2", "TRCK", "2/9")
         ]
     );
+}
+
+#[test]
+fn a_grouped_track_number_keeps_one_value_and_its_group_id() {
+    // ID3v2.4 grouping flag (0x40), group ID (0x81), then the UTF-8 text.
+    let tags = id3_tags(4, b"TRCK\0\0\0\x05\0\x40\x81\x032/9");
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].values, ["2/9"]);
+    assert_eq!(tags[0].sub.as_deref(), Some("129"));
 }
 
 #[test]
@@ -281,6 +294,47 @@ fn written(block: &str, key: &str, value: &str) -> Tag {
 }
 
 #[test]
+fn matroska_song_and_album_gains_survive_playback_and_scan() {
+    // Eight silent PCM samples, with a SONG target on the audio track and
+    // an ALBUM target on the segment.
+    let bytes = include_bytes!("../tests/fixtures/replaygain.mka").as_slice();
+    let open = || probe(Box::new(Cursor::new(bytes)), &Hint::new()).unwrap();
+    let expected = gain::GainTags {
+        track: GainTag {
+            gain_db: Some(-3.0),
+            peak: Some(0.75),
+        },
+        album: GainTag {
+            gain_db: Some(-6.0),
+            peak: Some(0.875),
+        },
+    };
+    assert_eq!(gain::from_metadata(open().as_mut()), expected);
+    let (tags, _) = metadata(open().as_mut());
+    assert_eq!(of_tags(&tags, false), expected);
+}
+
+#[test]
+fn matroska_track_targets_are_scoped_to_the_container() {
+    for (block, expected) in [
+        (
+            "mkv",
+            GainTag {
+                gain_db: Some(-4.5),
+                peak: Some(0.5),
+            },
+        ),
+        ("vorbis", GainTag::default()),
+    ] {
+        let tags = [
+            written(block, "TRACK@REPLAYGAIN_GAIN", "-4.5 dB"),
+            written(block, "TRACK@REPLAYGAIN_PEAK", "0.5"),
+        ];
+        assert_eq!(of_tags(&tags, false).track, expected);
+    }
+}
+
+#[test]
 fn a_peak_with_no_gain_is_kept_and_never_paired_with_another_blocks_gain() {
     let peak = written("id3v2", "REPLAYGAIN_TRACK_PEAK", "0.75");
     // A later block that says nothing of it takes nothing away.
@@ -340,7 +394,10 @@ fn r128_limits_the_width_of_the_text_as_well_as_the_number() {
     for (value, expected) in [
         ("0000001", None),
         ("000001", Some(5.0 + 1.0 / 256.0)),
+        ("+32767", Some(5.0 + 32767.0 / 256.0)),
+        ("-32768", Some(-123.0)),
         ("32768", None),
+        (" 1", None),
     ] {
         assert_eq!(
             of_tags(&[written("vorbis", "R128_TRACK_GAIN", value)], true)
