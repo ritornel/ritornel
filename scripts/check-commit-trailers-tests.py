@@ -82,6 +82,11 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-trailers-") as tmp:
     )
     expect_msg(
         True,
+        "feat: pair\n\nCo-Authored-By: Claude Martin <claude@google.com>",
+        "a human named Claude at another vendor domain",
+    )
+    expect_msg(
+        True,
         "feat: pair\n\nCo-Authored-By: Devin Smith <devin@example.org>",
         "a human named Devin at a non-AI domain",
     )

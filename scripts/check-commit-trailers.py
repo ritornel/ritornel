@@ -16,64 +16,29 @@ os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
 TRUNKS = ("origin/main", "origin/v0.2")
 
-AI_VENDOR_DOMAINS = {
-    "anthropic.com",
-    "openai.com",
-    "google.com",
-    "x.ai",
-    "cursor.com",
-    "aider.chat",
-    "cognition.ai",
-    "devin.ai",
-    "deepseek.com",
-    "moonshot.cn",
-    "zhipuai.cn",
-    "mistral.ai",
-    "opencode.ai",
-    "factory.ai",
-    "sourcegraph.com",
-    "codeium.com",
-    "windsurf.ai",
-    "cline.bot",
-    "ampcode.com",
-}
-
-AI_MAILBOX_DOMAINS = AI_VENDOR_DOMAINS | {
-    "github.com",
-    "jetbrains.com",
-    "amazon.com",
-}
-
-AI_LOCAL_PARTS = {
-    "claude",
-    "claude-code",
-    "codex",
-    "openai-codex",
-    "gemini",
-    "gemini-code-assist",
-    "antigravity",
-    "grok",
-    "copilot",
-    "cursor",
-    "cursoragent",
-    "aider",
-    "devin",
-    "devin-ai",
-    "devin-ai-integration",
-    "opencode",
-    "windsurf",
-    "codeium",
-    "cline",
-    "junie",
-    "kiro",
-    "amp",
-    "ampcode",
-    "droid",
-    "factory-droid",
-    "sweep",
-    "sweep-ai",
-    "bot",
-    "agent",
+AI_MAILBOXES: dict[str, set[str]] = {
+    "anthropic.com": {"claude", "claude-code", "noreply"},
+    "openai.com": {"codex", "openai-codex", "chatgpt", "noreply"},
+    "google.com": {"gemini", "gemini-code-assist", "antigravity", "noreply"},
+    "github.com": {"copilot"},
+    "x.ai": {"grok", "noreply"},
+    "cursor.com": {"cursor", "cursoragent", "noreply"},
+    "aider.chat": {"aider", "noreply"},
+    "cognition.ai": {"devin", "devin-ai", "devin-ai-integration", "noreply"},
+    "devin.ai": {"devin", "devin-ai", "devin-ai-integration", "noreply"},
+    "deepseek.com": {"deepseek", "noreply"},
+    "moonshot.cn": {"kimi", "noreply"},
+    "zhipuai.cn": {"glm", "noreply"},
+    "mistral.ai": {"mistral", "noreply"},
+    "opencode.ai": {"opencode", "noreply"},
+    "factory.ai": {"droid", "factory-droid", "noreply"},
+    "sourcegraph.com": {"amp", "cody", "noreply"},
+    "codeium.com": {"codeium", "windsurf", "noreply"},
+    "windsurf.ai": {"windsurf", "codeium", "noreply"},
+    "cline.bot": {"cline", "noreply"},
+    "ampcode.com": {"amp", "ampcode", "noreply"},
+    "jetbrains.com": {"junie"},
+    "amazon.com": {"kiro"},
 }
 
 GITHUB_AI_LOGINS = {
@@ -154,8 +119,11 @@ def resolve_trunk_base() -> str:
     )
 
 
-def domain_matches(domain: str, allowed: set[str]) -> bool:
-    return domain in allowed or any(domain.endswith("." + d) for d in allowed)
+def match_vendor_mailboxes(domain: str) -> set[str] | None:
+    for vendor_domain, mailboxes in AI_MAILBOXES.items():
+        if domain == vendor_domain or domain.endswith("." + vendor_domain):
+            return mailboxes
+    return None
 
 
 def is_ai_email(email: str) -> bool:
@@ -169,21 +137,17 @@ def is_ai_email(email: str) -> bool:
         login = re.sub(r"^\d+\+", "", local)
         return login.endswith("[bot]") or login in GITHUB_AI_LOGINS
 
-    if local == "noreply" and domain_matches(domain, AI_VENDOR_DOMAINS):
-        return True
-    if domain.startswith("noreply.") and domain_matches(domain[len("noreply.") :], AI_VENDOR_DOMAINS):
-        return True
+    mailboxes = match_vendor_mailboxes(domain)
+    if mailboxes is None:
+        return False
 
-    if domain_matches(domain, AI_MAILBOX_DOMAINS):
-        if (
-            local in AI_LOCAL_PARTS
-            or local.endswith("[bot]")
-            or local.endswith("-bot")
-            or local.endswith("-agent")
-        ):
-            return True
-
-    return False
+    if domain.startswith("noreply.") and "noreply" in mailboxes:
+        return True
+    return (
+        local in mailboxes
+        or local in {"bot", "agent"}
+        or local.endswith(("[bot]", "-bot", "-agent"))
+    )
 
 
 def is_ai_coauthor(value: str) -> bool:
