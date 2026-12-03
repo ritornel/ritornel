@@ -561,43 +561,6 @@ fn an_id_is_a_string_and_a_field_left_out_is_optional_and_never_null() {
     assert!(text.contains("  dataBytes?: number,\n"));
 }
 
-/// Without `ts(optional)`, ts-rs lets a field that serde leaves out be
-/// `null`, which it never is on the wire. Nothing but the source says which
-/// fields serde leaves out, so this reads the source.
-#[test]
-fn a_field_serde_leaves_out_is_marked_optional_for_typescript() {
-    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-    let mut files = Vec::new();
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                folders.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    let mut skipped = 0;
-    for path in files {
-        let text = std::fs::read_to_string(&path).unwrap();
-        let mut lines = text.lines().map(str::trim);
-        while let Some(line) = lines.next() {
-            if line.starts_with("#[serde(") && line.contains("skip_serializing_if") {
-                skipped += 1;
-                assert_eq!(
-                    lines.next(),
-                    Some("#[cfg_attr(test, ts(optional))]"),
-                    "in {}, the line after `{line}`",
-                    path.display()
-                );
-            }
-        }
-    }
-    // `FreeDisk::data_bytes`, at least: the test is reading the source.
-    assert!(skipped >= 1);
-}
-
 #[test]
 fn the_maps_follow_the_method_table_and_the_topics() {
     let text = generate();

@@ -27,6 +27,9 @@ use crate::{
     SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
 };
 
+#[path = "tests/source_audit.rs"]
+mod source_audit;
+
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
 
@@ -225,6 +228,21 @@ pub(super) fn document(backwards: bool) -> Value {
         .map(|role| (role.as_str().to_owned(), json!(names(role.permissions()))))
         .collect();
 
+    let mut input = sides.to_server.take_definitions(true);
+    // Both Option<T> and Option<Option<T>> admit null. Only the latter
+    // distinguishes an explicit reset from leaving the field out.
+    let fields = input.get_mut("SetSyncDeviceParams").unwrap()["properties"]
+        .as_object_mut()
+        .unwrap();
+    for key in [
+        "iconKey",
+        "coverPx",
+        "reserveBytes",
+        "limitBytes",
+        "remindAfterDays",
+    ] {
+        fields.get_mut(key).unwrap()["x-ritornel-patch"] = json!(true);
+    }
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
@@ -244,7 +262,7 @@ pub(super) fn document(backwards: bool) -> Value {
         "event": event,
         "error": error,
         "$defs": {
-            TO_SERVER: { "$defs": sides.to_server.take_definitions(true) },
+            TO_SERVER: { "$defs": input },
             FROM_SERVER: { "$defs": sides.from_server.take_definitions(true) },
         },
     }))

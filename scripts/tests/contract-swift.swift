@@ -2,8 +2,6 @@ import Foundation
 
 private enum PlayKind: RitornelIDKind { static let prefix = "play" }
 
-private struct PatchBody: Codable { var iconKey: Patch<String> }
-
 @main
 struct ContractChecks {
     static func main() throws {
@@ -25,12 +23,19 @@ struct ContractChecks {
 
         let uuid = "01234567-89ab-cdef-8123-456789abcdef"
         let ids = #""deviceId":"\#(uuid)","idempotencyKey":"\#(uuid)""#
-        for (text, expected) in [("{}", Patch<String>.omit), (#"{"iconKey":null}"#, .clear),
-                                 (#"{"iconKey":"cover"}"#, .set("cover"))] {
-            let params = try read(PatchBody.self, text)
+        let resets: [(String, Patch<String>, Patch<Int64>)] = [
+            ("", .omit, .omit),
+            (#","iconKey":null,"coverPx":null,"reserveBytes":null,"limitBytes":null,"remindAfterDays":null"#, .clear, .clear),
+            (#","iconKey":"cover","coverPx":7,"reserveBytes":7,"limitBytes":7,"remindAfterDays":7"#, .set("cover"), .set(7)),
+        ]
+        for (members, icon, number) in resets {
+            let text = "{" + ids + members + "}"
+            let params = try read(SetSyncDeviceParams.self, text)
+            precondition(params.iconKey == icon)
+            precondition([params.coverPx, params.reserveBytes, params.limitBytes, params.remindAfterDays].allSatisfy { $0 == number })
             let encoded = try json(params)
             let original = try read(JSONValue.self, text)
-            precondition(params.iconKey == expected && encoded == original)
+            precondition(encoded == original)
         }
 
         let minimal = #"{"appearanceId":"\#(uuid)"}"#
@@ -39,6 +44,9 @@ struct ContractChecks {
         precondition((try? read(FromServer.TrackSummary.self, minimal)) == nil)
         let _: KeyPath<LinkPlayerEvent.Playback, ToServer.TrackSummary?> = \.state.track
         let _: KeyPath<Event.Playback, FromServer.TrackSummary?> = \.state.track
+
+        let _: KeyPath<ToServer.PlaybackEvent, ToServer.PlaybackState> = \.state
+        let _: KeyPath<FromServer.PlaybackEvent, FromServer.PlaybackState> = \.state
 
         let sync = try read(SyncDeviceSyncParams.self, "{" + ids + #","planRevision":0}"#)
         precondition(!sync.beginAgain && !sync.acceptCut && !sync.skipRetags)

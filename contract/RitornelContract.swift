@@ -178,8 +178,8 @@ public func canFeature(_ feature: Capability, since: Int, on endpoint: ContractE
     }
 }
 
-public let CONTRACT_VERSION = 12
-public let MIN_CONTRACT_VERSION = 12
+public let CONTRACT_VERSION = 13
+public let MIN_CONTRACT_VERSION = 13
 public let TICKET_PARAM = "ticket"
 public let MEDIA_TOKEN_PARAM = "token"
 public let EVENT_METHOD = "event"
@@ -358,132 +358,132 @@ public let CAPABILITIES: [String: String] = [
 ]
 
 public let METHODS: [MethodName: MethodInfo] = [
-    .albumGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .artistGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .artistsImportPictures: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .artistsPictureFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .correctionsAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsConfirm: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsDecline: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsDiscs: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .correctionsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsKeepApart: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsPreview: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsSummary: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .correctionsUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesActions: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesAddFolder: .init(kind: .command, needs: ["library:write", "folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .devicesEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesForget: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesFormats: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesMusic: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesResolve: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, onSatellite: .local, since: 12),
-    .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, onSatellite: .local, since: 12),
-    .historyAlbum: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyAlbums: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyArtist: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historySetZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyTrack: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .historyZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .identityDryRun: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .identityReview: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .importsApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .importsDryRun: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .importsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .importsStage: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .importsUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .inspectConflicts: .init(kind: .query, needs: ["status:read", "library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .inspectDb: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .inspectEntity: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .inspectPlay: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .inspectRuntime: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .inspectTable: .init(kind: .query, needs: ["server:manage", "library:read"], linkOnly: false, onSatellite: .local, since: 12),
-    .jobsCancel: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .jobsGet: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .jobsList: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .lastfmReport: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .lastfmSetScrobbling: .init(kind: .command, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 12),
-    .lastfmSignInFinish: .init(kind: .command, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 12),
-    .lastfmSignInStart: .init(kind: .session, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 12),
-    .lastfmSignOut: .init(kind: .command, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 12),
-    .lastfmStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .lastfmSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .libraryCreate: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .libraryRevisions: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .librarySetSettings: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .librarySetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .librarySettings: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, onSatellite: .local, since: 12),
-    .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, onSatellite: .local, since: 12),
-    .linkEvent: .init(kind: .session, needs: ["library:read", "status:read"], linkOnly: true, onSatellite: .local, since: 12),
-    .linkHandoff: .init(kind: .session, needs: ["playback:control"], linkOnly: true, onSatellite: .local, since: 12),
-    .linkInvite: .init(kind: .session, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .linkJoin: .init(kind: .command, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .linkListen: .init(kind: .command, needs: ["library:read", "status:read"], linkOnly: true, onSatellite: .local, since: 12),
-    .linkPing: .init(kind: .session, needs: ["status:read"], linkOnly: true, onSatellite: .local, since: 12),
-    .linkRenew: .init(kind: .session, needs: [], linkOnly: true, onSatellite: .local, since: 12),
-    .linkRotate: .init(kind: .command, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .local, since: 12),
-    .linkTracks: .init(kind: .query, needs: ["library:read"], linkOnly: true, onSatellite: .local, since: 12),
-    .linkUnlink: .init(kind: .command, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .listClose: .init(kind: .session, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .listLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .listOpen: .init(kind: .session, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .listSections: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .listWindow: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .forward, since: 12),
-    .playbackPause: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackPlay: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackResume: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackSeek: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackSet: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackSetMediaTarget: .init(kind: .session, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackSkip: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playbackStop: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .playersList: .init(kind: .query, needs: [], linkOnly: false, onSatellite: .local, since: 12),
-    .queueAdd: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .queueClear: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .queueMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .queueRemove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .queueWindow: .init(kind: .query, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 12),
-    .ratingsSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .recordDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .scanStart: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 12),
-    .serverBackup: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .serverHello: .init(kind: .session, needs: [], linkOnly: false, onSatellite: .local, since: 12),
-    .serverLogs: .init(kind: .query, needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .serverSetSettings: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .serverSettings: .init(kind: .query, needs: ["server:manage"], linkOnly: false, onSatellite: .local, since: 12),
-    .serverStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .local, since: 12),
-    .serversList: .init(kind: .query, needs: [], linkOnly: false, onSatellite: .local, since: 12),
-    .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .sourcesList: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .sourcesTracks: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 12),
-    .transcodePrune: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .refused, since: 12),
-    .transcodeStart: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .refused, since: 12),
+    .albumGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .artistGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .artistsImportPictures: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .artistsPictureFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .correctionsAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsConfirm: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsDecline: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsDiscs: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .correctionsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsKeepApart: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsPreview: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsSummary: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .correctionsUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesActions: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesAddFolder: .init(kind: .command, needs: ["library:write", "folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .devicesEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesForget: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesFormats: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesMusic: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesResolve: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, onSatellite: .local, since: 13),
+    .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, onSatellite: .local, since: 13),
+    .historyAlbum: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyAlbums: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyArtist: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historySetZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyTrack: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .historyZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .identityDryRun: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .identityReview: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .importsApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .importsDryRun: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .importsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .importsStage: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .importsUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .inspectConflicts: .init(kind: .query, needs: ["status:read", "library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .inspectDb: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .inspectEntity: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .inspectPlay: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .inspectRuntime: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .inspectTable: .init(kind: .query, needs: ["server:manage", "library:read"], linkOnly: false, onSatellite: .local, since: 13),
+    .jobsCancel: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .jobsGet: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .jobsList: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .lastfmReport: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .lastfmSetScrobbling: .init(kind: .command, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 13),
+    .lastfmSignInFinish: .init(kind: .command, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 13),
+    .lastfmSignInStart: .init(kind: .session, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 13),
+    .lastfmSignOut: .init(kind: .command, needs: ["services:connect"], linkOnly: false, onSatellite: .refused, since: 13),
+    .lastfmStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .lastfmSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .libraryCreate: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .libraryRevisions: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .librarySetSettings: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .librarySetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .librarySettings: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, onSatellite: .local, since: 13),
+    .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, onSatellite: .local, since: 13),
+    .linkEvent: .init(kind: .session, needs: ["library:read", "status:read"], linkOnly: true, onSatellite: .local, since: 13),
+    .linkHandoff: .init(kind: .session, needs: ["playback:control"], linkOnly: true, onSatellite: .local, since: 13),
+    .linkInvite: .init(kind: .session, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .linkJoin: .init(kind: .command, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .linkListen: .init(kind: .command, needs: ["library:read", "status:read"], linkOnly: true, onSatellite: .local, since: 13),
+    .linkPing: .init(kind: .session, needs: ["status:read"], linkOnly: true, onSatellite: .local, since: 13),
+    .linkRenew: .init(kind: .session, needs: [], linkOnly: true, onSatellite: .local, since: 13),
+    .linkRotate: .init(kind: .command, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .local, since: 13),
+    .linkTracks: .init(kind: .query, needs: ["library:read"], linkOnly: true, onSatellite: .local, since: 13),
+    .linkUnlink: .init(kind: .command, needs: ["access:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .listClose: .init(kind: .session, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .listLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .listOpen: .init(kind: .session, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .listSections: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .listWindow: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .forward, since: 13),
+    .playbackPause: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackPlay: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackResume: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackSeek: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackSet: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackSetMediaTarget: .init(kind: .session, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackSkip: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playbackStop: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .playersList: .init(kind: .query, needs: [], linkOnly: false, onSatellite: .local, since: 13),
+    .queueAdd: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .queueClear: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .queueMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .queueRemove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .queueWindow: .init(kind: .query, needs: ["playback:control"], linkOnly: false, onSatellite: .local, since: 13),
+    .ratingsSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .recordDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .scanStart: .init(kind: .command, needs: ["library:write"], linkOnly: false, onSatellite: .forward, since: 13),
+    .serverBackup: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .serverHello: .init(kind: .session, needs: [], linkOnly: false, onSatellite: .local, since: 13),
+    .serverLogs: .init(kind: .query, needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .serverSetSettings: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .serverSettings: .init(kind: .query, needs: ["server:manage"], linkOnly: false, onSatellite: .local, since: 13),
+    .serverStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .local, since: 13),
+    .serversList: .init(kind: .query, needs: [], linkOnly: false, onSatellite: .local, since: 13),
+    .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .sourcesList: .init(kind: .query, needs: ["status:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .sourcesTracks: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, onSatellite: .forward, since: 13),
+    .transcodePrune: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .refused, since: 13),
+    .transcodeStart: .init(kind: .command, needs: ["server:manage"], linkOnly: false, onSatellite: .refused, since: 13),
 ]
 
 public let TOPICS: [String: TopicInfo] = [
@@ -505,6 +505,10 @@ public let TOKEN_ROLES: [String: [String]] = [
     "personal": ["library:read", "library:write", "playback:control", "status:read"],
     "player": ["library:read", "status:read"],
 ]
+
+public typealias SharedPlaybackEvent = PlaybackEvent
+
+public typealias SharedPlaybackState = PlaybackState
 
 public struct AddSyncFolderParams: Codable, Hashable, Sendable {
     public var idempotencyKey: Id
@@ -1327,8 +1331,8 @@ public struct LinkPingParams: Codable, Hashable, Sendable {
 public enum LinkPlayerEvent: Codable, Hashable, Sendable {
     public struct Playback: Codable, Hashable, Sendable {
         public var player: Id?
-        public var state: PlaybackState<ToServer.TrackSummary>
-        public init(player: Id? = nil, state: PlaybackState<ToServer.TrackSummary>) {
+        public var state: ToServer.PlaybackState
+        public init(player: Id? = nil, state: ToServer.PlaybackState) {
             self.player = player
             self.state = state
         }
@@ -2563,27 +2567,27 @@ public struct SetServerSettingsParams: Codable, Hashable, Sendable {
 }
 
 public struct SetSyncDeviceParams: Codable, Hashable, Sendable {
-    public var coverPx: Int64?
+    public var coverPx: Patch<Int64>
     public var deviceId: Id
     public var expectedRulesRevision: Int64?
     public var folderPurpose: SyncDevicePurpose?
     public var format: SyncDeviceFormat?
-    public var iconKey: String?
+    public var iconKey: Patch<String>
     public var id3v1: Bool?
     public var idempotencyKey: Id
     public var ignored: Bool?
-    public var limitBytes: Int64?
+    public var limitBytes: Patch<Int64>
     public var logClock: SyncDeviceLogClock?
     public var name: String?
     public var onConnect: SyncDeviceOnConnect?
     public var onLibraryChange: SyncDeviceOnLibraryChange?
     public var readPlays: Bool?
-    public var remindAfterDays: Int64?
-    public var reserveBytes: Int64?
+    public var remindAfterDays: Patch<Int64>
+    public var reserveBytes: Patch<Int64>
     public var rules: [SyncDeviceRuleSpec]?
     public var scrobblePlays: Bool?
     public var whenFull: SyncDeviceWhenFull?
-    public init(coverPx: Int64? = nil, deviceId: Id, expectedRulesRevision: Int64? = nil, folderPurpose: SyncDevicePurpose? = nil, format: SyncDeviceFormat? = nil, iconKey: String? = nil, id3v1: Bool? = nil, idempotencyKey: Id, ignored: Bool? = nil, limitBytes: Int64? = nil, logClock: SyncDeviceLogClock? = nil, name: String? = nil, onConnect: SyncDeviceOnConnect? = nil, onLibraryChange: SyncDeviceOnLibraryChange? = nil, readPlays: Bool? = nil, remindAfterDays: Int64? = nil, reserveBytes: Int64? = nil, rules: [SyncDeviceRuleSpec]? = nil, scrobblePlays: Bool? = nil, whenFull: SyncDeviceWhenFull? = nil) {
+    public init(coverPx: Patch<Int64> = .omit, deviceId: Id, expectedRulesRevision: Int64? = nil, folderPurpose: SyncDevicePurpose? = nil, format: SyncDeviceFormat? = nil, iconKey: Patch<String> = .omit, id3v1: Bool? = nil, idempotencyKey: Id, ignored: Bool? = nil, limitBytes: Patch<Int64> = .omit, logClock: SyncDeviceLogClock? = nil, name: String? = nil, onConnect: SyncDeviceOnConnect? = nil, onLibraryChange: SyncDeviceOnLibraryChange? = nil, readPlays: Bool? = nil, remindAfterDays: Patch<Int64> = .omit, reserveBytes: Patch<Int64> = .omit, rules: [SyncDeviceRuleSpec]? = nil, scrobblePlays: Bool? = nil, whenFull: SyncDeviceWhenFull? = nil) {
         self.coverPx = coverPx
         self.deviceId = deviceId
         self.expectedRulesRevision = expectedRulesRevision
@@ -3464,6 +3468,8 @@ public struct ZonePeriod: Codable, Hashable, Sendable {
 }
 
 public enum ToServer {
+    public typealias PlaybackEvent = SharedPlaybackEvent<TrackSummary>
+    public typealias PlaybackState = SharedPlaybackState<TrackSummary>
     public struct HandoffEntry: Codable, Hashable, Sendable {
         public var appearanceId: Id
         public var context: PlayContext
@@ -4656,8 +4662,8 @@ public enum Event: Codable, Hashable, Sendable {
     case list(List)
     public struct Playback: Codable, Hashable, Sendable {
         public var player: Id?
-        public var state: PlaybackState<FromServer.TrackSummary>
-        public init(player: Id? = nil, state: PlaybackState<FromServer.TrackSummary>) {
+        public var state: FromServer.PlaybackState
+        public init(player: Id? = nil, state: FromServer.PlaybackState) {
             self.player = player
             self.state = state
         }
@@ -10900,6 +10906,8 @@ public struct ZonesSet: Codable, Hashable, Sendable {
 }
 
 public enum FromServer {
+    public typealias PlaybackEvent = SharedPlaybackEvent<TrackSummary>
+    public typealias PlaybackState = SharedPlaybackState<TrackSummary>
     public struct HandoffEntry: Codable, Hashable, Sendable {
         public var appearanceId: Id
         public var context: PlayContext

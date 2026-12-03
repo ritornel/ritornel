@@ -647,6 +647,9 @@ impl Names<'_> {
         }
         let mut rendered = ident(name);
         if let Some(params) = self.layout.parameters.get(name) {
+            if !self.generic {
+                return format!("{ns}.{}", ident(name));
+            }
             let args = params
                 .iter()
                 .map(|p| argument(p))
@@ -719,8 +722,30 @@ fn generate(doc: &Value) -> String {
     let input = object(&doc["$defs"]["toServer"]["$defs"]);
     let output = object(&doc["$defs"]["fromServer"]["$defs"]);
     let layout = Layout::new(input, output);
+    // Swift resolves an alias inside a namespace against its own name first.
+    // Keep the generic model accessible even when clients choose a module name.
+    for name in layout.parameters.keys() {
+        assert!(
+            !input.contains_key(&format!("Shared{name}"))
+                && !output.contains_key(&format!("Shared{name}"))
+        );
+        writeln!(out, "\npublic typealias Shared{name} = {}", ident(name)).unwrap();
+    }
     for (defs, namespace) in [(input, "ToServer"), (output, "FromServer")] {
         let mut nested = String::new();
+        for (name, params) in &layout.parameters {
+            let args = params
+                .iter()
+                .map(|p| ident(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                nested,
+                "    public typealias {} = Shared{name}<{args}>",
+                ident(name)
+            )
+            .unwrap();
+        }
         for (name, s) in defs {
             let split = layout.split.contains(name);
             if namespace == "FromServer" && input.contains_key(name) && !split {
@@ -804,5 +829,23 @@ fn swift_rejects_colliding_case_names() {
 fn swift_contract_matches_in_both_orders() {
     let swift = generate(&document(false));
     assert_eq!(swift, generate(&document(true)));
+    let (_, body) = swift
+        .split_once("public struct SetSyncDeviceParams:")
+        .unwrap();
+    let (fields, _) = body.split_once("    public init(").unwrap();
+    for (name, ty) in [
+        ("iconKey", "String"),
+        ("coverPx", "Int64"),
+        ("reserveBytes", "Int64"),
+        ("limitBytes", "Int64"),
+        ("remindAfterDays", "Int64"),
+    ] {
+        assert!(
+            fields
+                .lines()
+                .any(|line| line.trim() == format!("public var {name}: Patch<{ty}>")),
+            "missing Patch on {name}"
+        );
+    }
     committed_is("contract/RitornelContract.swift", &swift);
 }
