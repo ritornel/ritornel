@@ -1,0 +1,101 @@
+# Size and surface budgets for Ritornel (protected by .github/CODEOWNERS).
+#
+# Every crate in the root Cargo workspace and apps/desktop must appear under
+# [crates]; an unlisted crate fails CI. Caps start at the exact v0.1 baseline on
+# the v0.2 branch so surface area and code size can only shrink from here, then
+# tighten to the final v0.2 ceilings (60/14/16 tables, 0 views, 117 RPCs, 0
+# non-test lint exemptions, strictly < 211,455 shipped LOC, and per-crate
+# max_loc locks) as each subsystem rewrite lands. Test code is unbudgeted so
+# caps never reward deleting tests.
+
+[workspace]
+# Outer non-test Rust LOC ceiling across shipped crates (v0.1 baseline: 211,455).
+max_shipped_loc = 211455
+# Individual non-test lint exemptions across #[allow]/#[expect], non-test
+# #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
+max_lint_exemptions = 58
+# Unique normal dependency packages across all targets.
+max_workspace_deps = 375
+max_headless_hub_deps = 286
+max_desktop_deps = 560
+
+[schema]
+# Final v0.2 targets: 60 library base tables (+ 1 FTS5), 0 views, 14 server
+# tables, and 16 replica tables (+ 1 FTS5).
+max_library_tables = 89
+max_library_virtual_tables = 1
+max_library_views = 2
+max_server_tables = 25
+replica_schema_required = false
+max_replica_tables = 16
+max_replica_virtual_tables = 1
+
+[contract]
+# Final v0.2 target: 117 RPC methods.
+max_rpcs = 126
+max_wire_types = 501
+
+[binaries]
+# Stripped arm64 release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
+max_player_server_mib = 27
+max_ritornelctl_mib = 8
+
+[crates."apps/desktop"]
+baseline_loc = 49401
+shipped = true
+
+[crates."apps/ritornelctl"]
+baseline_loc = 9331
+shipped = true
+
+[crates."apps/server"]
+baseline_loc = 46776
+shipped = true
+
+[crates."crates/ritornel-build"]
+baseline_loc = 145
+shipped = true
+
+[crates."crates/ritornel-client"]
+baseline_loc = 2463
+shipped = true
+
+[crates."crates/ritornel-contract"]
+baseline_loc = 14207
+shipped = true
+
+[crates."crates/ritornel-device"]
+baseline_loc = 2662
+shipped = true
+
+[crates."crates/ritornel-device-rockbox"]
+baseline_loc = 308
+shipped = true
+
+[crates."crates/ritornel-device-zune"]
+baseline_loc = 4043
+shipped = true
+
+[crates."crates/ritornel-domain"]
+baseline_loc = 12556
+shipped = true
+
+[crates."crates/ritornel-engine"]
+baseline_loc = 66103
+shipped = true
+
+[crates."crates/ritornel-lastfm"]
+baseline_loc = 1235
+shipped = true
+
+[crates."crates/ritornel-musicbrainz"]
+baseline_loc = 269
+shipped = true
+
+[crates."crates/ritornel-source"]
+baseline_loc = 268
+shipped = true
+
+[crates."crates/ritornel-windows"]
+baseline_loc = 1688
+shipped = true

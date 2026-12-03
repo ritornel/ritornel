@@ -1,0 +1,49 @@
+# Paths whose changes require two-vendor review (writes to library or listening
+# history, backups and restore, outward sends such as scrobbling/Now Playing,
+# satellite listen/link ingestion, and tests covering those paths).
+
+label = "review:two-vendor"
+
+# Documentation-only edits do not trigger code-write review tiers.
+exclude_patterns = [
+    "docs/**",
+]
+
+# Glob patterns matched against repository-relative POSIX paths (supports **).
+patterns = [
+    "schema/**",
+    "**/migrations/**",
+    "**/sqlite.rs",
+    "**/*store*.rs",
+    "**/*store*/**",
+    "**/*lastfm*",
+    "**/*lastfm*/**",
+    "**/*scrobbl*",
+    "**/*now_playing*",
+    "**/*backup*",
+    "**/*restore*",
+    "**/history*",
+    "**/history*/**",
+    "**/*outbox*",
+    "**/listen*",
+    "**/listener/writes.rs",
+    "**/link.rs",
+    "**/link/**",
+    "**/*import*",
+    "**/*export*",
+    "**/migrat*",
+    "**/*rating*",
+    "**/*correction*",
+    "**/device_log*",
+    "**/device_log/**",
+    "**/device_counter*",
+    "**/device_counter/**",
+    "**/answer_tests.rs",
+    "**/identity_tests.rs",
+    "**/scan_tests.rs",
+    "**/attribution*",
+    "crates/ritornel-store/**",
+    "crates/ritornel-history/**",
+    "crates/ritornel-migrate/**",
+    "crates/ritornel-diff/**",
+]

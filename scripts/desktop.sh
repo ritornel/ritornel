@@ -110,7 +110,8 @@ case "${1:-}" in
         bash "$root/scripts/tests/install.sh"
         gpui fmt --check
         gpui clippy --locked --all-targets -- -D warnings
-        gpui test --locked
+        RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --no-deps --document-private-items
+        cargo nextest run --locked --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
         # GPUI's Linux backend comes from Ritornel's patched copy. A
         # [patch] that no longer matches the pins is only a warning: Cargo
         # takes the published crate and records the patch as unused. So the
