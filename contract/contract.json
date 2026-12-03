@@ -20500,7 +20500,8 @@
               "type": [
                 "integer",
                 "null"
-              ]
+              ],
+              "x-ritornel-patch": true
             },
             "deviceId": {
               "$ref": "#/$defs/toServer/$defs/Id",
@@ -20542,7 +20543,8 @@
               "type": [
                 "string",
                 "null"
-              ]
+              ],
+              "x-ritornel-patch": true
             },
             "id3v1": {
               "description": "Whether an MP3 also ends in an ID3v1 tag.",
@@ -20569,7 +20571,8 @@
               "type": [
                 "integer",
                 "null"
-              ]
+              ],
+              "x-ritornel-patch": true
             },
             "logClock": {
               "anyOf": [
@@ -20625,7 +20628,8 @@
               "type": [
                 "integer",
                 "null"
-              ]
+              ],
+              "x-ritornel-patch": true
             },
             "reserveBytes": {
               "description": "What is kept free, or `null` for the larger of 1% and 256 MB.",
@@ -20634,7 +20638,8 @@
               "type": [
                 "integer",
                 "null"
-              ]
+              ],
+              "x-ritornel-patch": true
             },
             "rules": {
               "description": "What it holds: the whole list, in order.",
@@ -22042,7 +22047,7 @@
     "playback": "playback",
     "players": "players"
   },
-  "contractVersion": 12,
+  "contractVersion": 13,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"

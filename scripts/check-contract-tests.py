@@ -1,85 +1,325 @@
-# Tests scripts/check-contract.py against made-up versions of main's
-# contract/contract.version and this one, in a scratch repository.
+"""Compatibility fixtures and end-to-end checks against independent Git revisions."""
 
+import copy
+import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 
-script = pathlib.Path(__file__).resolve().parent / "check-contract.py"
-failed = False
+import contract_replica as replica
+import contract_schema as schemas
 
-with tempfile.TemporaryDirectory(prefix="ritornel-check-contract-") as scratch:
-    scratch = pathlib.Path(scratch)
 
-    def git(*args: str) -> None:
-        # Settings of the scratch repository's own, whatever a person's
-        # Git is set to: no line endings changed, nothing signed.
-        isolated = ["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
-        subprocess.run(["git", "-C", str(scratch), *isolated, *args], check=True, stdout=subprocess.DEVNULL)
+def fixture():
+    return {"contractVersion": 12, "minContractVersion": 12,
+            "$defs": {k: {"$defs": {}} for k in ("toServer", "fromServer")},
+            "methods": {}, "routes": {}, "topics": {}, "capabilities": {},
+            "permissions": [], "tokenRoles": {}}
 
-    def version_file(version: int, digest: str) -> None:
-        text = f"# A comment.\nversion {version}\ndigest {digest}\n"
-        (scratch / "contract" / "contract.version").write_text(text, encoding="utf-8", newline="\n")
 
-    def check(base: str) -> bool:
-        """Whether check-contract.py passes against `base`."""
-        done = subprocess.run(
-            [sys.executable, str(scratch / "scripts" / "check-contract.py")],
-            env={**os.environ, "RITORNEL_CONTRACT_BASE": base},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return done.returncode == 0
+def problems(old, new):
+    return list(schemas.Comparison(schemas.wire(old), schemas.wire(new), 12, 13).changes())
 
-    git("init", "--quiet")
-    (scratch / "scripts").mkdir()
-    (scratch / "contract").mkdir()
-    shutil.copy(script, scratch / "scripts")
-    version_file(2, "aaaa")
-    git("add", "contract")
-    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "main")
-    git("tag", "base")
 
-    def expect(want: bool, version: int, digest: str, what: str) -> None:
-        global failed
-        version_file(version, digest)
-        if check("base") != want:
-            print(f"error: check-contract.py should {'pass' if want else 'fail'} {what}, and did not", file=sys.stderr)
-            failed = True
+def fieldset(**fields):
+    return {"type": "object", "properties": fields}
 
-    expect(True, 2, "aaaa", "the same wire at main's version")
-    expect(False, 2, "bbbb", "another wire at main's version")
-    expect(True, 3, "bbbb", "another wire one version above main's")
-    expect(True, 3, "cccc", "a wire changed again one version above main's")
-    expect(False, 4, "bbbb", "a second raise")
-    expect(False, 1, "aaaa", "a version behind main's")
 
-    if check("nowhere"):
-        print("error: check-contract.py should fail with no base to read", file=sys.stderr)
-        failed = True
+def typed(s, side, name):
+    doc = fixture()
+    doc["$defs"][side]["$defs"][name] = s
+    return doc
 
-    # Default trunk resolution: disjoint origin/main and origin/v0.2.
-    def check_default() -> bool:
-        env = {k: v for k, v in os.environ.items() if k != "RITORNEL_CONTRACT_BASE"}
-        done = subprocess.run(
-            [sys.executable, str(scratch / "scripts" / "check-contract.py")],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return done.returncode == 0
 
-    git("update-ref", "refs/remotes/origin/main", "base")
-    git("checkout", "--quiet", "--orphan", "v0.2")
-    version_file(12, "vvvv")
-    git("add", "contract")
-    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "v0.2")
-    git("update-ref", "refs/remotes/origin/v0.2", "HEAD")
-    if not check_default():
-        print("error: check-contract.py should resolve origin/v0.2 on disjoint history", file=sys.stderr)
-        failed = True
+class Compatibility(unittest.TestCase):
+    def check(self, a, b, *, ok, side="fromServer", name="Model"):
+        diff = problems(typed(a, side, name), typed(b, side, name))
+        self.assertEqual(not diff, ok, (a, b, diff))
 
-sys.exit(1 if failed else 0)
+    def test_fields(self):
+        flag = {"type": "boolean", "default": False}
+        old = fieldset(enabled=flag)
+        for side in ("toServer", "fromServer"):
+            self.check(old, fieldset(), side=side, ok=False)
+            self.check(old, fieldset(renamed=flag), side=side, ok=False)
+            self.check(old, {**old, "required": ["enabled"]}, side=side, ok=False)
+            for replacement in ({"type": "boolean"}, {"type": "boolean", "default": True},
+                                {"type": ["boolean", "null"], "default": False}, {"type": "integer"}):
+                self.check(old, fieldset(enabled=replacement), side=side, ok=False)
+            for stamp in (None, 11, 12, 13, 14, True, "13"):
+                added = flag if stamp is None else {**flag, "x-ritornel-since": stamp}
+                self.check(old, fieldset(enabled=flag, extra=added), side=side,
+                           ok=side == "fromServer" or stamp == 13)
+            self.check(old, {**fieldset(enabled=flag, extra=flag), "required": ["extra"]},
+                       side=side, ok=False)
+
+    def test_schema_annotations(self):
+        for key, left, right in (("x-ritornel-id-prefix", "play", "player"),
+                                 ("x-ritornel-enum-class", "closed", "open"),
+                                 ("x-ritornel-patch", True, False)):
+            self.check({"type": "string", key: left}, {"type": "string", key: right}, ok=False)
+        self.check(fieldset(description={"type": "number"}), fieldset(), ok=False)
+        self.check({"type": "string", "description": "Old"}, {"type": "string"}, ok=True)
+        self.check({"type": "string", "default": {"description": "old"}},
+                   {"type": "string", "default": {}}, ok=False)
+
+    def test_enums_and_unions(self):
+        a, b = {"const": "a", "type": "string"}, {"const": "b", "type": "string"}
+        for key in ("oneOf", "anyOf"):
+            self.check({key: [a]}, {key: [a, b]}, ok=True)
+            self.check({key: [a, b]}, {key: [b, a]}, ok=True)
+            self.check({key: [a, b]}, {key: [b]}, ok=False)
+            self.check({key: [a]}, {key: [a, b]}, name="HealthStatus", ok=False)
+            self.check({key: [a]}, {key: [a, b]}, side="toServer", ok=False)
+            self.check({key: [a]}, {key: [a, {**b, "x-ritornel-since": 13}]}, side="toServer", ok=True)
+            self.check({key: [{"type": "integer"}]}, {key: [{"type": "integer"}, {"type": "string"}]}, ok=False)
+        for side in ("fromServer", "toServer"):
+            self.check({"oneOf": [a]}, {"oneOf": [a, {"type": "string"}]}, side=side, ok=False)
+        self.check({"enum": ["a"]}, {"enum": ["a", "b"]}, ok=True)
+        self.check({"enum": ["a"]}, {"enum": ["a", "b"]}, name="HandoffResult", ok=False)
+
+    def test_recursive_variant(self):
+        for side in ("toServer", "fromServer"):
+            ref = {"$ref": f"#/$defs/{side}/$defs/Tree"}
+            group = {"properties": {"kind": {"const": "group"}, "children": {"type": "array", "items": ref}},
+                     "required": ["kind", "children"], "type": "object"}
+            leaf = {"properties": {"kind": {"const": "leaf"}, "value": {"type": "string"}},
+                    "required": ["kind", "value"], "type": "object"}
+            old = typed({"oneOf": [group, leaf]}, side, "Tree")
+            new = copy.deepcopy(old)
+            variants = new["$defs"][side]["$defs"]["Tree"]["oneOf"]
+            variants.reverse()
+            self.assertFalse(problems(old, new))
+            variants[0]["properties"]["value"]["type"] = "boolean"
+            self.assertTrue(problems(old, new))
+            new = copy.deepcopy(old)
+            defs = new["$defs"][side]["$defs"]
+            defs["Other"] = copy.deepcopy(defs["Tree"])
+            for branch in (defs["Tree"], defs["Other"]):
+                branch["oneOf"][0]["properties"]["children"]["items"]["$ref"] = ref["$ref"].replace("Tree", "Other")
+            self.assertFalse(problems(old, new))
+            defs["Other"]["oneOf"][1]["required"].append("extra")
+            self.assertTrue(problems(old, new))
+
+    def test_untagged_union_variance(self):
+        for keyword in ("anyOf", "oneOf"):
+            narrow = {keyword: [{"type": "string"}, {"type": "boolean"}]}
+            wide = {keyword: narrow[keyword] + [{"type": "integer"}]}
+            for side in ("fromServer", "toServer"):
+                self.check(narrow, wide, side=side, ok=False)
+                self.check(wide, narrow, side=side, ok=False)
+            wide[keyword][-1]["since"] = 13
+            self.check(narrow, wide, side="toServer", ok=False)
+            del wide[keyword][-1]["since"]
+            wide[keyword][-1]["x-ritornel-since"] = 13
+            self.check(narrow, wide, side="toServer", ok=True)
+            self.check(narrow, {keyword: narrow[keyword] + [{"type": "integer", "const": 1}]}, ok=False)
+            nullable = {keyword: narrow[keyword] + [{"type": "null"}]}
+            self.check(nullable, narrow, ok=False)
+            self.check(narrow, nullable, side="toServer", ok=False)
+
+    def test_external_union_tags(self):
+        def variant(name):
+            return {**fieldset(**{name: {"type": "integer"}}), "required": [name], "additionalProperties": False}
+        old = {"oneOf": [variant("first")]}
+        new = {"oneOf": [variant("first"), variant("second")]}
+        self.check(old, new, ok=True)
+        self.check(new, old, ok=False)
+        self.check(old, new, side="toServer", ok=False)
+        new["oneOf"][1]["x-ritornel-since"] = 13
+        self.check(old, new, side="toServer", ok=True)
+
+    def test_invalid_reference_or_stamp(self):
+        for value in (13, 0, False, "12"):
+            with self.assertRaises(ValueError):
+                schemas.validate(typed(fieldset(flag={"type": "boolean", "x-ritornel-since": value}),
+                                       "toServer", "Model"))
+        with self.assertRaises(KeyError):
+            schemas.validate(typed({"$ref": "#/missing"}, "fromServer", "Model"))
+
+    def test_ref_can_make_previously_exclusive_branches_overlap(self):
+        old = fixture()
+        defs = old["$defs"]["toServer"]["$defs"]
+        tag = lambda value: {"type": "string", "const": value}
+        defs["First"] = {"oneOf": [tag("first")]}
+        defs["Second"] = {"oneOf": [tag("second")]}
+        defs["Choice"] = {"oneOf": [{"$ref": "#/$defs/toServer/$defs/" + name} for name in ("First", "Second")]}
+        new = copy.deepcopy(old)
+        new["$defs"]["toServer"]["$defs"]["First"]["oneOf"].append({**tag("second"), "x-ritornel-since": 13})
+        self.assertTrue(problems(old, new))
+        new["$defs"]["toServer"]["$defs"]["First"]["oneOf"][-1]["const"] = "third"
+        self.assertFalse(problems(old, new))
+
+    def test_registries(self):
+        method = {"kind": "query", "linkOnly": False, "needs": ["library:read"],
+                  "onSatellite": "forward", "params": {}, "result": {}}
+        for key, row in (("methods", method), ("topics", {"needsAny": [], "perPlayer": False}),
+                         ("routes", {"path": "/v1/demo"})):
+            for stamp in (None, 12, 13, 14):
+                new = fixture()
+                new[key]["demo"] = row if stamp is None else {**row, "since": stamp}
+                self.assertEqual(not problems(fixture(), new), stamp == 13)
+        old = fixture()
+        old["methods"]["demo"] = method
+        for k, v in (("kind", "command"), ("needs", []), ("linkOnly", True), ("onSatellite", "refused")):
+            new = copy.deepcopy(old)
+            new["methods"]["demo"][k] = v
+            self.assertTrue(problems(old, new), k)
+        self.assertTrue(problems(old, fixture()))
+        new = fixture()
+        new["routes"]["demo"] = "/v1/demo"
+        self.assertTrue(problems(fixture(), new))
+        old["methods"]["demo"]["onSatellite"] = "refused"
+        for placement in ("forward", "local"):
+            new = copy.deepcopy(old)
+            new["methods"]["demo"]["onSatellite"] = placement
+            self.assertTrue(problems(old, new))
+
+    def test_replica(self):
+        def changes(sql):
+            return list(replica.changes(replica.catalog("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);"),
+                                        replica.catalog(sql)))
+        self.assertFalse(changes("create table t (id integer primary key, a text, b text);"))
+        self.assertFalse(changes("create table t(id integer primary key,a text); create table u(id int not null);"))
+        for default in ("CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "(1 + 2)"):
+            self.assertTrue(changes(f"create table t(id integer primary key,a text,b text default {default})"))
+        self.assertFalse(changes("create table t(id integer primary key,a text,b text default 'constant')"))
+        trigger = "create trigger t after insert on t begin select 1; end;"
+        old = replica.catalog("create table t(id integer);" + trigger)
+        self.assertEqual(set(old), {("table", "t"), ("trigger", "t")})
+        self.assertTrue(list(replica.changes(old, replica.catalog("create table t(id text);" + trigger))))
+        for ddl in ("create table t(id integer primary key)", "create table t(id text primary key,a text)",
+                    "create table t(id integer primary key,a text,b text not null default '')",
+                    "create table t(id integer primary key,a text check(length(a)>1))",
+                    "create table t(id integer primary key,a text default 'changed')",
+                    "create table t(id integer primary key,a text) strict", "create table renamed(id integer)"):
+            self.assertTrue(changes(ddl), ddl)
+
+
+class GitChecks(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="ritornel-contract-")
+        self.addCleanup(self.scratch.cleanup)
+        self.root = pathlib.Path(self.scratch.name)
+        (self.root / "contract").mkdir()
+        (self.root / "crates/ritornel-contract/src").mkdir(parents=True)
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for name in ("check-contract.py", "contract_schema.py", "contract_replica.py"):
+            shutil.copy(pathlib.Path(__file__).with_name(name), scripts)
+        self.git("init", "--quiet")
+        self.snapshot(12, 12)
+        self.git("add", ".")
+        self.git("commit", "-qm", "release")
+        self.git("tag", "release")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                        "-c", "commit.gpgsign=false", *args], cwd=self.root, text=True)
+
+    def write(self, name, value):
+        (self.root / name).write_text(value, encoding="utf-8")
+
+    def check(self, ok, *args, base="release"):
+        env = os.environ.copy()
+        env.pop("RITORNEL_CONTRACT_BASE", None)
+        if base is not None:
+            env["RITORNEL_CONTRACT_BASE"] = base
+        result = subprocess.run([sys.executable, "scripts/check-contract.py", *args], cwd=self.root,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result.stderr
+
+    def snapshot(self, version, floor, **updates):
+        doc = dict(fixture(), contractVersion=version, minContractVersion=floor, **updates)
+        self.write("contract/contract.json", json.dumps(doc))
+        self.write("contract/contract.version", f"version {version}\ndigest aaaa\n")
+        self.write("contract/contract.ts", f"export const CONTRACT_VERSION = {version};\n")
+        self.write("crates/ritornel-contract/src/lib.rs", f"pub const CONTRACT_VERSION: u32 = {version};\n")
+        self.write("contract/RitornelContract.swift",
+                   f"public let CONTRACT_VERSION = {version}\npublic let MIN_CONTRACT_VERSION = {floor}\n")
+        self.write("contract/version.toml", f'min_contract_version = {floor}\nfloor_commit = ""\n')
+
+    def test_single_bump_and_floor(self):
+        self.check(True)
+        self.check(False, base="missing")
+        self.snapshot(12, 12, permissions=["read"])
+        self.check(False)
+        self.snapshot(13, 12, permissions=["read"])
+        self.check(True)
+        self.snapshot(14, 12, permissions=["read"])
+        self.check(False)
+        self.snapshot(13, 12, eventMethod="other")
+        self.check(False)
+        self.snapshot(13, 13, eventMethod="other")
+        self.check(True)
+        self.write("contract/contract.ts", "export const CONTRACT_VERSION = 14;\n")
+        self.check(False)
+
+    def test_real_wire_version_bump_preserves_owner_floor(self):
+        path = "contract/contract.json"
+        real = json.loads((pathlib.Path(__file__).resolve().parents[1] / path).read_text())
+        version = real["contractVersion"]
+        floor = real.get("minContractVersion", version)
+        self.snapshot(version, floor)
+        self.write(path, json.dumps(real))
+        self.git("add", path)
+        self.git("commit", "-qam", "real schema")
+        self.snapshot(version + 1, floor)
+        real["contractVersion"] = version + 1
+        method = next(name for name in ("album.get", "albums.get") if name in real["methods"])
+        for change in ("removed", "permissions", "required"):
+            with self.subTest(change=change):
+                doc = copy.deepcopy(real)
+                row = doc["methods"][method]
+                if change == "removed":
+                    del doc["methods"][method]
+                elif change == "permissions":
+                    row["needs"].append("new:permission")
+                else:
+                    name = row["result"]["$ref"].rsplit("/", 1)[-1]
+                    result = doc["$defs"]["fromServer"]["$defs"][name]
+                    result["properties"]["newField"] = {"type": "string"}
+                    result["required"].append("newField")
+                self.write(path, json.dumps(doc))
+                self.assertIn(f"breaks supported version {version}", self.check(False, base="HEAD"))
+
+    def test_floor_policy_required_only_in_current_checkout(self):
+        path = "contract/version.toml"
+        self.git("checkout", "--quiet", "--orphan", "historical")
+        (self.root / path).unlink()
+        self.git("add", "-u")
+        self.git("commit", "-qm", "historical release without floor policy")
+        self.assertIn(path, self.check(False, base="HEAD"))
+        self.write(path, 'min_contract_version = 12\nfloor_commit = ""\n')
+        self.check(True, base="HEAD")
+
+    def test_floor_independent_of_trunk(self):
+        # An already committed trunk mistakenly removed a released feature.
+        self.snapshot(12, 12, eventMethod="old")
+        self.git("add", ".")
+        self.git("commit", "-qm", "supported floor")
+        self.git("tag", "floor")
+        self.snapshot(13, 12, eventMethod="changed")
+        self.git("add", ".")
+        self.git("commit", "-qm", "trunk")
+        self.check(True, base="HEAD")
+        path = self.root / "contract/version.toml"
+        path.write_text(path.read_text().replace('floor_commit = ""', 'floor_commit = "floor"'))
+        self.check(False, base="HEAD")
+
+    def test_disjoint_trunks(self):
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "--quiet", "--orphan", "v0.2")
+        self.git("add", ".")
+        self.git("commit", "-qm", "v0.2")
+        self.git("update-ref", "refs/remotes/origin/v0.2", "HEAD")
+        self.check(True, base=None)
+
+
+if __name__ == "__main__":
+    unittest.main()

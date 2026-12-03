@@ -261,6 +261,12 @@ jobs:
           shared-key: platform-debug
       - name: Workspace lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Typecheck the Swift contract
+        run: swiftc -swift-version 6 -warnings-as-errors -typecheck contract/RitornelContract.swift
+      - name: Exercise Swift contract coding and feature checks
+        run: |
+          swiftc -swift-version 6 contract/RitornelContract.swift scripts/tests/contract-swift.swift -o "$RUNNER_TEMP/contract-checks"
+          "$RUNNER_TEMP/contract-checks"
       - name: Embedded iOS server
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "26.0"

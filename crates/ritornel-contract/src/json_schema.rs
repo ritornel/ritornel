@@ -27,6 +27,9 @@ use crate::{
     SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
 };
 
+#[path = "tests/source_audit.rs"]
+mod source_audit;
+
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
 
@@ -177,7 +180,7 @@ fn in_name_order(value: Value) -> Value {
 /// time or the place. `backwards` defines the methods' types in the table's
 /// order reversed, which a test uses to show that no name depends on the
 /// order.
-fn document(backwards: bool) -> Value {
+pub(super) fn document(backwards: bool) -> Value {
     let mut table = Table::default();
     visit_methods(&mut table);
     let mut sides = Sides::new();
@@ -225,6 +228,21 @@ fn document(backwards: bool) -> Value {
         .map(|role| (role.as_str().to_owned(), json!(names(role.permissions()))))
         .collect();
 
+    let mut input = sides.to_server.take_definitions(true);
+    // Both Option<T> and Option<Option<T>> admit null. Only the latter
+    // distinguishes an explicit reset from leaving the field out.
+    let fields = input.get_mut("SetSyncDeviceParams").unwrap()["properties"]
+        .as_object_mut()
+        .unwrap();
+    for key in [
+        "iconKey",
+        "coverPx",
+        "reserveBytes",
+        "limitBytes",
+        "remindAfterDays",
+    ] {
+        fields.get_mut(key).unwrap()["x-ritornel-patch"] = json!(true);
+    }
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
@@ -244,22 +262,16 @@ fn document(backwards: bool) -> Value {
         "event": event,
         "error": error,
         "$defs": {
-            TO_SERVER: { "$defs": sides.to_server.take_definitions(true) },
+            TO_SERVER: { "$defs": input },
             FROM_SERVER: { "$defs": sides.from_server.take_definitions(true) },
         },
     }))
 }
 
-/// The file's text.
-fn generate() -> String {
-    let mut text = serde_json::to_string_pretty(&document(false)).unwrap();
-    text.push('\n');
-    text
-}
-
 #[test]
 fn the_committed_json_schema_is_what_the_contract_generates() {
-    committed_is(FILE, &generate());
+    let doc = serde_json::to_string_pretty(&document(false)).unwrap();
+    committed_is(FILE, &format!("{doc}\n"));
 }
 
 /// schemars gives two types of one name a number each, in the order it
