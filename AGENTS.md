@@ -48,6 +48,6 @@ CI runs the tests in parallel on small, busy machines, Windows' slowest of all, 
 
 ## Pull requests
 
-An agent opens a pull request when the person it works for asks. The title is `type(scope): what changed`, and the body ends with the model and harness that did the work. [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest.
+An agent opens a pull request when the person it works for asks. The title is `type(scope): what changed`, and the body ends with the model and harness that did the work. Never add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges (reserve `Co-Authored-By:` for human co-authors). [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest.
 
 Keep partial work on its branch until it works end to end rather than merging something half-built onto `main`. For a feature that changes the contract or adds migrations, use one `CONTRACT_VERSION` bump and collapse migrations not yet on `main` into as few files as it needs. Changes that write the library, listening history, or backups, or send scrobbles or Now Playing, get extra review.
