@@ -988,7 +988,7 @@ impl Render for UpNextCard {
             .occlude()
             .relative()
             .size_full()
-            .children(outside(shadow, WIDTH, height, RADIUS, window))
+            .child(outside(shadow, RADIUS))
             .child(
                 div()
                     .absolute()
@@ -1098,58 +1098,62 @@ fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
 
 /// A box's outer shadow, outside it as CSS draws one: GPUI draws a shadow
 /// under the box too, which would darken a see-through card from within.
-/// The shadow is clipped to four strips round the box, as far as GPUI
-/// draws it (three deviations of its blur past its shape), and to a square
-/// at each rounded corner, all snapped to device pixels so that GPUI lays
-/// them out edge to edge. A square only approximates its corner's curve:
-/// what of it lies inside is under the card's opaque frost, except partly
-/// along the curve's antialiased edge, and faintly while the card fades in
-/// or out.
-fn outside(
-    shadow: BoxShadow,
-    width: f32,
-    height: f32,
-    radius: f32,
-    window: &Window,
-) -> Vec<gpui::Div> {
-    let snap = |length: f32| f32::from(window.pixel_snap(px(length)));
-    let reach = snap(
-        3. * f32::from(shadow.blur_radius)
-            + f32::from(shadow.spread_radius)
-            + f32::from(shadow.offset.x)
-                .abs()
-                .max(f32::from(shadow.offset.y).abs()),
-    );
-    let (width, height, corner) = (snap(width), snap(height), snap(radius));
-    let strip = |left: f32, top: f32, w: f32, h: f32| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(w))
-            .h(px(h))
-            .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .left(px(-left))
-                    .top(px(-top))
-                    .w(px(width))
-                    .h(px(height))
-                    .rounded(px(radius))
-                    .shadow(vec![shadow.clone()]),
-            )
-    };
-    vec![
-        strip(-reach, -reach, width + 2. * reach, reach),
-        strip(-reach, height, width + 2. * reach, reach),
-        strip(-reach, 0., reach, height),
-        strip(width, 0., reach, height),
-        strip(0., 0., corner, corner),
-        strip(width - corner, 0., corner, corner),
-        strip(0., height - corner, corner, corner),
-        strip(width - corner, height - corner, corner, corner),
-    ]
+/// The shadow is painted into eight clips: four strips round the box, as
+/// far as GPUI draws it (three deviations of its blur past its shape), and
+/// a square at each rounded corner. A square only approximates its
+/// corner's curve: what of it lies inside is under the card's opaque frost,
+/// except partly along the curve's antialiased edge, and faintly while the
+/// card fades in or out. The clips lie on device pixels, each drawn in by a
+/// quarter of one, so that GPUI, rounding a clip out to whole pixels, sets
+/// neighbours edge to edge and never one over the other.
+fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let scale = window.scale_factor();
+            let device = |length: f32| (length * scale).round();
+            let reach = device(
+                3. * f32::from(shadow.blur_radius)
+                    + f32::from(shadow.spread_radius)
+                    + f32::from(shadow.offset.x)
+                        .abs()
+                        .max(f32::from(shadow.offset.y).abs()),
+            );
+            let corner = device(radius);
+            let (left, top) = (device(bounds.left().into()), device(bounds.top().into()));
+            let (right, bottom) = (
+                device(bounds.right().into()),
+                device(bounds.bottom().into()),
+            );
+            let clips = [
+                (left - reach, top - reach, right + reach, top),
+                (left - reach, bottom, right + reach, bottom + reach),
+                (left - reach, top, left, bottom),
+                (right, top, right + reach, bottom),
+                (left, top, left + corner, top + corner),
+                (right - corner, top, right, top + corner),
+                (left, bottom - corner, left + corner, bottom),
+                (right - corner, bottom - corner, right, bottom),
+            ];
+            for (l, t, r, b) in clips {
+                let clip = Bounds::from_corners(
+                    gpui::point(px((l + 0.25) / scale), px((t + 0.25) / scale)),
+                    gpui::point(px((r - 0.25) / scale), px((b - 0.25) / scale)),
+                );
+                window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                    window.paint_drop_shadows(
+                        bounds,
+                        gpui::Corners::all(px(radius)),
+                        std::slice::from_ref(&shadow),
+                    );
+                });
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// Prunes cached covers not in `keep` once `pictures` grows past `MAX_PICTURES`.
