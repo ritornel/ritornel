@@ -297,7 +297,7 @@ fn pending_in(
 ) -> Result<Option<Pending>, Error> {
     let known = migrations.last().map_or(0, |last| last.version);
     let from = match migrate::recorded(connection) {
-        Ok(recorded) => recorded.last().map_or(0, |&(version, _)| version),
+        Ok(recorded) => recorded.last().map_or(0, |last| last.version),
         // Opening it will say what is wrong; a copy cannot help.
         Err(Error::ForeignDatabase) => return Ok(None),
         Err(error) => return Err(error),

@@ -326,10 +326,11 @@ pub fn fold_accents(key: &str) -> String {
 /// `text` with case and accents taken away: lower-cased, and its accents
 /// folded as the resolver folds them, so "Éclair" and "eclair", or "Røyksopp"
 /// and "Royksopp", fold the same while a mark that makes another letter in
-/// another script stays. Embedded NULs are stripped so FTS5 queries never
-/// truncate early.
+/// another script stays. Embedded NUL bytes are stripped so folded keys never
+/// truncate in C-string or search-index APIs.
+///
+/// Stored search and sort keys depend on this output staying stable.
 pub fn fold(text: &str) -> String {
-    // FTS5 treats NUL as the end of a MATCH expression, even inside quotes.
     if text.contains('\0') {
         return fold(&text.replace('\0', ""));
     }

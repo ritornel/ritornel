@@ -145,7 +145,7 @@ impl RollbackFailure {
         Ok(())
     }
 
-    fn trigger(&mut self, error: String) {
+    fn trigger(&self, error: String) {
         match self {
             Self::ExitProcess => {
                 let _ = error;
@@ -159,7 +159,7 @@ impl RollbackFailure {
     }
 }
 
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
     if let Some(msg) = payload.downcast_ref::<&str>() {
         msg
     } else if let Some(msg) = payload.downcast_ref::<String>() {
@@ -169,7 +169,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-type Job = Box<dyn FnOnce(&mut Connection, &mut RollbackFailure) -> bool + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &RollbackFailure) -> bool + Send>;
 
 /// The one thread that owns a database's write connection. A write is a
 /// closure sent to it, so writes happen one at a time, in the order they
@@ -201,7 +201,7 @@ impl Writer {
         location: &Location,
         thread_name: &str,
         migrations: &[Migration],
-        mut on_rollback_failure: RollbackFailure,
+        on_rollback_failure: RollbackFailure,
     ) -> Result<Self, Error> {
         let mut connection = location.open_writer(migrations)?;
         let (jobs, queue) = mpsc::sync_channel::<Job>(WRITER_QUEUE_BOUND);
@@ -209,7 +209,7 @@ impl Writer {
             .name(thread_name.to_owned())
             .spawn(move || {
                 for job in queue {
-                    if !job(&mut connection, &mut on_rollback_failure) {
+                    if !job(&mut connection, &on_rollback_failure) {
                         break;
                     }
                 }
@@ -370,12 +370,30 @@ impl Reader {
         impl Drop for Return<'_> {
             fn drop(&mut self) {
                 if let Some(conn) = self.conn.take() {
-                    if std::thread::panicking() && !conn.is_autocommit() {
-                        let _ = conn.execute_batch("ROLLBACK");
+                    if !conn.is_autocommit() {
+                        if !std::thread::panicking() {
+                            tracing::warn!(
+                                "pooled SQLite reader returned with an open transaction; rolling back"
+                            );
+                        }
+                        if let Err(error) = conn.execute_batch("ROLLBACK") {
+                            tracing::error!(
+                                error = %error,
+                                "failed to roll back pooled SQLite reader transaction; discarding connection"
+                            );
+                        }
                     }
-                    if let Ok(mut pool) = self.reader.pool.lock() {
-                        pool.idle.push(conn);
-                        self.reader.available.notify_one();
+                    if conn.is_autocommit() {
+                        if let Ok(mut pool) = self.reader.pool.lock() {
+                            pool.idle.push(conn);
+                            self.reader.available.notify_one();
+                        }
+                    } else {
+                        drop(conn);
+                        if let Ok(mut pool) = self.reader.pool.lock() {
+                            pool.opened = pool.opened.saturating_sub(1);
+                            self.reader.available.notify_one();
+                        }
                     }
                 }
             }
@@ -450,8 +468,9 @@ pub fn snapshot<T>(
     struct End<'a>(&'a Connection);
     impl Drop for End<'_> {
         fn drop(&mut self) {
-            // A read changes nothing, so ending it cannot lose anything.
-            let _ = self.0.execute_batch("COMMIT");
+            // ROLLBACK ends a read transaction just as cleanly as COMMIT and
+            // fails safe if called on a read-write connection.
+            let _ = self.0.execute_batch("ROLLBACK");
         }
     }
     connection.execute_batch("BEGIN")?;
@@ -750,21 +769,37 @@ mod tests {
             .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
             .unwrap();
         let reader = Reader::open(&location);
-        // A read transaction left open holds the log.
-        reader
-            .call(|connection| {
-                connection.execute_batch("BEGIN; SELECT count(*) FROM note;")?;
-                Ok(())
-            })
-            .unwrap();
-        writer
-            .call(|connection| {
-                connection.execute_batch("INSERT INTO note VALUES ('x')")?;
-                // Not the five seconds a server gives a reader to finish.
-                Ok(connection.busy_timeout(Duration::ZERO)?)
-            })
-            .unwrap();
-        assert!(matches!(writer.close(), Err(Error::CheckpointBusy)));
+        let (in_read_tx, in_read_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            // Hold a live read snapshot open while the writer attempts to checkpoint and close.
+            let reader_ref = &reader;
+            let holder = scope.spawn(move || {
+                reader_ref
+                    .call(|connection| {
+                        snapshot(connection, |connection| {
+                            let _ = notes(connection)?;
+                            in_read_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            Ok(())
+                        })
+                    })
+                    .unwrap();
+            });
+            in_read_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader did not enter snapshot");
+            writer
+                .call(|connection| {
+                    connection.execute_batch("INSERT INTO note VALUES ('x')")?;
+                    // Not the five seconds a server gives a reader to finish.
+                    Ok(connection.busy_timeout(Duration::ZERO)?)
+                })
+                .unwrap();
+            assert!(matches!(writer.close(), Err(Error::CheckpointBusy)));
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+        });
     }
 
     mod connection {
@@ -924,6 +959,37 @@ mod tests {
             for _ in 0..3 {
                 assert_eq!(reader.call(notes).unwrap(), 0);
             }
+            assert_eq!(reader.opened_count(), 1);
+        }
+
+        #[test]
+        fn open_transaction_rolls_back_on_error_return() {
+            let location = Location::memory();
+            let writer = Writer::start(&location, "test writer", &[]).unwrap();
+            writer
+                .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
+                .unwrap();
+            let reader = Reader::open(&location);
+
+            // A read closure starts a transaction and returns Err without ending it.
+            let err: Result<(), Error> = reader.call(|connection| {
+                connection.execute_batch("BEGIN; SELECT count(*) FROM note;")?;
+                Err(Error::Invalid("aborted read"))
+            });
+            assert!(matches!(err, Err(Error::Invalid(_))));
+            assert_eq!(reader.opened_count(), 1);
+
+            writer
+                .call(|connection| {
+                    Ok(connection.execute_batch("INSERT INTO note VALUES ('fresh')")?)
+                })
+                .unwrap();
+
+            // Reusing the same pooled reader sees fresh commits and starts a new snapshot cleanly.
+            let seen = reader
+                .call(|connection| snapshot(connection, notes))
+                .unwrap();
+            assert_eq!(seen, 1);
             assert_eq!(reader.opened_count(), 1);
         }
 

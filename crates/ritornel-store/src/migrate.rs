@@ -33,6 +33,10 @@ impl Migration {
     }
 }
 
+// Legacy numbered migrations remain under `crates/ritornel-engine/migrations/`
+// while the schema is unchanged so frozen migration paths and checksums stay
+// intact.
+
 /// The migrations of `server.db`.
 pub const SERVER: &[Migration] = &[
     Migration {
@@ -162,9 +166,13 @@ sql_row! {
 }
 
 sql_row! {
-    struct MigrationRecordRow {
-        version: i64,
-        checksum: Vec<u8>,
+    /// One applied migration entry from `schema_migration`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MigrationRecord {
+        /// Applied migration version number.
+        pub version: i64,
+        /// SHA-256 checksum recorded when the migration ran.
+        pub checksum: Vec<u8>,
     }
 }
 
@@ -174,25 +182,27 @@ fn pending_slice<'a>(
 ) -> Result<(i64, usize, &'a [Migration]), Error> {
     let recorded = recorded(connection)?;
     let known = migrations.last().map_or(0, |last| last.version);
-    if let Some(&(newest, _)) = recorded.last()
-        && newest > known
+    if let Some(newest) = recorded.last()
+        && newest.version > known
     {
         return Err(Error::NewerSchema {
-            found: newest,
+            found: newest.version,
             known,
         });
     }
 
     let mut shipped = migrations.iter();
-    for (version, checksum) in &recorded {
+    for entry in &recorded {
         match shipped.next() {
-            Some(migration) if migration.version != *version => {
+            Some(migration) if migration.version != entry.version => {
                 return Err(Error::MigrationGap {
                     missing: migration.version,
                 });
             }
-            Some(migration) if migration.checksum().as_slice() != checksum.as_slice() => {
-                return Err(Error::ChangedMigration { version: *version });
+            Some(migration) if migration.checksum().as_slice() != entry.checksum.as_slice() => {
+                return Err(Error::ChangedMigration {
+                    version: entry.version,
+                });
             }
             _ => {}
         }
@@ -328,7 +338,7 @@ fn apply<'a>(
 /// The ledger, oldest first: each applied migration's number and checksum.
 /// An empty database has none. A database with tables and no ledger is not
 /// ours.
-pub fn recorded(connection: &Connection) -> Result<Vec<(i64, Vec<u8>)>, Error> {
+pub fn recorded(connection: &Connection) -> Result<Vec<MigrationRecord>, Error> {
     let ledger: Option<String> = connection
         .query_row(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migration'",
@@ -345,12 +355,11 @@ pub fn recorded(connection: &Connection) -> Result<Vec<(i64, Vec<u8>)>, Error> {
             Err(Error::ForeignDatabase)
         };
     }
-    let rows =
-        MigrationRecordRow::query_all(connection, "FROM schema_migration ORDER BY version", [])?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.version, row.checksum))
-        .collect())
+    Ok(MigrationRecord::query_all(
+        connection,
+        "FROM schema_migration ORDER BY version",
+        [],
+    )?)
 }
 
 #[cfg(test)]

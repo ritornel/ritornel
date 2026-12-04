@@ -172,7 +172,9 @@ pub struct Written {
     /// Whether this is the stored result of a command that had already
     /// been carried out. Nothing was written this time.
     pub replayed: bool,
-    /// Library domains touched by this write (`InvalidationSet::NONE` on replay).
+    /// Library domains touched by this write (`InvalidationSet::NONE` on replay
+    /// or when nothing shown changed; defaults to `InvalidationSet::ALL_VISIBLE`
+    /// when a write does not declare specific domains).
     pub touched: InvalidationSet,
 }
 
@@ -184,10 +186,10 @@ pub struct Committed {
     /// The contract call or the internal writer it was, as its
     /// [`WriteRequest`] names it.
     pub method: &'static str,
-    /// Whether the write may have changed anything shown. A write that says
-    /// it did not, such as an answer that moved nothing, is told so here.
+    /// Whether the write may have changed anything shown. Always equals
+    /// `!touched.is_empty()`.
     pub shown: bool,
-    /// Library domains explicitly marked by the write via [`Write::touch`].
+    /// Library domains touched by the committed write.
     pub touched: InvalidationSet,
 }
 
@@ -222,8 +224,10 @@ pub struct Write<'a> {
     entropy: &'a dyn Entropy,
     /// Set when the write says it changed nothing shown.
     nothing_shown: Cell<bool>,
-    /// Library domains marked touched during this transaction.
-    touched: Cell<InvalidationSet>,
+    /// Domains explicitly marked via [`Write::touch`]; `None` means untagged
+    /// (fails safe to [`InvalidationSet::ALL_VISIBLE`] unless `nothing_shown`
+    /// is set).
+    touched: Cell<Option<InvalidationSet>>,
 }
 
 impl fmt::Debug for Write<'_> {
@@ -231,7 +235,7 @@ impl fmt::Debug for Write<'_> {
         f.debug_struct("Write")
             .field("rev", &self.rev)
             .field("now_ms", &self.now_ms)
-            .field("touched", &self.touched.get())
+            .field("touched", &self.touched())
             .finish_non_exhaustive()
     }
 }
@@ -258,19 +262,25 @@ impl Write<'_> {
         self.now_ms
     }
 
-    /// Says that the write changed nothing shown: no event is sent for it.
+    /// Says that the write changed nothing shown: records
+    /// [`InvalidationSet::NONE`] so no visible change event is emitted.
     pub fn changes_nothing_shown(&self) {
         self.nothing_shown.set(true);
     }
 
     /// Marks `domains` as touched by this write.
     pub fn touch(&self, domains: InvalidationSet) {
-        self.touched.set(self.touched.get().union(domains));
+        let current = self.touched.get().unwrap_or(InvalidationSet::NONE);
+        self.touched.set(Some(current | domains));
     }
 
-    /// The domains marked touched so far during this write.
+    /// The resolved domains touched by this write.
     pub fn touched(&self) -> InvalidationSet {
-        self.touched.get()
+        if self.nothing_shown.get() {
+            InvalidationSet::NONE
+        } else {
+            self.touched.get().unwrap_or(InvalidationSet::ALL_VISIBLE)
+        }
     }
 }
 
@@ -577,7 +587,12 @@ impl LibraryStore {
             cancel.check()?;
         }
         let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
-        let on_commit = self.on_commit.0.read().ok().and_then(|guard| guard.clone());
+        let on_commit = self
+            .on_commit
+            .0
+            .read()
+            .map_err(|_| Error::Corrupt("commit hook lock poisoned"))?
+            .clone();
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -588,16 +603,27 @@ impl LibraryStore {
                 write_in(&transaction, hub, &request, clock.now_ms(), &*entropy, work)?;
             transaction.commit()?;
             // The one place a write is known to have committed. A replayed
-            // command wrote nothing, so there is nothing to tell.
+            // command wrote nothing, so there is nothing to tell. Catch any
+            // hook panic here so a durable commit is never reported as failed.
             if let Some(hook) = on_commit
                 && !written.replayed
             {
-                hook(Committed {
+                let committed = Committed {
                     revision: written.revision,
                     method: request.method,
                     shown,
                     touched: written.touched,
-                });
+                };
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(committed)))
+                {
+                    tracing::error!(
+                        panic = %sqlite::panic_message(&*payload),
+                        method = request.method,
+                        revision = written.revision,
+                        "commit hook panicked after library write committed"
+                    );
+                }
             }
             Ok(written)
         })
@@ -638,7 +664,7 @@ impl LibraryStore {
                     now_ms: clock.now_ms(),
                     entropy: &*entropy,
                     nothing_shown: Cell::new(false),
-                    touched: Cell::new(InvalidationSet::NONE),
+                    touched: Cell::new(None),
                 };
                 work(&write)
             };
@@ -650,9 +676,14 @@ impl LibraryStore {
     /// Tells `hook` of every write from now on, after it commits. A second
     /// hook replaces the first.
     pub fn on_commit(&self, hook: CommitHook) {
-        if let Ok(mut guard) = self.on_commit.0.write() {
-            *guard = Some(hook);
-        }
+        let previous = match self.on_commit.0.write() {
+            Ok(mut guard) => guard.replace(hook),
+            Err(_) => {
+                tracing::error!("commit hook lock poisoned; refusing to install commit hook");
+                return;
+            }
+        };
+        drop(previous);
     }
 
     /// Whether adding a music folder needs to check it against portable devices.
@@ -804,11 +835,11 @@ fn write_in(
         now_ms,
         entropy,
         nothing_shown: Cell::new(false),
-        touched: Cell::new(InvalidationSet::NONE),
+        touched: Cell::new(None),
     };
     let result_json = work(&write)?;
-    let shown = !write.nothing_shown.get();
-    let touched = write.touched.get();
+    let touched = write.touched();
+    let shown = !touched.is_empty();
 
     let command_id = request.command.map(|command| command.id);
     transaction.execute(
@@ -1113,7 +1144,7 @@ mod tests {
                 revision: 1,
                 result_json: format!("created {library_id} at 1"),
                 replayed: false,
-                touched: InvalidationSet::NONE,
+                touched: InvalidationSet::ALL_VISIBLE,
             }
         );
 
@@ -1241,7 +1272,7 @@ mod tests {
                 revision: 2,
                 result_json: "set first at 2".to_owned(),
                 replayed: false,
-                touched: InvalidationSet::NONE,
+                touched: InvalidationSet::ALL_VISIBLE,
             }
         );
         assert_eq!(settings(&store), ["first|2"]);
@@ -1319,6 +1350,7 @@ mod tests {
             again,
             Written {
                 replayed: true,
+                touched: InvalidationSet::NONE,
                 ..first
             }
         );
@@ -1741,13 +1773,13 @@ mod tests {
             let req = request("test.touch", Some(command(0xd1, "x")));
             let written = store
                 .write(req, |write| {
-                    write.touch(InvalidationSet::METADATA | InvalidationSet::CURATION);
+                    write.touch(InvalidationSet::METADATA | InvalidationSet::RATINGS);
                     set("touched")(write)
                 })
                 .unwrap();
             assert_eq!(
                 written.touched,
-                InvalidationSet::METADATA | InvalidationSet::CURATION
+                InvalidationSet::METADATA | InvalidationSet::RATINGS
             );
             assert_eq!(
                 observed.lock().unwrap().as_slice(),
@@ -1755,7 +1787,7 @@ mod tests {
                     revision: 2,
                     method: "test.touch",
                     shown: true,
-                    touched: InvalidationSet::METADATA | InvalidationSet::CURATION,
+                    touched: InvalidationSet::METADATA | InvalidationSet::RATINGS,
                 }]
             );
 
@@ -1764,6 +1796,67 @@ mod tests {
             assert!(replay.replayed);
             assert_eq!(replay.touched, InvalidationSet::NONE);
             assert_eq!(observed.lock().unwrap().len(), 1);
+
+            // An untagged write defaults safely to ALL_VISIBLE.
+            let untagged = store
+                .write(request("test.untagged", None), set("default"))
+                .unwrap();
+            assert_eq!(untagged.touched, InvalidationSet::ALL_VISIBLE);
+
+            // A write marked nothing-shown reports NONE and shown = false.
+            let silent = store
+                .write(request("test.silent", None), |write| {
+                    write.changes_nothing_shown();
+                    set("quiet")(write)
+                })
+                .unwrap();
+            assert_eq!(silent.touched, InvalidationSet::NONE);
+            assert_eq!(
+                observed.lock().unwrap().last(),
+                Some(&Committed {
+                    revision: 4,
+                    method: "test.silent",
+                    shown: false,
+                    touched: InvalidationSet::NONE,
+                })
+            );
+        }
+
+        #[test]
+        fn hook_panic_returns_committed_write_without_command() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
+
+            let written = store
+                .write(request("test.no_cmd", None), |write| {
+                    write.touch(InvalidationSet::STATS);
+                    set("durable")(write)
+                })
+                .unwrap();
+            assert_eq!(written.revision, 2);
+            assert!(!written.replayed);
+            assert_eq!(written.touched, InvalidationSet::STATS);
+            assert_eq!(settings(&store), ["durable|2"]);
+            assert_eq!(store.meta().unwrap().revision, 2);
+        }
+
+        #[test]
+        fn hook_panic_returns_committed_write_with_command_replay() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
+
+            let req = request("test.with_cmd", Some(command(0xd4, "cmd")));
+            let written = store.write(req, set("durable-cmd")).unwrap();
+            assert_eq!(written.revision, 2);
+            assert!(!written.replayed);
+            assert_eq!(settings(&store), ["durable-cmd|2"]);
+
+            // Retrying the same command replays its receipt without re-running work.
+            let replay = store.write(req, |_| unreachable!()).unwrap();
+            assert!(replay.replayed);
+            assert_eq!(replay.revision, 2);
+            assert_eq!(replay.result_json, written.result_json);
+            assert_eq!(replay.touched, InvalidationSet::NONE);
         }
 
         #[test]

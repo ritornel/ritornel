@@ -37,6 +37,7 @@ impl std::error::Error for ColumnCountMismatch {}
 /// Advances strictly in declaration order and exposes no random-access index
 /// parameter, preventing positional drift between `SELECT` clauses and Rust
 /// decoders.
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct RowCursor<'a, 'stmt> {
     row: &'a Row<'stmt>,
@@ -98,16 +99,19 @@ pub trait SelectSpec: Sized {
         format!("SELECT {} {rest}", Self::COLUMNS)
     }
 
-    /// Runs `SELECT <COLUMNS> <rest>` and decodes the single expected row.
+    /// Runs `SELECT <COLUMNS> <rest>` via the connection's prepared-statement
+    /// cache and decodes the single expected row.
     fn query_one<P: Params>(
         connection: &Connection,
         rest: &str,
         params: P,
     ) -> rusqlite::Result<Self> {
-        connection.query_row(&Self::select_sql(rest), params, Self::decode)
+        let mut statement = connection.prepare_cached(&Self::select_sql(rest))?;
+        statement.query_row(params, Self::decode)
     }
 
-    /// Runs `SELECT <COLUMNS> <rest>` and decodes an optional row.
+    /// Runs `SELECT <COLUMNS> <rest>` via the connection's prepared-statement
+    /// cache and decodes an optional row.
     fn query_optional<P: Params>(
         connection: &Connection,
         rest: &str,
@@ -116,13 +120,14 @@ pub trait SelectSpec: Sized {
         Self::query_one(connection, rest, params).optional()
     }
 
-    /// Runs `SELECT <COLUMNS> <rest>` and collects every matching row.
+    /// Runs `SELECT <COLUMNS> <rest>` via the connection's prepared-statement
+    /// cache and collects every matching row.
     fn query_all<P: Params>(
         connection: &Connection,
         rest: &str,
         params: P,
     ) -> rusqlite::Result<Vec<Self>> {
-        let mut statement = connection.prepare(&Self::select_sql(rest))?;
+        let mut statement = connection.prepare_cached(&Self::select_sql(rest))?;
         let rows = statement.query_map(params, Self::decode)?;
         rows.collect()
     }

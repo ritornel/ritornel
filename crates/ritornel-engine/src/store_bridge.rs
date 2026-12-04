@@ -1,4 +1,4 @@
-//! Thin newtype wrappers over [`ritornel_store::ServerStore`] and
+//! Transitional newtype wrappers over [`ritornel_store::ServerStore`] and
 //! [`ritornel_store::LibraryStore`] so subsystem modules still inside
 //! `ritornel-engine` can attach inherent `impl` blocks while delegating core
 //! storage operations to `ritornel-store`.
@@ -22,12 +22,6 @@ impl Deref for ServerStore {
     type Target = ritornel_store::ServerStore;
 
     fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl AsRef<ritornel_store::ServerStore> for ServerStore {
-    fn as_ref(&self) -> &ritornel_store::ServerStore {
         &self.inner
     }
 }
@@ -82,12 +76,6 @@ impl Deref for LibraryStore {
     type Target = ritornel_store::LibraryStore;
 
     fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl AsRef<ritornel_store::LibraryStore> for LibraryStore {
-    fn as_ref(&self) -> &ritornel_store::LibraryStore {
         &self.inner
     }
 }

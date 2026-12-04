@@ -38,10 +38,19 @@ impl JobCancel {
     /// Cancellation takes precedence over shutdown so a cancelled job ends
     /// rather than waiting for the next run.
     pub fn stopped(&self) -> Option<JobStop> {
-        if let Ok(cancels) = self.cancels.lock()
-            && cancels.contains(&self.job)
-        {
-            return Some(JobStop::Cancelled);
+        match self.cancels.lock() {
+            Ok(cancels) => {
+                if cancels.contains(&self.job) {
+                    return Some(JobStop::Cancelled);
+                }
+            }
+            Err(_) => {
+                tracing::error!(
+                    job = self.job,
+                    "job cancel set lock poisoned; failing closed"
+                );
+                return Some(JobStop::Shutdown);
+            }
         }
         if self.shutdown.load(Ordering::SeqCst) {
             return Some(JobStop::Shutdown);
@@ -239,6 +248,82 @@ sql_row! {
     }
 }
 
+sql_row! {
+    struct JobTriggerRow {
+        id: i64,
+        params_json: String,
+    }
+}
+
+/// Matches SQLite's `json_extract(params_json, '$.trigger') IS NOT NULL`:
+/// rejects malformed JSON and inspects only the first `"trigger"` key in a
+/// top-level JSON object while validating the entire document.
+struct FirstTrigger(bool);
+
+impl<'de> serde::Deserialize<'de> for FirstTrigger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TriggerVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TriggerVisitor {
+            type Value = FirstTrigger;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("valid JSON")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FirstTrigger(false))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut first_trigger: Option<bool> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if first_trigger.is_none() && key == "trigger" {
+                        let value: Option<serde::de::IgnoredAny> = map.next_value()?;
+                        first_trigger = Some(value.is_some());
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(FirstTrigger(first_trigger.unwrap_or(false)))
+            }
+        }
+
+        deserializer.deserialize_any(TriggerVisitor)
+    }
+}
+
 impl TryFrom<JobRow> for Job {
     type Error = rusqlite::Error;
 
@@ -351,14 +436,18 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     // kept for good: it may be sent again for as long as the link session it
     // renewed, which no time ends.
     let mut statement = connection
-        .prepare("SELECT value_json FROM server_setting WHERE key GLOB 'handoff.load.*'")?;
-    let latest_loads: Vec<String> = statement
+        .prepare_cached("SELECT value_json FROM server_setting WHERE key GLOB 'handoff.load.*'")?;
+    let raw_loads: Vec<String> = statement
         .query_map([], sql_row::scalar::<String>)?
-        .filter_map(|row| match row {
-            Ok(raw) => serde_json::from_str::<String>(&raw).ok().map(Ok),
-            Err(error) => Some(Err(error)),
-        })
         .collect::<rusqlite::Result<_>>()?;
+    let mut latest_loads = Vec::with_capacity(raw_loads.len());
+    for raw in raw_loads {
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|_| Error::Corrupt("malformed JSON in server_setting handoff.load"))?;
+        if let serde_json::Value::String(command_id) = value {
+            latest_loads.push(command_id);
+        }
+    }
     let latest_loads_json = serde_json::to_string(&latest_loads)?;
     connection.execute(
         "WITH handoff(command_id) AS (
@@ -719,7 +808,7 @@ impl ServerStore {
     ) -> Result<Job, Error> {
         let ended = self
             .transact(move |transaction, now_ms, _| end(transaction, job, state, error, now_ms))?;
-        self.forget_cancel(job);
+        self.forget_cancel(job)?;
         Ok(ended)
     }
 
@@ -740,23 +829,27 @@ impl ServerStore {
             end(transaction, job, JobState::Succeeded, None, now_ms).map(Ok)
         })?;
         if ended.is_ok() {
-            self.forget_cancel(job);
+            self.forget_cancel(job)?;
         }
         Ok(ended)
     }
 
-    fn forget_cancel(&self, job: i64) {
-        if let Ok(mut cancels) = self.cancels.lock() {
-            cancels.remove(&job);
-        }
+    fn forget_cancel(&self, job: i64) -> Result<(), Error> {
+        self.cancels
+            .lock()
+            .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
+            .remove(&job);
+        Ok(())
     }
 
     /// Marks `job` as cancelled in memory for deterministic cancellation tests.
     #[cfg(feature = "test-helpers")]
-    pub fn mark_cancelled_for_test(&self, job: i64) {
-        if let Ok(mut cancels) = self.cancels.lock() {
-            cancels.insert(job);
-        }
+    pub fn mark_cancelled_for_test(&self, job: i64) -> Result<(), Error> {
+        self.cancels
+            .lock()
+            .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
+            .insert(job);
+        Ok(())
     }
 
     /// Whether this job has been asked to stop.
@@ -777,10 +870,11 @@ impl ServerStore {
     /// its transaction. Sees both cancels recorded already and any
     /// acknowledged while the job runs.
     pub fn job_cancel(&self, job: i64, shutdown: Arc<AtomicBool>) -> Result<JobCancel, Error> {
-        if self.cancel_requested(job)?
-            && let Ok(mut cancels) = self.cancels.lock()
-        {
-            cancels.insert(job);
+        if self.cancel_requested(job)? {
+            self.cancels
+                .lock()
+                .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
+                .insert(job);
         }
         Ok(JobCancel {
             job,
@@ -799,6 +893,9 @@ impl ServerStore {
         method: &'static str,
         id: Id,
     ) -> Result<Option<Job>, Error> {
+        if self.cancels.is_poisoned() {
+            return Err(Error::Corrupt("job cancel set lock poisoned"));
+        }
         let updated = self.transact(move |transaction, now_ms, _| {
             let Some(found) = job_by_id(transaction, id)? else {
                 return Ok(None);
@@ -821,9 +918,11 @@ impl ServerStore {
         // the caller or event stream sees it.
         if let Some(job) = &updated
             && job.state == JobState::Cancelling
-            && let Ok(mut cancels) = self.cancels.lock()
         {
-            cancels.insert(job.id);
+            self.cancels
+                .lock()
+                .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
+                .insert(job.id);
         }
         Ok(updated)
     }
@@ -905,21 +1004,16 @@ impl ServerStore {
     /// own, however far it has got: one whose params name its `trigger`.
     pub fn last_automatic_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {
         self.read(|connection| {
-            let mut statement = connection.prepare(&JobRow::select_sql(
+            let mut statement = connection.prepare_cached(&JobTriggerRow::select_sql(
                 "FROM job WHERE kind = ?1 AND dedupe_key = ?2 ORDER BY id DESC",
             ))?;
             let mut rows = statement.query((kind, dedupe_key))?;
             while let Some(row) = rows.next()? {
-                let job = Job::try_from(JobRow::decode(row)?)?;
-                let has_trigger = serde_json::from_str::<serde_json::Value>(&job.params_json)
-                    .ok()
-                    .is_some_and(|value| {
-                        value
-                            .get("trigger")
-                            .is_some_and(|trigger| !trigger.is_null())
-                    });
+                let candidate = JobTriggerRow::decode(row)?;
+                let FirstTrigger(has_trigger) = serde_json::from_str(&candidate.params_json)
+                    .map_err(|_| Error::Corrupt("malformed JSON in job.params_json"))?;
                 if has_trigger {
-                    return Ok(Some(job));
+                    return job_by_row(connection, candidate.id).map(Some);
                 }
             }
             Ok(None)
@@ -1533,5 +1627,76 @@ mod tests {
             store.failed_job_items(job.id, 10).unwrap(),
             [("a/1.flac".to_owned(), "{\"kind\":\"io\"}".to_owned())]
         );
+    }
+
+    mod receipt_pruning {
+        use super::*;
+
+        #[test]
+        fn malformed_handoff_load_fails_sweep_and_retains_receipt() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let cmd = command(0x41, "link.handoff.load");
+            store
+                .transact(move |tx, now_ms, _| {
+                    record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
+                    tx.execute(
+                        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                        ("handoff.load.player-1", "{malformed"),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            clock.set(T0 + RECEIPT_LIFE_MS + 1);
+            let swept = store.prune_receipts();
+            assert!(matches!(swept, Err(Error::Corrupt(_))), "{swept:?}");
+            assert!(store.stored_result(cmd).unwrap().is_some());
+        }
+    }
+
+    mod automatic_jobs {
+        use super::*;
+
+        #[test]
+        fn malformed_params_returns_error() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let mut job = scan("main");
+            job.params_json = "{malformed".to_owned();
+            store
+                .start_job(command(0x51, "bad"), "scan.start", job)
+                .unwrap();
+
+            let found = store.last_automatic_job("scan", "main");
+            assert!(matches!(found, Err(Error::Corrupt(_))), "{found:?}");
+        }
+
+        #[test]
+        fn duplicate_trigger_key_uses_first_value() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let mut older = scan("main");
+            older.params_json = r#"{"trigger":"watch"}"#.to_owned();
+            let (older_job, _) = store
+                .start_job(command(0x52, "old"), "scan.start", older)
+                .unwrap();
+            store
+                .finish_job(older_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            // First `"trigger"` key is null, matching SQLite json_extract's first-key lookup.
+            let mut newer = scan("main");
+            newer.params_json = r#"{"trigger":null,"trigger":"timer"}"#.to_owned();
+            let (newer_job, _) = store
+                .start_job(command(0x53, "new"), "scan.start", newer)
+                .unwrap();
+            store
+                .finish_job(newer_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            let found = store.last_automatic_job("scan", "main").unwrap().unwrap();
+            assert_eq!(found.id, older_job.id);
+        }
     }
 }
