@@ -382,15 +382,7 @@ const CLOCK_STEP_SLACK_MS: i64 = 60 * 60 * 1_000;
 /// Parses a UTC timestamp formatted by [`utc`] (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
 /// back into Unix milliseconds.
 pub(crate) fn parse_utc(text: &str) -> Option<i64> {
-    let bytes: &[u8; 24] = text.as_bytes().try_into().ok()?;
-    if bytes.get(4) != Some(&b'-')
-        || bytes.get(7) != Some(&b'-')
-        || bytes.get(10) != Some(&b'T')
-        || bytes.get(13) != Some(&b':')
-        || bytes.get(16) != Some(&b':')
-        || bytes.get(19) != Some(&b'.')
-        || bytes.get(23) != Some(&b'Z')
-    {
+    if text.len() != 24 {
         return None;
     }
     let year: i64 = text.get(0..4)?.parse().ok()?;
@@ -400,15 +392,6 @@ pub(crate) fn parse_utc(text: &str) -> Option<i64> {
     let minute: i64 = text.get(14..16)?.parse().ok()?;
     let second: i64 = text.get(17..19)?.parse().ok()?;
     let milli: i64 = text.get(20..23)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&minute)
-        || !(0..60).contains(&second)
-        || !(0..1000).contains(&milli)
-    {
-        return None;
-    }
     let (y, m) = if month <= 2 {
         (year - 1, month + 9)
     } else {
@@ -422,6 +405,7 @@ pub(crate) fn parse_utc(text: &str) -> Option<i64> {
     let ms = days
         .checked_mul(DAY_MS)?
         .checked_add(hour * 3_600_000 + minute * 60_000 + second * 1_000 + milli)?;
+    // Canonical round-trip enforces separators, field ranges, and calendar validity.
     (utc(ms) == text).then_some(ms)
 }
 
@@ -1096,6 +1080,35 @@ pub(crate) mod tests {
         }
         assert_eq!(parse_utc("2026-02-31T00:00:00.000Z"), None);
         assert_eq!(parse_utc("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn parse_utc_rejects_noncanonical_separators_signs_ranges_and_utf8() {
+        for invalid in [
+            "2026/11/15T22:33:02.123Z",
+            "2026-11-15 22:33:02.123Z",
+            "2026-11-15T22-33-02.123Z",
+            "2026-11-15T22:33:02,123Z",
+            "2026-11-15T22:33:02.123z",
+            "2026-00-01T00:00:00.000Z",
+            "2026-13-01T00:00:00.000Z",
+            "2026-01-00T00:00:00.000Z",
+            "2026-04-31T00:00:00.000Z",
+            "2026-02-29T00:00:00.000Z",
+            "2026-01-01T24:00:00.000Z",
+            "2026-01-01T23:60:00.000Z",
+            "2026-01-01T23:59:60.000Z",
+            "2026-01-01T-1:00:00.000Z",
+            "2026--1-01T00:00:00.000Z",
+            "2026-+1-01T00:00:00.000Z",
+            "+026-01-01T00:00:00.000Z",
+            "-000-01-01T00:00:00.000Z",
+            "2026-01-01T00:00:00.00é",
+            "2026-11-15T22:33:02.123Z ",
+            "2026-11-15T22:33:02.12Z",
+        ] {
+            assert_eq!(parse_utc(invalid), None, "expected None for {invalid:?}");
+        }
     }
 
     #[test]
