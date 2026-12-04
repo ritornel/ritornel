@@ -79,6 +79,10 @@ struct State {
     /// How many times `auth.getSession` answers "not approved yet" before
     /// it hands out the session.
     unapproved: u32,
+    /// When set, `auth.getSession` consumes the token on the first approved
+    /// exchange and refuses subsequent exchanges as expired.
+    consume_token_once: bool,
+    token_spent: bool,
     /// Plays sent to `track.scrobble`.
     scrobbled: Vec<FakeScrobble>,
     seen: Vec<Seen>,
@@ -174,6 +178,14 @@ impl FakeLastfm {
     /// Makes `auth.getSession` say "not approved yet" this many times.
     pub fn approve_after(&self, polls: u32) {
         lock(&self.state).unapproved = polls;
+    }
+
+    /// Makes `auth.getSession` consume the token on its first approved
+    /// exchange, matching Last.fm's one-shot desktop tokens.
+    pub fn consume_token_once(&self) {
+        let mut state = lock(&self.state);
+        state.consume_token_once = true;
+        state.token_spent = false;
     }
 
     /// The plays sent to `track.scrobble`, in order.
@@ -312,6 +324,12 @@ fn respond(state: &Mutex<State>, params: HashMap<String, String>) -> (u16, Value
             if state.unapproved > 0 {
                 state.unapproved -= 1;
                 return error(14, "This token has not been authorized");
+            }
+            if state.consume_token_once {
+                if state.token_spent {
+                    return error(15, "This token has expired");
+                }
+                state.token_spent = true;
             }
             let user = state.user.clone();
             (

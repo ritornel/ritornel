@@ -1235,56 +1235,119 @@ impl Core {
     /// response frame.
     pub(crate) fn dispatch_request(&self, session: &Session, request: Request) -> Frame {
         let outcome = self.call(session, &request.method, request.params);
+        Self::finish_request(session, request.id, outcome)
+    }
+
+    /// Answers one decoded request asynchronously.
+    ///
+    /// Session-mutating Last.fm calls run natively async so they wait on
+    /// Last.fm HTTP and the scrobbler's turn lock without occupying a blocking
+    /// pool thread; every other method runs on Tokio's blocking pool via
+    /// [`Self::dispatch_request`].
+    pub(crate) async fn dispatch_request_async(
+        core: Arc<Core>,
+        session: Arc<Session>,
+        request: Request,
+    ) -> Frame {
+        #[cfg(feature = "lastfm")]
+        if matches!(
+            MethodId::from_name(&request.method),
+            Some(
+                MethodId::LastfmSignInStart
+                    | MethodId::LastfmSignInFinish
+                    | MethodId::LastfmSignOut
+                    | MethodId::LastfmSetScrobbling
+            )
+        ) {
+            let outcome = core
+                .dispatch_lastfm_async(&session, &request.method, request.params)
+                .await;
+            return Self::finish_request(&session, request.id, outcome);
+        }
+        let id = request.id.clone();
+        match tokio::task::spawn_blocking(move || core.dispatch_request(&session, request)).await {
+            Ok(frame) => frame,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(_) => Frame::Response(Response {
+                id: Some(id),
+                outcome: Err(RpcError::new(
+                    ErrorCode::Unavailable,
+                    "the server is stopping",
+                )),
+            }),
+        }
+    }
+
+    fn finish_request(
+        session: &Session,
+        id: ritornel_contract::RequestId,
+        outcome: Result<Value, RpcError>,
+    ) -> Frame {
         if let Err(failed) = &outcome
             && failed.kind() == ErrorCode::Internal
         {
             error!(session = session.id(), error = %failed.message, "a call failed");
         }
         Frame::Response(Response {
-            id: Some(request.id),
+            id: Some(id),
             outcome,
         })
     }
 
-    /// Answers one decoded frame from a session.
-    ///
-    /// It may read the disk and the database and so may wait. A transport
-    /// runs it where waiting is allowed, never on an async worker.
-    #[cfg(test)]
-    pub(crate) fn dispatch(&self, session: &Session, frame: Frame) -> Option<Frame> {
-        match frame {
-            Frame::Request(request) => Some(self.dispatch_request(session, request)),
-            Frame::Response(response) => {
-                session.answered(response);
-                None
-            }
-            Frame::Notification(_) => None,
-        }
-    }
-
-    fn call(
-        &self,
+    #[cfg(feature = "lastfm")]
+    async fn dispatch_lastfm_async(
+        self: &Arc<Core>,
         session: &Session,
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        #[cfg(feature = "media-session")]
-        let plays = media_target::plays_on(method, params.as_ref());
-        let answer = self.call_with_known_tracks(session, method, params, false)?;
-        #[cfg(feature = "media-session")]
-        if let Some(player) = plays {
-            self.media_follows_play(session, player);
+        let method_id = self.check_call(session, method, params.as_ref())?;
+        if self.uplink().is_some()
+            && let OnSatellite::Refused(what) = method_id.info().on_satellite
+        {
+            return Err(
+                RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
+                    .with_detail("reason", "on_the_hub"),
+            );
         }
-        Ok(answer)
+        match method_id {
+            MethodId::LastfmSignInStart => {
+                run_async::<methods::LastfmSignInStart, _>(params, |_| {
+                    self.lastfm_sign_in_start_async()
+                })
+                .await
+            }
+            MethodId::LastfmSignInFinish => {
+                run_async::<methods::LastfmSignInFinish, _>(params, |params| {
+                    self.lastfm_sign_in_finish_async(session, params)
+                })
+                .await
+            }
+            MethodId::LastfmSignOut => {
+                run_async::<methods::LastfmSignOut, _>(params, |params| {
+                    self.lastfm_sign_out_async(params)
+                })
+                .await
+            }
+            MethodId::LastfmSetScrobbling => {
+                run_async::<methods::LastfmSetScrobbling, _>(params, |params| {
+                    self.lastfm_set_scrobbling_async(params)
+                })
+                .await
+            }
+            _ => Err(RpcError::new(
+                ErrorCode::Internal,
+                "unexpected async Last.fm dispatch",
+            )),
+        }
     }
 
-    fn call_with_known_tracks(
+    fn check_call(
         &self,
         session: &Session,
         method: &str,
-        mut params: Option<Value>,
-        tracks_known: bool,
-    ) -> Result<Value, RpcError> {
+        params: Option<&Value>,
+    ) -> Result<MethodId, RpcError> {
         let Some(method_id) = MethodId::from_name(method) else {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
@@ -1326,7 +1389,7 @@ impl Core {
         // A satellite's link carries only what a satellite sends, whatever
         // its permissions. Checked before anything it asks is acted on, or
         // keeps this hub awake.
-        if session.peer().is_some() && !link::from_a_link(row, params.as_ref()) {
+        if session.peer().is_some() && !link::from_a_link(row, params) {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 format!("{} is not a call a satellite's link carries", row.name),
@@ -1339,6 +1402,50 @@ impl Core {
                 self.linked_server_called(peer);
             }
         }
+        Ok(method_id)
+    }
+
+    /// Answers one decoded frame from a session.
+    ///
+    /// It may read the disk and the database and so may wait. A transport
+    /// runs it where waiting is allowed, never on an async worker.
+    #[cfg(test)]
+    pub(crate) fn dispatch(&self, session: &Session, frame: Frame) -> Option<Frame> {
+        match frame {
+            Frame::Request(request) => Some(self.dispatch_request(session, request)),
+            Frame::Response(response) => {
+                session.answered(response);
+                None
+            }
+            Frame::Notification(_) => None,
+        }
+    }
+
+    fn call(
+        &self,
+        session: &Session,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        #[cfg(feature = "media-session")]
+        let plays = media_target::plays_on(method, params.as_ref());
+        let answer = self.call_with_known_tracks(session, method, params, false)?;
+        #[cfg(feature = "media-session")]
+        if let Some(player) = plays {
+            self.media_follows_play(session, player);
+        }
+        Ok(answer)
+    }
+
+    fn call_with_known_tracks(
+        &self,
+        session: &Session,
+        method: &str,
+        mut params: Option<Value>,
+        tracks_known: bool,
+    ) -> Result<Value, RpcError> {
+        let method_id = self.check_call(session, method, params.as_ref())?;
+        let row = method_id.info();
         // Route diagnostic calls targeting a linked satellite before taking the stores.
         if matches!(
             method_id,
@@ -1903,22 +2010,34 @@ impl Core {
                     self.lastfm_status(stores)
                 })
             }
+            #[cfg(not(feature = "lastfm"))]
             MethodId::LastfmSignInStart => {
                 run::<methods::LastfmSignInStart>(params, |_| self.lastfm_sign_in_start())
             }
+            #[cfg(not(feature = "lastfm"))]
             MethodId::LastfmSignInFinish => run::<methods::LastfmSignInFinish>(params, |params| {
                 self.lastfm_sign_in_finish(session, &params)
             }),
+            #[cfg(not(feature = "lastfm"))]
             MethodId::LastfmSignOut => {
                 self.run_stored::<methods::LastfmSignOut>(external, params, |stores, params| {
                     self.lastfm_sign_out(stores, &params)
                 })
             }
+            #[cfg(feature = "lastfm")]
+            MethodId::LastfmSignInStart
+            | MethodId::LastfmSignInFinish
+            | MethodId::LastfmSignOut
+            | MethodId::LastfmSetScrobbling => Err(RpcError::new(
+                ErrorCode::Internal,
+                "Last.fm session call requires async dispatch",
+            )),
             MethodId::LastfmSync => {
                 self.run_stored::<methods::LastfmSync>(external, params, |stores, params| {
                     self.lastfm_sync(stores, session, &params, show_paths)
                 })
             }
+            #[cfg(not(feature = "lastfm"))]
             MethodId::LastfmSetScrobbling => self.run_stored::<methods::LastfmSetScrobbling>(
                 external,
                 params,
@@ -2430,6 +2549,22 @@ fn run<M: Method>(
     handler: impl FnOnce(M::Params) -> Result<M::Result, RpcError>,
 ) -> Result<Value, RpcError> {
     serde_json::to_value(handler(read_params::<M>(params)?)?).map_err(|error| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!("the result of {} could not be written: {error}", M::NAME),
+        )
+    })
+}
+
+#[cfg(feature = "lastfm")]
+async fn run_async<M: Method, Fut>(
+    params: Option<Value>,
+    handler: impl FnOnce(M::Params) -> Fut,
+) -> Result<Value, RpcError>
+where
+    Fut: std::future::Future<Output = Result<M::Result, RpcError>>,
+{
+    serde_json::to_value(handler(read_params::<M>(params)?).await?).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
             format!("the result of {} could not be written: {error}", M::NAME),
@@ -3725,13 +3860,30 @@ mod tests {
         assert_eq!(last["state"], newest);
     }
 
-    #[test]
-    fn every_method_in_the_table_has_a_handler() {
+    #[tokio::test]
+    async fn every_method_in_the_table_has_a_handler() {
         let (core, _scratch) = core();
+        let core = Arc::new(core);
         with_player(&core);
         let session = greeted(&core, SessionGrant::OWNER);
         for method in METHODS {
-            let outcome = call(&core, &session, method.name, None);
+            let request = Request {
+                id: RequestId::Number(1),
+                method: method.name.to_owned(),
+                params: None,
+            };
+            let Frame::Response(response) =
+                Core::dispatch_request_async(Arc::clone(&core), Arc::clone(&session), request)
+                    .await
+            else {
+                panic!("a request gets a response");
+            };
+            let outcome = response.outcome.map_err(|error| {
+                (
+                    error.data.code,
+                    serde_json::to_value(&error.data.details).unwrap(),
+                )
+            });
             // Answered, with the reason there is nothing to answer with.
             if method.name.starts_with("devices.")
                 && matches!(&outcome, Err((ErrorCode::Unsupported, details))

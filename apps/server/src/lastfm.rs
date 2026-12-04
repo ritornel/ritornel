@@ -75,7 +75,9 @@ pub(crate) struct Lastfm {
     problem: Option<String>,
     /// Sign-ins in progress, by the ID handed out for each.
     #[cfg(feature = "lastfm")]
-    sign_ins: std::sync::Mutex<std::collections::HashMap<ritornel_contract::Id, SignIn>>,
+    sign_ins: std::sync::Mutex<
+        std::collections::HashMap<ritornel_contract::Id, Arc<tokio::sync::Mutex<SignIn>>>,
+    >,
     /// One pending track per player, in the order their starts were reported.
     #[cfg(feature = "lastfm")]
     playing: Slots,
@@ -91,6 +93,10 @@ pub(crate) struct Lastfm {
 enum SignIn {
     /// Waiting for the listener to approve the token.
     Waiting(ritornel_lastfm::AuthToken),
+    /// Approved by Last.fm (which consumes the one-shot token), waiting to be
+    /// saved in the stores. Kept in memory across a failed write so retrying
+    /// `lastfm.signInFinish` does not re-exchange a spent token.
+    Approved(ritornel_lastfm::Account),
     /// Approved, and the session kept, for this account.
     Done(String),
 }
@@ -229,6 +235,12 @@ impl Lastfm {
     #[cfg(all(test, feature = "lastfm"))]
     pub(crate) async fn unsettled_count(&self) -> usize {
         self.state.unsettled.lock().await.len()
+    }
+
+    /// For tests: shared scrobble coordination state.
+    #[cfg(all(test, feature = "lastfm"))]
+    pub(crate) fn state(&self) -> &ScrobbleState {
+        &self.state
     }
 
     /// For the crash test: how many batches of a sync are committed before
@@ -469,10 +481,10 @@ mod enabled {
     /// stops once a change is waiting, so no batch leaves as a session
     /// that has changed since, and a change is never kept waiting long.
     ///
-    /// A change takes its turn inside a call, which holds the stores for
-    /// reading, and the scrobbler reads the stores during its turn. That is
-    /// safe because nothing waits to write the stores while the scrobbler
-    /// runs: the server stops the scrobbler before it closes them.
+    /// Both the scrobbler and session-mutating RPCs acquire this turn
+    /// asynchronously before dispatching their short store work onto Tokio's
+    /// blocking pool, so waiting on the turn never occupies a blocking thread
+    /// or holds the stores lock.
     #[derive(Debug, Default)]
     pub(crate) struct Turn {
         lock: tokio::sync::Mutex<()>,
@@ -497,21 +509,9 @@ mod enabled {
     }
 
     impl Turn {
-        /// Waits (from a blocking thread) for a batch on its way to be
-        /// recorded, and holds the scrobbler back until the change is dropped.
-        pub(crate) fn change(&self) -> Change<'_> {
-            self.changes.fetch_add(1, Ordering::SeqCst);
-            let _count = ChangeCount(&self.changes);
-            Change {
-                _held: self.lock.blocking_lock(),
-                _count,
-            }
-        }
-
-        /// Async counterpart of [`change`](Self::change), for tests running on
-        /// a Tokio task.
-        #[cfg(test)]
-        pub(crate) async fn change_async(&self) -> Change<'_> {
+        /// Waits asynchronously for a batch on its way to be recorded, and
+        /// holds the scrobbler back until the change is dropped.
+        pub(crate) async fn change(&self) -> Change<'_> {
             self.changes.fetch_add(1, Ordering::SeqCst);
             let _count = ChangeCount(&self.changes);
             Change {
@@ -540,10 +540,10 @@ mod enabled {
     #[derive(Debug, Default)]
     pub(crate) struct ScrobbleState {
         pub(crate) turn: Turn,
-        /// The account nothing is scrobbled for until then, on the monotonic
-        /// clock, because Last.fm said its daily limit was reached, refused a
+        /// Per-account monotonic deadlines until which nothing is scrobbled,
+        /// because Last.fm said the daily limit was reached, refused a
         /// request, or left a batch unanswered.
-        paused: std::sync::Mutex<Option<(Id, tokio::time::Instant)>>,
+        paused: std::sync::Mutex<std::collections::HashMap<Id, tokio::time::Instant>>,
         /// What became of the last batch sent, when it could not be recorded:
         /// recorded before anything more is sent.
         pub(super) unsettled: tokio::sync::Mutex<Vec<(i64, Settled)>>,
@@ -551,22 +551,27 @@ mod enabled {
 
     impl ScrobbleState {
         fn is_paused(&self, account: Id) -> bool {
-            lock(&self.paused).is_some_and(|(paused, until)| {
-                paused == account && tokio::time::Instant::now() < until
-            })
+            let now = tokio::time::Instant::now();
+            let mut paused = lock(&self.paused);
+            paused.retain(|_, until| now < *until);
+            paused.contains_key(&account)
         }
 
         fn pause(&self, account: Id, wait: Duration) {
-            *lock(&self.paused) = Some((account, tokio::time::Instant::now() + wait));
+            let now = tokio::time::Instant::now();
+            let mut paused = lock(&self.paused);
+            paused.retain(|_, until| now < *until);
+            paused.insert(account, now + wait);
         }
 
         #[cfg(test)]
         fn paused_remaining(&self, account: Id) -> Option<Duration> {
-            lock(&self.paused).and_then(|(paused, until)| {
-                (paused == account)
-                    .then(|| until.checked_duration_since(tokio::time::Instant::now()))
-                    .flatten()
-            })
+            let now = tokio::time::Instant::now();
+            let mut paused = lock(&self.paused);
+            paused.retain(|_, until| now < *until);
+            paused
+                .get(&account)
+                .and_then(|until| until.checked_duration_since(now))
         }
     }
 
@@ -852,31 +857,13 @@ mod enabled {
         RpcError::new(ErrorCode::Unavailable, message)
     }
 
-    /// Result of polling Last.fm for a sign-in approval.
-    #[derive(Debug)]
-    pub(crate) enum SignInExchange {
-        /// Already finished earlier: return this account name without writing.
-        AlreadyDone(String),
-        /// Waiting for the listener to approve the token.
-        Pending,
-        /// Approved: caller persists the session and calls [`Lastfm::mark_signed_in`].
-        Approved(ritornel_lastfm::Account),
-    }
-
     impl Lastfm {
-        /// Waits for a batch the scrobbler is sending to be recorded, and
-        /// holds it back while the session changes: signed out or with
-        /// scrobbling off, the change is the cutoff, and nothing more goes
-        /// out as the session before it.
-        pub(crate) fn hold(&self) -> Change<'_> {
-            self.state.turn.change()
-        }
-
-        /// Async counterpart of [`hold`](Self::hold), for tests running on a
-        /// Tokio task.
-        #[cfg(test)]
-        pub(crate) async fn hold_async(&self) -> Change<'_> {
-            self.state.turn.change_async().await
+        /// Waits asynchronously for a batch the scrobbler is sending to be
+        /// recorded, and holds it back while the session changes: signed out
+        /// or with scrobbling off, the change is the cutoff, and nothing more
+        /// goes out as the session before it.
+        pub(crate) async fn hold(&self) -> Change<'_> {
+            self.state.turn.change().await
         }
 
         /// Whether the server has an API key and secret.
@@ -909,39 +896,56 @@ mod enabled {
                 .begin_sign_in()
                 .await
                 .map_err(|error| unavailable(&error.to_string()))?;
-            lock(&self.sign_ins).insert(id, SignIn::Waiting(started.token));
+            lock(&self.sign_ins).insert(
+                id,
+                Arc::new(tokio::sync::Mutex::new(SignIn::Waiting(started.token))),
+            );
             Ok(started.approval_url)
         }
 
-        /// Exchanges the sign-in token with Last.fm without holding any local
-        /// store lock.
-        pub(crate) async fn exchange_sign_in(&self, id: Id) -> Result<SignInExchange, RpcError> {
-            let state = lock(&self.sign_ins).get(&id).cloned().ok_or_else(|| {
+        /// Finishes a sign-in: serializes concurrent finish calls for `id`,
+        /// exchanges the token with Last.fm without holding local store locks,
+        /// retains the approved account across persistence errors so retrying
+        /// never re-exchanges Last.fm's one-shot token, and hands the approved
+        /// account to `keep`.
+        pub(crate) async fn finish_sign_in<F, Fut>(
+            &self,
+            id: Id,
+            keep: F,
+        ) -> Result<Option<String>, RpcError>
+        where
+            F: FnOnce(ritornel_lastfm::Account) -> Fut,
+            Fut: Future<Output = Result<(), RpcError>>,
+        {
+            let entry = lock(&self.sign_ins).get(&id).cloned().ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     "no such sign-in on this server: start another",
                 )
             })?;
-            let token = match state {
-                SignIn::Done(account) => return Ok(SignInExchange::AlreadyDone(account)),
-                SignIn::Waiting(token) => token,
+            let mut state = entry.lock().await;
+            let account = match &*state {
+                SignIn::Done(account) => return Ok(Some(account.clone())),
+                SignIn::Approved(account) => account.clone(),
+                SignIn::Waiting(token) => {
+                    let token = token.clone();
+                    let Some(account) = self
+                        .client()?
+                        .finish_sign_in(&token)
+                        .await
+                        .map_err(|error| unavailable(&error.to_string()))?
+                    else {
+                        return Ok(None);
+                    };
+                    *state = SignIn::Approved(account.clone());
+                    account
+                }
             };
-            match self
-                .client()?
-                .finish_sign_in(&token)
-                .await
-                .map_err(|error| unavailable(&error.to_string()))?
-            {
-                Some(account) => Ok(SignInExchange::Approved(account)),
-                None => Ok(SignInExchange::Pending),
-            }
-        }
-
-        /// Records that `id` finished signing in as `account` after the session
-        /// was saved in the stores.
-        pub(crate) fn mark_signed_in(&self, id: Id, account: String) {
-            info!(%account, "signed in to Last.fm");
-            lock(&self.sign_ins).insert(id, SignIn::Done(account));
+            let name = account.name.clone();
+            keep(account).await?;
+            info!(account = %name, "signed in to Last.fm");
+            *state = SignIn::Done(name.clone());
+            Ok(Some(name))
         }
     }
 
@@ -1088,6 +1092,11 @@ mod enabled {
 
     /// Runs a claimed sync to its end, or until the server stops, which
     /// leaves it claimed for the next run to carry on from the cursor.
+    ///
+    /// Performs synchronous SQLite I/O through `JobSink` and post-sync
+    /// matching, so callers must drive it from a dedicated blocking thread
+    /// (such as `ritornel-jobs` via `Handle::block_on`) and never spawn it
+    /// directly onto a Tokio async worker.
     pub(crate) async fn run_sync(
         core: &Core,
         mut job: Job,
@@ -1209,10 +1218,6 @@ mod enabled {
                     // Stopped with the server: the next run carries on.
                     return;
                 }
-                Err(_) if stopped == Some(JobStop::Cancelled) => {
-                    return finish(JobState::Cancelled, None, Some(&summary));
-                }
-                Err(_) if stopped == Some(JobStop::Shutdown) => return,
                 Ok(synced) => {
                     summary.source_total = synced.source_total;
                     let account = session.account;
@@ -1331,9 +1336,15 @@ mod enabled {
                         None => return,
                     }
                 }
-                Err(failed) => {
-                    return finish(JobState::Failed, Some(failed.to_string()), Some(&summary));
-                }
+                Err(failed) => match stopped.or_else(|| cancel.stopped()) {
+                    Some(JobStop::Cancelled) => {
+                        return finish(JobState::Cancelled, None, Some(&summary));
+                    }
+                    Some(JobStop::Shutdown) => return,
+                    None => {
+                        return finish(JobState::Failed, Some(failed.to_string()), Some(&summary));
+                    }
+                },
             }
         }
     }
@@ -1395,6 +1406,7 @@ mod enabled {
     pub(crate) async fn scrobble_once(
         lastfm: &Lastfm,
         store: &impl ScrobbleStore,
+        client: Option<&impl ScrobbleClient>,
         stop: &AtomicBool,
     ) {
         // What was sent is recorded first, whatever has become of the
@@ -1403,7 +1415,7 @@ mod enabled {
         if !record_unsettled(&lastfm.state.unsettled, store).await {
             return;
         }
-        let Ok(client) = lastfm.client() else {
+        let Some(client) = client else {
             return;
         };
         let Some(session) = store.session().await else {
@@ -2312,7 +2324,7 @@ mod enabled {
             // The sign-out, as the call makes it: it waits for the batch on
             // its way, and once it is done nothing more leaves.
             {
-                let _held = state.turn.change_async().await;
+                let _held = state.turn.change().await;
                 // The batch on its way was sent and recorded before the
                 // change went ahead.
                 assert_eq!(sent.load(Ordering::SeqCst), 1);
@@ -2358,6 +2370,56 @@ mod enabled {
             );
             // The server stopping after the first batch: nothing more.
             assert_eq!(run(|_| Some(session("KEY_A", true)), 1).await, ["KEY_A"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_second_accounts_pause_does_not_clear_the_first_accounts_pause() {
+            let state = ScrobbleState::default();
+            let account_a = Id::from_bytes([7; 16]);
+            let account_b = Id::from_bytes([8; 16]);
+            let session_a = ServiceSession {
+                account: account_a,
+                ..session("KEY_A", true)
+            };
+            let session_b = ServiceSession {
+                account: account_b,
+                ..session("KEY_B", true)
+            };
+            let store_a = FakeStore::new(session_a.clone());
+            let limit_client = FakeClient::new(|_, plays| {
+                Ok(plays
+                    .iter()
+                    .map(|_| Outcome::Ignored {
+                        code: 5,
+                        message: "daily limit".to_owned(),
+                    })
+                    .collect())
+            });
+            send_due(&state, &store_a, &limit_client, || false).await;
+            assert_eq!(limit_client.sent_count(), 1);
+            assert_eq!(state.paused_remaining(account_a), Some(DAILY_LIMIT_WAIT));
+
+            // Switching to B and hitting an unanswered batch pauses B without
+            // erasing A's remaining hour-long daily-limit pause.
+            let store_b = FakeStore::new(session_b);
+            let fail_client =
+                FakeClient::new(|_, _| Err(Unsent::Unknown("502 Bad Gateway".to_owned())));
+            send_due(&state, &store_b, &fail_client, || false).await;
+            assert_eq!(fail_client.sent_count(), 1);
+            assert_eq!(state.paused_remaining(account_b), Some(UNANSWERED_WAIT));
+            assert_eq!(state.paused_remaining(account_a), Some(DAILY_LIMIT_WAIT));
+
+            // Switching back to A within the hour sends nothing until A's wait expires.
+            let accept = FakeClient::accept_all();
+            send_due(&state, &store_a, &accept, || false).await;
+            assert_eq!(accept.sent_count(), 0);
+            tokio::time::advance(UNANSWERED_WAIT).await;
+            assert_eq!(state.paused_remaining(account_b), None);
+            send_due(&state, &store_a, &accept, || false).await;
+            assert_eq!(accept.sent_count(), 0);
+            tokio::time::advance(DAILY_LIMIT_WAIT - UNANSWERED_WAIT).await;
+            send_due(&state, &store_a, &accept, || accept.sent_count() >= 1).await;
+            assert_eq!(accept.sent_count(), 1);
         }
     }
 }
@@ -2440,7 +2502,7 @@ async fn scrobble(core: Arc<Core>, stop: Arc<AtomicBool>) {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        scrobble_once(lastfm, &store, &stop).await;
+        scrobble_once(lastfm, &store, lastfm.client().ok(), &stop).await;
         first = false;
         let notified = lastfm.wake.notified();
         tokio::pin!(notified);

@@ -141,8 +141,8 @@ mod enabled {
     use crate::dispatch::fingerprint;
     use crate::dispatch::playback::refused;
     use crate::lastfm::{
-        Auto, IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, SERVICE, SYNC_JOB, SignInExchange, SyncJobParams,
-        Trigger, due, keep_session, ms,
+        Auto, IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, SERVICE, SYNC_JOB, SyncJobParams, Trigger, due,
+        keep_session, ms,
     };
 
     /// The most doubtful tracks one report lists.
@@ -442,65 +442,65 @@ mod enabled {
             Ok((started, created))
         }
 
-        fn lastfm_network(&self) -> Result<(&Lastfm, tokio::runtime::Handle), RpcError> {
-            let lastfm = self.lastfm_or_refuse()?;
-            if super::super::lock(&self.sessions).closed || self.with_stores(|_| ()).is_none() {
-                return Err(RpcError::new(
-                    ErrorCode::Unavailable,
-                    "the server is stopping",
-                ));
-            }
-            let runtime = self.runtime().ok_or_else(|| {
-                RpcError::new(
-                    ErrorCode::Unavailable,
-                    "this server cannot reach the network",
-                )
-            })?;
-            Ok((lastfm, runtime))
+        fn stopping_error() -> RpcError {
+            RpcError::new(ErrorCode::Unavailable, "the server is stopping")
         }
 
-        pub(in crate::dispatch) fn lastfm_sign_in_start(&self) -> Result<SignInStarted, RpcError> {
-            let (lastfm, runtime) = self.lastfm_network()?;
+        async fn blocking_stores<T: Send + 'static>(
+            self: &std::sync::Arc<Self>,
+            work: impl FnOnce(&Self, &Stores) -> Result<T, RpcError> + Send + 'static,
+        ) -> Result<T, RpcError> {
+            if super::super::lock(&self.sessions).closed {
+                return Err(Self::stopping_error());
+            }
+            let core = std::sync::Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                if super::super::lock(&core.sessions).closed {
+                    return Err(Self::stopping_error());
+                }
+                core.with_stores(|stores| work(&core, stores))
+                    .ok_or_else(Self::stopping_error)?
+            })
+            .await
+            .map_err(|_| Self::stopping_error())?
+        }
+
+        pub(in crate::dispatch) async fn lastfm_sign_in_start_async(
+            self: &std::sync::Arc<Self>,
+        ) -> Result<SignInStarted, RpcError> {
+            let lastfm = self.lastfm_or_refuse()?;
+            self.blocking_stores(|_, _| Ok(())).await?;
             let sign_in =
                 ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy).map_err(refused)?;
-            let approval_url = runtime.block_on(lastfm.begin_sign_in(sign_in))?;
+            let approval_url = lastfm.begin_sign_in(sign_in).await?;
             Ok(SignInStarted {
                 sign_in,
                 approval_url: ritornel_contract::SecretUrl::new(approval_url),
             })
         }
 
-        pub(in crate::dispatch) fn lastfm_sign_in_finish(
-            &self,
+        pub(in crate::dispatch) async fn lastfm_sign_in_finish_async(
+            self: &std::sync::Arc<Self>,
             session: &Session,
-            params: &SignInFinishParams,
+            params: SignInFinishParams,
         ) -> Result<SignInFinished, RpcError> {
-            let (lastfm, runtime) = self.lastfm_network()?;
-            let account = match runtime.block_on(lastfm.exchange_sign_in(params.sign_in))? {
-                SignInExchange::AlreadyDone(account) => Some(account),
-                SignInExchange::Pending => None,
-                SignInExchange::Approved(account) => {
-                    if super::super::lock(&self.sessions).closed {
-                        return Err(RpcError::new(
-                            ErrorCode::Unavailable,
-                            "the server is stopping",
-                        ));
-                    }
-                    self.with_stores(|stores| {
-                        let _change = lastfm.hold();
+            let lastfm = self.lastfm_or_refuse()?;
+            self.blocking_stores(|_, _| Ok(())).await?;
+            let client = session.client();
+            let account = lastfm
+                .finish_sign_in(params.sign_in, |account| async move {
+                    let _change = lastfm.hold().await;
+                    self.blocking_stores(move |_, stores| {
                         Self::library(stores, |library| {
-                            keep_session(stores.server(), library, &account, session.client())
+                            keep_session(stores.server(), library, &account, client)
                                 .map_err(refused)
                         })
-                        .map(|_| lastfm.forget_now_playing())
                     })
-                    .ok_or_else(|| {
-                        RpcError::new(ErrorCode::Unavailable, "the server is stopping")
-                    })??;
-                    lastfm.mark_signed_in(params.sign_in, account.name.clone());
-                    Some(account.name)
-                }
-            };
+                    .await?;
+                    lastfm.forget_now_playing();
+                    Ok(())
+                })
+                .await?;
             // Signed in again to the same account, the plays waiting go.
             if account.is_some() {
                 self.wake_scrobbler();
@@ -518,28 +518,34 @@ mod enabled {
             })
         }
 
-        pub(in crate::dispatch) fn lastfm_sign_out(
-            &self,
-            stores: &Stores,
-            params: &KeyParams,
+        pub(in crate::dispatch) async fn lastfm_sign_out_async(
+            self: &std::sync::Arc<Self>,
+            params: KeyParams,
         ) -> Result<SignedOut, RpcError> {
             let command = Command {
                 id: params.idempotency_key,
-                fingerprint: fingerprint::<LastfmSignOut>(params)?,
+                fingerprint: fingerprint::<LastfmSignOut>(&params)?,
             };
             // Once this answers, nothing more is sent as the session ended.
             // Sent again after a newer sign-in, it signs nothing out.
-            let change = self.lastfm().map(Lastfm::hold);
-            let changed = stores
-                .server()
-                .change_once(
-                    command,
-                    LastfmSignOut::NAME,
-                    SettingChange::SignOut {
-                        service: SERVICE.to_owned(),
-                    },
-                )
-                .map_err(refused)?;
+            let change = match self.lastfm() {
+                Some(lastfm) => Some(lastfm.hold().await),
+                None => None,
+            };
+            let changed = self
+                .blocking_stores(move |_, stores| {
+                    stores
+                        .server()
+                        .change_once(
+                            command,
+                            LastfmSignOut::NAME,
+                            SettingChange::SignOut {
+                                service: SERVICE.to_owned(),
+                            },
+                        )
+                        .map_err(refused)
+                })
+                .await?;
             if changed.now
                 && let Some(lastfm) = self.lastfm()
             {
@@ -579,55 +585,66 @@ mod enabled {
             })
         }
 
-        pub(in crate::dispatch) fn lastfm_set_scrobbling(
-            &self,
-            stores: &Stores,
-            params: &ScrobblingParams,
+        pub(in crate::dispatch) async fn lastfm_set_scrobbling_async(
+            self: &std::sync::Arc<Self>,
+            params: ScrobblingParams,
         ) -> Result<ScrobblingSet, RpcError> {
             let command = Command {
                 id: params.idempotency_key,
-                fingerprint: fingerprint::<LastfmSetScrobbling>(params)?,
+                fingerprint: fingerprint::<LastfmSetScrobbling>(&params)?,
             };
             let place = params.on.then(|| self.dir.place()).flatten();
             // Turned off, nothing more is sent once this answers. Sent again
             // after a newer change, a sign-out included, it changes nothing,
             // and answers with scrobbling as it is.
-            let change = self.lastfm().map(Lastfm::hold);
-            let was_on = stores
-                .server()
-                .service_session(SERVICE)
-                .map_err(refused)?
-                .is_some_and(|s| s.scrobble_from_ms.is_some());
-            let changed = stores
-                .server()
-                .change_once(
-                    command,
-                    LastfmSetScrobbling::NAME,
-                    SettingChange::Scrobbling {
-                        service: SERVICE.to_owned(),
-                        on: params.on,
-                        place,
-                    },
-                )
-                .map_err(|error| match error {
-                    ritornel_engine::Error::NotFound(_) => not_signed_in(),
-                    ritornel_engine::Error::NoMachineId => no_machine_id(&error),
-                    other => refused(other),
-                })?;
-            if changed.now
+            let change = match self.lastfm() {
+                Some(lastfm) => Some(lastfm.hold().await),
+                None => None,
+            };
+            let (changed_now, was_on, scrobbling_since) = self
+                .blocking_stores(move |_, stores| {
+                    let was_on = stores
+                        .server()
+                        .service_session(SERVICE)
+                        .map_err(refused)?
+                        .is_some_and(|s| s.scrobble_from_ms.is_some());
+                    let changed = stores
+                        .server()
+                        .change_once(
+                            command,
+                            LastfmSetScrobbling::NAME,
+                            SettingChange::Scrobbling {
+                                service: SERVICE.to_owned(),
+                                on: params.on,
+                                place,
+                            },
+                        )
+                        .map_err(|error| match error {
+                            ritornel_engine::Error::NotFound(_) => not_signed_in(),
+                            ritornel_engine::Error::NoMachineId => no_machine_id(&error),
+                            other => refused(other),
+                        })?;
+                    let session = stores.server().service_session(SERVICE).map_err(refused)?;
+                    Ok((
+                        changed.now,
+                        was_on,
+                        session.and_then(|s| s.scrobble_from_ms),
+                    ))
+                })
+                .await?;
+            if changed_now
                 && was_on != params.on
                 && let Some(lastfm) = self.lastfm()
             {
                 lastfm.forget_now_playing();
             }
             drop(change);
-            if changed.now {
+            if changed_now {
                 self.wake_scrobbler();
             }
-            let session = stores.server().service_session(SERVICE).map_err(refused)?;
             Ok(ScrobblingSet {
                 receipt: receipt(params.idempotency_key, ReceiptStatus::Done),
-                scrobbling_since: session.and_then(|s| s.scrobble_from_ms),
+                scrobbling_since,
             })
         }
 
@@ -740,16 +757,23 @@ mod tests {
         (core, scratch)
     }
 
-    async fn call_blocking(
+    async fn call_async(
         core: &Arc<Core>,
         session: &Arc<Session>,
         method: &str,
         params: Value,
     ) -> Result<Value, ErrorCode> {
-        let (core, session, method) = (Arc::clone(core), Arc::clone(session), method.to_owned());
-        tokio::task::spawn_blocking(move || call(&core, &session, &method, params))
-            .await
-            .unwrap()
+        let request = Request {
+            id: RequestId::Number(1),
+            method: method.to_owned(),
+            params: Some(params),
+        };
+        let Frame::Response(response) =
+            Core::dispatch_request_async(Arc::clone(core), Arc::clone(session), request).await
+        else {
+            panic!("a request gets a response");
+        };
+        response.outcome.map_err(|error| error.data.code)
     }
 
     fn call(
@@ -845,50 +869,61 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn scrobbling_is_not_turned_on_where_the_machine_cannot_be_told() {
+    #[tokio::test]
+    async fn scrobbling_is_not_turned_on_where_the_machine_cannot_be_told() {
         let clock = Arc::new(SetClock::at(T0));
-        let (mut core, _scratch, _) = hub(&clock);
-        let scrobbling = |core: &Core, byte: u8, on: bool| {
-            let session = hello(core, "cli");
-            let mut params = key(byte);
-            params["on"] = json!(on);
-            let request = Frame::Request(Request {
-                id: RequestId::Number(1),
-                method: "lastfm.setScrobbling".to_owned(),
-                params: Some(params),
-            });
-            let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
-                panic!("a request gets a response");
-            };
-            response.outcome.map_err(|error| {
-                let reason = error.data.details["reason"].as_str().unwrap().to_owned();
-                (error.data.code, reason)
-            })
+        let (core, _scratch, _) = hub(&clock);
+        let mut core = Arc::new(core);
+        let scrobbling = |core: &Arc<Core>, byte: u8, on: bool| {
+            let core = Arc::clone(core);
+            async move {
+                let session = hello(&core, "cli");
+                let mut params = key(byte);
+                params["on"] = json!(on);
+                let request = Request {
+                    id: RequestId::Number(1),
+                    method: "lastfm.setScrobbling".to_owned(),
+                    params: Some(params),
+                };
+                let Frame::Response(response) =
+                    Core::dispatch_request_async(core, session, request).await
+                else {
+                    panic!("a request gets a response");
+                };
+                response.outcome.map_err(|error| {
+                    let reason = error.data.details["reason"].as_str().unwrap().to_owned();
+                    (error.data.code, reason)
+                })
+            }
         };
         let since = |core: &Core| {
             core.with_stores(|stores| stores.server().service_session(SERVICE).unwrap())
                 .unwrap()
                 .and_then(|session| session.scrobble_from_ms)
         };
-        scrobbling(&core, 0xa1, true).unwrap();
-        scrobbling(&core, 0xa2, false).unwrap();
-        core.dir = core.dir.clone().on_machine(|| None);
+        scrobbling(&core, 0xa1, true).await.unwrap();
+        scrobbling(&core, 0xa2, false).await.unwrap();
+        let inner = Arc::get_mut(&mut core).unwrap();
+        inner.dir = inner.dir.clone().on_machine(|| None);
         // Sent again, what was done answers as it did. A new one is refused,
         // with nothing kept of it, and turning it off is not.
-        assert!(scrobbling(&core, 0xa1, true).is_ok());
+        assert!(scrobbling(&core, 0xa1, true).await.is_ok());
         let no_machine = (ErrorCode::Unavailable, "no_machine_id".to_owned());
-        assert_eq!(scrobbling(&core, 0xa3, true), Err(no_machine));
+        assert_eq!(scrobbling(&core, 0xa3, true).await, Err(no_machine));
         assert_eq!(since(&core), None);
-        scrobbling(&core, 0xa4, false).unwrap();
+        scrobbling(&core, 0xa4, false).await.unwrap();
         // Signed out, that is what it says.
         core.with_stores(|stores| stores.server().remove_service_session(SERVICE).unwrap());
         let signed_out = (ErrorCode::Unavailable, "not_signed_in".to_owned());
-        assert_eq!(scrobbling(&core, 0xa3, true), Err(signed_out));
+        assert_eq!(scrobbling(&core, 0xa3, true).await, Err(signed_out));
         // The machine told again, the same command turns it on.
         sign_in(&core);
-        core.dir = core.dir.clone().on_machine(|| Some("a machine".to_owned()));
-        scrobbling(&core, 0xa3, true).unwrap();
+        let inner = Arc::get_mut(&mut core).unwrap();
+        inner.dir = inner
+            .dir
+            .clone()
+            .on_machine(|| Some("a machine".to_owned()));
+        scrobbling(&core, 0xa3, true).await.unwrap();
         assert!(since(&core).is_some());
     }
 
@@ -896,44 +931,57 @@ mod tests {
         call(core, session, "lastfm.status", json!({})).unwrap()["import"].clone()
     }
 
-    #[test]
-    fn a_settings_command_sent_again_never_undoes_a_newer_one() {
+    #[tokio::test]
+    async fn a_settings_command_sent_again_never_undoes_a_newer_one() {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, cli) = hub(&clock);
+        let core = Arc::new(core);
         let scrobbling = |byte: u8, on: bool| {
-            let mut params = key(byte);
-            params["on"] = json!(on);
-            call(&core, &cli, "lastfm.setScrobbling", params)
+            let (core, cli) = (Arc::clone(&core), Arc::clone(&cli));
+            async move {
+                let mut params = key(byte);
+                params["on"] = json!(on);
+                call_async(&core, &cli, "lastfm.setScrobbling", params).await
+            }
         };
         let on = || {
             call(&core, &cli, "lastfm.status", json!({})).unwrap()["scrobblingSince"].is_number()
         };
         // On with A, off with B, then A again, as a client retrying a reply
         // it lost would: it stays off.
-        scrobbling(0xa1, true).unwrap();
-        scrobbling(0xb1, false).unwrap();
-        let again = scrobbling(0xa1, true).unwrap();
+        scrobbling(0xa1, true).await.unwrap();
+        scrobbling(0xb1, false).await.unwrap();
+        let again = scrobbling(0xa1, true).await.unwrap();
         assert!(!on());
         assert_eq!(again["scrobblingSince"], Value::Null);
         // The same key with other params is refused.
-        assert_eq!(scrobbling(0xb1, true), Err(ErrorCode::IdempotencyMismatch));
+        assert_eq!(
+            scrobbling(0xb1, true).await,
+            Err(ErrorCode::IdempotencyMismatch)
+        );
         assert!(!on());
 
         // Sent again once signed out, it answers as it is, and a new one is
         // refused, with nothing kept of it.
-        call(&core, &cli, "lastfm.signOut", key(0xa4)).unwrap();
-        assert!(scrobbling(0xa1, true).is_ok());
-        assert_eq!(scrobbling(0xc1, true), Err(ErrorCode::Unavailable));
+        call_async(&core, &cli, "lastfm.signOut", key(0xa4))
+            .await
+            .unwrap();
+        assert!(scrobbling(0xa1, true).await.is_ok());
+        assert_eq!(scrobbling(0xc1, true).await, Err(ErrorCode::Unavailable));
         sign_in(&core);
-        scrobbling(0xc1, true).unwrap();
+        scrobbling(0xc1, true).await.unwrap();
         assert!(on());
-        scrobbling(0xc2, false).unwrap();
+        scrobbling(0xc2, false).await.unwrap();
 
         // A sign-out sent again after a new sign-in signs nothing out.
-        let signed_out = call(&core, &cli, "lastfm.signOut", key(0xa2)).unwrap();
+        let signed_out = call_async(&core, &cli, "lastfm.signOut", key(0xa2))
+            .await
+            .unwrap();
         assert_eq!(signed_out["wasSignedIn"], true);
         sign_in(&core);
-        let again = call(&core, &cli, "lastfm.signOut", key(0xa2)).unwrap();
+        let again = call_async(&core, &cli, "lastfm.signOut", key(0xa2))
+            .await
+            .unwrap();
         assert_eq!(again["wasSignedIn"], true);
         let status = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status["account"], "someone");
@@ -1223,12 +1271,12 @@ mod tests {
         };
 
         // The account is added by whoever finished signing in to it.
-        let started = call_blocking(&core, &agent, "lastfm.signInStart", json!({}))
+        let started = call_async(&core, &agent, "lastfm.signInStart", json!({}))
             .await
             .unwrap();
         let mut finish = key(0x31);
         finish["signIn"] = started["signIn"].clone();
-        let done = call_blocking(&core, &agent, "lastfm.signInFinish", finish)
+        let done = call_async(&core, &agent, "lastfm.signInFinish", finish)
             .await
             .unwrap();
         assert_eq!(done["account"], "someone");
@@ -1316,12 +1364,12 @@ mod tests {
                 .unwrap()
         });
         lastfm.leave_unsettled(left()).await;
-        crate::lastfm::scrobble_once(lastfm, &store, &stop).await;
+        crate::lastfm::scrobble_once(lastfm, &store, lastfm.client().ok(), &stop).await;
         assert_eq!(lastfm.unsettled_count().await, 0);
         // Signed out, the same.
         core.with_stores(|stores| stores.server().remove_service_session(SERVICE).unwrap());
         lastfm.leave_unsettled(left()).await;
-        crate::lastfm::scrobble_once(lastfm, &store, &stop).await;
+        crate::lastfm::scrobble_once(lastfm, &store, lastfm.client().ok(), &stop).await;
         assert_eq!(lastfm.unsettled_count().await, 0);
     }
 
@@ -1404,10 +1452,11 @@ mod tests {
         assert_eq!(listed["sources"], json!([]));
     }
 
-    #[test]
-    fn restore_holds_are_reported_and_auto_imported_per_account() {
+    #[tokio::test]
+    async fn restore_holds_are_reported_and_auto_imported_per_account() {
         let clock = Arc::new(SetClock::at(T0));
         let (core, scratch, cli) = hub(&clock);
+        let core = Arc::new(core);
         let sign_in_as = |name: &str, key_str: &str| {
             core.with_library(|server, library| {
                 let account = library.ensure_service_account(SERVICE, name, None).unwrap();
@@ -1441,7 +1490,9 @@ mod tests {
         sign_in_as("someone", "k1");
         let mut on = key(0x61);
         on["on"] = json!(true);
-        call(&core, &cli, "lastfm.setScrobbling", on).unwrap();
+        call_async(&core, &cli, "lastfm.setScrobbling", on)
+            .await
+            .unwrap();
 
         let backup_at = T0 + 10 * MINUTE;
         let restored_at = T0 + 15 * MINUTE;
@@ -1471,7 +1522,9 @@ mod tests {
         sign_in_as("another", "k2");
         let mut on_b = key(0x62);
         on_b["on"] = json!(true);
-        call(&core, &cli, "lastfm.setScrobbling", on_b).unwrap();
+        call_async(&core, &cli, "lastfm.setScrobbling", on_b)
+            .await
+            .unwrap();
         let status_b = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status_b["waitingForImportSince"], json!(restored_at));
         assert_eq!(status_b["import"]["next"], json!(restored_at));
@@ -1489,5 +1542,302 @@ mod tests {
         );
         let status_b_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status_b_free["waitingForImportSince"], Value::Null);
+    }
+
+    #[test]
+    fn sign_out_does_not_deadlock_a_single_blocking_thread_while_a_batch_settles() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use ritornel_lastfm::{NotShown, Outcome, Playing, Sent, SessionKey, ToScrobble, Unsent};
+
+        use crate::lastfm::{CoreScrobbleStore, ScrobbleClient, send_due};
+
+        struct GatedClient {
+            entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            sent: Arc<AtomicUsize>,
+        }
+
+        impl ScrobbleClient for GatedClient {
+            async fn scrobble(&self, _: &SessionKey, plays: &[ToScrobble]) -> Result<Sent, Unsent> {
+                self.sent.fetch_add(1, Ordering::SeqCst);
+                if let Some(entered) = self.entered.lock().unwrap().take() {
+                    let _ = entered.send(());
+                }
+                let release = self.release.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                Ok(plays
+                    .iter()
+                    .map(|play| Outcome::Accepted {
+                        artist: play.artist.clone(),
+                        title: play.title.clone(),
+                    })
+                    .collect())
+            }
+
+            async fn now_playing(&self, _: &SessionKey, _: &Playing) -> Result<(), NotShown> {
+                Ok(())
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let h = now_playing::Hub::new();
+            h.sign_in().await;
+            h.switch(0x70, true).await;
+            // Stage two plays (two batches if limited, or verify one batch settles
+            // cleanly on the single blocking thread while sign-out is waiting).
+            let appearance: ritornel_contract::Id =
+                serde_json::from_value(h.songs[0]["appearanceId"].clone()).unwrap();
+            let peer = h.peer(0x71, false);
+            let copies = call(
+                &h.core,
+                &peer,
+                "link.copies",
+                json!({ "appearance": appearance }),
+            )
+            .unwrap();
+            let copy = &copies["copies"][0];
+            let id = |v: &Value| {
+                v.as_str()
+                    .unwrap()
+                    .parse::<ritornel_contract::Id>()
+                    .unwrap()
+            };
+            let start = T0 + MINUTE;
+            h.clock.set(start + MINUTE);
+            h.core
+                .with_library(|server, library| {
+                    let record = ritornel_engine::ListenRecord {
+                        v: ritornel_engine::LISTEN_RECORD_VERSION,
+                        listen_id: ritornel_contract::Id::from_bytes([0x72; 16]),
+                        listener: library.default_listener().unwrap().unwrap(),
+                        actor_session: None,
+                        played_on_server: h.core.server_id(),
+                        appearance,
+                        asset: id(&copy["assetId"]),
+                        copy_kind: "master".to_owned(),
+                        player: None,
+                        device_kind: None,
+                        via: None,
+                        source_item: id(&copy["sourceItemId"]),
+                        source_revision: copy["revision"].as_i64().unwrap(),
+                        started_at_ms: start,
+                        zone: Some("Europe/Helsinki".to_owned()),
+                        started_mono_ms: start - T0,
+                        boot: ritornel_contract::Id::from_bytes([0xb0; 16]),
+                        start_reason: "user_pick".to_owned(),
+                        continues: None,
+                        start_position_ms: 0,
+                        track_duration_ms: 43_100,
+                        ms_played: 43_000,
+                        heard_ranges: vec![[0, 43_000]],
+                        heard_ranges_approximate: false,
+                        max_position_ms: 43_000,
+                        seek_count: 0,
+                        pause_count: 0,
+                        end_position_ms: 43_000,
+                        end_reason: "finished".to_owned(),
+                        ended_at_ms: start + 43_000,
+                        handoff_mono_ms: None,
+                        ended_mono_ms: Some(start - T0 + 43_000),
+                        context_kind: "album".to_owned(),
+                        context_ref: None,
+                        shuffle: false,
+                    };
+                    library
+                        .ingest(ritornel_engine::Observations::Listen {
+                            record: &record,
+                            stamps: ritornel_engine::SendStamps {
+                                sent_at_ms: start + MINUTE,
+                                sent_mono_ms: start - T0 + MINUTE,
+                                sent_boot: ritornel_contract::Id::from_bytes([0xb0; 16]),
+                            },
+                        })
+                        .unwrap();
+                    let session = server.service_session(SERVICE).unwrap().unwrap();
+                    library
+                        .plan_deliveries(session.account, session.scrobble_from_ms.unwrap())
+                        .unwrap();
+                })
+                .unwrap();
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let sent = Arc::new(AtomicUsize::new(0));
+            let scrobbler = tokio::spawn({
+                let core = Arc::clone(&h.core);
+                let sent = Arc::clone(&sent);
+                async move {
+                    let store = CoreScrobbleStore(Arc::clone(&core));
+                    let client = GatedClient {
+                        entered: Mutex::new(Some(entered_tx)),
+                        release: Mutex::new(Some(release_rx)),
+                        sent,
+                    };
+                    send_due(core.lastfm().unwrap().state(), &store, &client, || false).await;
+                }
+            });
+            entered_rx.await.unwrap();
+
+            // Production sign-out waits on `Turn` asynchronously without
+            // taking the runtime's single blocking thread.
+            let sign_out = tokio::spawn({
+                let (core, cli) = (Arc::clone(&h.core), Arc::clone(&h.cli));
+                async move { call_async(&core, &cli, "lastfm.signOut", key(0x73)).await }
+            });
+            // Let `signOut` reach `Turn::change().await`.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            // Now let the accepted batch settle on the single blocking thread.
+            let _ = release_tx.send(());
+            let (scrobbler_done, sign_out_done) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(scrobbler, sign_out)
+                })
+                .await
+                .expect("sign-out deadlocked against batch settlement on a 1-thread blocking pool");
+            scrobbler_done.unwrap();
+            assert_eq!(sign_out_done.unwrap().unwrap()["wasSignedIn"], true);
+            assert_eq!(sent.load(Ordering::SeqCst), 1);
+            assert!(
+                h.core
+                    .with_stores(|s| s.server().service_session(SERVICE).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn sign_in_finish_retains_approved_account_when_persistence_fails() {
+        use ritornel_lastfm::fake::FakeLastfm;
+
+        let fake = FakeLastfm::start("someone", Vec::new());
+        fake.consume_token_once();
+        let clock = Arc::new(SetClock::at(T0));
+        // No library created yet, so `keep_session` fails after Last.fm
+        // consumes the one-shot token.
+        let (core, _scratch) = server_at(&clock, fake.base_url());
+        let core = Arc::new(core);
+        let cli = hello(&core, "cli");
+
+        let started = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        let mut finish = key(0x81);
+        finish["signIn"] = started["signIn"].clone();
+        assert_eq!(
+            call_async(&core, &cli, "lastfm.signInFinish", finish.clone()).await,
+            Err(ErrorCode::Unavailable)
+        );
+        let get_session_calls = || {
+            fake.seen()
+                .into_iter()
+                .filter(|seen| seen.method.eq_ignore_ascii_case("auth.getSession"))
+                .count()
+        };
+        assert_eq!(get_session_calls(), 1);
+
+        // Once persistence can succeed, retrying finishes without re-exchanging
+        // the already-spent token.
+        call(&core, &cli, "library.create", key(0x82)).unwrap();
+        let mut retry = key(0x83);
+        retry["signIn"] = started["signIn"].clone();
+        let done = call_async(&core, &cli, "lastfm.signInFinish", retry)
+            .await
+            .unwrap();
+        assert_eq!(done["account"], "someone");
+        assert_eq!(get_session_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sync_network_error_during_shutdown_or_cancellation_does_not_mark_failed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use ritornel_contract::Id;
+        use ritornel_engine::{Command, Fingerprint};
+
+        for cancel_instead_of_shutdown in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let clock = Arc::new(SetClock::at(T0));
+            let (core, _scratch) = server_at(&clock, format!("http://{addr}/2.0/"));
+            let core = Arc::new(core);
+            let cli = hello(&core, "cli");
+            call(&core, &cli, "library.create", key(0x90)).unwrap();
+            sign_in(&core);
+            set_zone(&core, &cli);
+            call(&core, &cli, "lastfm.sync", key(0x91)).unwrap();
+            let job = core
+                .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0x92; 16])))
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let public_id = job.public_id;
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let server_core = Arc::clone(&core);
+            let server_shutdown = Arc::clone(&shutdown);
+            // Accept the initial history request, flip shutdown/cancel, then
+            // return a non-retryable Last.fm error so `scrobl` fails at once.
+            let responder = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    if cancel_instead_of_shutdown {
+                        server_core
+                            .with_stores(|stores| {
+                                stores
+                                    .server()
+                                    .cancel_job(
+                                        Command {
+                                            id: Id::from_bytes([0x93; 16]),
+                                            fingerprint: Fingerprint::of("jobs.cancel", b"{}"),
+                                        },
+                                        "jobs.cancel",
+                                        public_id,
+                                    )
+                                    .unwrap()
+                                    .unwrap()
+                            })
+                            .unwrap();
+                    } else {
+                        server_shutdown.store(true, Ordering::SeqCst);
+                    }
+                    let body = r#"{"error":10,"message":"Invalid API key"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.flush();
+                }
+            });
+
+            crate::lastfm::run_sync(&core, job, &shutdown).await;
+            responder.join().unwrap();
+
+            let ended = core
+                .with_stores(|stores| stores.server().job(public_id).unwrap().unwrap())
+                .unwrap();
+            let expected = if cancel_instead_of_shutdown {
+                JobState::Cancelled
+            } else {
+                JobState::Running
+            };
+            assert_eq!(ended.state, expected, "job error: {:?}", ended.error);
+        }
     }
 }

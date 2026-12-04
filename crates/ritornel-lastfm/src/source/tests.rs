@@ -17,7 +17,7 @@ const NOW: u64 = 1_800_000_000;
 /// writes nothing, its cursor included.
 #[derive(Default)]
 struct Memory {
-    on_stop_check: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    on_stop_check: Option<Box<dyn Fn() -> bool + Send>>,
     records: BTreeMap<Vec<u8>, ImportRecord>,
     cursor: Option<String>,
     writes: usize,

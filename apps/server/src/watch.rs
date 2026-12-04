@@ -927,6 +927,10 @@ pub(crate) struct Watching {
     /// The last scan claimed, and when, by the monotonic clock: before its
     /// walk. One worker runs scans, one at a time.
     claimed: Mutex<Option<(Id, i64)>>,
+    /// Incremented whenever watching is turned off, so a fast off/on toggle
+    /// between watcher passes still rotates the watch epoch and invalidates
+    /// earlier picture imports.
+    disabled_generation: AtomicU64,
 }
 
 impl Watching {
@@ -939,7 +943,16 @@ impl Watching {
             shown: Mutex::new((None, Vec::new())),
             began: Instant::now(),
             claimed: Mutex::new(None),
+            disabled_generation: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn note_disabled(&self) {
+        self.disabled_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn disabled_generation(&self) -> u64 {
+        self.disabled_generation.load(Ordering::SeqCst)
     }
 
     /// The monotonic clock's time, in milliseconds.
@@ -1048,17 +1061,34 @@ fn backend(run: &WatchRun, signals: Signals) -> Box<dyn Backend> {
 }
 
 /// Mutable state carried across blocking watch passes.
-struct Step {
+struct WatchPass {
     state: Option<Watch>,
     /// The folders are read again when woken, and at least every minute.
     look: bool,
     looked_ms: i64,
+    /// Last observed `Watching::disabled_generation`, so a fast off/on toggle
+    /// between passes tears down and rotates the epoch.
+    seen_disabled: u64,
 }
 
 type ImportAsk = (ImportId, Folder, AutoTrigger);
 type ImportDone = (Key, ImportId, Option<AutoRun>);
 
-impl Step {
+struct ActiveImport {
+    key: Key,
+    id: ImportId,
+    trigger: AutoTrigger,
+    started_at: i64,
+    handle: JoinHandle<Option<AutoRun>>,
+}
+
+struct PassResult {
+    pass: WatchPass,
+    asks: Vec<ImportAsk>,
+    wait: Duration,
+}
+
+impl WatchPass {
     fn apply(&mut self, core: &Core, batch: Vec<Signal>, overflowed: bool) -> bool {
         let Some(watching) = core.watching() else {
             return false;
@@ -1092,33 +1122,48 @@ impl Step {
 
 /// Runs one blocking watch pass (store queries, filesystem checks, scan
 /// queueing, and status update) off Tokio's async workers.
-fn run_step(
+fn run_pass(
     core: &Core,
-    mut step: Step,
+    mut pass: WatchPass,
     finished: Vec<ImportDone>,
     epoch: &AtomicU64,
-) -> (Step, Vec<ImportAsk>, Duration) {
+) -> PassResult {
     let Some(watching) = core.watching() else {
-        return (step, Vec::new(), IDLE);
+        return PassResult {
+            pass,
+            asks: Vec::new(),
+            wait: IDLE,
+        };
     };
     let now = || Now {
         wall_ms: core.now_ms(),
         mono_ms: watching.mono_ms(),
     };
+    let disabled_gen = watching.disabled_generation();
+    if disabled_gen != pass.seen_disabled {
+        pass.seen_disabled = disabled_gen;
+        if pass.state.take().is_some() {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     let at = now();
     match core.watch_off() {
         Some(why) => {
-            if step.state.take().is_some() {
+            if pass.state.take().is_some() {
                 epoch.fetch_add(1, Ordering::SeqCst);
                 info!(why = %why, "stopped watching the library's folders");
             }
             watching.show(Some(why), Vec::new());
-            (step, Vec::new(), IDLE)
+            PassResult {
+                pass,
+                asks: Vec::new(),
+                wait: IDLE,
+            }
         }
         None => {
-            let watch = step.state.get_or_insert_with(|| {
+            let watch = pass.state.get_or_insert_with(|| {
                 info!("watching the library's folders");
-                step.look = true;
+                pass.look = true;
                 let epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut watch = Watch::in_epoch(
                     backend(&watching.run, watching.signals.clone()),
@@ -1131,11 +1176,11 @@ fn run_step(
             for (key, id, run) in finished {
                 watch.imported(&key, id, run);
             }
-            if step.look || at.mono_ms.saturating_sub(step.looked_ms) >= ms(IDLE) {
+            if pass.look || at.mono_ms.saturating_sub(pass.looked_ms) >= ms(IDLE) {
                 if let Some(found) = core.watched_folders() {
                     watch.refresh(found, at);
                 }
-                (step.look, step.looked_ms) = (false, at.mono_ms);
+                (pass.look, pass.looked_ms) = (false, at.mono_ms);
             }
             tick(core, watch, at);
             let asks = watch.take_imports();
@@ -1143,59 +1188,92 @@ fn run_step(
             let wait = watch
                 .next_wait(now().mono_ms)
                 .map_or(IDLE, |wait| wait.min(IDLE));
-            (step, asks, wait)
+            PassResult { pass, asks, wait }
         }
     }
 }
 
 async fn next_import(
-    active: &mut Option<(Key, ImportId, JoinHandle<Option<AutoRun>>)>,
-) -> Option<AutoRun> {
+    active: &mut Option<ActiveImport>,
+) -> Result<Option<AutoRun>, tokio::task::JoinError> {
     match active {
-        Some((_, _, handle)) => handle.await.ok().flatten(),
+        Some(active) => (&mut active.handle).await,
         None => std::future::pending().await,
     }
 }
 
+fn spawn_import(
+    core: Arc<Core>,
+    epoch: Arc<AtomicU64>,
+    stop: watch::Receiver<bool>,
+    expected_disabled: u64,
+    id: ImportId,
+    folder: Folder,
+    trigger: AutoTrigger,
+) -> ActiveImport {
+    let (key, started_at) = (folder.key(), core.now_ms());
+    let handle = tokio::task::spawn_blocking(move || {
+        (!*stop.borrow()
+            && epoch.load(Ordering::SeqCst) == id.0
+            && core
+                .watching()
+                .is_some_and(|w| w.disabled_generation() == expected_disabled)
+            && core.watch_off().is_none())
+        .then(|| core.auto_import(&folder, trigger))
+    });
+    ActiveImport {
+        key,
+        id,
+        trigger,
+        started_at,
+        handle,
+    }
+}
+
 async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::Receiver<bool>) {
-    let Some(dropped) = core.watching().map(|w| Arc::clone(&w.signals.dropped)) else {
+    let Some((dropped, seen_disabled)) = core
+        .watching()
+        .map(|w| (Arc::clone(&w.signals.dropped), w.disabled_generation()))
+    else {
         return;
     };
     let epoch = Arc::new(AtomicU64::new(0));
-    let mut step = Step {
+    let mut pass = WatchPass {
         state: None,
         look: true,
         looked_ms: i64::MIN,
+        seen_disabled,
     };
     let mut pending_imports: VecDeque<ImportAsk> = VecDeque::new();
     let mut finished_imports: Vec<ImportDone> = Vec::new();
-    let mut active_import: Option<(Key, ImportId, JoinHandle<Option<AutoRun>>)> = None;
+    let mut active_import: Option<ActiveImport> = None;
 
     while !*stop.borrow() {
-        let (step_core, step_epoch, step_done) = (
+        let (pass_core, pass_epoch, pass_done) = (
             Arc::clone(&core),
             Arc::clone(&epoch),
             std::mem::take(&mut finished_imports),
         );
-        let Ok((next, asks, wait)) =
-            tokio::task::spawn_blocking(move || run_step(&step_core, step, step_done, &step_epoch))
+        let Ok(result) =
+            tokio::task::spawn_blocking(move || run_pass(&pass_core, pass, pass_done, &pass_epoch))
                 .await
         else {
-            if let Some((_, _, handle)) = active_import {
-                let _ = handle.await;
+            if let Some(active) = active_import {
+                let _ = active.handle.await;
             }
             return;
         };
-        step = next;
+        pass = result.pass;
         if *stop.borrow() {
             break;
         }
 
-        if step.state.is_none() {
+        if pass.state.is_none() {
             pending_imports.clear();
         } else {
-            pending_imports.extend(asks);
+            pending_imports.extend(result.asks);
             let current_epoch = epoch.load(Ordering::SeqCst);
+            let expected_disabled = pass.seen_disabled;
             while active_import.is_none() {
                 let Some((id, folder, trigger)) = pending_imports.pop_front() else {
                     break;
@@ -1203,29 +1281,37 @@ async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::
                 if id.0 != current_epoch {
                     continue;
                 }
-                let (key, import_core, import_epoch) =
-                    (folder.key(), Arc::clone(&core), Arc::clone(&epoch));
-                let handle = tokio::task::spawn_blocking(move || {
-                    (import_epoch.load(Ordering::SeqCst) == id.0
-                        && import_core.watch_off().is_none())
-                    .then(|| import_core.auto_import(&folder, trigger))
-                });
-                active_import = Some((key, id, handle));
+                active_import = Some(spawn_import(
+                    Arc::clone(&core),
+                    Arc::clone(&epoch),
+                    stop.clone(),
+                    expected_disabled,
+                    id,
+                    folder,
+                    trigger,
+                ));
             }
         }
 
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => break,
-            run = next_import(&mut active_import), if active_import.is_some() => {
-                if let Some((key, id, _)) = active_import.take() {
-                    finished_imports.push((key, id, run));
+            done = next_import(&mut active_import), if active_import.is_some() => {
+                if let Some(active) = active_import.take() {
+                    let run = match done {
+                        Ok(run) => run,
+                        Err(error) => {
+                            warn!(root = %active.key.0, %error, "a picture folder import task failed");
+                            Some(imported(active.trigger, active.started_at, core.now_ms(), false))
+                        }
+                    };
+                    finished_imports.push((active.key, active.id, run));
                 }
-                step.look = true;
+                pass.look = true;
             }
-            batch = receive(&mut signals, &dropped, wait, SIGNALS) => match batch {
+            batch = receive(&mut signals, &dropped, result.wait, SIGNALS) => match batch {
                 Some((batch, overflowed)) => {
-                    if !step.apply(&core, batch, overflowed) {
+                    if !pass.apply(&core, batch, overflowed) {
                         break;
                     }
                 }
@@ -1234,11 +1320,11 @@ async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::
         }
     }
 
-    if let Some(state) = step.state {
+    if let Some(state) = pass.state {
         let _ = tokio::task::spawn_blocking(move || drop(state)).await;
     }
-    if let Some((_, _, handle)) = active_import {
-        let _ = handle.await;
+    if let Some(active) = active_import {
+        let _ = active.handle.await;
     }
 }
 

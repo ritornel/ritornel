@@ -111,7 +111,17 @@ impl Drop for DetachedSet {
 /// A write to a client that has stopped reading never finishes by itself,
 /// and neither that nor anything else here may outlast the server.
 pub(crate) async fn pump(core: &Arc<Core>, session: &Arc<Session>, wire: &mut impl Wire) {
-    pump_with(core, session, wire, Core::dispatch_request).await;
+    tokio::select! {
+        () = silent(session) => (),
+        () = exchange_async(
+            core,
+            session,
+            wire,
+            MAX_SESSION_SLOW_CALLS,
+            Arc::clone(core.slow_calls()),
+            Core::dispatch_request_async,
+        ) => (),
+    }
 }
 
 pub(crate) async fn pump_with<W, F>(
@@ -153,6 +163,44 @@ async fn exchange_with<W, F>(
 ) where
     W: Wire,
     F: Fn(&Core, &Session, Request) -> Frame + Send + Sync + Clone + 'static,
+{
+    exchange_async(
+        core,
+        session,
+        wire,
+        max_session_slow,
+        server_permits,
+        move |core, session, request| {
+            let answer = answer.clone();
+            async move {
+                match tokio::task::spawn_blocking(move || answer(&core, &session, request)).await {
+                    Ok(reply) => reply,
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    Err(_) => Frame::Response(Response {
+                        id: None,
+                        outcome: Err(RpcError::new(
+                            ErrorCode::Unavailable,
+                            "the server is stopping",
+                        )),
+                    }),
+                }
+            }
+        },
+    )
+    .await;
+}
+
+async fn exchange_async<W, F, Fut>(
+    core: &Arc<Core>,
+    session: &Arc<Session>,
+    wire: &mut W,
+    max_session_slow: usize,
+    server_permits: Arc<Semaphore>,
+    answer: F,
+) where
+    W: Wire,
+    F: Fn(Arc<Core>, Arc<Session>, Request) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = Frame> + Send + 'static,
 {
     let presence = session.heartbeat();
     let mut ping: Option<(PingMode, tokio::time::Interval)> = None;
@@ -242,17 +290,17 @@ async fn exchange_with<W, F>(
                 };
                 let (core, session, answer) =
                     (Arc::clone(core), Arc::clone(session), answer.clone());
-                let run = move || {
-                    let reply = answer(&core, &session, request);
+                let run = async move {
+                    let reply = answer(core, Arc::clone(&session), request).await;
                     // Free permits before queuing the reply so the caller can
                     // reuse the slot as soon as it receives the response.
                     drop(permits);
                     session.reply(reply);
                 };
                 if slow {
-                    concurrent.0.spawn_blocking(run);
+                    concurrent.0.spawn(run);
                 } else {
-                    serial = Some(tokio::task::spawn_blocking(run));
+                    serial = Some(tokio::spawn(run));
                 }
             }
             frame = session.next() => {

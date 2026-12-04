@@ -11,7 +11,7 @@ use ritornel_engine::{JobState, ScanSettings, run_scan};
 use ritornel_lastfm::fake::FakeLastfm;
 use serde_json::{Value, json};
 
-use super::{Core, Scratch, Session, SetClock, T0, call, call_blocking, hello, key, server_at};
+use super::{Core, Scratch, Session, SetClock, T0, call, call_async, hello, key, server_at};
 use crate::lastfm::{CoreScrobbleStore, show_settled};
 use crate::session::SessionGrant;
 
@@ -81,12 +81,12 @@ impl Hub {
 
     pub(super) async fn sign_in_again(&self, byte: u8) {
         self.fake.approve_after(0);
-        let start = call_blocking(&self.core, &self.cli, "lastfm.signInStart", json!({}))
+        let start = call_async(&self.core, &self.cli, "lastfm.signInStart", json!({}))
             .await
             .unwrap();
         let mut finish = key(byte);
         finish["signIn"] = start["signIn"].clone();
-        let done = call_blocking(&self.core, &self.cli, "lastfm.signInFinish", finish)
+        let done = call_async(&self.core, &self.cli, "lastfm.signInFinish", finish)
             .await
             .unwrap();
         assert_eq!(done["account"], "someone");
@@ -95,7 +95,7 @@ impl Hub {
     pub(super) async fn switch(&self, byte: u8, on: bool) {
         let mut params = key(byte);
         params["on"] = json!(on);
-        call_blocking(&self.core, &self.cli, "lastfm.setScrobbling", params)
+        call_async(&self.core, &self.cli, "lastfm.setScrobbling", params)
             .await
             .unwrap();
     }
@@ -275,7 +275,7 @@ async fn a_start_waits_through_a_busy_session_but_buffering_sign_out_and_refusal
     let lastfm = h.core.lastfm().unwrap();
     let store = CoreScrobbleStore(Arc::clone(&h.core));
     h.began(&desk, 0);
-    let change = lastfm.hold_async().await;
+    let change = lastfm.hold().await;
     let settled = Instant::now() + Duration::from_secs(2);
     assert!(
         show_settled(
@@ -296,7 +296,7 @@ async fn a_start_waits_through_a_busy_session_but_buffering_sign_out_and_refusal
     h.state(&desk, "buffering", Some(0));
     h.settle().await;
     h.began(&desk, 0);
-    call_blocking(&h.core, &h.cli, "lastfm.signOut", key(12))
+    call_async(&h.core, &h.cli, "lastfm.signOut", key(12))
         .await
         .unwrap();
     h.settle().await;

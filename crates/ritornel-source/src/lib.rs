@@ -161,7 +161,7 @@ pub struct Synced {
 }
 
 /// Where a source writes, and what it asks of the core.
-pub trait Sink: Send + Sync {
+pub trait Sink: Send {
     /// The cursor the last stored batch left, if any batch is stored.
     fn cursor(&mut self) -> Result<Option<String>, Error>;
     /// Stores a batch and its cursor, in one transaction. A record stored

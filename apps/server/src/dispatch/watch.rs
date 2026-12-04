@@ -74,6 +74,9 @@ impl Core {
             "watching the library's folders is turned {}",
             if on { "on" } else { "off" }
         );
+        if !on && let Some(watching) = self.watching() {
+            watching.note_disabled();
+        }
         self.wake_watch();
     }
 
