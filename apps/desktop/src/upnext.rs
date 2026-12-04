@@ -1111,6 +1111,9 @@ fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
+            if bounds.is_empty() {
+                return;
+            }
             let scale = window.scale_factor();
             let device_px = |length: f32| (length * scale).round();
             let reach = device_px(
@@ -1144,7 +1147,7 @@ fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
                 (left, bottom - corner, left + corner, bottom),
                 (right - corner, bottom - corner, right, bottom),
             ];
-            for (l, t, r, b) in clips {
+            for (l, t, r, b) in clips.into_iter().filter(|&(l, t, r, b)| l < r && t < b) {
                 let clip = Bounds::from_corners(
                     gpui::point(px((l + 0.25) / scale), px((t + 0.25) / scale)),
                     gpui::point(px((r - 0.25) / scale), px((b - 0.25) / scale)),
