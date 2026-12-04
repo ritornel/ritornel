@@ -19,14 +19,15 @@ use super::records::SyncLabel;
 use crate::{Command, Error, Id, LibraryStore, ServerStore, WriteRequest};
 
 /// Key in `server_setting` holding the persisted monotonic floor for
-/// `planRevision`. Each boot (or exhausted 1,024-revision block) advances past
-/// this floor by a fresh 29-bit CSPRNG + millisecond step (`1..=2^29`),
-/// keeping revisions strictly increasing across ordinary saves and restarts
-/// (~33.5 million claims below `2^53`) while making reuse after a backup
-/// restore vanishingly unlikely (`2^-29` per colliding pair under OS entropy).
+/// `planRevision`. Each boot (or exhausted 512-revision block) advances past
+/// this floor by a fresh 24-bit CSPRNG + millisecond multiple of
+/// `PLAN_BLOCK_STRIDE` (`1..=2^24` whole blocks), keeping revisions strictly
+/// increasing across ordinary saves and restarts (~2.1 million claims below
+/// `2^53`) while ensuring any two claims with distinct salts land in completely
+/// disjoint blocks (`2^-24` whole-block collision chance under OS entropy).
 const PLAN_REVISION_FLOOR_KEY: &str = "sync.plan_revision_floor";
-const PLAN_SALT_MASK: u64 = (1 << 29) - 1;
-const PLAN_BLOCK_STRIDE: u64 = 1024;
+const PLAN_SALT_MASK: u64 = (1 << 24) - 1;
+const PLAN_BLOCK_STRIDE: u64 = 512;
 const PLAN_MAX_REVISION: u64 = (1 << 53) - 1;
 
 /// One row of a plan or of a run.
@@ -315,10 +316,11 @@ pub enum Eject {
 
 impl ServerStore {
     /// Lazily claims a strictly higher `PLAN_BLOCK_STRIDE`-revision block
-    /// above `sync.plan_revision_floor` by stepping forward by a fresh 29-bit
-    /// entropy + millisecond delta (`1..=2^29`), keeping every issued revision
-    /// strictly increasing on an intact database and safely within 53-bit JSON
-    /// integers.
+    /// above `sync.plan_revision_floor` by stepping forward by a fresh 24-bit
+    /// entropy + millisecond count of whole `PLAN_BLOCK_STRIDE`-sized blocks
+    /// (`1..=2^24`), so distinct salts yield completely non-overlapping blocks
+    /// after a backup restore while keeping every issued revision strictly
+    /// increasing on an intact database and safely within 53-bit JSON integers.
     fn claim_plan_block(&self) -> Result<(u64, u64), Error> {
         self.transact(|tx, now_ms, entropy| {
             use rusqlite::OptionalExtension;
@@ -339,7 +341,10 @@ impl ServerStore {
             entropy.fill(&mut bytes)?;
             let rand_bits = u64::from_le_bytes(bytes);
             let time_bits = u64::from_le_bytes(now_ms.to_le_bytes());
-            let step = ((rand_bits ^ time_bits) & PLAN_SALT_MASK) + 1;
+            let step_blocks = ((rand_bits ^ time_bits) & PLAN_SALT_MASK) + 1;
+            let step = step_blocks
+                .checked_mul(PLAN_BLOCK_STRIDE)
+                .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
             let base = floor
                 .checked_add(step)
                 .ok_or(Error::Corrupt("sync.plan_revision_floor overflowed"))?;
@@ -386,7 +391,7 @@ impl ServerStore {
             row.ordinal = ordinal as u64;
         }
         loop {
-            let needs_epoch = {
+            let needs_block = {
                 let mut state = self
                     .sync_state
                     .lock()
@@ -429,7 +434,7 @@ impl ServerStore {
                 }
                 true
             };
-            if needs_epoch {
+            if needs_block {
                 let (base, limit) = self.claim_plan_block()?;
                 let mut state = self
                     .sync_state

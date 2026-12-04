@@ -1616,6 +1616,7 @@ mod sync_preview {
         let dir = tempfile::tempdir().unwrap();
         let server_path = dir.path().join("server.db");
         let backup_path = dir.path().join("server.backup.db");
+        let backup_1ms_path = dir.path().join("server.backup.1ms.db");
         let backup_same_ms_path = dir.path().join("server.backup.same_ms.db");
         let clock = Arc::new(FixedClock::at(1_760_008_512_415));
         let at = rig();
@@ -1634,10 +1635,11 @@ mod sync_preview {
 
         // Snapshot boot 1's server.db as an older backup before boot 2 runs.
         std::fs::copy(&server_path, &backup_path).unwrap();
+        std::fs::copy(&server_path, &backup_1ms_path).unwrap();
         std::fs::copy(&server_path, &backup_same_ms_path).unwrap();
 
-        // Reopen on the same server.db in the same clock second: boot 2 must
-        // get a strictly higher plan_revision than boot 1.
+        // Reopen on the same server.db in the same clock second: boot 2 issues
+        // two changed previews (rev_boot2 and rev_boot2_second) strictly above boot 1.
         let boot2 = ServerStore::open(
             &server_path,
             clock.clone(),
@@ -1646,9 +1648,11 @@ mod sync_preview {
         .unwrap();
         let (preview2, _) = conflict_preview(2, live_object, "2:cd");
         let rev_boot2 = boot2.save_sync_plan(at.target, preview2).unwrap();
+        let (preview2b, _) = conflict_preview(20, live_object, "2b:cd");
+        let rev_boot2_second = boot2.save_sync_plan(at.target, preview2b).unwrap();
         assert!(
-            rev_boot2 > rev_boot1,
-            "rev_boot2={rev_boot2} rev_boot1={rev_boot1}"
+            rev_boot2 > rev_boot1 && rev_boot2_second == rev_boot2 + 1,
+            "rev_boot1={rev_boot1} rev_boot2={rev_boot2} rev_boot2_second={rev_boot2_second}"
         );
 
         assert!(
@@ -1676,9 +1680,29 @@ mod sync_preview {
         assert!(matches!(resolve_err, ChooseSyncError::PlanStale));
         drop(boot2);
 
-        // Case A: restore boot 1's backup just 1 second later with the same
-        // deterministic test entropy (using timestamps that previously collided
-        // under hashed 25-bit salts); linear ms mixing keeps them distinct.
+        // Case A: restore boot 1's backup just 1 millisecond later with the
+        // same deterministic entropy; whole-block stepping ensures boot 2's
+        // second revision cannot overlap the restored run's first revision.
+        clock.set(1_760_008_512_416);
+        let restored_1ms = ServerStore::open(
+            &backup_1ms_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview_1ms, _) = conflict_preview(31, live_object, "31:ee");
+        let rev_restored_1ms = restored_1ms.save_sync_plan(at.target, preview_1ms).unwrap();
+        assert_ne!(rev_restored_1ms, rev_boot2);
+        assert_ne!(rev_restored_1ms, rev_boot2_second);
+        assert!(
+            !restored_1ms
+                .consume_sync_plan(at.target, rev_boot2_second, None, None)
+                .unwrap()
+        );
+        drop(restored_1ms);
+
+        // Case B: restore boot 1's backup 1 second later with identical
+        // deterministic test entropy.
         clock.set(1_760_008_513_415);
         let restored = ServerStore::open(
             &backup_path,
@@ -1689,10 +1713,16 @@ mod sync_preview {
         let (preview3, _) = conflict_preview(3, live_object, "3:ef");
         let rev_restored = restored.save_sync_plan(at.target, preview3).unwrap();
         assert_ne!(rev_restored, rev_boot2);
+        assert_ne!(rev_restored, rev_boot2_second);
         assert!(rev_restored > rev_boot1);
         assert!(
             !restored
                 .consume_sync_plan(at.target, rev_boot2, None, None)
+                .unwrap()
+        );
+        assert!(
+            !restored
+                .consume_sync_plan(at.target, rev_boot2_second, None, None)
                 .unwrap()
         );
         let stale_all = restored
@@ -1715,8 +1745,8 @@ mod sync_preview {
         assert!(matches!(stale_all, ChooseSyncError::PlanStale));
         drop(restored);
 
-        // Case B: restore boot 1's backup at the exact same millisecond as
-        // boot 2 using OS entropy; fresh 29-bit CSPRNG salt avoids collision.
+        // Case C: restore boot 1's backup at the exact same millisecond as
+        // boot 2 using OS entropy; fresh 24-bit whole-block salt avoids overlap.
         clock.set(1_760_008_512_415);
         let restored_same_ms =
             ServerStore::open(&backup_same_ms_path, clock, Arc::new(crate::OsEntropy)).unwrap();
@@ -1725,6 +1755,7 @@ mod sync_preview {
             .save_sync_plan(at.target, preview4)
             .unwrap();
         assert_ne!(rev_same_ms, rev_boot2);
+        assert_ne!(rev_same_ms, rev_boot2_second);
         assert!(rev_same_ms > rev_boot1);
         assert!(
             !restored_same_ms
@@ -1742,9 +1773,9 @@ mod sync_preview {
         let at = rig();
         let live_object = seed_live_object(&at);
 
-        // Seed the persisted floor past 16,383 29-bit claims (~8.8e12) to prove
-        // there is no 14-bit epoch wraparound on an intact database.
-        let seeded_floor: u64 = 16_383 * (1_u64 << 29);
+        // Seed the persisted floor past 16,383 24-bit block claims to prove
+        // there is no 14-bit epoch rollover on an intact database.
+        let seeded_floor: u64 = 16_383 * (1_u64 << 24) * 512;
         let store1 = ServerStore::open(
             &server_path,
             clock.clone(),
@@ -1763,11 +1794,11 @@ mod sync_preview {
             })
             .unwrap();
 
-        // Exhaust an entire 1,024-revision block and cross into the next block
+        // Exhaust an entire 512-revision block and cross into the next block
         // in the same process: every single revision must strictly increase
         // and stay within 53-bit JSON safe integers.
         let mut prev = seeded_floor;
-        for step in 0..1_030_u32 {
+        for step in 0..520_u32 {
             let (mut preview, _) = conflict_preview(1, live_object, "1:ab");
             preview.fingerprint[..4].copy_from_slice(&step.to_le_bytes());
             let rev = store1.save_sync_plan(at.target, preview).unwrap();
@@ -1775,15 +1806,53 @@ mod sync_preview {
             assert!(rev <= JS_MAX_SAFE_INT, "rev={rev} exceeded 2^53 - 1");
             prev = rev;
         }
+        let persisted_floor: u64 = store1
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT value_json FROM server_setting WHERE key = 'sync.plan_revision_floor'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(raw.parse().unwrap())
+            })
+            .unwrap();
+        assert!(persisted_floor > prev);
         drop(store1);
 
         // Reopen (restart) on the same intact DB: revision continues strictly upward.
-        let store2 =
-            ServerStore::open(&server_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        let store2 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
         let (preview_after, _) = conflict_preview(9, live_object, "9:ff");
         let rev_after = store2.save_sync_plan(at.target, preview_after).unwrap();
-        assert!(rev_after > prev, "rev_after={rev_after} prev={prev}");
+        assert!(rev_after > prev + 1, "rev_after={rev_after} prev={prev}");
         assert!(rev_after <= JS_MAX_SAFE_INT);
+        drop(store2);
+
+        // Boundary check: seeding the floor at 2^53 - 512 refuses to issue an
+        // out-of-range revision instead of wrapping around.
+        let store3 =
+            ServerStore::open(&server_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        let near_cap = JS_MAX_SAFE_INT - 512;
+        store3
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting (key, value_json)
+                     VALUES ('sync.plan_revision_floor', ?1)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                    [near_cap.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (preview_cap, _) = conflict_preview(10, live_object, "10:ff");
+        assert!(matches!(
+            store3.save_sync_plan(at.target, preview_cap),
+            Err(Error::Corrupt(_))
+        ));
     }
 
     #[test]
