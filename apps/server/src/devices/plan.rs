@@ -523,6 +523,7 @@ pub(crate) fn make_plan(
         return Err(NoPlan::NotYet("syncing"));
     }
     device.state().unplanned = false;
+    let choice_generation = server.sync_choice_generation(device.id);
     let computed = compute(core, server, library, device)?;
     let revision = server.save_sync_plan(
         computed.target.id,
@@ -534,6 +535,7 @@ pub(crate) fn make_plan(
             summary_json: serde_json::to_string(&computed.summary).map_err(Error::Json)?,
             cache: Some(computed.cache),
             rows: computed.rows.clone(),
+            choice_generation: Some(choice_generation),
         },
     )?;
     Ok(Planned {

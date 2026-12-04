@@ -1309,15 +1309,17 @@ impl ServerStore {
             let targets = select_outbox_rows(transaction, &selection)?;
             let mut discarded = Vec::with_capacity(targets.len());
             for (row_id, listen_id) in targets {
-                transaction.execute(
+                let deleted = transaction.execute(
                     "DELETE FROM observation_outbox
                      WHERE id = ?1 AND ended_at_ms IS NOT NULL",
                     [row_id],
                 )?;
-                if let Some(id) = listen_id {
-                    forget_settings(transaction, id)?;
+                if deleted > 0 {
+                    if let Some(id) = listen_id {
+                        forget_settings(transaction, id)?;
+                    }
+                    discarded.push(listen_id);
                 }
-                discarded.push(listen_id);
             }
             Ok(discarded)
         })

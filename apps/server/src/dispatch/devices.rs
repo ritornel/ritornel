@@ -2035,40 +2035,46 @@ impl Core {
         if params.choices.is_empty() == params.all.is_none() {
             return Err(invalid("choices", "give either choices or all"));
         }
-        let library_revision = match at.server.choose_sync(
-            at.library,
-            WriteRequest {
-                method: DevicesResolve::NAME,
-                command: Some(command),
-                client: session.client(),
-            },
-            target.id,
-            params.plan_revision,
-            params.all,
-            &params.choices,
-        ) {
-            Ok(rev) => rev,
-            Err(ChooseSyncError::PlanStale) => return Err(plan_stale()),
-            Err(ChooseSyncError::NotFound) => {
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    "there is no such conflict",
-                ));
-            }
-            Err(ChooseSyncError::Signature(action_id)) => {
-                return Err(RpcError::new(
-                    ErrorCode::Conflict,
-                    "the device's file is not the one that was shown",
-                )
-                .with_detail("reason", "signature")
-                .with_detail("actionId", action_id.to_string()));
-            }
-            Err(ChooseSyncError::Engine(error)) => {
-                // `choose_sync` cleared the reserved preview before attempting
-                // the database write; replan so a transient failure never
-                // leaves the device without a plan for the client's retry.
-                self.replan_device(at, &device);
-                return Err(stored(error));
+        let library_revision = {
+            // Serialize conflict resolution against concurrent `make_plan` and
+            // `for_run` for this device, dropping the guard before `replan_device`.
+            let _planning = device.planning();
+            match at.server.choose_sync(
+                at.library,
+                WriteRequest {
+                    method: DevicesResolve::NAME,
+                    command: Some(command),
+                    client: session.client(),
+                },
+                target.id,
+                params.plan_revision,
+                params.all,
+                &params.choices,
+            ) {
+                Ok(rev) => rev,
+                Err(ChooseSyncError::PlanStale) => return Err(plan_stale()),
+                Err(ChooseSyncError::NotFound) => {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        "there is no such conflict",
+                    ));
+                }
+                Err(ChooseSyncError::Signature(action_id)) => {
+                    return Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        "the device's file is not the one that was shown",
+                    )
+                    .with_detail("reason", "signature")
+                    .with_detail("actionId", action_id.to_string()));
+                }
+                Err(ChooseSyncError::Engine(error)) => {
+                    drop(_planning);
+                    // `choose_sync` cleared the reserved preview before attempting
+                    // the database write; replan so a transient failure never
+                    // leaves the device without a plan for the client's retry.
+                    self.replan_device(at, &device);
+                    return Err(stored(error));
+                }
             }
         };
         self.replan_device(at, &device);

@@ -596,6 +596,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         summary_json: "{}".to_owned(),
         cache: None,
         rows,
+        choice_generation: None,
     };
     // Seed a real live sync_object so device_skip_choice's composite FK holds.
     at.frozen(1, 1, true);
@@ -942,6 +943,7 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
         summary_json: "{}".to_owned(),
         cache: Some(cache(r#"{"basis":"lastSeen"}"#, "[1]")),
         rows: vec![row(1, Kind::Add, Reason::Rule)],
+        choice_generation: None,
     };
     let rev1 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
@@ -1604,6 +1606,7 @@ mod sync_preview {
             summary_json: "{}".to_owned(),
             cache: None,
             rows: vec![conflict.clone()],
+            choice_generation: None,
         };
         (preview, conflict)
     }
@@ -1614,7 +1617,7 @@ mod sync_preview {
         let server_path = dir.path().join("server.db");
         let backup_path = dir.path().join("server.backup.db");
         let backup_same_ms_path = dir.path().join("server.backup.same_ms.db");
-        let clock = Arc::new(FixedClock::at(1_760_000_000_000));
+        let clock = Arc::new(FixedClock::at(1_760_008_512_415));
         let at = rig();
         let live_object = seed_live_object(&at);
 
@@ -1674,8 +1677,9 @@ mod sync_preview {
         drop(boot2);
 
         // Case A: restore boot 1's backup just 1 second later with the same
-        // deterministic test entropy; must NOT reissue boot 2's revision.
-        clock.set(1_760_000_001_000);
+        // deterministic test entropy (using timestamps that previously collided
+        // under hashed 25-bit salts); linear ms mixing keeps them distinct.
+        clock.set(1_760_008_513_415);
         let restored = ServerStore::open(
             &backup_path,
             clock.clone(),
@@ -1712,8 +1716,8 @@ mod sync_preview {
         drop(restored);
 
         // Case B: restore boot 1's backup at the exact same millisecond as
-        // boot 2 using OS entropy; fresh CSPRNG salt prevents collision.
-        clock.set(1_760_000_000_000);
+        // boot 2 using OS entropy; fresh 29-bit CSPRNG salt avoids collision.
+        clock.set(1_760_008_512_415);
         let restored_same_ms =
             ServerStore::open(&backup_same_ms_path, clock, Arc::new(crate::OsEntropy)).unwrap();
         let (preview4, _) = conflict_preview(4, live_object, "4:01");
@@ -1838,6 +1842,86 @@ mod sync_preview {
                 .consume_sync_plan(at.target, rev4, Some([4; 32]), None)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn stale_planner_resuming_after_resolve_cannot_publish_or_be_resolved() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview1, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev1 = at.servers.save_sync_plan(at.target, preview1).unwrap();
+
+        // Simulate a concurrent planner reading the choice generation before
+        // `choose_sync` runs and pausing before calling `save_sync_plan`.
+        let pre_resolve_gen = at.servers.sync_choice_generation(at.target);
+        let (mut stale_preview, _) = conflict_preview(2, live_object, "1:ab");
+        stale_preview.choice_generation = Some(pre_resolve_gen);
+
+        // `choose_sync` commits to completion and releases its reservation.
+        let resolution = SyncDeviceResolution {
+            action_id: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice: SyncDeviceChoice::Skip,
+        };
+        at.servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4d; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"commit-first"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev1,
+                None,
+                &[resolution],
+            )
+            .unwrap();
+        assert_ne!(
+            at.servers.sync_choice_generation(at.target),
+            pre_resolve_gen
+        );
+
+        // Now the paused planner resumes and attempts to publish its stale
+        // preview: it must NOT become visible, consumable, or resolvable.
+        let stale_rev = at.servers.save_sync_plan(at.target, stale_preview).unwrap();
+        assert!(stale_rev > rev1);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_none());
+        assert!(
+            !at.servers
+                .consume_sync_plan(at.target, stale_rev, Some([2; 32]), None)
+                .unwrap()
+        );
+        let second_resolve = at
+            .servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4e; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"second-resolve"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                stale_rev,
+                Some(SyncDeviceChoice::KeepLibrary),
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(second_resolve, ChooseSyncError::PlanStale));
+
+        // A fresh planner reading the post-resolve generation publishes cleanly.
+        let post_resolve_gen = at.servers.sync_choice_generation(at.target);
+        let (mut fresh_preview, _) = conflict_preview(3, live_object, "1:ab");
+        fresh_preview.choice_generation = Some(post_resolve_gen);
+        let fresh_rev = at.servers.save_sync_plan(at.target, fresh_preview).unwrap();
+        assert!(fresh_rev > stale_rev);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_some());
     }
 
     #[test]

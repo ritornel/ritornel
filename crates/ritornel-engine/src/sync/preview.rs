@@ -23,28 +23,22 @@ use crate::{Command, Error, Id, LibraryStore, ServerStore, WriteRequest};
 const PLAN_EPOCH_KEY: &str = "sync.plan_epoch";
 
 /// Bit layout of a 53-bit JSON-safe `planRevision` (always `< 2^53`):
-/// - High 17 bits (`bits 36..53`): persisted monotonic `sync.plan_epoch`
-///   (`0..131,071`), guaranteeing ordinary restarts strictly advance even under
-///   a fixed clock.
-/// - Middle 25 bits (`bits 11..36`): per-claim freshness salt mixing CSPRNG
-///   bytes (`Entropy::fill`) with `now_ms`, preventing backup restores (even in
-///   the same clock second or with a rolled-back clock) from reissuing a live
-///   client's `planRevision`.
-/// - Low 11 bits (`bits 0..11`): per-epoch sequence (`1..=2047`), strictly
+/// - High 14 bits (`bits 39..53`): persisted monotonic `sync.plan_epoch`
+///   (`0..16,383`, wrapping after 16,384 claims), guaranteeing ordinary
+///   restarts strictly advance even under a fixed clock.
+/// - Middle 29 bits (`bits 10..39`): per-claim freshness salt mixing CSPRNG
+///   bytes (`Entropy::fill`) with raw `now_ms`, guaranteeing zero millisecond
+///   collisions over any 6.2-day window even under deterministic test entropy
+///   and a 2^-29 collision probability under OS entropy after a backup restore
+///   at the exact same millisecond or rolled-back clock.
+/// - Low 10 bits (`bits 0..10`): per-epoch sequence (`1..=1023`), strictly
 ///   increasing within a boot; exhausting a block claims the next epoch.
-const PLAN_SEQ_BITS: u32 = 11;
-const PLAN_SALT_BITS: u32 = 25;
+const PLAN_SEQ_BITS: u32 = 10;
+const PLAN_SALT_BITS: u32 = 29;
 const PLAN_EPOCH_SHIFT: u32 = PLAN_SEQ_BITS + PLAN_SALT_BITS;
 const PLAN_MAX_EPOCH: u64 = (1 << (53 - PLAN_EPOCH_SHIFT)) - 1;
 const PLAN_SALT_MASK: u64 = (1 << PLAN_SALT_BITS) - 1;
 const PLAN_SEQ_STRIDE: u64 = 1 << PLAN_SEQ_BITS;
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 
 /// One row of a plan or of a run.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,6 +221,11 @@ pub struct PlanPreview {
     pub cache: Option<TargetCache>,
     /// Its actions, in order.
     pub rows: Vec<PlanRow>,
+    /// Optional conflict-choice generation observed before computing this
+    /// preview (`ServerStore::sync_choice_generation`); when `Some(expected)`
+    /// and choices have since committed, `save_sync_plan` declines to install
+    /// the stale preview.
+    pub choice_generation: Option<u64>,
 }
 
 /// A preview that was kept.
@@ -276,6 +275,10 @@ pub(crate) struct SyncRuntimeState {
     /// concurrent `save_sync_plan` calls do not install a consumable preview
     /// and `consume_sync_plan` returns `false`.
     resolving_targets: HashSet<Id>,
+    /// Per-target monotonic counter incremented whenever `choose_sync` commits
+    /// choices, so a planner that read choices before a commit cannot publish
+    /// a stale preview after the reservation is released.
+    choice_generations: HashMap<Id, u64>,
 }
 
 /// Why [`ServerStore::choose_sync`] refused a conflict resolution request.
@@ -323,9 +326,9 @@ pub enum Eject {
 
 impl ServerStore {
     /// Lazily advances `sync.plan_epoch` in `server_setting` and draws a fresh
-    /// 25-bit entropy+time salt so every boot receives a disjoint, 53-bit-safe
-    /// `planRevision` block that advances strictly across restarts and does not
-    /// collide after restoring an older `server.db` backup.
+    /// 29-bit entropy+millisecond salt so every boot receives a 53-bit-safe
+    /// `planRevision` block that advances strictly across ordinary restarts and
+    /// avoids reissuing prior revisions after a backup restore.
     fn claim_plan_epoch(&self) -> Result<(u64, u64), Error> {
         let (epoch, salt) = self.transact(|tx, now_ms, entropy| {
             use rusqlite::OptionalExtension;
@@ -337,14 +340,14 @@ impl ServerStore {
                 )
                 .optional()?;
             let current = match raw {
-                Some(text) => serde_json::from_str::<u64>(&text)
-                    .map_err(|_| Error::Corrupt("sync.plan_epoch is not an unsigned integer"))?,
+                Some(text) => {
+                    serde_json::from_str::<u64>(&text)
+                        .map_err(|_| Error::Corrupt("sync.plan_epoch is not an unsigned integer"))?
+                        & PLAN_MAX_EPOCH
+                }
                 None => 0,
             };
-            if current > PLAN_MAX_EPOCH {
-                return Err(Error::Corrupt("sync.plan_epoch overflowed"));
-            }
-            let next = current + 1;
+            let next = (current + 1) & PLAN_MAX_EPOCH;
             tx.execute(
                 "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
@@ -353,7 +356,7 @@ impl ServerStore {
             let mut bytes = [0_u8; 8];
             entropy.fill(&mut bytes)?;
             let rand_bits = u64::from_le_bytes(bytes);
-            let time_bits = splitmix64(u64::from_le_bytes(now_ms.to_le_bytes()));
+            let time_bits = u64::from_le_bytes(now_ms.to_le_bytes());
             let salt = (rand_bits ^ time_bits) & PLAN_SALT_MASK;
             Ok((current, salt))
         })?;
@@ -363,15 +366,27 @@ impl ServerStore {
         Ok((base, limit))
     }
 
+    /// Returns the current conflict-choice generation for `target`, used by
+    /// planners to detect whether a concurrent `choose_sync` committed between
+    /// reading choices and saving the resulting preview.
+    pub fn sync_choice_generation(&self, target: Id) -> u64 {
+        let state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.choice_generations.get(&target).copied().unwrap_or(0)
+    }
+
     /// Keeps the preview of a target's next sync in place of the one before,
     /// and returns its `planRevision`. When the fingerprint matches the stored
     /// preview, updates it in place so `revision` stays stable; when changed
     /// or absent, advances `revision` strictly across both saves and server
     /// restarts. Also updates the target cache when `preview.cache` is provided.
     ///
-    /// While `choose_sync` holds a reservation on `target`, a concurrent save
-    /// still advances `revision` and updates `target_cache`, but does not
-    /// install a consumable preview computed from pre-resolve choices.
+    /// While `choose_sync` holds a reservation on `target`, or when
+    /// `preview.choice_generation` predates a committed `choose_sync`, a
+    /// concurrent save still advances `revision` and updates `target_cache`,
+    /// but does not install a consumable preview computed from old choices.
     pub fn save_sync_plan(&self, target: Id, mut preview: PlanPreview) -> Result<u64, Error> {
         for (ordinal, row) in preview.rows.iter_mut().enumerate() {
             row.ordinal = ordinal as u64;
@@ -385,8 +400,12 @@ impl ServerStore {
                 if let Some(cache) = preview.cache.take() {
                     state.target_cache.insert(target, cache);
                 }
-                let resolving = state.resolving_targets.contains(&target);
-                if !resolving
+                let current_gen = state.choice_generations.get(&target).copied().unwrap_or(0);
+                let stale = state.resolving_targets.contains(&target)
+                    || preview
+                        .choice_generation
+                        .is_some_and(|expected| expected != current_gen);
+                if !stale
                     && let Some(existing) = state.plans.get_mut(&target)
                     && existing.fingerprint == preview.fingerprint
                 {
@@ -399,7 +418,7 @@ impl ServerStore {
                 if state.next_revision > 0 && state.next_revision < state.revision_limit {
                     let revision = state.next_revision;
                     state.next_revision += 1;
-                    if !resolving {
+                    if !stale {
                         state.plans.insert(
                             target,
                             MemoryPlan {
@@ -422,7 +441,10 @@ impl ServerStore {
                     .sync_state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if state.next_revision < base {
+                if state.next_revision == 0
+                    || state.next_revision >= state.revision_limit
+                    || state.next_revision < base
+                {
                     state.next_revision = base;
                     state.revision_limit = limit;
                 }
@@ -814,6 +836,8 @@ impl ServerStore {
         }
         state.plans.remove(&target);
         state.resolving_targets.remove(&target);
+        let generation = state.choice_generations.entry(target).or_insert(0);
+        *generation = generation.wrapping_add(1);
         reserve.active = false;
         Ok(library_revision)
     }
