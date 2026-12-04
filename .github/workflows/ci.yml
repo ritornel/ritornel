@@ -16,8 +16,9 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR cancels its older run. Rapid merges to v0.2 debounce to
-# one full 3-OS run on the latest tip instead of piling up macOS/Windows jobs.
+# A newer push to a PR cancels its older run. Trunk pushes (`v0.2`) share a
+# group with `cancel-in-progress: false` so an in-progress 3-OS run finishes
+# and saves its caches while extra pending pushes coalesce to the latest tip.
 # Pushes on main and manual workflow_dispatch runs each keep a group of their
 # own so neither cancels the other.
 concurrency:
@@ -27,7 +28,7 @@ concurrency:
       github.ref == 'refs/heads/main' && github.run_id ||
       github.ref
     }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -473,9 +474,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          workspaces: |
-            .
-            apps/desktop
+          workspaces: .
           shared-key: platform-debug
       - name: Workspace lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -497,6 +496,21 @@ jobs:
         run: cargo nextest run --locked --workspace --all-features --no-run
       - name: Run workspace tests
         run: cargo nextest run --locked --workspace --all-features
+
+  macos-desktop:
+    name: macOS desktop
+    needs: plan
+    if: needs.plan.outputs.tier == 'full-matrix'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          workspaces: apps/desktop
+          shared-key: macos-desktop
       - name: Desktop debug check
         run: mise run desktop:check
 
@@ -512,9 +526,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          workspaces: |
-            .
-            apps/desktop
+          workspaces: .
           shared-key: platform-debug
       - name: Workspace lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -524,6 +536,21 @@ jobs:
         run: cargo nextest run --locked --workspace --all-features --no-run
       - name: Run workspace tests
         run: cargo nextest run --locked --workspace --all-features
+
+  windows-desktop:
+    name: Windows desktop
+    needs: plan
+    if: needs.plan.outputs.tier == 'full-matrix'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          workspaces: apps/desktop
+          shared-key: windows-desktop
       - name: Desktop debug check
         run: mise run desktop:check
 
@@ -534,7 +561,7 @@ jobs:
     # not mark a commit failed.
     name: CI passed
     if: ${{ !cancelled() }}
-    needs: [plan, checks, linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, windows]
+    needs: [plan, checks, linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, macos-desktop, windows, windows-desktop]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
@@ -563,7 +590,9 @@ jobs:
               needs.linux-hub.result == 'success' &&
               needs.linux-desktop.result == 'success' &&
               needs.macos.result == 'success' &&
-              needs.windows.result == 'success'
+              needs.macos-desktop.result == 'success' &&
+              needs.windows.result == 'success' &&
+              needs.windows-desktop.result == 'success'
             )
           )
         run: exit 1
@@ -572,7 +601,7 @@ jobs:
     # Prune replaced CI caches for the pushed trunk branch once its cache-
     # saving jobs finish (`prune-caches.yml` handles Post-merge separately).
     name: Prune replaced caches
-    needs: [linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, windows]
+    needs: [linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, macos-desktop, windows, windows-desktop]
     if: >-
       always() && !cancelled() &&
       github.event_name == 'push' &&
