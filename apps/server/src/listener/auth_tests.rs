@@ -76,19 +76,20 @@ impl Fixture {
             max_sessions: 16,
             ..Bounds::default()
         };
-        let core = Arc::new(
-            Core::new(
-                Stores::new(store, None),
-                &identity,
-                &data,
-                verifier,
-                Arc::new(SystemClock),
-                Arc::new(OsEntropy),
+        let core = Core::new(
+            Stores::new(store, None),
+            &identity,
+            &data,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            crate::dispatch::CoreServices {
                 bounds,
-            )
-            .unwrap(),
-        );
-        core.set_private_port(4747);
+                private_port: Some(4747),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let tickets = Arc::new(Tickets::new(Arc::new(OsEntropy), bounds.ticket_life));
         let app = router(Arc::clone(&core), Arc::clone(&tickets));
 

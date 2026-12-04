@@ -38,25 +38,21 @@ pub(crate) fn record_backup(
 }
 
 impl Core {
-    /// Says where this run's backups go. A second call keeps the first.
-    pub(crate) fn set_backups(&self, backups: Backups) {
-        let _ = self.backups.set(backups);
+    pub(crate) fn backups(&self) -> Option<&Backups> {
+        self.services.backups.as_ref()
     }
 
-    pub(crate) fn backups(&self) -> Option<&Backups> {
-        self.backups.get()
+    pub(super) fn backup_place(&self, show_paths: bool) -> Option<String> {
+        show_paths
+            .then(|| self.backups()?.place())
+            .flatten()
+            .map(|place| place.to_string_lossy().into_owned())
     }
 
     /// Backups, as `server.status` says them. Paths and OS failure text are
     /// omitted when `show_paths` is false (caller lacks `folders:manage`).
     pub(super) fn backup_status(&self, stores: &Stores, show_paths: bool) -> BackupStatus {
-        let place = if show_paths {
-            self.backups()
-                .and_then(Backups::place)
-                .map(|place| place.to_string_lossy().into_owned())
-        } else {
-            None
-        };
+        let place = self.backup_place(show_paths);
         let (last, failed) = stores.server().backups().unwrap_or_else(|error| {
             warn!(%error, "what backups did could not be read from server.db");
             (None, None)

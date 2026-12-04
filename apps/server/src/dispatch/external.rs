@@ -7,9 +7,8 @@
 //! for one that has a session.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ritornel_contract::methods::{Method, PlaybackGet, QueueWindow};
 use ritornel_contract::{
@@ -109,19 +108,10 @@ impl Slot {
 /// The external players this hub runs.
 #[derive(Debug, Default)]
 pub(super) struct Externals {
-    start: OnceLock<Start>,
     slots: Mutex<BTreeMap<Id, Arc<Slot>>>,
     /// Held while a player is made, so that two commands make one between
     /// them, and whether the server has stopped making any.
     stopped: Mutex<bool>,
-}
-
-/// What every external player is made with.
-#[derive(Debug)]
-struct Start {
-    /// Where the devices fetch their audio.
-    listener: SocketAddr,
-    run: Id,
 }
 
 fn stopping() -> RpcError {
@@ -179,28 +169,17 @@ fn stays(summary: &PlayerSummary) -> bool {
 
 impl Core {
     /// Brings back the external players of earlier runs, paused, and lets
-    /// others be made from here on. Their devices fetch audio from
-    /// `listener`. Nothing is sent to a device.
-    pub(crate) fn start_external_players(
-        &self,
-        listener: SocketAddr,
-        run: Id,
-    ) -> Result<(), crate::Error> {
-        let _ = self.externals.start.set(Start { listener, run });
+    /// others be made from here on. Their devices fetch audio from the
+    /// listener configured at startup. Nothing is sent to a device.
+    pub(crate) fn start_external_players(&self) -> Result<(), crate::Error> {
         if !self.is_hub() {
             return Ok(());
         }
         self.with_stores(|stores| {
             for id in stores.server.other_players(self.server_id)? {
-                let named = {
-                    let library = stores
-                        .library
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    match library.as_ref() {
-                        Some(library) => library.player_name(id)?,
-                        None => None,
-                    }
+                let named = match stores.library_read().as_ref() {
+                    Some(library) => library.player_name(id)?,
+                    None => None,
                 };
                 let seen = Seen {
                     name: named.unwrap_or_else(|| UNNAMED.to_owned()),
@@ -217,19 +196,18 @@ impl Core {
     }
 
     fn make_player(&self, stores: &Stores, id: Id, seen: Seen) -> Result<Arc<Slot>, EngineError> {
-        let start = self
-            .externals
-            .start
-            .get()
+        let (listener, run) = self
+            .services
+            .external_start
             .ok_or_else(|| EngineError::Playback("the server is starting".to_owned()))?;
         let (renderer, task) = self
-            .external_renderer(id, start.listener)
+            .external_renderer(id, listener)
             .map_err(|error| EngineError::Playback(error.to_string()))?;
         let setup = PlayerSetup {
             server_id: self.server_id,
             player_id: id,
             device: Some((DeviceKind::Speaker, PlayedVia::Upnp)),
-            run: start.run,
+            run,
             clock: Arc::clone(&self.clock),
             timekeeper: Arc::new(SystemTimekeeper),
             entropy: Arc::clone(&self.entropy),
@@ -238,10 +216,7 @@ impl Core {
             fail_at_position_ms: None,
             fail_saves_after_ms: None,
         };
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library = stores.library_read();
         let (player, _) = Player::restore(
             setup,
             Box::new(renderer),
@@ -358,14 +333,12 @@ impl Core {
         let device = self.devices.borrow().get(&id).cloned();
         match (device, self.external_slot(id)) {
             (Some(device), _) if device.reachable => {
-                let start = self.externals.start.get().ok_or_else(stopping)?;
+                let (listener, _) = self.services.external_start.ok_or_else(stopping)?;
                 let ip = device.control.device.renderer_ip;
-                stream_endpoint(start.listener, ip)
-                    .map(|_| ())
-                    .map_err(|error| {
-                        let why = format!("cannot fetch audio: {}", error.message);
-                        unreachable(&name_of(&device), device.since_ms, &why)
-                    })
+                stream_endpoint(listener, ip).map(|_| ()).map_err(|error| {
+                    let why = format!("cannot fetch audio: {}", error.message);
+                    unreachable(&name_of(&device), device.since_ms, &why)
+                })
             }
             (Some(device), _) => Err(unreachable(
                 &name_of(&device),
@@ -543,18 +516,32 @@ impl Core {
         }
         tasks
     }
+
+    #[cfg(test)]
+    pub(crate) fn hold_external_stop(&self) -> MutexGuard<'_, bool> {
+        lock(&self.externals.stopped)
+    }
 }
 
 /// Follows what discovery finds for as long as the server runs.
 pub(crate) async fn follow_devices(core: Arc<Core>) {
     let mut devices: watch::Receiver<Devices> = core.external_devices();
+    let mut stop = core.shutdown_signal();
     let mut before = Devices::new();
     loop {
         let now = devices.borrow_and_update().clone();
-        let (work, next) = (Arc::clone(&core), now.clone());
-        let done = tokio::task::spawn_blocking(move || work.devices_changed(&before, &next)).await;
-        if done.is_err() || devices.changed().await.is_err() {
+        let next = now.clone();
+        if core
+            .run_in_flight(move |core| core.devices_changed(&before, &next))
+            .await
+            .is_none()
+        {
             return;
+        }
+        tokio::select! {
+            biased;
+            () = super::stopped(&mut stop) => return,
+            changed = devices.changed() => if changed.is_err() { return; },
         }
         before = now;
     }
@@ -571,7 +558,7 @@ mod tests {
     use super::*;
     use crate::external::mock::Mock;
     use crate::session::{Session, SessionGrant};
-    use crate::testing::{Scratch, core};
+    use crate::testing::Scratch;
 
     fn key(byte: u8) -> Id {
         Id::from_bytes([byte; 16])
@@ -586,10 +573,17 @@ mod tests {
     }
 
     impl Hub {
+        fn services() -> super::super::CoreServices {
+            super::super::CoreServices {
+                external_start: Some(("127.0.0.1:9".parse().unwrap(), key(2))),
+                ..Default::default()
+            }
+        }
+
         /// A hub that has found a device.
         async fn new() -> Self {
-            let (core, scratch) = core();
-            let hub = Self::on(Arc::new(core), scratch).await;
+            let (core, scratch) = crate::testing::core_with(Self::services());
+            let hub = Self::on(core, scratch).await;
             hub.call("library.create", json!({ "idempotencyKey": key(1) }))
                 .await;
             hub
@@ -612,9 +606,7 @@ mod tests {
                 mock,
                 scratch,
             };
-            hub.core
-                .start_external_players("127.0.0.1:9".parse().unwrap(), key(2))
-                .unwrap();
+            hub.core.start_external_players().unwrap();
             hub.finds(Some(hub.device.clone()));
             hub
         }
@@ -869,9 +861,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_move_to_a_device_that_cannot_reach_a_loopback_hub_leaves_the_music_playing() {
-        let (core, scratch) = core();
-        let hub = Hub::on(Arc::new(core), scratch).await;
-        let moves = hub.core.start_moves();
+        let (core, scratch) = crate::testing::core_with(Hub::services());
+        let hub = Hub::on(core, scratch).await;
+        let moves = tokio::spawn(Arc::clone(&hub.core).run_moves());
         let playing = {
             let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
             let path = hub.scratch.path().to_owned();
@@ -908,7 +900,7 @@ mod tests {
         assert_eq!(pending, Some(0));
         assert!(hub.core.external_slot(hub.device.player_id).is_none());
         assert_eq!(hub.endpoint(), None);
-        hub.core.stop_moves();
+        hub.core.begin_shutdown();
         moves.await.unwrap();
     }
 

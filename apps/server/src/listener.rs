@@ -79,7 +79,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
-use crate::dispatch::{Core, MAX_MESSAGE_BYTES, NoCover};
+use crate::dispatch::{Core, MAX_MESSAGE_BYTES, NoCover, stopped};
 use crate::ticket::Tickets;
 use crate::transport::{self, Wire};
 use crate::{Bounds, Error, Listen};
@@ -142,6 +142,7 @@ pub(crate) async fn bind(listen: Listen) -> Result<TcpListener, Error> {
 pub(crate) struct Listening {
     endpoint: SocketAddr,
     stopping: watch::Sender<bool>,
+    draining: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -156,13 +157,17 @@ impl Listening {
     ) -> Result<Self, Error> {
         let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let (stopping, stopped) = watch::channel(false);
+        let (draining, drain) = watch::channel(false);
         let tls = crate::tls::acceptor(core.signer())
             .map_err(|error| Error::Runtime(std::io::Error::other(error)))?;
         let router = router(core, Arc::new(tickets));
-        let task = tokio::spawn(accept(listener, listen, router, tls, stopped, bounds));
+        let task = tokio::spawn(accept(
+            listener, listen, router, tls, stopped, drain, bounds,
+        ));
         Ok(Self {
             endpoint,
             stopping,
+            draining,
             task,
         })
     }
@@ -178,12 +183,18 @@ impl Listening {
         (std::net::Ipv4Addr::LOCALHOST, self.endpoint.port()).into()
     }
 
-    /// Stops accepting connections and ends the ones there are: each gets
-    /// the stop grace to finish the request it is in, and is then cut off.
-    /// When this returns no connection is being served. A socket is not a
-    /// connection any more: closing its session is what ends it.
-    pub(crate) async fn stop(mut self) {
+    /// Stops accepting new connections and switches active HTTP connections
+    /// to graceful shutdown so in-flight responses (including renderer audio
+    /// streams) keep running without starting the forced-drain timeout yet.
+    pub(crate) fn close(&self) {
         self.stopping.send_replace(true);
+    }
+
+    /// Starts the stop-grace drain for remaining HTTP connections and waits
+    /// until every accepted connection has ended.
+    pub(crate) async fn stop(mut self) {
+        self.close();
+        self.draining.send_replace(true);
         // The task ends by itself, within the grace it gives its
         // connections. It has failed only if it panicked.
         let _ = (&mut self.task).await;
@@ -198,11 +209,6 @@ impl Drop for Listening {
     }
 }
 
-/// Resolves when the listener has been told to stop, or has been dropped.
-async fn stopped(stopping: &mut watch::Receiver<bool>) {
-    let _ = stopping.wait_for(|stopping| *stopping).await;
-}
-
 /// Accepts connections until told to stop, never serving more than
 /// `bounds.max_connections` at once. With that many being served the next
 /// one waits, in the system's own queue, for one of them to end, and each
@@ -214,6 +220,7 @@ async fn accept(
     router: Router,
     tls: TlsAcceptor,
     mut stopping: watch::Receiver<bool>,
+    mut draining: watch::Receiver<bool>,
     bounds: Bounds,
 ) {
     let admitted = Arc::new(Semaphore::new(bounds.max_connections));
@@ -259,6 +266,15 @@ async fn accept(
         }
     }
     drop(listener);
+    // Keep active responses (such as renderer audio streams) alive while
+    // external players tear down, reaping any that finish on their own.
+    loop {
+        tokio::select! {
+            biased;
+            () = stopped(&mut draining) => break,
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
 
     // Each connection has seen the stop and is finishing its request.
     if !transport::end_within(&mut connections, bounds.stop_grace).await {
@@ -587,7 +603,7 @@ async fn audio(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let pace = core.audio_pace();
+    let pace = core.services.audio_pace;
     // Reading the library and opening the file wait on the disk.
     let opened = tokio::task::spawn_blocking(move || {
         let (copy, roots) = core.master(appearance, item, revision)?;

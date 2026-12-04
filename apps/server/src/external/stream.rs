@@ -115,6 +115,31 @@ impl StreamTokens {
         table.closed = true;
         table.entries.clear();
     }
+
+    #[cfg(test)]
+    pub(crate) fn publish_test_stream(
+        &self,
+        path: PathBuf,
+        endpoint: SocketAddr,
+    ) -> (Box<dyn Send>, String) {
+        let meta = std::fs::metadata(&path).unwrap();
+        let lease = self.reserve().unwrap();
+        let grant = Arc::new(StreamFile {
+            path,
+            facts: FileFacts::of(&meta),
+            mime: "audio/flac".into(),
+            allowed_audio_ip: endpoint.ip(),
+            art_id: None,
+            audio_hits: Default::default(),
+        });
+        lease.publish(grant).unwrap();
+        let url = lease.url(endpoint, "track.flac");
+        let path = url
+            .strip_prefix(&format!("http://{endpoint}"))
+            .unwrap()
+            .to_owned();
+        (Box::new(lease), path)
+    }
 }
 
 pub(crate) fn hub_lan_ip_for(renderer_ip: IpAddr) -> io::Result<IpAddr> {

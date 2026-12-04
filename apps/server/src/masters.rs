@@ -7,13 +7,14 @@ use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{HubCopy, Id, route};
 use ritornel_engine::playback::Arriving;
 use tracing::{info, warn};
 
+use crate::dispatch::lock;
 use crate::hub_catalog::{HubCache, digest_of, discard, facts_of, file_name};
 use crate::playback::Wake;
 use crate::uplink::Uplink;
@@ -81,10 +82,6 @@ pub(crate) struct Master {
     appearances: Mutex<Vec<Id>>,
     stage: Mutex<Stage>,
     cancel: tokio::sync::watch::Sender<bool>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Master {

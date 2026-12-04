@@ -292,7 +292,7 @@ mod enabled {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, Lastfm, PendingSignIn, SERVICE, SignInSlot};
-    use crate::dispatch::Core;
+    use crate::dispatch::{Core, lock};
 
     /// What may start an import on its own.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -955,12 +955,6 @@ mod enabled {
 
     /// How often a sync's counters are saved and sent to subscribers.
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
-
-    fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-        mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 
     fn unavailable(message: &str) -> RpcError {
         RpcError::new(ErrorCode::Unavailable, message)
@@ -1964,15 +1958,19 @@ mod enabled {
             use ritornel_engine::{Command, Fingerprint, JobState, NewJob, ServiceKey};
             use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
             let fake = FakeLastfm::start("another", Vec::new());
-            let (core, scratch) = crate::testing::core();
-            core.set_lastfm(Lastfm::new(
+            let scratch = crate::testing::Scratch::new();
+            let lastfm = Lastfm::new(
                 super::super::LastfmRun {
                     credentials: Some(ritornel_lastfm::ApiCredentials::new(API_KEY, API_SECRET)),
                     base_url: Some(fake.base_url()),
                     ..Default::default()
                 },
                 scratch.path(),
-            ));
+            );
+            let (core, _core_scratch) = crate::testing::core_with(crate::dispatch::CoreServices {
+                lastfm: Some(lastfm),
+                ..Default::default()
+            });
             let id = |n| Id::from_bytes([n; 16]);
             let job = core
                 .with_stores(|stores| {
@@ -2043,15 +2041,19 @@ mod enabled {
                     "Low Tide",
                 )],
             );
-            let (core, scratch) = crate::testing::core();
-            core.set_lastfm(Lastfm::new(
+            let scratch = crate::testing::Scratch::new();
+            let lastfm = Lastfm::new(
                 super::super::LastfmRun {
                     credentials: Some(ritornel_lastfm::ApiCredentials::new(API_KEY, API_SECRET)),
                     base_url: Some(fake.base_url()),
                     ..Default::default()
                 },
                 scratch.path(),
-            ));
+            );
+            let (core, _core_scratch) = crate::testing::core_with(crate::dispatch::CoreServices {
+                lastfm: Some(lastfm),
+                ..Default::default()
+            });
             let id = |n| Id::from_bytes([n; 16]);
             let job = core
                 .with_stores(|stores| {

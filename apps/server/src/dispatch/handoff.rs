@@ -1,8 +1,7 @@
 //! Hub coordination for moving a queue. See "Queue and session" in docs/internals/playback.md.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{
@@ -27,20 +26,13 @@ const STALE_MOVE_AGE_MS: i64 = 60_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Moves {
-    core: OnceLock<Weak<Core>>,
     using: Mutex<HashMap<Id, Id>>,
     /// First-seen monotonic instant and initial age (ms) for each unaccepted
     /// handoff attempt, so forward wall-clock jumps during a run never
     /// prematurely age out a live move.
     seen: Mutex<HashMap<Id, (Instant, i64)>>,
-    /// Monotonic and wall-clock timestamps captured once when the coordinator
-    /// starts (or first checks staleness), used to anchor the initial age of
-    /// journals persisted before startup while tracking elapsed time
-    /// monotonically thereafter.
-    started: OnceLock<(Instant, i64)>,
     finished: Condvar,
     wake: Notify,
-    stopped: AtomicBool,
 }
 
 struct InUse<'a, const N: usize> {
@@ -108,22 +100,6 @@ impl Moves {
     fn forget_seen(&self, attempt: Id) {
         lock(&self.seen).remove(&attempt);
     }
-
-    fn unaccepted_age_ms(&self, pending: &PendingMove, now_ms: i64) -> i64 {
-        let (started_mono, started_wall_ms) =
-            *self.started.get_or_init(|| (Instant::now(), now_ms));
-        let mut seen = lock(&self.seen);
-        let (first_seen, initial_age_ms) = *seen.entry(pending.attempt).or_insert_with(|| {
-            let prior_age = if pending.created_at_ms > 0 {
-                started_wall_ms.saturating_sub(pending.created_at_ms).max(0)
-            } else {
-                0
-            };
-            (started_mono, prior_age)
-        });
-        let elapsed_ms = i64::try_from(first_seen.elapsed().as_millis()).unwrap_or(i64::MAX);
-        initial_age_ms.saturating_add(elapsed_ms)
-    }
 }
 
 fn is_player_busy(error: &RpcError) -> bool {
@@ -157,32 +133,19 @@ fn unexpected() -> RpcError {
 }
 
 impl Core {
-    pub(crate) fn start_moves(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let _ = self.moves.core.set(Arc::downgrade(self));
-        let _ = self.moves.started.set((Instant::now(), self.now_ms()));
-        let core = Arc::clone(self);
-        tokio::spawn(async move {
-            while !core.moves.stopped.load(Ordering::Acquire) {
-                let work = Arc::clone(&core);
-                let Ok(pending) = tokio::task::spawn_blocking(move || work.reconcile_moves()).await
-                else {
-                    break;
-                };
-                if pending {
-                    tokio::select! {
-                        () = core.moves.wake.notified() => {},
-                        () = tokio::time::sleep(RELEASE_RETRY) => {},
-                    }
-                } else {
-                    core.moves.wake.notified().await;
-                }
+    pub(crate) async fn run_moves(self: Arc<Self>) {
+        let mut stop = self.shutdown_signal();
+        while !self.is_stopping() {
+            let Some(pending) = self.run_in_flight(Self::reconcile_moves).await else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                () = super::stopped(&mut stop) => break,
+                () = self.moves.wake.notified() => {},
+                () = tokio::time::sleep(RELEASE_RETRY), if pending => {},
             }
-        })
-    }
-
-    pub(crate) fn stop_moves(&self) {
-        self.moves.stopped.store(true, Ordering::Release);
-        self.moves.wake.notify_one();
+        }
     }
 
     fn move_store<T>(
@@ -264,16 +227,11 @@ impl Core {
     ) -> Result<HandoffResult, RpcError> {
         let rt = self.runtime.as_ref().ok_or_else(stopping)?;
         if id == self.server_id || self.is_external(id) {
-            let core = self
-                .moves
-                .core
-                .get()
-                .and_then(Weak::upgrade)
-                .ok_or_else(stopping)?;
+            let core = self.me.upgrade().ok_or_else(stopping)?;
             rt.block_on(async {
                 tokio::time::timeout(
                     within,
-                    tokio::task::spawn_blocking(move || core.local_handoff(id, p)),
+                    core.run_in_flight(move |core| core.local_handoff(id, p)),
                 )
                 .await
                 .map_err(|_| {
@@ -282,7 +240,7 @@ impl Core {
                         "the local player did not answer the handoff in time",
                     )
                 })?
-                .map_err(|_| stopping())?
+                .ok_or_else(stopping)?
             })
         } else {
             let wire = serde_json::to_value(p).map_err(|_| unexpected())?;
@@ -377,8 +335,24 @@ impl Core {
         Ok(())
     }
 
+    fn unaccepted_age_ms(&self, pending: &PendingMove) -> i64 {
+        let mut seen = lock(&self.moves.seen);
+        let (first_seen, initial_age_ms) = *seen.entry(pending.attempt).or_insert_with(|| {
+            let prior_age = if pending.created_at_ms > 0 {
+                self.started_at_ms
+                    .saturating_sub(pending.created_at_ms)
+                    .max(0)
+            } else {
+                0
+            };
+            (self.started_at, prior_age)
+        });
+        let elapsed_ms = i64::try_from(first_seen.elapsed().as_millis()).unwrap_or(i64::MAX);
+        initial_age_ms.saturating_add(elapsed_ms)
+    }
+
     fn is_stale_unaccepted(&self, pending: &PendingMove) -> bool {
-        self.moves.unaccepted_age_ms(pending, self.now_ms()) >= STALE_MOVE_AGE_MS
+        self.unaccepted_age_ms(pending) >= STALE_MOVE_AGE_MS
     }
 
     /// Tries to settle an overlapping prior move journal (probe/release), or
@@ -415,7 +389,7 @@ impl Core {
                 {
                     tracing::warn!(
                         movement = %prior.idempotency_key,
-                        age_ms = self.moves.unaccepted_age_ms(&pending, self.now_ms()),
+                        age_ms = self.unaccepted_age_ms(&pending),
                         reason = %error.message,
                         "clearing stale unaccepted handoff journal"
                     );
@@ -563,7 +537,7 @@ impl Core {
         };
         let mut pending = false;
         for journal in moves {
-            if self.moves.stopped.load(Ordering::Acquire) {
+            if self.is_stopping() {
                 break;
             }
             let m = journal.movement;

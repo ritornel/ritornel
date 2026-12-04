@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{AutoRun, AutoTrigger, Id, JobState, WatchState, WatchedKind};
@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::dispatch::Core;
+use crate::dispatch::{Core, lock};
 
 /// How long a folder's changes must have stopped before it is rescanned:
 /// long enough for a copy of an album to finish, short enough to feel
@@ -963,16 +963,13 @@ impl Watching {
     /// Takes in that the job `scan` was claimed at `mono_ms`, and has yet to
     /// walk its folder.
     pub(crate) fn scan_claimed(&self, scan: Id, mono_ms: i64) {
-        *self.claimed.lock().unwrap_or_else(PoisonError::into_inner) = Some((scan, mono_ms));
+        *lock(&self.claimed) = Some((scan, mono_ms));
     }
 
     /// Whether the running job `scan` is known to have been claimed after
     /// `mono_ms`, and so to see what changed by then.
     pub(crate) fn claimed_after(&self, scan: Id, mono_ms: i64) -> bool {
-        self.claimed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|(job, at)| job == scan && at > mono_ms)
+        lock(&self.claimed).is_some_and(|(job, at)| job == scan && at > mono_ms)
     }
 
     pub(crate) fn run(&self) -> &WatchRun {
@@ -986,14 +983,11 @@ impl Watching {
 
     /// What the thread last found: why it is off, or each folder.
     pub(crate) fn shown(&self) -> (Option<String>, Vec<Shown>) {
-        self.shown
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.shown).clone()
     }
 
     fn show(&self, off: Option<String>, folders: Vec<Shown>) {
-        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = (off, folders);
+        *lock(&self.shown) = (off, folders);
     }
 }
 
@@ -1014,14 +1008,9 @@ impl Watcher {
     /// watches.
     pub(crate) fn start(core: Arc<Core>) -> Self {
         let (stop, stop_rx) = watch::channel(false);
-        let receiver = core.watching().and_then(|watching| {
-            watching
-                .receiver
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-                .filter(|_| watching.run.on)
-        });
+        let receiver = core
+            .watching()
+            .and_then(|watching| lock(&watching.receiver).take().filter(|_| watching.run.on));
         let task = receiver.map(|receiver| {
             let core = Arc::clone(&core);
             tokio::spawn(async move { watch(core, receiver, stop_rx).await })

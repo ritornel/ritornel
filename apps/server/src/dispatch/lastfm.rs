@@ -13,15 +13,9 @@ use crate::lastfm::Lastfm;
 use crate::session::Session;
 
 impl Core {
-    /// Sets up Last.fm for this run. Called once, at start.
-    pub(crate) fn set_lastfm(&self, lastfm: Lastfm) {
-        // A second call is a mistake of the caller's, and keeps the first.
-        let _ = self.lastfm.set(lastfm);
-    }
-
-    /// Last.fm, once the server has started.
+    /// Last.fm, if wired for this run.
     pub(crate) fn lastfm(&self) -> Option<&Lastfm> {
-        self.lastfm.get()
+        self.services.lastfm.as_ref()
     }
 
     /// Wakes the scrobbler: a play that counts may be due.
@@ -719,8 +713,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Core, Stores};
-    use crate::Bounds;
     use crate::data_dir::DataDir;
+    use crate::dispatch::CoreServices;
     use crate::lastfm::{Auto, Lastfm, LastfmRun, SERVICE, SYNC_JOB, import_tick};
     use crate::session::{Caller, Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
@@ -732,13 +726,21 @@ mod tests {
 
     /// A server with Last.fm set up and nothing to reach: nothing here
     /// sends a request.
-    fn server(clock: &Arc<SetClock>) -> (Core, Scratch) {
+    fn server(clock: &Arc<SetClock>) -> (Arc<Core>, Scratch) {
         server_at(clock, "http://127.0.0.1:9/2.0/".to_owned())
     }
 
-    fn server_at(clock: &Arc<SetClock>, base_url: String) -> (Core, Scratch) {
+    fn server_at(clock: &Arc<SetClock>, base_url: String) -> (Arc<Core>, Scratch) {
+        server_with_dir(clock, base_url, |dir| dir)
+    }
+
+    fn server_with_dir(
+        clock: &Arc<SetClock>,
+        base_url: String,
+        configure_dir: impl FnOnce(DataDir) -> DataDir,
+    ) -> (Arc<Core>, Scratch) {
         let scratch = Scratch::new();
-        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let dir = configure_dir(DataDir::prepare(scratch.path().join("data")).unwrap());
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
@@ -749,17 +751,21 @@ mod tests {
             verifier,
             clock.clone(),
             Arc::new(OsEntropy),
-            Bounds::default(),
+            CoreServices {
+                lastfm: Some(Lastfm::new(
+                    LastfmRun {
+                        credentials: Some(ritornel_lastfm::ApiCredentials::new(
+                            API_KEY, API_SECRET,
+                        )),
+                        base_url: Some(base_url),
+                        ..LastfmRun::default()
+                    },
+                    dir.root(),
+                )),
+                ..Default::default()
+            },
         )
         .unwrap();
-        core.set_lastfm(Lastfm::new(
-            LastfmRun {
-                credentials: Some(ritornel_lastfm::ApiCredentials::new(API_KEY, API_SECRET)),
-                base_url: Some(base_url),
-                ..LastfmRun::default()
-            },
-            dir.root(),
-        ));
         (core, scratch)
     }
 
@@ -837,7 +843,7 @@ mod tests {
     }
 
     /// A hub, signed in, with a zone.
-    fn hub(clock: &Arc<SetClock>) -> (Core, Scratch, Arc<Session>) {
+    fn hub(clock: &Arc<SetClock>) -> (Arc<Core>, Scratch, Arc<Session>) {
         let (core, scratch) = server(clock);
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(0xc0)).unwrap();
@@ -877,9 +883,25 @@ mod tests {
 
     #[tokio::test]
     async fn scrobbling_is_not_turned_on_where_the_machine_cannot_be_told() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static MACHINE: AtomicU8 = AtomicU8::new(0);
+        fn machine_id() -> Option<String> {
+            match MACHINE.load(Ordering::SeqCst) {
+                0 => crate::platform::machine_id(),
+                1 => None,
+                _ => Some("a machine".to_owned()),
+            }
+        }
+        MACHINE.store(0, Ordering::SeqCst);
         let clock = Arc::new(SetClock::at(T0));
-        let (core, _scratch, _) = hub(&clock);
-        let mut core = Arc::new(core);
+        let (core, _scratch) =
+            server_with_dir(&clock, "http://127.0.0.1:9/2.0/".to_owned(), |dir| {
+                dir.on_machine(machine_id)
+            });
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xc0)).unwrap();
+        sign_in(&core);
+        set_zone(&core, &cli);
         let scrobbling = |core: &Arc<Core>, byte: u8, on: bool| {
             let core = Arc::clone(core);
             async move {
@@ -909,8 +931,7 @@ mod tests {
         };
         scrobbling(&core, 0xa1, true).await.unwrap();
         scrobbling(&core, 0xa2, false).await.unwrap();
-        let inner = Arc::get_mut(&mut core).unwrap();
-        inner.dir = inner.dir.clone().on_machine(|| None);
+        MACHINE.store(1, Ordering::SeqCst);
         // Sent again, what was done answers as it did. A new one is refused,
         // with nothing kept of it, and turning it off is not.
         assert!(scrobbling(&core, 0xa1, true).await.is_ok());
@@ -924,11 +945,7 @@ mod tests {
         assert_eq!(scrobbling(&core, 0xa3, true).await, Err(signed_out));
         // The machine told again, the same command turns it on.
         sign_in(&core);
-        let inner = Arc::get_mut(&mut core).unwrap();
-        inner.dir = inner
-            .dir
-            .clone()
-            .on_machine(|| Some("a machine".to_owned()));
+        MACHINE.store(2, Ordering::SeqCst);
         scrobbling(&core, 0xa3, true).await.unwrap();
         assert!(since(&core).is_some());
     }
@@ -941,7 +958,6 @@ mod tests {
     async fn a_settings_command_sent_again_never_undoes_a_newer_one() {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, cli) = hub(&clock);
-        let core = Arc::new(core);
         let scrobbling = |byte: u8, on: bool| {
             let (core, cli) = (Arc::clone(&core), Arc::clone(&cli));
             async move {
@@ -1252,7 +1268,6 @@ mod tests {
         fake.set_loved(vec![("Calla Brandt", "Low Tide", now_s - 80_000)]);
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch) = server_at(&clock, fake.base_url());
-        let core = Arc::new(core);
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(0xc0)).unwrap();
         set_zone(&core, &cli);
@@ -1356,7 +1371,6 @@ mod tests {
         use ritornel_engine::Settled;
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, _cli) = hub(&clock);
-        let core = Arc::new(core);
         let store = crate::lastfm::CoreScrobbleStore(Arc::clone(&core));
         let lastfm = core.lastfm().unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1462,7 +1476,6 @@ mod tests {
     async fn restore_holds_are_reported_and_auto_imported_per_account() {
         let clock = Arc::new(SetClock::at(T0));
         let (core, scratch, cli) = hub(&clock);
-        let core = Arc::new(core);
         let sign_in_as = |name: &str, key_str: &str| {
             core.with_library(|server, library| {
                 let account = library.ensure_service_account(SERVICE, name, None).unwrap();
@@ -1740,7 +1753,6 @@ mod tests {
         // No library created yet, so `keep_session` fails after Last.fm
         // consumes the one-shot token.
         let (core, _scratch) = server_at(&clock, fake.base_url());
-        let core = Arc::new(core);
         let cli = hello(&core, "cli");
 
         let started = call_async(&core, &cli, "lastfm.signInStart", json!({}))
@@ -1854,7 +1866,6 @@ mod tests {
 
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch) = server_at(&clock, format!("http://{addr}/2.0/"));
-        let core = Arc::new(core);
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(0x94)).unwrap();
         // Server starts signed in as an existing account; a second sign-in is
@@ -1904,7 +1915,6 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let clock = Arc::new(SetClock::at(T0));
             let (core, _scratch) = server_at(&clock, format!("http://{addr}/2.0/"));
-            let core = Arc::new(core);
             let cli = hello(&core, "cli");
             call(&core, &cli, "library.create", key(0x90)).unwrap();
             sign_in(&core);

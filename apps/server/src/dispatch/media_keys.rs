@@ -11,14 +11,13 @@ use ritornel_contract::methods::{
 };
 use ritornel_contract::{
     Id, PlaybackCommandParams, PlaybackGetParams, PlaybackSeekParams, PlaybackSetParams,
-    PlaybackSkipParams, PlaybackStatus, RpcError, SkipDirection, TokenRole,
+    PlaybackSkipParams, PlaybackStatus, RpcError, SkipDirection,
 };
 use ritornel_engine::playback::TrackDisplay;
 use tracing::warn;
 
-use super::Core;
+use super::{Core, lock};
 use crate::media_session::{Key, MediaSession};
-use crate::session::{Caller, Session, SessionGrant};
 use crate::uplink::Uplink;
 
 /// The size of the cover Now Playing is given.
@@ -27,19 +26,25 @@ const COVER_SIZE: u32 = 512;
 impl Core {
     /// Shows the player's state in `session` from now on.
     pub(crate) fn attach_media_session(&self, session: MediaSession) {
-        let _ = self.media_session.set(session);
+        lock(&self.media_session).get_or_insert_with(|| Arc::new(session));
+    }
+
+    /// Returns the attached media session handle, if any.
+    pub(super) fn media_session(&self) -> Option<Arc<MediaSession>> {
+        lock(&self.media_session).clone()
     }
 
     /// Takes the media session off the system, if the server has one.
     pub(crate) fn stop_media_session(&self) {
-        if let Some(session) = self.media_session.get() {
+        let session = lock(&self.media_session).take();
+        if let Some(session) = session {
             session.stop();
         }
     }
 
     /// Shows the player's state, if the server has a media session.
     pub(super) fn show_in_media_session(&self, state: &ritornel_engine::playback::PlayerState) {
-        if let Some(session) = self.media_session.get() {
+        if let Some(session) = self.media_session() {
             session.show(state);
         }
     }
@@ -50,26 +55,20 @@ impl Core {
     /// seek or a next that names its own, which the player ignores once it
     /// has moved on from it.
     pub(crate) fn media_key(&self, key: Key) {
-        let done = match self.media_followed() {
-            Some((player, session)) => self.press(key, Some(player), &session),
-            None => {
-                // A session of the keys' own, which no client has.
-                let caller = Caller {
-                    client: None,
-                    grant: SessionGrant::for_role(TokenRole::Guest),
-                };
-                let session = Session::linked(0, caller, None);
-                session.greet();
-                self.press(key, None, &session)
-            }
+        let _guard = self.enter_in_flight();
+        let Some(player) = self.media_key_target() else {
+            return;
         };
-        if let Err(error) = done {
+        if let Err(error) = self.press(key, player) {
             warn!(?key, %error, "a media key could not be carried out");
         }
     }
 
-    fn press(&self, key: Key, player: Option<Id>, session: &Session) -> Result<(), RpcError> {
-        let state = self.ask::<PlaybackGet>(session, &PlaybackGetParams { player })?;
+    fn press(&self, key: Key, player: Option<Id>) -> Result<(), RpcError> {
+        let state = self.ask::<PlaybackGet>(player, &PlaybackGetParams { player })?;
+        if self.is_stopping() {
+            return Ok(());
+        }
         let idempotency_key = ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
             .map_err(super::playback::refused)?;
         let command = PlaybackCommandParams {
@@ -82,11 +81,11 @@ impl Core {
             PlaybackStatus::Playing | PlaybackStatus::Buffering
         );
         match (key, state.entry_id) {
-            (Key::Toggle, _) if playing => self.ask::<PlaybackPause>(session, &command),
-            (Key::Toggle | Key::Play, _) => self.ask::<PlaybackResume>(session, &command),
-            (Key::Pause, _) => self.ask::<PlaybackPause>(session, &command),
+            (Key::Toggle, _) if playing => self.ask::<PlaybackPause>(player, &command),
+            (Key::Toggle | Key::Play, _) => self.ask::<PlaybackResume>(player, &command),
+            (Key::Pause, _) => self.ask::<PlaybackPause>(player, &command),
             (Key::Volume(volume), _) => self.ask::<PlaybackSet>(
-                session,
+                player,
                 &PlaybackSetParams {
                     player,
                     idempotency_key,
@@ -98,7 +97,7 @@ impl Core {
             ),
             (Key::NextFrom(from_entry_id), _)
             | (Key::Next | Key::Previous, Some(from_entry_id)) => self.ask::<PlaybackSkip>(
-                session,
+                player,
                 &PlaybackSkipParams {
                     player,
                     idempotency_key,
@@ -118,7 +117,7 @@ impl Core {
                 },
                 _,
             ) => self.ask::<PlaybackSeek>(
-                session,
+                player,
                 &PlaybackSeekParams {
                     player,
                     idempotency_key,

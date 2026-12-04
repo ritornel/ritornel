@@ -40,11 +40,8 @@ enum Planned {
 }
 
 impl Core {
-    pub(crate) fn attach_transcodes(&self, service: &Arc<Transcodes>) {
-        let _ = self.transcodes.set(Arc::downgrade(service));
-    }
     pub(crate) fn transcodes(&self) -> Option<Arc<Transcodes>> {
-        self.transcodes.get().and_then(Weak::upgrade)
+        self.services.transcodes.as_ref().and_then(Weak::upgrade)
     }
 
     pub(super) fn transcode_status(

@@ -11,7 +11,6 @@ use tracing::Level;
 
 use super::{Core, Stores, lock};
 use crate::config::{Listen, Origin, Origins};
-use crate::hub_catalog::DEFAULT_CACHE_BYTES;
 
 /// What a run was given as it started that the server reports and keeps
 /// nowhere else.
@@ -20,6 +19,16 @@ pub(crate) struct StartUp {
     pub(crate) listen: Listen,
     pub(crate) log_level: Level,
     pub(crate) origins: Origins,
+}
+
+impl Default for StartUp {
+    fn default() -> Self {
+        Self {
+            listen: Listen::DEFAULT,
+            log_level: Level::INFO,
+            origins: Origins::default(),
+        }
+    }
 }
 
 /// What gave a setting given as the server started: the default when
@@ -44,11 +53,6 @@ fn log_level(level: Level) -> LogLevel {
 }
 
 impl Core {
-    /// Says what this run was given as it started.
-    pub(crate) fn set_start_up(&self, start_up: StartUp) {
-        let _ = self.start_up.set(start_up);
-    }
-
     /// `server.settings`: this server's own, a satellite's included.
     /// `backup_dir.value` is omitted when `show_paths` is false.
     pub(super) fn server_settings(
@@ -56,11 +60,7 @@ impl Core {
         stores: &Stores,
         show_paths: bool,
     ) -> Result<ServerSettings, RpcError> {
-        let start_up = self.start_up.get().copied().unwrap_or(StartUp {
-            listen: Listen::DEFAULT,
-            log_level: Level::INFO,
-            origins: Origins::default(),
-        });
+        let start_up = self.services.start_up;
         let origins = start_up.origins;
         let awake = {
             let awake = lock(&self.awake);
@@ -81,11 +81,7 @@ impl Core {
             },
             awake,
             cache_bytes: Setting {
-                value: self
-                    .cache_bytes
-                    .get()
-                    .copied()
-                    .unwrap_or(DEFAULT_CACHE_BYTES),
+                value: self.cache_bytes(),
                 set_by: set_by(origins.cache_size),
             },
             listen: Setting {
@@ -97,13 +93,7 @@ impl Core {
                 set_by: set_by(origins.log_level),
             },
             backup_dir: Setting {
-                value: if show_paths {
-                    self.backups()
-                        .and_then(crate::backup::Backups::place)
-                        .map(|place| place.to_string_lossy().into_owned())
-                } else {
-                    None
-                },
+                value: self.backup_place(show_paths),
                 set_by: set_by(origins.backup_dir),
             },
         })

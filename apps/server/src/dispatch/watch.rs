@@ -14,7 +14,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use super::{Core, ServerRole, Stores, lock};
-use crate::watch::{Folder, Rescan, Signal, WatchRun, Watching};
+use crate::watch::{Folder, Rescan, Signal, Watching};
 
 /// The internal write method of a picture folder imported again on its
 /// own.
@@ -30,13 +30,8 @@ struct AutoScan {
 }
 
 impl Core {
-    /// Says how this run watches. A second call keeps the first.
-    pub(crate) fn set_watch(&self, run: WatchRun) {
-        let _ = self.watch.set(Watching::new(run));
-    }
-
     pub(crate) fn watching(&self) -> Option<&Watching> {
-        self.watch.get()
+        self.services.watch.as_ref()
     }
 
     /// Wakes the watching thread to look at its folders again.

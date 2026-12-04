@@ -1513,7 +1513,12 @@ impl<'r, 'a> Copying<'r, 'a> {
         };
         let write_bps = self.measured_bps().unwrap_or(self.writes.initial_bps);
         let warming = self.warming.get_or_insert_with(|| {
-            Warming::for_run(&self.runtime, transcodes, self.run.cancel.clone())
+            Warming::for_run(
+                &self.runtime,
+                transcodes,
+                self.run.cancel.clone(),
+                self.run.core.enter_in_flight(),
+            )
         });
         let upcoming = self.todo.iter().filter_map(|todo| {
             if !matches!(todo.action.kind, Kind::Add | Kind::Replace) {
