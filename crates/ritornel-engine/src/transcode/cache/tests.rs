@@ -55,14 +55,17 @@ fn a_hold_keeps_an_encode_over_the_budget_and_a_hit_only_touches_the_index() {
         .unwrap();
     let mtime = base.path().metadata().unwrap().modified().unwrap();
     assert_eq!(cache.usage(&db).unwrap(), (base.size_bytes, 1));
+    assert_eq!(cache.active_pins(), 1);
     cache.budget = 0;
     for n in [5, 6] {
         cache
             .derivative(&db, spec(&id, 1), pin(n), |_, _| panic!())
             .unwrap();
     }
+    assert_eq!(cache.active_pins(), 3);
     cache.release(&db, pin(2).id).unwrap();
     cache.release(&db, pin(5).id).unwrap();
+    assert_eq!(cache.active_pins(), 1);
     assert_eq!(mtime, base.path().metadata().unwrap().modified().unwrap());
     cache.release(&db, pin(6).id).unwrap();
     assert!(!base.path().exists());
@@ -344,4 +347,85 @@ fn known_all_reports_cached_entries_and_evicted_size_hints() {
     let all = cache.known_all(&db).unwrap();
     assert_eq!(all.get(&first.key()), Some(&(4, false)));
     assert_eq!(all.get(&second.key()), Some(&(5, true)));
+}
+
+#[test]
+fn eviction_keeps_only_newest_size_hints() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FixedClock::at(10));
+    let db =
+        ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default())).unwrap();
+    db.transact(|tx, _, _| {
+        // A full set of hints, all older than anything evicted below.
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO transcode_entry (cache_key, present, size_bytes, last_used_at_ms)
+             SELECT printf('%064x', i), 0, 1, i FROM n",
+            [MAX_SIZE_HINTS],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 0).unwrap();
+    clock.set(MAX_SIZE_HINTS + 10);
+    let evicted = cache
+        .derivative(&db, spec(&encoder(), 1), pin(2), |path, _| {
+            fs::write(path, b"1234")
+        })
+        .unwrap();
+    cache.release(&db, pin(2).id).unwrap();
+
+    let (hints, oldest): (i64, i64) = db
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*), min(last_used_at_ms) FROM transcode_entry WHERE present = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(hints, MAX_SIZE_HINTS);
+    assert_eq!(oldest, 2);
+    assert_eq!(cache.size_hint(&db, evicted.key()).unwrap(), Some(4));
+}
+
+#[test]
+fn hint_trim_failure_preserves_evicted_state_in_known_all_and_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FixedClock::at(10));
+    let db =
+        ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default())).unwrap();
+    db.transact(|tx, _, _| {
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO transcode_entry (cache_key, present, size_bytes, last_used_at_ms)
+             SELECT printf('%064x', i), 0, 1, i FROM n",
+            [MAX_SIZE_HINTS],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 0).unwrap();
+    clock.set(MAX_SIZE_HINTS + 10);
+    let evicted = cache
+        .derivative(&db, spec(&encoder(), 1), pin(2), |path, _| {
+            fs::write(path, b"1234")
+        })
+        .unwrap();
+    db.transact(|tx, _, _| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_hint_trim BEFORE DELETE ON transcode_entry
+             BEGIN SELECT RAISE(ABORT, 'injected trim failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(cache.release(&db, pin(2).id).is_err());
+    assert!(!evicted.path().exists());
+    assert_eq!(cache.usage(&db).unwrap(), (0, 0));
+    assert_eq!(
+        cache.known_all(&db).unwrap().get(&evicted.key()),
+        Some(&(4, false))
+    );
 }

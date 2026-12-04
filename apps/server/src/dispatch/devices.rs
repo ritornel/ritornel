@@ -1001,23 +1001,11 @@ impl Shown<'_> {
                 }),
                 None,
             ),
-            None => match self.server.sync_target_cache(target.id).map_err(stored)? {
-                Some(cache) => {
-                    let room = serde_json::from_str::<SyncDeviceRoom>(&cache.room_json)
-                        .ok()
-                        .map(|room| SyncDeviceRoom {
-                            basis: SyncDeviceBasis::LastSeen,
-                            after: None,
-                            over_bytes: None,
-                            ..room
-                        });
-                    let wanted =
-                        serde_json::from_str::<Vec<(Id, SyncDeviceAmount)>>(&cache.wanted_json)
-                            .ok();
-                    (room, wanted)
-                }
-                None => (None, None),
-            },
+            None => self
+                .server
+                .sync_target_cache(target.id)
+                .map(|cache| (Some(cache.room), Some(cache.wanted)))
+                .unwrap_or_default(),
         };
         let wanted = plan
             .as_ref()
@@ -1298,7 +1286,6 @@ impl Core {
             (Some(plan), None) => at
                 .server
                 .sync_plan_rows(target.id, plan)
-                .map_err(stored)?
                 .ok_or_else(plan_stale)?,
             (None, Some(run)) => {
                 let expired = || {
@@ -1505,7 +1492,6 @@ impl Core {
         let rows = at
             .server
             .sync_plan_rows(target, plan.revision)
-            .map_err(stored)?
             .unwrap_or_default();
         Ok(rows.into_iter().filter(|row| is_change(row.kind)).collect())
     }

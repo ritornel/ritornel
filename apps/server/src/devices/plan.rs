@@ -473,15 +473,14 @@ fn compute(
         attention,
         sidecars: plan.sidecars,
     };
-    let cached_room = SyncDeviceRoom {
-        basis: SyncDeviceBasis::LastSeen,
-        after: None,
-        over_bytes: None,
-        ..plan.room
-    };
     let cache = TargetCache {
-        room_json: serde_json::to_string(&cached_room).map_err(Error::Json)?,
-        wanted_json: serde_json::to_string(&plan.wanted).map_err(Error::Json)?,
+        room: SyncDeviceRoom {
+            basis: SyncDeviceBasis::LastSeen,
+            after: None,
+            over_bytes: None,
+            ..plan.room
+        },
+        wanted: plan.wanted.clone(),
     };
     Ok(Computed {
         plan,

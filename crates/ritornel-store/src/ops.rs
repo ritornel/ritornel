@@ -169,11 +169,13 @@ pub fn clamp_limit(limit: Option<u32>) -> Result<u32, OpsTableError> {
     Ok(value)
 }
 
-fn unsigned(value: i64) -> u64 {
+/// A stored count or size, with a negative one read as zero.
+pub fn unsigned(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-fn unsigned_u32(value: i64) -> u32 {
+/// A stored count, with a negative or oversized one read as zero.
+pub fn unsigned_u32(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(0)
 }
 
@@ -184,9 +186,15 @@ fn is_safe_ident(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn id_from_blob(bytes: &[u8]) -> Option<Id> {
+/// A 16-byte blob as an id; any other length is none.
+pub fn id_from_blob(bytes: &[u8]) -> Option<Id> {
     let array: [u8; 16] = bytes.try_into().ok()?;
     Some(Id::from_bytes(array))
+}
+
+/// A stored key as its id when it is one, and as hex when it is not.
+pub fn format_key(bytes: &[u8]) -> String {
+    id_from_blob(bytes).map_or_else(|| hex::encode(bytes), |id| id.to_string())
 }
 
 fn is_hash_blob_column(column: &str) -> bool {
@@ -344,16 +352,15 @@ fn table_columns_schema(
             .or_insert((fk.to_table, fk.to_col));
     }
 
-    let infos = TableInfoRow::query_all(
+    Ok(TableInfoRow::query_all(
         connection,
         &format!("FROM pragma_table_info('{table}')"),
         [],
-    )?;
-    let build = |info: TableInfoRow| {
-        let (fk_table, fk_column) = match fk_map.get(&info.name) {
-            Some((t, c)) => (Some(t.clone()), Some(c.clone())),
-            None => (None, None),
-        };
+    )?
+    .into_iter()
+    .filter(|info| allow.is_none_or(|allowed| allowed.contains(&info.name.as_str())))
+    .map(|info| {
+        let (fk_table, fk_column) = fk_map.remove(&info.name).unzip();
         ColumnSchema {
             name: info.name,
             col_type: info.col_type,
@@ -363,26 +370,8 @@ fn table_columns_schema(
             fk_table,
             fk_column,
         }
-    };
-
-    let Some(allowed) = allow else {
-        return Ok(infos.into_iter().map(build).collect());
-    };
-    let mut by_name: HashMap<String, ColumnSchema> = infos
-        .into_iter()
-        .filter(|info| allowed.contains(&info.name.as_str()))
-        .map(|info| {
-            let schema = build(info);
-            (schema.name.clone(), schema)
-        })
-        .collect();
-    let mut ordered = Vec::with_capacity(allowed.len());
-    for &col in allowed {
-        if let Some(schema) = by_name.remove(col) {
-            ordered.push(schema);
-        }
-    }
-    Ok(ordered)
+    })
+    .collect())
 }
 
 fn table_indexes_schema(
@@ -436,7 +425,62 @@ fn table_triggers(connection: &Connection, table: &str) -> Result<Vec<String>, E
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn db_header(connection: &Connection) -> Result<(u64, u64, u64, Vec<MigrationSummary>), Error> {
+/// One table's or view's `ops.db` / `inspect.db` entry, leaving out indexes
+/// over `blocked_columns`. A table that is not browsable is neither counted nor
+/// has its indexes listed.
+fn table_schema(
+    connection: &Connection,
+    name: &str,
+    kind: TableObjectKind,
+    layer: TableLayer,
+    browsable: bool,
+    columns: Vec<ColumnSchema>,
+    blocked_columns: &[&str],
+) -> Result<TableSchema, Error> {
+    let is_table = kind == TableObjectKind::Table;
+    let indexes = if is_table && browsable {
+        table_indexes_schema(connection, name, blocked_columns)?
+    } else {
+        Vec::new()
+    };
+    let triggers = if is_table {
+        table_triggers(connection, name)?
+    } else {
+        Vec::new()
+    };
+    let row_count = if browsable {
+        connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM \"{name}\""),
+                [],
+                sql_row::scalar::<i64>,
+            )
+            .ok()
+            .map(unsigned)
+    } else {
+        None
+    };
+    Ok(TableSchema {
+        name: name.to_owned(),
+        kind,
+        layer,
+        browsable,
+        row_count,
+        columns,
+        indexes,
+        triggers,
+    })
+}
+
+/// The `ops.db` / `inspect.db` summary of one database: its sizes and pages,
+/// its migrations, and `tables`.
+fn db_summary(
+    connection: &Connection,
+    db: InspectDb,
+    schema_version: u32,
+    file_sizes: Option<(u64, u64)>,
+    tables: Vec<TableSchema>,
+) -> Result<DbSummary, Error> {
     let page_size: i64 = connection.query_row("PRAGMA page_size", [], sql_row::scalar)?;
     let page_count: i64 = connection.query_row("PRAGMA page_count", [], sql_row::scalar)?;
     let freelist_count: i64 = connection.query_row("PRAGMA freelist_count", [], sql_row::scalar)?;
@@ -451,12 +495,17 @@ fn db_header(connection: &Connection) -> Result<(u64, u64, u64, Vec<MigrationSum
                 applied_at_ms: row.applied_at_ms,
             })
             .collect();
-    Ok((
-        unsigned(page_size),
-        unsigned(page_count),
-        unsigned(freelist_count),
+    Ok(DbSummary {
+        db,
+        schema_version,
+        file_bytes: file_sizes.map(|(main, _)| main),
+        wal_bytes: file_sizes.map(|(_, wal)| wal),
+        page_size: unsigned(page_size),
+        page_count: unsigned(page_count),
+        freelist_count: unsigned(freelist_count),
         migrations,
-    ))
+        tables,
+    })
 }
 
 /// Queue counts from `server.db`.
@@ -488,10 +537,6 @@ sql_row! {
         last_error: Option<String>,
         queued_at_ms: i64,
     }
-}
-
-fn format_listen_key(bytes: &[u8]) -> String {
-    id_from_blob(bytes).map_or_else(|| hex::encode(bytes), |id| id.to_string())
 }
 
 impl ServerStore {
@@ -553,7 +598,7 @@ impl ServerStore {
             .map(|row| InspectedOutboxItem {
                 id: row.id,
                 kind: "history.ingest".to_owned(),
-                dedupe_key: format_listen_key(&row.listen_uuid),
+                dedupe_key: format_key(&row.listen_uuid),
                 attempts: unsigned_u32(row.attempts),
                 next_attempt_at_ms: row.next_attempt_at_ms,
                 last_error: show_paths.then_some(row.last_error).flatten(),
@@ -574,7 +619,6 @@ impl ServerStore {
         let schema_version = u32::try_from(self.schema_version()).unwrap_or(0);
         self.read(move |connection| {
             sqlite::snapshot(connection, |connection| {
-                let (page_size, page_count, freelist_count, migrations) = db_header(connection)?;
                 let mut tables = Vec::with_capacity(SERVER_TABLES.len());
                 for manifest in SERVER_TABLES {
                     let columns = table_columns_schema(
@@ -582,40 +626,23 @@ impl ServerStore {
                         manifest.name,
                         Some(manifest.ops_public_columns),
                     )?;
-                    let indexes =
-                        table_indexes_schema(connection, manifest.name, manifest.secret_columns)?;
-                    let triggers = table_triggers(connection, manifest.name)?;
-                    let row_count = connection
-                        .query_row(
-                            &format!("SELECT COUNT(*) FROM \"{}\"", manifest.name),
-                            [],
-                            sql_row::scalar::<i64>,
-                        )
-                        .ok()
-                        .map(unsigned);
-                    tables.push(TableSchema {
-                        name: manifest.name.to_owned(),
-                        kind: TableObjectKind::Table,
-                        layer: manifest.layer,
-                        browsable: true,
-                        row_count,
+                    tables.push(table_schema(
+                        connection,
+                        manifest.name,
+                        TableObjectKind::Table,
+                        manifest.layer,
+                        true,
                         columns,
-                        indexes,
-                        triggers,
-                    });
+                        manifest.secret_columns,
+                    )?);
                 }
-
-                Ok(DbSummary {
-                    db: InspectDb::Server,
+                db_summary(
+                    connection,
+                    InspectDb::Server,
                     schema_version,
-                    file_bytes: file_sizes.map(|(main, _)| main),
-                    wal_bytes: file_sizes.map(|(_, wal)| wal),
-                    page_size,
-                    page_count,
-                    freelist_count,
-                    migrations,
+                    file_sizes,
                     tables,
-                })
+                )
             })
         })
     }
@@ -629,9 +656,10 @@ impl ServerStore {
         show_paths: bool,
     ) -> Result<TablePage, OpsTableError> {
         if params.db != InspectDb::Server {
-            return Err(OpsTableError::Invalid(
-                "ops_table only serves server.db tables".to_owned(),
-            ));
+            return Err(OpsTableError::Invalid(format!(
+                "server ops_table cannot read {}",
+                params.db.as_str()
+            )));
         }
         let table = params.table.as_str();
         let Some(manifest) = server_table(table) else {
@@ -639,9 +667,18 @@ impl ServerStore {
                 "table '{table}' is not available in server"
             )));
         };
-
-        let limit = clamp_limit(params.limit)?;
-        let order = params.order.unwrap_or_default();
+        if let Some(col) = params.column.as_deref() {
+            if manifest.secret_columns.contains(&col) {
+                return Err(OpsTableError::Forbidden(format!(
+                    "column '{table}.{col}' holds private credentials or keys"
+                )));
+            }
+            if !show_paths && manifest.path_redacted_columns.contains(&col) {
+                return Err(OpsTableError::Forbidden(format!(
+                    "filtering '{table}.{col}' requires folders:manage"
+                )));
+            }
+        }
 
         // Read public column metadata on the internal reader (strictly filtered
         // to `manifest.ops_public_columns`; PRAGMA is denied on OpsConnection).
@@ -649,141 +686,47 @@ impl ServerStore {
             table_columns_schema(connection, manifest.name, Some(manifest.ops_public_columns))
         })?;
 
-        let filter: Option<(&'static str, SqlValue)> = match (&params.column, &params.equals) {
-            (None, None) => None,
-            (Some(col), Some(raw)) => {
-                if manifest.secret_columns.contains(&col.as_str()) {
-                    return Err(OpsTableError::Forbidden(format!(
-                        "column '{table}.{col}' holds private credentials or keys"
-                    )));
+        let position = |name: &str| columns.iter().position(|col| col.name == name);
+        let (key_col_idx, method_col_idx) = (position("key"), position("method"));
+        let redacted: Vec<usize> = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| manifest.path_redacted_columns.contains(&col.name.as_str()))
+            .map(|(idx, _)| idx)
+            .collect();
+        let redact = |cells: &mut [Value]| {
+            if show_paths {
+                return;
+            }
+            let cell_at =
+                |idx: Option<usize>| idx.and_then(|idx| cells.get(idx)).and_then(Value::as_str);
+            let redact = match table {
+                "server_setting" => cell_at(key_col_idx).is_some_and(path_carrying_setting_key),
+                "command_receipt" => {
+                    cell_at(method_col_idx).is_some_and(path_carrying_receipt_method)
                 }
-                let Some(&public_col) = manifest
-                    .ops_public_columns
-                    .iter()
-                    .find(|&&name| name == col.as_str())
-                else {
-                    return Err(OpsTableError::Invalid(format!(
-                        "column '{col}' does not exist on '{table}'"
-                    )));
-                };
-                if !show_paths && manifest.path_redacted_columns.contains(&public_col) {
-                    return Err(OpsTableError::Forbidden(format!(
-                        "filtering '{table}.{public_col}' requires folders:manage"
-                    )));
-                }
-                let col_type = columns
-                    .iter()
-                    .find(|schema| schema.name == public_col)
-                    .map_or("", |schema| schema.col_type.as_str());
-                Some((public_col, bind_filter_value(col_type, raw)))
-            }
-            _ => {
-                return Err(OpsTableError::Invalid(
-                    "column and equals must be provided together".to_owned(),
-                ));
-            }
-        };
-
-        let select_list = manifest
-            .ops_public_columns
-            .iter()
-            .map(|col| format!("\"{col}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let dir = match order {
-            InspectOrder::Asc => "ASC",
-            InspectOrder::Desc => "DESC",
-        };
-        let offset_i64 = i64::try_from(params.offset).unwrap_or(i64::MAX);
-        let limit_i64 = i64::from(limit);
-
-        let key_col_idx = manifest
-            .ops_public_columns
-            .iter()
-            .position(|&name| name == "key");
-        let method_col_idx = manifest
-            .ops_public_columns
-            .iter()
-            .position(|&name| name == "method");
-
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Vec<Value>> {
-            let mut cursor = RowCursor::new(row, manifest.ops_public_columns.len())?;
-            let mut cells = Vec::with_capacity(manifest.ops_public_columns.len());
-            for &col in manifest.ops_public_columns {
-                let val: SqlValue = cursor.next_col()?;
-                cells.push(cell_to_json(col, val));
-            }
-            if !show_paths {
-                let setting_has_path = table == "server_setting"
-                    && key_col_idx
-                        .and_then(|idx| cells.get(idx))
-                        .and_then(Value::as_str)
-                        .is_some_and(path_carrying_setting_key);
-                let receipt_has_path = table == "command_receipt"
-                    && method_col_idx
-                        .and_then(|idx| cells.get(idx))
-                        .and_then(Value::as_str)
-                        .is_some_and(path_carrying_receipt_method);
-                for (idx, &col) in manifest.ops_public_columns.iter().enumerate() {
-                    if !manifest.path_redacted_columns.contains(&col) {
-                        continue;
-                    }
-                    let redact = match table {
-                        "server_setting" => setting_has_path,
-                        "command_receipt" => receipt_has_path,
-                        _ => true,
-                    };
-                    if redact && let Some(slot) = cells.get_mut(idx) {
+                _ => true,
+            };
+            if redact {
+                for &idx in &redacted {
+                    if let Some(slot) = cells.get_mut(idx) {
                         *slot = Value::Null;
                     }
                 }
             }
-            Ok(cells)
         };
 
         let ops = OpsConnection::open(self.location())?;
         run_ops_snapshot(&ops.connection, |conn| {
-            let (count_sql, page_sql, count_params, page_params): (
-                String,
-                String,
-                Vec<&dyn rusqlite::ToSql>,
-                Vec<&dyn rusqlite::ToSql>,
-            ) = match &filter {
-                Some((col, val)) => (
-                    format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{col}\" = ?1"),
-                    format!(
-                        "SELECT {select_list} FROM \"{table}\" WHERE \"{col}\" = ?1 \
-                         ORDER BY rowid {dir} LIMIT ?2 OFFSET ?3"
-                    ),
-                    vec![val],
-                    vec![val, &limit_i64, &offset_i64],
-                ),
-                None => (
-                    format!("SELECT COUNT(*) FROM \"{table}\""),
-                    format!(
-                        "SELECT {select_list} FROM \"{table}\" \
-                         ORDER BY rowid {dir} LIMIT ?1 OFFSET ?2"
-                    ),
-                    Vec::new(),
-                    vec![&limit_i64, &offset_i64],
-                ),
-            };
-            let total: i64 = conn.query_row(&count_sql, count_params.as_slice(), scalar)?;
-            let mut stmt = conn.prepare(&page_sql)?;
-            let mut mapped = stmt.query_map(page_params.as_slice(), map_row)?;
-            let (rows, truncated) = collect_bounded_rows(&mut mapped)?;
-
-            Ok(TablePage {
-                db: InspectDb::Server,
-                table: table.to_owned(),
-                layer: manifest.layer,
+            read_page(
+                conn,
+                InspectDb::Server,
+                params,
+                manifest.layer,
                 columns,
-                total: unsigned(total),
-                offset: params.offset,
-                limit,
-                truncated,
-                rows,
-            })
+                &["rowid"],
+                redact,
+            )
         })
     }
 }
@@ -795,18 +738,96 @@ sql_row! {
     }
 }
 
+/// Whether `inspect.table` may browse a `library.db` table or view: every one
+/// but the FTS5 search index and its shadow tables, and SQLite's own. The
+/// library holds no `secret_*` column (`scripts/check-schema.py` checks it).
+fn library_browsable(name: &str) -> bool {
+    is_safe_ident(name) && !name.starts_with("search_text") && !name.starts_with("sqlite_")
+}
+
+/// Which layer a `library.db` table belongs to, for `inspect.db` and `inspect.table`.
+fn library_table_layer(name: &str) -> TableLayer {
+    match name {
+        "source_item"
+        | "source_item_revision"
+        | "audio_asset"
+        | "picture"
+        | "revision_picture"
+        | "sidecar"
+        | "sidecar_revision"
+        | "lookup_response"
+        | "history_observation"
+        | "observation_listen"
+        | "observation_import"
+        | "observation_import_stream"
+        | "import_run"
+        | "import_run_event"
+        | "import_run_stream"
+        | "stream_device"
+        | "alias_observation"
+        | "history_ingest_conflict"
+        | "device_log_read"
+        | "device_log_segment"
+        | "observation_device_log"
+        | "device_counter_read"
+        | "device_counter_snapshot"
+        | "observation_device_counter"
+        | "sync_object"
+        | "sync_run"
+        | "sync_action" => TableLayer::Evidence,
+        "metadata_edit"
+        | "identity_decision"
+        | "assignment"
+        | "identity_exclusion"
+        | "listener_rating"
+        | "observation_correction"
+        | "correction_target"
+        | "correction_recording"
+        | "listener_zone_period"
+        | "answer"
+        | "answer_value"
+        | "answer_redirect"
+        | "answer_join"
+        | "answer_dependency"
+        | "answer_rule"
+        | "answer_rule_item"
+        | "artist"
+        | "artist_credit"
+        | "artist_credit_name"
+        | "recording"
+        | "release_group"
+        | "release"
+        | "track_appearance"
+        | "picture_folder"
+        | "sync_target"
+        | "sync_rule"
+        | "device_skip_choice" => TableLayer::Decision,
+        "schema_migration"
+        | "server"
+        | "library_meta"
+        | "library_revision"
+        | "library_command"
+        | "library_setting"
+        | "metadata_source"
+        | "library_root"
+        | "source_instance"
+        | "listener"
+        | "history_endpoint"
+        | "service_account"
+        | "history_cursor"
+        | "history_delivery"
+        | "sync_target_identity"
+        | "sync_target_epoch" => TableLayer::Bookkeeping,
+        _ => TableLayer::Rebuildable,
+    }
+}
+
 impl LibraryStore {
     /// Introspects `library.db`: sizes, migrations, tables, views, columns,
     /// indexes, triggers, and row counts.
-    pub fn ops_db(
-        &self,
-        file_sizes: Option<(u64, u64)>,
-        allowlist: &[&str],
-        layer_of: fn(&str) -> TableLayer,
-    ) -> Result<DbSummary, Error> {
+    pub fn ops_db(&self, file_sizes: Option<(u64, u64)>) -> Result<DbSummary, Error> {
         let schema_version = u32::try_from(self.schema_version()).unwrap_or(0);
         self.read_snapshot(move |connection| {
-            let (page_size, page_count, freelist_count, migrations) = db_header(connection)?;
             let objects = SchemaObjectRow::query_all(
                 connection,
                 "FROM sqlite_schema
@@ -826,219 +847,172 @@ impl LibraryStore {
                 } else {
                     TableObjectKind::Table
                 };
-                let browsable = allowlist.contains(&obj.name.as_str());
                 let columns = table_columns_schema(connection, &obj.name, None)?;
-                let indexes = if kind == TableObjectKind::Table && obj.name != "search_text" {
-                    table_indexes_schema(connection, &obj.name, &[])?
-                } else {
-                    Vec::new()
-                };
-                let triggers = if kind == TableObjectKind::Table {
-                    table_triggers(connection, &obj.name)?
-                } else {
-                    Vec::new()
-                };
-                let row_count = if obj.name == "search_text" {
-                    None
-                } else {
-                    connection
-                        .query_row(
-                            &format!("SELECT COUNT(*) FROM \"{}\"", obj.name),
-                            [],
-                            sql_row::scalar::<i64>,
-                        )
-                        .ok()
-                        .map(unsigned)
-                };
-                let layer = layer_of(&obj.name);
-                tables.push(TableSchema {
-                    name: obj.name,
+                tables.push(table_schema(
+                    connection,
+                    &obj.name,
                     kind,
-                    layer,
-                    browsable,
-                    row_count,
+                    library_table_layer(&obj.name),
+                    library_browsable(&obj.name),
                     columns,
-                    indexes,
-                    triggers,
-                });
+                    &[],
+                )?);
             }
-
-            Ok(DbSummary {
-                db: InspectDb::Library,
+            db_summary(
+                connection,
+                InspectDb::Library,
                 schema_version,
-                file_bytes: file_sizes.map(|(main, _)| main),
-                wal_bytes: file_sizes.map(|(_, wal)| wal),
-                page_size,
-                page_count,
-                freelist_count,
-                migrations,
+                file_sizes,
                 tables,
-            })
+            )
         })
     }
 
-    /// Reads one allowlisted page from `library.db`.
-    pub fn ops_table(
-        &self,
-        params: &InspectTableParams,
-        allowlist: &[&str],
-        layer_of: fn(&str) -> TableLayer,
-    ) -> Result<TablePage, OpsTableError> {
+    /// Reads one page of a browsable `library.db` table or view, ordered by its
+    /// primary key (or by every column when it has none).
+    pub fn ops_table(&self, params: &InspectTableParams) -> Result<TablePage, OpsTableError> {
         if params.db != InspectDb::Library {
-            return Err(OpsTableError::Invalid(
-                "library ops_table only serves library.db tables".to_owned(),
-            ));
-        }
-        let table = params.table.as_str();
-        if !allowlist.contains(&table) {
-            return Err(OpsTableError::NotFound(format!(
-                "table '{table}' is not available in {}",
-                InspectDb::Library.as_str()
+            return Err(OpsTableError::Invalid(format!(
+                "library ops_table cannot read {}",
+                params.db.as_str()
             )));
         }
-        let limit = clamp_limit(params.limit)?;
-        let order = params.order.unwrap_or_default();
-        let offset = params.offset;
-        let filter_spec = match (&params.column, &params.equals) {
-            (None, None) => None,
-            (Some(col), Some(raw)) => Some((col.as_str(), raw.as_str())),
-            _ => {
-                return Err(OpsTableError::Invalid(
-                    "column and equals must be provided together".to_owned(),
-                ));
-            }
+        let table = params.table.as_str();
+        let not_found = || {
+            OpsTableError::NotFound(format!(
+                "table '{table}' is not available in {}",
+                InspectDb::Library.as_str()
+            ))
         };
-
-        self.read_snapshot(move |connection| {
-            Ok(query_library_page(
+        if !library_browsable(table) {
+            return Err(not_found());
+        }
+        self.read_snapshot(|connection| {
+            let exists = connection
+                .query_row(
+                    "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1",
+                    [table],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                return Ok(Err(not_found()));
+            }
+            let columns = table_columns_schema(connection, table, None)?;
+            let pks: Vec<String> = columns
+                .iter()
+                .filter(|col| col.pk)
+                .map(|col| format!("\"{}\"", col.name))
+                .collect();
+            let order_by = if pks.is_empty() {
+                columns
+                    .iter()
+                    .map(|col| format!("\"{}\"", col.name))
+                    .collect()
+            } else {
+                pks
+            };
+            Ok(read_page(
                 connection,
-                table,
-                layer_of(table),
-                limit,
-                order,
-                offset,
-                filter_spec,
+                InspectDb::Library,
+                params,
+                library_table_layer(table),
+                columns,
+                &order_by,
+                |_| {},
             ))
         })?
     }
 }
 
-fn query_library_page(
+/// Runs the fixed-template count and page queries behind `ops.table` and
+/// `inspect.table`: `columns` in the order given, an optional `column = equals`
+/// filter bound by the column's type, and `order_by` (trusted SQL terms) in the
+/// requested direction. `redact` sees each row's cells before they are kept.
+fn read_page(
     connection: &Connection,
-    table: &str,
+    db: InspectDb,
+    params: &InspectTableParams,
     layer: TableLayer,
-    limit: u32,
-    order: InspectOrder,
-    offset: u64,
-    filter_spec: Option<(&str, &str)>,
+    columns: Vec<ColumnSchema>,
+    order_by: &[impl AsRef<str>],
+    redact: impl Fn(&mut [Value]),
 ) -> Result<TablePage, OpsTableError> {
-    let exists = connection
-        .query_row(
-            "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1",
-            [table],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !exists {
-        return Err(OpsTableError::NotFound(format!(
-            "table '{table}' does not exist in {}",
-            InspectDb::Library.as_str()
-        )));
-    }
-
-    let columns = table_columns_schema(connection, table, None)?;
-    let filter = match filter_spec {
-        None => None,
-        Some((col, raw)) => {
-            let Some(schema) = columns.iter().find(|c| c.name == col) else {
+    let table = params.table.as_str();
+    let limit = clamp_limit(params.limit)?;
+    let filter = match (&params.column, &params.equals) {
+        (None, None) => None,
+        (Some(col), Some(raw)) => {
+            let Some(schema) = columns.iter().find(|schema| schema.name == *col) else {
                 return Err(OpsTableError::Invalid(format!(
                     "column '{col}' does not exist on '{table}'"
                 )));
             };
-            Some((
-                schema.name.clone(),
-                bind_filter_value(&schema.col_type, raw),
-            ))
+            Some((col, bind_filter_value(&schema.col_type, raw)))
+        }
+        _ => {
+            return Err(OpsTableError::Invalid(
+                "column and equals must be provided together".to_owned(),
+            ));
         }
     };
 
-    let order_cols: Vec<String> = {
-        let pks: Vec<String> = columns
-            .iter()
-            .filter(|c| c.pk)
-            .map(|c| format!("\"{}\"", c.name))
-            .collect();
-        if pks.is_empty() {
-            columns.iter().map(|c| format!("\"{}\"", c.name)).collect()
-        } else {
-            pks
-        }
-    };
-    let dir = match order {
+    let dir = match params.order.unwrap_or_default() {
         InspectOrder::Asc => "ASC",
         InspectOrder::Desc => "DESC",
     };
-    let order_sql = if order_cols.is_empty() {
-        String::new()
-    } else {
-        let clauses: Vec<String> = order_cols
-            .iter()
-            .map(|col| format!("{col} {dir}"))
-            .collect();
-        format!(" ORDER BY {}", clauses.join(", "))
-    };
-    let select_list = columns
+    let order_sql = order_by
         .iter()
-        .map(|c| format!("\"{}\"", c.name))
+        .map(|term| format!("{} {dir}", term.as_ref()))
         .collect::<Vec<_>>()
         .join(", ");
-    let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+    let select_list = columns
+        .iter()
+        .map(|col| format!("\"{}\"", col.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let where_sql = filter
+        .as_ref()
+        .map_or_else(String::new, |(col, _)| format!(" WHERE \"{col}\" = ?1"));
+    let offset_i64 = i64::try_from(params.offset).unwrap_or(i64::MAX);
     let limit_i64 = i64::from(limit);
 
-    let (count_sql, page_sql, count_params, page_params): (
-        String,
-        String,
-        Vec<&dyn rusqlite::ToSql>,
-        Vec<&dyn rusqlite::ToSql>,
-    ) = match &filter {
-        Some((col, val)) => (
-            format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{col}\" = ?1"),
-            format!(
-                "SELECT {select_list} FROM \"{table}\" WHERE \"{col}\" = ?1\
-                 {order_sql} LIMIT ?2 OFFSET ?3"
-            ),
-            vec![val],
-            vec![val, &limit_i64, &offset_i64],
-        ),
-        None => (
-            format!("SELECT COUNT(*) FROM \"{table}\""),
-            format!("SELECT {select_list} FROM \"{table}\"{order_sql} LIMIT ?1 OFFSET ?2"),
-            Vec::new(),
-            vec![&limit_i64, &offset_i64],
-        ),
-    };
-
-    let total: i64 = connection.query_row(&count_sql, count_params.as_slice(), scalar)?;
-    let mut stmt = connection.prepare(&page_sql)?;
-    let mut mapped = stmt.query_map(page_params.as_slice(), |row| {
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some((_, value)) = &filter {
+        values.push(value);
+    }
+    let total: i64 = connection.query_row(
+        &format!("SELECT COUNT(*) FROM \"{table}\"{where_sql}"),
+        values.as_slice(),
+        scalar,
+    )?;
+    let first = values.len() + 1;
+    values.extend([&limit_i64 as &dyn rusqlite::ToSql, &offset_i64]);
+    let mut stmt = connection.prepare(&format!(
+        "SELECT {select_list} FROM \"{table}\"{where_sql} \
+         ORDER BY {order_sql} LIMIT ?{first} OFFSET ?{}",
+        first + 1
+    ))?;
+    let mut mapped = stmt.query_map(values.as_slice(), |row| {
         let mut cursor = RowCursor::new(row, columns.len())?;
         let mut cells = Vec::with_capacity(columns.len());
         for col in &columns {
             let val: SqlValue = cursor.next_col()?;
             cells.push(cell_to_json(&col.name, val));
         }
+        redact(&mut cells);
         Ok(cells)
     })?;
     let (rows, truncated) = collect_bounded_rows(&mut mapped)?;
 
     Ok(TablePage {
-        db: InspectDb::Library,
+        db,
         table: table.to_owned(),
         layer,
         columns,
         total: unsigned(total),
-        offset,
+        offset: params.offset,
         limit,
         truncated,
         rows,

@@ -942,7 +942,7 @@ impl<'a> Run<'a> {
                 self.write_bps,
             )?;
             if outcome == SyncDeviceOutcome::Complete {
-                server.choices_carried_out(self.device.id)?;
+                server.choices_carried_out(self.device.id);
             }
             Ok(())
         })?;

@@ -1,18 +1,19 @@
-//! Read-only database introspection, allowlisted table browsing, entity and
-//! play provenance, conflicts, and revision logs. See "Database inspection" in
-//! docs/internals/contract.md.
+//! Read-only database introspection: entity and play provenance, conflicts,
+//! and revision logs. See "Database inspection" in docs/internals/contract.md.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use ritornel_contract::{
-    DbSummary, EntityProvenance, Id, InspectEntityKind, InspectTableParams, InspectedAssignment,
-    InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim, InspectedIdentityDecision,
+    EntityProvenance, Id, InspectEntityKind, InspectedAssignment, InspectedAudioAsset,
+    InspectedDelivery, InspectedIdentifierClaim, InspectedIdentityDecision,
     InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
     InspectedObservation, InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision,
-    LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance, TableLayer, TablePage, hex,
+    LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance, hex,
 };
-use ritornel_store::ops::{clamp_limit, truncate_text};
+use ritornel_store::ops::{
+    clamp_limit, format_key, id_from_blob, truncate_text, unsigned, unsigned_u32,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
@@ -20,106 +21,6 @@ use crate::{Error, LibraryStore};
 
 pub use ritornel_store::OpsTableError as InspectTableError;
 pub use ritornel_store::ops::{ServerOutboxPage, ServerQueueDepths};
-
-/// Tables and views in `library.db` that `inspect.table` explicitly allows reading.
-pub(crate) const LIBRARY_ALLOWLIST: &[&str] = &[
-    "schema_migration",
-    "server",
-    "library_meta",
-    "library_revision",
-    "library_command",
-    "library_setting",
-    "artist",
-    "artist_credit",
-    "artist_credit_name",
-    "recording",
-    "release_group",
-    "release",
-    "track_appearance",
-    "picture_folder",
-    "artist_picture",
-    "metadata_source",
-    "library_root",
-    "source_instance",
-    "source_item",
-    "source_item_revision",
-    "identifier_claim",
-    "metadata_claim",
-    "metadata_edit",
-    "assignment",
-    "identity_exclusion",
-    "audio_asset",
-    "asset_location",
-    "picture",
-    "revision_picture",
-    "listener",
-    "history_endpoint",
-    "service_account",
-    "history_observation",
-    "observation_listen",
-    "observation_import",
-    "correction_target",
-    "listener_zone_period",
-    "listener_rating",
-    "history_ingest_conflict",
-    "history_cursor",
-    "history_delivery",
-    "play_event",
-    "play_event_observation",
-    "play_effective",
-    "observation_correction",
-    "correction_recording",
-    "artist_key",
-    "identity_decision",
-    "alias_observation",
-    "observation_import_stream",
-    "import_run",
-    "import_run_event",
-    "import_run_stream",
-    "stream_device",
-    "heard_artist",
-    "heard_album",
-    "play_event_artist",
-    "play_event_album",
-    "sidecar",
-    "sidecar_revision",
-    "evidence_disc",
-    "evidence_disc_item",
-    "lookup_response",
-    "evidence_claim",
-    "proposal",
-    "proposal_item",
-    "proposal_candidate",
-    "proposal_evidence",
-    "answer",
-    "answer_value",
-    "answer_redirect",
-    "answer_join",
-    "answer_dependency",
-    "answer_rule",
-    "answer_rule_item",
-    "revision_replay_gain",
-    "sync_target",
-    "sync_target_identity",
-    "sync_target_epoch",
-    "sync_rule",
-    "sync_object",
-    "sync_unmanaged",
-    "sync_run",
-    "sync_action",
-    "device_log_read",
-    "device_log_segment",
-    "observation_device_log",
-    "device_counter_read",
-    "device_counter_snapshot",
-    "device_skip_choice",
-    "observation_device_counter",
-];
-
-/// Virtual tables in `library.db` excluded from `inspect.table` (FTS5 index and its
-/// shadow tables are skipped separately).
-#[cfg(test)]
-const LIBRARY_EXCLUDED: &[&str] = &["search_text"];
 
 /// Maximum raw JSON string length parsed into a structured `serde_json::Value` in
 /// provenance and conflict responses before returning a truncated summary object.
@@ -158,19 +59,6 @@ pub struct LibraryConflicts {
     pub stuck_deliveries: Vec<InspectedDelivery>,
 }
 
-fn unsigned(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
-}
-
-fn unsigned_u32(value: i64) -> u32 {
-    u32::try_from(value).unwrap_or(0)
-}
-
-fn id_from_blob(bytes: &[u8]) -> Option<Id> {
-    let array: [u8; 16] = bytes.try_into().ok()?;
-    Some(Id::from_bytes(array))
-}
-
 fn id_from_column(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Id> {
     let bytes: Vec<u8> = row.get(idx)?;
     id_from_blob(&bytes).ok_or_else(|| {
@@ -180,90 +68,6 @@ fn id_from_column(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Id> {
             format!("expected 16-byte UUID blob, got {} bytes", bytes.len()).into(),
         )
     })
-}
-
-fn format_source_key(bytes: &[u8]) -> String {
-    if let Some(id) = id_from_blob(bytes) {
-        id.to_string()
-    } else {
-        hex::encode(bytes)
-    }
-}
-
-fn library_table_layer(name: &str) -> TableLayer {
-    match name {
-        "source_item"
-        | "source_item_revision"
-        | "audio_asset"
-        | "picture"
-        | "revision_picture"
-        | "sidecar"
-        | "sidecar_revision"
-        | "lookup_response"
-        | "history_observation"
-        | "observation_listen"
-        | "observation_import"
-        | "observation_import_stream"
-        | "import_run"
-        | "import_run_event"
-        | "import_run_stream"
-        | "stream_device"
-        | "alias_observation"
-        | "history_ingest_conflict"
-        | "device_log_read"
-        | "device_log_segment"
-        | "observation_device_log"
-        | "device_counter_read"
-        | "device_counter_snapshot"
-        | "observation_device_counter"
-        | "sync_object"
-        | "sync_run"
-        | "sync_action" => TableLayer::Evidence,
-        "metadata_edit"
-        | "identity_decision"
-        | "assignment"
-        | "identity_exclusion"
-        | "listener_rating"
-        | "observation_correction"
-        | "correction_target"
-        | "correction_recording"
-        | "listener_zone_period"
-        | "answer"
-        | "answer_value"
-        | "answer_redirect"
-        | "answer_join"
-        | "answer_dependency"
-        | "answer_rule"
-        | "answer_rule_item"
-        | "artist"
-        | "artist_credit"
-        | "artist_credit_name"
-        | "recording"
-        | "release_group"
-        | "release"
-        | "track_appearance"
-        | "picture_folder"
-        | "sync_target"
-        | "sync_rule"
-        | "device_skip_choice" => TableLayer::Decision,
-        "schema_migration"
-        | "server"
-        | "library_meta"
-        | "library_revision"
-        | "library_command"
-        | "library_setting"
-        | "metadata_source"
-        | "library_root"
-        | "source_instance"
-        | "listener"
-        | "history_endpoint"
-        | "service_account"
-        | "history_cursor"
-        | "history_delivery"
-        | "sync_target_identity"
-        | "sync_target_epoch" => TableLayer::Bookkeeping,
-        _ => TableLayer::Rebuildable,
-    }
 }
 
 fn parse_json_or_string(raw: &str) -> Value {
@@ -285,20 +89,6 @@ struct EntityTarget {
 }
 
 impl LibraryStore {
-    /// Introspects `library.db`: sizes, migrations, tables, columns, indexes, and triggers.
-    pub fn inspect_db(&self, file_sizes: Option<(u64, u64)>) -> Result<DbSummary, Error> {
-        self.ops_db(file_sizes, LIBRARY_ALLOWLIST, library_table_layer)
-    }
-
-    /// Reads one allowlisted page from `library.db`.
-    pub fn inspect_table(
-        &self,
-        params: &InspectTableParams,
-        _show_paths: bool,
-    ) -> Result<TablePage, InspectTableError> {
-        self.ops_table(params, LIBRARY_ALLOWLIST, library_table_layer)
-    }
-
     /// Reads queue and conflict counts from `library.db`.
     pub fn queue_depths(&self) -> Result<LibraryQueueDepths, Error> {
         self.read(|connection| {
@@ -413,7 +203,7 @@ impl LibraryStore {
                             id: row.get(0)?,
                             endpoint_name: row.get(1)?,
                             endpoint_kind: row.get(2)?,
-                            source_key: format_source_key(&source_key),
+                            source_key: format_key(&source_key),
                             existing_observation_id: row.get(4)?,
                             payload: parse_json_or_string(&payload_json),
                             received_at_utc_ms: row.get(6)?,
@@ -835,7 +625,7 @@ impl LibraryStore {
                             kind: row.get(3)?,
                             role: row.get(4)?,
                             joined_by: row.get(5)?,
-                            source_key: format_source_key(&source_key),
+                            source_key: format_key(&source_key),
                             captured_at_utc_ms: row.get(7)?,
                             received_at_utc_ms: row.get(8)?,
                             clock_skew_ms: row.get(9)?,
@@ -1262,7 +1052,7 @@ fn load_inspected_source_item(
 mod tests {
     use std::sync::Arc;
 
-    use ritornel_contract::InspectDb;
+    use ritornel_contract::{InspectDb, InspectTableParams};
 
     use super::*;
     use crate::{OsEntropy, ServerStore, SystemClock};
@@ -1296,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn every_library_table_is_either_explicitly_allowed_or_excluded() {
+    fn every_library_table_but_search_index_is_browsable() {
         let server =
             ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
         let (identity, _) = server.ensure_identity("desk").unwrap();
@@ -1312,17 +1102,37 @@ mod tests {
             Arc::new(OsEntropy),
         )
         .unwrap();
-        let summary = store.inspect_db(None).unwrap();
+        let summary = store.ops_db(None).unwrap();
         assert!(!summary.tables.is_empty());
         for table in &summary.tables {
-            let allowed = LIBRARY_ALLOWLIST.contains(&table.name.as_str());
-            let excluded = LIBRARY_EXCLUDED.contains(&table.name.as_str());
-            assert!(
-                allowed ^ excluded,
-                "library.db table '{}' must be in exactly one of LIBRARY_ALLOWLIST or LIBRARY_EXCLUDED",
+            assert_eq!(
+                table.browsable,
+                table.name != "search_text",
+                "{}",
                 table.name
             );
-            assert_eq!(table.browsable, allowed);
+        }
+        for hidden in [
+            "search_text",
+            "search_text_data",
+            "sqlite_schema",
+            "artist\" UNION SELECT 1 --",
+        ] {
+            let err = store
+                .ops_table(&InspectTableParams {
+                    db: InspectDb::Library,
+                    table: hidden.to_owned(),
+                    offset: 0,
+                    limit: None,
+                    order: None,
+                    column: None,
+                    equals: None,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, InspectTableError::NotFound(_)),
+                "{hidden}: {err:?}"
+            );
         }
     }
 
@@ -1379,18 +1189,15 @@ mod tests {
 
         // The rows themselves, as `inspect.table` shows them.
         let page = library
-            .inspect_table(
-                &InspectTableParams {
-                    db: InspectDb::Library,
-                    table: "identity_exclusion".to_owned(),
-                    offset: 0,
-                    limit: None,
-                    order: None,
-                    column: Some("actor_kind".to_owned()),
-                    equals: Some("server".to_owned()),
-                },
-                false,
-            )
+            .ops_table(&InspectTableParams {
+                db: InspectDb::Library,
+                table: "identity_exclusion".to_owned(),
+                offset: 0,
+                limit: None,
+                order: None,
+                column: Some("actor_kind".to_owned()),
+                equals: Some("server".to_owned()),
+            })
             .unwrap();
         assert_eq!(page.rows.len(), 1);
     }
