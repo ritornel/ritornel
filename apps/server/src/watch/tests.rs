@@ -854,20 +854,33 @@ fn a_folder_above_a_root_lost_or_changed_among_other_paths_rescans_it() {
     assert!(jobs[2].params_json.contains(r#""trigger":"change""#));
 }
 
-#[test]
-fn a_storm_of_signals_is_taken_in_bounded_batches_and_what_overflows_is_noted() {
-    let (signals, receiver) = Signals::new();
+#[tokio::test]
+async fn a_storm_of_signals_is_taken_in_bounded_batches_and_what_overflows_is_noted() {
+    let (signals, mut receiver) = Signals::new();
     for _ in 0..SIGNALS + 10 {
         signals.send(Signal::Wake);
     }
     // No more than asked for at once, however many wait. What was dropped
     // is said once.
-    let (taken, dropped) = receive(&receiver, &signals.dropped, Duration::ZERO, 100).unwrap();
+    let (taken, dropped) = receive(&mut receiver, &signals.dropped, Duration::ZERO, 100)
+        .await
+        .unwrap();
     assert_eq!((taken.len(), dropped), (100, true));
-    let (taken, dropped) = receive(&receiver, &signals.dropped, Duration::ZERO, SIGNALS).unwrap();
+    let (taken, dropped) = receive(&mut receiver, &signals.dropped, Duration::ZERO, SIGNALS)
+        .await
+        .unwrap();
     assert_eq!((taken.len(), dropped), (SIGNALS - 100, false));
     drop(signals);
-    assert!(receive(&receiver, &AtomicBool::new(false), Duration::ZERO, SIGNALS).is_none());
+    assert!(
+        receive(
+            &mut receiver,
+            &AtomicBool::new(false),
+            Duration::ZERO,
+            SIGNALS
+        )
+        .await
+        .is_none()
+    );
 
     // What the dropped signals said is not known, so it is taken as the
     // system losing track anywhere: every folder is watched afresh and

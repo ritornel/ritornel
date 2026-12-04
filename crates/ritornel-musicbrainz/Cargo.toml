@@ -16,15 +16,14 @@ ritornel-source.workspace = true
 # The HTTP client, with rustls, so the hub that carries this plugin still
 # links no system library. scrobl already builds this version.
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
-# reqwest's client is async. This crate runs it on a runtime of its own,
-# so that its callers stay synchronous.
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+# reqwest's client is async; callers drive it on their own Tokio runtime.
+tokio = { version = "1.54.1", features = ["sync", "time"] }
 # A test's address is parsed to be sure it is on loopback. reqwest builds
 # this version.
 url = "2.5.8"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["net"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt"] }
 
 [lints]
 workspace = true

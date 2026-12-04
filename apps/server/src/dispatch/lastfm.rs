@@ -90,7 +90,6 @@ impl Core {
 
     pub(super) fn lastfm_sign_in_finish(
         &self,
-        _: &Stores,
         _: &Session,
         _: &SignInFinishParams,
     ) -> Result<SignInFinished, RpcError> {
@@ -142,8 +141,8 @@ mod enabled {
     use crate::dispatch::fingerprint;
     use crate::dispatch::playback::refused;
     use crate::lastfm::{
-        Auto, IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, SERVICE, SYNC_JOB, SyncJobParams, Trigger, due,
-        keep_session, ms,
+        Auto, IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, SERVICE, SYNC_JOB, SignInExchange, SyncJobParams,
+        Trigger, due, keep_session, ms,
     };
 
     /// The most doubtful tracks one report lists.
@@ -443,11 +442,28 @@ mod enabled {
             Ok((started, created))
         }
 
-        pub(in crate::dispatch) fn lastfm_sign_in_start(&self) -> Result<SignInStarted, RpcError> {
+        fn lastfm_network(&self) -> Result<(&Lastfm, tokio::runtime::Handle), RpcError> {
             let lastfm = self.lastfm_or_refuse()?;
+            if super::super::lock(&self.sessions).closed || self.with_stores(|_| ()).is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::Unavailable,
+                    "the server is stopping",
+                ));
+            }
+            let runtime = self.runtime().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Unavailable,
+                    "this server cannot reach the network",
+                )
+            })?;
+            Ok((lastfm, runtime))
+        }
+
+        pub(in crate::dispatch) fn lastfm_sign_in_start(&self) -> Result<SignInStarted, RpcError> {
+            let (lastfm, runtime) = self.lastfm_network()?;
             let sign_in =
                 ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy).map_err(refused)?;
-            let approval_url = lastfm.begin_sign_in(sign_in)?;
+            let approval_url = runtime.block_on(lastfm.begin_sign_in(sign_in))?;
             Ok(SignInStarted {
                 sign_in,
                 approval_url: ritornel_contract::SecretUrl::new(approval_url),
@@ -456,19 +472,35 @@ mod enabled {
 
         pub(in crate::dispatch) fn lastfm_sign_in_finish(
             &self,
-            stores: &Stores,
             session: &Session,
             params: &SignInFinishParams,
         ) -> Result<SignInFinished, RpcError> {
-            let lastfm = self.lastfm_or_refuse()?;
-            let account = lastfm.finish_sign_in(params.sign_in, |account| {
-                let _change = lastfm.hold();
-                Self::library(stores, |library| {
-                    keep_session(stores.server(), library, account, session.client())
-                        .map_err(refused)
-                })
-                .map(|_| lastfm.forget_now_playing())
-            })?;
+            let (lastfm, runtime) = self.lastfm_network()?;
+            let account = match runtime.block_on(lastfm.exchange_sign_in(params.sign_in))? {
+                SignInExchange::AlreadyDone(account) => Some(account),
+                SignInExchange::Pending => None,
+                SignInExchange::Approved(account) => {
+                    if super::super::lock(&self.sessions).closed {
+                        return Err(RpcError::new(
+                            ErrorCode::Unavailable,
+                            "the server is stopping",
+                        ));
+                    }
+                    self.with_stores(|stores| {
+                        let _change = lastfm.hold();
+                        Self::library(stores, |library| {
+                            keep_session(stores.server(), library, &account, session.client())
+                                .map_err(refused)
+                        })
+                        .map(|_| lastfm.forget_now_playing())
+                    })
+                    .ok_or_else(|| {
+                        RpcError::new(ErrorCode::Unavailable, "the server is stopping")
+                    })??;
+                    lastfm.mark_signed_in(params.sign_in, account.name.clone());
+                    Some(account.name)
+                }
+            };
             // Signed in again to the same account, the plays waiting go.
             if account.is_some() {
                 self.wake_scrobbler();
@@ -706,6 +738,18 @@ mod tests {
             dir.root(),
         ));
         (core, scratch)
+    }
+
+    async fn call_blocking(
+        core: &Arc<Core>,
+        session: &Arc<Session>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ErrorCode> {
+        let (core, session, method) = (Arc::clone(core), Arc::clone(session), method.to_owned());
+        tokio::task::spawn_blocking(move || call(&core, &session, &method, params))
+            .await
+            .unwrap()
     }
 
     fn call(
@@ -1015,8 +1059,8 @@ mod tests {
         assert_eq!(schedule(&core, &cli)["last"]["ended"], T0);
     }
 
-    #[test]
-    fn a_full_sync_asked_for_while_one_runs_reads_the_whole_history_in_that_job() {
+    #[tokio::test]
+    async fn a_full_sync_asked_for_while_one_runs_reads_the_whole_history_in_that_job() {
         use ritornel_lastfm::fake::{FakeLastfm, FakeScrobble};
         let now_s = || {
             std::time::SystemTime::now()
@@ -1057,7 +1101,7 @@ mod tests {
         // A first sync reads everything there is, and leaves a cursor.
         sync(0x51, false);
         let first = run();
-        crate::lastfm::run_sync(&core, first, &Arc::default());
+        crate::lastfm::run_sync(&core, first, &Arc::default()).await;
 
         // A scrobble from long before the cursor turns up, as one a full
         // read alone finds.
@@ -1074,7 +1118,7 @@ mod tests {
         assert_eq!(sync(0x53, true), incremental);
         assert!(!running.params_json.contains("\"full\":true"));
         let row = running.public_id;
-        crate::lastfm::run_sync(&core, running, &Arc::default());
+        crate::lastfm::run_sync(&core, running, &Arc::default()).await;
         let ended = core
             .with_stores(|stores| stores.server().job(row).unwrap().unwrap())
             .unwrap();
@@ -1140,8 +1184,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_sign_in_and_a_sync_by_hand_are_their_callers_and_an_automatic_one_is_no_ones() {
+    #[tokio::test]
+    async fn a_sign_in_and_a_sync_by_hand_are_their_callers_and_an_automatic_one_is_no_ones() {
         use ritornel_lastfm::fake::{FakeLastfm, FakeScrobble};
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1154,12 +1198,13 @@ mod tests {
         fake.set_loved(vec![("Calla Brandt", "Low Tide", now_s - 80_000)]);
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch) = server_at(&clock, fake.base_url());
+        let core = Arc::new(core);
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(0xc0)).unwrap();
         set_zone(&core, &cli);
         let (agent, by_agent) = caller(&core, 0x7b, SubjectKind::Agent);
         let (token, by_token) = caller(&core, 0x7a, SubjectKind::Person);
-        let run = || {
+        let run = async || {
             let job = core
                 .with_stores(|stores| {
                     stores
@@ -1169,7 +1214,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            crate::lastfm::run_sync(&core, job, &Arc::default());
+            crate::lastfm::run_sync(&core, job, &Arc::default()).await;
         };
         let sync = |session: &Session, byte: u8, full: bool| {
             let mut params = key(byte);
@@ -1178,16 +1223,20 @@ mod tests {
         };
 
         // The account is added by whoever finished signing in to it.
-        let started = call(&core, &agent, "lastfm.signInStart", json!({})).unwrap();
+        let started = call_blocking(&core, &agent, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
         let mut finish = key(0x31);
         finish["signIn"] = started["signIn"].clone();
-        let done = call(&core, &agent, "lastfm.signInFinish", finish).unwrap();
+        let done = call_blocking(&core, &agent, "lastfm.signInFinish", finish)
+            .await
+            .unwrap();
         assert_eq!(done["account"], "someone");
         assert_eq!(revised(&core, &cli, "history.addAccount"), [by_agent]);
 
         // An import the hub starts by itself is no one's.
         assert!(matches!(tick(&core, true), Auto::Started(_)));
-        run();
+        run().await;
         assert_eq!(revised(&core, &cli, "history.ingest"), [None]);
         assert_eq!(revised(&core, &cli, "history.loves"), [None]);
 
@@ -1199,7 +1248,7 @@ mod tests {
             ("Calla Brandt", "High Water", now_s - 3_000),
         ]);
         sync(&token, 0x51, false);
-        run();
+        run().await;
         assert_eq!(
             revised(&core, &cli, "history.ingest"),
             [by_token.clone(), None]
@@ -1234,7 +1283,7 @@ mod tests {
             assert!(queued.params_json.contains("\"sessionKind\":\"agent\""));
         });
         sync(&token, 0x53, true);
-        run();
+        run().await;
         assert_eq!(revised(&core, &cli, "history.ingest")[0], by_token);
     }
 
@@ -1248,11 +1297,13 @@ mod tests {
         assert_eq!(read.asked_by.client(), None);
     }
 
-    #[test]
-    fn answers_that_could_not_be_recorded_are_recorded_whatever_the_session_has_become() {
+    #[tokio::test]
+    async fn answers_that_could_not_be_recorded_are_recorded_whatever_the_session_has_become() {
         use ritornel_engine::Settled;
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, _cli) = hub(&clock);
+        let core = Arc::new(core);
+        let store = crate::lastfm::CoreScrobbleStore(Arc::clone(&core));
         let lastfm = core.lastfm().unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);
         let left = || vec![(999, Settled::Unknown("no answer".to_owned()))];
@@ -1264,14 +1315,14 @@ mod tests {
                 .refuse_service_session(SERVICE, "k")
                 .unwrap()
         });
-        lastfm.leave_unsettled(left());
-        crate::lastfm::scrobble_once(&core, lastfm, &stop);
-        assert_eq!(lastfm.unsettled_count(), 0);
+        lastfm.leave_unsettled(left()).await;
+        crate::lastfm::scrobble_once(lastfm, &store, &stop).await;
+        assert_eq!(lastfm.unsettled_count().await, 0);
         // Signed out, the same.
         core.with_stores(|stores| stores.server().remove_service_session(SERVICE).unwrap());
-        lastfm.leave_unsettled(left());
-        crate::lastfm::scrobble_once(&core, lastfm, &stop);
-        assert_eq!(lastfm.unsettled_count(), 0);
+        lastfm.leave_unsettled(left()).await;
+        crate::lastfm::scrobble_once(lastfm, &store, &stop).await;
+        assert_eq!(lastfm.unsettled_count().await, 0);
     }
 
     #[test]

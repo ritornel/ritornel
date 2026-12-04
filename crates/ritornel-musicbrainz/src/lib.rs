@@ -23,10 +23,11 @@
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ritornel_source::{Catalogue, Error, Question, Reply};
+use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 /// The User-Agent every request carries, as MusicBrainz asks: the program,
 /// its version and where to learn about it.
@@ -54,11 +55,9 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// kept.
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
-/// MusicBrainz, with a runtime for reqwest's async client.
+/// MusicBrainz's async HTTP client, driven on the caller's Tokio runtime.
 #[derive(Debug)]
 pub struct MusicBrainz {
-    /// Always there until the client is dropped, which takes it.
-    runtime: Option<tokio::runtime::Runtime>,
     client: reqwest::Client,
     base_url: String,
     /// The least time between two requests: none for a test's fake.
@@ -66,16 +65,6 @@ pub struct MusicBrainz {
     /// When the last request was sent.
     last: Mutex<Option<Instant>>,
     stopped: tokio::sync::watch::Sender<bool>,
-}
-
-impl Drop for MusicBrainz {
-    /// Lets the runtime go without waiting for it, so that the client may
-    /// be dropped from any thread.
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
 }
 
 impl MusicBrainz {
@@ -87,14 +76,6 @@ impl MusicBrainz {
             None => (BASE_URL.to_owned(), PACE),
             Some(url) => (loopback(url)?, Duration::ZERO),
         };
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("ritornel-musicbrainz")
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                Error::source(format!("cannot start MusicBrainz's runtime: {error}"))
-            })?;
         // One request is one request: no redirect is followed and nothing is
         // sent again behind the pacing's back. A test's loopback address
         // takes no proxy.
@@ -110,7 +91,6 @@ impl MusicBrainz {
             .build()
             .map_err(|error| Error::source(format!("cannot make MusicBrainz's client: {error}")))?;
         Ok(Self {
-            runtime: Some(runtime),
             client,
             base_url,
             pace,
@@ -166,7 +146,17 @@ impl Catalogue for MusicBrainz {
         }
     }
 
-    fn ask(&self, question: &Question) -> Result<Reply, Error> {
+    fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+        Box::pin(self.ask_disc(question))
+    }
+
+    fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+}
+
+impl MusicBrainz {
+    async fn ask_disc(&self, question: &Question) -> Result<Reply, Error> {
         if question.kind != "disc"
             || question.includes != DISC_INCLUDES
             || !is_disc_id(&question.key)
@@ -178,34 +168,27 @@ impl Catalogue for MusicBrainz {
             "{}discid/{}?inc={}&cdstubs=no&fmt=json",
             self.base_url, question.key, question.includes
         );
-        let Some(runtime) = &self.runtime else {
-            return Err(Error::source("MusicBrainz's client is closed"));
-        };
-        // The turn is held until the reply is in, so no two requests are
-        // ever under way at once, and each starts a second after the last.
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stopped = self.stopped.subscribe();
-        runtime.block_on(async {
-            tokio::select! {
-                biased;
-                _ = stopped.wait_for(|stopped| *stopped) => Err(Error::source("MusicBrainz lookup stopped")),
-                result = async {
-                    if let Some(sent) = *last {
-                        tokio::time::sleep(self.pace.saturating_sub(sent.elapsed())).await;
-                    }
-                    *last = Some(Instant::now());
-                    self.fetch(&url).await
-                } => result,
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                Err(Error::source("MusicBrainz lookup stopped"))
             }
-        })
+            result = async {
+                // The turn is held until the reply is in, so no two requests are
+                // ever under way at once, and each starts a second after the last.
+                let mut last = self.last.lock().await;
+                if let Some(sent) = *last {
+                    let wait = self.pace.saturating_sub(sent.elapsed());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+                *last = Some(Instant::now());
+                self.fetch(&url).await
+            } => result,
+        }
     }
-
-    fn stop(&self) {
-        self.stopped.send_replace(true);
-    }
-}
-
-impl MusicBrainz {
     async fn fetch(&self, url: &str) -> Result<Reply, Error> {
         let mut response = self
             .client
@@ -280,7 +263,7 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let catalogue = std::sync::Arc::new(MusicBrainz::new(Some(&url)).unwrap());
         let asking = catalogue.clone();
-        let request = tokio::task::spawn_blocking(move || asking.ask(&asking.disc(DISC)));
+        let request = tokio::spawn(async move { asking.ask(&asking.disc(DISC)).await });
         let (_unanswered, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
             .await
             .expect("the catalogue never connected")
@@ -292,8 +275,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_disc_is_asked_for_once_with_its_inclusions_and_the_reply_comes_back_whole() {
+    #[tokio::test]
+    async fn a_disc_is_asked_for_once_with_its_inclusions_and_the_reply_comes_back_whole() {
         let fake = FakeMusicBrainz::start();
         fake.reply(
             DISC,
@@ -302,7 +285,7 @@ mod tests {
         );
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
         let question = musicbrainz.disc(DISC);
-        let reply = musicbrainz.ask(&question).unwrap();
+        let reply = musicbrainz.ask(&question).await.unwrap();
         assert_eq!(reply.status, 200);
         assert_eq!(
             reply.body,
@@ -322,8 +305,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_reply_too_large_to_keep_is_a_failure() {
+    #[tokio::test]
+    async fn a_reply_too_large_to_keep_is_a_failure() {
         let fake = FakeMusicBrainz::start();
         let large = format!(
             r#"{{"id":"{DISC}","pad":"{}"}}"#,
@@ -331,29 +314,29 @@ mod tests {
         );
         fake.reply(DISC, 200, &large);
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
-        let failed = musicbrainz.ask(&musicbrainz.disc(DISC)).unwrap_err();
+        let failed = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap_err();
         assert_eq!(failed.to_string(), "MusicBrainz's reply was too large");
     }
 
-    #[test]
-    fn no_such_disc_is_a_reply_and_a_busy_service_is_a_failure() {
+    #[tokio::test]
+    async fn no_such_disc_is_a_reply_and_a_busy_service_is_a_failure() {
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 404, r#"{"error":"Not Found"}"#);
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
-        let reply = musicbrainz.ask(&musicbrainz.disc(DISC)).unwrap();
+        let reply = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap();
         assert_eq!(
             (reply.status, reply.body.as_str()),
             (404, r#"{"error":"Not Found"}"#)
         );
 
         fake.reply(DISC, 503, "slow down");
-        let busy = musicbrainz.ask(&musicbrainz.disc(DISC)).unwrap_err();
+        let busy = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap_err();
         assert_eq!(
             busy.to_string(),
             "MusicBrainz is busy (503): ask again later"
         );
         fake.reply(DISC, 400, "bad");
-        let refused = musicbrainz.ask(&musicbrainz.disc(DISC)).unwrap_err();
+        let refused = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap_err();
         assert_eq!(
             refused.to_string(),
             "MusicBrainz will not take this request (400)"
@@ -365,12 +348,12 @@ mod tests {
             "text/html",
             "<html>Sign in to the network</html>",
         );
-        let page = musicbrainz.ask(&musicbrainz.disc(DISC)).unwrap_err();
+        let page = musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap_err();
         assert_eq!(page.to_string(), "MusicBrainz's reply (200) was not JSON");
     }
 
-    #[test]
-    fn only_a_disc_id_is_sent_and_only_to_loopback_in_a_test() {
+    #[tokio::test]
+    async fn only_a_disc_id_is_sent_and_only_to_loopback_in_a_test() {
         let fake = FakeMusicBrainz::start();
         let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
         let wrong = Question {
@@ -378,12 +361,12 @@ mod tests {
             key: "../../somewhere?x=1".to_owned(),
             includes: DISC_INCLUDES,
         };
-        assert!(musicbrainz.ask(&wrong).is_err());
+        assert!(musicbrainz.ask(&wrong).await.is_err());
         let other = Question {
             includes: "everything",
             ..musicbrainz.disc(DISC)
         };
-        assert!(musicbrainz.ask(&other).is_err());
+        assert!(musicbrainz.ask(&other).await.is_err());
         assert!(fake.seen().is_empty());
         for url in [
             "https://example.com/ws/2/",
@@ -400,15 +383,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn requests_to_musicbrainz_itself_are_a_second_apart() {
+    #[tokio::test]
+    async fn requests_to_musicbrainz_itself_are_a_second_apart() {
         let fake = FakeMusicBrainz::start();
         let mut musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
         musicbrainz.pace = Duration::from_millis(200);
         fake.reply(DISC, 404, "{}");
         let started = Instant::now();
         for _ in 0..3 {
-            musicbrainz.ask(&musicbrainz.disc(DISC)).unwrap();
+            musicbrainz.ask(&musicbrainz.disc(DISC)).await.unwrap();
         }
         assert!(started.elapsed() >= Duration::from_millis(400));
         assert_eq!(MusicBrainz::new(None).unwrap().pace, PACE);

@@ -486,6 +486,12 @@ impl Core {
             )
             .with_detail("reason", "no_discs"));
         };
+        let runtime = self.runtime().ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::Unavailable,
+                "this server cannot reach the network",
+            )
+        })?;
         let question = catalogue.disc(first);
         let asked = Asked {
             catalogue: catalogue.name(),
@@ -504,16 +510,18 @@ impl Core {
             if !enabled()? {
                 return Err(off());
             }
-            let reply = catalogue.ask(&catalogue.disc(disc)).and_then(|reply| {
-                // Only what reads as a reply about this disc is one.
-                if reads_as_disc_reply(disc, reply.status, &reply.body) {
-                    Ok(reply)
-                } else {
-                    Err(ritornel_source::Error::source(
-                        "MusicBrainz's reply could not be read",
-                    ))
-                }
-            });
+            let reply = runtime
+                .block_on(catalogue.ask(&catalogue.disc(disc)))
+                .and_then(|reply| {
+                    // Only what reads as a reply about this disc is one.
+                    if reads_as_disc_reply(disc, reply.status, &reply.body) {
+                        Ok(reply)
+                    } else {
+                        Err(ritornel_source::Error::source(
+                            "MusicBrainz's reply could not be read",
+                        ))
+                    }
+                });
             match reply {
                 Ok(reply) => {
                     let outcome = if reply.status == 404 {
@@ -572,7 +580,7 @@ mod tests {
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
     use ritornel_engine::{OsEntropy, ScanSettings, ServerStore, SystemClock, run_scan};
-    use ritornel_source::{Catalogue, Error, Question, Reply};
+    use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
     use serde_json::{Value, json};
 
     use super::{Core, Stores};
@@ -592,7 +600,12 @@ mod tests {
         replies: Mutex<HashMap<String, (u16, String)>>,
         asked: Mutex<Vec<String>>,
         failing: Mutex<bool>,
-        gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        gate: Mutex<
+            Option<(
+                std::sync::mpsc::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
     }
 
     impl Catalogue for Recorded {
@@ -608,25 +621,30 @@ mod tests {
             }
         }
 
-        fn ask(&self, question: &Question) -> Result<Reply, Error> {
-            self.asked.lock().unwrap().push(question.key.clone());
-            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                release
-                    .recv_timeout(std::time::Duration::from_secs(60))
-                    .expect("catalogue was never released");
-            }
-            if *self.failing.lock().unwrap() {
-                return Err(Error::source("MusicBrainz is busy (503): ask again later"));
-            }
-            let (status, body) = self
-                .replies
-                .lock()
-                .unwrap()
-                .get(&question.key)
-                .cloned()
-                .unwrap_or((404, r#"{"error":"Not Found"}"#.to_owned()));
-            Ok(Reply { status, body })
+        fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+            let key = question.key.clone();
+            Box::pin(async move {
+                self.asked.lock().unwrap().push(key.clone());
+                let gate = self.gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    entered.send(()).unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(60), release)
+                        .await
+                        .expect("catalogue was never released")
+                        .expect("catalogue gate dropped");
+                }
+                if *self.failing.lock().unwrap() {
+                    return Err(Error::source("MusicBrainz is busy (503): ask again later"));
+                }
+                let (status, body) = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((404, r#"{"error":"Not Found"}"#.to_owned()));
+                Ok(Reply { status, body })
+            })
         }
     }
 
@@ -727,27 +745,46 @@ mod tests {
         std::fs::write(folder.join("Tin Weather.log"), log).unwrap();
     }
 
+    struct HubScratch {
+        scratch: Scratch,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl HubScratch {
+        fn path(&self) -> &std::path::Path {
+            self.scratch.path()
+        }
+    }
+
     /// A hub with a library of one folder: the invented disc and its log,
     /// scanned. The catalogue is recorded, so nothing is sent anywhere.
-    fn hub(catalogue: Option<Arc<Recorded>>) -> (Core, Scratch, Arc<Session>) {
+    fn hub(catalogue: Option<Arc<Recorded>>) -> (Core, HubScratch, Arc<Session>) {
         let scratch = Scratch::new();
         write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
 
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
         let clock = Arc::new(SystemClock);
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
-        let core = Core::new(
-            Stores::new(store, None),
-            &identity,
-            &dir,
-            verifier,
-            clock,
-            Arc::new(OsEntropy),
-            Bounds::default(),
-        )
-        .unwrap();
+        let core = {
+            let _enter = runtime.enter();
+            Core::new(
+                Stores::new(store, None),
+                &identity,
+                &dir,
+                verifier,
+                clock,
+                Arc::new(OsEntropy),
+                Bounds::default(),
+            )
+            .unwrap()
+        };
         if let Some(catalogue) = catalogue {
             core.set_catalogue(catalogue);
         }
@@ -794,7 +831,14 @@ mod tests {
                 .unwrap();
         })
         .unwrap();
-        (core, scratch, session)
+        (
+            core,
+            HubScratch {
+                scratch,
+                _runtime: runtime,
+            },
+            session,
+        )
     }
 
     fn lookup(
@@ -829,7 +873,7 @@ mod tests {
     fn shutdown_can_close_the_stores_while_a_lookup_waits_for_the_catalogue() {
         let catalogue = Arc::new(Recorded::default());
         let (entered, waiting) = std::sync::mpsc::channel();
-        let (release, gate) = std::sync::mpsc::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
         *catalogue.gate.lock().unwrap() = Some((entered, gate));
         let (core, _scratch, session) = hub(Some(catalogue));
         switch(&core, &session, 1, true);

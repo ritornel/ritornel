@@ -529,7 +529,6 @@ impl Core {
     }
 
     /// The runtime the server runs on.
-    #[cfg(feature = "portable-sync")]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }
@@ -1905,15 +1904,11 @@ impl Core {
                 })
             }
             MethodId::LastfmSignInStart => {
-                self.run_stored::<methods::LastfmSignInStart>(external, params, |_, _| {
-                    self.lastfm_sign_in_start()
-                })
+                run::<methods::LastfmSignInStart>(params, |_| self.lastfm_sign_in_start())
             }
-            MethodId::LastfmSignInFinish => self.run_stored::<methods::LastfmSignInFinish>(
-                external,
-                params,
-                |stores, params| self.lastfm_sign_in_finish(stores, session, &params),
-            ),
+            MethodId::LastfmSignInFinish => run::<methods::LastfmSignInFinish>(params, |params| {
+                self.lastfm_sign_in_finish(session, &params)
+            }),
             MethodId::LastfmSignOut => {
                 self.run_stored::<methods::LastfmSignOut>(external, params, |stores, params| {
                     self.lastfm_sign_out(stores, &params)

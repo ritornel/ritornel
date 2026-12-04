@@ -29,8 +29,8 @@
 use std::collections::{HashMap, HashSet};
 
 use ritornel_source::{
-    Batch, Error, HistorySource, Identifiers, ImportRecord, Love, Progress, Sink, Span, Synced,
-    TrackText,
+    Batch, BoxFuture, Error, HistorySource, Identifiers, ImportRecord, Love, Progress, Sink, Span,
+    Synced, TrackText,
 };
 use scrobl::history::Window;
 use scrobl::model::Scrobble;
@@ -558,8 +558,12 @@ impl LastfmSource<'_> {
 }
 
 impl HistorySource for LastfmSource<'_> {
-    fn sync(&self, sink: &mut dyn Sink, full: bool) -> Result<Synced, Error> {
-        self.lastfm.block(self.run(sink, full))
+    fn sync<'a>(
+        &'a self,
+        sink: &'a mut dyn Sink,
+        full: bool,
+    ) -> BoxFuture<'a, Result<Synced, Error>> {
+        Box::pin(self.run(sink, full))
     }
 }
 

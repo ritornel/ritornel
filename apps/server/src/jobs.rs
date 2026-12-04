@@ -273,7 +273,20 @@ fn run(
 /// Carries a claimed sync of a Last.fm history on.
 #[cfg(feature = "lastfm")]
 fn sync(core: &Core, job: ritornel_engine::Job, shutdown: &Arc<AtomicBool>) {
-    crate::lastfm::run_sync(core, job, shutdown);
+    let Some(runtime) = core.runtime() else {
+        let ended = core.with_stores(|stores| {
+            stores.server().finish_job(
+                job.id,
+                JobState::Failed,
+                Some("this server cannot reach the network".to_owned()),
+            )
+        });
+        if let Some(Ok(job)) = ended {
+            core.publish_job(&job);
+        }
+        return;
+    };
+    runtime.block_on(crate::lastfm::run_sync(core, job, shutdown));
 }
 
 /// A sync of a Last.fm history, on a server built without Last.fm: it

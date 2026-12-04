@@ -17,7 +17,7 @@ const NOW: u64 = 1_800_000_000;
 /// writes nothing, its cursor included.
 #[derive(Default)]
 struct Memory {
-    on_stop_check: Option<Box<dyn Fn() -> bool>>,
+    on_stop_check: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     records: BTreeMap<Vec<u8>, ImportRecord>,
     cursor: Option<String>,
     writes: usize,
@@ -111,9 +111,9 @@ fn lastfm(fake: &FakeLastfm, chunk: u64) -> Lastfm {
     .unwrap()
 }
 
-#[test]
-fn a_sync_says_when_a_span_listed_fewer_than_were_counted_in_it() {
-    let read = |chunk: u64, unlisted: Option<u64>| {
+#[tokio::test]
+async fn a_sync_says_when_a_span_listed_fewer_than_were_counted_in_it() {
+    let read = async |chunk: u64, unlisted: Option<u64>| {
         let fake = FakeLastfm::start("someone", history(12));
         if let Some(at_s) = unlisted {
             fake.unlist_at(at_s);
@@ -122,25 +122,26 @@ fn a_sync_says_when_a_span_listed_fewer_than_were_counted_in_it() {
             .source("someone")
             .until(NOW)
             .sync(&mut Memory::default(), false)
+            .await
             .unwrap()
     };
     // In one span, and in spans that were halved.
     for chunk in [100, 5] {
-        let whole = read(chunk, None);
+        let whole = read(chunk, None).await;
         assert!(whole.as_counted);
         assert_eq!(whole.read, 12);
-        let short = read(chunk, Some(NOW - 3_600));
+        let short = read(chunk, Some(NOW - 3_600)).await;
         assert!(!short.as_counted);
         assert_eq!((short.read, short.gone), (11, 0));
     }
 }
 
-#[test]
-fn a_sync_says_when_a_halved_span_listed_fewer_than_were_counted_in_it() {
+#[tokio::test]
+async fn a_sync_says_when_a_halved_span_listed_fewer_than_were_counted_in_it() {
     // Two spans of 6,866 seconds side by side, the first with seven scrobbles
     // and the second with seven, each halved to be read.
     let at = |from: u64| (0..7).map(move |n| NOW - from + n * 700);
-    let read = |miscounted: bool| {
+    let read = async |miscounted: bool| {
         let history = at(13_000).chain(at(6_000));
         let history = history
             .map(|at_s| FakeScrobble::new(at_s, "Calla Brandt", "Glasshouse", "Low Tide"))
@@ -156,18 +157,19 @@ fn a_sync_says_when_a_halved_span_listed_fewer_than_were_counted_in_it() {
             .source("someone")
             .until(NOW)
             .sync(&mut Memory::default(), false)
+            .await
             .unwrap()
     };
-    let whole = read(false);
+    let whole = read(false).await;
     assert!(whole.as_counted);
     assert_eq!(whole.read, 14);
-    let short = read(true);
+    let short = read(true).await;
     assert_eq!((short.read, short.source_total), (13, Some(13)));
     assert!(!short.as_counted);
 }
 
-#[test]
-fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_nothing() {
+#[tokio::test]
+async fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_nothing() {
     let fake = FakeLastfm::start("someone", history(40));
     fake.set_loved(vec![("Invented Artist 1", "Invented Song 2", NOW - 9_000)]);
     let lastfm = lastfm(&fake, 9);
@@ -176,6 +178,7 @@ fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_not
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert_eq!((synced.read, synced.new), (40, 40));
     assert_eq!(synced.source_total, Some(40));
@@ -195,6 +198,7 @@ fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_not
         .source("someone")
         .until(NOW + 60)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert_eq!(synced.new, 0);
     assert_eq!(
@@ -213,8 +217,8 @@ fn a_first_sync_reads_the_whole_history_in_checked_spans_and_a_second_writes_not
     assert_eq!(from, Some(NOW - 14 * 86_400));
 }
 
-#[test]
-fn a_sync_stopped_part_way_carries_on_from_the_last_span_it_stored() {
+#[tokio::test]
+async fn a_sync_stopped_part_way_carries_on_from_the_last_span_it_stored() {
     let fake = FakeLastfm::start("someone", history(60));
     let lastfm = lastfm(&fake, 8);
     let mut sink = Memory {
@@ -225,6 +229,7 @@ fn a_sync_stopped_part_way_carries_on_from_the_last_span_it_stored() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert!(synced.stopped);
     let part = sink.records.len();
@@ -234,14 +239,15 @@ fn a_sync_stopped_part_way_carries_on_from_the_last_span_it_stored() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert!(!synced.stopped);
     assert_eq!(sink.records.len(), 60);
     assert_eq!(synced.new as usize, 60 - part);
 }
 
-#[test]
-fn identical_plays_in_one_second_are_two_records_with_keys_that_read_again_the_same() {
+#[tokio::test]
+async fn identical_plays_in_one_second_are_two_records_with_keys_that_read_again_the_same() {
     let twice = vec![
         FakeScrobble::new(NOW - 100, "Invented Artist", "Invented Album", "Same Song"),
         FakeScrobble::new(NOW - 100, "Invented Artist", "Invented Album", "Same Song"),
@@ -254,6 +260,7 @@ fn identical_plays_in_one_second_are_two_records_with_keys_that_read_again_the_s
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert_eq!(sink.records.len(), 3);
     let mut again = Memory::default();
@@ -261,6 +268,7 @@ fn identical_plays_in_one_second_are_two_records_with_keys_that_read_again_the_s
         .source("someone")
         .until(NOW)
         .sync(&mut again, true)
+        .await
         .unwrap();
     assert_eq!(
         sink.records.keys().collect::<Vec<_>>(),
@@ -298,8 +306,8 @@ fn a_key_tells_an_absent_album_from_an_empty_one() {
     assert_eq!(source_key(1, &with(None), 0).len(), 32);
 }
 
-#[test]
-fn a_stretch_emptied_at_last_fm_is_still_read_so_what_is_gone_is_seen() {
+#[tokio::test]
+async fn a_stretch_emptied_at_last_fm_is_still_read_so_what_is_gone_is_seen() {
     // Twenty recent plays, and five in 2005, years before them.
     let old = |i: u64| {
         FakeScrobble::new(
@@ -318,6 +326,7 @@ fn a_stretch_emptied_at_last_fm_is_still_read_so_what_is_gone_is_seen() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert_eq!(sink.records.len(), 25);
     // The five of 2005 are deleted at Last.fm: the stretch that held them
@@ -329,13 +338,14 @@ fn a_stretch_emptied_at_last_fm_is_still_read_so_what_is_gone_is_seen() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, true)
+        .await
         .unwrap();
     assert_eq!((synced.new, synced.gone), (0, 5));
     assert_eq!(sink.records.len(), 25, "nothing is removed");
 }
 
-#[test]
-fn an_interrupted_rescan_keeps_the_previously_read_boundary() {
+#[tokio::test]
+async fn an_interrupted_rescan_keeps_the_previously_read_boundary() {
     for full in [false, true] {
         let fake = FakeLastfm::start("someone", history(15));
         let lastfm = lastfm(&fake, 5);
@@ -348,19 +358,21 @@ fn an_interrupted_rescan_keeps_the_previously_read_boundary() {
             .source("someone")
             .until(NOW + 10)
             .sync(&mut sink, full)
+            .await
             .unwrap();
         assert!(synced.stopped && synced.new > 0);
         assert_eq!(sink.cursor, Some(cursor(NOW)));
     }
 }
 
-#[test]
-fn one_span_is_counted_once() {
+#[tokio::test]
+async fn one_span_is_counted_once() {
     let fake = FakeLastfm::start("someone", history(2));
     lastfm(&fake, 10)
         .source("someone")
         .until(NOW)
         .sync(&mut Memory::default(), true)
+        .await
         .unwrap();
     assert_eq!(
         fake.seen()
@@ -380,8 +392,8 @@ fn milliseconds_saturate_at_the_last_representable_instant() {
     assert_eq!(seconds_to_ms(u64::MAX), i64::MAX);
 }
 
-#[test]
-fn cancelling_between_pages_discards_the_incomplete_span_or_loved_list() {
+#[tokio::test]
+async fn cancelling_between_pages_discards_the_incomplete_span_or_loved_list() {
     for method in ["user.getRecentTracks", "user.getLovedTracks"] {
         let fake = std::sync::Arc::new(FakeLastfm::start("someone", history(12)));
         fake.set_loved(vec![("Invented", "Song", NOW); 1001]);
@@ -400,6 +412,7 @@ fn cancelling_between_pages_discards_the_incomplete_span_or_loved_list() {
             .source("someone")
             .until(NOW)
             .sync(&mut sink, true)
+            .await
             .unwrap();
         assert!(synced.stopped);
         assert!(synced.loves.is_none());
@@ -439,8 +452,8 @@ fn a_partial_last_page_cannot_replace_loved_tracks() {
     assert!(empty.complete(1, 0, 0).unwrap());
 }
 
-#[test]
-fn a_change_between_pages_cannot_clear_a_different_track() {
+#[tokio::test]
+async fn a_change_between_pages_cannot_clear_a_different_track() {
     for same_total in [true, false] {
         let fake = std::sync::Arc::new(FakeLastfm::start("someone", vec![]));
         let loved: Vec<String> = (0..1002).map(|i| format!("Invented Song {i}")).collect();
@@ -486,15 +499,16 @@ fn a_change_between_pages_cannot_clear_a_different_track() {
         let result = lastfm(&fake, 10)
             .source("someone")
             .until(NOW)
-            .sync(&mut sink, true);
+            .sync(&mut sink, true)
+            .await;
         assert!(result.is_err(), "{result:?}");
         assert_eq!(sink.loves.len(), 1);
         assert_eq!(sink.loves[0].title, format!("Invented Song {held}"));
     }
 }
 
-#[test]
-fn cancellation_after_the_first_count_stops_an_incremental_import() {
+#[tokio::test]
+async fn cancellation_after_the_first_count_stops_an_incremental_import() {
     let fake = std::sync::Arc::new(FakeLastfm::start("someone", history(1)));
     let mut sink = Memory {
         cursor: Some(cursor(NOW)),
@@ -508,13 +522,14 @@ fn cancellation_after_the_first_count_stops_an_incremental_import() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert!(synced.stopped);
     assert_eq!(fake.seen().len(), 1);
 }
 
-#[test]
-fn scrobbles_of_one_second_split_across_pages_are_read_again_as_one() {
+#[tokio::test]
+async fn scrobbles_of_one_second_split_across_pages_are_read_again_as_one() {
     // Five scrobbles in one second, two of them identical, between others,
     // in pages of four: the second falls across page boundaries, and
     // Last.fm gives its scrobbles in another order on every other read.
@@ -544,6 +559,7 @@ fn scrobbles_of_one_second_split_across_pages_are_read_again_as_one() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, true)
+        .await
         .unwrap();
     let mut at_second: Vec<String> = sink
         .records
@@ -560,12 +576,13 @@ fn scrobbles_of_one_second_split_across_pages_are_read_again_as_one() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, true)
+        .await
         .unwrap();
     assert_eq!((again.new, again.gone), (0, 0));
 }
 
-#[test]
-fn loved_tracks_answered_for_another_account_do_not_replace_the_list() {
+#[tokio::test]
+async fn loved_tracks_answered_for_another_account_do_not_replace_the_list() {
     let fake = FakeLastfm::start("someone", Vec::new());
     fake.set_loved(vec![("Invented Artist", "Invented Song", NOW)]);
     fake.answer_loved_as("another");
@@ -581,7 +598,8 @@ fn loved_tracks_answered_for_another_account_do_not_replace_the_list() {
     let result = lastfm(&fake, 10)
         .source("someone")
         .until(NOW)
-        .sync(&mut sink, true);
+        .sync(&mut sink, true)
+        .await;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(sink.loves, [kept]);
     // Answered as the same account, spelled another way, it is taken.
@@ -592,13 +610,14 @@ fn loved_tracks_answered_for_another_account_do_not_replace_the_list() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, true)
+        .await
         .unwrap();
     assert_eq!(sink.loves.len(), 1);
     assert_eq!(sink.loves[0].title, "Invented Song");
 }
 
-#[test]
-fn a_second_that_changed_before_it_was_read_again_has_its_span_read_again() {
+#[tokio::test]
+async fn a_second_that_changed_before_it_was_read_again_has_its_span_read_again() {
     // Four scrobbles in one second across a page boundary, and one a
     // minute before. Once the span's pages are read, and before the second
     // is read on its own, the earlier one is deleted at Last.fm and sent
@@ -646,6 +665,7 @@ fn a_second_that_changed_before_it_was_read_again_has_its_span_read_again() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, true)
+        .await
         .unwrap();
     assert!(moved.load(std::sync::atomic::Ordering::SeqCst));
     // Read as it is now: the scrobble once, where it is now.
@@ -669,8 +689,8 @@ fn a_second_that_changed_before_it_was_read_again_has_its_span_read_again() {
     );
 }
 
-#[test]
-fn stopping_after_reading_a_span_writes_nothing() {
+#[tokio::test]
+async fn stopping_after_reading_a_span_writes_nothing() {
     let fake = std::sync::Arc::new(FakeLastfm::start("someone", history(2)));
     let mut sink = Memory {
         on_stop_check: Some(Box::new({
@@ -691,6 +711,7 @@ fn stopping_after_reading_a_span_writes_nothing() {
         .source("someone")
         .until(NOW)
         .sync(&mut sink, false)
+        .await
         .unwrap();
     assert!(synced.stopped);
     assert_eq!(synced.read, 0);

@@ -9,8 +9,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
+#[cfg(feature = "lastfm")]
 use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::dispatch::Core;
 
@@ -23,6 +26,7 @@ pub(crate) const SYNC_JOB: &str = "lastfm.sync";
 
 /// The longest the scrobbler sleeps with nothing to do. It is also how
 /// late the six-hourly import may start.
+#[cfg(feature = "lastfm")]
 const IDLE: Duration = Duration::from_secs(60);
 
 /// How long after an import ends a client opening starts another.
@@ -58,9 +62,9 @@ pub struct LastfmRun {
 pub(crate) struct Lastfm {
     #[cfg(feature = "lastfm")]
     run: LastfmRun,
-    /// What wakes the scrobbler.
-    wake: crate::playback::Wake,
-    /// Set when a client opens, until the scrobbler's thread has looked at
+    /// What wakes the scrobbler task.
+    wake: Notify,
+    /// Set when a client opens, until the scrobbler task has looked at
     /// whether that starts an import.
     opened: AtomicBool,
     /// The client, when the server has an API key and secret.
@@ -75,20 +79,10 @@ pub(crate) struct Lastfm {
     /// One pending track per player, in the order their starts were reported.
     #[cfg(feature = "lastfm")]
     playing: Slots,
-    /// The account nothing is scrobbled for until then, on the monotonic
-    /// clock, because Last.fm said its daily limit was reached, refused a
-    /// request or left a batch unanswered: the plays held back go first
-    /// when it lifts.
+    /// Per-account pause, session turn lock, and unsettled batch buffer shared
+    /// between the scrobbler and session mutations.
     #[cfg(feature = "lastfm")]
-    paused: std::sync::Mutex<Option<(ritornel_contract::Id, std::time::Instant)>>,
-    /// Taken by the scrobbler for each batch and by every change to the
-    /// session.
-    #[cfg(feature = "lastfm")]
-    turn: Turn,
-    /// What became of the last batch sent, when it could not be recorded:
-    /// the scrobbler records it before it sends anything more.
-    #[cfg(feature = "lastfm")]
-    unsettled: std::sync::Mutex<Vec<(i64, ritornel_engine::Settled)>>,
+    state: ScrobbleState,
 }
 
 /// Where a sign-in has got to.
@@ -158,34 +152,32 @@ impl Lastfm {
             };
             Self {
                 run,
-                wake: crate::playback::Wake::default(),
+                wake: Notify::new(),
                 opened: AtomicBool::new(false),
                 client,
                 problem,
                 sign_ins: std::sync::Mutex::default(),
                 playing: Slots::default(),
-                paused: std::sync::Mutex::default(),
-                turn: Turn::default(),
-                unsettled: std::sync::Mutex::default(),
+                state: ScrobbleState::default(),
             }
         }
         #[cfg(not(feature = "lastfm"))]
         Self {
-            wake: crate::playback::Wake::default(),
+            wake: Notify::new(),
             opened: AtomicBool::new(false),
         }
     }
 
     /// Wakes the scrobbler.
     pub(crate) fn wake(&self) {
-        self.wake.wake();
+        self.wake.notify_one();
     }
 
     /// Says a client such as the desktop app has opened, which may start
-    /// an import. The thread decides, so that a hello never waits on it.
+    /// an import. The scrobbler decides, so that a hello never waits on it.
     pub(crate) fn client_opened(&self) {
         self.opened.store(true, Ordering::SeqCst);
-        self.wake.wake();
+        self.wake.notify_one();
     }
 
     /// The newest start replaces only this player's pending send.
@@ -202,7 +194,7 @@ impl Lastfm {
             duration_ms,
             at: std::time::Instant::now(),
         });
-        self.wake.wake();
+        self.wake.notify_one();
     }
 
     /// Records the displayed track for comparison after the library resolves redirects.
@@ -229,20 +221,14 @@ impl Lastfm {
 
     /// For tests: answers to a batch that could not be recorded.
     #[cfg(all(test, feature = "lastfm"))]
-    pub(crate) fn leave_unsettled(&self, settled: Vec<(i64, ritornel_engine::Settled)>) {
-        *self
-            .unsettled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = settled;
+    pub(crate) async fn leave_unsettled(&self, settled: Vec<(i64, ritornel_engine::Settled)>) {
+        *self.state.unsettled.lock().await = settled;
     }
 
     /// For tests: how many answers wait to be recorded.
     #[cfg(all(test, feature = "lastfm"))]
-    pub(crate) fn unsettled_count(&self) -> usize {
-        self.unsettled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+    pub(crate) async fn unsettled_count(&self) -> usize {
+        self.state.unsettled.lock().await.len()
     }
 
     /// For the crash test: how many batches of a sync are committed before
@@ -259,8 +245,9 @@ pub(crate) use enabled::*;
 #[cfg(feature = "lastfm")]
 mod enabled {
     use std::collections::VecDeque;
+    use std::future::Future;
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use ritornel_contract::{ErrorCode, Id, RpcError, SyncSummary};
     use ritornel_engine::{
@@ -488,45 +475,60 @@ mod enabled {
     /// runs: the server stops the scrobbler before it closes them.
     #[derive(Debug, Default)]
     pub(crate) struct Turn {
-        lock: std::sync::Mutex<()>,
+        lock: tokio::sync::Mutex<()>,
         changes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct ChangeCount<'a>(&'a std::sync::atomic::AtomicUsize);
+
+    impl Drop for ChangeCount<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// A change to the session under way: while it is held, nothing is
     /// sent.
     #[derive(Debug)]
     pub(crate) struct Change<'a> {
-        _held: std::sync::MutexGuard<'a, ()>,
-        changes: &'a std::sync::atomic::AtomicUsize,
-    }
-
-    impl Drop for Change<'_> {
-        fn drop(&mut self) {
-            self.changes.fetch_sub(1, Ordering::SeqCst);
-        }
+        _held: tokio::sync::MutexGuard<'a, ()>,
+        _count: ChangeCount<'a>,
     }
 
     impl Turn {
-        /// Waits for a batch on its way to be recorded, and holds the
-        /// scrobbler back until the change is dropped.
+        /// Waits (from a blocking thread) for a batch on its way to be
+        /// recorded, and holds the scrobbler back until the change is dropped.
         pub(crate) fn change(&self) -> Change<'_> {
             self.changes.fetch_add(1, Ordering::SeqCst);
+            let _count = ChangeCount(&self.changes);
             Change {
-                _held: lock(&self.lock),
-                changes: &self.changes,
+                _held: self.lock.blocking_lock(),
+                _count,
+            }
+        }
+
+        /// Async counterpart of [`change`](Self::change), for tests running on
+        /// a Tokio task.
+        #[cfg(test)]
+        pub(crate) async fn change_async(&self) -> Change<'_> {
+            self.changes.fetch_add(1, Ordering::SeqCst);
+            let _count = ChangeCount(&self.changes);
+            Change {
+                _held: self.lock.lock().await,
+                _count,
             }
         }
 
         /// The scrobbler's turn for one batch, unless a change is waiting
         /// or under way.
-        fn batch(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-            let waiting = || self.changes.load(Ordering::SeqCst) > 0;
-            if waiting() {
+        async fn batch(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+            if self.changing() {
                 return None;
             }
-            let held = lock(&self.lock);
+            let held = self.lock.lock().await;
             // A change may have begun to wait meanwhile.
-            (!waiting()).then_some(held)
+            (!self.changing()).then_some(held)
         }
 
         fn changing(&self) -> bool {
@@ -534,14 +536,246 @@ mod enabled {
         }
     }
 
+    /// In-memory coordination shared between the scrobbler and session changes.
+    #[derive(Debug, Default)]
+    pub(crate) struct ScrobbleState {
+        pub(crate) turn: Turn,
+        /// The account nothing is scrobbled for until then, on the monotonic
+        /// clock, because Last.fm said its daily limit was reached, refused a
+        /// request, or left a batch unanswered.
+        paused: std::sync::Mutex<Option<(Id, tokio::time::Instant)>>,
+        /// What became of the last batch sent, when it could not be recorded:
+        /// recorded before anything more is sent.
+        pub(super) unsettled: tokio::sync::Mutex<Vec<(i64, Settled)>>,
+    }
+
+    impl ScrobbleState {
+        fn is_paused(&self, account: Id) -> bool {
+            lock(&self.paused).is_some_and(|(paused, until)| {
+                paused == account && tokio::time::Instant::now() < until
+            })
+        }
+
+        fn pause(&self, account: Id, wait: Duration) {
+            *lock(&self.paused) = Some((account, tokio::time::Instant::now() + wait));
+        }
+
+        #[cfg(test)]
+        fn paused_remaining(&self, account: Id) -> Option<Duration> {
+            lock(&self.paused).and_then(|(paused, until)| {
+                (paused == account)
+                    .then(|| until.checked_duration_since(tokio::time::Instant::now()))
+                    .flatten()
+            })
+        }
+    }
+
+    /// Durable session and delivery persistence for the Last.fm scrobbler.
+    pub(crate) trait ScrobbleStore: Send + Sync {
+        /// This server's session at Last.fm, as it is now.
+        fn session(&self) -> impl Future<Output = Option<ServiceSession>> + Send;
+
+        /// Whether nothing is sent for `account` until an import has run (as in
+        /// a restored library). Fails closed (`true`) on store errors.
+        fn held_for_import(&self, account: Id) -> impl Future<Output = bool> + Send;
+
+        /// Records eligible plays to scrobble for `account` since `from_ms`.
+        /// Returns `false` if planning failed.
+        fn plan_deliveries(&self, account: Id, from_ms: i64) -> impl Future<Output = bool> + Send;
+
+        /// Takes up to `limit` due plays for `account`, checked against `from_ms`.
+        fn take_due(
+            &self,
+            account: Id,
+            from_ms: i64,
+            limit: usize,
+        ) -> impl Future<Output = Option<Vec<Due>>> + Send;
+
+        /// Records what became of a batch of sent plays. Returns `false` if it
+        /// could not be written.
+        fn settle(&self, settled: Vec<(i64, Settled)>) -> impl Future<Output = bool> + Send;
+
+        /// Records that Last.fm refused `key`.
+        fn refuse_session(&self, key: &SessionKey) -> impl Future<Output = ()> + Send;
+
+        /// Resolves the canonical appearance ID and track names for Now Playing.
+        fn playing(&self, appearance: Id) -> impl Future<Output = Option<(Id, Playing)>> + Send;
+
+        /// The time now, in Unix milliseconds.
+        fn now_ms(&self) -> i64;
+    }
+
+    /// Outward Last.fm transport used by the scrobbler.
+    pub(crate) trait ScrobbleClient: Send + Sync {
+        /// Sends up to `MAX_BATCH` plays as `key`, once.
+        fn scrobble(
+            &self,
+            key: &SessionKey,
+            plays: &[ToScrobble],
+        ) -> impl Future<Output = Result<Sent, Unsent>> + Send;
+
+        /// Tells Last.fm what is playing now as `key`, once.
+        fn now_playing(
+            &self,
+            key: &SessionKey,
+            playing: &Playing,
+        ) -> impl Future<Output = Result<(), NotShown>> + Send;
+    }
+
+    impl ScrobbleClient for ritornel_lastfm::Lastfm {
+        async fn scrobble(&self, key: &SessionKey, plays: &[ToScrobble]) -> Result<Sent, Unsent> {
+            Self::scrobble(self, key, plays).await
+        }
+
+        async fn now_playing(&self, key: &SessionKey, playing: &Playing) -> Result<(), NotShown> {
+            Self::now_playing(self, key, playing).await
+        }
+    }
+
+    /// Server-backed [`ScrobbleStore`] that offloads every SQLite read/write
+    /// onto Tokio's blocking pool so async workers never stall on DB locks.
+    #[derive(Debug, Clone)]
+    pub(crate) struct CoreScrobbleStore(pub(crate) Arc<Core>);
+
+    impl CoreScrobbleStore {
+        async fn blocking<T: Send + 'static>(
+            &self,
+            work: impl FnOnce(&Core) -> T + Send + 'static,
+        ) -> Option<T> {
+            let core = Arc::clone(&self.0);
+            tokio::task::spawn_blocking(move || work(&core)).await.ok()
+        }
+
+        async fn library<T: Send + 'static>(
+            &self,
+            work: impl FnOnce(&LibraryStore) -> Result<T, ritornel_engine::Error> + Send + 'static,
+        ) -> Option<Result<T, ritornel_engine::Error>> {
+            self.blocking(move |core| core.with_library(|_, lib| work(lib)))
+                .await
+                .flatten()
+        }
+    }
+
+    impl ScrobbleStore for CoreScrobbleStore {
+        async fn session(&self) -> Option<ServiceSession> {
+            self.blocking(|core| core.with_stores(|s| s.server().service_session(SERVICE)))
+                .await
+                .flatten()
+                .and_then(Result::ok)
+                .flatten()
+        }
+
+        async fn held_for_import(&self, account: Id) -> bool {
+            match self.library(move |lib| lib.held_for_import(account)).await {
+                Some(Ok(held)) => held.is_some(),
+                Some(Err(error)) => {
+                    error!(%error, "whether scrobbling waits for an import could not be read");
+                    true
+                }
+                None => true,
+            }
+        }
+
+        async fn plan_deliveries(&self, account: Id, from_ms: i64) -> bool {
+            match self
+                .library(move |lib| lib.plan_deliveries(account, from_ms))
+                .await
+            {
+                Some(Ok(0)) => true,
+                Some(Ok(planned)) => {
+                    info!(planned, "plays to scrobble are recorded");
+                    true
+                }
+                Some(Err(error)) => {
+                    error!(%error, "plays to scrobble could not be recorded");
+                    false
+                }
+                None => false,
+            }
+        }
+
+        async fn take_due(&self, account: Id, from_ms: i64, limit: usize) -> Option<Vec<Due>> {
+            match self
+                .library(move |lib| lib.take_due_deliveries(account, from_ms, limit))
+                .await
+            {
+                Some(Ok(due)) => Some(due),
+                Some(Err(error)) => {
+                    error!(%error, "plays to scrobble could not be taken");
+                    None
+                }
+                None => None,
+            }
+        }
+
+        async fn settle(&self, settled: Vec<(i64, Settled)>) -> bool {
+            match self
+                .library(move |lib| lib.settle_deliveries(settled))
+                .await
+            {
+                Some(Ok(())) => true,
+                Some(Err(error)) => {
+                    error!(%error, "what became of scrobbles could not be recorded");
+                    false
+                }
+                None => false,
+            }
+        }
+
+        async fn refuse_session(&self, key: &SessionKey) {
+            let key = key.clone();
+            let _ = self
+                .blocking(move |core| {
+                    if let Some(Err(error)) = core
+                        .with_stores(|s| s.server().refuse_service_session(SERVICE, key.expose()))
+                    {
+                        error!(%error, "a refused session could not be recorded");
+                    }
+                })
+                .await;
+        }
+
+        async fn playing(&self, appearance: Id) -> Option<(Id, Playing)> {
+            let names = match self.library(move |lib| lib.playing(appearance)).await {
+                Some(Ok(Some(names))) => names,
+                // Not the library's hub, which alone scrobbles.
+                None => return None,
+                Some(Ok(None)) => {
+                    debug!("the track playing has no artist or title to show at Last.fm");
+                    return None;
+                }
+                Some(Err(error)) => {
+                    warn!(%error, "the track playing could not be read for Last.fm");
+                    return None;
+                }
+            };
+            Some((
+                names.appearance,
+                Playing {
+                    artist: names.artist,
+                    title: names.title,
+                    album: names.album,
+                    album_artist: names.album_artist,
+                    track_number: names.track_number.and_then(|n| u32::try_from(n).ok()),
+                    duration_ms: None,
+                },
+            ))
+        }
+
+        fn now_ms(&self) -> i64 {
+            self.0.now_ms()
+        }
+    }
+
     /// Sends each settled start in arrival order. Returns the time until the
     /// next start settles, or until a busy account can be checked again.
-    pub(crate) fn show_settled(
-        core: &Core,
+    pub(crate) async fn show_settled(
         lastfm: &Lastfm,
+        store: &impl ScrobbleStore,
+        client: Option<&impl ScrobbleClient>,
         now: impl Fn() -> Instant,
         stop: &AtomicBool,
-    ) -> Option<std::time::Duration> {
+    ) -> Option<Duration> {
         while !stop.load(Ordering::SeqCst) {
             let began = match lastfm.playing.next(now()) {
                 Taken::Nothing => return None,
@@ -549,80 +783,55 @@ mod enabled {
                 Taken::Show(began) => began,
             };
             // A real change clears the old starts. A replay may leave them pending.
-            let Some(_turn) = lastfm.turn.batch() else {
+            let Some(_turn) = lastfm.state.turn.batch().await else {
                 return Some(SETTLE);
             };
-            let outgoing = lastfm.client().ok().and_then(|client| {
-                playing_for(core, &began)
-                    .map(|(appearance, session, playing)| (appearance, client, session, playing))
-            });
+            let outgoing = match client {
+                Some(client) => playing_for(store, &began)
+                    .await
+                    .map(|(appearance, session, playing)| (appearance, client, session, playing)),
+                None => None,
+            };
             let canonical = outgoing.as_ref().map(|(id, ..)| *id);
             if lastfm.playing.finish(&began, canonical)
                 && !stop.load(Ordering::SeqCst)
                 && now().saturating_duration_since(began.at) <= STALE
                 && let Some((_, client, session, playing)) = outgoing
             {
-                show(core, client, &session, &playing);
+                show(store, client, &session, &playing).await;
             }
         }
         None
     }
 
-    fn playing_for(core: &Core, began: &Began) -> Option<(Id, ServiceSession, Playing)> {
-        let session = core.with_stores(|stores| stores.server().service_session(SERVICE));
-        let Some(Ok(Some(session))) = session else {
-            return None;
-        };
+    async fn playing_for(
+        store: &impl ScrobbleStore,
+        began: &Began,
+    ) -> Option<(Id, ServiceSession, Playing)> {
+        let session = store.session().await?;
         if session.scrobble_from_ms.is_none() || session.sign_in_again {
             return None;
         }
-        if !matches!(
-            core.with_library(|_, library| library.held_for_import(session.account)),
-            Some(Ok(None))
-        ) {
+        if store.held_for_import(session.account).await {
             return None;
         }
-        let names = match core.with_library(|_, library| library.playing(began.appearance)) {
-            Some(Ok(Some(names))) => names,
-            // Not the library's hub, which alone scrobbles.
-            None => return None,
-            Some(Ok(None)) => {
-                debug!("the track playing has no artist or title to show at Last.fm");
-                return None;
-            }
-            Some(Err(failed)) => {
-                warn!(error = %failed, "the track playing could not be read for Last.fm");
-                return None;
-            }
-        };
-        let playing = Playing {
-            artist: names.artist,
-            title: names.title,
-            album: names.album,
-            album_artist: names.album_artist,
-            track_number: names.track_number.and_then(|n| u32::try_from(n).ok()),
-            duration_ms: i64::try_from(began.duration_ms).ok().filter(|ms| *ms > 0),
-        };
-        Some((names.appearance, session, playing))
+        let (appearance, mut playing) = store.playing(began.appearance).await?;
+        playing.duration_ms = i64::try_from(began.duration_ms).ok().filter(|ms| *ms > 0);
+        Some((appearance, session, playing))
     }
 
-    fn show(
-        core: &Core,
-        client: &ritornel_lastfm::Lastfm,
+    async fn show(
+        store: &impl ScrobbleStore,
+        client: &impl ScrobbleClient,
         session: &ServiceSession,
         playing: &Playing,
     ) {
-        match client.now_playing(&SessionKey::new(session.key.expose()), playing) {
+        let key = SessionKey::new(session.key.expose());
+        match client.now_playing(&key, playing).await {
             Ok(()) => debug!("Last.fm is told what is playing"),
             Err(NotShown::SignInAgain(_)) => {
                 warn!("Last.fm refused the session: nothing is scrobbled until a new sign-in");
-                if let Some(Err(failed)) = core.with_stores(|stores| {
-                    stores
-                        .server()
-                        .refuse_service_session(SERVICE, session.key.expose())
-                }) {
-                    error!(error = %failed, "a refused session could not be recorded");
-                }
+                store.refuse_session(&key).await;
             }
             Err(NotShown::Failed(detail)) => {
                 debug!(error = %detail, "Last.fm could not be told what is playing");
@@ -643,13 +852,31 @@ mod enabled {
         RpcError::new(ErrorCode::Unavailable, message)
     }
 
+    /// Result of polling Last.fm for a sign-in approval.
+    #[derive(Debug)]
+    pub(crate) enum SignInExchange {
+        /// Already finished earlier: return this account name without writing.
+        AlreadyDone(String),
+        /// Waiting for the listener to approve the token.
+        Pending,
+        /// Approved: caller persists the session and calls [`Lastfm::mark_signed_in`].
+        Approved(ritornel_lastfm::Account),
+    }
+
     impl Lastfm {
         /// Waits for a batch the scrobbler is sending to be recorded, and
         /// holds it back while the session changes: signed out or with
         /// scrobbling off, the change is the cutoff, and nothing more goes
         /// out as the session before it.
         pub(crate) fn hold(&self) -> Change<'_> {
-            self.turn.change()
+            self.state.turn.change()
+        }
+
+        /// Async counterpart of [`hold`](Self::hold), for tests running on a
+        /// Tokio task.
+        #[cfg(test)]
+        pub(crate) async fn hold_async(&self) -> Change<'_> {
+            self.state.turn.change_async().await
         }
 
         /// Whether the server has an API key and secret.
@@ -676,23 +903,19 @@ mod enabled {
 
         /// Starts a sign-in: a token from Last.fm, kept here under a new
         /// ID, and the address where the listener approves it.
-        pub(crate) fn begin_sign_in(&self, id: Id) -> Result<String, RpcError> {
+        pub(crate) async fn begin_sign_in(&self, id: Id) -> Result<String, RpcError> {
             let started = self
                 .client()?
                 .begin_sign_in()
+                .await
                 .map_err(|error| unavailable(&error.to_string()))?;
             lock(&self.sign_ins).insert(id, SignIn::Waiting(started.token));
             Ok(started.approval_url)
         }
 
-        /// Exchanges the sign-in for a session once the listener has
-        /// approved it, and keeps it with `keep`. `None` while they have
-        /// not. A sign-in already done answers with its account again.
-        pub(crate) fn finish_sign_in(
-            &self,
-            id: Id,
-            keep: impl FnOnce(&ritornel_lastfm::Account) -> Result<(), RpcError>,
-        ) -> Result<Option<String>, RpcError> {
+        /// Exchanges the sign-in token with Last.fm without holding any local
+        /// store lock.
+        pub(crate) async fn exchange_sign_in(&self, id: Id) -> Result<SignInExchange, RpcError> {
             let state = lock(&self.sign_ins).get(&id).cloned().ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
@@ -700,20 +923,25 @@ mod enabled {
                 )
             })?;
             let token = match state {
-                SignIn::Done(account) => return Ok(Some(account)),
+                SignIn::Done(account) => return Ok(SignInExchange::AlreadyDone(account)),
                 SignIn::Waiting(token) => token,
             };
-            let Some(account) = self
+            match self
                 .client()?
                 .finish_sign_in(&token)
+                .await
                 .map_err(|error| unavailable(&error.to_string()))?
-            else {
-                return Ok(None);
-            };
-            keep(&account)?;
-            lock(&self.sign_ins).insert(id, SignIn::Done(account.name.clone()));
-            info!(account = %account.name, "signed in to Last.fm");
-            Ok(Some(account.name))
+            {
+                Some(account) => Ok(SignInExchange::Approved(account)),
+                None => Ok(SignInExchange::Pending),
+            }
+        }
+
+        /// Records that `id` finished signing in as `account` after the session
+        /// was saved in the stores.
+        pub(crate) fn mark_signed_in(&self, id: Id, account: String) {
+            info!(%account, "signed in to Last.fm");
+            lock(&self.sign_ins).insert(id, SignIn::Done(account));
         }
     }
 
@@ -860,232 +1088,253 @@ mod enabled {
 
     /// Runs a claimed sync to its end, or until the server stops, which
     /// leaves it claimed for the next run to carry on from the cursor.
-    pub(crate) fn run_sync(
+    pub(crate) async fn run_sync(
         core: &Core,
-        job: Job,
+        mut job: Job,
         shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         info!(job_id = %job.public_id, kind = %job.kind, "a job is claimed");
-        sync_job(core, job, shutdown);
-    }
-
-    fn sync_job(core: &Core, job: Job, shutdown: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        let (row, job_id) = (job.id, job.public_id);
-        let finish = |state: JobState, failure: Option<String>, summary: Option<&SyncSummary>| {
-            let finished = core.with_stores(|stores| {
-                if let Some(summary) = summary {
-                    stores.server().save_progress(row, summed(summary))?;
-                }
-                stores.server().finish_job(row, state, failure)
-            });
-            match finished {
-                Some(Ok(job)) => {
-                    match &job.error {
-                        Some(failure) if job.state == JobState::Failed => warn!(
-                            job_id = %job_id,
-                            error = %failure,
-                            "a Last.fm sync failed: the next import tries again"
-                        ),
-                        _ => info!(job_id = %job_id, state = job.state.as_str(), "a job ended"),
+        loop {
+            let (row, job_id) = (job.id, job.public_id);
+            let finish = |state: JobState,
+                          failure: Option<String>,
+                          summary: Option<&SyncSummary>| {
+                let finished = core.with_stores(|stores| {
+                    if let Some(summary) = summary {
+                        stores.server().save_progress(row, summed(summary))?;
                     }
-                    core.publish_job(&job);
-                }
-                Some(Err(failed)) => {
-                    error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
-                }
-                None => {}
-            }
-        };
-        let cancel = match crate::jobs::cancel_handle(core, row, shutdown) {
-            Some(Ok(cancel)) => cancel,
-            Some(Err(failed)) => return finish(JobState::Failed, Some(failed.to_string()), None),
-            None => return,
-        };
-        match cancel.stopped() {
-            Some(JobStop::Cancelled) => return finish(JobState::Cancelled, None, None),
-            Some(JobStop::Shutdown) => return,
-            None => {}
-        }
-        let Some(lastfm) = core.lastfm() else {
-            return finish(
-                JobState::Failed,
-                Some("Last.fm is not set up".to_owned()),
-                None,
-            );
-        };
-        let client = match lastfm.client() {
-            Ok(client) => client,
-            Err(error) => return finish(JobState::Failed, Some(error.message), None),
-        };
-        let asked = serde_json::from_str::<SyncJobParams>(&job.params_json).ok();
-        let full = asked.is_some_and(|asked| asked.params.full);
-        let session = core.with_stores(|stores| stores.server().service_session(SERVICE));
-        let session = match session {
-            Some(Ok(Some(session))) => session,
-            Some(Ok(None)) => {
-                return finish(
-                    JobState::Failed,
-                    Some("not signed in to Last.fm".to_owned()),
-                    None,
-                );
-            }
-            Some(Err(failed)) => {
-                return finish(JobState::Failed, Some(failed.to_string()), None);
-            }
-            None => return,
-        };
-        // Asked for one account, while another is signed in now: it would
-        // read the other's history and say it was this one's.
-        if job.target != Some(session.account) {
-            warn!(job_id = %job_id, "a Last.fm sync for an account no longer signed in is cancelled");
-            return finish(
-                JobState::Cancelled,
-                Some(format!(
-                    "another account, {}, was signed in after this import was asked for",
-                    session.account_name
-                )),
-                None,
-            );
-        }
-        let mut sink = JobSink {
-            core,
-            lastfm,
-            account: session.account,
-            job: &job,
-            full,
-            client: asked.and_then(|asked| asked.asked_by.client()),
-            cancel: cancel.clone(),
-            stopped: None,
-            batches: 0,
-            read: None,
-            summary: SyncSummary::default(),
-            saved: Instant::now(),
-        };
-        let synced = client.source(&session.account_name).sync(&mut sink, full);
-        let stopped = sink.stopped;
-        let read = sink.read;
-        let mut summary = sink.summary;
-        match synced {
-            Ok(synced) if synced.stopped => {
-                if cancel.stopped() == Some(JobStop::Cancelled) {
-                    finish(JobState::Cancelled, None, Some(&summary));
-                }
-                // Stopped with the server: the next run carries on.
-            }
-            Err(_) if stopped == Some(JobStop::Cancelled) => {
-                finish(JobState::Cancelled, None, Some(&summary));
-            }
-            Err(_) if stopped == Some(JobStop::Shutdown) => {}
-            Ok(synced) => {
-                summary.source_total = synced.source_total;
-                let account = session.account;
-                let after = core.with_library(|_, library| {
-                    let matched = library.match_library_for_guarded(account, cancel.clone())?;
-                    Ok::<_, ritornel_engine::Error>((matched, library.imported_count(account)?))
+                    stores.server().finish_job(row, state, failure)
                 });
-                match after {
-                    Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-                        finish(JobState::Cancelled, None, Some(&summary));
-                    }
-                    Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => {}
-                    Some(Ok((matched, stored))) => {
-                        // What Last.fm has is known now: plays a restored
-                        // library had waiting that it took are not sent.
-                        let mut wake = false;
-                        match core.with_library(|_, library| {
-                            library.release_hold_guarded(account, cancel.clone())
-                        }) {
-                            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-                                return finish(JobState::Cancelled, None, Some(&summary));
-                            }
-                            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => {
-                                return;
-                            }
-                            Some(Ok(true)) => {
-                                info!("an import has run since the restore: scrobbling resumes");
-                                wake = true;
-                            }
-                            Some(Err(failed)) => {
-                                error!(error = %failed, "scrobbling could not be resumed after an import")
-                            }
-                            Some(Ok(false)) | None => {}
+                match finished {
+                    Some(Ok(job)) => {
+                        match &job.error {
+                            Some(failure) if job.state == JobState::Failed => warn!(
+                                job_id = %job_id,
+                                error = %failure,
+                                "a Last.fm sync failed: the next import tries again"
+                            ),
+                            _ => info!(
+                                job_id = %job_id,
+                                state = job.state.as_str(),
+                                "a job ended"
+                            ),
                         }
-                        let shown = shows(read, synced.as_counted, &summary);
-                        match recheck_unknown(core, account, shown, &cancel) {
-                            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-                                return finish(JobState::Cancelled, None, Some(&summary));
-                            }
-                            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => {
-                                return;
-                            }
-                            Some(Ok(again)) if again > 0 => {
-                                info!(
-                                    again,
-                                    "scrobbles never answered are not at Last.fm, and are sent again"
-                                );
-                                wake = true;
-                            }
-                            Some(Err(failed)) => {
-                                error!(
-                                    error = %failed,
-                                    "scrobbles never answered could not be checked after an import"
-                                )
-                            }
-                            Some(Ok(_)) | None => {}
-                        }
-                        // Once what is to be sent is settled, and not before.
-                        if wake {
-                            core.wake_scrobbler();
-                        }
-                        summary.matched_after = matched as u64;
-                        summary.stored = u64::try_from(stored).ok();
-                        info!(
-                            read = summary.read,
-                            new = summary.new,
-                            gone = summary.gone,
-                            stored = stored,
-                            lastfm_total = ?summary.source_total,
-                            "the Last.fm history is synced"
-                        );
-                        // A full sync asked for while this one ran: the job
-                        // reads the whole history again rather than end.
-                        let ended = core.with_stores(|stores| {
-                            stores.server().save_progress(row, summed(&summary))?;
-                            stores.server().finish_succeeded_job(row, &job.params_json)
-                        });
-                        match ended {
-                            Some(Ok(Ok(job))) => {
-                                info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
-                                core.publish_job(&job);
-                            }
-                            Some(Ok(Err(upgraded))) => {
-                                info!(
-                                    job_id = %job_id,
-                                    "a full sync was asked for while this one ran: it reads the \
-                                     whole history now"
-                                );
-                                sync_job(
-                                    core,
-                                    Job {
-                                        params_json: upgraded,
-                                        ..job
-                                    },
-                                    shutdown,
-                                );
-                            }
-                            Some(Err(failed)) => {
-                                error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
-                            }
-                            None => {}
-                        }
+                        core.publish_job(&job);
                     }
                     Some(Err(failed)) => {
-                        finish(JobState::Failed, Some(failed.to_string()), Some(&summary))
+                        error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
                     }
                     None => {}
                 }
+            };
+            let cancel = match crate::jobs::cancel_handle(core, row, shutdown) {
+                Some(Ok(cancel)) => cancel,
+                Some(Err(failed)) => {
+                    return finish(JobState::Failed, Some(failed.to_string()), None);
+                }
+                None => return,
+            };
+            match cancel.stopped() {
+                Some(JobStop::Cancelled) => return finish(JobState::Cancelled, None, None),
+                Some(JobStop::Shutdown) => return,
+                None => {}
             }
-            Err(failed) => finish(JobState::Failed, Some(failed.to_string()), Some(&summary)),
+            let Some(lastfm) = core.lastfm() else {
+                return finish(
+                    JobState::Failed,
+                    Some("Last.fm is not set up".to_owned()),
+                    None,
+                );
+            };
+            let client = match lastfm.client() {
+                Ok(client) => client,
+                Err(error) => return finish(JobState::Failed, Some(error.message), None),
+            };
+            let asked = serde_json::from_str::<SyncJobParams>(&job.params_json).ok();
+            let full = asked.is_some_and(|asked| asked.params.full);
+            let session = core.with_stores(|stores| stores.server().service_session(SERVICE));
+            let session = match session {
+                Some(Ok(Some(session))) => session,
+                Some(Ok(None)) => {
+                    return finish(
+                        JobState::Failed,
+                        Some("not signed in to Last.fm".to_owned()),
+                        None,
+                    );
+                }
+                Some(Err(failed)) => {
+                    return finish(JobState::Failed, Some(failed.to_string()), None);
+                }
+                None => return,
+            };
+            // Asked for one account, while another is signed in now: it would
+            // read the other's history and say it was this one's.
+            if job.target != Some(session.account) {
+                warn!(job_id = %job_id, "a Last.fm sync for an account no longer signed in is cancelled");
+                return finish(
+                    JobState::Cancelled,
+                    Some(format!(
+                        "another account, {}, was signed in after this import was asked for",
+                        session.account_name
+                    )),
+                    None,
+                );
+            }
+            let mut sink = JobSink {
+                core,
+                lastfm,
+                account: session.account,
+                job: &job,
+                full,
+                client: asked.and_then(|asked| asked.asked_by.client()),
+                cancel: cancel.clone(),
+                stopped: None,
+                batches: 0,
+                read: None,
+                summary: SyncSummary::default(),
+                saved: Instant::now(),
+            };
+            let synced = client
+                .source(&session.account_name)
+                .sync(&mut sink, full)
+                .await;
+            let stopped = sink.stopped;
+            let read = sink.read;
+            let mut summary = sink.summary;
+            match synced {
+                Ok(synced) if synced.stopped => {
+                    if cancel.stopped() == Some(JobStop::Cancelled) {
+                        finish(JobState::Cancelled, None, Some(&summary));
+                    }
+                    // Stopped with the server: the next run carries on.
+                    return;
+                }
+                Err(_) if stopped == Some(JobStop::Cancelled) => {
+                    return finish(JobState::Cancelled, None, Some(&summary));
+                }
+                Err(_) if stopped == Some(JobStop::Shutdown) => return,
+                Ok(synced) => {
+                    summary.source_total = synced.source_total;
+                    let account = session.account;
+                    let after = core.with_library(|_, library| {
+                        let matched = library.match_library_for_guarded(account, cancel.clone())?;
+                        Ok::<_, ritornel_engine::Error>((matched, library.imported_count(account)?))
+                    });
+                    match after {
+                        Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
+                            return finish(JobState::Cancelled, None, Some(&summary));
+                        }
+                        Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => return,
+                        Some(Ok((matched, stored))) => {
+                            // What Last.fm has is known now: plays a restored
+                            // library had waiting that it took are not sent.
+                            let mut wake = false;
+                            match core.with_library(|_, library| {
+                                library.release_hold_guarded(account, cancel.clone())
+                            }) {
+                                Some(Err(ritornel_engine::Error::JobStopped(
+                                    JobStop::Cancelled,
+                                ))) => {
+                                    return finish(JobState::Cancelled, None, Some(&summary));
+                                }
+                                Some(Err(ritornel_engine::Error::JobStopped(
+                                    JobStop::Shutdown,
+                                ))) => {
+                                    return;
+                                }
+                                Some(Ok(true)) => {
+                                    info!(
+                                        "an import has run since the restore: scrobbling resumes"
+                                    );
+                                    wake = true;
+                                }
+                                Some(Err(failed)) => {
+                                    error!(error = %failed, "scrobbling could not be resumed after an import")
+                                }
+                                Some(Ok(false)) | None => {}
+                            }
+                            let shown = shows(read, synced.as_counted, &summary);
+                            match recheck_unknown(core, account, shown, &cancel) {
+                                Some(Err(ritornel_engine::Error::JobStopped(
+                                    JobStop::Cancelled,
+                                ))) => {
+                                    return finish(JobState::Cancelled, None, Some(&summary));
+                                }
+                                Some(Err(ritornel_engine::Error::JobStopped(
+                                    JobStop::Shutdown,
+                                ))) => {
+                                    return;
+                                }
+                                Some(Ok(again)) if again > 0 => {
+                                    info!(
+                                        again,
+                                        "scrobbles never answered are not at Last.fm, and are sent again"
+                                    );
+                                    wake = true;
+                                }
+                                Some(Err(failed)) => {
+                                    error!(
+                                        error = %failed,
+                                        "scrobbles never answered could not be checked after an import"
+                                    )
+                                }
+                                Some(Ok(_)) | None => {}
+                            }
+                            // Once what is to be sent is settled, and not before.
+                            if wake {
+                                core.wake_scrobbler();
+                            }
+                            summary.matched_after = matched as u64;
+                            summary.stored = u64::try_from(stored).ok();
+                            info!(
+                                read = summary.read,
+                                new = summary.new,
+                                gone = summary.gone,
+                                stored = stored,
+                                lastfm_total = ?summary.source_total,
+                                "the Last.fm history is synced"
+                            );
+                            // A full sync asked for while this one ran: the job
+                            // reads the whole history again rather than end.
+                            let ended = core.with_stores(|stores| {
+                                stores.server().save_progress(row, summed(&summary))?;
+                                stores.server().finish_succeeded_job(row, &job.params_json)
+                            });
+                            match ended {
+                                Some(Ok(Ok(job))) => {
+                                    info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
+                                    core.publish_job(&job);
+                                    return;
+                                }
+                                Some(Ok(Err(upgraded))) => {
+                                    info!(
+                                        job_id = %job_id,
+                                        "a full sync was asked for while this one ran: it reads \
+                                         the whole history now"
+                                    );
+                                    job.params_json = upgraded;
+                                }
+                                Some(Err(failed)) => {
+                                    error!(job_id = %job_id, error = %failed, "a job's end could not be saved");
+                                    return;
+                                }
+                                None => return,
+                            }
+                        }
+                        Some(Err(failed)) => {
+                            return finish(
+                                JobState::Failed,
+                                Some(failed.to_string()),
+                                Some(&summary),
+                            );
+                        }
+                        None => return,
+                    }
+                }
+                Err(failed) => {
+                    return finish(JobState::Failed, Some(failed.to_string()), Some(&summary));
+                }
+            }
         }
     }
 
@@ -1143,125 +1392,56 @@ mod enabled {
     /// Records what is eligible to be scrobbled and sends what is due, in
     /// batches, until nothing is due. Each batch is marked as being sent
     /// before it leaves.
-    pub(crate) fn scrobble_once(core: &Core, lastfm: &Lastfm, stop: &AtomicBool) {
+    pub(crate) async fn scrobble_once(
+        lastfm: &Lastfm,
+        store: &impl ScrobbleStore,
+        stop: &AtomicBool,
+    ) {
         // What was sent is recorded first, whatever has become of the
         // session since: signed out, refused or with scrobbling off, the
         // answers it had are still the plays' own.
-        if !record_unsettled(&lastfm.unsettled, &|settled| settle(core, settled)) {
+        if !record_unsettled(&lastfm.state.unsettled, store).await {
             return;
         }
         let Ok(client) = lastfm.client() else {
             return;
         };
-        let session = core.with_stores(|stores| stores.server().service_session(SERVICE));
-        let Some(Ok(Some(session))) = session else {
+        let Some(session) = store.session().await else {
             return;
         };
         let Some(from) = session.scrobble_from_ms.filter(|_| !session.sign_in_again) else {
             return;
         };
-        let account = session.account;
-        match core.with_library(|_, library| library.plan_deliveries(account, from)) {
-            Some(Ok(0)) | None => {}
-            Some(Ok(planned)) => info!(planned, "plays to scrobble are recorded"),
-            Some(Err(failed)) => {
-                error!(error = %failed, "plays to scrobble could not be recorded");
-                return;
-            }
+        if !store.plan_deliveries(session.account, from).await {
+            return;
         }
-        send_due(&Sending {
-            turn: &lastfm.turn,
-            session: &|| match core.with_stores(|stores| stores.server().service_session(SERVICE)) {
-                Some(Ok(session)) => session,
-                _ => None,
-            },
-            stopping: &|| {
-                if stop.load(Ordering::SeqCst) {
-                    return true;
-                }
-                // Give starts that settled during a backlog the next turn between batches.
-                if !lastfm.turn.changing()
-                    && matches!(lastfm.playing.next(Instant::now()), Taken::Show(_))
-                {
-                    lastfm.wake();
-                    return true;
-                }
-                false
-            },
-            held: &|account| match core.with_library(|_, library| library.held_for_import(account))
+        send_due(&lastfm.state, store, client, || {
+            if stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            // Give starts that settled during a backlog the next turn between batches.
+            if !lastfm.state.turn.changing()
+                && matches!(lastfm.playing.next(Instant::now()), Taken::Show(_))
             {
-                Some(Ok(held)) => held.is_some(),
-                Some(Err(failed)) => {
-                    error!(error = %failed, "whether scrobbling waits for an import could not be read");
-                    true
-                }
-                None => true,
-            },
-            take: &|account, from| match core.with_library(|_, library| {
-                library.take_due_deliveries(account, from, ritornel_lastfm::MAX_BATCH)
-            }) {
-                Some(Ok(due)) => Some(due),
-                Some(Err(failed)) => {
-                    error!(error = %failed, "plays to scrobble could not be taken");
-                    None
-                }
-                None => None,
-            },
-            send: &|key, plays| client.scrobble(key, plays),
-            settle: &|settled| settle(core, settled),
-            refuse: &|key| {
-                if let Some(Err(failed)) = core.with_stores(|stores| {
-                    stores
-                        .server()
-                        .refuse_service_session(SERVICE, key.expose())
-                }) {
-                    error!(error = %failed, "a refused session could not be recorded");
-                }
-            },
-            now: &|| ritornel_engine::Clock::now_ms(&ritornel_engine::SystemClock),
-            paused: &|account| {
-                lastfm
-                    .paused
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some_and(|(paused, until)| {
-                        paused == account && std::time::Instant::now() < until
-                    })
-            },
-            pause: &|account, wait| {
-                *lastfm
-                    .paused
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((account, std::time::Instant::now() + wait));
-            },
-            unsettled: &lastfm.unsettled,
-        });
-    }
-
-    /// Records what became of scrobbles sent, in the library.
-    fn settle(core: &Core, settled: Vec<(i64, Settled)>) -> bool {
-        match core.with_library(|_, library| library.settle_deliveries(settled)) {
-            Some(Ok(())) => true,
-            Some(Err(failed)) => {
-                error!(error = %failed, "what became of scrobbles could not be recorded");
-                false
+                lastfm.wake();
+                return true;
             }
-            None => false,
-        }
+            false
+        })
+        .await;
     }
 
     /// Records the answers to a batch that could not be recorded when they
-    /// came. Whether nothing is left to record.
-    fn record_unsettled(
-        unsettled: &std::sync::Mutex<Vec<(i64, Settled)>>,
-        settle: &dyn Fn(Vec<(i64, Settled)>) -> bool,
+    /// came. Returns whether nothing is left to record.
+    async fn record_unsettled(
+        unsettled: &tokio::sync::Mutex<Vec<(i64, Settled)>>,
+        store: &impl ScrobbleStore,
     ) -> bool {
-        let mut unsettled = lock(unsettled);
+        let mut unsettled = unsettled.lock().await;
         if unsettled.is_empty() {
             return true;
         }
-        if !settle(unsettled.clone()) {
+        if !store.settle(unsettled.clone()).await {
             return false;
         }
         info!(
@@ -1272,85 +1452,55 @@ mod enabled {
         true
     }
 
-    /// Sends a batch of plays as a session, once.
-    pub(crate) type SendBatch<'a> = dyn Fn(&SessionKey, &[ToScrobble]) -> Result<Sent, Unsent> + 'a;
-
-    /// What sending scrobbles works through: the server's stores and
-    /// Last.fm in use, and fakes in a test.
-    pub(crate) struct Sending<'a> {
-        /// Taken from each read of the session until the batch sent as it
-        /// is recorded; see [`Turn`].
-        pub(crate) turn: &'a Turn,
-        /// This server's session at Last.fm, as it is now.
-        pub(crate) session: &'a dyn Fn() -> Option<ServiceSession>,
-        /// Whether the server is stopping.
-        pub(crate) stopping: &'a dyn Fn() -> bool,
-        /// Whether nothing is sent for this account until an import has run,
-        /// as in a library restored from a backup: Last.fm may already have
-        /// plays it holds waiting, and the import brings them back first.
-        pub(crate) held: &'a dyn Fn(Id) -> bool,
-        /// Takes the next batch for an account, checked against the time
-        /// scrobbling was turned on; `None` when it could not.
-        pub(crate) take: &'a dyn Fn(Id, i64) -> Option<Vec<Due>>,
-        /// Sends a batch, once.
-        pub(crate) send: &'a SendBatch<'a>,
-        /// Records what became of a batch; `false` when it could not.
-        pub(crate) settle: &'a dyn Fn(Vec<(i64, Settled)>) -> bool,
-        /// Records that Last.fm refused the session.
-        pub(crate) refuse: &'a dyn Fn(&SessionKey),
-        /// The time now.
-        pub(crate) now: &'a dyn Fn() -> i64,
-        /// Whether nothing is sent for this account for now, after its
-        /// daily limit was met, a request was refused or a batch went
-        /// unanswered.
-        pub(crate) paused: &'a dyn Fn(Id) -> bool,
-        /// Sends nothing for this account for this long.
-        pub(crate) pause: &'a dyn Fn(Id, std::time::Duration),
-        /// What became of a batch that could not be recorded: recorded
-        /// before anything more is sent. Its plays stay `sending` until it
-        /// is, and none is sent meanwhile.
-        pub(crate) unsettled: &'a std::sync::Mutex<Vec<(i64, Settled)>>,
-    }
-
     /// Sends what is due, a batch at a time, until nothing is due. Before
     /// each batch the session is read again: signed out, scrobbling turned
     /// off, the session refused or the server stopping, nothing more is
     /// sent, and a new sign-in's key is the one used. The session cannot
     /// change from that read until the batch is recorded, and a change
     /// waiting ends the sending: whoever made it wakes the scrobbler.
-    pub(crate) fn send_due(sending: &Sending<'_>) {
+    pub(crate) async fn send_due(
+        state: &ScrobbleState,
+        store: &impl ScrobbleStore,
+        client: &impl ScrobbleClient,
+        mut stopping: impl FnMut() -> bool,
+    ) {
         loop {
-            if (sending.stopping)() {
+            if stopping() {
                 return;
             }
-            let Some(_turn) = sending.turn.batch() else {
+            let Some(_turn) = state.turn.batch().await else {
                 return;
             };
-            if !record_unsettled(sending.unsettled, sending.settle) {
+            if !record_unsettled(&state.unsettled, store).await {
                 return;
             }
-            let Some(session) = (sending.session)() else {
+            let Some(session) = store.session().await else {
                 return;
             };
             let Some(from) = session.scrobble_from_ms.filter(|_| !session.sign_in_again) else {
                 return;
             };
             // This account met its daily limit, was refused or went
-            // unanswered: nothing goes
-            // until the wait is over, and then the plays held back go first,
-            // being the oldest due. Another account signed in since is not
-            // held back.
-            if (sending.paused)(session.account) || (sending.held)(session.account) {
+            // unanswered: nothing goes until the wait is over, and then the
+            // plays held back go first, being the oldest due. Another account
+            // signed in since is not held back.
+            if state.is_paused(session.account) || store.held_for_import(session.account).await {
                 return;
             }
             let key = SessionKey::new(session.key.expose());
-            let due = match (sending.take)(session.account, from) {
+            let due = match store
+                .take_due(session.account, from, ritornel_lastfm::MAX_BATCH)
+                .await
+            {
                 Some(due) if !due.is_empty() => due,
                 _ => return,
             };
             let plays: Vec<ToScrobble> = due.iter().map(to_send).collect();
-            let now = (sending.now)();
-            let (settled, stop): (Vec<(i64, Settled)>, bool) = match (sending.send)(&key, &plays) {
+            let now = store.now_ms();
+            let (settled, stop): (Vec<(i64, Settled)>, bool) = match client
+                .scrobble(&key, &plays)
+                .await
+            {
                 Ok(outcomes) => {
                     // A play over the daily limit is no answer about it: it
                     // is sent again later, and nothing more is sent now.
@@ -1385,38 +1535,33 @@ mod enabled {
                         .collect();
                     if limited {
                         warn!("Last.fm's daily limit is reached: nothing is scrobbled for an hour");
-                        (sending.pause)(session.account, DAILY_LIMIT_WAIT);
+                        state.pause(session.account, DAILY_LIMIT_WAIT);
                     }
                     (settled, limited)
                 }
                 Err(unsent) => {
-                    let (each, stop): (Box<dyn Fn() -> Settled>, bool) = match unsent {
-                        Unsent::Later(detail) => (
-                            Box::new(move || Settled::Later {
-                                detail: detail.clone(),
-                                at_ms: now + RETRY_MS,
-                            }),
-                            true,
-                        ),
+                    let outcome = match unsent {
+                        Unsent::Later(detail) => Settled::Later {
+                            detail,
+                            at_ms: now + RETRY_MS,
+                        },
                         Unsent::SignInAgain(detail) => {
                             warn!(
-                                "Last.fm refused the session: nothing is scrobbled until a new sign-in"
+                                "Last.fm refused the session: nothing is scrobbled until a \
+                                     new sign-in"
                             );
-                            (sending.refuse)(&key);
-                            (
-                                Box::new(move || Settled::Later {
-                                    detail: detail.clone(),
-                                    at_ms: now + RETRY_MS,
-                                }),
-                                true,
-                            )
+                            store.refuse_session(&key).await;
+                            Settled::Later {
+                                detail,
+                                at_ms: now + RETRY_MS,
+                            }
                         }
                         // Last.fm refuses the request itself: every batch
                         // would be, so nothing more goes for a while.
                         Unsent::Refused(detail) => {
                             warn!("Last.fm refused the request: nothing is scrobbled for a while");
-                            (sending.pause)(session.account, REFUSED_WAIT);
-                            (Box::new(move || Settled::Refused(detail.clone())), true)
+                            state.pause(session.account, REFUSED_WAIT);
+                            Settled::Refused(detail)
                         }
                         // No answer: these may have arrived, and wait for
                         // an import to say. The rest wait, so that an
@@ -1424,13 +1569,18 @@ mod enabled {
                         Unsent::Unknown(detail) => {
                             warn!(
                                 "Last.fm did not answer a batch of scrobbles: nothing more is \
-                                 scrobbled for a while"
+                                     scrobbled for a while"
                             );
-                            (sending.pause)(session.account, UNANSWERED_WAIT);
-                            (Box::new(move || Settled::Unknown(detail.clone())), true)
+                            state.pause(session.account, UNANSWERED_WAIT);
+                            Settled::Unknown(detail)
                         }
                     };
-                    (due.iter().map(|due| (due.delivery, each())).collect(), stop)
+                    (
+                        due.iter()
+                            .map(|due| (due.delivery, outcome.clone()))
+                            .collect(),
+                        true,
+                    )
                 }
             };
             let accepted = settled
@@ -1439,8 +1589,8 @@ mod enabled {
                 .count();
             // Kept to record again, rather than left `sending` until the
             // server starts again.
-            if !(sending.settle)(settled.clone()) {
-                *lock(sending.unsettled) = settled;
+            if !store.settle(settled.clone()).await {
+                *state.unsettled.lock().await = settled;
                 return;
             }
             info!(sent = plays.len(), accepted, "plays scrobbled to Last.fm");
@@ -1471,15 +1621,18 @@ mod enabled {
 
     #[cfg(test)]
     mod tests {
-        use std::cell::{Cell, RefCell};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
 
         use ritornel_contract::Id;
         use ritornel_engine::{Due, ServiceKey, ServiceSession, Settled};
-        use ritornel_lastfm::{Outcome, Sent, SessionKey, ToScrobble, Unsent};
+        use ritornel_lastfm::{NotShown, Outcome, Playing, Sent, SessionKey, ToScrobble, Unsent};
 
         use super::{
             Began, DAILY_LIMIT_RETRY_MS, DAILY_LIMIT_WAIT, Instant, JobSink, Lastfm, REFUSED_WAIT,
-            SETTLE, STALE, Sending, Sink, Slots, Taken, UNANSWERED_WAIT, send_due,
+            SETTLE, STALE, ScrobbleClient, ScrobbleState, ScrobbleStore, Sink, Slots, Taken,
+            UNANSWERED_WAIT, send_due,
         };
 
         #[test]
@@ -1562,8 +1715,8 @@ mod enabled {
             assert!(sink.stopping());
         }
 
-        #[test]
-        fn a_sync_asked_for_one_account_is_cancelled_when_another_is_signed_in() {
+        #[tokio::test]
+        async fn a_sync_asked_for_one_account_is_cancelled_when_another_is_signed_in() {
             use ritornel_engine::{Command, Fingerprint, JobState, NewJob, ServiceKey};
             use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
             let fake = FakeLastfm::start("another", Vec::new());
@@ -1615,7 +1768,8 @@ mod enabled {
                 &core,
                 job,
                 &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            );
+            )
+            .await;
             let ended = core
                 .with_stores(|stores| stores.server().job(public_id).unwrap().unwrap())
                 .unwrap();
@@ -1632,8 +1786,8 @@ mod enabled {
             assert!(fake.seen().is_empty(), "{:?}", fake.seen());
         }
 
-        #[test]
-        fn a_sync_cancelled_after_claim_ends_cancelled_without_reading_or_writing() {
+        #[tokio::test]
+        async fn a_sync_cancelled_after_claim_ends_cancelled_without_reading_or_writing() {
             use ritornel_engine::{Command, Fingerprint, JobState, NewJob, ServiceKey};
             use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm, FakeScrobble};
             let fake = FakeLastfm::start(
@@ -1705,7 +1859,8 @@ mod enabled {
                 &core,
                 job,
                 &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            );
+            )
+            .await;
             let ended = core
                 .with_stores(|stores| stores.server().job(public_id).unwrap().unwrap())
                 .unwrap();
@@ -1781,32 +1936,116 @@ mod enabled {
                 .collect()
         }
 
-        /// Sends three batches' worth of plays, with the session as
-        /// `sessions` says before each read of it, and the server stopping
-        /// once `stop_after` batches are sent. Returns the keys each batch
-        /// went out with.
-        fn run(
-            sessions: &dyn Fn(usize) -> Option<ServiceSession>,
-            stop_after: usize,
-        ) -> Vec<String> {
-            let reads = Cell::new(0);
-            let taken = Cell::new(0_i64);
-            let sent = RefCell::new(Vec::new());
-            let turn = super::Turn::default();
-            send_due(&Sending {
-                turn: &turn,
-                session: &|| {
-                    reads.set(reads.get() + 1);
-                    sessions(reads.get() - 1)
-                },
-                stopping: &|| sent.borrow().len() >= stop_after,
-                held: &|_| false,
-                take: &|_, _| {
-                    taken.set(taken.get() + 1);
-                    (taken.get() <= 3).then(|| batch(taken.get() * 100))
-                },
-                send: &|key: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.borrow_mut().push(key.expose().to_owned());
+        struct FakeStore {
+            sessions: Box<dyn Fn(usize) -> Option<ServiceSession> + Send + Sync>,
+            reads: AtomicUsize,
+            held: Mutex<HashSet<Id>>,
+            max_batches: i64,
+            taken: AtomicI64,
+            fail_settle: AtomicBool,
+            settled_batches: Mutex<Vec<Vec<(i64, Settled)>>>,
+            refused: Mutex<Vec<String>>,
+            now: i64,
+        }
+
+        impl FakeStore {
+            fn new(session: ServiceSession) -> Self {
+                Self::with_sessions(move |_| Some(session.clone()))
+            }
+
+            fn with_sessions(
+                sessions: impl Fn(usize) -> Option<ServiceSession> + Send + Sync + 'static,
+            ) -> Self {
+                Self {
+                    sessions: Box::new(sessions),
+                    reads: AtomicUsize::new(0),
+                    held: Mutex::default(),
+                    max_batches: i64::MAX,
+                    taken: AtomicI64::new(0),
+                    fail_settle: AtomicBool::new(false),
+                    settled_batches: Mutex::default(),
+                    refused: Mutex::default(),
+                    now: 1_000,
+                }
+            }
+
+            fn max_batches(mut self, max: i64) -> Self {
+                self.max_batches = max;
+                self
+            }
+
+            fn hold_account(&self, account: Id) {
+                self.held.lock().unwrap().insert(account);
+            }
+
+            fn release_account(&self, account: Id) {
+                self.held.lock().unwrap().remove(&account);
+            }
+        }
+
+        impl ScrobbleStore for FakeStore {
+            async fn session(&self) -> Option<ServiceSession> {
+                let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                (self.sessions)(read)
+            }
+
+            async fn held_for_import(&self, account: Id) -> bool {
+                self.held.lock().unwrap().contains(&account)
+            }
+
+            async fn plan_deliveries(&self, _: Id, _: i64) -> bool {
+                true
+            }
+
+            async fn take_due(&self, _: Id, _: i64, _: usize) -> Option<Vec<Due>> {
+                let n = self.taken.fetch_add(1, Ordering::SeqCst) + 1;
+                (n <= self.max_batches).then(|| batch(n * 100))
+            }
+
+            async fn settle(&self, settled: Vec<(i64, Settled)>) -> bool {
+                if self.fail_settle.load(Ordering::SeqCst) {
+                    return false;
+                }
+                self.settled_batches.lock().unwrap().push(settled);
+                true
+            }
+
+            async fn refuse_session(&self, key: &SessionKey) {
+                self.refused.lock().unwrap().push(key.expose().to_owned());
+            }
+
+            async fn playing(&self, _: Id) -> Option<(Id, Playing)> {
+                None
+            }
+
+            fn now_ms(&self) -> i64 {
+                self.now
+            }
+        }
+
+        type Respond =
+            Box<dyn Fn(&SessionKey, &[ToScrobble]) -> Result<Sent, Unsent> + Send + Sync>;
+
+        struct FakeClient {
+            sent_keys: Mutex<Vec<String>>,
+            respond: Respond,
+        }
+
+        impl FakeClient {
+            fn new(
+                respond: impl Fn(&SessionKey, &[ToScrobble]) -> Result<Sent, Unsent>
+                + Send
+                + Sync
+                + 'static,
+            ) -> Self {
+                Self {
+                    sent_keys: Mutex::default(),
+                    respond: Box::new(respond),
+                }
+            }
+
+            fn accept_all() -> Self {
+                Self::new(|_, plays| {
                     Ok(plays
                         .iter()
                         .map(|play| Outcome::Accepted {
@@ -1814,60 +2053,68 @@ mod enabled {
                             title: play.title.clone(),
                         })
                         .collect())
-                },
-                settle: &|_| true,
-                refuse: &|_| {},
-                now: &|| 0,
-                paused: &|_| false,
-                pause: &|_, _| {},
-                unsettled: &std::sync::Mutex::default(),
-            });
-            sent.into_inner()
+                })
+            }
+
+            fn sent_count(&self) -> usize {
+                self.sent_keys.lock().unwrap().len()
+            }
         }
 
-        #[test]
-        fn a_play_over_the_daily_limit_is_sent_again_later_and_one_too_old_is_not() {
-            let sent = Cell::new(0);
-            let settled = RefCell::new(Vec::new());
-            // Which account is paused, and whether its wait is over.
-            let paused = Cell::new(None);
-            let over = Cell::new(false);
-            let turn = super::Turn::default();
-            let sending = Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_A", true)),
-                stopping: &|| false,
-                held: &|_| false,
-                take: &|_, _| Some(batch(100)),
-                send: &|_: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
-                    Ok(plays
-                        .iter()
-                        .enumerate()
-                        .map(|(n, _)| Outcome::Ignored {
-                            code: if n == 0 { 3 } else { 5 },
-                            message: if n == 0 { "too old" } else { "daily limit" }.to_owned(),
-                        })
-                        .collect())
-                },
-                settle: &|batch| {
-                    settled.borrow_mut().extend(batch);
-                    true
-                },
-                refuse: &|_| {},
-                now: &|| 1_000,
-                paused: &|account| {
-                    paused.get().is_some_and(|(held, _)| held == account) && !over.get()
-                },
-                pause: &|account, wait| paused.set(Some((account, wait))),
-                unsettled: &std::sync::Mutex::default(),
-            };
-            send_due(&sending);
+        impl ScrobbleClient for FakeClient {
+            async fn scrobble(
+                &self,
+                key: &SessionKey,
+                plays: &[ToScrobble],
+            ) -> Result<Sent, Unsent> {
+                self.sent_keys.lock().unwrap().push(key.expose().to_owned());
+                (self.respond)(key, plays)
+            }
+
+            async fn now_playing(&self, _: &SessionKey, _: &Playing) -> Result<(), NotShown> {
+                Ok(())
+            }
+        }
+
+        /// Sends three batches' worth of plays, with the session as
+        /// `sessions` says before each read of it, and the server stopping
+        /// once `stop_after` batches are sent. Returns the keys each batch
+        /// went out with.
+        async fn run(
+            sessions: impl Fn(usize) -> Option<ServiceSession> + Send + Sync + 'static,
+            stop_after: usize,
+        ) -> Vec<String> {
+            let state = ScrobbleState::default();
+            let store = FakeStore::with_sessions(sessions).max_batches(3);
+            let client = FakeClient::accept_all();
+            send_due(&state, &store, &client, || {
+                client.sent_count() >= stop_after
+            })
+            .await;
+            client.sent_keys.into_inner().unwrap()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_play_over_the_daily_limit_is_sent_again_later_and_one_too_old_is_not() {
+            let state = ScrobbleState::default();
+            let account = session("KEY_A", true).account;
+            let store = FakeStore::new(session("KEY_A", true));
+            let client = FakeClient::new(|_, plays: &[ToScrobble]| {
+                Ok(plays
+                    .iter()
+                    .enumerate()
+                    .map(|(n, _)| Outcome::Ignored {
+                        code: if n == 0 { 3 } else { 5 },
+                        message: if n == 0 { "too old" } else { "daily limit" }.to_owned(),
+                    })
+                    .collect())
+            });
+            send_due(&state, &store, &client, || false).await;
             // The limit is reached: nothing more is sent, however often it
             // is woken, until the wait is over.
-            assert_eq!(sent.get(), 1);
-            assert!(matches!(paused.get(), Some((_, wait)) if wait == DAILY_LIMIT_WAIT));
-            let first = std::mem::take(&mut *settled.borrow_mut());
+            assert_eq!(client.sent_count(), 1);
+            assert_eq!(state.paused_remaining(account), Some(DAILY_LIMIT_WAIT));
+            let first = store.settled_batches.lock().unwrap().remove(0);
             assert_eq!(first.len(), 50);
             assert!(matches!(&first[0].1, Settled::Ignored { code: 3, .. }));
             for (_, later) in &first[1..] {
@@ -1876,228 +2123,150 @@ mod enabled {
                     "{later:?}"
                 );
             }
-            send_due(&sending);
-            assert_eq!(sent.get(), 1);
-            over.set(true);
-            send_due(&sending);
-            assert_eq!(sent.get(), 2);
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(client.sent_count(), 1);
+            tokio::time::advance(DAILY_LIMIT_WAIT).await;
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(client.sent_count(), 2);
         }
 
-        #[test]
-        fn one_accounts_pause_does_not_hold_back_another() {
-            let sent = Cell::new(0);
+        #[tokio::test(start_paused = true)]
+        async fn one_accounts_pause_does_not_hold_back_another() {
+            let state = ScrobbleState::default();
             let another = Id::from_bytes([8; 16]);
-            let turn = super::Turn::default();
-            send_due(&Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_B", true)),
-                stopping: &|| sent.get() >= 1,
-                held: &|_| false,
-                take: &|_, _| Some(batch(100)),
-                send: &|_: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
-                    Ok(plays
-                        .iter()
-                        .map(|play| Outcome::Accepted {
-                            artist: play.artist.clone(),
-                            title: play.title.clone(),
-                        })
-                        .collect())
-                },
-                settle: &|_| true,
-                refuse: &|_| {},
-                now: &|| 1_000,
-                paused: &|account| account == another,
-                pause: &|_, _| {},
-                unsettled: &std::sync::Mutex::default(),
-            });
-            assert_eq!(sent.get(), 1);
+            state.pause(another, DAILY_LIMIT_WAIT);
+            let store = FakeStore::new(session("KEY_B", true));
+            let client = FakeClient::accept_all();
+            send_due(&state, &store, &client, || client.sent_count() >= 1).await;
+            assert_eq!(client.sent_count(), 1);
         }
 
-        #[test]
-        fn a_request_refused_whole_stops_the_sending_and_pauses_it() {
-            let sent = Cell::new(0);
-            let paused = Cell::new(None);
-            let refused = RefCell::new(Vec::new());
-            let turn = super::Turn::default();
-            send_due(&Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_A", true)),
-                stopping: &|| false,
-                held: &|_| false,
-                take: &|_, _| Some(batch(100)),
-                send: &|_: &SessionKey, _: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
-                    Err(Unsent::Refused("Invalid API key".to_owned()))
-                },
-                settle: &|_| true,
-                refuse: &|key| refused.borrow_mut().push(key.expose().to_owned()),
-                now: &|| 1_000,
-                paused: &|_| paused.get().is_some(),
-                pause: &|_, wait| paused.set(Some(wait)),
-                unsettled: &std::sync::Mutex::default(),
-            });
-            assert_eq!(sent.get(), 1);
-            assert_eq!(paused.get(), Some(REFUSED_WAIT));
+        #[tokio::test(start_paused = true)]
+        async fn a_request_refused_whole_stops_the_sending_and_pauses_it() {
+            let state = ScrobbleState::default();
+            let account = session("KEY_A", true).account;
+            let store = FakeStore::new(session("KEY_A", true));
+            let client = FakeClient::new(|_, _| Err(Unsent::Refused("Invalid API key".to_owned())));
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(client.sent_count(), 1);
+            assert_eq!(state.paused_remaining(account), Some(REFUSED_WAIT));
             // A request refused is not the session refused.
-            assert!(refused.borrow().is_empty());
+            assert!(store.refused.lock().unwrap().is_empty());
         }
 
-        #[test]
-        fn what_could_not_be_recorded_is_recorded_before_anything_more_is_sent() {
-            let (sent, taken) = (Cell::new(0), Cell::new(0_i64));
-            let (recorded, failing) = (RefCell::new(Vec::new()), Cell::new(true));
-            let unsettled = std::sync::Mutex::default();
-            let turn = super::Turn::default();
-            let sending = Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_A", true)),
-                stopping: &|| false,
-                held: &|_| false,
-                take: &|_, _| {
-                    taken.set(taken.get() + 1);
-                    (taken.get() <= 2).then(|| batch(taken.get() * 100))
-                },
-                send: &|_: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
-                    Ok(plays
-                        .iter()
-                        .map(|play| Outcome::Accepted {
-                            artist: play.artist.clone(),
-                            title: play.title.clone(),
-                        })
-                        .collect())
-                },
-                settle: &|batch| {
-                    if failing.get() {
-                        return false;
-                    }
-                    recorded
-                        .borrow_mut()
-                        .push(batch.iter().map(|(row, _)| *row).collect::<Vec<_>>());
-                    true
-                },
-                refuse: &|_| {},
-                now: &|| 1_000,
-                paused: &|_| false,
-                pause: &|_, _| {},
-                unsettled: &unsettled,
-            };
+        #[tokio::test]
+        async fn what_could_not_be_recorded_is_recorded_before_anything_more_is_sent() {
+            let state = ScrobbleState::default();
+            let store = FakeStore::new(session("KEY_A", true)).max_batches(2);
+            store.fail_settle.store(true, Ordering::SeqCst);
+            let client = FakeClient::accept_all();
             // The first batch's answers cannot be recorded: nothing more
             // goes, and they are kept.
-            send_due(&sending);
-            assert_eq!((sent.get(), taken.get()), (1, 1));
-            assert_eq!(unsettled.lock().unwrap().len(), 50);
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(
+                (client.sent_count(), store.taken.load(Ordering::SeqCst)),
+                (1, 1)
+            );
+            assert_eq!(state.unsettled.lock().await.len(), 50);
             // Still failing, nothing is sent, nor taken.
-            send_due(&sending);
-            assert_eq!((sent.get(), taken.get()), (1, 1));
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(
+                (client.sent_count(), store.taken.load(Ordering::SeqCst)),
+                (1, 1)
+            );
             // Once they can be, they are recorded first, and only then is
             // the next batch sent: no play is sent twice.
-            failing.set(false);
-            send_due(&sending);
-            assert_eq!(sent.get(), 2);
-            let recorded = recorded.into_inner();
+            store.fail_settle.store(false, Ordering::SeqCst);
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(client.sent_count(), 2);
+            let recorded: Vec<Vec<i64>> = store
+                .settled_batches
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|batch| batch.iter().map(|(row, _)| *row).collect())
+                .collect();
             assert_eq!(recorded.len(), 2);
             assert_eq!(recorded[0], (100..150).collect::<Vec<_>>());
             assert_eq!(recorded[1], (200..250).collect::<Vec<_>>());
-            assert!(unsettled.lock().unwrap().is_empty());
+            assert!(state.unsettled.lock().await.is_empty());
         }
 
-        #[test]
-        fn a_batch_that_goes_unanswered_stops_the_sending_and_the_rest_wait() {
-            let (sent, taken) = (Cell::new(0), Cell::new(0_i64));
-            let settled = RefCell::new(Vec::new());
-            let paused = Cell::new(None);
-            let turn = super::Turn::default();
-            send_due(&Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_A", true)),
-                stopping: &|| false,
-                held: &|_| false,
-                take: &|_, _| {
-                    taken.set(taken.get() + 1);
-                    (taken.get() <= 3).then(|| batch(taken.get() * 100))
-                },
-                send: &|_: &SessionKey, _: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
-                    Err(Unsent::Unknown("502 Bad Gateway".to_owned()))
-                },
-                settle: &|batch| {
-                    settled.borrow_mut().extend(batch);
-                    true
-                },
-                refuse: &|_| {},
-                now: &|| 1_000,
-                paused: &|_| paused.get().is_some(),
-                pause: &|_, wait| paused.set(Some(wait)),
-                unsettled: &std::sync::Mutex::default(),
-            });
+        #[tokio::test(start_paused = true)]
+        async fn a_batch_that_goes_unanswered_stops_the_sending_and_the_rest_wait() {
+            let state = ScrobbleState::default();
+            let account = session("KEY_A", true).account;
+            let store = FakeStore::new(session("KEY_A", true)).max_batches(3);
+            let client = FakeClient::new(|_, _| Err(Unsent::Unknown("502 Bad Gateway".to_owned())));
+            send_due(&state, &store, &client, || false).await;
             // One batch may have arrived and is not sent again here; the
             // others were not taken, and wait.
-            assert_eq!((sent.get(), taken.get()), (1, 1));
-            assert_eq!(settled.borrow().len(), 50);
+            assert_eq!(
+                (client.sent_count(), store.taken.load(Ordering::SeqCst)),
+                (1, 1)
+            );
+            let settled = &store.settled_batches.lock().unwrap()[0];
+            assert_eq!(settled.len(), 50);
             assert!(
                 settled
-                    .borrow()
                     .iter()
                     .all(|(_, s)| matches!(s, Settled::Unknown(_)))
             );
-            assert_eq!(paused.get(), Some(UNANSWERED_WAIT));
+            assert_eq!(state.paused_remaining(account), Some(UNANSWERED_WAIT));
         }
 
-        #[test]
-        fn nothing_is_sent_from_a_restored_library_until_an_import_has_run() {
-            let (sent, taken) = (Cell::new(0), Cell::new(0));
-            let imported = Cell::new(false);
-            let turn = super::Turn::default();
-            let sending = Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_A", true)),
-                stopping: &|| false,
-                held: &|_| !imported.get(),
-                take: &|_, _| {
-                    taken.set(taken.get() + 1);
-                    (taken.get() == 1).then(|| batch(100))
-                },
-                send: &|_: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
-                    Ok(plays
-                        .iter()
-                        .map(|play| Outcome::Accepted {
-                            artist: play.artist.clone(),
-                            title: play.title.clone(),
-                        })
-                        .collect())
-                },
-                settle: &|_| true,
-                refuse: &|_| {},
-                now: &|| 1_000,
-                paused: &|_| false,
-                pause: &|_, _| {},
-                unsettled: &std::sync::Mutex::default(),
-            };
+        #[tokio::test]
+        async fn nothing_is_sent_from_a_restored_library_until_an_import_has_run() {
+            let state = ScrobbleState::default();
+            let account = session("KEY_A", true).account;
+            let store = FakeStore::new(session("KEY_A", true)).max_batches(1);
+            store.hold_account(account);
+            let client = FakeClient::accept_all();
             // Nothing is even taken, so nothing waiting is withdrawn or
             // marked as sending.
-            send_due(&sending);
-            assert_eq!((taken.get(), sent.get()), (0, 0));
-            imported.set(true);
-            send_due(&sending);
-            assert_eq!(sent.get(), 1);
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(
+                (store.taken.load(Ordering::SeqCst), client.sent_count()),
+                (0, 0)
+            );
+            store.release_account(account);
+            send_due(&state, &store, &client, || false).await;
+            assert_eq!(client.sent_count(), 1);
         }
 
-        #[test]
-        fn one_accounts_restore_hold_does_not_hold_back_another() {
-            let sent = Cell::new(0);
+        #[tokio::test]
+        async fn one_accounts_restore_hold_does_not_hold_back_another() {
+            let state = ScrobbleState::default();
             let held_account = Id::from_bytes([8; 16]);
-            let turn = super::Turn::default();
-            send_due(&Sending {
-                turn: &turn,
-                session: &|| Some(session("KEY_A", true)),
-                stopping: &|| sent.get() >= 1,
-                held: &|account| account == held_account,
-                take: &|_, _| Some(batch(100)),
-                send: &|_: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                    sent.set(sent.get() + 1);
+            let store = FakeStore::new(session("KEY_A", true));
+            store.hold_account(held_account);
+            let client = FakeClient::accept_all();
+            send_due(&state, &store, &client, || client.sent_count() >= 1).await;
+            assert_eq!(client.sent_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_sign_out_waits_for_the_batch_on_its_way_and_nothing_leaves_after_it() {
+            struct GatedClient {
+                state: Arc<ScrobbleState>,
+                sent: Arc<AtomicUsize>,
+                entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            }
+
+            impl ScrobbleClient for GatedClient {
+                async fn scrobble(
+                    &self,
+                    _: &SessionKey,
+                    plays: &[ToScrobble],
+                ) -> Result<Sent, Unsent> {
+                    if self.sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                        if let Some(entered) = self.entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        while !self.state.turn.changing() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
                     Ok(plays
                         .iter()
                         .map(|play| Outcome::Accepted {
@@ -2105,121 +2274,95 @@ mod enabled {
                             title: play.title.clone(),
                         })
                         .collect())
-                },
-                settle: &|_| true,
-                refuse: &|_| {},
-                now: &|| 1_000,
-                paused: &|_| false,
-                pause: &|_, _| {},
-                unsettled: &std::sync::Mutex::default(),
-            });
-            assert_eq!(sent.get(), 1);
-        }
+                }
 
-        #[test]
-        fn a_sign_out_waits_for_the_batch_on_its_way_and_nothing_leaves_after_it() {
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-            use std::sync::{Arc, Barrier};
-            let turn = Arc::new(super::Turn::default());
+                async fn now_playing(&self, _: &SessionKey, _: &Playing) -> Result<(), NotShown> {
+                    Ok(())
+                }
+            }
+
+            let state = Arc::new(ScrobbleState::default());
             let signed_in = Arc::new(AtomicBool::new(true));
             let sent = Arc::new(AtomicUsize::new(0));
-            let settled = Arc::new(AtomicUsize::new(0));
-            // The first batch is held at the moment it would leave until
-            // the sign-out is waiting for it.
-            let sending = Arc::new(Barrier::new(2));
-            let scrobbler = {
-                let (turn, signed_in, sent) = (turn.clone(), signed_in.clone(), sent.clone());
-                let (sending, settled) = (sending.clone(), settled.clone());
-                std::thread::spawn(move || {
-                    let taken = Cell::new(0_i64);
-                    send_due(&Sending {
-                        turn: &turn,
-                        session: &|| {
-                            signed_in
-                                .load(Ordering::SeqCst)
-                                .then(|| session("KEY_A", true))
-                        },
-                        stopping: &|| false,
-                        held: &|_| false,
-                        take: &|_, _| {
-                            taken.set(taken.get() + 1);
-                            (taken.get() <= 3).then(|| batch(taken.get() * 100))
-                        },
-                        send: &|_: &SessionKey, plays: &[ToScrobble]| -> Result<Sent, Unsent> {
-                            if sent.fetch_add(1, Ordering::SeqCst) == 0 {
-                                sending.wait();
-                                while !turn.changing() {
-                                    std::thread::yield_now();
-                                }
-                            }
-                            Ok(plays
-                                .iter()
-                                .map(|play| Outcome::Accepted {
-                                    artist: play.artist.clone(),
-                                    title: play.title.clone(),
-                                })
-                                .collect())
-                        },
-                        settle: &|_| {
-                            settled.fetch_add(1, Ordering::SeqCst);
-                            true
-                        },
-                        refuse: &|_| {},
-                        now: &|| 0,
-                        paused: &|_| false,
-                        pause: &|_, _| {},
-                        unsettled: &std::sync::Mutex::default(),
-                    });
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let store = Arc::new(
+                FakeStore::with_sessions({
+                    let signed_in = Arc::clone(&signed_in);
+                    move |_| {
+                        signed_in
+                            .load(Ordering::SeqCst)
+                            .then(|| session("KEY_A", true))
+                    }
                 })
-            };
-            sending.wait();
+                .max_batches(3),
+            );
+            let scrobbler = tokio::spawn({
+                let (state, store, sent) =
+                    (Arc::clone(&state), Arc::clone(&store), Arc::clone(&sent));
+                async move {
+                    let client = GatedClient {
+                        state: Arc::clone(&state),
+                        sent,
+                        entered: Mutex::new(Some(entered_tx)),
+                    };
+                    send_due(&state, &*store, &client, || false).await;
+                }
+            });
+            entered_rx.await.unwrap();
             // The sign-out, as the call makes it: it waits for the batch on
             // its way, and once it is done nothing more leaves.
             {
-                let _held = turn.change();
+                let _held = state.turn.change_async().await;
                 // The batch on its way was sent and recorded before the
                 // change went ahead.
                 assert_eq!(sent.load(Ordering::SeqCst), 1);
-                assert_eq!(settled.load(Ordering::SeqCst), 1);
+                assert_eq!(store.settled_batches.lock().unwrap().len(), 1);
                 signed_in.store(false, Ordering::SeqCst);
             }
-            scrobbler.join().unwrap();
+            scrobbler.await.unwrap();
             assert_eq!(sent.load(Ordering::SeqCst), 1);
         }
 
-        #[test]
-        fn every_batch_goes_out_with_the_session_as_it_is_then() {
+        #[tokio::test]
+        async fn every_batch_goes_out_with_the_session_as_it_is_then() {
             // Untouched, all three go out.
-            assert_eq!(run(&|_| Some(session("KEY_A", true)), usize::MAX).len(), 3);
+            assert_eq!(
+                run(|_| Some(session("KEY_A", true)), usize::MAX)
+                    .await
+                    .len(),
+                3
+            );
             // Turned off after the first batch: nothing more is sent.
             assert_eq!(
-                run(&|read| Some(session("KEY_A", read == 0)), usize::MAX),
+                run(|read| Some(session("KEY_A", read == 0)), usize::MAX).await,
                 ["KEY_A"]
             );
             // Signed out after the first batch: nothing more is sent.
             assert_eq!(
                 run(
-                    &|read| (read == 0).then(|| session("KEY_A", true)),
+                    |read| (read == 0).then(|| session("KEY_A", true)),
                     usize::MAX
-                ),
+                )
+                .await,
                 ["KEY_A"]
             );
             // Signed in again as a new session: the next batch goes out
             // with the new key.
             assert_eq!(
                 run(
-                    &|read| Some(session(if read == 0 { "KEY_A" } else { "KEY_B" }, true)),
+                    |read| Some(session(if read == 0 { "KEY_A" } else { "KEY_B" }, true)),
                     usize::MAX
-                ),
+                )
+                .await,
                 ["KEY_A", "KEY_B", "KEY_B"]
             );
             // The server stopping after the first batch: nothing more.
-            assert_eq!(run(&|_| Some(session("KEY_A", true)), 1), ["KEY_A"]);
+            assert_eq!(run(|_| Some(session("KEY_A", true)), 1).await, ["KEY_A"]);
         }
     }
 }
 
-/// The thread that scrobbles: it wakes when a listen has been delivered,
+/// The task that scrobbles: it wakes when a listen has been delivered,
 /// when a track begins to play, when a client opens, or every minute; tells
 /// Last.fm what is playing, starts an import if one is due, and sends what
 /// is due.
@@ -2227,33 +2370,30 @@ mod enabled {
 pub(crate) struct Scrobbler {
     core: Arc<Core>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl Scrobbler {
-    /// Starts the thread, on a server built with Last.fm that holds a
-    /// library.
-    pub(crate) fn start(core: Arc<Core>) -> std::io::Result<Self> {
+    /// Starts the task on the current Tokio runtime, on a server built with
+    /// Last.fm.
+    pub(crate) fn start(core: Arc<Core>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = if cfg!(feature = "lastfm") && core.lastfm().is_some() {
+        #[cfg(feature = "lastfm")]
+        let task = core.lastfm().is_some().then(|| {
             let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
-            Some(
-                std::thread::Builder::new()
-                    .name("ritornel-scrobbler".to_owned())
-                    .spawn(move || scrobble(&core, &stop))?,
-            )
-        } else {
-            None
-        };
-        Ok(Self { core, stop, thread })
+            tokio::spawn(async move { scrobble(core, stop).await })
+        });
+        #[cfg(not(feature = "lastfm"))]
+        let task = None;
+        Self { core, stop, task }
     }
 
-    /// Stops the thread and waits for it: it ends after the batch it is
+    /// Stops the task and waits for it: it ends after the batch it is
     /// sending.
-    pub(crate) fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         self.signal();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
         }
     }
 
@@ -2269,27 +2409,45 @@ impl Drop for Scrobbler {
     }
 }
 
-#[cfg_attr(
-    not(feature = "lastfm"),
-    allow(unused_variables, unused_assignments, unused_mut)
-)]
-fn scrobble(core: &Core, stop: &AtomicBool) {
+#[cfg(feature = "lastfm")]
+async fn scrobble(core: Arc<Core>, stop: Arc<AtomicBool>) {
     let mut first = true;
     while !stop.load(Ordering::SeqCst) {
-        let mut wait = IDLE;
-        #[cfg(feature = "lastfm")]
-        if let Some(lastfm) = core.lastfm() {
-            // First, as it is about now and the rest can wait.
-            if let Some(settling) = show_settled(core, lastfm, std::time::Instant::now, stop) {
-                wait = settling;
+        let Some(lastfm) = core.lastfm() else {
+            return;
+        };
+        let store = CoreScrobbleStore(Arc::clone(&core));
+        // First, as it is about now and the rest can wait.
+        let wait = show_settled(
+            lastfm,
+            &store,
+            lastfm.client().ok(),
+            std::time::Instant::now,
+            &stop,
+        )
+        .await
+        .unwrap_or(IDLE);
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let core_for_import = Arc::clone(&core);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(lastfm) = core_for_import.lastfm() {
+                import_tick(&core_for_import, lastfm, first);
             }
-            import_tick(core, lastfm, first);
-            scrobble_once(core, lastfm, stop);
+        })
+        .await;
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
+        scrobble_once(lastfm, &store, &stop).await;
         first = false;
-        match core.lastfm() {
-            Some(lastfm) => lastfm.wake.wait(wait),
-            None => return,
+        let notified = lastfm.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
+        let _ = tokio::time::timeout(wait, notified).await;
     }
 }
