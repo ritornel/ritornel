@@ -1,0 +1,124 @@
+name: Retry runner wait
+
+# Automatically reruns failed jobs of a completed CI run when every failed or
+# cancelled non-gate job was cancelled before executing any step due to a
+# GitHub hosted-runner acquisition timeout. Real build/test failures and user
+# cancellations are never retried, and retries are capped at run_attempt 3
+# (GITHUB_TOKEN-initiated reruns may suppress chained workflow_run events,
+# yielding one automatic retry in practice).
+#
+# Note: GitHub Actions triggers `workflow_run` workflows only from the
+# repository's default branch. While `v0.2` is not the default branch, this
+# workflow stays dormant until cutover unless the same file also lands on
+# `main`.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry-runner-wait:
+    name: Retry runner-wait cancellation
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      actions: write
+      checks: read
+    concurrency:
+      group: retry-runner-wait-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          # Confirm this attempt is still the latest completed attempt so we
+          # do not race a manual rerun that has already started attempt N+1.
+          state=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" \
+            --jq '"\(.status) \(.conclusion) \(.run_attempt)"')
+          if [[ "$state" != "completed failure $RUN_ATTEMPT" ]]; then
+            echo "skip: run $RUN_ID is now '$state' (expected 'completed failure $RUN_ATTEMPT')"
+            exit 0
+          fi
+
+          # For pull_request runs, ci.yml uses cancel-in-progress per PR. Skip
+          # if a newer CI run already exists for this branch so retrying an
+          # older attempt never cancels the newer head's run.
+          if [[ "$EVENT" == "pull_request" ]]; then
+            latest_id=$(gh api -X GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+              -f branch="$HEAD_BRANCH" \
+              -f event=pull_request \
+              -f per_page=1 \
+              --jq '.workflow_runs[0].id // ""')
+            if [[ "$latest_id" != "$RUN_ID" ]]; then
+              echo "skip: pull_request run $RUN_ID superseded by $latest_id on branch '$HEAD_BRANCH'"
+              exit 0
+            fi
+          fi
+
+          # Inspect every job in this attempt. Retry only when:
+          # - at least one non-gate job was cancelled with 0 steps executed,
+          # - no other non-gate job had a real failure or non-zero-step cancel, and
+          # - every cancelled 0-step job carries GitHub's hosted-runner acquisition
+          #   timeout annotation.
+          jobs_tsv=$(
+            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | [.id, .status, (.conclusion // "-"), ((.steps // []) | length), .name] | @tsv'
+          )
+          retry_ids=()
+          while IFS=$'\t' read -r id status conclusion steps name; do
+            [[ -z "$id" ]] && continue
+            if [[ "$name" == "CI passed" ]]; then
+              continue
+            fi
+            if [[ "$status" != "completed" ]]; then
+              echo "skip: job '$name' ($id) has status '$status'"
+              exit 0
+            fi
+            case "$conclusion" in
+              success|skipped)
+                ;;
+              cancelled)
+                if [[ "$steps" != "0" ]]; then
+                  echo "skip: job '$name' ($id) was cancelled after $steps step(s)"
+                  exit 0
+                fi
+                retry_ids+=("$id")
+                ;;
+              *)
+                echo "skip: job '$name' ($id) ended with conclusion '$conclusion'"
+                exit 0
+                ;;
+            esac
+          done <<< "$jobs_tsv"
+
+          if (( ${#retry_ids[@]} == 0 )); then
+            echo "skip: no zero-step cancelled jobs found in run $RUN_ID attempt $RUN_ATTEMPT"
+            exit 0
+          fi
+
+          for id in "${retry_ids[@]}"; do
+            matched=$(
+              gh api --paginate "repos/$GH_REPO/check-runs/$id/annotations?per_page=100" \
+                --jq '.[] | select(.annotation_level == "failure" and (.message | contains("not acquired by Runner of type hosted"))) | .message'
+            )
+            if [[ -z "$matched" ]]; then
+              echo "skip: job $id lacks hosted-runner acquisition failure annotation"
+              exit 0
+            fi
+          done
+
+          echo "retrying run $RUN_ID attempt $RUN_ATTEMPT (zero-step runner-wait jobs: ${retry_ids[*]})"
+          gh api --method POST "repos/$GH_REPO/actions/runs/$RUN_ID/rerun-failed-jobs" > /dev/null

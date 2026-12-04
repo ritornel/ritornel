@@ -570,7 +570,7 @@ jobs:
     # The single check for branch protection to require. Fails closed on any
     # missing/unknown tier, disallowed tier for the event, failure, cancel, or
     # unrun required job. Skipped on cancelled runs so a superseded push does
-    # not mark a commit failed.
+    # not mark a commit failed. Matched by display name in retry-runner-wait.yml.
     name: CI passed
     if: ${{ !cancelled() }}
     needs: [plan, checks, linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, macos-desktop, windows, windows-desktop]
