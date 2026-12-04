@@ -126,6 +126,7 @@ pub(crate) async fn pump(core: &Arc<Core>, session: &Arc<Session>, wire: &mut im
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn pump_with<W, F>(
     core: &Arc<Core>,
     session: &Arc<Session>,
@@ -155,6 +156,7 @@ async fn finish_serial(serial: &mut Option<JoinHandle<()>>) -> Result<(), tokio:
     }
 }
 
+#[cfg(test)]
 async fn exchange_with<W, F>(
     core: &Arc<Core>,
     session: &Arc<Session>,
