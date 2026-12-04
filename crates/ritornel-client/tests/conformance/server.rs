@@ -59,7 +59,7 @@ pub(crate) async fn within<T>(what: &str, future: impl Future<Output = T>) -> T 
 /// A call the server has read and not answered.
 #[derive(Debug)]
 pub(crate) struct Asked {
-    id: RequestId,
+    pub(crate) id: RequestId,
     pub(crate) params: Value,
 }
 

@@ -1,0 +1,406 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": 14,
+  "name": "held_and_lost_connection",
+  "description": "Real ritornel-server targeted player subscriptions, mid-flight held calls lost on abrupt disconnect, and idempotent retry on reconnect.",
+  "sessions": [
+    {
+      "steps": [
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "server.hello",
+            "params": {
+              "contractVersion": 14,
+              "kind": "cli",
+              "minContractVersion": 14,
+              "name": "conformance-client",
+              "version": "0.1.0"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "artSizes": [
+                64,
+                96,
+                128,
+                192,
+                256,
+                384,
+                512,
+                768,
+                1024
+              ],
+              "capabilities": [
+                "events.servers",
+                "events.library",
+                "lists",
+                "media.art",
+                "link",
+                "playback",
+                "corrections.lookup"
+              ],
+              "contractVersion": 14,
+              "limits": {
+                "maxMessageBytes": 1048576,
+                "maxViews": 16,
+                "maxWindowRows": 500,
+                "viewIdleMs": 600000
+              },
+              "lists": [
+                {
+                  "kind": "artists",
+                  "predicates": [],
+                  "sorts": [
+                    "name"
+                  ]
+                },
+                {
+                  "kind": "albums",
+                  "predicates": [
+                    "by_artist",
+                    "with_artist",
+                    "rated_at_least",
+                    "added_within",
+                    "played_within",
+                    "of_kind",
+                    "artists",
+                    "albums",
+                    "all"
+                  ],
+                  "sorts": [
+                    "artist",
+                    "title",
+                    "year",
+                    "added",
+                    "discography",
+                    "plays"
+                  ]
+                },
+                {
+                  "kind": "songs",
+                  "predicates": [
+                    "by_artist",
+                    "no_record",
+                    "rated_at_least",
+                    "added_within",
+                    "played_within",
+                    "of_kind",
+                    "artists",
+                    "albums",
+                    "tracks",
+                    "all"
+                  ],
+                  "sorts": [
+                    "title",
+                    "album",
+                    "plays"
+                  ]
+                }
+              ],
+              "minContractVersion": 14,
+              "name": "Conformance Hub",
+              "permissions": [
+                "library:read",
+                "library:write",
+                "playback:control",
+                "status:read",
+                "folders:manage",
+                "server:manage",
+                "services:connect",
+                "access:manage"
+              ],
+              "publicKey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "revision": 1,
+              "role": "unassigned",
+              "serverId": "00000000-0000-7000-8000-000000000001",
+              "tokenRole": "owner"
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 2,
+            "jsonrpc": "2.0",
+            "method": "events.subscribe",
+            "params": {
+              "player": "00000000-0000-7000-8000-000000000001",
+              "topics": [
+                "playback",
+                "queue"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 2,
+            "jsonrpc": "2.0",
+            "result": {
+              "player": "00000000-0000-7000-8000-000000000001",
+              "topics": [
+                "playback",
+                "queue"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 3,
+            "jsonrpc": "2.0",
+            "method": "events.unsubscribe",
+            "params": {
+              "player": "00000000-0000-7000-8000-000000000001",
+              "topics": [
+                "queue"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 3,
+            "jsonrpc": "2.0",
+            "result": {
+              "player": "00000000-0000-7000-8000-000000000001",
+              "topics": [
+                "playback"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 4,
+            "jsonrpc": "2.0",
+            "method": "events.subscribe",
+            "params": {
+              "player": "00000000-0000-7000-8000-000000000001",
+              "topics": [
+                "servers"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "error": {
+              "code": -32602,
+              "data": {
+                "code": "invalid",
+                "details": {},
+                "retryable": false
+              },
+              "message": "a player can be named only for playback, progress and queue topics"
+            },
+            "id": 4,
+            "jsonrpc": "2.0"
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 5,
+            "jsonrpc": "2.0",
+            "method": "jobs.list",
+            "params": {}
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 6,
+            "jsonrpc": "2.0",
+            "method": "players.list",
+            "params": {}
+          }
+        }
+      ],
+      "close": "drop"
+    },
+    {
+      "steps": [
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "server.hello",
+            "params": {
+              "contractVersion": 14,
+              "kind": "cli",
+              "minContractVersion": 14,
+              "name": "conformance-client",
+              "version": "0.1.0"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "artSizes": [
+                64,
+                96,
+                128,
+                192,
+                256,
+                384,
+                512,
+                768,
+                1024
+              ],
+              "capabilities": [
+                "events.servers",
+                "events.library",
+                "lists",
+                "media.art",
+                "link",
+                "playback",
+                "corrections.lookup"
+              ],
+              "contractVersion": 14,
+              "limits": {
+                "maxMessageBytes": 1048576,
+                "maxViews": 16,
+                "maxWindowRows": 500,
+                "viewIdleMs": 600000
+              },
+              "lists": [
+                {
+                  "kind": "artists",
+                  "predicates": [],
+                  "sorts": [
+                    "name"
+                  ]
+                },
+                {
+                  "kind": "albums",
+                  "predicates": [
+                    "by_artist",
+                    "with_artist",
+                    "rated_at_least",
+                    "added_within",
+                    "played_within",
+                    "of_kind",
+                    "artists",
+                    "albums",
+                    "all"
+                  ],
+                  "sorts": [
+                    "artist",
+                    "title",
+                    "year",
+                    "added",
+                    "discography",
+                    "plays"
+                  ]
+                },
+                {
+                  "kind": "songs",
+                  "predicates": [
+                    "by_artist",
+                    "no_record",
+                    "rated_at_least",
+                    "added_within",
+                    "played_within",
+                    "of_kind",
+                    "artists",
+                    "albums",
+                    "tracks",
+                    "all"
+                  ],
+                  "sorts": [
+                    "title",
+                    "album",
+                    "plays"
+                  ]
+                }
+              ],
+              "minContractVersion": 14,
+              "name": "Conformance Hub",
+              "permissions": [
+                "library:read",
+                "library:write",
+                "playback:control",
+                "status:read",
+                "folders:manage",
+                "server:manage",
+                "services:connect",
+                "access:manage"
+              ],
+              "publicKey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "revision": 1,
+              "role": "unassigned",
+              "serverId": "00000000-0000-7000-8000-000000000001",
+              "tokenRole": "owner"
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 2,
+            "jsonrpc": "2.0",
+            "method": "playback.pause",
+            "params": {
+              "idempotencyKey": "00000000-0000-7000-8000-000000000002"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 2,
+            "jsonrpc": "2.0",
+            "result": {
+              "commandId": "00000000-0000-7000-8000-000000000002",
+              "queueRevision": 0,
+              "status": "done"
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 3,
+            "jsonrpc": "2.0",
+            "method": "playback.pause",
+            "params": {
+              "idempotencyKey": "00000000-0000-7000-8000-000000000002"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 3,
+            "jsonrpc": "2.0",
+            "result": {
+              "commandId": "00000000-0000-7000-8000-000000000002",
+              "queueRevision": 0,
+              "status": "done"
+            }
+          }
+        }
+      ],
+      "close": "clean"
+    }
+  ]
+}

@@ -16,6 +16,8 @@ mod controls;
 mod lastfm;
 mod library;
 mod model;
+#[cfg(test)]
+pub(crate) use model::{Busy, Zones, new as new_model};
 pub(crate) mod words;
 
 use std::cell::Cell;

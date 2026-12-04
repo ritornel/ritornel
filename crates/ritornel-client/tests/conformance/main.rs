@@ -18,5 +18,6 @@ mod server;
 mod frames;
 mod lost;
 mod reconnected;
+mod recorded;
 mod replies;
 mod waits;

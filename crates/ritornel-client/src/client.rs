@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::Stream;
 use ritornel_contract::methods::{EventsSubscribe, EventsUnsubscribe, Method, ServerHello};
 use ritornel_contract::{
-    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Request,
+    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Id, Request,
     RequestId, Response, Subscriptions, Topic, TopicsParams,
 };
 use serde_json::Value;
@@ -517,10 +517,24 @@ impl Client {
     /// `events.subscribe`: asks to be sent events on these topics, and
     /// returns every topic the session then has.
     pub async fn subscribe(&self, topics: &[Topic]) -> Result<Subscriptions, Error> {
-        let topics = topics.to_vec();
         self.call::<EventsSubscribe>(&TopicsParams {
             player: None,
-            topics,
+            topics: topics.to_vec(),
+        })
+        .await
+    }
+
+    /// `events.subscribe` for a specific player's per-player topics
+    /// (`Playback`, `Progress`, `Queue`), returning every topic then active for
+    /// that player.
+    pub async fn subscribe_player(
+        &self,
+        player: Id,
+        topics: &[Topic],
+    ) -> Result<Subscriptions, Error> {
+        self.call::<EventsSubscribe>(&TopicsParams {
+            player: Some(player),
+            topics: topics.to_vec(),
         })
         .await
     }
@@ -529,10 +543,23 @@ impl Client {
     /// returns every topic the session then has. No event on them follows
     /// the response.
     pub async fn unsubscribe(&self, topics: &[Topic]) -> Result<Subscriptions, Error> {
-        let topics = topics.to_vec();
         self.call::<EventsUnsubscribe>(&TopicsParams {
             player: None,
-            topics,
+            topics: topics.to_vec(),
+        })
+        .await
+    }
+
+    /// `events.unsubscribe` for a specific player, returning the topics still
+    /// active for that player. No event for them follows the response.
+    pub async fn unsubscribe_player(
+        &self,
+        player: Id,
+        topics: &[Topic],
+    ) -> Result<Subscriptions, Error> {
+        self.call::<EventsUnsubscribe>(&TopicsParams {
+            player: Some(player),
+            topics: topics.to_vec(),
         })
         .await
     }
@@ -2119,6 +2146,82 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(pong, Message::Pong(b"hi".as_slice().into()));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn subscribe_player_and_unsubscribe_player_target_wire_player_id() {
+            let (to_server, mut from_client) = mpsc::channel::<String>(8);
+            let (to_client, from_server) = mpsc::channel::<String>(8);
+            let client = Client::over_memory(to_server, from_server);
+            let player = Id::from_bytes([0x42; 16]);
+
+            let server = tokio::spawn(async move {
+                let sub_frame = Frame::decode(&from_client.recv().await.unwrap()).unwrap();
+                let Frame::Request(sub_req) = sub_frame else {
+                    panic!("expected subscribe request");
+                };
+                assert_eq!(sub_req.method, EventsSubscribe::NAME);
+                let sub_params: TopicsParams =
+                    serde_json::from_value(sub_req.params.unwrap()).unwrap();
+                assert_eq!(sub_params.player, Some(player));
+                assert_eq!(sub_params.topics, vec![Topic::Playback, Topic::Queue]);
+                to_client
+                    .send(
+                        Frame::Response(Response {
+                            id: Some(sub_req.id),
+                            outcome: Ok(serde_json::to_value(Subscriptions {
+                                player: Some(player),
+                                topics: vec![Topic::Playback, Topic::Queue],
+                                server: None,
+                            })
+                            .unwrap()),
+                        })
+                        .encode(),
+                    )
+                    .await
+                    .unwrap();
+
+                let unsub_frame = Frame::decode(&from_client.recv().await.unwrap()).unwrap();
+                let Frame::Request(unsub_req) = unsub_frame else {
+                    panic!("expected unsubscribe request");
+                };
+                assert_eq!(unsub_req.method, EventsUnsubscribe::NAME);
+                let unsub_params: TopicsParams =
+                    serde_json::from_value(unsub_req.params.unwrap()).unwrap();
+                assert_eq!(unsub_params.player, Some(player));
+                assert_eq!(unsub_params.topics, vec![Topic::Queue]);
+                to_client
+                    .send(
+                        Frame::Response(Response {
+                            id: Some(unsub_req.id),
+                            outcome: Ok(serde_json::to_value(Subscriptions {
+                                player: Some(player),
+                                topics: vec![Topic::Playback],
+                                server: None,
+                            })
+                            .unwrap()),
+                        })
+                        .encode(),
+                    )
+                    .await
+                    .unwrap();
+            });
+
+            let subscribed = client
+                .subscribe_player(player, &[Topic::Playback, Topic::Queue])
+                .await
+                .unwrap();
+            assert_eq!(subscribed.player, Some(player));
+            assert_eq!(subscribed.topics, vec![Topic::Playback, Topic::Queue]);
+
+            let remaining = client
+                .unsubscribe_player(player, &[Topic::Queue])
+                .await
+                .unwrap();
+            assert_eq!(remaining.player, Some(player));
+            assert_eq!(remaining.topics, vec![Topic::Playback]);
+
+            server.await.unwrap();
         }
     }
 }

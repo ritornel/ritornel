@@ -3027,6 +3027,27 @@ fn empty_words(songs: Option<u64>) -> (&'static str, &'static str) {
 }
 
 #[cfg(test)]
+impl Wall {
+    pub(crate) fn has_open_view(&self) -> bool {
+        self.view.is_some()
+    }
+
+    pub(crate) fn row_total(&self) -> usize {
+        self.total
+    }
+
+    pub(crate) fn loaded_rows(&self) -> usize {
+        self.pages
+            .values()
+            .map(|page| match page {
+                Page::Ready { rows, .. } => rows.iter().filter(|row| row.is_some()).count(),
+                Page::Loading | Page::Failed => 0,
+            })
+            .sum()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
