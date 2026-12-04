@@ -485,6 +485,7 @@ pub(crate) struct LeanBack {
     drift_tick: Option<Task<()>>,
     _link: Subscription,
     _player: Subscription,
+    _progress: Subscription,
 }
 
 impl LeanBack {
@@ -527,6 +528,11 @@ impl LeanBack {
             },
         );
         let followed = cx.observe(&player, |lean: &mut Self, _, cx| lean.follow(cx));
+        // Steady playback advances the clock/hairline via `PlayerProgress` (and
+        // under Reduce Motion, via `ScrubBar`'s inline ticker waking `Shell`).
+        let progress = cx.subscribe(&player, |_, _, _: &crate::player::PlayerProgress, cx| {
+            cx.notify()
+        });
         let net = link.read(cx).net();
         let now = Instant::now();
         let stage = if crate::platform::reduce_motion() {
@@ -569,6 +575,7 @@ impl LeanBack {
             drift_tick: None,
             _link: heard,
             _player: followed,
+            _progress: progress,
         };
         cx.on_release(|lean, cx| {
             lean.release_images(cx);

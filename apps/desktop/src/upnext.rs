@@ -202,9 +202,20 @@ pub(crate) struct UpNextCard {
     pub washed: bool,
     _link: Subscription,
     _player: Subscription,
+    _progress: Subscription,
 }
 
 impl UpNextCard {
+    fn sync_player(&mut self, cx: &mut Context<Self>) {
+        let snap = CardSnapshot::of(self.player.read(cx));
+        if self.snapshot.as_ref() == Some(&snap) {
+            return;
+        }
+        self.snapshot = Some(snap);
+        self.read(cx);
+        cx.notify();
+    }
+
     pub(crate) fn new(link: Entity<Link>, player: Entity<Player>, cx: &mut Context<Self>) -> Self {
         let session = cx.subscribe(
             &link,
@@ -223,15 +234,11 @@ impl UpNextCard {
                 _ => {}
             },
         );
-        let followed = cx.observe(&player, |card, _, cx| {
-            let snap = CardSnapshot::of(card.player.read(cx));
-            if card.snapshot.as_ref() == Some(&snap) {
-                return;
-            }
-            card.snapshot = Some(snap);
-            card.read(cx);
-            cx.notify();
-        });
+        let followed = cx.observe(&player, |card, _, cx| card.sync_player(cx));
+        let progress = cx.subscribe(
+            &player,
+            |card: &mut Self, _, _: &crate::player::PlayerProgress, cx| card.sync_player(cx),
+        );
         let mut card = Self {
             link,
             player,
@@ -255,6 +262,7 @@ impl UpNextCard {
             washed: false,
             _link: session,
             _player: followed,
+            _progress: progress,
         };
         cx.on_release(|card, cx| {
             for (_, image) in card.pictures.drain() {

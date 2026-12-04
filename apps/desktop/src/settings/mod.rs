@@ -220,6 +220,7 @@ fn open_window(model: Entity<Model>, quiet: bool, cx: &mut App) {
 }
 
 /// The Settings window open now, if one is.
+#[cfg(feature = "dev-tools")]
 pub(crate) fn window(cx: &App) -> Option<WindowHandle<Settings>> {
     cx.try_global::<Opener>()?.window
 }
@@ -329,6 +330,7 @@ impl Settings {
     }
 
     /// Opens the form for a zone, as its + does, for a script.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn start_adding(&mut self, cx: &mut Context<Self>) {
         let clock = self.clock();
         self.model
@@ -336,6 +338,7 @@ impl Settings {
     }
 
     /// The model, for a script.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn model(&self) -> &Entity<Model> {
         &self.model
     }
@@ -471,7 +474,7 @@ impl Render for Settings {
             .on_key_down(cx.listener(|settings, event, _, cx| settings.arrows(event, cx)))
             .size_full()
             .bg(theme::bg())
-            .font_family(".SystemUIFont")
+            .font_family(crate::platform::UI_FONT)
             .text_size(px(13.))
             .line_height(px(controls::LINE))
             .text_color(theme::ink())

@@ -589,6 +589,7 @@ pub(crate) fn drop_unshared(
 
 /// How many pictures wait for their last borrower to let go before they
 /// leave the sprite atlas, for the script's `held` step.
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) fn waiting_drops() -> usize {
     PENDING_DROPS.with(|pending| pending.borrow().images.len())
 }

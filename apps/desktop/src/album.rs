@@ -703,6 +703,7 @@ impl Album {
     }
 
     /// A click on the `n`th record of the row at the foot, as a script asks.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn open_record(&mut self, n: usize, cx: &mut Context<Self>) {
         let Some(tile) = self.more.get(n) else { return };
         let row = Arc::new(TileRow::of_album(tile.clone()));
@@ -719,6 +720,7 @@ impl Album {
         self.tracks.update(cx, |tracks, _| tracks.mark = Some(song));
     }
 
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn jump(&mut self, dy: f32, viewport: f32) {
         let max = (self.height.get() - viewport).max(0.);
         self.top = (self.top + dy).clamp(0., max);
@@ -758,18 +760,21 @@ impl Album {
     }
 
     /// Plays from the track at `at`, and the rest of the list follows.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn play_from(&mut self, at: usize, cx: &mut Context<Self>) {
         self.tracks
             .update(cx, |tracks, cx| tracks.play_from(at, cx));
     }
 
     /// The + of a track: it plays next, and says so for a moment.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn play_next(&mut self, at: usize, cx: &mut Context<Self>) {
         self.tracks
             .update(cx, |tracks, cx| tracks.play_next(at, cx));
     }
 
     /// A click on star `star` of the track at `at`.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn rate(&mut self, at: usize, star: u32, cx: &mut Context<Self>) {
         self.tracks
             .update(cx, |tracks, cx| tracks.rate(at, star, cx));

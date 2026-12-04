@@ -20,7 +20,10 @@ use super::{Chrome, Feel, Keys, ScrollDetails, ScrollPhase, held};
 
 // The app ends only when it is quit, and its server with it, held by the
 // launcher's pipe.
-pub(crate) use super::fallback::{SERVER_APART, start_server, started_here, stop_server};
+pub(crate) use super::fallback::{SERVER_APART, UI_FONT, start_server, started_here, stop_server};
+
+/// The Mac's monospaced face.
+pub(crate) const MONO_FONT: &str = "Menlo";
 
 /// The three window buttons at the bar's left, 14 points each and 9 apart,
 /// are the system's; a press on the bar moves the window, as a title bar's does.
@@ -149,6 +152,7 @@ pub(crate) async fn pop_up_menu(
     super::mac_menu::pop_up(view, items, under, f32::from(at.x), f32::from(at.y)).await
 }
 
+#[cfg(feature = "dev-tools")]
 pub(crate) fn dismiss_menu(_cx: &mut gpui::App) {
     super::mac_menu::dismiss();
 }
@@ -237,13 +241,15 @@ pub(crate) fn bring_forward_quietly(window: &gpui::Window) {
 }
 
 /// Saves a picture of the window alone, without its shadow.
-pub(crate) fn screenshot(window: &gpui::Window, path: &std::path::Path) {
-    let Some(ns) = ns_window(window) else { return };
-    let number = ns.windowNumber();
+#[cfg(feature = "dev-tools")]
+pub(crate) fn screenshot(window: AnyWindowHandle, path: &std::path::Path, cx: &mut AsyncApp) {
+    let Ok(Some(number)) = window.update(cx, |_, window, _| {
+        ns_window(window).map(|ns| ns.windowNumber())
+    }) else {
+        return;
+    };
     let _ = std::process::Command::new("screencapture")
-        .arg("-x")
-        .arg("-o")
-        .arg(format!("-l{number}"))
+        .args(["-x", "-o", &format!("-l{number}")])
         .arg(path)
         .status();
 }

@@ -24,6 +24,7 @@ thread_local! {
 }
 
 /// Puts away the menu that is open, as Esc would.
+#[cfg(feature = "dev-tools")]
 pub(super) fn dismiss() {
     if let Some(menu) = OPEN.with(Cell::take) {
         menu.cancelTracking();

@@ -653,7 +653,7 @@ impl Render for Popup {
                 .top_0()
                 .left_0()
                 .size_full()
-                .font_family(".SystemUIFont")
+                .font_family(crate::platform::UI_FONT)
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(13.))
                 .line_height(px(ROW))

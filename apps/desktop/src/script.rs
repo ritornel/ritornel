@@ -62,7 +62,13 @@ use gpui::{AnyWindowHandle, AsyncApp, TouchPhase, px, size};
 use ritornel_contract::methods::{ListClose, ListOpen};
 use ritornel_contract::{ListKind, ListOpenParams, Query, Row, ViewParams, Window};
 
-use crate::shell::Shell;
+use crate::shell::{MainWindow, Shell};
+
+fn shell_of(root: gpui::AnyView, cx: &gpui::App) -> Option<gpui::Entity<Shell>> {
+    root.downcast::<MainWindow>()
+        .ok()
+        .map(|window| window.read(cx).shell.clone())
+}
 
 thread_local! {
     /// Frames drawn so far, for `count`.
@@ -97,16 +103,14 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                     // Run on a display no one sees (`RITORNEL_TEST_DISPLAY`), the
                     // window is never covered, and so never stale.
                     let path = std::path::PathBuf::from(rest.trim());
-                    let _ = window.update(cx, |_, window, _| {
-                        crate::platform::screenshot(window, &path);
-                    });
+                    crate::platform::screenshot(window, &path, cx);
                 }
                 "pull" | "lift" => {
                     // A touchpad's pull of the wall, held, or the fingers lifting.
                     let by: f32 = rest.trim().parse().unwrap_or(0.);
                     let lifting = verb == "lift";
                     let _ = window.update(cx, |root, window, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             let viewport = crate::wall::viewport_of(window).1;
                             shell.read(cx).wall.clone().update(cx, |wall, cx| {
                                 use crate::elastic::{Phase, Wheel};
@@ -130,7 +134,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "jump" => {
                     let by: f32 = rest.trim().parse().unwrap_or(0.);
                     let _ = window.update(cx, |root, window, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| {
                                 let viewport = crate::wall::viewport_of(window).1;
                                 if let Some(album) = shell.album_page() {
@@ -174,7 +178,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         .collect();
                     let _ = window.update(cx, |root, window, cx| {
                         let size = window.viewport_size();
-                        if let Ok(shell) = root.downcast::<Shell>()
+                        if let Some(shell) = shell_of(root, cx)
                             && let Some(history) = shell.read(cx).history_page()
                         {
                             history.update(cx, |history, cx| {
@@ -194,7 +198,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "open" => {
                     let index: usize = rest.trim().parse().unwrap_or(0);
                     let _ = window.update(cx, |root, window, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| shell.open_index(index, window, cx));
                         }
                     });
@@ -236,7 +240,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                     };
                     let order = words.next().and_then(crate::wall::order_named);
                     let _ = window.update(cx, |root, _, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             let wall = shell.read(cx).wall.clone();
                             wall.update(cx, |wall, cx| wall.choose(kind, order, cx));
                         }
@@ -248,7 +252,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         .into_iter()
                         .find(|tab| tab.label().to_lowercase() == wanted);
                     let _ = window.update(cx, |root, _, cx| {
-                        if let (Ok(shell), Some(tab)) = (root.downcast::<Shell>(), tab) {
+                        if let (Some(shell), Some(tab)) = (shell_of(root, cx), tab) {
                             shell.update(cx, |shell, cx| shell.go(tab, cx));
                         }
                     });
@@ -256,7 +260,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "album" => {
                     let words: Vec<&str> = rest.split_whitespace().collect();
                     let _ = window.update(cx, |root, _, cx| {
-                        let Ok(shell) = root.downcast::<Shell>() else {
+                        let Some(shell) = shell_of(root, cx) else {
                             return;
                         };
                         let Some(album) = shell.read(cx).album_page() else {
@@ -284,7 +288,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                     // A click on the nth record of the page open.
                     let n: usize = rest.trim().parse().unwrap_or(0);
                     let _ = window.update(cx, |root, _, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             let (album, artist) = {
                                 let shell = shell.read(cx);
                                 (shell.album_page(), shell.artist_page())
@@ -300,7 +304,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "up" => {
                     // The banner's way back, on the page open.
                     let _ = window.update(cx, |root, _, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             let (album, artist) = {
                                 let shell = shell.read(cx);
                                 (shell.album_page(), shell.artist_page())
@@ -316,7 +320,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "devices" => {
                     let words: Vec<&str> = rest.split_whitespace().collect();
                     let _ = window.update(cx, |root, _, cx| {
-                        let Ok(shell) = root.downcast::<Shell>() else {
+                        let Some(shell) = shell_of(root, cx) else {
                             return;
                         };
                         if let Some(devices) = shell.read(cx).devices_page() {
@@ -326,14 +330,14 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 }
                 "lean" => {
                     let _ = window.update(cx, |root, window, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| shell.toggle_lean(window, cx));
                         }
                     });
                 }
                 "back" => {
                     let _ = window.update(cx, |root, window, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| shell.back(window, cx));
                         }
                     });
@@ -351,7 +355,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                     let index: usize = index.parse().unwrap_or(0);
                     let item = item.to_owned();
                     let _ = window.update(cx, |root, _, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             let wall = shell.read(cx).wall.clone();
                             wall.update(cx, |wall, cx| {
                                 if let Some(row) = wall.row(index) {
@@ -364,7 +368,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "menu" => {
                     let index: usize = rest.trim().parse().unwrap_or(0);
                     let _ = window.update(cx, |root, window, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             let wall = shell.read(cx).wall.clone();
                             wall.update(cx, |wall, cx| {
                                 if let (Some(row), Some(art)) =
@@ -435,7 +439,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                 "connection" => {
                     let over = rest.trim() != "leave";
                     let _ = window.update(cx, |root, _, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| shell.hover_connection(over, cx));
                         }
                     });
@@ -447,7 +451,7 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         _ => None,
                     };
                     let _ = window.update(cx, |root, _, cx| {
-                        if let Ok(shell) = root.downcast::<Shell>() {
+                        if let Some(shell) = shell_of(root, cx) {
                             shell.update(cx, |shell, cx| shell.toggle_card(open, cx));
                         }
                     });
@@ -555,9 +559,7 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
     let wanted = rest.trim();
     let net = window
         .update(cx, |root, _, cx| {
-            root.downcast::<Shell>()
-                .ok()
-                .and_then(|shell| shell.read(cx).net(cx))
+            shell_of(root, cx).and_then(|shell| shell.read(cx).net(cx))
         })
         .ok()
         .flatten();
@@ -604,7 +606,7 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
         .flatten();
     if let Some(row) = found {
         let _ = window.update(cx, |root, window, cx| {
-            if let Ok(shell) = root.downcast::<Shell>() {
+            if let Some(shell) = shell_of(root, cx) {
                 shell.update(cx, |shell, cx| match row {
                     Row::Artist(artist) => {
                         shell.open_artist(artist.artist_id, wanted.to_owned().into(), window, cx);
@@ -639,9 +641,7 @@ fn settings(rest: &str, cx: &mut AsyncApp) {
         Some("shot") => {
             let path = std::path::PathBuf::from(words.get(1).copied().unwrap_or("settings.png"));
             if let Some(open) = open {
-                let _ = open.update(cx, |_, window, _| {
-                    crate::platform::screenshot(window, &path)
-                });
+                crate::platform::screenshot(open.into(), &path, cx);
             }
         }
         Some("focus") => {

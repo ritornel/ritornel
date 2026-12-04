@@ -1221,12 +1221,14 @@ impl Artist {
     }
 
     /// Scrolls the page by `dy` at once, as a script's jump does.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn jump(&mut self, dy: f32, viewport: f32) {
         let max = (self.height.get() - viewport).max(0.);
         self.top = (self.top + dy).clamp(0., max);
     }
 
     /// A click on the `n`th of their records, as a script asks.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn open_record(&mut self, n: usize, cx: &mut Context<Self>) {
         let Some(tile) = self.shelves.iter().flat_map(|(_, records)| records).nth(n) else {
             return;

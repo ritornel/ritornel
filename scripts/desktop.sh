@@ -110,6 +110,19 @@ build_test_server() {
     printf '%s\n' "$bin"
 }
 
+# Builds the release desktop app, enabling `dev-tools` only when `--script` is passed.
+build_run() {
+    local features=()
+    local arg
+    for arg in "$@"; do
+        if [[ $arg == --script ]]; then
+            features=(--features dev-tools)
+            break
+        fi
+    done
+    gpui build --locked --release --quiet ${features[@]+"${features[@]}"}
+}
+
 # serve: starts a silent server on the invented library, stopped when this
 # script ends, and waits until it can be found.
 serve() {
@@ -138,9 +151,11 @@ case "${1:-}" in
         bash "$root/scripts/tests/install.sh"
         gpui fmt --check
         gpui clippy --locked --all-targets -- -D warnings
+        gpui clippy --locked --features dev-tools --all-targets -- -D warnings
         RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --no-deps --document-private-items
         test_server=$(build_test_server)
         RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
+        cargo nextest run --locked --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script)'
         # GPUI's Linux backend comes from Ritornel's patched copy. A
         # [patch] that no longer matches the pins is only a warning: Cargo
         # takes the published crate and records the patch as unused. So the
@@ -156,7 +171,7 @@ case "${1:-}" in
         ;;
     run)
         hide
-        gpui build --locked --release --quiet
+        build_run "${@:2}"
         serve
         "$app/target/release/ritornel-gpui" --data-dir "$data" "${@:2}"
         ;;
@@ -177,7 +192,7 @@ case "${1:-}" in
                     "$folder/0$track Tone of $hz.flac")
             done
         fi
-        gpui build --locked --release --quiet
+        build_run "${@:2}"
         serve
         if [[ ! -f $data/.scanned ]]; then
             (cd "$root" && cargo build --locked --release --quiet -p ritornelctl)

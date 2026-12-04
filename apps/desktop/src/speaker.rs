@@ -243,7 +243,7 @@ impl Light {
 /// How wide `name` is as the widget sets it: 12 points, weight 500.
 fn name_width(name: &str, window: &Window) -> f32 {
     let mut font = window.text_style().font();
-    font.family = ".SystemUIFont".into();
+    font.family = crate::platform::UI_FONT.into();
     font.weight = FontWeight(500.);
     let run = gpui::TextRun {
         len: name.len(),

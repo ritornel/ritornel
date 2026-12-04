@@ -76,8 +76,9 @@ function Build-TestServer {
     $bin
 }
 
-function Build-App {
-    cargo build --locked --release --quiet --manifest-path "$app\Cargo.toml"
+function Build-App([switch]$DevTools) {
+    $features = if ($DevTools) { @('--features', 'dev-tools') } else { @() }
+    cargo build --locked --release --quiet --manifest-path "$app\Cargo.toml" @features
     Assert-Exit
 }
 
@@ -130,6 +131,8 @@ switch ($Command) {
         Assert-Exit
         cargo clippy --locked --manifest-path "$app\Cargo.toml" --all-targets '--' -D warnings
         Assert-Exit
+        cargo clippy --locked --manifest-path "$app\Cargo.toml" --features dev-tools --all-targets '--' -D warnings
+        Assert-Exit
         $prevRustdocFlags = $env:RUSTDOCFLAGS
         try {
             $env:RUSTDOCFLAGS = '-D rustdoc::broken_intra_doc_links'
@@ -147,6 +150,8 @@ switch ($Command) {
         } finally {
             $env:RITORNEL_TEST_SERVER_BIN = $prevTestServerBin
         }
+        cargo nextest run --locked --features dev-tools --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile -E 'test(capture::) | test(parse_args_gates_script)'
+        Assert-Exit
         $tree = cargo tree --locked --manifest-path "$app\Cargo.toml" --target x86_64-unknown-linux-gnu --edges normal --invert gpui-pre-linux --depth 0
         Assert-Exit
         if (-not ($tree | Select-String -SimpleMatch 'github.com/ritornel/gpui' -Quiet)) {
@@ -159,7 +164,7 @@ switch ($Command) {
         Assert-Exit
     }
     'run' {
-        Build-App
+        Build-App -DevTools:($Rest -contains '--script')
         Build-Server
         if (-not $DataDir) {
             $DataDir = Join-Path $app '.invented\data'
@@ -196,7 +201,7 @@ switch ($Command) {
                 Pop-Location
             }
         }
-        Build-App
+        Build-App -DevTools:($Rest -contains '--script')
         Build-Server @('ritornel-server', 'ritornelctl')
         New-Item -ItemType Directory -Force $data | Out-Null
         if (-not (Test-Path (Join-Path $data '.scanned'))) {

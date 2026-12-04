@@ -42,12 +42,15 @@ use linux as system;
 use fallback as system;
 
 pub(crate) use system::{
-    CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, SERVER_APART, SHOW_FOLDER, THIS_COMPUTER,
-    accents, bring_forward_quietly, choose_folder, dismiss_menu, fit_window, footprint,
+    CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, MONO_FONT, SERVER_APART, SHOW_FOLDER,
+    THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, choose_folder, fit_window, footprint,
     forget_main_window, give_back, hold_appearance, keep_out_of_the_dock, key_text, locale,
-    main_window, memory_line, pop_up_menu, screenshot, scroll_details, settings_dir, start,
-    start_server, started_here, stop_server, swiped_back,
+    main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
+    started_here, stop_server, swiped_back,
 };
+
+#[cfg(feature = "dev-tools")]
+pub(crate) use system::{dismiss_menu, screenshot};
 
 #[cfg(unix)]
 pub(crate) fn create_log_dir(path: &std::path::Path) -> std::io::Result<()> {
@@ -323,6 +326,7 @@ mod fallback {
     }
 
     /// Puts away the menu open, for a script.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn dismiss_menu(cx: &mut gpui::App) {
         crate::drawn::dismiss(cx);
     }
@@ -364,6 +368,15 @@ mod fallback {
 
     /// What the picker calls the computer the app runs on.
     pub(crate) const THIS_COMPUTER: &str = "This computer";
+
+    /// The system's UI font family name passed to GPUI, which maps
+    /// `.SystemUIFont` to each OS's native UI face.
+    pub(crate) const UI_FONT: &str = ".SystemUIFont";
+
+    /// The system's monospaced font family name. On Linux, GPUI matches family
+    /// names literally and falls back to its system fallback when this name is
+    /// not installed.
+    pub(crate) const MONO_FONT: &str = "monospace";
 
     /// Makes the window's content `height` points tall.
     pub(crate) fn fit_window(window: &mut gpui::Window, height: f32, _quietly: bool) {
@@ -420,7 +433,8 @@ mod fallback {
     pub(crate) fn hold_appearance(_window: &gpui::Window, _dark: bool) {}
 
     /// A picture of the window alone, for checking by eye.
-    pub(crate) fn screenshot(_window: &gpui::Window, _path: &Path) {}
+    #[cfg(feature = "dev-tools")]
+    pub(crate) fn screenshot(_window: AnyWindowHandle, _path: &Path, _cx: &mut AsyncApp) {}
 
     /// The window in front without taking the keyboard from whoever is at the machine.
     pub(crate) fn bring_forward_quietly(_window: &gpui::Window) {}

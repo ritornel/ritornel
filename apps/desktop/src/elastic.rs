@@ -136,6 +136,7 @@ impl Wheel {
     }
 
     /// A touchpad's scroll in `phase`, for a script.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn touch(dy: f32, phase: Phase) -> Self {
         Self {
             precise: true,

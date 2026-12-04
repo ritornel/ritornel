@@ -1417,6 +1417,7 @@ impl DevicesPage {
 
     /// What a script asks of the page, as the click it stands for would
     /// (`script.rs`).
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn scripted(&mut self, words: &[&str], cx: &mut Context<Self>) {
         use ritornel_contract::SyncDeviceGroupBy as By;
         match words {

@@ -70,7 +70,7 @@ ritornel-windows = { path = "../../crates/ritornel-windows" }
 # The system's accent, reduced-motion preference, and changes, through WinRT's
 # UISettings, as GPUI reads light and dark (`platform/windows.rs`).
 windows = { version = "=0.62.2", features = ["Foundation", "UI", "UI_ViewManagement"] }
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_Xps", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 raw-window-handle = "=0.6.2"
 
 [features]
@@ -79,6 +79,9 @@ raw-window-handle = "=0.6.2"
 # docs/internals/desktop.md).
 default = ["runtime-shaders"]
 runtime-shaders = ["gpui_platform/runtime_shaders"]
+# Enables `--script` automation and window screenshot capture (`script.rs`,
+# `platform::screenshot`). Disabled in normal and release builds.
+dev-tools = ["image/png"]
 
 [dev-dependencies]
 tempfile = "3.27.0"

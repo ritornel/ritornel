@@ -199,7 +199,7 @@ pub(crate) fn problem(text: impl Into<SharedString>) -> Div {
 }
 
 /// The system's monospaced face, as `ui-monospace` is.
-pub(crate) const MONO: &str = "Menlo";
+pub(crate) const MONO: &str = crate::platform::MONO_FONT;
 
 /// A folder, as the rows of folders have it.
 pub(crate) fn folder_icon() -> impl IntoElement {
