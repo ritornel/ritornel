@@ -73,7 +73,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
     );
     held.take_playback(read.unwrap());
     while let Some(event) = client.try_next_event() {
-        held.take(event);
+        held.take(event.unwrap());
     }
     (client, server, held)
 }
@@ -82,7 +82,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
 async fn rest(client: &mut Client) -> Vec<Event> {
     let mut left = Vec::new();
     while let Some(event) = within("ended the events", client.next_event()).await {
-        left.push(event);
+        left.push(event.expect("no event stream error"));
     }
     left
 }

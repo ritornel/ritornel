@@ -229,7 +229,7 @@ where
     }
 }
 
-/// Calls `M` on the connection's runtime.
+/// Calls `M` on the connection's runtime with the default call timeout.
 fn ask<M: Method>(
     net: &Arc<Net>,
     params: M::Params,
@@ -238,16 +238,36 @@ where
     M::Params: Send + Sync + 'static,
     M::Result: Send + 'static,
 {
+    ask_within::<M>(net, params, ritornel_client::Client::DEFAULT_CALL_TIMEOUT)
+}
+
+/// Calls `M` on the connection's runtime with an explicit per-call timeout.
+fn ask_within<M: Method>(
+    net: &Arc<Net>,
+    params: M::Params,
+    timeout: Duration,
+) -> impl Future<Output = Result<M::Result, Error>> + use<M>
+where
+    M::Params: Send + Sync + 'static,
+    M::Result: Send + 'static,
+{
     let client = Arc::clone(&net.client);
     let handle = net
         .rt()
-        .spawn(async move { client.call::<M>(&params).await });
+        .spawn(async move { client.call_with_timeout::<M>(&params, Some(timeout)).await });
     async move {
         handle
             .await
             .unwrap_or_else(|join| Err(Error::Transport(join.to_string())))
     }
 }
+
+/// Importing a large folder of artist pictures hashes and copies images on the server.
+const IMPORT_PICTURES_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Rewriting listening-history time-zone periods rebuilds derived date indexes.
+/// Leaves headroom over the satellite's 120s hub wait.
+const SET_ZONES_TIMEOUT: Duration = Duration::from_secs(125);
 
 /// The source a scan job is of, or `None` for any other job.
 fn scanned(job: &Job) -> Option<Id> {
@@ -909,7 +929,9 @@ impl Model {
                         name,
                         path: folder.clone(),
                     };
-                    match ask::<ArtistsImportPictures>(&net, params).await {
+                    match ask_within::<ArtistsImportPictures>(&net, params, IMPORT_PICTURES_TIMEOUT)
+                        .await
+                    {
                         Ok(_) => break,
                         Err(error) if conflict(&error) && known.is_none() && n < 20 => n += 1,
                         Err(error) => return Err(error.into()),
@@ -1077,11 +1099,12 @@ impl Model {
                     periods,
                     expected_revision,
                 };
-                let saved = match ask::<HistorySetZones>(&net, params).await {
-                    Ok(_) => true,
-                    Err(error) if conflict(&error) => false,
-                    Err(error) => return Err(error.into()),
-                };
+                let saved =
+                    match ask_within::<HistorySetZones>(&net, params, SET_ZONES_TIMEOUT).await {
+                        Ok(_) => true,
+                        Err(error) if conflict(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
                 let read = ask::<HistoryZones>(&net, NoParams {}).await;
                 Ok((saved, read.map_err(|error| trouble(&error))))
             },
@@ -1539,7 +1562,7 @@ mod tests {
                     .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))
             }
 
-            fn connect(&self, role: ServerRole) -> (Arc<Net>, mpsc::UnboundedReceiver<Event>) {
+            fn connect(&self, role: ServerRole) -> (Arc<Net>, ritornel_client::EventReceiver) {
                 let (send, mut calls) = mpsc::channel::<String>(64);
                 let (answers, receive) = mpsc::channel::<String>(64);
                 let _runtime = crate::net::rt().enter();

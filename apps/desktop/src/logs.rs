@@ -167,6 +167,7 @@ pub(crate) fn connection_failure(error: &Error, previous: &mut Option<&'static s
         Error::Call(rpc) => rpc.data.code.as_str(),
         Error::Protocol(_) => "protocol",
         Error::Refused { .. } => "refused",
+        Error::Timeout { .. } => "timed out",
         Error::Transport(_) => "transport",
         _ => "discovery failed",
     };

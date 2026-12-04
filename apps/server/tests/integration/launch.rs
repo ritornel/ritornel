@@ -256,7 +256,7 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
             .unwrap()
             .job;
         loop {
-            if let Event::Jobs(event) = client.next_event().await.unwrap()
+            if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
                 && event.job.job_id == job.job_id
                 && event.job.state.ended()
             {
@@ -285,7 +285,7 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
             .await
             .unwrap();
         loop {
-            if let Event::Progress(progress) = client.next_event().await.unwrap()
+            if let Event::Progress(progress) = client.next_event().await.unwrap().unwrap()
                 && progress.playing
                 && progress.position_ms >= 1_000
             {

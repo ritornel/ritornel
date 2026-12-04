@@ -499,7 +499,7 @@ async fn a_write_tells_each_view_and_each_subscriber_once_for_what_was_not_yet_r
     let mut library = Vec::new();
     let mut lists = Vec::new();
     while library.is_empty() || lists.is_empty() {
-        match client.next_event().await.unwrap() {
+        match client.next_event().await.unwrap().unwrap() {
             Event::Library(event) => library.push(event),
             Event::List(event) => lists.push(event),
             Event::Servers(_)

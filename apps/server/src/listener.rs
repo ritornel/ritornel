@@ -1009,4 +1009,101 @@ mod tests {
             }
         }
     }
+
+    mod session_liveness {
+        use std::sync::Mutex;
+
+        use ritornel_client::{Client, Credential};
+        use ritornel_contract::{CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION};
+        use serde_json::json;
+
+        use super::*;
+        use crate::session::SessionGrant;
+
+        #[tokio::test(start_paused = true)]
+        async fn ordinary_serial_call_survives_past_client_heartbeat_deadline() {
+            let (core, _scratch) = crate::testing::core();
+            let core = Arc::new(core);
+            let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+
+            let route_core = Arc::clone(&core);
+            let router = Router::new().route(
+                route::WS,
+                get(move |upgrade: WebSocketUpgrade| {
+                    let core = Arc::clone(&route_core);
+                    let entered_tx = entered_tx.clone();
+                    let release_rx = Arc::clone(&release_rx);
+                    async move {
+                        upgrade.on_upgrade(move |mut socket| async move {
+                            let session = core.open_session(SessionGrant::OWNER).unwrap();
+                            crate::transport::pump_with(
+                                &core,
+                                &session,
+                                &mut socket,
+                                move |core, session, request| {
+                                    if request.method == "server.status" {
+                                        let _ = entered_tx.send(());
+                                        let _ = release_rx.lock().unwrap().recv();
+                                    }
+                                    Core::dispatch_request(core, session, request)
+                                },
+                            )
+                            .await;
+                            core.close_session(&session);
+                        })
+                    }
+                }),
+            );
+
+            let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+            let (_stop, stopping) = watch::channel(false);
+            let header_wait = Duration::from_secs(10);
+            let endpoint = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 4747));
+            let served = tokio::spawn(serve_http(
+                server_stream,
+                Transport::new(endpoint, false),
+                router,
+                tokio::time::Instant::now() + header_wait,
+                stopping,
+                header_wait,
+            ));
+
+            let client = Client::connect_over(client_stream, endpoint, &Credential::new("local"))
+                .await
+                .unwrap()
+                .with_call_timeout(None);
+            client
+                .hello(&HelloParams {
+                    presence: None,
+                    name: "test".to_owned(),
+                    kind: ClientKind::Cli,
+                    version: "1".to_owned(),
+                    contract_version: CONTRACT_VERSION,
+                    min_contract_version: MIN_CONTRACT_VERSION,
+                })
+                .await
+                .unwrap();
+
+            // Ordinary serial calls pause server wire reads while executing; server
+            // session pings must still keep the client liveness timer alive past 45s.
+            let begun = tokio::time::Instant::now();
+            let call = tokio::spawn(async move {
+                let status = client.call_raw("server.status", json!({})).await;
+                (status, client)
+            });
+            entered_rx.recv().await.unwrap();
+            for _ in 0..12 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+            }
+            release_tx.send(()).unwrap();
+
+            let (status, client) = call.await.unwrap();
+            assert!(status.is_ok(), "serial call failed after 60s: {status:?}");
+            assert!(begun.elapsed() >= Duration::from_secs(60));
+            drop(client);
+            let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
+        }
+    }
 }

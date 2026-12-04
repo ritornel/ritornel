@@ -203,7 +203,7 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
         desk_client.subscribe(&[Topic::Playback]).await.unwrap();
         resume(&desk_client).await;
         loop {
-            if let Event::Playback(event) = desk_client.next_event().await.unwrap() {
+            if let Event::Playback(event) = desk_client.next_event().await.unwrap().unwrap() {
                 let state = event.state;
                 assert!(
                     state.position_ms >= paused.position_ms

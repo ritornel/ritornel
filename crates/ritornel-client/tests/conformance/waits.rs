@@ -207,6 +207,7 @@ async fn a_client_dropped_lets_go_of_a_server_that_reads_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_call_waits_as_long_as_its_caller_does_and_the_connection_goes_on() {
     let (client, mut server) = connect().await;
+    let client = client.with_call_timeout(None);
     let begun = Instant::now();
     let long = Duration::from_secs(300);
     let (slow, quick, ()) = within("answered", async {
@@ -221,8 +222,7 @@ async fn a_call_waits_as_long_as_its_caller_does_and_the_connection_goes_on() {
                 let slow = server.asked("corrections.lookup").await;
                 let quick = server.asked("players.list").await;
                 server.answer(&quick, json!({ "for": "players" })).await;
-                // sleep: a slow call, on time that stands still.
-                tokio::time::sleep(long).await;
+                server.wait_while_answering_pings(long).await;
                 server.answer(&slow, json!({ "for": "lookup" })).await;
             }
         )

@@ -25,7 +25,23 @@ pub(crate) enum Incoming {
 }
 
 const PING_EVERY: Duration = Duration::from_secs(5);
+const SESSION_PING_EVERY: Duration = Duration::from_secs(15);
 const SILENT_FOR: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PingMode {
+    Session,
+    Presence,
+}
+
+impl PingMode {
+    fn period(self) -> Duration {
+        match self {
+            Self::Session => SESSION_PING_EVERY,
+            Self::Presence => PING_EVERY,
+        }
+    }
+}
 
 async fn silent(session: &Session) {
     let mut heard = session.heartbeat();
@@ -95,9 +111,28 @@ impl Drop for DetachedSet {
 /// A write to a client that has stopped reading never finishes by itself,
 /// and neither that nor anything else here may outlast the server.
 pub(crate) async fn pump(core: &Arc<Core>, session: &Arc<Session>, wire: &mut impl Wire) {
+    pump_with(core, session, wire, Core::dispatch_request).await;
+}
+
+pub(crate) async fn pump_with<W, F>(
+    core: &Arc<Core>,
+    session: &Arc<Session>,
+    wire: &mut W,
+    answer: F,
+) where
+    W: Wire,
+    F: Fn(&Core, &Session, Request) -> Frame + Send + Sync + Clone + 'static,
+{
     tokio::select! {
         () = silent(session) => (),
-        () = exchange(core, session, wire) => (),
+        () = exchange_with(
+            core,
+            session,
+            wire,
+            MAX_SESSION_SLOW_CALLS,
+            Arc::clone(core.slow_calls()),
+            answer,
+        ) => (),
     }
 }
 
@@ -106,18 +141,6 @@ async fn finish_serial(serial: &mut Option<JoinHandle<()>>) -> Result<(), tokio:
         Some(handle) => handle.await,
         None => std::future::pending().await,
     }
-}
-
-async fn exchange(core: &Arc<Core>, session: &Arc<Session>, wire: &mut impl Wire) {
-    exchange_with(
-        core,
-        session,
-        wire,
-        MAX_SESSION_SLOW_CALLS,
-        Arc::clone(core.slow_calls()),
-        Core::dispatch_request,
-    )
-    .await;
 }
 
 async fn exchange_with<W, F>(
@@ -131,10 +154,8 @@ async fn exchange_with<W, F>(
     W: Wire,
     F: Fn(&Core, &Session, Request) -> Frame + Send + Sync + Clone + 'static,
 {
-    let mut ping = tokio::time::interval(PING_EVERY);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let presence = session.heartbeat();
-    let mut timing = false;
+    let mut ping: Option<(PingMode, tokio::time::Interval)> = None;
     let closed = session.closed();
     tokio::pin!(closed);
     let session_permits = Arc::new(Semaphore::new(max_session_slow));
@@ -142,13 +163,31 @@ async fn exchange_with<W, F>(
     let mut concurrent = DetachedSet(JoinSet::new());
     // Whether the client can still be told that the server is closing.
     let goodbye = loop {
-        if !timing && presence.borrow().is_some() {
-            timing = true;
-            ping.reset();
+        if !matches!(ping, Some((PingMode::Presence, _))) {
+            let wanted = if presence.borrow().is_some() {
+                Some(PingMode::Presence)
+            } else if session.greeted() {
+                Some(PingMode::Session)
+            } else {
+                None
+            };
+            if let Some(mode) = wanted
+                && ping.as_ref().map(|(current, _)| *current) != Some(mode)
+            {
+                let mut interval = tokio::time::interval(mode.period());
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.reset();
+                ping = Some((mode, interval));
+            }
         }
         tokio::select! {
             () = &mut closed => break true,
-            _ = ping.tick(), if timing => {
+            _ = async {
+                match ping.as_mut() {
+                    Some((_, interval)) => interval.tick().await,
+                    None => std::future::pending().await,
+                }
+            }, if ping.is_some() => {
                 tokio::select! {
                     () = &mut closed => break false,
                     sent = wire.ping() => if !sent { break false; },

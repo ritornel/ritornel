@@ -844,7 +844,7 @@ impl Pair {
             .unwrap()
             .job;
         loop {
-            if let Some(Event::Jobs(event)) = hub_client.next_event().await
+            if let Some(Ok(Event::Jobs(event))) = hub_client.next_event().await
                 && event.job.job_id == scan.job_id
                 && event.job.state.ended()
             {

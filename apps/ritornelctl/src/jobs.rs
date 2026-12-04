@@ -46,19 +46,20 @@ pub(crate) async fn wait(
     progress(&job);
     while !job.state.ended() {
         job = match server::next_event(client).await? {
-            Event::Jobs(event) if event.job.job_id == id => event.job,
+            Some(Event::Jobs(event)) if event.job.job_id == id => event.job,
             // A satellite can lose its uplink while our local connection
             // stays open. Reconcile when it reports a change in reachability.
-            Event::Servers(event)
+            Some(Event::Servers(event))
                 if event.server.is_this_server && event.server.role == ServerRole::Satellite =>
             {
                 client.job(id).await?.job
             }
-            Event::Devices(event) => {
+            Some(Event::Devices(event)) => {
                 device_changed(&event);
                 continue;
             }
-            _ => continue,
+            Some(_) => continue,
+            None => client.job(id).await?.job,
         };
         progress(&job);
     }

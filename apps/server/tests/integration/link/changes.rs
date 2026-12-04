@@ -546,7 +546,7 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         forwards(&desk_client).await;
         // The session hears the hub's events again without a call.
         let mut rating = 0;
-        while !matches!(desk_client.try_next_event(), Some(Event::Library(_))) {
+        while !matches!(desk_client.try_next_event(), Some(Ok(Event::Library(_)))) {
             rating = rating % 5 + 1;
             rate(&hub_client, rating).await;
             // sleep: between looks; the test's WAIT bounds them.
@@ -852,7 +852,7 @@ async fn a_satellite_rotates_its_token_and_goes_on() {
         present(&hub_client, desk.server_id()).await;
         rate(&hub_client, 3).await;
         loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap() {
+            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
                 break;
             }
         }
@@ -897,7 +897,7 @@ async fn a_master_being_pulled_survives_a_rotation() {
         rotate(&desk_client, key()).await.unwrap();
         // Neither failed nor paused for it.
         loop {
-            if let Event::Playback(event) = desk_client.next_event().await.unwrap() {
+            if let Event::Playback(event) = desk_client.next_event().await.unwrap().unwrap() {
                 match event.state.status {
                     PlaybackStatus::Stopped => break,
                     PlaybackStatus::Paused => panic!("{:?}", event.state),

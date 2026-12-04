@@ -4,6 +4,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ritornel_contract::{CONTRACT_VERSION, MIN_CONTRACT_VERSION, RpcError, local};
 
@@ -55,6 +56,15 @@ pub enum Error {
     /// own error: a server never sends it. A call that was waiting may or
     /// may not have been carried out.
     Transport(String),
+    /// An RPC call did not receive a reply before its timeout elapsed. The
+    /// connection may still be open, and the call may or may not have been
+    /// carried out.
+    Timeout {
+        /// The RPC method that timed out.
+        method: String,
+        /// The timeout that elapsed.
+        timeout: Duration,
+    },
     /// What answered is not speaking the contract.
     Protocol(String),
     /// The server answered a call with an error.
@@ -148,6 +158,13 @@ impl fmt::Display for Error {
                 write!(f, "the server refused the connection (HTTP {status})")
             }
             Self::Transport(why) => write!(f, "no connection to the server: {why}"),
+            Self::Timeout { method, timeout } => {
+                if timeout.subsec_nanos() == 0 {
+                    write!(f, "{method} timed out after {}s", timeout.as_secs())
+                } else {
+                    write!(f, "{method} timed out after {}ms", timeout.as_millis())
+                }
+            }
             Self::Protocol(why) => write!(f, "the server did not speak the contract: {why}"),
             Self::Call(error) => write!(f, "the server answered with an error: {error}"),
             Self::NoRandom(why) => write!(f, "no random numbers from the system: {why}"),
@@ -241,6 +258,22 @@ mod tests {
         assert_eq!(
             Error::Call(RpcError::new(ErrorCode::Forbidden, "needs a full session")).to_string(),
             "the server answered with an error: forbidden: needs a full session"
+        );
+        assert_eq!(
+            Error::Timeout {
+                method: "server.status".to_owned(),
+                timeout: Duration::from_secs(30),
+            }
+            .to_string(),
+            "server.status timed out after 30s"
+        );
+        assert_eq!(
+            Error::Timeout {
+                method: "playback.get".to_owned(),
+                timeout: Duration::from_millis(250),
+            }
+            .to_string(),
+            "playback.get timed out after 250ms"
         );
     }
 }

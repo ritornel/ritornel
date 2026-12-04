@@ -77,7 +77,7 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
             .job;
         waiting.set("the initial scan to end");
         loop {
-            if let Event::Jobs(event) = client.next_event().await.unwrap()
+            if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
                 && event.job.job_id == first.job_id
                 && event.job.state.ended()
             {
@@ -103,7 +103,7 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
         waiting.set("an automatic rescan to add the copied file");
         let mut added = 0;
         let rescan = loop {
-            if let Event::Jobs(event) = client.next_event().await.unwrap()
+            if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
                 && event.job.job_id != first.job_id
                 && event.job.state.ended()
             {

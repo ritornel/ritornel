@@ -2,11 +2,11 @@
 //! may send is passed over, one call's wrong answer is that call's alone, and
 //! what is not the contract at all ends the connection for every call at once.
 
-use ritornel_client::Error;
 use ritornel_client::contract::methods::{PlaybackGet, ServersList};
 use ritornel_client::contract::{
     ErrorCode, Event, NoParams, PlaybackGetParams, PlaybackStatus, RequestId, Response, RpcError,
 };
+use ritornel_client::{Error, EventError};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
@@ -25,12 +25,6 @@ async fn what_a_newer_server_may_say_is_passed_over() {
     more["state"]["another"] = json!({ "of": "it" });
     for (method, params) in [
         ("event", json!({ "topic": "weather", "sunny": true })),
-        (
-            "event",
-            json!({ "topic": "playback", "state": "unheard of" }),
-        ),
-        ("event", json!({})),
-        ("event", Value::Null),
         ("a.notification.of.the.future", json!({})),
         // One with more in it is the event it was.
         ("event", more),
@@ -49,6 +43,31 @@ async fn what_a_newer_server_may_say_is_passed_over() {
         server.answer(&asked, more).await;
     });
     assert_eq!(read.unwrap(), playing(5, PlaybackStatus::Paused));
+    assert_eq!(client.try_next_event(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_events_surface_errors_without_dropping_connection() {
+    let (mut client, mut server) = connect().await;
+    for params in [
+        json!({ "topic": "playback", "state": "unheard of" }),
+        json!({}),
+        Value::Null,
+    ] {
+        server.notify("event", params).await;
+    }
+    server.event(&played(4, PlaybackStatus::Playing)).await;
+    for _ in 0..3 {
+        let malformed = within("reported malformed event", client.next_event()).await;
+        assert!(
+            matches!(malformed, Some(Err(EventError::MalformedFrame { .. }))),
+            "{malformed:?}"
+        );
+    }
+    assert_eq!(
+        next_event(&mut client).await,
+        played(4, PlaybackStatus::Playing)
+    );
     assert_eq!(client.try_next_event(), None);
 }
 
@@ -164,6 +183,13 @@ async fn what_is_not_a_frame_ends_every_call_at_once_and_not_the_events_before_i
             next_event(&mut client).await,
             played(4, PlaybackStatus::Playing)
         );
+        assert!(
+            matches!(
+                client.next_event().await,
+                Some(Err(EventError::MalformedFrame { .. }))
+            ),
+            "{wrong:?}"
+        );
         assert_eq!(client.next_event().await, None, "{wrong:?}");
     }
 }
@@ -217,7 +243,7 @@ async fn a_peers_calls_wait_their_turn_while_its_own_are_answered() {
     })
     .await;
     assert_eq!(own.unwrap(), json!({ "for": "ping" }));
-    assert_eq!(client.try_next_event(), Some(Event::Players));
+    assert_eq!(client.try_next_event(), Some(Ok(Event::Players)));
     for (number, method) in [(1, "playback.get"), (2, "queue.window")] {
         let request = within("called", requests.recv()).await.unwrap();
         assert_eq!(
@@ -228,7 +254,7 @@ async fn a_peers_calls_wait_their_turn_while_its_own_are_answered() {
             id: Some(request.id),
             outcome: Ok(json!(method)),
         };
-        client.respond(answer.clone()).unwrap();
+        client.respond(answer.clone()).await.unwrap();
         assert_eq!(server.answered().await, answer);
     }
 
@@ -239,6 +265,6 @@ async fn a_peers_calls_wait_their_turn_while_its_own_are_answered() {
         id: Some(RequestId::Number(3)),
         outcome: Ok(json!({})),
     };
-    let late = client.respond(answer);
+    let late = client.respond(answer).await;
     assert!(matches!(late, Err(Error::Transport(_))), "{late:?}");
 }

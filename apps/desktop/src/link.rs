@@ -20,11 +20,10 @@ use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
 use gpui::{AppContext, Context, EventEmitter, Task};
 use ritornel_client::launch::{Launcher, Program};
 use ritornel_client::local::LocalServer;
-use ritornel_client::{Error, NotRunning, local};
+use ritornel_client::{Error, EventError, EventReceiver, NotRunning, local};
 use ritornel_contract::Event;
 use ritornel_contract::local::Preparing;
 
@@ -52,7 +51,9 @@ impl Why {
                 NotRunning::Starting => Self::Starting,
                 NotRunning::NoAnswer(_) | NotRunning::AnotherServer(_) => Self::Unreachable,
             },
-            Error::Transport(_) | Error::Refused { .. } => Self::Unreachable,
+            Error::Transport(_) | Error::Timeout { .. } | Error::Refused { .. } => {
+                Self::Unreachable
+            }
             Error::ContractVersion { .. } => Self::Incompatible,
             _ => Self::Failed,
         }
@@ -485,12 +486,7 @@ impl Link {
         .detach();
     }
 
-    fn connected(
-        &mut self,
-        net: Arc<Net>,
-        mut events: tokio::sync::mpsc::UnboundedReceiver<Event>,
-        cx: &mut Context<Self>,
-    ) {
+    fn connected(&mut self, net: Arc<Net>, mut events: EventReceiver, cx: &mut Context<Self>) {
         net.client.observe_call_errors(logs::rpc_error);
         let message = if self.connected_before {
             "WebSocket reconnected"
@@ -506,18 +502,30 @@ impl Link {
         self.say_when_quiet_ends(&net, cx);
         cx.emit(LinkEvent::Connected(net));
         cx.notify();
-        // The events, read on the runtime and handed to the foreground in
-        // bursts; their end is the session's.
-        let (forward, mut arrived) = futures::channel::mpsc::unbounded();
-        rt().spawn(async move {
-            while let Some(event) = events.recv().await {
-                if forward.unbounded_send(event).is_err() {
-                    break;
-                }
-            }
-        });
+        // Read directly from the bounded client event receiver on the foreground
+        // executor so a stalled UI triggers lag recovery instead of buffering
+        // without bound.
         self.attempt = Some(cx.spawn(async move |link, cx| {
-            while let Some(event) = arrived.next().await {
+            while let Some(item) = events.recv().await {
+                let event = match item {
+                    Ok(event) => event,
+                    Err(EventError::Lagged { dropped }) => {
+                        logs::event(
+                            "warn",
+                            "server events lagged; reconnecting",
+                            json!({ "dropped": dropped }),
+                        );
+                        break;
+                    }
+                    Err(EventError::MalformedFrame { reason }) => {
+                        logs::event(
+                            "warn",
+                            "malformed server event",
+                            json!({ "reason": reason }),
+                        );
+                        continue;
+                    }
+                };
                 if link
                     .update(cx, |link, cx| {
                         let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
@@ -546,12 +554,7 @@ impl Link {
     }
 
     #[cfg(test)]
-    pub(crate) fn connect(
-        &mut self,
-        net: Arc<Net>,
-        events: tokio::sync::mpsc::UnboundedReceiver<Event>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn connect(&mut self, net: Arc<Net>, events: EventReceiver, cx: &mut Context<Self>) {
         self.connected(net, events, cx);
     }
 }
@@ -782,6 +785,160 @@ mod tests {
                 unconnected(Some(step), &away(Why::Failed), false),
                 ("Updating your library…", Status::Working)
             );
+        }
+    }
+
+    mod event_stream_recovery {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use ritornel_client::Client;
+        use ritornel_contract::{EVENT_METHOD, Frame, Notification, ServerRole};
+        use tokio::sync::mpsc;
+
+        use super::*;
+
+        fn server_event_frame(revision: u64) -> String {
+            Frame::Notification(Notification {
+                method: EVENT_METHOD.to_owned(),
+                params: Some(json!({
+                    "topic": "servers",
+                    "server": {
+                        "serverId": "00000000-0000-7000-8000-000000000001",
+                        "name": "Hub",
+                        "role": "hub",
+                        "isThisServer": false,
+                        "reachable": true,
+                        "sinceMs": null,
+                        "contractVersion": 14,
+                        "minContractVersion": 14,
+                        "capabilities": [],
+                        "revision": revision,
+                    }
+                })),
+            })
+            .encode()
+        }
+
+        fn wait_for(
+            cx: &mut gpui::TestAppContext,
+            check: impl Fn(&mut gpui::TestAppContext) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if check(cx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for link state"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        #[gpui::test]
+        fn lag_transitions_link_to_away_and_reconnects(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let (net, events, to_client) = rt().block_on(async {
+                let (to_server, _from_client) = mpsc::channel::<String>(16);
+                let (to_client, from_server) = mpsc::channel::<String>(2048);
+                let mut client = Client::over_memory(to_server, from_server);
+                let events = client.take_events();
+                let net = Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub));
+                (net, events, to_client)
+            });
+
+            let received = Rc::new(Cell::new(0usize));
+            let received_flag = Rc::clone(&received);
+            let away_count = Rc::new(Cell::new(0usize));
+            let away_flag = Rc::clone(&away_count);
+            let link = cx.update(unlinked);
+            let _sub = cx.update(|cx| {
+                cx.subscribe(&link, move |_, event, _| match event {
+                    LinkEvent::Server(_) => received_flag.set(received_flag.get() + 1),
+                    LinkEvent::Away => away_flag.set(away_flag.get() + 1),
+                    _ => {}
+                })
+            });
+
+            // Connect first and verify steady-state event delivery before stalling.
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            rt().block_on(async {
+                assert!(to_client.send(server_event_frame(1)).await.is_ok());
+            });
+            wait_for(cx, |_| received.get() == 1);
+
+            // Stall the GPUI foreground while Tokio receives more than the ring's
+            // capacity, then resume foreground polling to observe lag recovery.
+            rt().block_on(async {
+                for revision in 2..=1101 {
+                    assert!(to_client.send(server_event_frame(revision)).await.is_ok());
+                }
+                while to_client.capacity() < to_client.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            // On `unlinked` (no launcher), disconnect emits `Away` once and
+            // `link.look(cx)` immediately emits `Away` a second time with
+            // `Why::Failed`, proving both the disconnect and reconnect dispatch ran.
+            wait_for(cx, |cx| {
+                away_count.get() >= 2
+                    && link.read_with(cx, |link, _| {
+                        link.net().is_none()
+                            && matches!(
+                                link.state,
+                                State::Away {
+                                    why: Why::Failed,
+                                    ..
+                                }
+                            )
+                    })
+            });
+            drop(to_client);
+        }
+
+        #[gpui::test]
+        fn malformed_event_keeps_session_connected(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let (net, events, to_client) = rt().block_on(async {
+                let (to_server, _from_client) = mpsc::channel::<String>(16);
+                let (to_client, from_server) = mpsc::channel::<String>(16);
+                let mut client = Client::over_memory(to_server, from_server);
+                let events = client.take_events();
+                let net = Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub));
+                (net, events, to_client)
+            });
+
+            let received = Rc::new(Cell::new(0usize));
+            let received_flag = Rc::clone(&received);
+            let away_seen = Rc::new(Cell::new(false));
+            let away_flag = Rc::clone(&away_seen);
+            let link = cx.update(unlinked);
+            let _sub = cx.update(|cx| {
+                cx.subscribe(&link, move |_, event, _| match event {
+                    LinkEvent::Server(_) => received_flag.set(received_flag.get() + 1),
+                    LinkEvent::Away => away_flag.set(true),
+                    _ => {}
+                })
+            });
+
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            rt().block_on(async {
+                let bad = Frame::Notification(Notification {
+                    method: EVENT_METHOD.to_owned(),
+                    params: Some(json!({ "topic": "playback", "state": "bogus" })),
+                })
+                .encode();
+                assert!(to_client.send(bad).await.is_ok());
+                assert!(to_client.send(server_event_frame(2)).await.is_ok());
+            });
+
+            wait_for(cx, |_| received.get() == 1);
+            assert!(!away_seen.get());
+            assert!(link.read_with(cx, |link, _| link.net().is_some()));
         }
     }
 }

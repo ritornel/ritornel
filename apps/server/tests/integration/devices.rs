@@ -816,7 +816,7 @@ async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
         assert!(again.device.attention.reasons.is_empty());
         // It was said as it went.
         let mut told = 0;
-        while let Some(event) = rig.client.try_next_event() {
+        while let Some(Ok(event)) = rig.client.try_next_event() {
             if let Event::Devices(event) = event
                 && event.device_id == device
             {
@@ -3362,7 +3362,7 @@ async fn other_devices_and_events_are_read_on_the_same_session_while_one_ejects(
         rig.ready(folder_id).await;
         // Drain setup events so the one we observe below comes from ejecting.
         let mut events = rig.client.take_events();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         rig.machine.slow.store(true, Ordering::SeqCst);
         let eject = command(player_id);
@@ -3383,7 +3383,7 @@ async fn other_devices_and_events_are_read_on_the_same_session_while_one_ejects(
             assert_eq!(listed.devices.len(), 2);
 
             loop {
-                let Some(event) = events.recv().await else {
+                let Some(Ok(event)) = events.recv().await else {
                     panic!("event stream closed before eject state event");
                 };
                 if let Event::Devices(event) = event
@@ -3444,7 +3444,7 @@ async fn other_devices_are_read_through_a_satellite_while_one_ejects() {
             .unwrap();
         desk_client.subscribe(&[Topic::Devices]).await.unwrap();
         let mut events = desk_client.take_events();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         rig.machine.slow.store(true, Ordering::SeqCst);
         let eject = command(player_id);
@@ -3469,7 +3469,7 @@ async fn other_devices_are_read_through_a_satellite_while_one_ejects() {
             assert_eq!(self_read.device.activity, SyncDeviceActivity::Ejecting);
 
             loop {
-                let Some(event) = events.recv().await else {
+                let Some(Ok(event)) = events.recv().await else {
                     panic!("satellite event stream closed before eject state event");
                 };
                 if let Event::Devices(event) = event
@@ -4022,7 +4022,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
         let mut listener = owner(rig.server()).await;
         listener.subscribe(&[Topic::Devices]).await.unwrap();
         let mut events = listener.take_events();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         rig.want_everything(device).await;
         let (outcome, after) = rig.synced(device, |ask| ask.begin_again = true).await;
@@ -4030,7 +4030,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
         assert_eq!((after.facts.tracks, after.facts.albums), (3, 1));
 
         loop {
-            let Some(event) = events.recv().await else {
+            let Some(Ok(event)) = events.recv().await else {
                 panic!("event stream closed before SyncDeviceChange::Music");
             };
             if let Event::Devices(ev) = event
@@ -4096,7 +4096,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
 
         // Add a 4th track to the same album: album group gains a pending Add
         // while the 3 on-device track rows themselves have no pending change.
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
         write_mp3(
             &rig.music().join("Tin Weather/04.mp3"),
             "a.mp3",
@@ -4463,7 +4463,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
         let mut listener = owner(rig.server()).await;
         listener.subscribe(&[Topic::Devices]).await.unwrap();
         let mut events = listener.take_events();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         // Start a second sync paused at RunPoint::Claimed (before open/freeze)
         // and then paused again at RunPoint::BeforeAction(1) (after action 0
@@ -4501,10 +4501,10 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
 
         // Changing sources while the run is busy emits `SyncDeviceChange::Music`
         // immediately (without waiting for the deferred replan).
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
         rig.set(device, |set| set.rules = Some(Vec::new())).await;
         loop {
-            let Some(event) = events.recv().await else {
+            let Some(Ok(event)) = events.recv().await else {
                 panic!("event stream closed before busy devices.set Music event");
             };
             if let Event::Devices(ev) = event
@@ -5317,11 +5317,11 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
             .subscribe(&[Topic::Devices, Topic::Library])
             .await
             .unwrap();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
         rig.set(device, |set| set.name = Some("Hiby Renamed".to_owned()))
             .await;
         loop {
-            match events.recv().await.expect("event stream open") {
+            match events.recv().await.expect("event stream open").unwrap() {
                 Event::Devices(ev)
                     if ev.device_id == device && ev.changed.contains(&SyncDeviceChange::Settings) =>
                 {
@@ -5333,13 +5333,13 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
                 _ => {}
             }
         }
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         rig.set(device, |set| set.log_clock = Some(SyncDeviceLogClock::Local))
             .await;
         let (mut saw_plays, mut saw_library_stats) = (false, false);
         while !(saw_plays && saw_library_stats) {
-            match events.recv().await.expect("event stream open") {
+            match events.recv().await.expect("event stream open").unwrap() {
                 Event::Devices(ev)
                     if ev.device_id == device && ev.changed.contains(&SyncDeviceChange::Plays) =>
                 {
@@ -5615,7 +5615,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         let mut listener = owner(rig.server()).await;
         listener.subscribe(&[Topic::Devices]).await.unwrap();
         let mut events = listener.take_events();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         let started = rig
             .sync(device, |ask| ask.begin_again = true)
@@ -5627,7 +5627,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         // clients watching `Plan` drop the stale preview even if the read fails.
         let mut saw_spent_plan_event = false;
         while !saw_spent_plan_event {
-            let Some(event) = events.recv().await else {
+            let Some(Ok(event)) = events.recv().await else {
                 panic!("event stream closed before post-run Plan event");
             };
             if let Event::Devices(ev) = event
@@ -8428,7 +8428,7 @@ async fn zune_mtp_heart_change_emits_ratings_library_event() {
             .subscribe(&[Topic::Library, Topic::Devices])
             .await
             .unwrap();
-        while events.try_recv().is_ok() {}
+        while events.try_recv().is_some() {}
 
         // Heart-only change (0 plays, rating 0 -> 8) must emit LibraryChange::Ratings!
         mtp.unplug();
@@ -8440,7 +8440,7 @@ async fn zune_mtp_heart_change_emits_ratings_library_event() {
 
         let mut saw_ratings = false;
         while !saw_ratings {
-            match events.recv().await.expect("event stream open") {
+            match events.recv().await.expect("event stream open").unwrap() {
                 Event::Library(ev) if ev.changed.contains(&LibraryChange::Ratings) => {
                     saw_ratings = true;
                 }

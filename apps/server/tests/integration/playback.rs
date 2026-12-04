@@ -99,7 +99,7 @@ async fn scan_music(client: &mut Client, folder: &Path) {
         .unwrap()
         .job;
     loop {
-        if let Event::Jobs(event) = client.next_event().await.unwrap()
+        if let Event::Jobs(event) = client.next_event().await.unwrap().unwrap()
             && event.job.job_id == job.job_id
             && event.job.state.ended()
         {
@@ -251,7 +251,7 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         let ids: Vec<Id> = window.entries.iter().map(|entry| entry.entry_id).collect();
         let (mut queue_events, mut entries) = (0, Vec::new());
         loop {
-            match client.next_event().await.unwrap() {
+            match client.next_event().await.unwrap().unwrap() {
                 Event::Queue(_) => queue_events += 1,
                 Event::Playback(event) => {
                     if let Some(entry) = event.state.entry_id

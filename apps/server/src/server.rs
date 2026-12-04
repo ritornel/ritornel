@@ -900,7 +900,7 @@ mod tests {
             h.subscribe(&[Topic::Jobs, Topic::Players]).await.unwrap();
             let scan = h.start_scan(key(), source.source_id).await.unwrap().job;
             loop {
-                if let Some(Event::Jobs(e)) = h.next_event().await
+                if let Some(Ok(Event::Jobs(e))) = h.next_event().await
                     && e.job.job_id == scan.job_id
                     && e.job.state.ended()
                 {
@@ -926,7 +926,7 @@ mod tests {
             .await
             .unwrap();
             loop {
-                if matches!(h.next_event().await, Some(Event::Players)) {
+                if matches!(h.next_event().await, Some(Ok(Event::Players))) {
                     break;
                 }
             }
@@ -971,7 +971,7 @@ mod tests {
             }
             let mut received = std::collections::BTreeSet::new();
             while received.len() < topics.len() {
-                let event = h.next_event().await.unwrap();
+                let event = h.next_event().await.unwrap().unwrap();
                 if event.topic().is_per_player() {
                     assert_eq!(event.player(), Some(desk.server_id()));
                     received.insert(event.topic());
