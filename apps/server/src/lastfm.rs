@@ -581,6 +581,10 @@ mod enabled {
             }
         }
 
+        fn has_pending_refused(&self) -> bool {
+            lock(&self.refused).is_some()
+        }
+
         fn pending_refused(&self) -> Option<SessionKey> {
             lock(&self.refused).clone()
         }
@@ -834,7 +838,11 @@ mod enabled {
         Failed(String),
     }
 
-    async fn flush_refused(state: &ScrobbleState, store: &impl ScrobbleStore) {
+    async fn flush_refused(
+        _turn: &tokio::sync::MutexGuard<'_, ()>,
+        state: &ScrobbleState,
+        store: &impl ScrobbleStore,
+    ) {
         let Some(key) = state.pending_refused() else {
             return;
         };
@@ -843,7 +851,12 @@ mod enabled {
         }
     }
 
-    async fn refuse_key(state: &ScrobbleState, store: &impl ScrobbleStore, key: SessionKey) {
+    async fn refuse_key(
+        _turn: &tokio::sync::MutexGuard<'_, ()>,
+        state: &ScrobbleState,
+        store: &impl ScrobbleStore,
+        key: SessionKey,
+    ) {
         if !store.refuse_session(&key).await {
             state.note_refused(key);
         }
@@ -869,7 +882,7 @@ mod enabled {
                 return Some(SETTLE);
             };
             let outgoing = match client {
-                Some(client) => playing_for(&lastfm.state, store, &began)
+                Some(client) => playing_for(&turn, &lastfm.state, store, &began)
                     .await
                     .map(|(appearance, session, playing)| (appearance, client, session, playing)),
                 None => None,
@@ -880,7 +893,7 @@ mod enabled {
                 && now().saturating_duration_since(began.at) <= STALE
                 && let Some((_, client, session, playing)) = outgoing
             {
-                Some(show(&lastfm.state, store, client, &session, &playing).await)
+                Some(show(&turn, &lastfm.state, store, client, &session, &playing).await)
             } else {
                 None
             };
@@ -900,11 +913,12 @@ mod enabled {
     }
 
     async fn playing_for(
+        turn: &tokio::sync::MutexGuard<'_, ()>,
         state: &ScrobbleState,
         store: &impl ScrobbleStore,
         began: &Began,
     ) -> Option<(Id, ServiceSession, Playing)> {
-        flush_refused(state, store).await;
+        flush_refused(turn, state, store).await;
         let session = store.session().await?;
         if session.scrobble_from_ms.is_none()
             || session.sign_in_again
@@ -921,6 +935,7 @@ mod enabled {
     }
 
     async fn show(
+        turn: &tokio::sync::MutexGuard<'_, ()>,
         state: &ScrobbleState,
         store: &impl ScrobbleStore,
         client: &impl ScrobbleClient,
@@ -931,7 +946,7 @@ mod enabled {
         match client.now_playing(&key, playing).await {
             Ok(()) => ShowOutcome::Shown,
             Err(NotShown::SignInAgain(_)) => {
-                refuse_key(state, store, key).await;
+                refuse_key(turn, state, store, key).await;
                 ShowOutcome::Refused
             }
             Err(NotShown::Failed(detail)) => ShowOutcome::Failed(detail),
@@ -1552,7 +1567,13 @@ mod enabled {
             return;
         };
         log_settled_earlier(recovered);
-        flush_refused(&lastfm.state, store).await;
+        // Persist any unrecorded refusal under the session turn so a delayed
+        // write cannot race with a same-key re-authentication.
+        if lastfm.state.has_pending_refused()
+            && let Some(turn) = lastfm.state.turn.batch().await
+        {
+            flush_refused(&turn, &lastfm.state, store).await;
+        }
         let Ok(client) = lastfm.client() else {
             return;
         };
@@ -1629,13 +1650,13 @@ mod enabled {
         store: &impl ScrobbleStore,
         client: &impl ScrobbleClient,
     ) -> BatchStep {
-        let Some(_turn) = state.turn.batch().await else {
+        let Some(turn) = state.turn.batch().await else {
             return BatchStep::Idle { recovered: 0 };
         };
         let Some(recovered) = record_unsettled(&state.unsettled, store).await else {
             return BatchStep::Idle { recovered: 0 };
         };
-        flush_refused(state, store).await;
+        flush_refused(&turn, state, store).await;
         let Some(session) = store.session().await else {
             return BatchStep::Idle { recovered };
         };
@@ -1712,7 +1733,7 @@ mod enabled {
                             None,
                         ),
                         Unsent::SignInAgain(detail) => {
-                            refuse_key(state, store, key).await;
+                            refuse_key(&turn, state, store, key).await;
                             (
                                 Settled::Later {
                                     detail,
@@ -2725,6 +2746,176 @@ mod enabled {
             assert_eq!(store.refused.lock().unwrap().as_slice(), ["KEY_A"]);
             assert!(!lastfm.state.is_refused("KEY_A"));
             assert_eq!(client.sent_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn scrobble_once_refusal_retry_serializes_with_same_key_sign_in() {
+            use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm, SESSION_KEY};
+
+            struct GatedRefuseStore {
+                inner: super::CoreScrobbleStore,
+                refuse_calls: AtomicUsize,
+                gate: Mutex<
+                    Option<(
+                        tokio::sync::oneshot::Sender<()>,
+                        tokio::sync::oneshot::Receiver<()>,
+                    )>,
+                >,
+            }
+
+            impl ScrobbleStore for GatedRefuseStore {
+                async fn session(&self) -> Option<ServiceSession> {
+                    self.inner.session().await
+                }
+
+                async fn held_for_import(&self, account: Id) -> bool {
+                    self.inner.held_for_import(account).await
+                }
+
+                async fn plan_deliveries(&self, account: Id, from_ms: i64) -> bool {
+                    self.inner.plan_deliveries(account, from_ms).await
+                }
+
+                async fn take_due(
+                    &self,
+                    account: Id,
+                    from_ms: i64,
+                    limit: usize,
+                ) -> Option<Vec<Due>> {
+                    self.inner.take_due(account, from_ms, limit).await
+                }
+
+                async fn settle(&self, settled: Vec<(i64, Settled)>) -> bool {
+                    self.inner.settle(settled).await
+                }
+
+                async fn refuse_session(&self, key: &SessionKey) -> bool {
+                    self.refuse_calls.fetch_add(1, Ordering::SeqCst);
+                    let gate = self.gate.lock().unwrap().take();
+                    if let Some((started, release)) = gate {
+                        let _ = started.send(());
+                        let _ = release.await;
+                    }
+                    self.inner.refuse_session(key).await
+                }
+
+                async fn playing(&self, appearance: Id) -> Option<(Id, Playing)> {
+                    self.inner.playing(appearance).await
+                }
+
+                fn now_ms(&self) -> i64 {
+                    self.inner.now_ms()
+                }
+            }
+
+            let fake = FakeLastfm::start("listener", Vec::new());
+            let (core, scratch) = crate::testing::core();
+            let core = Arc::new(core);
+            let account_id = Id::from_bytes([0x51; 16]);
+            core.with_stores(|stores| {
+                stores
+                    .server()
+                    .save_service_session(
+                        super::SERVICE,
+                        account_id,
+                        "listener",
+                        &ServiceKey::new(SESSION_KEY),
+                        false,
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+
+            let lastfm = Arc::new(Lastfm::new(
+                super::super::LastfmRun {
+                    credentials: Some(ritornel_lastfm::ApiCredentials::new(API_KEY, API_SECRET)),
+                    base_url: Some(fake.base_url()),
+                    ..Default::default()
+                },
+                scratch.path(),
+            ));
+            let sign_in_id = Id::from_bytes([0x52; 16]);
+            lastfm.begin_sign_in(sign_in_id).await.unwrap();
+            lastfm.state.note_refused(SessionKey::new(SESSION_KEY));
+
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let store = Arc::new(GatedRefuseStore {
+                inner: super::CoreScrobbleStore(Arc::clone(&core)),
+                refuse_calls: AtomicUsize::new(0),
+                gate: Mutex::new(Some((started_tx, release_rx))),
+            });
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let scrobble_task = {
+                let (lastfm, store, stop) =
+                    (Arc::clone(&lastfm), Arc::clone(&store), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    super::scrobble_once(&lastfm, store.as_ref(), &stop).await;
+                })
+            };
+            started_rx.await.unwrap();
+
+            // A concurrent sign-in that receives the same session key must wait
+            // on the session turn until the in-flight refusal write completes,
+            // so the stale refusal cannot set `sign_in_again = 1` afterward.
+            let sign_in_core = Arc::clone(&core);
+            let sign_in_lastfm = Arc::clone(&lastfm);
+            let sign_in_task = tokio::spawn(async move {
+                sign_in_lastfm
+                    .finish_sign_in(sign_in_id, move |account| {
+                        let core = Arc::clone(&sign_in_core);
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                core.with_stores(|stores| {
+                                    stores
+                                        .server()
+                                        .save_service_session(
+                                            super::SERVICE,
+                                            account_id,
+                                            &account.name,
+                                            &ServiceKey::new(account.key.expose()),
+                                            account.subscriber,
+                                        )
+                                        .unwrap();
+                                })
+                                .unwrap();
+                            })
+                            .await
+                            .unwrap();
+                            Ok(())
+                        }
+                    })
+                    .await
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !lastfm.state.turn.changing() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("same-key sign-in should wait behind the in-flight refusal turn");
+
+            release_tx.send(()).unwrap();
+            scrobble_task.await.unwrap();
+            assert_eq!(
+                sign_in_task.await.unwrap().unwrap(),
+                Some("listener".to_owned())
+            );
+
+            let saved = core
+                .with_stores(|stores| {
+                    stores
+                        .server()
+                        .service_session(super::SERVICE)
+                        .unwrap()
+                        .unwrap()
+                })
+                .unwrap();
+            assert!(!saved.sign_in_again);
+            assert!(!lastfm.state.is_refused(SESSION_KEY));
+            assert_eq!(store.refuse_calls.load(Ordering::SeqCst), 1);
         }
     }
 }
