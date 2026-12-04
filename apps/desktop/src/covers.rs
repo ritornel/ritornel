@@ -551,6 +551,22 @@ thread_local! {
     static PENDING_DROPS: std::cell::RefCell<PendingDrops> = Default::default();
 }
 
+/// Drops cached entries not in `keep` once `pictures` grows past `max`,
+/// returning the evicted images for atlas cleanup.
+pub(crate) fn prune_unprotected(
+    pictures: &mut HashMap<Id, Arc<RenderImage>>,
+    keep: &HashSet<Id>,
+    max: usize,
+) -> Vec<Arc<RenderImage>> {
+    if pictures.len() <= max {
+        return Vec::new();
+    }
+    pictures
+        .extract_if(|art, _| !keep.contains(art))
+        .map(|(_, image)| image)
+        .collect()
+}
+
 /// Drops `image` from every window's sprite atlas immediately when nothing else
 /// still holds a clone, or queues it for `flush_dropped` once the last external
 /// borrower lets go so it is never stranded in the atlas.
