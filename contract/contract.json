@@ -1963,6 +1963,34 @@
               "minimum": 0,
               "type": "integer"
             },
+            "hubCapabilities": {
+              "description": "On a satellite, the capability flags its hub advertises when known.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "hubContractVersion": {
+              "description": "On a satellite, the contract version its hub speaks when known.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "hubMinContractVersion": {
+              "description": "On a satellite, the minimum contract version its hub accepts when known.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "hubPermissions": {
               "description": "On a satellite, the permissions its hub link holds when known.",
               "items": {
@@ -1984,6 +2012,12 @@
                 "$ref": "#/$defs/fromServer/$defs/ListSupport"
               },
               "type": "array"
+            },
+            "minContractVersion": {
+              "description": "The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server accepts.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "name": {
               "description": "The server's display name. Text from another machine: display only.",
@@ -2010,6 +2044,13 @@
                 "null"
               ]
             },
+            "revision": {
+              "default": 0,
+              "description": "Monotonic server status revision matching [`ServerInfo::revision`].",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "role": {
               "$ref": "#/$defs/fromServer/$defs/ServerRole",
               "description": "The server's role."
@@ -2034,7 +2075,9 @@
             "serverId",
             "name",
             "role",
+            "revision",
             "contractVersion",
+            "minContractVersion",
             "capabilities",
             "limits",
             "lists",
@@ -6452,7 +6495,8 @@
             },
             "token": {
               "description": "The link session's token, which the satellite presents from now on.",
-              "type": "string"
+              "type": "string",
+              "x-ritornel-secret": true
             }
           },
           "required": [
@@ -6471,8 +6515,9 @@
               "type": "integer"
             },
             "link": {
-              "description": "The link to give the satellite: `link.join` takes it. It holds a secret, and works once.",
-              "type": "string"
+              "description": "The link to give the satellite: `link.manage` (`join`) takes it. It holds a secret, and works once.",
+              "type": "string",
+              "x-ritornel-secret": true
             }
           },
           "required": [
@@ -6484,13 +6529,64 @@
         "LinkListened": {
           "description": "The result of `link.listen`.",
           "properties": {
+            "commandId": {
+              "$ref": "#/$defs/fromServer/$defs/Id",
+              "description": "The command's ID: the idempotency key it was sent with."
+            },
+            "revision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            },
             "taken": {
               "$ref": "#/$defs/fromServer/$defs/ListenTaken",
               "description": "What became of it."
             }
           },
           "required": [
+            "commandId",
+            "status",
             "taken"
+          ],
+          "type": "object"
+        },
+        "LinkManaged": {
+          "description": "The result of `link.manage`: the receipt and this server's link status.",
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/fromServer/$defs/Id",
+              "description": "The command's ID: the idempotency key it was sent with."
+            },
+            "linkStatus": {
+              "$ref": "#/$defs/fromServer/$defs/LinkStatus",
+              "description": "This server's link status after the command."
+            },
+            "revision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "linkStatus"
           ],
           "type": "object"
         },
@@ -6512,7 +6608,8 @@
           "properties": {
             "token": {
               "description": "The new link session's token. The one the satellite holds works until this one is used.",
-              "type": "string"
+              "type": "string",
+              "x-ritornel-secret": true
             }
           },
           "required": [
@@ -6595,7 +6692,7 @@
           "type": "object"
         },
         "LinkStatus": {
-          "description": "The result of `link.status`, `link.join`, `link.unlink` and `link.rotate`.",
+          "description": "The result of `link.status`.",
           "properties": {
             "awake": {
               "$ref": "#/$defs/fromServer/$defs/Awake",
@@ -7121,7 +7218,8 @@
           "properties": {
             "token": {
               "description": "The token. It reads media and nothing else, and works until the session that asked for it ends.",
-              "type": "string"
+              "type": "string",
+              "x-ritornel-secret": true
             }
           },
           "required": [
@@ -9234,6 +9332,12 @@
               },
               "type": "array"
             },
+            "minContractVersion": {
+              "description": "The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server accepts.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "name": {
               "description": "The server's display name. Text from another machine: display only.",
               "type": "string"
@@ -9252,6 +9356,13 @@
                 "null"
               ]
             },
+            "revision": {
+              "default": 0,
+              "description": "Monotonic server status revision matching [`ServerInfo::revision`].",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "role": {
               "$ref": "#/$defs/fromServer/$defs/ServerRole",
               "description": "The server's role."
@@ -9265,7 +9376,9 @@
             "serverId",
             "name",
             "role",
+            "revision",
             "contractVersion",
+            "minContractVersion",
             "capabilities",
             "limits",
             "lists",
@@ -10821,13 +10934,60 @@
         "ServersEvent": {
           "description": "What an event on the `servers` topic carries.",
           "properties": {
+            "capabilities": {
+              "default": [],
+              "description": "The capability flags this server currently advertises.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "hubCapabilities": {
+              "description": "On a satellite whose hub is reachable, the capability flags its hub advertises.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "hubContractVersion": {
+              "description": "On a satellite whose hub is reachable, the contract version its hub speaks.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "hubMinContractVersion": {
+              "description": "On a satellite whose hub is reachable, the minimum contract version its hub accepts.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "hubPermissions": {
+              "description": "On a satellite whose hub is reachable, the permissions its hub link holds.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/Permission"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "server": {
               "$ref": "#/$defs/fromServer/$defs/ServerInfo",
               "description": "The server's status, whole. The client replaces its copy if this one's revision is higher."
             }
           },
           "required": [
-            "server"
+            "server",
+            "capabilities"
           ],
           "type": "object"
         },
@@ -11118,7 +11278,8 @@
           "properties": {
             "approvalUrl": {
               "description": "The address at Last.fm where the listener approves it. It carries the API key and a one-hour token, as Last.fm's desktop flow has it.",
-              "type": "string"
+              "type": "string",
+              "x-ritornel-secret": true
             },
             "signIn": {
               "$ref": "#/$defs/fromServer/$defs/Id",
@@ -11174,7 +11335,8 @@
             },
             "ticket": {
               "description": "The ticket: what goes in the query string of the socket's URL. It works once.",
-              "type": "string"
+              "type": "string",
+              "x-ritornel-secret": true
             }
           },
           "required": [
@@ -11779,6 +11941,17 @@
                 }
               ],
               "description": "The player ID from the request, if supplied."
+            },
+            "server": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/ServersEvent"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Current server and hub snapshot returned when subscribing to the local `servers` topic, closing any gap between `server.hello` and subscription."
             },
             "topics": {
               "description": "Topics held for the requested player, or local topics when the request omitted the player.",
@@ -17380,7 +17553,7 @@
           "description": "The params of `server.hello`: who is calling.",
           "properties": {
             "contractVersion": {
-              "description": "The [contract version](crate::CONTRACT_VERSION) the program was built with. A server refuses one that is not its own.",
+              "description": "The [contract version](crate::CONTRACT_VERSION) the program was built with.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -17388,6 +17561,12 @@
             "kind": {
               "$ref": "#/$defs/toServer/$defs/ClientKind",
               "description": "What sort of program it is."
+            },
+            "minContractVersion": {
+              "description": "The minimum [contract version](crate::MIN_CONTRACT_VERSION) the program accepts.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "name": {
               "description": "The program's name, such as `ritornelctl`. At most [`MAX_CLIENT_TEXT`] characters, and not empty.",
@@ -17413,7 +17592,8 @@
             "name",
             "kind",
             "version",
-            "contractVersion"
+            "contractVersion",
+            "minContractVersion"
           ],
           "type": "object"
         },
@@ -18079,24 +18259,6 @@
           },
           "type": "object"
         },
-        "LinkJoinParams": {
-          "description": "The params of `link.join`.",
-          "properties": {
-            "idempotencyKey": {
-              "$ref": "#/$defs/toServer/$defs/Id",
-              "description": "The command's ID, made by the client."
-            },
-            "link": {
-              "description": "The link `link.invite` gave on the hub.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "idempotencyKey",
-            "link"
-          ],
-          "type": "object"
-        },
         "LinkListenParams": {
           "description": "The params of `link.listen`: one listen a satellite's player recorded, as its outbox sends it, with the stamps of this send.",
           "properties": {
@@ -18130,6 +18292,85 @@
             "sentBoot"
           ],
           "type": "object"
+        },
+        "LinkManageParams": {
+          "description": "The params of `link.manage`.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Makes this server, which holds no library, the satellite of the hub that made `link`. It checks that the hub holds the key the link names before sending anything. A satellite joins its own hub again, as after the hub was restored or unlinked it, and its link is replaced in one step: the link it holds works until the new one is kept and used. Another hub is refused until this server is unlinked.",
+              "properties": {
+                "idempotencyKey": {
+                  "$ref": "#/$defs/toServer/$defs/Id",
+                  "description": "The command's ID, made by the client."
+                },
+                "link": {
+                  "description": "The link `link.invite` gave on the hub.",
+                  "type": "string",
+                  "x-ritornel-secret": true
+                },
+                "type": {
+                  "const": "join",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "idempotencyKey",
+                "link"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a hub, ends a satellite's link: its sessions are revoked and its connections closed, and its listens and its place in the library's registry stay. On a satellite, ends its own link to its hub, whether or not the hub answers: it holds no library again, and may join one. The hub is not told, and takes the satellite's token until it is unlinked there too.",
+              "properties": {
+                "idempotencyKey": {
+                  "$ref": "#/$defs/toServer/$defs/Id",
+                  "description": "The command's ID, made by the client."
+                },
+                "serverId": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/toServer/$defs/Id"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "On a hub, the satellite to unlink. On a satellite, left out or its hub's ID."
+                },
+                "type": {
+                  "const": "unlink",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "idempotencyKey"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a satellite, replaces its link's token with a new one from its hub, over the link's pinned TLS. The old token ends once the hub has seen the new one used. Answers `unavailable`, with the reason `rotation_unconfirmed`, when the new token is kept and the hub has not yet seen it: it will at the next connection.",
+              "properties": {
+                "idempotencyKey": {
+                  "$ref": "#/$defs/toServer/$defs/Id",
+                  "description": "The command's ID, made by the client."
+                },
+                "type": {
+                  "const": "rotate",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "idempotencyKey"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "LinkPingParams": {
           "description": "What a satellite tells its hub every few seconds with `link.ping`.",
@@ -18256,7 +18497,13 @@
           "description": "What a satellite sends to `POST /v1/link` to join: the invite's secret and who it is.",
           "properties": {
             "contractVersion": {
-              "description": "The [contract version](crate::CONTRACT_VERSION) the satellite speaks. A hub refuses another.",
+              "description": "The [contract version](crate::CONTRACT_VERSION) the satellite speaks.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minContractVersion": {
+              "description": "The minimum [contract version](crate::MIN_CONTRACT_VERSION) the satellite accepts.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -18266,7 +18513,7 @@
               "type": "string"
             },
             "proof": {
-              "description": "The signature, as 128 hex digits, of [`link_request_proof`] for the hub, this server, this contract version and this secret: proof that the satellite holds its key, which also binds what it asks to it.",
+              "description": "The signature, as 128 hex digits, of [`link_request_proof`] for the hub, this server, its contract range, and this secret: proof that the satellite holds its key, which also binds what it asks to it.",
               "type": "string"
             },
             "publicKey": {
@@ -18275,7 +18522,8 @@
             },
             "secret": {
               "description": "The invite's secret, as hex.",
-              "type": "string"
+              "type": "string",
+              "x-ritornel-secret": true
             },
             "serverId": {
               "$ref": "#/$defs/toServer/$defs/Id",
@@ -18288,20 +18536,8 @@
             "name",
             "publicKey",
             "proof",
-            "contractVersion"
-          ],
-          "type": "object"
-        },
-        "LinkRotateParams": {
-          "description": "The params of `link.rotate`.",
-          "properties": {
-            "idempotencyKey": {
-              "$ref": "#/$defs/toServer/$defs/Id",
-              "description": "The command's ID, made by the client."
-            }
-          },
-          "required": [
-            "idempotencyKey"
+            "contractVersion",
+            "minContractVersion"
           ],
           "type": "object"
         },
@@ -18328,30 +18564,6 @@
               "description": "A release, whose tracks are answered after them, in disc and track order."
             }
           },
-          "type": "object"
-        },
-        "LinkUnlinkParams": {
-          "description": "The params of `link.unlink`.",
-          "properties": {
-            "idempotencyKey": {
-              "$ref": "#/$defs/toServer/$defs/Id",
-              "description": "The command's ID, made by the client."
-            },
-            "serverId": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/toServer/$defs/Id"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "On a hub, the satellite to unlink. On a satellite, left out or its hub's ID."
-            }
-          },
-          "required": [
-            "idempotencyKey"
-          ],
           "type": "object"
         },
         "ListKind": {
@@ -20491,6 +20703,7 @@
           "type": "object"
         },
         "SetSyncDeviceParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.set`: what to change, each left out to keep it as it is. At least one is given.",
           "properties": {
             "coverPx": {
@@ -22039,15 +22252,60 @@
     1024
   ],
   "capabilities": {
+    "correctionsLookup": "corrections.lookup",
     "devices": "devices",
     "eventsLibrary": "events.library",
     "eventsServers": "events.servers",
+    "lastfm": "lastfm",
+    "link": "link",
     "lists": "lists",
     "mediaArt": "media.art",
     "playback": "playback",
     "players": "players"
   },
-  "contractVersion": 13,
+  "capabilityInfo": {
+    "corrections.lookup": {
+      "forwarded": true,
+      "since": 14
+    },
+    "devices": {
+      "forwarded": true,
+      "since": 14
+    },
+    "events.library": {
+      "forwarded": true,
+      "since": 14
+    },
+    "events.servers": {
+      "forwarded": false,
+      "since": 14
+    },
+    "lastfm": {
+      "forwarded": true,
+      "since": 14
+    },
+    "link": {
+      "forwarded": false,
+      "since": 14
+    },
+    "lists": {
+      "forwarded": true,
+      "since": 14
+    },
+    "media.art": {
+      "forwarded": false,
+      "since": 14
+    },
+    "playback": {
+      "forwarded": false,
+      "since": 14
+    },
+    "players": {
+      "forwarded": false,
+      "since": 14
+    }
+  },
+  "contractVersion": 14,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -22062,6 +22320,7 @@
   "methods": {
     "album.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22070,12 +22329,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/AlbumGetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/AlbumPage"
-      }
+      },
+      "since": 14
     },
     "artist.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22084,12 +22348,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ArtistGetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ArtistPage"
-      }
+      },
+      "since": 14
     },
     "artists.importPictures": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -22098,12 +22367,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ImportPicturesParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PicturesImported"
-      }
+      },
+      "since": 14
     },
     "artists.pictureFolders": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -22112,12 +22386,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PictureFolders"
-      }
+      },
+      "since": 14
     },
     "corrections.answer": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22126,12 +22405,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/AnswerParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/AnswerGot"
-      }
+      },
+      "since": 14
     },
     "corrections.answers": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22140,12 +22424,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/AnswersParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/AnswerList"
-      }
+      },
+      "since": 14
     },
     "corrections.confirm": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22154,12 +22443,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ConfirmParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Answered"
-      }
+      },
+      "since": 14
     },
     "corrections.decline": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22168,12 +22462,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/DeclineParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Answered"
-      }
+      },
+      "since": 14
     },
     "corrections.discs": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -22182,12 +22481,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/DiscsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DiscList"
-      }
+      },
+      "since": 14
     },
     "corrections.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22196,12 +22500,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ProposalGetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ProposalGot"
-      }
+      },
+      "since": 14
     },
     "corrections.keepApart": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22210,12 +22519,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/KeepApartParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Answered"
-      }
+      },
+      "since": 14
     },
     "corrections.list": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22224,12 +22538,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ProposalList"
-      }
+      },
+      "since": 14
     },
     "corrections.lookup": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22238,12 +22557,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LookupParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "corrections.lookup",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LookupDone"
-      }
+      },
+      "since": 14
     },
     "corrections.preview": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22252,12 +22576,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PreviewParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PreviewShown"
-      }
+      },
+      "since": 14
     },
     "corrections.summary": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22266,12 +22595,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/CorrectionsSummary"
-      }
+      },
+      "since": 14
     },
     "corrections.undo": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22280,12 +22614,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/UndoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Answered"
-      }
+      },
+      "since": 14
     },
     "devices.actions": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22294,12 +22633,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceActionsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceActions"
-      }
+      },
+      "since": 14
     },
     "devices.addFolder": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "library:write",
@@ -22309,12 +22653,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/AddSyncFolderParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceUpdated"
-      }
+      },
+      "since": 14
     },
     "devices.eject": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22323,12 +22672,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceCommandParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceDone"
-      }
+      },
+      "since": 14
     },
     "devices.forget": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22337,12 +22691,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceCommandParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceDone"
-      }
+      },
+      "since": 14
     },
     "devices.formats": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22351,12 +22710,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceFormats"
-      }
+      },
+      "since": 14
     },
     "devices.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22365,12 +22729,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceDetail"
-      }
+      },
+      "since": 14
     },
     "devices.list": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22379,12 +22748,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDevicesList"
-      }
+      },
+      "since": 14
     },
     "devices.music": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22393,12 +22767,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceMusicParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceMusic"
-      }
+      },
+      "since": 14
     },
     "devices.plays": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22407,12 +22786,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDevicePageParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDevicePlays"
-      }
+      },
+      "since": 14
     },
     "devices.resolve": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22421,12 +22805,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ResolveSyncDeviceParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceUpdated"
-      }
+      },
+      "since": 14
     },
     "devices.set": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22435,12 +22824,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SetSyncDeviceParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceUpdated"
-      }
+      },
+      "since": 14
     },
     "devices.sync": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22449,12 +22843,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDeviceSyncParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceStarted"
-      }
+      },
+      "since": 14
     },
     "devices.unmanaged": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22463,36 +22862,51 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SyncDevicePageParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "devices",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SyncDeviceUnmanaged"
-      }
+      },
+      "since": 14
     },
     "events.subscribe": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/TopicsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Subscriptions"
-      }
+      },
+      "since": 14
     },
     "events.unsubscribe": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/TopicsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Subscriptions"
-      }
+      },
+      "since": 14
     },
     "history.album": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22501,12 +22915,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HistoryAlbumParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryOf"
-      }
+      },
+      "since": 14
     },
     "history.albums": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22515,12 +22934,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HeardListParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HeardAlbums"
-      }
+      },
+      "since": 14
     },
     "history.artist": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22529,12 +22953,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HistoryArtistParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryOf"
-      }
+      },
+      "since": 14
     },
     "history.artists": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22543,12 +22972,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HeardListParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HeardArtists"
-      }
+      },
+      "since": 14
     },
     "history.export": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -22557,12 +22991,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HistoryExportParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryExported"
-      }
+      },
+      "since": 14
     },
     "history.onThisDay": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22571,12 +23010,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/OnThisDayParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/OnThisDay"
-      }
+      },
+      "since": 14
     },
     "history.rebuild": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22585,12 +23029,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HistoryRebuildParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryRebuilt"
-      }
+      },
+      "since": 14
     },
     "history.recent": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22599,12 +23048,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/HistoryRecentParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RecentPlays"
-      }
+      },
+      "since": 14
     },
     "history.setZones": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22613,12 +23067,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SetZonesParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ZonesSet"
-      }
+      },
+      "since": 14
     },
     "history.stream": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22627,12 +23086,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HistoryStream"
-      }
+      },
+      "since": 14
     },
     "history.track": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22641,12 +23105,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/TrackHistoryParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TrackHistory"
-      }
+      },
+      "since": 14
     },
     "history.zones": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22655,12 +23124,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ZonePeriods"
-      }
+      },
+      "since": 14
     },
     "identity.dryRun": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -22669,12 +23143,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/DryRunParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DryRun"
-      }
+      },
+      "since": 14
     },
     "identity.review": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -22683,12 +23162,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ReviewList"
-      }
+      },
+      "since": 14
     },
     "imports.apply": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22697,12 +23181,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ImportsRunParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportsJobStarted"
-      }
+      },
+      "since": 14
     },
     "imports.dryRun": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22711,12 +23200,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ImportsRunParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportsJobStarted"
-      }
+      },
+      "since": 14
     },
     "imports.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22725,12 +23219,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ImportsGetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportRun"
-      }
+      },
+      "since": 14
     },
     "imports.list": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22739,12 +23238,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportRuns"
-      }
+      },
+      "since": 14
     },
     "imports.stage": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22753,12 +23257,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ImportsStageParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportsStaged"
-      }
+      },
+      "since": 14
     },
     "imports.undo": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22767,12 +23276,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ImportsRunParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ImportsJobStarted"
-      }
+      },
+      "since": 14
     },
     "inspect.conflicts": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read",
@@ -22782,12 +23296,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/InspectConflictsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ConflictsReport"
-      }
+      },
+      "since": 14
     },
     "inspect.db": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "status:read",
@@ -22797,12 +23316,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/DbInspection"
-      }
+      },
+      "since": 14
     },
     "inspect.entity": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22811,12 +23335,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/InspectEntityParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/EntityProvenance"
-      }
+      },
+      "since": 14
     },
     "inspect.play": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22825,12 +23354,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/InspectPlayParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlayProvenance"
-      }
+      },
+      "since": 14
     },
     "inspect.runtime": {
       "kind": "query",
+      "linkAccess": "hub_to_satellite",
       "linkOnly": false,
       "needs": [
         "status:read",
@@ -22840,12 +23374,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/InspectRuntimeParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RuntimeSnapshot"
-      }
+      },
+      "since": 14
     },
     "inspect.table": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage",
@@ -22855,12 +23394,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/InspectTableParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TablePage"
-      }
+      },
+      "since": 14
     },
     "jobs.cancel": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22869,12 +23413,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/JobCancelParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobCancelled"
-      }
+      },
+      "since": 14
     },
     "jobs.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -22883,12 +23432,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/JobGetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobDetail"
-      }
+      },
+      "since": 14
     },
     "jobs.list": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -22897,12 +23451,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobsList"
-      }
+      },
+      "since": 14
     },
     "lastfm.report": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -22911,12 +23470,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LastfmReportParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lastfm",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LastfmReport"
-      }
+      },
+      "since": 14
     },
     "lastfm.setScrobbling": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "services:connect"
@@ -22925,12 +23489,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ScrobblingParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lastfm",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ScrobblingSet"
-      }
+      },
+      "since": 14
     },
     "lastfm.signInFinish": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "services:connect"
@@ -22939,12 +23508,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SignInFinishParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lastfm",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SignInFinished"
-      }
+      },
+      "since": 14
     },
     "lastfm.signInStart": {
       "kind": "session",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "services:connect"
@@ -22953,12 +23527,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lastfm",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SignInStarted"
-      }
+      },
+      "since": 14
     },
     "lastfm.signOut": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "services:connect"
@@ -22967,12 +23546,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/KeyParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lastfm",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SignedOut"
-      }
+      },
+      "since": 14
     },
     "lastfm.status": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -22981,12 +23565,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LastfmStatus"
-      }
+      },
+      "since": 14
     },
     "lastfm.sync": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -22995,12 +23584,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LastfmSyncParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lastfm",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LastfmSyncStarted"
-      }
+      },
+      "since": 14
     },
     "library.create": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage"
@@ -23009,12 +23603,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LibraryCreateParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibraryCreated"
-      }
+      },
+      "since": 14
     },
     "library.revisions": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -23023,12 +23622,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LibraryRevisionsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibraryRevisionsPage"
-      }
+      },
+      "since": 14
     },
     "library.search": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23037,12 +23641,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SearchParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SearchResults"
-      }
+      },
+      "since": 14
     },
     "library.setSettings": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -23051,12 +23660,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SetLibrarySettingsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibrarySettingsSet"
-      }
+      },
+      "since": 14
     },
     "library.setWatching": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -23065,12 +23679,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/WatchingParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/WatchingSet"
-      }
+      },
+      "since": 14
     },
     "library.settings": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -23079,12 +23698,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibrarySettings"
-      }
+      },
+      "since": 14
     },
     "library.stats": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23093,24 +23717,34 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LibraryStats"
-      }
+      },
+      "since": 14
     },
     "link.confirm": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/NoParams"
-      }
+      },
+      "since": 14
     },
     "link.copies": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [
         "library:read"
@@ -23119,12 +23753,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkCopiesParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkCopies"
-      }
+      },
+      "since": 14
     },
     "link.event": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [
         "library:read",
@@ -23134,12 +23773,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkPlayerEvent"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/NoParams"
-      }
+      },
+      "since": 14
     },
     "link.handoff": {
       "kind": "session",
+      "linkAccess": "hub_to_satellite",
       "linkOnly": true,
       "needs": [
         "playback:control"
@@ -23148,12 +23792,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkHandoffParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/HandoffResult"
-      }
+      },
+      "since": 14
     },
     "link.invite": {
       "kind": "session",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "access:manage"
@@ -23162,26 +23811,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkInviteParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": true,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkInvite"
-      }
-    },
-    "link.join": {
-      "kind": "command",
-      "linkOnly": false,
-      "needs": [
-        "access:manage"
-      ],
-      "onSatellite": "local",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/LinkJoinParams"
       },
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/LinkStatus"
-      }
+      "since": 14
     },
     "link.listen": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [
         "library:read",
@@ -23191,12 +23831,36 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkListenParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkListened"
-      }
+      },
+      "since": 14
+    },
+    "link.manage": {
+      "kind": "command",
+      "linkAccess": "none",
+      "linkOnly": false,
+      "needs": [
+        "access:manage"
+      ],
+      "onSatellite": "local",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/LinkManageParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/LinkManaged"
+      },
+      "since": 14
     },
     "link.ping": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [
         "status:read"
@@ -23205,38 +23869,34 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkPingParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkPinged"
-      }
+      },
+      "since": 14
     },
     "link.renew": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkRenewParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkRenewed"
-      }
-    },
-    "link.rotate": {
-      "kind": "command",
-      "linkOnly": false,
-      "needs": [
-        "access:manage"
-      ],
-      "onSatellite": "local",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/LinkRotateParams"
       },
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/LinkStatus"
-      }
+      "since": 14
     },
     "link.status": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -23245,12 +23905,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkStatus"
-      }
+      },
+      "since": 14
     },
     "link.tracks": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": true,
       "needs": [
         "library:read"
@@ -23259,26 +23924,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/LinkTracksParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/LinkTracks"
-      }
-    },
-    "link.unlink": {
-      "kind": "command",
-      "linkOnly": false,
-      "needs": [
-        "access:manage"
-      ],
-      "onSatellite": "local",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/LinkUnlinkParams"
       },
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/LinkStatus"
-      }
+      "since": 14
     },
     "list.close": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23287,12 +23943,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ViewParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lists",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ListClosed"
-      }
+      },
+      "since": 14
     },
     "list.locate": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23301,12 +23962,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ListLocateParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lists",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ListLocated"
-      }
+      },
+      "since": 14
     },
     "list.open": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23315,12 +23981,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ListOpenParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lists",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ListOpened"
-      }
+      },
+      "since": 14
     },
     "list.sections": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23329,12 +24000,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ViewParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lists",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ListSections"
-      }
+      },
+      "since": 14
     },
     "list.window": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23343,12 +24019,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ListWindowParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "lists",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ListWindow"
-      }
+      },
+      "since": 14
     },
     "media.token": {
       "kind": "session",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23357,12 +24038,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/MediaToken"
-      }
+      },
+      "since": 14
     },
     "playback.get": {
       "kind": "query",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23371,12 +24057,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackGetParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackState"
-      }
+      },
+      "since": 14
     },
     "playback.jump": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23385,12 +24076,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackJumpParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.move": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23399,12 +24095,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackMoveParams"
       },
+      "playerRouted": false,
+      "requiresCapability": "players",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Receipt"
-      }
+      },
+      "since": 14
     },
     "playback.pause": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23413,12 +24114,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackCommandParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.play": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23427,12 +24133,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackPlayParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.resume": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23441,12 +24152,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackCommandParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.seek": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23455,12 +24171,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackSeekParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.set": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23469,12 +24190,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackSetParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.setMediaTarget": {
       "kind": "session",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23483,12 +24209,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/MediaTarget"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/MediaTarget"
-      }
+      },
+      "since": 14
     },
     "playback.skip": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23497,12 +24228,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackSkipParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "playback.stop": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23511,24 +24247,34 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/PlaybackCommandParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "players.list": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlayersList"
-      }
+      },
+      "since": 14
     },
     "queue.add": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23537,12 +24283,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/QueueAddParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "queue.clear": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23551,12 +24302,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/QueueClearParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "queue.move": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23565,12 +24321,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/QueueMoveParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "queue.remove": {
       "kind": "command",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23579,12 +24340,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/QueueRemoveParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/PlaybackChanged"
-      }
+      },
+      "since": 14
     },
     "queue.window": {
       "kind": "query",
+      "linkAccess": "bidirectional",
       "linkOnly": false,
       "needs": [
         "playback:control"
@@ -23593,12 +24359,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/QueueWindowParams"
       },
+      "playerRouted": true,
+      "requiresCapability": "playback",
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/QueueWindow"
-      }
+      },
+      "since": 14
     },
     "ratings.set": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -23607,12 +24378,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/RatingSetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/RatingSet"
-      }
+      },
+      "since": 14
     },
     "record.dismiss": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -23621,12 +24397,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/DismissParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Dismissed"
-      }
+      },
+      "since": 14
     },
     "scan.start": {
       "kind": "command",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:write"
@@ -23635,12 +24416,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ScanStartParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ScanStarted"
-      }
+      },
+      "since": 14
     },
     "server.backup": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage"
@@ -23649,24 +24435,34 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/BackupParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/BackedUp"
-      }
+      },
+      "since": 14
     },
     "server.hello": {
       "kind": "session",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/HelloParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/Descriptor"
-      }
+      },
+      "since": 14
     },
     "server.logs": {
       "kind": "query",
+      "linkAccess": "hub_to_satellite",
       "linkOnly": false,
       "needs": [
         "status:read",
@@ -23677,12 +24473,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/ServerLogsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerLogs"
-      }
+      },
+      "since": 14
     },
     "server.setSettings": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage"
@@ -23691,12 +24492,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SetServerSettingsParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerSettingsSet"
-      }
+      },
+      "since": 14
     },
     "server.settings": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage"
@@ -23705,12 +24511,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerSettings"
-      }
+      },
+      "since": 14
     },
     "server.status": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -23719,24 +24530,34 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServerStatus"
-      }
+      },
+      "since": 14
     },
     "servers.list": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [],
       "onSatellite": "local",
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/ServersList"
-      }
+      },
+      "since": 14
     },
     "sources.add": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -23745,12 +24566,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SourcesAddParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SourceAdded"
-      }
+      },
+      "since": 14
     },
     "sources.list": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "status:read"
@@ -23759,12 +24585,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/NoParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SourcesList"
-      }
+      },
+      "since": 14
     },
     "sources.tracks": {
       "kind": "query",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "folders:manage"
@@ -23773,12 +24604,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/SourcesTracksParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/SourceTracks"
-      }
+      },
+      "since": 14
     },
     "tracks.get": {
       "kind": "query",
+      "linkAccess": "satellite_to_hub",
       "linkOnly": false,
       "needs": [
         "library:read"
@@ -23787,12 +24623,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/TrackGetParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/TrackDetail"
-      }
+      },
+      "since": 14
     },
     "transcode.prune": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage"
@@ -23801,12 +24642,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/TranscodePruneParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobStarted"
-      }
+      },
+      "since": 14
     },
     "transcode.start": {
       "kind": "command",
+      "linkAccess": "none",
       "linkOnly": false,
       "needs": [
         "server:manage"
@@ -23815,11 +24661,17 @@
       "params": {
         "$ref": "#/$defs/toServer/$defs/TranscodeParams"
       },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/JobStarted"
-      }
+      },
+      "since": 14
     }
   },
+  "minContractVersion": 14,
+  "nonceParam": "nonce",
   "permissions": [
     "library:read",
     "library:write",

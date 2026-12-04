@@ -81,7 +81,7 @@ impl Permission {
         }
     }
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         match self {
             Self::LibraryRead => 1 << 0,
             Self::LibraryWrite => 1 << 1,
@@ -166,18 +166,18 @@ impl TokenRole {
 
 /// A compact, copyable set of [`Permission`] values held by a session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PermissionSet(u8);
+pub struct PermissionSet(u16);
 
 impl PermissionSet {
     /// No permissions.
     pub const EMPTY: Self = Self(0);
 
     /// Every permission.
-    pub const ALL: Self = Self(u8::MAX);
+    pub const ALL: Self = Self::from_slice(Permission::ALL);
 
     /// A set containing every permission in `permissions`.
     pub const fn from_slice(mut permissions: &[Permission]) -> Self {
-        let mut bits = 0u8;
+        let mut bits = 0u16;
         while let Some((first, rest)) = permissions.split_first() {
             bits |= first.bit();
             permissions = rest;
@@ -299,5 +299,7 @@ mod tests {
         assert!(!personal.contains_any(&[Permission::FoldersManage, Permission::AccessManage]));
         assert!(PermissionSet::ALL.is_superset_of(personal));
         assert!(!personal.is_superset_of(PermissionSet::ALL));
+        assert_eq!(std::mem::size_of::<PermissionSet>(), 2);
+        assert_eq!(PermissionSet::ALL.0, 0x00ff);
     }
 }

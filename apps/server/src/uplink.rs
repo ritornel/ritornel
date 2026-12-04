@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, HubStatus, Id, Permission,
-    PresenceHello, RpcError, ServerRole, Topic,
+    CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, HubStatus, Id,
+    MIN_CONTRACT_VERSION, Permission, PresenceHello, RpcError, ServerRole, Topic,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{Clock, HubLink, SessionToken};
@@ -68,6 +68,10 @@ struct Reach {
     failed_at_ms: Option<i64>,
     /// Whether the hub advertised portable sync, once it has answered hello.
     portable_sync: Option<bool>,
+    /// The hub's advertised contract range, capabilities, and link-session
+    /// permissions, refreshed on each `server.hello` and cleared atomically
+    /// when lost.
+    hub_info: Option<HubInfo>,
     /// Number of times the link recovered from an unreachable state since start.
     reconnects: u64,
     /// Round-trip time of the last `link.ping` answer, in milliseconds.
@@ -100,6 +104,16 @@ enum Subscribe {
     All,
 }
 
+/// The contract version, compatibility floor, capabilities, and link-session
+/// permissions advertised by this satellite's hub on its latest `server.hello`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HubInfo {
+    pub(crate) contract_version: u32,
+    pub(crate) min_contract_version: u32,
+    pub(crate) capabilities: Vec<String>,
+    pub(crate) permissions: Vec<Permission>,
+}
+
 /// A satellite's link to its hub.
 #[derive(Debug)]
 pub(crate) struct Uplink {
@@ -121,9 +135,6 @@ pub(crate) struct Uplink {
     /// [`HUB_CALL_WAIT`](crate::bounds::HUB_CALL_WAIT), but for a test.
     call_wait: std::time::Duration,
     reach: Mutex<Reach>,
-    /// The permissions the hub granted this satellite's link session, once
-    /// observed from `server.hello`.
-    hub_permissions: Mutex<Option<Vec<Permission>>>,
     /// Each client session's connection, by the session's ID.
     sessions: Arc<Mutex<HashMap<u64, Arc<Client>>>>,
     /// The sessions whose connection the hub closed while they followed
@@ -174,7 +185,6 @@ impl Uplink {
             clock,
             call_wait,
             reach: Mutex::default(),
-            hub_permissions: Mutex::default(),
             sessions: Arc::default(),
             cut: Arc::default(),
             changes: tokio::sync::watch::Sender::new(0),
@@ -440,20 +450,35 @@ impl Uplink {
         error
     }
 
-    /// The hub answered: on a connection just opened to `route`, or on one
-    /// already open.
-    fn answered(&self, route: Option<(String, SocketAddr)>) {
+    /// Records that the hub answered, updating reachability and (when given)
+    /// its hello metadata in one transition. Returns `false` without marking
+    /// the hub reachable if no `hub_info` is currently held and none was given,
+    /// so reachability and advertised hub metadata never disagree.
+    fn answered(&self, route: Option<(String, SocketAddr)>, info: Option<HubInfo>) -> bool {
         let now = self.clock.now_ms();
         let mut reach = lock(&self.reach);
+        let mut info_changed = false;
+        if let Some(next_info) = info {
+            reach.portable_sync = Some(
+                next_info
+                    .capabilities
+                    .iter()
+                    .any(|flag| flag == ritornel_contract::capability::DEVICES),
+            );
+            info_changed = reach.hub_info.as_ref() != Some(&next_info);
+            reach.hub_info = Some(next_info);
+        } else if reach.hub_info.is_none() {
+            return false;
+        }
         if reach.answers == Some(false) {
             reach.reconnects = reach.reconnects.saturating_add(1);
             self.recovered
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        if reach.answers != Some(true) {
+        let answers_changed = reach.answers != Some(true);
+        if answers_changed {
             info!(hub = %self.link.hub, "the hub answers");
             reach.since_ms = Some(now);
-            self.changes.send_modify(|count| *count += 1);
         }
         reach.answers = Some(true);
         if let Some((via, address)) = route {
@@ -465,19 +490,28 @@ impl Uplink {
         }
         reach.problem = None;
         reach.failed_at_ms = None;
+        drop(reach);
+        if answers_changed || info_changed {
+            self.changes.send_modify(|count| *count += 1);
+        }
+        true
     }
 
     fn lost(&self, why: &str) {
         let mut reach = lock(&self.reach);
-        if reach.answers != Some(false) {
+        let had_info = reach.hub_info.take().is_some();
+        let answers_changed = reach.answers != Some(false);
+        if answers_changed {
             warn!(hub = %self.link.hub, problem = why, "the hub does not answer");
             reach.since_ms = Some(self.clock.now_ms());
-            self.changes.send_modify(|count| *count += 1);
         }
         reach.answers = Some(false);
         reach.problem = Some(why.to_owned());
-        *lock(&self.hub_permissions) = None;
         self.media.empty();
+        drop(reach);
+        if answers_changed || had_info {
+            self.changes.send_modify(|count| *count += 1);
+        }
     }
 
     /// Opens a connection to the hub at `address`, over TLS pinned to the
@@ -512,16 +546,28 @@ impl Uplink {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn hub_syncs_devices(&self) -> Option<bool> {
-        lock(&self.reach).portable_sync
+    /// Atomic snapshot of the hub's last-known device-sync support and current
+    /// advertised hello metadata, read under one `reach` lock.
+    pub(crate) fn snapshot(&self) -> (Option<bool>, Option<HubInfo>) {
+        let reach = lock(&self.reach);
+        (reach.portable_sync, reach.hub_info.clone())
     }
 
-    /// The permissions this satellite's link session holds at its hub, when known.
-    pub(crate) fn hub_permissions(&self) -> Option<Vec<Permission>> {
-        lock(&self.hub_permissions).clone()
+    #[cfg(test)]
+    pub(crate) fn answered_for_test(&self, info: HubInfo) {
+        self.answered(None, Some(info));
     }
 
-    async fn hello(&self, client: &Client, presence: Option<PresenceHello>) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn lost_for_test(&self, why: &str) {
+        self.lost(why);
+    }
+
+    async fn hello(
+        &self,
+        client: &Client,
+        presence: Option<PresenceHello>,
+    ) -> Result<HubInfo, String> {
         let name = self.name.borrow().clone();
         let descriptor = client
             .hello(&HelloParams {
@@ -530,24 +576,43 @@ impl Uplink {
                 kind: ClientKind::Server,
                 version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .map_err(|error| match &error {
-                // The hub says which version it speaks, so the satellite
+                // The hub says which contract range it speaks, so the satellite
                 // can say which of the two to update.
                 ritornel_client::Error::Call(refused)
                     if refused.kind() == ErrorCode::Unsupported =>
                 {
-                    refused
-                        .data
-                        .details
-                        .get("contractVersion")
-                        .and_then(Value::as_u64)
-                        .and_then(|version| u32::try_from(version).ok())
-                        .map_or_else(
-                            || error.to_string(),
-                            |hub| link::versions_differ(hub, CONTRACT_VERSION),
-                        )
+                    let version = |key| {
+                        refused
+                            .data
+                            .details
+                            .get(key)
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                    };
+                    let hub = version("contractVersion");
+                    hub.zip(version("minContractVersion").or(hub)).map_or_else(
+                        || error.to_string(),
+                        |(hub, hub_min)| {
+                            link::versions_incompatible(
+                                hub,
+                                hub_min,
+                                CONTRACT_VERSION,
+                                MIN_CONTRACT_VERSION,
+                            )
+                        },
+                    )
+                }
+                ritornel_client::Error::ContractVersion { server, server_min } => {
+                    link::versions_incompatible(
+                        *server,
+                        *server_min,
+                        CONTRACT_VERSION,
+                        MIN_CONTRACT_VERSION,
+                    )
                 }
                 _ => error.to_string(),
             })?;
@@ -559,13 +624,12 @@ impl Uplink {
         if descriptor.server.role != ServerRole::Hub {
             return Err("that server is no longer a library's hub".to_owned());
         }
-        lock(&self.reach).portable_sync = Some(
-            descriptor
-                .server
-                .has(ritornel_contract::capability::DEVICES),
-        );
-        *lock(&self.hub_permissions) = Some(descriptor.permissions);
-        Ok(())
+        Ok(HubInfo {
+            contract_version: descriptor.server.contract_version,
+            min_contract_version: descriptor.server.min_contract_version,
+            capabilities: descriptor.server.capabilities,
+            permissions: descriptor.permissions,
+        })
     }
 
     /// Opens a connection to the hub on the first route that works, and
@@ -587,27 +651,40 @@ impl Uplink {
         let ordinary = presence.is_none();
         match link::first_answer(candidates, |address| async move {
             let client = self.open(address, !ordinary).await?;
-            if ordinary {
-                self.hello(&client, None).await?;
-            }
-            Ok(client)
+            let info = if ordinary {
+                Some(self.hello(&client, None).await?)
+            } else {
+                None
+            };
+            Ok((client, info))
         })
         .await
         {
-            Ok((via, address, client)) => {
+            Ok((via, address, (client, ordinary_info))) => {
                 // Only the winning route may register a presence socket.
-                if let Some(presence) = presence {
-                    let hello = tokio::time::timeout(
-                        link::CONNECT_WAIT,
-                        self.hello(&client, Some(presence)),
-                    )
-                    .await;
-                    if let Err(why) = hello.map_err(|e| e.to_string()).and_then(|answer| answer) {
+                let info = match (presence, ordinary_info) {
+                    (Some(presence), _) => {
+                        let hello = tokio::time::timeout(
+                            link::CONNECT_WAIT,
+                            self.hello(&client, Some(presence)),
+                        )
+                        .await;
+                        match hello.map_err(|e| e.to_string()).and_then(|answer| answer) {
+                            Ok(info) => info,
+                            Err(why) => {
+                                self.lost(&why);
+                                return Err(why);
+                            }
+                        }
+                    }
+                    (None, Some(info)) => info,
+                    (None, None) => {
+                        let why = "the hub did not answer hello".to_owned();
                         self.lost(&why);
                         return Err(why);
                     }
-                }
-                self.answered(Some((via, address)));
+                };
+                self.answered(Some((via, address)), Some(info));
                 return Ok(client);
             }
             Err(failed) => tried.extend(failed),
@@ -627,11 +704,11 @@ impl Uplink {
         match result {
             // An answer, even a refusal, is the hub answering.
             Ok(value) => {
-                self.answered(None);
+                let _ = self.answered(None, None);
                 Ok(value)
             }
             Err(ritornel_client::Error::Call(error)) => {
-                self.answered(None);
+                let _ = self.answered(None, None);
                 Err(error)
             }
             // Cut short by the stop: the hub was not given the time to
@@ -1284,13 +1361,28 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                             Ok(Ok(_)) => {
                                 ping_ok.store(true, Ordering::Release);
                                 uplink.record_rtt(ping_started.elapsed());
-                                uplink.answered(None);
+                                if !uplink.answered(None, None) {
+                                    match tokio::time::timeout(
+                                        uplink.call_wait,
+                                        uplink.hello(&client, None),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(info)) => {
+                                            let _ = uplink.answered(None, Some(info));
+                                        }
+                                        _ => {
+                                            uplink.lost("the hub did not answer hello");
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             Ok(Err(ritornel_client::Error::Call(_))) => {
                                 // Even a refusal is an answer. Back off before trying again.
                                 refused.store(true, Ordering::Release);
                                 uplink.record_rtt(ping_started.elapsed());
-                                uplink.answered(None);
+                                let _ = uplink.answered(None, None);
                                 break;
                             }
                             _ => {
@@ -1301,8 +1393,11 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
                         tokio::select! {
                             _ = name.changed() => {
                                 // A hello on the live link updates the name without interrupting playback presence.
-                                if !matches!(tokio::time::timeout(uplink.call_wait, uplink.hello(&client, None)).await, Ok(Ok(()))) {
-                                    break;
+                                match tokio::time::timeout(uplink.call_wait, uplink.hello(&client, None)).await {
+                                    Ok(Ok(info)) => {
+                                        let _ = uplink.answered(None, Some(info));
+                                    }
+                                    _ => break,
                                 }
                             }
                             _ = events.recv() => {

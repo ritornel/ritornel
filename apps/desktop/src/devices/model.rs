@@ -22,7 +22,7 @@ use ritornel_contract::methods::{
     DevicesUnmanaged, JobsCancel, ListClose, ListOpen, Method,
 };
 use ritornel_contract::{
-    AddSyncFolderParams, ErrorCode, Event, Id, JobCancelParams, ListOpenParams, NoParams,
+    AddSyncFolderParams, ErrorCode, Event, Id, JobCancelParams, ListOpenParams, NoParams, Patch,
     Predicate, ResolveSyncDeviceParams, Row, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind,
     SyncDeviceActionState, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
     SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceDetail,
@@ -2374,7 +2374,7 @@ impl Devices {
         };
         let key = key.map(str::to_owned);
         self.sets.entry(id).or_default().icon = Some(key.clone());
-        self.queue(id, |params| params.icon_key = Some(key), cx);
+        self.queue(id, |params| params.icon_key = Patch::from_option(key), cx);
     }
 
     pub(crate) fn ignore(&mut self, ignored: bool, cx: &mut Context<Self>) {
@@ -2719,23 +2719,23 @@ fn changes(device_id: Id) -> SetSyncDeviceParams {
         idempotency_key: device_id,
         device_id,
         name: None,
-        icon_key: None,
+        icon_key: Patch::Omit,
         ignored: None,
         rules: None,
         expected_rules_revision: None,
         format: None,
         folder_purpose: None,
-        cover_px: None,
+        cover_px: Patch::Omit,
         id3v1: None,
-        reserve_bytes: None,
-        limit_bytes: None,
+        reserve_bytes: Patch::Omit,
+        limit_bytes: Patch::Omit,
         when_full: None,
         on_connect: None,
         on_library_change: None,
         read_plays: None,
         scrobble_plays: None,
         log_clock: None,
-        remind_after_days: None,
+        remind_after_days: Patch::Omit,
     }
 }
 

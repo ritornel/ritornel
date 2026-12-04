@@ -8,17 +8,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    LibraryStats, LinkInvite, LinkJoin, LinkListen, LinkPing, LinkStatusCall, PlaybackGet,
+    LibraryStats, LinkInvite, LinkListen, LinkManage, LinkPing, LinkStatusCall, PlaybackGet,
     PlaybackPause, PlaybackPlay, QueueWindow, RatingsSet, ServerSetSettings, ServerSettingsCall,
     SourcesAdd,
 };
 use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, InviteLink,
-    LinkInviteParams, LinkJoinParams, LinkListenParams, LinkPingParams, LinkRequest, LinkStatus,
-    ListKind, ListOpenParams, ListenTaken, NoParams, Permission, PermissionSet, PlaySource,
-    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind,
-    Query, QueueWindowParams, RatingSetParams, Row, ServerRole, SetBy, SetServerSettingsParams,
-    SourcesAddParams, TokenRole, Topic, Window, capability, hex, link_request_proof, route,
+    LinkInviteParams, LinkListenParams, LinkManageParams, LinkPingParams, LinkRequest, LinkStatus,
+    ListKind, ListOpenParams, ListenTaken, MIN_CONTRACT_VERSION, NoParams, Permission,
+    PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams,
+    PlaybackStatus, PlayerKind, Query, QueueWindowParams, RatingSetParams, Row, SecretString,
+    SecretUrl, ServerRole, SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic,
+    Window, capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -162,6 +163,7 @@ async fn client(scratch: &Scratch, name: &str, server: &Server) -> Client {
             kind: ClientKind::Cli,
             version: "1".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -178,19 +180,37 @@ fn code(error: &ritornel_client::Error) -> Option<ErrorCode> {
 /// What a server holding the key made from `seed` sends to join with
 /// `invite`, as the server `server_id`.
 fn request(invite: &InviteLink, server_id: ritornel_client::contract::Id, seed: u8) -> LinkRequest {
+    request_with_versions(
+        invite,
+        server_id,
+        seed,
+        CONTRACT_VERSION,
+        MIN_CONTRACT_VERSION,
+    )
+}
+
+fn request_with_versions(
+    invite: &InviteLink,
+    server_id: ritornel_client::contract::Id,
+    seed: u8,
+    contract_version: u32,
+    min_contract_version: u32,
+) -> LinkRequest {
     let signer = ritornel_engine::Signer::from_seed([seed; 32]);
     LinkRequest {
-        secret: hex::encode(&invite.secret),
+        secret: SecretString::new(hex::encode(&invite.secret)),
         server_id,
         name: "invented".to_owned(),
         public_key: hex::encode(&signer.public_key()),
         proof: hex::encode(&signer.sign(&link_request_proof(
             invite.hub,
             server_id,
-            CONTRACT_VERSION,
+            contract_version,
+            min_contract_version,
             &invite.secret,
         ))),
-        contract_version: CONTRACT_VERSION,
+        contract_version,
+        min_contract_version,
     }
 }
 
@@ -244,22 +264,23 @@ async fn invite_with_role(hub: &Server, client: &Client, role: Option<TokenRole>
         .await
         .unwrap()
         .link
+        .into_inner()
 }
 
 /// Joins, again under the same key while the hub has not answered in time:
 /// nothing has been asked of it by then, and a slow machine can keep it from
 /// answering for the few seconds a satellite gives it.
 async fn join(client: &Client, link: &str) -> Result<LinkStatus, ritornel_client::Error> {
-    let params = LinkJoinParams {
+    let params = LinkManageParams::Join {
         idempotency_key: key(),
-        link: link.to_owned(),
+        link: SecretUrl::new(link.to_owned()),
     };
     loop {
-        match client.call::<LinkJoin>(&params).await {
+        match client.call::<LinkManage>(&params).await {
             Err(ritornel_client::Error::Call(late))
                 if late.kind() == ErrorCode::Unavailable
                     && late.message.ends_with("it did not answer in time") => {}
-            answer => return answer,
+            answer => return answer.map(|managed| managed.link_status),
         }
     }
 }
@@ -564,18 +585,52 @@ async fn a_satellite_of_another_contract_version_is_refused() {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, _desk_client) = two(&scratch).await;
         let parsed = InviteLink::parse(&invite(&hub, &hub_client).await).unwrap();
-        let asked = LinkRequest {
-            contract_version: CONTRACT_VERSION + 1,
-            ..request(&parsed, desk.server_id(), 1)
-        };
-        let (status, body) = post(&hub, &asked).await;
+
+        // Incompatible range (newer minimum than hub's current version) is refused with 409.
+        let incompatible = request_with_versions(
+            &parsed,
+            desk.server_id(),
+            1,
+            CONTRACT_VERSION + 1,
+            CONTRACT_VERSION + 1,
+        );
+        let (status, body) = post(&hub, &incompatible).await;
         assert_eq!(status, 409);
         assert!(body.contains("update the hub"), "{body}");
-        // The invite is not spent by a refusal.
-        assert_eq!(
-            post(&hub, &request(&parsed, desk.server_id(), 1)).await.0,
-            200
+
+        // Invalid range (min > current, or min == 0) is refused with 400.
+        let inverted = request_with_versions(
+            &parsed,
+            desk.server_id(),
+            1,
+            CONTRACT_VERSION,
+            CONTRACT_VERSION + 1,
         );
+        assert_eq!(post(&hub, &inverted).await.0, 400);
+        let zero_min = request_with_versions(&parsed, desk.server_id(), 1, CONTRACT_VERSION, 0);
+        assert_eq!(post(&hub, &zero_min).await.0, 400);
+
+        // Tampering min_contract_version after signing invalidates the v3 proof without burning the invite.
+        let mut tampered = request_with_versions(
+            &parsed,
+            desk.server_id(),
+            1,
+            CONTRACT_VERSION + 1,
+            MIN_CONTRACT_VERSION,
+        );
+        tampered.min_contract_version = MIN_CONTRACT_VERSION - 1;
+        assert_eq!(post(&hub, &tampered).await.0, 400);
+
+        // None of those refusals spent the invite; an overlapping newer satellite still joins.
+        let overlapping = request_with_versions(
+            &parsed,
+            desk.server_id(),
+            1,
+            CONTRACT_VERSION + 1,
+            MIN_CONTRACT_VERSION,
+        );
+        let (status, body) = post(&hub, &overlapping).await;
+        assert_eq!(status, 200, "{body}");
     })
     .await;
 }
@@ -648,6 +703,7 @@ async fn a_satellite_opens_a_socket_at_its_hub_with_its_link_session_and_no_tick
                 kind: ClientKind::Cli,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
@@ -781,6 +837,7 @@ async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_o
                 kind: ClientKind::Cli,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
@@ -1701,6 +1758,7 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
                 kind: ClientKind::Server,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
@@ -1778,6 +1836,7 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
                 kind: ClientKind::Server,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
@@ -2301,7 +2360,7 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
             .await
             .unwrap()
             .link;
-        join(&desk_client, &link).await.unwrap();
+        join(&desk_client, link.expose()).await.unwrap();
         let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
 
         // The hub stops answering while the first of two plays of a song
@@ -2472,7 +2531,7 @@ async fn a_satellites_client_that_unsubscribes_is_unsubscribed_at_the_hub() {
             .await
             .unwrap()
             .link;
-        join(&desk_client, &link).await.unwrap();
+        join(&desk_client, link.expose()).await.unwrap();
         let mut desk_client = desk_client;
         desk_client.subscribe(&[Topic::Library]).await.unwrap();
         rate(&hub_client, 60).await;
@@ -2968,6 +3027,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
                 kind: ClientKind::Cli,
                 version: "1".into(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
                 presence: None,
             })
             .await
@@ -3364,7 +3424,7 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
             .link;
         let desk = start_playing_with(&scratch, "desk", 1, None).await;
         let local = client(&scratch, "desk", &desk).await;
-        join(&local, &link).await.unwrap();
+        join(&local, link.expose()).await.unwrap();
         wait_for_player(&mut controller, desk.server_id()).await;
 
         let current = song_ids(&controller.list_open(&songs()).await.unwrap().rows)[0];
@@ -3769,7 +3829,7 @@ async fn scripted_peer(
     let requests = c.take_requests().unwrap();
     c.call_raw(
         "server.hello",
-        json!({"kind":"server","name":"Desk","version":"1","contractVersion":CONTRACT_VERSION,
+        json!({"kind":"server","name":"Desk","version":"1","contractVersion":CONTRACT_VERSION,"minContractVersion":MIN_CONTRACT_VERSION,
         "presence":{"hasPlayer":true,"sendsNowPlaying":false,"player":{"status":"paused"}}}),
     )
     .await
@@ -4107,6 +4167,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
                 kind: ClientKind::Cli,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
@@ -4177,7 +4238,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .await
             .unwrap()
             .link;
-        join(&desk_client, &player_invite).await.unwrap();
+        join(&desk_client, player_invite.expose()).await.unwrap();
 
         // Hub's link.status reports the satellite's granted role and permissions.
         let status = hub_client
@@ -4296,6 +4357,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
                 kind: ClientKind::Server,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
@@ -4345,15 +4407,17 @@ async fn a_conflicting_peer_key_does_not_consume_the_invite() {
             parsed.hub,
             desk.server_id(),
             CONTRACT_VERSION,
+            MIN_CONTRACT_VERSION,
             &parsed.secret,
         );
         let forged = LinkRequest {
-            secret: hex::encode(&parsed.secret),
+            secret: SecretString::new(hex::encode(&parsed.secret)),
             server_id: desk.server_id(),
             name: "imposter".to_owned(),
             public_key: hex::encode(&imposter_key.public_key()),
             proof: hex::encode(&imposter_key.sign(&proof)),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
         };
         let answer =
             ritornel_client::post_over(tls(&hub).await, hub.endpoint(), route::LINK, None, &forged)
@@ -4667,7 +4731,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             .await
             .unwrap()
             .link;
-        join(&desk_play, &invite).await.unwrap();
+        join(&desk_play, invite.expose()).await.unwrap();
 
         let listed = hub_client.list_open(&songs()).await.unwrap();
         let Row::Song(song) = &listed.rows[0] else {
@@ -5539,6 +5603,177 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
                 .is_empty()
         );
         desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_when_hub_is_away() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, mut desk_client) = linked(&scratch).await;
+        desk_client.subscribe(&[Topic::Servers]).await.unwrap();
+        // Force the uplink to greet the hub so its descriptor is cached.
+        desk_client
+            .call::<LibraryStats>(&NoParams {})
+            .await
+            .unwrap();
+
+        let hello = HelloParams {
+            presence: None,
+            name: "capability-test".to_owned(),
+            kind: ClientKind::Cli,
+            version: "1".to_owned(),
+            contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
+        };
+        let connected = desk_client.hello(&hello).await.unwrap();
+        assert_eq!(connected.server.role, ServerRole::Satellite);
+        assert_eq!(connected.hub_contract_version, Some(CONTRACT_VERSION));
+        assert_eq!(
+            connected.hub_min_contract_version,
+            Some(MIN_CONTRACT_VERSION)
+        );
+        let hub_caps = connected.hub_capabilities.as_ref().unwrap();
+        assert!(
+            hub_caps.iter().any(|c| c == capability::LISTS),
+            "{hub_caps:?}"
+        );
+        assert!(connected.hub_permissions.is_some());
+        assert!(desk_client.can::<LibraryStats>());
+        assert!(desk_client.can::<LinkManage>());
+        assert!(!desk_client.can::<SourcesAdd>());
+        assert!(desk_client.can_feature(ritornel_contract::Capability::Lists));
+        assert!(
+            desk_client.can_feature(ritornel_contract::Capability::Lastfm)
+                == cfg!(feature = "lastfm")
+        );
+
+        // Stop the hub: the open client's cached descriptor clears via the
+        // `servers` event without calling `server.hello` again.
+        let port = hub.endpoint().port();
+        drop(hub_client);
+        hub.stop().await.unwrap();
+        hub_answers(&mut desk_client, false).await;
+
+        let away = desk_client.descriptor().unwrap();
+        assert_eq!(away.hub_contract_version, None);
+        assert_eq!(away.hub_min_contract_version, None);
+        assert_eq!(away.hub_capabilities, None);
+        assert_eq!(away.hub_permissions, None);
+        assert!(!desk_client.can::<LibraryStats>());
+        assert!(!desk_client.can_feature(ritornel_contract::Capability::Lists));
+        assert!(desk_client.can::<LinkManage>());
+
+        // A second client that says hello while the hub is away and subscribes
+        // only after the hub recovers still picks up the live hub snapshot from
+        // `events.subscribe` without calling `server.hello` again.
+        let late_online = client(&scratch, "desk", &desk).await;
+        assert!(!late_online.can::<LibraryStats>());
+        assert!(!late_online.can_feature(ritornel_contract::Capability::Lists));
+
+        // Restart the hub on the same port: the open client refreshes its
+        // cached descriptor via `servers` without another `server.hello`.
+        let hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        hub_answers(&mut desk_client, true).await;
+        let back = desk_client.descriptor().unwrap();
+        assert_eq!(back.hub_contract_version, Some(CONTRACT_VERSION));
+        assert_eq!(back.hub_min_contract_version, Some(MIN_CONTRACT_VERSION));
+        assert!(back.hub_capabilities.is_some());
+        assert!(back.hub_permissions.is_some());
+        assert!(desk_client.can::<LibraryStats>());
+        assert!(desk_client.can_feature(ritornel_contract::Capability::Lists));
+
+        // Now `late_online` subscribes after the hub already came back.
+        late_online.subscribe(&[Topic::Servers]).await.unwrap();
+        assert!(late_online.can::<LibraryStats>());
+        assert!(late_online.can_feature(ritornel_contract::Capability::Lists));
+        assert_eq!(
+            late_online.descriptor().unwrap().hub_contract_version,
+            Some(CONTRACT_VERSION)
+        );
+
+        // And the inverse: a client that says hello while the hub is online,
+        // then subscribes after the hub goes away, drops forwarded features at once.
+        let late_away = client(&scratch, "desk", &desk).await;
+        assert!(late_away.can::<LibraryStats>());
+        hub.stop().await.unwrap();
+        hub_answers(&mut desk_client, false).await;
+        late_away.subscribe(&[Topic::Servers]).await.unwrap();
+        assert!(!late_away.can::<LibraryStats>());
+        assert!(!late_away.can_feature(ritornel_contract::Capability::Lists));
+        assert_eq!(late_away.descriptor().unwrap().hub_contract_version, None);
+
+        desk.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let hub = start(&scratch, "hub").await;
+        let hub_client = client(&scratch, "hub", &hub).await;
+        hub_client.create_library(key()).await.unwrap();
+
+        // A pre-v14 client calling `server.hello` without `minContractVersion`
+        // gets `unsupported` with `contractVersion` rather than a parse error.
+        let token = std::fs::read_to_string(scratch.data_dir("hub").join("credential")).unwrap();
+        let raw = Client::connect(hub.endpoint(), &Credential::new(token))
+            .await
+            .unwrap();
+        let legacy_hello = raw
+            .call_raw(
+                "server.hello",
+                serde_json::json!({
+                    "name": "legacy",
+                    "kind": "cli",
+                    "version": "0.1.0",
+                    "contractVersion": MIN_CONTRACT_VERSION - 1,
+                }),
+            )
+            .await
+            .unwrap_err();
+        let ritornel_client::Error::Call(error) = legacy_hello else {
+            panic!("expected RPC error, got {legacy_hello:?}");
+        };
+        assert_eq!(error.kind(), ErrorCode::Unsupported);
+        assert_eq!(error.data.details["contractVersion"], CONTRACT_VERSION);
+
+        // A malformed `POST /v1/link` body over TLS (for example missing
+        // `minContractVersion`) returns 400 Bad Request without burning the invite.
+        let link = invite(&hub, &hub_client).await;
+        let parsed = InviteLink::parse(&link).unwrap();
+        let malformed_body = serde_json::json!({
+            "secret": hex::encode(&parsed.secret),
+            "serverId": key(),
+            "name": "malformed-sat",
+            "publicKey": hex::encode(&[0x44u8; 32]),
+            "proof": hex::encode(&[0x55u8; 64]),
+            "contractVersion": MIN_CONTRACT_VERSION - 1,
+        });
+        let answer = ritornel_client::post_over(
+            tls(&hub).await,
+            hub.endpoint(),
+            route::LINK,
+            None,
+            &malformed_body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer.status,
+            400,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+
+        // Invite still works for a real v14 satellite afterwards.
+        let (ok_status, ok_body) = post(&hub, &request(&parsed, key(), 7)).await;
+        assert_eq!(ok_status, 200, "{ok_body}");
+
         hub.stop().await.unwrap();
     })
     .await;

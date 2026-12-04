@@ -102,7 +102,11 @@ impl Hub {
             )
             .unwrap();
         let hello = json!({
-            "kind": "server", "name": "Player", "version": "1", "contractVersion": CONTRACT_VERSION,
+            "kind": "server",
+            "name": "Player",
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
             "presence": { "hasPlayer": true, "sendsNowPlaying": own, "player": {"status": "paused"} }
         });
         call(&self.core, &peer, "server.hello", hello).unwrap();

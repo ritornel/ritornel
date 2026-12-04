@@ -333,7 +333,7 @@ async fn a_hub_that_takes_no_ranges_sends_a_master_whole_and_it_plays() {
             .await
             .unwrap()
             .link;
-        join(&desk_client, &link).await.unwrap();
+        join(&desk_client, link.expose()).await.unwrap();
         let id = track(&desk_client).await;
         play_to_the_end(&mut desk_client, PlaySource::Tracks { ids: vec![id] }).await;
         assert_eq!(failed_reason(&desk_client).await, None);

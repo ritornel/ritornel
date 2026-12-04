@@ -17,18 +17,19 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, JobState,
-    LibraryChange, ListKind, NoParams, Permission, PermissionSet, Query, ResolveSyncDeviceParams,
-    SetSyncDeviceParams, Sort, SortKey, SyncDevice, SyncDeviceActionErrorCode,
-    SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActionsParams,
-    SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceAttentionLevel,
-    SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
-    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFamily, SyncDeviceGroupBy, SyncDeviceKind,
-    SyncDeviceLogClock, SyncDeviceMode, SyncDeviceMusicParams, SyncDeviceMusicRow,
-    SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
-    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDeviceProblemReason,
-    SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec, SyncDeviceRunErrorCode,
-    SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStarted, SyncDeviceStepName, SyncDeviceStepState,
-    SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
+    LibraryChange, ListKind, NoParams, Patch, Permission, PermissionSet, Query,
+    ResolveSyncDeviceParams, SetSyncDeviceParams, Sort, SortKey, SyncDevice,
+    SyncDeviceActionErrorCode, SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState,
+    SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode,
+    SyncDeviceAttentionLevel, SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice,
+    SyncDeviceCommandParams, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFamily,
+    SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceMode, SyncDeviceMusicParams,
+    SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
+    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
+    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec,
+    SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStarted,
+    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow,
+    SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -286,6 +287,7 @@ async fn greeted(client: Client) -> Client {
             kind: ClientKind::Cli,
             version: "1".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -518,7 +520,7 @@ impl Rig {
     async fn want_everything(&self, device: Id) {
         self.set(device, |set| {
             set.rules = Some(vec![everything()]);
-            set.reserve_bytes = Some(Some(0));
+            set.reserve_bytes = Patch::Set(0);
         })
         .await;
     }
@@ -1083,7 +1085,7 @@ async fn what_does_not_fit_is_cut_when_a_person_agrees() {
             .managed_bytes
             / 3;
         assert!(cluster >= one);
-        rig.set(device, |set| set.limit_bytes = Some(Some(cluster * 2 + 1)))
+        rig.set(device, |set| set.limit_bytes = Patch::Set(cluster * 2 + 1))
             .await;
         let plan = rig.get(device).await.plan.unwrap();
         assert!(!plan.fits);
@@ -1110,7 +1112,7 @@ async fn what_does_not_fit_is_cut_when_a_person_agrees() {
             .await;
         rig.synced(device, |_| {}).await;
         assert_eq!(files(&path).len(), 2);
-        rig.set(device, |set| set.limit_bytes = Some(None)).await;
+        rig.set(device, |set| set.limit_bytes = Patch::Clear).await;
         rig.synced(device, |_| {}).await;
         assert_eq!(files(&path).len(), 3);
     })
@@ -1221,7 +1223,7 @@ async fn settings_a_device_cannot_have_are_refused_and_a_folder_is_one_device() 
             field("scrobblePlays")
         );
         assert_eq!(
-            refused(&|set| set.cover_px = Some(Some(7))).await,
+            refused(&|set| set.cover_px = Patch::Set(7)).await,
             field("coverPx")
         );
         assert_eq!(
@@ -1229,7 +1231,7 @@ async fn settings_a_device_cannot_have_are_refused_and_a_folder_is_one_device() 
             field("name")
         );
         assert_eq!(
-            refused(&|set| set.icon_key = Some(Some("No Such".to_owned()))).await,
+            refused(&|set| set.icon_key = Patch::Set("No Such".to_owned())).await,
             field("iconKey")
         );
         let artists = || SyncDeviceRuleSpec {
@@ -1663,7 +1665,7 @@ async fn five_multichannel_masters_leave_the_stereo_track_to_encode() {
         rig.set(device, |set| {
             set.folder_purpose = Some(SyncDevicePurpose::CarStereo);
             set.rules = Some(vec![everything()]);
-            set.reserve_bytes = Some(Some(0));
+            set.reserve_bytes = Patch::Set(0);
         })
         .await;
         let (outcome, detail) = rig.synced(device, |ask| ask.begin_again = true).await;
@@ -3404,8 +3406,8 @@ async fn other_devices_and_events_are_read_on_the_same_session_while_one_ejects(
 
 #[tokio::test]
 async fn other_devices_are_read_through_a_satellite_while_one_ejects() {
-    use ritornel_client::contract::methods::{LinkInvite, LinkJoin};
-    use ritornel_client::contract::{LinkInviteParams, LinkJoinParams};
+    use ritornel_client::contract::methods::{LinkInvite, LinkManage};
+    use ritornel_client::contract::{LinkInviteParams, LinkManageParams};
 
     bounded(async {
         let rig = Rig::new().await;
@@ -3434,7 +3436,7 @@ async fn other_devices_are_read_through_a_satellite_while_one_ejects() {
             .unwrap()
             .link;
         desk_client
-            .call::<LinkJoin>(&LinkJoinParams {
+            .call::<LinkManage>(&LinkManageParams::Join {
                 idempotency_key: key(),
                 link: invite,
             })
@@ -3972,8 +3974,8 @@ async fn a_player_with_a_log_too_long_to_read_is_not_written_to_while_its_plays_
 
 #[tokio::test]
 async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_satellite() {
-    use ritornel_client::contract::methods::{LinkInvite, LinkJoin};
-    use ritornel_client::contract::{LinkInviteParams, LinkJoinParams};
+    use ritornel_client::contract::methods::{LinkInvite, LinkManage};
+    use ritornel_client::contract::{LinkInviteParams, LinkManageParams};
 
     bounded(async {
         let rig = Rig::new().await;
@@ -4207,7 +4209,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
             .unwrap()
             .link;
         desk_client
-            .call::<LinkJoin>(&LinkJoinParams {
+            .call::<LinkManage>(&LinkManageParams::Join {
                 idempotency_key: key(),
                 link: invite,
             })
@@ -4393,7 +4395,7 @@ async fn plan_wanted_deduplicates_overlapping_sources_and_precedes_space_cuts() 
 
         // Constrain space so 1 track is cut: `wanted` still reports all 3 tracks.
         let cluster = full.room.unwrap().after.unwrap().managed_bytes / 3;
-        rig.set(device, |set| set.limit_bytes = Some(Some(cluster * 2 + 1)))
+        rig.set(device, |set| set.limit_bytes = Patch::Set(cluster * 2 + 1))
             .await;
         let cut_plan = rig.get(device).await.plan.unwrap();
         assert!(!cut_plan.fits);
@@ -5971,7 +5973,7 @@ async fn paths_blocked_attention_and_expected_rules_revision_conflict() {
         let mut ok_set = settings(device);
         ok_set.rules = Some(vec![everything()]);
         ok_set.expected_rules_revision = Some(0);
-        ok_set.reserve_bytes = Some(Some(0));
+        ok_set.reserve_bytes = Patch::Set(0);
         rig.client.call::<DevicesSet>(&ok_set).await.unwrap();
         let after = rig.ready(device).await;
         assert_eq!(after.rules_revision, 1);
@@ -7444,23 +7446,23 @@ async fn zune_mtp_end_to_end_sync_retag_counters_loves_replace_carry_and_forget_
                 idempotency_key: key(),
                 device_id: device,
                 name: None,
-                icon_key: None,
+                icon_key: Patch::Omit,
                 ignored: None,
                 rules: None,
                 expected_rules_revision: None,
                 format: None,
                 folder_purpose: None,
-                cover_px: None,
+                cover_px: Patch::Omit,
                 id3v1: None,
-                reserve_bytes: None,
-                limit_bytes: None,
+                reserve_bytes: Patch::Omit,
+                limit_bytes: Patch::Omit,
                 when_full: None,
                 on_connect: None,
                 on_library_change: None,
                 read_plays: None,
                 scrobble_plays: None,
                 log_clock: None,
-                remind_after_days: None,
+                remind_after_days: Patch::Omit,
             };
             mutate(&mut params);
             let err = rig.client.call::<DevicesSet>(&params).await.unwrap_err();

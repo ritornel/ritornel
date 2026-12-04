@@ -140,28 +140,6 @@ fn row(
     }
 }
 
-/// Only these known calls may cross a presence connection in either direction.
-pub(super) fn is_player_method(name: &str) -> bool {
-    use ritornel_contract::methods::*;
-    matches!(
-        name,
-        PlaybackGet::NAME
-            | PlaybackPlay::NAME
-            | PlaybackPause::NAME
-            | PlaybackResume::NAME
-            | PlaybackStop::NAME
-            | PlaybackSeek::NAME
-            | PlaybackSkip::NAME
-            | PlaybackJump::NAME
-            | PlaybackSet::NAME
-            | QueueWindow::NAME
-            | QueueAdd::NAME
-            | QueueRemove::NAME
-            | QueueMove::NAME
-            | QueueClear::NAME
-    )
-}
-
 pub(super) fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
         .with_detail("reason", "player_unreachable")
@@ -355,44 +333,48 @@ impl Core {
         session: &Session,
         request: ritornel_contract::Request,
     ) -> ritornel_contract::Response {
-        use ritornel_contract::methods::{InspectRuntime, LinkHandoff, Method, ServerLogsCall};
+        use ritornel_contract::methods::{InspectRuntime, LinkHandoff, MethodId, ServerLogsCall};
         let has_field = |field: &str| {
             request
                 .params
                 .as_ref()
                 .is_some_and(|p| p.get(field).is_some())
         };
-        let outcome = if request.method == LinkHandoff::NAME {
-            super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
-        } else if matches!(
-            request.method.as_str(),
-            InspectRuntime::NAME | ServerLogsCall::NAME
-        ) {
-            if has_field("serverId") {
-                Err(RpcError::new(
-                    ErrorCode::Invalid,
-                    "a forwarded call cannot name another server",
-                ))
-            } else if request.method == InspectRuntime::NAME {
-                super::run::<InspectRuntime>(request.params, |_| self.inspect_runtime())
-            } else {
-                super::run::<ServerLogsCall>(request.params, |p| self.server_logs(&p))
+        let outcome = match MethodId::from_name(&request.method)
+            .filter(|id| id.info().link_access.allows_hub_to_satellite())
+        {
+            Some(id) if id.info().player_routed => {
+                if has_field("player") {
+                    Err(RpcError::new(
+                        ErrorCode::Invalid,
+                        "a forwarded call cannot name another player",
+                    ))
+                } else {
+                    // Only this authenticated direction may vouch for a resolved track list.
+                    let known = request.params.as_ref().and_then(|p| p.get("tracksKnown"))
+                        == Some(&Value::Bool(true));
+                    self.call_with_known_tracks(session, &request.method, request.params, known)
+                }
             }
-        } else if !is_player_method(&request.method) {
-            Err(RpcError::new(
+            Some(MethodId::LinkHandoff) => {
+                super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
+            }
+            Some(id @ (MethodId::InspectRuntime | MethodId::ServerLogsCall)) => {
+                if has_field("serverId") {
+                    Err(RpcError::new(
+                        ErrorCode::Invalid,
+                        "a forwarded call cannot name another server",
+                    ))
+                } else if id == MethodId::InspectRuntime {
+                    super::run::<InspectRuntime>(request.params, |_| self.inspect_runtime())
+                } else {
+                    super::run::<ServerLogsCall>(request.params, |p| self.server_logs(&p))
+                }
+            }
+            _ => Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "the hub may only call this player, its queue, or diagnostics",
-            ))
-        } else if has_field("player") {
-            Err(RpcError::new(
-                ErrorCode::Invalid,
-                "a forwarded call cannot name another player",
-            ))
-        } else {
-            // Only this authenticated direction may vouch for a resolved track list.
-            let known = request.params.as_ref().and_then(|p| p.get("tracksKnown"))
-                == Some(&Value::Bool(true));
-            self.call_with_known_tracks(session, &request.method, request.params, known)
+            )),
         };
         ritornel_contract::Response {
             id: Some(request.id),
@@ -798,6 +780,7 @@ mod tests {
             kind: ClientKind::Server,
             version: "1".into(),
             contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             presence: Some(PresenceHello {
                 has_player: true,
                 sends_now_playing: false,

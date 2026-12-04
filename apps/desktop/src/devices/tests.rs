@@ -16,8 +16,8 @@ use gpui::{
 };
 use ritornel_contract::transcode::Mp3;
 use ritornel_contract::{
-    ErrorCode, Event, Filter, Frame, Id, ListKind, Predicate, Query, RecordType, Request, Response,
-    RpcError, ServerRole, Sort, SortKey, SyncDevice, SyncDeviceActionErrorCode,
+    ErrorCode, Event, Filter, Frame, Id, ListKind, Patch, Predicate, Query, RecordType, Request,
+    Response, RpcError, ServerRole, Sort, SortKey, SyncDevice, SyncDeviceActionErrorCode,
     SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActivity,
     SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceAttentionLevel, SyncDeviceAttentionReason,
     SyncDeviceChange, SyncDeviceChoice, SyncDeviceClock, SyncDeviceDelivery, SyncDeviceDetail,
@@ -4565,7 +4565,7 @@ fn format_offers_refresh_when_settings_or_plan_change_on_the_same_plan_revision(
         devices.set(
             cx,
             |settings| settings.reserve_bytes = Some(20_000_000_000),
-            |params| params.reserve_bytes = Some(Some(20_000_000_000)),
+            |params| params.reserve_bytes = Patch::Set(20_000_000_000),
         );
         let count = Rc::clone(&opened);
         devices.with_formats(cx, move |offers, _| count.set(offers.len()));

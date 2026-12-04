@@ -67,12 +67,7 @@ fn strings(values: &Value) -> String {
 
 fn constants(doc: &Value, out: &mut String) {
     let version = &doc["contractVersion"];
-    let floor = doc["minContractVersion"].as_u64().unwrap_or_else(|| {
-        let policy: toml::Table = include_str!("../../../../contract/version.toml")
-            .parse()
-            .unwrap();
-        u64::try_from(policy["min_contract_version"].as_integer().unwrap()).unwrap()
-    });
+    let floor = doc["minContractVersion"].as_u64().unwrap();
     writeln!(
         out,
         "\npublic let CONTRACT_VERSION = {version}\npublic let MIN_CONTRACT_VERSION = {floor}"
@@ -80,6 +75,7 @@ fn constants(doc: &Value, out: &mut String) {
     .unwrap();
     for (key, name) in [
         ("ticketParam", "TICKET_PARAM"),
+        ("nonceParam", "NONCE_PARAM"),
         ("mediaTokenParam", "MEDIA_TOKEN_PARAM"),
         ("eventMethod", "EVENT_METHOD"),
     ] {
@@ -112,6 +108,13 @@ fn constants(doc: &Value, out: &mut String) {
                 .collect(),
         ),
         (
+            "LinkAccess",
+            methods
+                .values()
+                .map(|m| m["linkAccess"].as_str().unwrap())
+                .collect(),
+        ),
+        (
             "Capability",
             object(&doc["capabilities"])
                 .values()
@@ -138,14 +141,15 @@ fn constants(doc: &Value, out: &mut String) {
     for (key, name, ty) in [
         ("routes", "ROUTES", "String"),
         ("capabilities", "CAPABILITIES", "String"),
+        ("capabilityInfo", "CAPABILITY_INFO", "CapabilityInfo"),
         ("methods", "METHODS", "MethodInfo"),
         ("topics", "TOPICS", "TopicInfo"),
         ("tokenRoles", "TOKEN_ROLES", "[String]"),
     ] {
-        let key_type = if key == "methods" {
-            "MethodName"
-        } else {
-            "String"
+        let key_type = match key {
+            "methods" => "MethodName",
+            "capabilityInfo" => "Capability",
+            _ => "String",
         };
         let mut keys = BTreeSet::new();
         if object(&doc[key]).is_empty() {
@@ -155,13 +159,28 @@ fn constants(doc: &Value, out: &mut String) {
         writeln!(out, "\npublic let {name}: [{key_type}: {ty}] = [").unwrap();
         for (k, row) in object(&doc[key]) {
             let value = match key {
-                "methods" => format!(
-                    ".init(kind: .{}, needs: {}, linkOnly: {}, onSatellite: .{}, since: {})",
-                    ident(row["kind"].as_str().unwrap()),
-                    strings(&row["needs"]),
-                    row["linkOnly"],
-                    ident(row["onSatellite"].as_str().unwrap()),
-                    row["since"].as_u64().unwrap_or(floor)
+                "methods" => {
+                    let requires_cap = row["requiresCapability"].as_str().map_or_else(
+                        || "nil".to_owned(),
+                        |cap| format!(".{}", case_name(cap, &mut BTreeSet::new())),
+                    );
+                    let link_access =
+                        case_name(row["linkAccess"].as_str().unwrap(), &mut BTreeSet::new());
+                    format!(
+                        ".init(kind: .{}, needs: {}, linkOnly: {}, linkAccess: .{link_access}, playerRouted: {}, requiresHub: {}, requiresCapability: {requires_cap}, onSatellite: .{}, since: {})",
+                        ident(row["kind"].as_str().unwrap()),
+                        strings(&row["needs"]),
+                        row["linkOnly"],
+                        row["playerRouted"],
+                        row["requiresHub"],
+                        ident(row["onSatellite"].as_str().unwrap()),
+                        row["since"].as_u64().unwrap_or(floor)
+                    )
+                }
+                "capabilityInfo" => format!(
+                    ".init(since: {}, forwarded: {})",
+                    row["since"].as_u64().unwrap_or(floor),
+                    row["forwarded"]
                 ),
                 "topics" => format!(
                     ".init(needsAny: {}, perPlayer: {})",
@@ -172,7 +191,7 @@ fn constants(doc: &Value, out: &mut String) {
                 "routes" if row.is_object() => row["path"].to_string(),
                 _ => row.to_string(),
             };
-            let label = if key == "methods" {
+            let label = if matches!(key, "methods" | "capabilityInfo") {
                 format!(".{}", case_name(k, &mut keys))
             } else {
                 format!("\"{k}\"")
@@ -216,6 +235,7 @@ fn field_type(s: &Value, types: &Names) -> String {
         Some("integer") => "Int64".into(),
         Some("number") => "Double".into(),
         Some("string") if s["format"] == "uuid" => "UUID".into(),
+        Some("string") if s["x-ritornel-secret"] == true => "SecretString".into(),
         Some("string") => "String".into(),
         Some("boolean") => "Bool".into(),
         Some("array") => format!("[{}]", field_type(&s["items"], types)),

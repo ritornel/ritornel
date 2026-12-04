@@ -23,8 +23,8 @@ use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_metho
 use crate::typescript::{CAPABILITIES, ROUTES, committed_is};
 use crate::{
     ART_SIZES, CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, LinkGranted, LinkRequest,
-    MAX_CLIENT_TEXT, MEDIA_TOKEN_PARAM, Permission, PublicDescriptor, Receipt, RpcError,
-    SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
+    MAX_CLIENT_TEXT, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission,
+    PublicDescriptor, Receipt, RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
 };
 
 #[path = "tests/source_audit.rs"]
@@ -125,7 +125,12 @@ impl MethodVisitor for Table {
             "kind": kind,
             "needs": names(M::NEEDS),
             "linkOnly": M::LINK_ONLY,
+            "linkAccess": M::LINK_ACCESS.as_str(),
+            "playerRouted": M::PLAYER_ROUTED,
+            "requiresHub": M::REQUIRES_HUB,
+            "requiresCapability": M::REQUIRES_CAPABILITY.map(crate::Capability::as_str),
             "onSatellite": on_satellite,
+            "since": M::SINCE,
         });
         self.0.push((M::NAME, row, |sides| {
             (
@@ -227,30 +232,31 @@ pub(super) fn document(backwards: bool) -> Value {
         .iter()
         .map(|role| (role.as_str().to_owned(), json!(names(role.permissions()))))
         .collect();
+    let capability_info: Map<String, Value> = crate::Capability::ALL
+        .iter()
+        .map(|cap| {
+            (
+                cap.as_str().to_owned(),
+                json!({
+                    "since": cap.since(),
+                    "forwarded": cap.is_forwarded(),
+                }),
+            )
+        })
+        .collect();
 
-    let mut input = sides.to_server.take_definitions(true);
-    // Both Option<T> and Option<Option<T>> admit null. Only the latter
-    // distinguishes an explicit reset from leaving the field out.
-    let fields = input.get_mut("SetSyncDeviceParams").unwrap()["properties"]
-        .as_object_mut()
-        .unwrap();
-    for key in [
-        "iconKey",
-        "coverPx",
-        "reserveBytes",
-        "limitBytes",
-        "remindAfterDays",
-    ] {
-        fields.get_mut(key).unwrap()["x-ritornel-patch"] = json!(true);
-    }
+    let input = sides.to_server.take_definitions(true);
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
         "contractVersion": CONTRACT_VERSION,
+        "minContractVersion": MIN_CONTRACT_VERSION,
         "routes": constants(ROUTES),
         "ticketParam": TICKET_PARAM,
+        "nonceParam": NONCE_PARAM,
         "mediaTokenParam": MEDIA_TOKEN_PARAM,
         "capabilities": constants(CAPABILITIES),
+        "capabilityInfo": capability_info,
         "eventMethod": EVENT_METHOD,
         "maxClientText": MAX_CLIENT_TEXT,
         "artSizes": ART_SIZES,
@@ -349,7 +355,12 @@ fn the_rows_follow_the_method_table_and_the_topics() {
             "kind": "command",
             "needs": ["library:write", "folders:manage"],
             "linkOnly": false,
+            "linkAccess": "none",
+            "playerRouted": false,
+            "requiresHub": false,
+            "requiresCapability": "devices",
             "onSatellite": "refused",
+            "since": MIN_CONTRACT_VERSION,
             "params": { "$ref": "#/$defs/toServer/$defs/AddSyncFolderParams" },
             "result": { "$ref": "#/$defs/fromServer/$defs/SyncDeviceUpdated" },
         })

@@ -65,6 +65,7 @@ pub use transcode::{
     TranscodePruneParams,
 };
 mod pages;
+mod patch;
 mod permissions;
 mod platform;
 pub use handoff::{
@@ -75,6 +76,7 @@ mod json_schema;
 mod playback;
 mod rating;
 mod search;
+mod secret;
 mod server;
 mod settings;
 #[cfg(test)]
@@ -85,7 +87,7 @@ mod ticket;
 #[cfg(test)]
 mod typescript;
 
-pub use command::{LibraryCreateParams, LibraryCreated, Receipt, ReceiptStatus};
+pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, ReceiptStatus};
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
     AnswerWritten, Answered, AnsweredCandidate, AnsweredLayout, AnsweredReply, AnswersParams,
@@ -110,7 +112,7 @@ pub use history::{
     PlayedListen, PlayedTrack, RecentPlays, RecordPlayed, StreamLayer, TrackHistory,
     TrackHistoryParams, YearPlays, YearSpan,
 };
-pub use id::{Id, NotAnId};
+pub use id::{EntityId, Id, IdKind, NotAnId};
 pub use identity::{
     Binding, DryRun, DryRunParams, FileFacts, ItemChange, ItemOutcome, Nearest, Penalties,
     PolicyOverrides, PolicyValues, Review, ReviewCause, ReviewList,
@@ -148,9 +150,9 @@ pub use library::{
 };
 pub use link::{
     Awake, HubCopy, HubStatus, InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite,
-    LinkInviteParams, LinkJoinParams, LinkListenParams, LinkListened, LinkPingParams, LinkPinged,
-    LinkPlayerEvent, LinkRenewParams, LinkRenewed, LinkRequest, LinkRotateParams, LinkStatus,
-    LinkTracks, LinkTracksParams, LinkUnlinkParams, ListenTaken, SatelliteStatus, link_renew_proof,
+    LinkInviteParams, LinkListenParams, LinkListened, LinkManageParams, LinkManaged,
+    LinkPingParams, LinkPinged, LinkPlayerEvent, LinkRenewParams, LinkRenewed, LinkRequest,
+    LinkStatus, LinkTracks, LinkTracksParams, ListenTaken, SatelliteStatus, link_renew_proof,
     link_request_proof,
 };
 pub use list::{
@@ -161,11 +163,13 @@ pub use list::{
 };
 pub use media::{ART_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{
-    HubOnly, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite, visit_methods,
+    HubOnly, LinkAccess, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite,
+    visit_methods,
 };
 pub use pages::{
     AlbumGetParams, AlbumPage, AlbumVersion, ArtColor, ArtistGetParams, ArtistPage, RecordType,
 };
+pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};
 pub use playback::{
     ContextKind, CopyInUse, MediaTarget, OutputInfo, OutputMode, OutputProblem,
@@ -178,6 +182,7 @@ pub use playback::{
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
+pub use secret::{SecretString, SecretUrl};
 pub use server::{
     AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason,
     BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams, Dismissed, FreeDisk,
@@ -197,11 +202,145 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// The version of the contract these types are.
 ///
 /// It changes whenever the wire does: a test fails when `contract.ts`
-/// changes and this number has not, so two builds with one number speak
-/// one contract. A server refuses a client whose number is not its own,
-/// and a satellite refuses a hub of another ("Session and frames" in
-/// docs/internals/contract.md).
-pub const CONTRACT_VERSION: u32 = 13;
+/// changes and this number has not. Peers negotiate compatibility using
+/// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
+pub const CONTRACT_VERSION: u32 = 14;
+
+/// The oldest contract version this build accepts from a peer.
+///
+/// Matches `min_contract_version` in `contract/version.toml`.
+pub const MIN_CONTRACT_VERSION: u32 = 14;
+
+/// A peer's advertised contract version and minimum accepted compatibility floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContractRange {
+    /// The contract version the peer speaks.
+    pub version: u32,
+    /// The minimum contract version the peer accepts.
+    pub min: u32,
+}
+
+impl ContractRange {
+    /// This build's own advertised contract range.
+    pub const CURRENT: Self = Self {
+        version: CONTRACT_VERSION,
+        min: MIN_CONTRACT_VERSION,
+    };
+
+    /// Constructs a range from a version and minimum accepted floor.
+    pub const fn new(version: u32, min: u32) -> Self {
+        Self { version, min }
+    }
+
+    /// Whether this range is well-formed (`1 <= min <= version`).
+    pub const fn is_valid(self) -> bool {
+        self.min > 0 && self.min <= self.version
+    }
+
+    /// Whether `self` and `other` are both valid and overlap.
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.is_valid()
+            && other.is_valid()
+            && self.version >= other.min
+            && other.version >= self.min
+    }
+
+    /// Whether `self` overlaps [`Self::CURRENT`] and speaks at least `since`.
+    pub const fn supports_since(self, since: u32) -> bool {
+        Self::CURRENT.overlaps(self) && self.version >= since
+    }
+}
+
+/// Extracts the contract version of a pre-v14 peer object that omits
+/// `minContractVersion` and advertises a `contractVersion` in
+/// `1..MIN_CONTRACT_VERSION`.
+pub fn legacy_contract_version(raw: &serde_json::Value) -> Option<u32> {
+    let fields = raw.as_object()?;
+    if fields.contains_key("minContractVersion") {
+        return None;
+    }
+    let version = fields
+        .get("contractVersion")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    (1..MIN_CONTRACT_VERSION)
+        .contains(&version)
+        .then_some(version)
+}
+
+/// Typed capability flags advertised in a server descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Capability {
+    /// The `servers` event topic.
+    EventsServers,
+    /// The `library` event topic.
+    EventsLibrary,
+    /// Stateful list views (`list.*`).
+    Lists,
+    /// Cover serving at `GET /v1/art/{artId}/{size}`.
+    MediaArt,
+    /// Linking (`link.invite`, `link.manage`, `link.status`).
+    Link,
+    /// Local audio output (`playback.*` / `queue.*`).
+    Playback,
+    /// `players.list`.
+    Players,
+    /// Portable device and folder sync (`devices.*`).
+    Devices,
+    /// MusicBrainz disc lookup (`corrections.lookup`).
+    CorrectionsLookup,
+    /// Last.fm scrobbling, import, and sign-in (`lastfm.*`).
+    Lastfm,
+}
+
+impl Capability {
+    /// Every capability flag in registry order.
+    pub const ALL: &[Self] = &[
+        Self::EventsServers,
+        Self::EventsLibrary,
+        Self::Lists,
+        Self::MediaArt,
+        Self::Link,
+        Self::Playback,
+        Self::Players,
+        Self::Devices,
+        Self::CorrectionsLookup,
+        Self::Lastfm,
+    ];
+
+    /// The wire string written in `PublicDescriptor.capabilities` and `CAPABILITIES`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EventsServers => capability::EVENTS_SERVERS,
+            Self::EventsLibrary => capability::EVENTS_LIBRARY,
+            Self::Lists => capability::LISTS,
+            Self::MediaArt => capability::MEDIA_ART,
+            Self::Link => capability::LINK,
+            Self::Playback => capability::PLAYBACK,
+            Self::Players => capability::PLAYERS,
+            Self::Devices => capability::DEVICES,
+            Self::CorrectionsLookup => capability::CORRECTIONS_LOOKUP,
+            Self::Lastfm => capability::LASTFM,
+        }
+    }
+
+    /// The first contract version in which this capability flag existed.
+    pub const fn since(self) -> u32 {
+        MIN_CONTRACT_VERSION
+    }
+
+    /// Whether a satellite relies on its hub's advertised capability for this feature.
+    pub const fn is_forwarded(self) -> bool {
+        matches!(
+            self,
+            Self::EventsLibrary
+                | Self::Lists
+                | Self::Devices
+                | Self::CorrectionsLookup
+                | Self::Lastfm
+        )
+    }
+}
 
 /// The capability flags a server may list in its descriptor.
 pub mod capability {
@@ -222,7 +361,7 @@ pub mod capability {
     /// media token from `media.token`.
     pub const MEDIA_ART: &str = "media.art";
     /// The server can be linked to another: `link.invite` on a hub,
-    /// `link.join` on a server with no library, and `link.status`.
+    /// `link.manage` on a server with no library, and `link.status`.
     pub const LINK: &str = "link";
     /// The hub lists the places this library can play.
     pub const PLAYERS: &str = "players";
@@ -242,6 +381,12 @@ pub mod capability {
     /// it as `unavailable` ("MusicBrainz lookups" in
     /// docs/internals/corrections.md).
     pub const CORRECTIONS_LOOKUP: &str = "corrections.lookup";
+
+    /// The server was built with Last.fm scrobbling and history import
+    /// (`lastfm.*`). A server built without it answers `lastfm.status` with
+    /// `available: false` and refuses the other `lastfm.*` calls with
+    /// `reason: "not_built"`.
+    pub const LASTFM: &str = "lastfm";
 }
 
 /// The HTTP routes. Each is a `GET` but [`TICKET`](route::TICKET) and
@@ -300,5 +445,41 @@ pub mod route {
     pub enum HealthStatus {
         /// The server is taking calls.
         Ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_range_checks_symmetric_overlapping_ranges() {
+        let overlaps = |a_ver, a_min, b_ver, b_min| {
+            ContractRange::new(a_ver, a_min).overlaps(ContractRange::new(b_ver, b_min))
+        };
+        assert!(overlaps(14, 14, 14, 14));
+        assert!(overlaps(15, 14, 14, 14));
+        assert!(overlaps(14, 14, 15, 14));
+        assert!(overlaps(16, 14, 15, 13));
+        assert!(!overlaps(14, 14, 13, 13));
+        assert!(!overlaps(13, 13, 14, 14));
+        assert!(!overlaps(16, 15, 14, 14));
+        // Zero floor or inverted range is always rejected.
+        assert!(!overlaps(14, 0, 14, 14));
+        assert!(!overlaps(14, 14, 14, 0));
+        assert!(!overlaps(14, 15, 14, 14));
+        assert!(!overlaps(14, 14, 14, 15));
+    }
+
+    #[test]
+    fn min_contract_version_matches_version_policy_toml() {
+        let policy: toml::Table = include_str!("../../../contract/version.toml")
+            .parse()
+            .unwrap();
+        let expected = u32::try_from(policy["min_contract_version"].as_integer().unwrap()).unwrap();
+        assert_eq!(MIN_CONTRACT_VERSION, expected);
+        const {
+            assert!(MIN_CONTRACT_VERSION > 0 && MIN_CONTRACT_VERSION <= CONTRACT_VERSION);
+        }
     }
 }

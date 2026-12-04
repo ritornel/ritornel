@@ -10,7 +10,10 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 13;
+export const CONTRACT_VERSION = 14;
+
+/** The oldest contract version this build accepts from a peer. */
+export const MIN_CONTRACT_VERSION = 14;
 
 /** The HTTP routes. Each is a `GET` but `ticket` and `link`, which are `POST`s. */
 export const ROUTES = {
@@ -30,15 +33,38 @@ export const ROUTES = {
  */
 export const TICKET_PARAM = "ticket";
 
+/** The name of the query parameter that carries a nonce on the descriptor route. */
+export const NONCE_PARAM = "nonce";
+
 /** The capability flags a server may list in its descriptor. */
 export const CAPABILITIES = {
   eventsServers: "events.servers",
   eventsLibrary: "events.library",
   lists: "lists",
   mediaArt: "media.art",
+  link: "link",
   playback: "playback",
   players: "players",
   devices: "devices",
+  correctionsLookup: "corrections.lookup",
+  lastfm: "lastfm",
+} as const;
+
+/** A known capability flag from {@link CAPABILITIES}. */
+export type Capability = (typeof CAPABILITIES)[keyof typeof CAPABILITIES];
+
+/** Version floor and hub-forwarding metadata for each capability flag. */
+export const CAPABILITY_INFO = {
+  "events.servers": { since: 14, forwarded: false },
+  "events.library": { since: 14, forwarded: true },
+  "lists": { since: 14, forwarded: true },
+  "media.art": { since: 14, forwarded: false },
+  "link": { since: 14, forwarded: false },
+  "playback": { since: 14, forwarded: false },
+  "players": { since: 14, forwarded: false },
+  "devices": { since: 14, forwarded: true },
+  "corrections.lookup": { since: 14, forwarded: true },
+  "lastfm": { since: 14, forwarded: true },
 } as const;
 
 /** The method of every event notification. */
@@ -76,135 +102,134 @@ export const TOKEN_ROLES = {
 
 /**
  * Every method, in the order of the method table: what kind of call it is,
- * which permissions it needs, and whether it is restricted to link sessions.
+ * which permissions it needs, whether it is restricted to link sessions,
+ * where a satellite answers it, and the contract version it was added in.
  */
 export const METHODS = {
-  "server.hello": { kind: "session", needs: [], linkOnly: false },
-  "server.status": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "servers.list": { kind: "query", needs: [], linkOnly: false },
-  "players.list": { kind: "query", needs: [], linkOnly: false },
-  "events.subscribe": { kind: "session", needs: [], linkOnly: false },
-  "events.unsubscribe": { kind: "session", needs: [], linkOnly: false },
-  "library.create": { kind: "command", needs: ["server:manage"], linkOnly: false },
-  "sources.list": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "sources.add": { kind: "command", needs: ["folders:manage"], linkOnly: false },
-  "scan.start": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "transcode.start": { kind: "command", needs: ["server:manage"], linkOnly: false },
-  "transcode.prune": { kind: "command", needs: ["server:manage"], linkOnly: false },
-  "jobs.list": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "jobs.get": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "jobs.cancel": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "library.stats": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "identity.dryRun": { kind: "query", needs: ["folders:manage"], linkOnly: false },
-  "identity.review": { kind: "query", needs: ["folders:manage"], linkOnly: false },
-  "list.open": { kind: "session", needs: ["library:read"], linkOnly: false },
-  "list.window": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "list.sections": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "list.locate": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "list.close": { kind: "session", needs: ["library:read"], linkOnly: false },
-  "library.search": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "album.get": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "artist.get": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "media.token": { kind: "session", needs: ["library:read"], linkOnly: false },
-  "playback.get": { kind: "query", needs: ["playback:control"], linkOnly: false },
-  "playback.move": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.setMediaTarget": { kind: "session", needs: ["playback:control"], linkOnly: false },
-  "playback.play": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.pause": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.resume": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.stop": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.seek": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.skip": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.jump": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "playback.set": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "queue.window": { kind: "query", needs: ["playback:control"], linkOnly: false },
-  "queue.add": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "queue.remove": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "queue.move": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "queue.clear": { kind: "command", needs: ["playback:control"], linkOnly: false },
-  "sources.tracks": { kind: "query", needs: ["folders:manage"], linkOnly: false },
-  "history.recent": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.onThisDay": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.artist": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.album": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.artists": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.albums": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.track": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.stream": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "history.zones": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "history.setZones": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "tracks.get": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "ratings.set": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "lastfm.status": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "lastfm.signInStart": { kind: "session", needs: ["services:connect"], linkOnly: false },
-  "lastfm.signInFinish": { kind: "command", needs: ["services:connect"], linkOnly: false },
-  "lastfm.signOut": { kind: "command", needs: ["services:connect"], linkOnly: false },
-  "lastfm.sync": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "lastfm.setScrobbling": { kind: "command", needs: ["services:connect"], linkOnly: false },
-  "lastfm.report": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "imports.stage": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "imports.dryRun": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "imports.apply": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "imports.undo": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "imports.get": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "imports.list": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "artists.importPictures": { kind: "command", needs: ["folders:manage"], linkOnly: false },
-  "artists.pictureFolders": { kind: "query", needs: ["folders:manage"], linkOnly: false },
-  "library.setWatching": { kind: "command", needs: ["folders:manage"], linkOnly: false },
-  "library.settings": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "library.setSettings": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "server.backup": { kind: "command", needs: ["server:manage"], linkOnly: false },
-  "history.export": { kind: "command", needs: ["folders:manage"], linkOnly: false },
-  "record.dismiss": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "link.invite": { kind: "session", needs: ["access:manage"], linkOnly: false },
-  "link.join": { kind: "command", needs: ["access:manage"], linkOnly: false },
-  "link.unlink": { kind: "command", needs: ["access:manage"], linkOnly: false },
-  "link.rotate": { kind: "command", needs: ["access:manage"], linkOnly: false },
-  "link.status": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "link.tracks": { kind: "query", needs: ["library:read"], linkOnly: true },
-  "link.copies": { kind: "query", needs: ["library:read"], linkOnly: true },
-  "link.listen": { kind: "command", needs: ["library:read", "status:read"], linkOnly: true },
-  "link.event": { kind: "session", needs: ["library:read", "status:read"], linkOnly: true },
-  "link.handoff": { kind: "session", needs: ["playback:control"], linkOnly: true },
-  "link.ping": { kind: "session", needs: ["status:read"], linkOnly: true },
-  "link.renew": { kind: "session", needs: [], linkOnly: true },
-  "link.confirm": { kind: "session", needs: [], linkOnly: true },
-  "server.settings": { kind: "query", needs: ["server:manage"], linkOnly: false },
-  "server.setSettings": { kind: "command", needs: ["server:manage"], linkOnly: false },
-  "corrections.discs": { kind: "query", needs: ["folders:manage"], linkOnly: false },
-  "corrections.lookup": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "corrections.summary": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "corrections.list": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "corrections.get": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "corrections.preview": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "corrections.confirm": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "corrections.undo": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "corrections.decline": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "corrections.keepApart": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "corrections.answers": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "corrections.answer": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "inspect.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false },
-  "inspect.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false },
-  "inspect.entity": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "inspect.play": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "inspect.conflicts": { kind: "query", needs: ["status:read", "library:read"], linkOnly: false },
-  "library.revisions": { kind: "query", needs: ["status:read"], linkOnly: false },
-  "inspect.runtime": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false },
-  "server.logs": { kind: "query", needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false },
-  "devices.list": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.get": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.formats": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.actions": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.music": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.unmanaged": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.plays": { kind: "query", needs: ["library:read"], linkOnly: false },
-  "devices.set": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "devices.addFolder": { kind: "command", needs: ["library:write", "folders:manage"], linkOnly: false },
-  "devices.resolve": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false },
-  "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false },
+  "server.hello": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "server.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "servers.list": { kind: "query", needs: [], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "players.list": { kind: "query", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "events.subscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "events.unsubscribe": { kind: "session", needs: [], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "library.create": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "sources.list": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "sources.add": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "scan.start": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "transcode.start": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "transcode.prune": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "jobs.list": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "jobs.get": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "jobs.cancel": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "library.stats": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "identity.dryRun": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "identity.review": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "list.open": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
+  "list.window": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
+  "list.sections": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
+  "list.locate": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
+  "list.close": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lists", onSatellite: "forward", since: 14 },
+  "library.search": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "album.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "artist.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "media.token": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "playback.get": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.move": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "players", onSatellite: "forward", since: 14 },
+  "playback.setMediaTarget": { kind: "session", needs: ["playback:control"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "playback.play": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.pause": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.resume": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.stop": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.seek": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.skip": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.jump": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "playback.set": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "queue.window": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "queue.add": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "queue.remove": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "queue.move": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "queue.clear": { kind: "command", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "sources.tracks": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "history.recent": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.onThisDay": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.artist": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.album": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.artists": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.albums": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.track": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.stream": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.rebuild": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.zones": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "history.setZones": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "tracks.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "ratings.set": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "lastfm.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "lastfm.signInStart": { kind: "session", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
+  "lastfm.signInFinish": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
+  "lastfm.signOut": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
+  "lastfm.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "forward", since: 14 },
+  "lastfm.setScrobbling": { kind: "command", needs: ["services:connect"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "refused", since: 14 },
+  "lastfm.report": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "lastfm", onSatellite: "forward", since: 14 },
+  "imports.stage": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "imports.dryRun": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "imports.apply": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "imports.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "imports.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "imports.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "artists.importPictures": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "artists.pictureFolders": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "library.setWatching": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "library.settings": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "library.setSettings": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "server.backup": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "history.export": { kind: "command", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "record.dismiss": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "link.invite": { kind: "session", needs: ["access:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.manage": { kind: "command", needs: ["access:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.status": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.tracks": { kind: "query", needs: ["library:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.copies": { kind: "query", needs: ["library:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.listen": { kind: "command", needs: ["library:read", "status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.event": { kind: "session", needs: ["library:read", "status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.handoff": { kind: "session", needs: ["playback:control"], linkOnly: true, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 14 },
+  "link.ping": { kind: "session", needs: ["status:read"], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.renew": { kind: "session", needs: [], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "link.confirm": { kind: "session", needs: [], linkOnly: true, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "server.settings": { kind: "query", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "server.setSettings": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "corrections.discs": { kind: "query", needs: ["folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "refused", since: 14 },
+  "corrections.lookup": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "corrections.lookup", onSatellite: "forward", since: 14 },
+  "corrections.summary": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.preview": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.confirm": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.decline": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.keepApart": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.answers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "corrections.answer": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "inspect.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "inspect.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "inspect.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "inspect.play": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "inspect.conflicts": { kind: "query", needs: ["status:read", "library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "library.revisions": { kind: "query", needs: ["status:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 14 },
+  "inspect.runtime": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "server.logs": { kind: "query", needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, linkAccess: "hub_to_satellite", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 14 },
+  "devices.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.formats": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.actions": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.music": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.unmanaged": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.plays": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.set": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.addFolder": { kind: "command", needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "refused", since: 14 },
+  "devices.resolve": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
+  "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 14 },
 } as const;
 
 /** Every topic a client can subscribe to. */
@@ -291,9 +316,7 @@ export type MethodMap = {
   "history.export": { params: HistoryExportParams; result: HistoryExported };
   "record.dismiss": { params: DismissParams; result: Dismissed };
   "link.invite": { params: LinkInviteParams; result: LinkInvite };
-  "link.join": { params: LinkJoinParams; result: LinkStatus };
-  "link.unlink": { params: LinkUnlinkParams; result: LinkStatus };
-  "link.rotate": { params: LinkRotateParams; result: LinkStatus };
+  "link.manage": { params: LinkManageParams; result: LinkManaged };
   "link.status": { params: NoParams; result: LinkStatus };
   "link.tracks": { params: LinkTracksParams; result: LinkTracks };
   "link.copies": { params: LinkCopiesParams; result: LinkCopies };
@@ -390,6 +413,135 @@ export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: 
 
 /** A frame a server sends a client. */
 export type ServerFrame = ResponseFrame | EventFrame;
+
+const MAX_CONTRACT_VERSION = 0xffff_ffff;
+
+function isValidContractVersion(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= MAX_CONTRACT_VERSION;
+}
+
+/** Whether two peers share an overlapping supported contract version range. */
+export function contractsCompatible(
+  aVersion: number,
+  aMin: number,
+  bVersion: number,
+  bMin: number,
+): boolean {
+  return (
+    isValidContractVersion(aVersion) &&
+    isValidContractVersion(aMin) &&
+    isValidContractVersion(bVersion) &&
+    isValidContractVersion(bMin) &&
+    aMin <= aVersion &&
+    bMin <= bVersion &&
+    aVersion >= bMin &&
+    bVersion >= aMin
+  );
+}
+
+/**
+ * Whether this client can call `method` against a server described by `descriptor`.
+ *
+ * For single-player `playback.*` and `queue.*` calls (`playerRouted: true`),
+ * this checks local playback capability (`"playback"`); callers targeting a
+ * remote player via `params.player` gate on `canFeature(descriptor, "players")`.
+ */
+export function can(descriptor: Descriptor, method: MethodName, link = false): boolean {
+  const row = METHODS[method];
+  if (!row) return false;
+  if (row.linkOnly && !link) return false;
+  if (link) {
+    if (descriptor.role === "hub") {
+      if (row.linkAccess !== "satellite_to_hub" && row.linkAccess !== "bidirectional") return false;
+    } else if (descriptor.role === "satellite") {
+      if (row.linkAccess !== "hub_to_satellite" && row.linkAccess !== "bidirectional") return false;
+    } else {
+      return false;
+    }
+  }
+  if (row.requiresHub && descriptor.role !== "hub") return false;
+  const supports = (version: number, minVersion: number, permissions: readonly Permission[]) =>
+    contractsCompatible(CONTRACT_VERSION, MIN_CONTRACT_VERSION, version, minVersion) &&
+    version >= row.since &&
+    row.needs.every((need) => permissions.includes(need));
+  const requiredCapability =
+    link && descriptor.role === "hub" && row.playerRouted ? CAPABILITIES.players : row.requiresCapability;
+  const hasCapability = (capabilities: readonly string[]) =>
+    requiredCapability === null || capabilities.includes(requiredCapability);
+  if (!supports(descriptor.contractVersion, descriptor.minContractVersion, descriptor.permissions)) {
+    return false;
+  }
+  if (descriptor.role !== "satellite") return hasCapability(descriptor.capabilities);
+  if (row.onSatellite === "local") return hasCapability(descriptor.capabilities);
+  if (row.onSatellite === "refused") return false;
+  return (
+    descriptor.hubContractVersion !== undefined &&
+    descriptor.hubMinContractVersion !== undefined &&
+    descriptor.hubPermissions !== undefined &&
+    descriptor.hubCapabilities !== undefined &&
+    supports(descriptor.hubContractVersion, descriptor.hubMinContractVersion, descriptor.hubPermissions) &&
+    hasCapability(descriptor.hubCapabilities)
+  );
+}
+
+/** Whether a server described by `descriptor` (and its hub, when hub-served) supports `capability`. */
+export function canFeature(descriptor: Descriptor, capability: Capability): boolean {
+  const info = CAPABILITY_INFO[capability];
+  if (!info) return false;
+  if (
+    !contractsCompatible(
+      CONTRACT_VERSION,
+      MIN_CONTRACT_VERSION,
+      descriptor.contractVersion,
+      descriptor.minContractVersion,
+    ) ||
+    descriptor.contractVersion < info.since
+  ) {
+    return false;
+  }
+  if (descriptor.role !== "satellite" || !info.forwarded) {
+    return descriptor.capabilities.includes(capability);
+  }
+  return (
+    descriptor.hubContractVersion !== undefined &&
+    descriptor.hubMinContractVersion !== undefined &&
+    descriptor.hubCapabilities !== undefined &&
+    contractsCompatible(
+      CONTRACT_VERSION,
+      MIN_CONTRACT_VERSION,
+      descriptor.hubContractVersion,
+      descriptor.hubMinContractVersion,
+    ) &&
+    descriptor.hubContractVersion >= info.since &&
+    descriptor.hubCapabilities.includes(capability)
+  );
+}
+
+/** Applies a `servers` event for this server, returning an updated descriptor. */
+export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): Descriptor {
+  if (event.server.serverId !== descriptor.serverId || event.server.revision < descriptor.revision) {
+    return descriptor;
+  }
+  const next: Descriptor = {
+    ...descriptor,
+    revision: event.server.revision,
+    name: event.server.name,
+    role: event.server.role,
+    capabilities: [...event.capabilities],
+  };
+  if (event.hubPermissions !== undefined) next.hubPermissions = event.hubPermissions;
+  else delete next.hubPermissions;
+  if (event.hubContractVersion !== undefined) next.hubContractVersion = event.hubContractVersion;
+  else delete next.hubContractVersion;
+  if (event.hubMinContractVersion !== undefined) {
+    next.hubMinContractVersion = event.hubMinContractVersion;
+  } else {
+    delete next.hubMinContractVersion;
+  }
+  if (event.hubCapabilities !== undefined) next.hubCapabilities = event.hubCapabilities;
+  else delete next.hubCapabilities;
+  return next;
+}
 
 /**
  * Live audio output specification and ring fill when an output is open.
@@ -1680,6 +1832,18 @@ export type Descriptor = {
    */
   hubPermissions?: Array<Permission>,
   /**
+   * On a satellite, the contract version its hub speaks when known.
+   */
+  hubContractVersion?: number,
+  /**
+   * On a satellite, the minimum contract version its hub accepts when known.
+   */
+  hubMinContractVersion?: number,
+  /**
+   * On a satellite, the capability flags its hub advertises when known.
+   */
+  hubCapabilities?: Array<string>,
+  /**
    * The server's ID: made on first start and never changed.
    */
   serverId: string,
@@ -1692,9 +1856,18 @@ export type Descriptor = {
    */
   role: ServerRole,
   /**
+   * Monotonic server status revision matching [`ServerInfo::revision`].
+   */
+  revision: number,
+  /**
    * The [contract version](crate::CONTRACT_VERSION) the server speaks.
    */
   contractVersion: number,
+  /**
+   * The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server
+   * accepts.
+   */
+  minContractVersion: number,
   /**
    * The capability flags: what this server can do beyond the calls
    * every server has. A client gates a feature on its flag, never on a
@@ -2513,9 +2686,14 @@ export type HelloParams = {
   version: string,
   /**
    * The [contract version](crate::CONTRACT_VERSION) the program was
-   * built with. A server refuses one that is not its own.
+   * built with.
    */
   contractVersion: number,
+  /**
+   * The minimum [contract version](crate::MIN_CONTRACT_VERSION) the program
+   * accepts.
+   */
+  minContractVersion: number,
   /**
    * Present only on the satellite server's own link.
    */
@@ -4801,8 +4979,8 @@ export type LinkHandoffParams = { "step": "take", movement: PlaybackMoveParams, 
  */
 export type LinkInvite = {
   /**
-   * The link to give the satellite: `link.join` takes it. It holds a
-   * secret, and works once.
+   * The link to give the satellite: `link.manage` (`join`) takes it. It
+   * holds a secret, and works once.
    */
   link: string,
   /**
@@ -4832,20 +5010,6 @@ export type LinkInviteParams = {
    * permission must be held by the caller.
    */
   permissions?: Array<Permission>,
-};
-
-/**
- * The params of `link.join`.
- */
-export type LinkJoinParams = {
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * The link `link.invite` gave on the hub.
-   */
-  link: string,
 };
 
 /**
@@ -4884,6 +5048,69 @@ export type LinkListened = {
    * What became of it.
    */
   taken: ListenTaken,
+  /**
+   * The command's ID: the idempotency key it was sent with.
+   */
+  commandId: string,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  revision?: number,
+};
+
+/**
+ * The params of `link.manage`.
+ */
+export type LinkManageParams = { "type": "join",
+  /**
+   * The command's ID, made by the client.
+   */
+  idempotencyKey: string,
+  /**
+   * The link `link.invite` gave on the hub.
+   */
+  link: string, } | { "type": "unlink",
+  /**
+   * The command's ID, made by the client.
+   */
+  idempotencyKey: string,
+  /**
+   * On a hub, the satellite to unlink. On a satellite, left out or its
+   * hub's ID.
+   */
+  serverId?: string, } | { "type": "rotate",
+  /**
+   * The command's ID, made by the client.
+   */
+  idempotencyKey: string,
+};
+
+/**
+ * The result of `link.manage`: the receipt and this server's link status.
+ */
+export type LinkManaged = {
+  /**
+   * This server's link status after the command.
+   */
+  linkStatus: LinkStatus,
+  /**
+   * The command's ID: the idempotency key it was sent with.
+   */
+  commandId: string,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  revision?: number,
 };
 
 /**
@@ -4980,25 +5207,19 @@ export type LinkRequest = {
   publicKey: string,
   /**
    * The signature, as 128 hex digits, of [`link_request_proof`] for the
-   * hub, this server, this contract version and this secret: proof that
+   * hub, this server, its contract range, and this secret: proof that
    * the satellite holds its key, which also binds what it asks to it.
    */
   proof: string,
   /**
-   * The [contract version](crate::CONTRACT_VERSION) the satellite
-   * speaks. A hub refuses another.
+   * The [contract version](crate::CONTRACT_VERSION) the satellite speaks.
    */
   contractVersion: number,
-};
-
-/**
- * The params of `link.rotate`.
- */
-export type LinkRotateParams = {
   /**
-   * The command's ID, made by the client.
+   * The minimum [contract version](crate::MIN_CONTRACT_VERSION) the
+   * satellite accepts.
    */
-  idempotencyKey: string,
+  minContractVersion: number,
 };
 
 /**
@@ -5044,8 +5265,7 @@ export type LinkRuntime = {
 };
 
 /**
- * The result of `link.status`, `link.join`, `link.unlink` and
- * `link.rotate`.
+ * The result of `link.status`.
  */
 export type LinkStatus = {
   /**
@@ -5105,21 +5325,6 @@ export type LinkTracksParams = {
    * order.
    */
   release?: string,
-};
-
-/**
- * The params of `link.unlink`.
- */
-export type LinkUnlinkParams = {
-  /**
-   * The command's ID, made by the client.
-   */
-  idempotencyKey: string,
-  /**
-   * On a hub, the satellite to unlink. On a satellite, left out or its
-   * hub's ID.
-   */
-  serverId?: string,
 };
 
 /**
@@ -6967,9 +7172,18 @@ export type PublicDescriptor = {
    */
   role: ServerRole,
   /**
+   * Monotonic server status revision matching [`ServerInfo::revision`].
+   */
+  revision: number,
+  /**
    * The [contract version](crate::CONTRACT_VERSION) the server speaks.
    */
   contractVersion: number,
+  /**
+   * The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server
+   * accepts.
+   */
+  minContractVersion: number,
   /**
    * The capability flags: what this server can do beyond the calls
    * every server has. A client gates a feature on its flag, never on a
@@ -8182,6 +8396,26 @@ export type ServersEvent = {
    * one's revision is higher.
    */
   server: ServerInfo,
+  /**
+   * The capability flags this server currently advertises.
+   */
+  capabilities: Array<string>,
+  /**
+   * On a satellite whose hub is reachable, the permissions its hub link holds.
+   */
+  hubPermissions?: Array<Permission>,
+  /**
+   * On a satellite whose hub is reachable, the contract version its hub speaks.
+   */
+  hubContractVersion?: number,
+  /**
+   * On a satellite whose hub is reachable, the minimum contract version its hub accepts.
+   */
+  hubMinContractVersion?: number,
+  /**
+   * On a satellite whose hub is reachable, the capability flags its hub advertises.
+   */
+  hubCapabilities?: Array<string>,
 };
 
 /**
@@ -8886,6 +9120,11 @@ export type Subscriptions = {
    * Topics held for the requested player, or local topics when the request omitted the player.
    */
   topics: Array<Topic>,
+  /**
+   * Current server and hub snapshot returned when subscribing to the local
+   * `servers` topic, closing any gap between `server.hello` and subscription.
+   */
+  server?: ServersEvent,
 };
 
 /**

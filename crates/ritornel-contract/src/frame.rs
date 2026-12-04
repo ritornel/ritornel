@@ -133,6 +133,75 @@ impl WireId {
     }
 }
 
+/// Rejects any JSON input containing duplicate keys in any object.
+/// Rejects duplicate keys anywhere inside an incoming JSON request frame.
+///
+/// Temporary until request dispatch decodes typed params directly from
+/// `&serde_json::value::RawValue` instead of round-tripping through `Value`.
+struct UniqueJson;
+
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<UniqueJson>()?.is_some() {}
+                Ok(UniqueJson)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate key in JSON object"));
+                    }
+                    let _: UniqueJson = map.next_value()?;
+                }
+                Ok(UniqueJson)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 impl Frame {
     /// Reads one frame.
     pub fn decode(text: &str) -> Result<Self, Malformed> {
@@ -170,7 +239,15 @@ impl Frame {
                 let params = object.remove("params");
                 match id {
                     WireId::Absent => Ok(Self::Notification(Notification { method, params })),
-                    WireId::Present(id) => Ok(Self::Request(Request { id, method, params })),
+                    WireId::Present(id) => {
+                        if serde_json::from_str::<UniqueJson>(text).is_err() {
+                            return Err(Malformed::invalid(
+                                Some(id),
+                                "duplicate key in JSON object",
+                            ));
+                        }
+                        Ok(Self::Request(Request { id, method, params }))
+                    }
                     WireId::Null => Err(Malformed::invalid(None, "a request's id is not null")),
                 }
             }
@@ -485,6 +562,11 @@ mod tests {
                 r#"{"jsonrpc":"2.0","result":{}}"#,
                 None,
                 "a response names the request it answers",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"devices.set","params":{"iconKey":"cover","iconKey":null}}"#,
+                Some(RequestId::Number(7)),
+                "duplicate key in JSON object",
             ),
         ] {
             assert_eq!(refusal(text), (id, -32600, why.to_owned()), "{text}");

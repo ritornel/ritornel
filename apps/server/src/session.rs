@@ -590,6 +590,11 @@ mod tests {
                 reachable: true,
                 revision,
             },
+            capabilities: Vec::new(),
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
         })
     }
 

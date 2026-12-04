@@ -5,20 +5,14 @@
 //! The types are `SyncDevice…`, since [`DeviceKind`](crate::DeviceKind)
 //! names what a listen was played on.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::transcode::{Mp3, Target, Vbr};
-use crate::{Format, Id, Job, ListKind, Query, Receipt};
+use crate::{Format, Id, Job, ListKind, Patch, Query, Receipt};
 
 /// The most rows one `devices.actions`, `devices.music`, `devices.plays` or
 /// `devices.unmanaged` answers.
 pub const MAX_SYNC_DEVICE_ROWS: u64 = 500;
-
-/// Reads a field that is there as `Some`, whatever it holds, so that a
-/// `null` is told from a field left out.
-fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(read: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(read).map(Some)
-}
 
 // ------------------------------------------------------------- what it is
 
@@ -1858,7 +1852,7 @@ pub struct SyncDevicePlays {
 /// it is. At least one is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetSyncDeviceParams {
     /// The command's ID, made by the client.
     pub idempotency_key: Id,
@@ -1869,10 +1863,9 @@ pub struct SetSyncDeviceParams {
     #[cfg_attr(test, ts(optional))]
     pub name: Option<String>,
     /// Its picture, or `null` for the default.
-    #[serde(deserialize_with = "given")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Patch::is_omit")]
     #[cfg_attr(test, ts(optional))]
-    pub icon_key: Option<Option<String>>,
+    pub icon_key: Patch<String>,
     /// Whether it is not wanted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1896,24 +1889,21 @@ pub struct SetSyncDeviceParams {
     #[cfg_attr(test, ts(optional))]
     pub folder_purpose: Option<SyncDevicePurpose>,
     /// The longest side of an embedded picture, or `null` for none.
-    #[serde(deserialize_with = "given")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Patch::is_omit")]
     #[cfg_attr(test, ts(optional))]
-    pub cover_px: Option<Option<u32>>,
+    pub cover_px: Patch<u32>,
     /// Whether an MP3 also ends in an ID3v1 tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub id3v1: Option<bool>,
     /// What is kept free, or `null` for the larger of 1% and 256 MB.
-    #[serde(deserialize_with = "given")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Patch::is_omit")]
     #[cfg_attr(test, ts(optional))]
-    pub reserve_bytes: Option<Option<u64>>,
+    pub reserve_bytes: Patch<u64>,
     /// The most an always-present folder may hold, or `null` for no cap.
-    #[serde(deserialize_with = "given")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Patch::is_omit")]
     #[cfg_attr(test, ts(optional))]
-    pub limit_bytes: Option<Option<u64>>,
+    pub limit_bytes: Patch<u64>,
     /// What happens when what is wanted does not fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1939,10 +1929,9 @@ pub struct SetSyncDeviceParams {
     #[cfg_attr(test, ts(optional))]
     pub log_clock: Option<SyncDeviceLogClock>,
     /// After how many days away it is asked for, or `null` for never.
-    #[serde(deserialize_with = "given")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Patch::is_omit")]
     #[cfg_attr(test, ts(optional))]
-    pub remind_after_days: Option<Option<u32>>,
+    pub remind_after_days: Patch<u32>,
 }
 
 /// The params of `devices.addFolder`. The folder is on the server called.
@@ -2136,10 +2125,10 @@ mod tests {
             assert_eq!(serde_json::to_value(&params).unwrap(), wire);
             params
         };
-        assert_eq!(read(json!({})).cover_px, None);
-        assert_eq!(read(json!({ "coverPx": null })).cover_px, Some(None));
-        assert_eq!(read(json!({ "coverPx": 300 })).cover_px, Some(Some(300)));
-        assert_eq!(read(json!({ "iconKey": null })).icon_key, Some(None));
+        assert_eq!(read(json!({})).cover_px, Patch::Omit);
+        assert_eq!(read(json!({ "coverPx": null })).cover_px, Patch::Clear);
+        assert_eq!(read(json!({ "coverPx": 300 })).cover_px, Patch::Set(300));
+        assert_eq!(read(json!({ "iconKey": null })).icon_key, Patch::Clear);
         assert_eq!(read(json!({})).log_clock, None);
         assert_eq!(
             read(json!({ "logClock": "utc" })).log_clock,

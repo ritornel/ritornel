@@ -288,6 +288,7 @@ fn a_second_server_on_the_same_directory_is_refused_and_the_first_stops_cleanly(
             "endpoint": endpoint,
             "serverId": first.server_id,
             "contractVersion": ritornel_contract::CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         })
     );
 

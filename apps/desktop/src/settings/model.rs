@@ -25,9 +25,9 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     DismissParams, ErrorCode, Event, Id, ImportPicturesParams, Job, JobCancelParams, JobState,
     JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryCreateParams, LibraryCreated,
-    Method, NoParams, PictureFolders, ReceiptStatus, ScanStartParams, ScrobblingParams, ServerRole,
-    ServerStatus, SetZonesParams, SignInFinishParams, Source, SourceAdded, SourcesAddParams,
-    WatchingParams, ZonePeriod, ZonePeriods,
+    Method, NoParams, PictureFolders, ReceiptStatus, ScanStartParams, ScrobblingParams, SecretUrl,
+    ServerRole, ServerStatus, SetZonesParams, SignInFinishParams, Source, SourceAdded,
+    SourcesAddParams, WatchingParams, ZonePeriod, ZonePeriods,
 };
 
 use crate::link::{Link, LinkEvent};
@@ -46,7 +46,7 @@ const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SigningIn {
     Idle,
-    Waiting { approval_url: String },
+    Waiting { approval_url: SecretUrl },
     Failed { message: String },
 }
 
@@ -940,13 +940,11 @@ impl Model {
         self.sign_in = Some(cx.spawn(async move |model, cx| {
             let failed: Result<(), Trouble> = async {
                 let started = ask::<LastfmSignInStart>(&net, NoParams {}).await?;
-                let url = started.approval_url.clone();
+                let url = started.approval_url;
                 model
                     .update(cx, |model, cx| {
-                        model.signing_in = SigningIn::Waiting {
-                            approval_url: url.clone(),
-                        };
-                        model.open_in_browser(&url, cx);
+                        model.open_in_browser(url.expose(), cx);
+                        model.signing_in = SigningIn::Waiting { approval_url: url };
                         cx.notify();
                     })
                     .map_err(|_| Trouble("the window closed".to_owned()))?;
@@ -996,7 +994,7 @@ impl Model {
     /// Opens Last.fm's page for the sign-in being waited for, again.
     pub(crate) fn open_approval_again(&mut self, cx: &mut Context<Self>) {
         if let SigningIn::Waiting { approval_url } = &self.signing_in {
-            let url = approval_url.clone();
+            let url = approval_url.expose().to_owned();
             self.open_in_browser(&url, cx);
         }
     }
@@ -1749,6 +1747,11 @@ mod tests {
                                     reachable: true,
                                     revision: 2,
                                 },
+                                capabilities: Vec::new(),
+                                hub_permissions: None,
+                                hub_contract_version: None,
+                                hub_min_contract_version: None,
+                                hub_capabilities: None,
                             }));
                         }
                         ok(serde_json::to_value(LibraryCreated {

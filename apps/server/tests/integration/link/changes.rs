@@ -1,8 +1,7 @@
-use ritornel_client::contract::methods::{
-    LinkConfirm, LinkRenew, LinkRotate, LinkUnlink, PlayersListCall,
-};
+use ritornel_client::contract::methods::{LinkConfirm, LinkManage, LinkRenew, PlayersListCall};
 use ritornel_client::contract::{
-    LinkRenewParams, LinkRotateParams, LinkUnlinkParams, PlayerInfo, link_renew_proof,
+    LinkManageParams, LinkRenewParams, MIN_CONTRACT_VERSION, PlayerInfo, SecretUrl,
+    link_renew_proof,
 };
 
 use super::*;
@@ -53,11 +52,12 @@ async fn unlink_as(
     server_id: Option<Id>,
 ) -> Result<LinkStatus, ritornel_client::Error> {
     client
-        .call::<LinkUnlink>(&LinkUnlinkParams {
+        .call::<LinkManage>(&LinkManageParams::Unlink {
             idempotency_key,
             server_id,
         })
         .await
+        .map(|managed| managed.link_status)
 }
 
 pub(super) async fn unlink(
@@ -72,8 +72,9 @@ pub(super) async fn rotate(
     idempotency_key: Id,
 ) -> Result<LinkStatus, ritornel_client::Error> {
     client
-        .call::<LinkRotate>(&LinkRotateParams { idempotency_key })
+        .call::<LinkManage>(&LinkManageParams::Rotate { idempotency_key })
         .await
+        .map(|managed| managed.link_status)
 }
 
 fn reason(error: &ritornel_client::Error) -> Option<String> {
@@ -95,6 +96,7 @@ fn hello() -> HelloParams {
         kind: ClientKind::Server,
         version: "1".to_owned(),
         contract_version: CONTRACT_VERSION,
+        min_contract_version: MIN_CONTRACT_VERSION,
     }
 }
 
@@ -171,6 +173,7 @@ fn request_of_desk(scratch: &Scratch, invite: &InviteLink, desk: Id) -> LinkRequ
             invite.hub,
             desk,
             CONTRACT_VERSION,
+            MIN_CONTRACT_VERSION,
             &invite.secret,
         ))),
         ..request(invite, desk, 0)
@@ -200,7 +203,7 @@ async fn renew_as(
             proof: proof(scratch, hub.server_id(), desk, held, attempt),
         })
         .await
-        .map(|renewed| renewed.token)
+        .map(|renewed| renewed.token.into_inner())
 }
 
 async fn renew(scratch: &Scratch, hub: &Server, desk: Id, held: &str) -> String {
@@ -223,8 +226,8 @@ async fn a_hub_unlinks_a_satellite_and_keeps_what_it_heard() {
         // Only the hub's own machine unlinks, and by name.
         let refused = socket
             .call_raw(
-                "link.unlink",
-                serde_json::json!({ "idempotencyKey": key() }),
+                "link.manage",
+                serde_json::json!({ "type": "unlink", "idempotencyKey": key() }),
             )
             .await
             .unwrap_err();
@@ -521,11 +524,12 @@ async fn a_satellite_joins_its_hub_again_after_the_hub_is_restored() {
         let link = invite(&hub, &hub_client).await;
         let again = async || {
             desk_client
-                .call::<LinkJoin>(&LinkJoinParams {
+                .call::<LinkManage>(&LinkManageParams::Join {
                     idempotency_key: command,
-                    link: link.clone(),
+                    link: SecretUrl::new(link.clone()),
                 })
                 .await
+                .map(|managed| managed.link_status)
         };
         let joined = again().await.unwrap().hub.unwrap();
         assert_eq!(
@@ -1206,7 +1210,7 @@ async fn a_rotation_its_hub_does_not_confirm_is_finished_later_and_holds_up_no_u
             .await
             .unwrap()
             .link;
-        join(&desk_client, &link).await.unwrap();
+        join(&desk_client, link.expose()).await.unwrap();
         forwards(&desk_client).await;
         let old = token(&scratch);
 
@@ -1359,7 +1363,7 @@ async fn delayed_join(
     *relay.holds_after.lock().unwrap() = Some(br#""proof":""#);
     let granted = active(scratch) + 1;
     let caller = client(scratch, "desk", desk).await;
-    let joining = tokio::spawn(async move { join(&caller, &slow).await });
+    let joining = tokio::spawn(async move { join(&caller, slow.expose()).await });
     while active(scratch) < granted {
         // sleep: between looks; the test's WAIT bounds them.
         tokio::time::sleep(Duration::from_millis(20)).await;

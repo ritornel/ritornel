@@ -12,10 +12,10 @@ use gpui::{
 use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
-    AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, RecordType, SearchParams,
-    SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat, SyncDeviceFormatOffer,
-    SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan, SyncDeviceRole, SyncDeviceRule,
-    SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
+    AlbumRef, FILTER_VERSION, Filter, Id, ListKind, Patch, Predicate, Query, RecordType,
+    SearchParams, SearchResults, Sort, SortKey, SyncDeviceDetail, SyncDeviceFormat,
+    SyncDeviceFormatOffer, SyncDeviceKind, SyncDeviceOnLibraryChange, SyncDevicePlan,
+    SyncDeviceRole, SyncDeviceRule, SyncDeviceRuleSpec, SyncDeviceUnit, SyncDeviceWhenFull,
 };
 
 use super::model::{Devices, Open, View};
@@ -75,7 +75,7 @@ pub(super) fn set_reserve(devices: &mut Devices, bytes: Option<u64>, cx: &mut Co
     devices.set(
         cx,
         |settings| settings.reserve_bytes = bytes,
-        |params| params.reserve_bytes = Some(bytes),
+        |params| params.reserve_bytes = Patch::from_option(bytes),
     );
 }
 
@@ -83,7 +83,7 @@ pub(super) fn set_limit(devices: &mut Devices, bytes: Option<u64>, cx: &mut Cont
     devices.set(
         cx,
         |settings| settings.limit_bytes = bytes,
-        |params| params.limit_bytes = Some(bytes),
+        |params| params.limit_bytes = Patch::from_option(bytes),
     );
 }
 
@@ -841,7 +841,7 @@ impl DevicesPage {
                                     devices.set(
                                         cx,
                                         |settings| settings.cover_px = size,
-                                        |params| params.cover_px = Some(size),
+                                        |params| params.cover_px = Patch::from_option(size),
                                     );
                                 });
                             },

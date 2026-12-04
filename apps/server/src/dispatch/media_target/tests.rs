@@ -257,6 +257,7 @@ impl Hub {
             kind: ClientKind::Server,
             version: "1".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             presence: Some(PresenceHello {
                 has_player: true,
                 sends_now_playing: false,
@@ -802,7 +803,11 @@ async fn client_of(server: &Server) -> Client {
     let (out, incoming) = server.connect_in_memory(TokenRole::Owner);
     let client = Client::over_memory(out, incoming);
     let hello = json!({
-        "name": "listener", "kind": "cli", "version": "1", "contractVersion": CONTRACT_VERSION,
+        "name": "listener",
+        "kind": "cli",
+        "version": "1",
+        "contractVersion": CONTRACT_VERSION,
+        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
     });
     client.call_raw("server.hello", hello).await.unwrap();
     client
@@ -861,8 +866,8 @@ impl Pair {
             .unwrap();
         desk_client
             .call_raw(
-                "link.join",
-                json!({ "idempotencyKey": key(), "link": invite["link"] }),
+                "link.manage",
+                json!({ "type": "join", "idempotencyKey": key(), "link": invite["link"] }),
             )
             .await
             .unwrap();
@@ -1099,8 +1104,8 @@ async fn a_satellite_unlinked_is_followed_no_more_on_its_hub() {
             .await;
         pair.hub_client
             .call_raw(
-                "link.unlink",
-                json!({ "idempotencyKey": key(), "serverId": desk }),
+                "link.manage",
+                json!({ "type": "unlink", "idempotencyKey": key(), "serverId": desk }),
             )
             .await
             .unwrap();
@@ -1134,7 +1139,10 @@ async fn a_server_that_leaves_its_hub_follows_none_of_its_players() {
             .until("showed the hub's song", |shown| title(shown).is_some())
             .await;
         pair.desk_client
-            .call_raw("link.unlink", json!({ "idempotencyKey": key() }))
+            .call_raw(
+                "link.manage",
+                json!({ "type": "unlink", "idempotencyKey": key() }),
+            )
             .await
             .unwrap();
         assert!(pair.desk.core().media_followed().is_none());

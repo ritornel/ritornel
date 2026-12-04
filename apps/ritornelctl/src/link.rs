@@ -5,12 +5,10 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
-use ritornel_client::contract::methods::{
-    LinkInvite as Invite, LinkJoin, LinkRotate, LinkStatusCall, LinkUnlink,
-};
+use ritornel_client::contract::methods::{LinkInvite as Invite, LinkManage, LinkStatusCall};
 use ritornel_client::contract::{
-    HubStatus, Id, LinkInvite, LinkInviteParams, LinkJoinParams, LinkRotateParams, LinkStatus,
-    LinkUnlinkParams, NoParams, ServerRole, TokenRole,
+    HubStatus, Id, LinkInvite, LinkInviteParams, LinkManageParams, LinkStatus, NoParams, SecretUrl,
+    ServerRole, TokenRole,
 };
 use ritornel_client::local;
 
@@ -51,18 +49,18 @@ pub(crate) fn link(
         LinkCommand::Join(args) => {
             let link = link_of(args, &mut std::io::stdin().lock())?;
             // The hub may be a moment away on the network.
-            let status = server::ask_for(&args.server, env, Some(JOIN_WAIT), async |client| {
+            let managed = server::ask_for(&args.server, env, Some(JOIN_WAIT), async |client| {
                 client
-                    .call::<LinkJoin>(&LinkJoinParams {
+                    .call::<LinkManage>(&LinkManageParams::Join {
                         idempotency_key: ritornel_client::idempotency_key()?,
-                        link,
+                        link: SecretUrl::new(link),
                     })
                     .await
             })?;
             server::print(
                 &args.server,
                 out,
-                &status,
+                &managed.link_status,
                 serde_json::to_string_pretty,
                 render_status,
             )
@@ -83,13 +81,13 @@ pub(crate) fn link(
                         }
                     },
                 };
-                let status = client
-                    .call::<LinkUnlink>(&LinkUnlinkParams {
+                let managed = client
+                    .call::<LinkManage>(&LinkManageParams::Unlink {
                         idempotency_key: ritornel_client::idempotency_key()?,
                         server_id,
                     })
                     .await?;
-                Ok(Ok(status))
+                Ok(Ok(managed.link_status))
             })?
             .map_err(Error::Nothing)?;
             server::print(
@@ -101,19 +99,25 @@ pub(crate) fn link(
             )
         }
         LinkCommand::Rotate(args) => {
-            let status = server::ask_for(args, env, Some(JOIN_WAIT), async |client| {
+            let managed = server::ask_for(args, env, Some(JOIN_WAIT), async |client| {
                 client
-                    .call::<LinkRotate>(&LinkRotateParams {
+                    .call::<LinkManage>(&LinkManageParams::Rotate {
                         idempotency_key: ritornel_client::idempotency_key()?,
                     })
                     .await
             })?;
-            server::print(args, out, &status, serde_json::to_string_pretty, |status| {
-                format!(
-                    "The link's token was replaced.\n\n{}",
-                    render_status(status)
-                )
-            })
+            server::print(
+                args,
+                out,
+                &managed.link_status,
+                serde_json::to_string_pretty,
+                |status| {
+                    format!(
+                        "The link's token was replaced.\n\n{}",
+                        render_status(status)
+                    )
+                },
+            )
         }
         LinkCommand::Status(args) => {
             let status = server::ask(args, env, async |client| {
@@ -182,7 +186,7 @@ fn satellite(status: &LinkStatus, target: &str) -> Result<Id, &'static str> {
 fn render_invite(invite: &LinkInvite) -> String {
     format!(
         "{}\n\nOn the other server, within ten minutes and once, run this, then paste the link and press Enter:\n  ritornelctl link join --link-file -\n",
-        invite.link
+        invite.link.expose()
     )
 }
 
@@ -388,7 +392,7 @@ mod tests {
     #[test]
     fn an_invites_hint_keeps_its_secret_out_of_the_command_line() {
         let text = render_invite(&LinkInvite {
-            link: "ritornel://link/x#secret".to_owned(),
+            link: SecretUrl::new("ritornel://link/x#secret"),
             expires_at_ms: 0,
         });
         assert!(text.starts_with("ritornel://link/x#secret\n"), "{text}");

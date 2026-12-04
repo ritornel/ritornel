@@ -16,8 +16,8 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::transcode::{Mp3, Vbr};
 use ritornel_client::contract::{
-    AddSyncFolderParams, ErrorCode, Id, JobState, NoParams, ResolveSyncDeviceParams, RpcError,
-    SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState,
+    AddSyncFolderParams, ErrorCode, Id, JobState, NoParams, Patch, ResolveSyncDeviceParams,
+    RpcError, SetSyncDeviceParams, SyncDevice, SyncDeviceActionKind, SyncDeviceActionState,
     SyncDeviceActions, SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAttentionLevel,
     SyncDeviceChoice, SyncDeviceCommandParams, SyncDeviceConnection, SyncDeviceDelivery,
     SyncDeviceDetail, SyncDeviceDone, SyncDeviceFormat, SyncDeviceFormats, SyncDeviceGroupBy,
@@ -615,31 +615,35 @@ fn changes(args: &SetArgs) -> Result<SetSyncDeviceParams, Error> {
         idempotency_key: Id::from_bytes([0; 16]),
         device_id: Id::from_bytes([0; 16]),
         name: args.name.clone(),
-        icon_key: args
-            .icon
-            .as_ref()
-            .map(|icon| Some(icon.clone()).filter(|icon| icon != "default")),
+        icon_key: Patch::from(
+            args.icon
+                .as_ref()
+                .map(|icon| (icon != "default").then(|| icon.clone())),
+        ),
         ignored: on(args.ignored),
         rules: None,
         expected_rules_revision: None,
         format: None,
         folder_purpose: args.purpose.as_deref().map(purpose).transpose()?,
-        cover_px: args
-            .cover
-            .as_deref()
-            .map(|px| cleared(px, "none", "--cover is pixels or none"))
-            .transpose()?,
+        cover_px: Patch::from(
+            args.cover
+                .as_deref()
+                .map(|px| cleared(px, "none", "--cover is pixels or none"))
+                .transpose()?,
+        ),
         id3v1: on(args.id3v1),
-        reserve_bytes: args
-            .reserve
-            .as_deref()
-            .map(|bytes| cleared(bytes, "default", number))
-            .transpose()?,
-        limit_bytes: args
-            .limit
-            .as_deref()
-            .map(|bytes| cleared(bytes, "none", number))
-            .transpose()?,
+        reserve_bytes: Patch::from(
+            args.reserve
+                .as_deref()
+                .map(|bytes| cleared(bytes, "default", number))
+                .transpose()?,
+        ),
+        limit_bytes: Patch::from(
+            args.limit
+                .as_deref()
+                .map(|bytes| cleared(bytes, "none", number))
+                .transpose()?,
+        ),
         when_full: args
             .when_full
             .as_deref()
@@ -664,11 +668,12 @@ fn changes(args: &SetArgs) -> Result<SetSyncDeviceParams, Error> {
             .as_deref()
             .map(|clock| word::<SyncDeviceLogClock>(clock, "--log-clock is local or utc"))
             .transpose()?,
-        remind_after_days: args
-            .remind
-            .as_deref()
-            .map(|days| cleared(days, "never", "--remind is days or never"))
-            .transpose()?,
+        remind_after_days: Patch::from(
+            args.remind
+                .as_deref()
+                .map(|days| cleared(days, "never", "--remind is days or never"))
+                .transpose()?,
+        ),
     };
     if let Some(format) = &args.format {
         set.format = Some(format_named(format).ok_or(Error::Usage(
@@ -1394,7 +1399,10 @@ mod tests {
     #[test]
     fn a_setting_left_out_is_kept_and_a_word_clears_one() {
         let none = changes(&SetArgs::default()).unwrap();
-        assert_eq!((none.cover_px, none.reserve_bytes), (None, None));
+        assert_eq!(
+            (none.cover_px, none.reserve_bytes),
+            (Patch::Omit, Patch::Omit)
+        );
         let args = SetArgs {
             cover: Some("none".to_owned()),
             reserve: Some("default".to_owned()),
@@ -1407,11 +1415,11 @@ mod tests {
             ..SetArgs::default()
         };
         let set = changes(&args).unwrap();
-        assert_eq!(set.cover_px, Some(None));
-        assert_eq!(set.reserve_bytes, Some(None));
-        assert_eq!(set.limit_bytes, Some(Some(1000)));
-        assert_eq!(set.remind_after_days, Some(None));
-        assert_eq!(set.icon_key, Some(None));
+        assert_eq!(set.cover_px, Patch::Clear);
+        assert_eq!(set.reserve_bytes, Patch::Clear);
+        assert_eq!(set.limit_bytes, Patch::Set(1000));
+        assert_eq!(set.remind_after_days, Patch::Clear);
+        assert_eq!(set.icon_key, Patch::Clear);
         assert_eq!(set.on_connect, Some(SyncDeviceOnConnect::Sync));
         assert_eq!(set.read_plays, Some(false));
         assert_eq!(set.log_clock, Some(SyncDeviceLogClock::Utc));

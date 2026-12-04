@@ -580,7 +580,9 @@ mod tests {
                 server_id,
                 name: "Old".to_owned(),
                 role: ServerRole::Hub,
+                revision: 1,
                 contract_version: CONTRACT_VERSION + 1,
+                min_contract_version: CONTRACT_VERSION + 1,
                 capabilities: Vec::new(),
                 limits: Limits {
                     max_message_bytes: 1 << 20,
@@ -621,7 +623,11 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(
-            matches!(found, Error::ContractVersion { server } if server == CONTRACT_VERSION + 1),
+            matches!(
+                found,
+                Error::ContractVersion { server, server_min }
+                    if server == CONTRACT_VERSION + 1 && server_min == CONTRACT_VERSION + 1
+            ),
             "{found:?}"
         );
         assert!(!started.exists());

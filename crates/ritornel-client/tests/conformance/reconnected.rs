@@ -6,8 +6,8 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, Event, HelloParams, LibraryChange, LibraryEvent, ListEvent,
-    PlaybackChanged, PlaybackCommandParams, PlaybackGetParams, PlaybackState, PlaybackStatus,
-    Receipt, ReceiptStatus, Subscriptions, Topic,
+    MIN_CONTRACT_VERSION, PlaybackChanged, PlaybackCommandParams, PlaybackGetParams, PlaybackState,
+    PlaybackStatus, Receipt, ReceiptStatus, Subscriptions, Topic,
 };
 use ritornel_client::{Client, Error};
 use serde_json::json;
@@ -29,6 +29,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
         kind: ClientKind::Cli,
         version: "1".to_owned(),
         contract_version: CONTRACT_VERSION,
+        min_contract_version: MIN_CONTRACT_VERSION,
     };
     let (read, ()) = tokio::join!(
         async {
@@ -45,7 +46,9 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
             assert_eq!(said, hello);
             let descriptor = json!({
                 "serverId": id(0x11), "name": "desk", "role": "hub",
-                "contractVersion": CONTRACT_VERSION, "capabilities": [],
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": MIN_CONTRACT_VERSION,
+                "capabilities": [],
                 "limits": { "maxMessageBytes": 1024 }, "permissions": [],
             });
             server.answer(&asked, descriptor).await;
@@ -57,6 +60,7 @@ async fn restated(meanwhile: &[Event], snapshot: PlaybackState) -> (Client, Serv
                     Subscriptions {
                         player: None,
                         topics,
+                        server: None,
                     },
                 )
                 .await;

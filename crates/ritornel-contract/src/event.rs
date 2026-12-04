@@ -217,6 +217,25 @@ pub struct ServersEvent {
     /// The server's status, whole. The client replaces its copy if this
     /// one's revision is higher.
     pub server: ServerInfo,
+    /// The capability flags this server currently advertises.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// On a satellite whose hub is reachable, the permissions its hub link holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_permissions: Option<Vec<Permission>>,
+    /// On a satellite whose hub is reachable, the contract version its hub speaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_contract_version: Option<u32>,
+    /// On a satellite whose hub is reachable, the minimum contract version its hub accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_min_contract_version: Option<u32>,
+    /// On a satellite whose hub is reachable, the capability flags its hub advertises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_capabilities: Option<Vec<String>>,
 }
 
 /// What an event on the `jobs` topic carries.
@@ -253,6 +272,11 @@ pub struct Subscriptions {
     pub player: Option<Id>,
     /// Topics held for the requested player, or local topics when the request omitted the player.
     pub topics: Vec<Topic>,
+    /// Current server and hub snapshot returned when subscribing to the local
+    /// `servers` topic, closing any gap between `server.hello` and subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub server: Option<ServersEvent>,
 }
 
 #[cfg(test)]
@@ -273,6 +297,11 @@ mod tests {
                 reachable: true,
                 revision: 3,
             },
+            capabilities: Vec::new(),
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
         });
         let wire = json!({
             "topic": "servers",
@@ -284,6 +313,7 @@ mod tests {
                 "reachable": true,
                 "revision": 3,
             },
+            "capabilities": [],
         });
         assert_eq!(serde_json::to_value(&event).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);

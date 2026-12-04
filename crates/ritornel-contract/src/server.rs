@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Id, ListSupport, LogLevel, Permission, TokenRole};
+use crate::{
+    Capability, Id, ListSupport, LogLevel, Method, OnSatellite, Permission, PermissionSet,
+    ServersEvent, TokenRole,
+};
 
 /// A server's own record of its role. The library's hub pointer decides
 /// which server is the hub ("Server identity and hub role" in
@@ -88,8 +91,11 @@ pub struct HelloParams {
     /// and not empty.
     pub version: String,
     /// The [contract version](crate::CONTRACT_VERSION) the program was
-    /// built with. A server refuses one that is not its own.
+    /// built with.
     pub contract_version: u32,
+    /// The minimum [contract version](crate::MIN_CONTRACT_VERSION) the program
+    /// accepts.
+    pub min_contract_version: u32,
     /// Present only on the satellite server's own link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -212,8 +218,14 @@ pub struct PublicDescriptor {
     pub name: String,
     /// The server's role.
     pub role: ServerRole,
+    /// Monotonic server status revision matching [`ServerInfo::revision`].
+    #[serde(default)]
+    pub revision: u64,
     /// The [contract version](crate::CONTRACT_VERSION) the server speaks.
     pub contract_version: u32,
+    /// The minimum [contract version](crate::MIN_CONTRACT_VERSION) the server
+    /// accepts.
+    pub min_contract_version: u32,
     /// The capability flags: what this server can do beyond the calls
     /// every server has. A client gates a feature on its flag, never on a
     /// version, and ignores a flag it does not know. See
@@ -247,14 +259,21 @@ pub struct PublicDescriptor {
 /// [`route::DESCRIPTOR`](crate::route::DESCRIPTOR): 32 to 128 hex digits.
 pub const NONCE_PARAM: &str = "nonce";
 
-/// What a server signs to prove it holds its key: a fixed label, its ID and
-/// the caller's nonce, so a signature made for one question answers no
-/// other.
-pub fn descriptor_proof(server_id: Id, nonce: &[u8]) -> Vec<u8> {
-    const LABEL: &[u8] = b"ritornel descriptor proof v1\0";
-    let mut message = Vec::with_capacity(LABEL.len() + 16 + nonce.len());
+/// What a server signs to prove it holds its key: a fixed label, its ID, its
+/// advertised contract version and compatibility floor, and the caller's nonce,
+/// so a signature made for one question or contract range answers no other.
+pub fn descriptor_proof(
+    server_id: Id,
+    contract_version: u32,
+    min_contract_version: u32,
+    nonce: &[u8],
+) -> Vec<u8> {
+    const LABEL: &[u8] = b"ritornel descriptor proof v2\0";
+    let mut message = Vec::with_capacity(LABEL.len() + 16 + 8 + nonce.len());
     message.extend_from_slice(LABEL);
     message.extend_from_slice(server_id.as_bytes());
+    message.extend_from_slice(&contract_version.to_be_bytes());
+    message.extend_from_slice(&min_contract_version.to_be_bytes());
     message.extend_from_slice(nonce);
     message
 }
@@ -307,6 +326,136 @@ pub struct Descriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub hub_permissions: Option<Vec<Permission>>,
+    /// On a satellite, the contract version its hub speaks when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_contract_version: Option<u32>,
+    /// On a satellite, the minimum contract version its hub accepts when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_min_contract_version: Option<u32>,
+    /// On a satellite, the capability flags its hub advertises when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_capabilities: Option<Vec<String>>,
+}
+
+impl Descriptor {
+    /// Whether this client build can call `M` on the server described by `self`.
+    ///
+    /// Checks symmetric contract compatibility, `M::SINCE`, `M::NEEDS`,
+    /// `M::REQUIRES_HUB`, `M::REQUIRES_CAPABILITY`, and satellite placement
+    /// (including the hub's advertised contract range, permissions, and
+    /// capabilities for `Forward` methods). For single-player `playback.*` /
+    /// `queue.*` calls (`M::PLAYER_ROUTED`), this checks local playback
+    /// capability (`Capability::Playback`); callers targeting a remote player
+    /// via `params.player` gate on [`can_feature`](Self::can_feature) with
+    /// [`Capability::Players`]. `link_only` methods return `false` for ordinary
+    /// clients.
+    pub fn can<M: Method>(&self) -> bool {
+        self.can_for_session::<M>(false)
+    }
+
+    /// Like [`can`](Self::can), checking authenticated link-session rules
+    /// (`M::LINK_ACCESS`) when `is_link` is `true`.
+    pub(crate) fn can_for_session<M: Method>(&self, is_link: bool) -> bool {
+        if M::LINK_ONLY && !is_link {
+            return false;
+        }
+        if is_link {
+            let allowed = match self.server.role {
+                ServerRole::Hub => M::LINK_ACCESS.allows_satellite_to_hub(),
+                ServerRole::Satellite => M::LINK_ACCESS.allows_hub_to_satellite(),
+                ServerRole::Unassigned => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+        if M::REQUIRES_HUB && self.server.role != ServerRole::Hub {
+            return false;
+        }
+        let supports = |version: u32, min_version: u32, permissions: &[Permission]| {
+            crate::ContractRange::new(version, min_version).supports_since(M::SINCE)
+                && PermissionSet::from_slice(permissions).contains_all(M::NEEDS)
+        };
+        let required_capability =
+            if is_link && self.server.role == ServerRole::Hub && M::PLAYER_ROUTED {
+                Some(Capability::Players)
+            } else {
+                M::REQUIRES_CAPABILITY
+            };
+        let has_capability = |capabilities: &[String]| {
+            required_capability
+                .is_none_or(|cap| capabilities.iter().any(|flag| flag == cap.as_str()))
+        };
+        if !supports(
+            self.server.contract_version,
+            self.server.min_contract_version,
+            &self.permissions,
+        ) {
+            return false;
+        }
+        if self.server.role != ServerRole::Satellite {
+            return has_capability(&self.server.capabilities);
+        }
+        match M::ON_SATELLITE {
+            OnSatellite::Local => has_capability(&self.server.capabilities),
+            OnSatellite::Refused(_) => false,
+            OnSatellite::Forward => self
+                .hub_contract_version
+                .zip(self.hub_min_contract_version)
+                .zip(self.hub_permissions.as_deref())
+                .zip(self.hub_capabilities.as_deref())
+                .is_some_and(|(((version, min_version), permissions), capabilities)| {
+                    supports(version, min_version, permissions) && has_capability(capabilities)
+                }),
+        }
+    }
+
+    /// Whether the server described by `self` (and its hub, for hub-served
+    /// capabilities on a satellite) supports `capability`.
+    pub fn can_feature(&self, capability: Capability) -> bool {
+        let since = capability.since();
+        let name = capability.as_str();
+        if !crate::ContractRange::new(
+            self.server.contract_version,
+            self.server.min_contract_version,
+        )
+        .supports_since(since)
+        {
+            return false;
+        }
+        if self.server.role != ServerRole::Satellite || !capability.is_forwarded() {
+            return self.server.has(name);
+        }
+        self.hub_contract_version
+            .zip(self.hub_min_contract_version)
+            .zip(self.hub_capabilities.as_deref())
+            .is_some_and(|((version, min_version), capabilities)| {
+                crate::ContractRange::new(version, min_version).supports_since(since)
+                    && capabilities.iter().any(|flag| flag == name)
+            })
+    }
+
+    /// Applies a `servers` event for this server, updating its revision, name,
+    /// role, capabilities, and satellite hub snapshot in place. Ignores events
+    /// for other servers or older revisions.
+    pub fn apply_servers_event(&mut self, event: &ServersEvent) {
+        if event.server.server_id != self.server.server_id
+            || event.server.revision < self.server.revision
+        {
+            return;
+        }
+        self.server.revision = event.server.revision;
+        self.server.name.clone_from(&event.server.name);
+        self.server.role = event.server.role;
+        self.server.capabilities.clone_from(&event.capabilities);
+        self.hub_permissions.clone_from(&event.hub_permissions);
+        self.hub_contract_version = event.hub_contract_version;
+        self.hub_min_contract_version = event.hub_min_contract_version;
+        self.hub_capabilities.clone_from(&event.hub_capabilities);
+    }
 }
 
 /// The params of a method that takes none: an empty object, which may also
@@ -980,7 +1129,9 @@ mod tests {
             server_id: Id::from_bytes([0x11; 16]),
             name: "desk".to_owned(),
             role: ServerRole::Unassigned,
-            contract_version: 0,
+            revision: 1,
+            contract_version: 14,
+            min_contract_version: 14,
             capabilities: vec![capability::EVENTS_SERVERS.to_owned()],
             limits: Limits {
                 max_message_bytes: 1_048_576,
@@ -1002,13 +1153,15 @@ mod tests {
             name: "ritornelctl".to_owned(),
             kind: ClientKind::Cli,
             version: "0.1.0".to_owned(),
-            contract_version: 0,
+            contract_version: 14,
+            min_contract_version: 14,
         };
         let wire = json!({
             "name": "ritornelctl",
             "kind": "cli",
             "version": "0.1.0",
-            "contractVersion": 0,
+            "contractVersion": 14,
+            "minContractVersion": 14,
         });
         assert_eq!(serde_json::to_value(&hello).unwrap(), wire);
         assert_eq!(serde_json::from_value::<HelloParams>(wire).unwrap(), hello);
@@ -1038,12 +1191,17 @@ mod tests {
             permissions: Permission::ALL.to_vec(),
             token_role: Some(TokenRole::Owner),
             hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
         };
         let wire = json!({
             "serverId": "11111111-1111-1111-1111-111111111111",
             "name": "desk",
             "role": "unassigned",
-            "contractVersion": 0,
+            "revision": 1,
+            "contractVersion": 14,
+            "minContractVersion": 14,
             "capabilities": ["events.servers"],
             "limits": {
                 "maxMessageBytes": 1_048_576,
@@ -1085,7 +1243,8 @@ mod tests {
             "serverId": "11111111-1111-1111-1111-111111111111",
             "name": "desk",
             "role": "unassigned",
-            "contractVersion": 0,
+            "contractVersion": 14,
+            "minContractVersion": 14,
             "capabilities": ["events.servers", "from.the.future"],
             "limits": {
                 "maxMessageBytes": 1_048_576,
@@ -1101,6 +1260,161 @@ mod tests {
         let read = serde_json::from_value::<PublicDescriptor>(newer).unwrap();
         assert_eq!(read.limits, public().limits);
         assert!(read.has("from.the.future"));
+    }
+
+    #[test]
+    fn descriptor_proof_v2_binds_contract_version_and_floor() {
+        let server_id = Id::from_bytes([0x11; 16]);
+        let nonce = [0x22; 16];
+        let base = descriptor_proof(server_id, 14, 14, &nonce);
+        assert!(base.starts_with(b"ritornel descriptor proof v2\0"));
+        assert_ne!(base, descriptor_proof(server_id, 15, 14, &nonce));
+        assert_ne!(base, descriptor_proof(server_id, 14, 13, &nonce));
+        assert_ne!(
+            base,
+            descriptor_proof(Id::from_bytes([0x12; 16]), 14, 14, &nonce)
+        );
+        assert_ne!(base, descriptor_proof(server_id, 14, 14, &[0x23; 16]));
+    }
+
+    #[test]
+    fn descriptor_can_and_can_feature_gate_hub_and_satellite_calls() {
+        use crate::methods::{
+            CorrectionsLookup, LastfmReportCall, LastfmSignInStart, LastfmStatusCall, LibraryStats,
+            LinkHandoff, LinkInvite, LinkTracksCall, ListOpen, PlaybackGet, ServerStatus,
+            SourcesAdd,
+        };
+
+        let mut sat = Descriptor {
+            server: PublicDescriptor {
+                role: ServerRole::Satellite,
+                contract_version: crate::CONTRACT_VERSION,
+                min_contract_version: crate::MIN_CONTRACT_VERSION,
+                capabilities: vec![
+                    capability::PLAYBACK.to_owned(),
+                    capability::LISTS.to_owned(),
+                ],
+                ..public()
+            },
+            permissions: Permission::ALL.to_vec(),
+            token_role: Some(TokenRole::Owner),
+            hub_permissions: Some(vec![
+                Permission::LibraryRead,
+                Permission::LibraryWrite,
+                Permission::StatusRead,
+            ]),
+            hub_contract_version: Some(crate::CONTRACT_VERSION),
+            hub_min_contract_version: Some(crate::MIN_CONTRACT_VERSION),
+            hub_capabilities: Some(vec![
+                capability::LISTS.to_owned(),
+                capability::CORRECTIONS_LOOKUP.to_owned(),
+            ]),
+        };
+
+        assert!(sat.can::<ServerStatus>());
+        assert!(sat.can::<LibraryStats>());
+        assert!(sat.can::<ListOpen>());
+        assert!(sat.can_feature(Capability::Lists));
+        assert!(sat.can::<CorrectionsLookup>());
+        assert!(sat.can::<PlaybackGet>());
+        assert!(sat.can::<LastfmStatusCall>());
+        assert!(!sat.can::<LastfmReportCall>()); // hub lacks LASTFM capability.
+        assert!(!sat.can::<SourcesAdd>()); // Refused on satellite.
+        assert!(!sat.can::<LinkInvite>()); // requires_hub.
+        assert!(!sat.can::<LinkTracksCall>()); // link_only.
+        assert!(!sat.can_for_session::<LinkTracksCall>(true)); // satellite-to-hub only.
+        assert!(!sat.can::<LinkHandoff>()); // link_only + HubToSatellite.
+        assert!(sat.can_for_session::<LinkHandoff>(true));
+        let mut headless_sat = sat.clone();
+        headless_sat
+            .server
+            .capabilities
+            .retain(|c| c != capability::PLAYBACK);
+        assert!(!headless_sat.can_for_session::<LinkHandoff>(true));
+        // Local capability on satellite.
+        assert!(sat.can_feature(Capability::Playback));
+        // Forwarded capability present only on hub, not locally compiled into satellite.
+        assert!(sat.can_feature(Capability::CorrectionsLookup));
+        assert!(!sat.can_feature(Capability::Lastfm));
+
+        // On a hub, link_access, requires_hub, and capability gates match dispatch.
+        let mut hub = Descriptor {
+            server: PublicDescriptor {
+                role: ServerRole::Hub,
+                contract_version: crate::CONTRACT_VERSION,
+                min_contract_version: crate::MIN_CONTRACT_VERSION,
+                capabilities: vec![capability::LINK.to_owned(), capability::PLAYERS.to_owned()],
+                ..public()
+            },
+            permissions: Permission::ALL.to_vec(),
+            token_role: Some(TokenRole::Owner),
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
+        };
+        assert!(hub.can::<LinkInvite>());
+        assert!(!hub.can::<PlaybackGet>()); // headless hub has no local playback.
+        assert!(hub.can_for_session::<PlaybackGet>(true)); // Play On link routing uses `players`.
+        assert!(!hub.can_for_session::<ServerStatus>(true)); // not in hub link allowlist.
+        assert!(hub.can_for_session::<LinkTracksCall>(true));
+        assert!(!hub.can_for_session::<LinkHandoff>(true));
+        assert!(hub.can::<LastfmStatusCall>());
+        assert!(!hub.can::<LastfmSignInStart>());
+        hub.server.capabilities.push(capability::LASTFM.to_owned());
+        assert!(hub.can::<LastfmSignInStart>());
+
+        // Unassigned servers cannot invite satellites, play without a player, or open links.
+        let unassigned = Descriptor {
+            server: public(),
+            permissions: Permission::ALL.to_vec(),
+            token_role: Some(TokenRole::Owner),
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
+        };
+        assert!(!unassigned.can::<LinkInvite>());
+        assert!(!unassigned.can::<PlaybackGet>());
+        assert!(!unassigned.can_for_session::<LinkTracksCall>(true));
+
+        // Unknown/disconnected hub blocks forwarded calls and forwarded features
+        // (including `lists`, even when the satellite advertises `lists` locally).
+        sat.hub_contract_version = None;
+        assert!(!sat.can::<LibraryStats>());
+        assert!(!sat.can::<ListOpen>());
+        assert!(!sat.can_feature(Capability::Lists));
+        assert!(!sat.can_feature(Capability::CorrectionsLookup));
+
+        // Monotonic revision check: older `servers` events cannot clobber newer state.
+        sat.server.revision = 5;
+        sat.apply_servers_event(&ServersEvent {
+            server: ServerInfo {
+                server_id: sat.server.server_id,
+                name: "stale".to_owned(),
+                role: ServerRole::Hub,
+                is_this_server: true,
+                reachable: true,
+                revision: 4,
+            },
+            capabilities: vec![capability::LASTFM.to_owned()],
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
+        });
+        assert_eq!(sat.server.revision, 5);
+        assert_eq!(sat.server.role, ServerRole::Satellite);
+
+        // Hub whose min exceeds our version blocks forwarded calls.
+        sat.hub_contract_version = Some(crate::CONTRACT_VERSION + 2);
+        sat.hub_min_contract_version = Some(crate::CONTRACT_VERSION + 1);
+        assert!(!sat.can::<LibraryStats>());
+
+        // Malformed range (min > version) is rejected.
+        sat.hub_contract_version = Some(crate::CONTRACT_VERSION);
+        sat.hub_min_contract_version = Some(crate::CONTRACT_VERSION + 1);
+        assert!(!sat.can::<LibraryStats>());
     }
 
     #[test]

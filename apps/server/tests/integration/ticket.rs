@@ -102,7 +102,13 @@ async fn call(socket: &mut Socket, id: u32, method: &str, params: Value) -> Valu
 }
 
 fn hello() -> Value {
-    json!({ "name": "ticket-test", "kind": "desktop", "version": "1.2.3", "contractVersion": ritornel_contract::CONTRACT_VERSION })
+    json!({
+        "name": "ticket-test",
+        "kind": "desktop",
+        "version": "1.2.3",
+        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+    })
 }
 
 /// What a raw HTTP request was answered with.
@@ -163,18 +169,20 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
         let issued = ritornel_client::ticket(endpoint, &running.credential())
             .await
             .unwrap();
-        assert_eq!(issued.ticket.len(), 64);
+        assert_eq!(issued.ticket.expose().len(), 64);
         assert_eq!(
             u128::from(issued.expires_in_ms),
             TICKET_LIFE.as_millis(),
             "a ticket says how long the server lets it wait"
         );
         // It is not the session token, and says nothing of it.
-        assert_ne!(issued.ticket, running.token());
+        assert_ne!(issued.ticket.expose(), running.token());
 
         // No header and no origin: a program that keeps its token out of
         // the socket's URL.
-        let mut socket = with_ticket(endpoint, &issued.ticket, None).await.unwrap();
+        let mut socket = with_ticket(endpoint, issued.ticket.expose(), None)
+            .await
+            .unwrap();
         let descriptor = call(&mut socket, 1, "server.hello", hello()).await;
         assert_eq!(descriptor["result"]["tokenRole"], "owner");
         assert_eq!(
@@ -189,12 +197,14 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
         // It worked once. The socket it opened being open, or closed,
         // changes nothing.
         assert_eq!(
-            with_ticket(endpoint, &issued.ticket, None).await.err(),
+            with_ticket(endpoint, issued.ticket.expose(), None)
+                .await
+                .err(),
             Some(401)
         );
         drop(socket);
         assert_eq!(
-            with_ticket(endpoint, &issued.ticket, Some(DESKTOP))
+            with_ticket(endpoint, issued.ticket.expose(), Some(DESKTOP))
                 .await
                 .err(),
             Some(401)
@@ -336,7 +346,9 @@ async fn an_expired_ticket_is_refused() {
 
         for origin in [None, Some(DESKTOP)] {
             assert_eq!(
-                with_ticket(endpoint, &issued.ticket, origin).await.err(),
+                with_ticket(endpoint, issued.ticket.expose(), origin)
+                    .await
+                    .err(),
                 Some(401)
             );
         }
@@ -492,7 +504,7 @@ async fn a_ticket_is_made_only_for_the_credential_in_a_header() {
         );
         assert!(!made.allows_a_page());
         let issued: SocketTicket = serde_json::from_str(&made.body).unwrap();
-        with_ticket(endpoint, &issued.ticket, Some(DESKTOP))
+        with_ticket(endpoint, issued.ticket.expose(), Some(DESKTOP))
             .await
             .unwrap();
 
@@ -667,20 +679,20 @@ async fn neither_a_ticket_nor_the_credential_is_in_anything_the_server_writes() 
         // Every way a ticket passes through the server: used by the page,
         // used a second time, presented by a stranger, expired by being
         // spent, and one that is never used at all.
-        let used = found.ticket().await.unwrap().ticket;
+        let used = found.ticket().await.unwrap().ticket.into_inner();
         let mut socket = with_ticket(endpoint, &used, Some(DESKTOP)).await.unwrap();
         call(&mut socket, 1, "server.hello", hello()).await;
         call(&mut socket, 2, "server.status", json!({})).await;
         assert_eq!(with_ticket(endpoint, &used, None).await.err(), Some(401));
 
-        let stolen = found.ticket().await.unwrap().ticket;
+        let stolen = found.ticket().await.unwrap().ticket.into_inner();
         assert_eq!(
             with_ticket(endpoint, &stolen, Some("https://example.com"))
                 .await
                 .err(),
             Some(403)
         );
-        let unused = found.ticket().await.unwrap().ticket;
+        let unused = found.ticket().await.unwrap().ticket.into_inner();
         let made_up = "5e471e15e471e15e471e15e471e15e471e15e471e15e471e15e471e15e471e10";
         assert_eq!(with_ticket(endpoint, made_up, None).await.err(), Some(401));
         // The credential in the wrong places, where a careless log would

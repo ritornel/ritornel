@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use ritornel_client::contract::{CONTRACT_VERSION, ClientKind, HelloParams};
+use ritornel_client::contract::{CONTRACT_VERSION, ClientKind, HelloParams, MIN_CONTRACT_VERSION};
 use ritornel_client::{Client, local};
 
 use crate::cli::{Error, ServerArgs};
@@ -87,6 +87,7 @@ pub(crate) fn ask_for<T>(
                         kind: ClientKind::Cli,
                         version: env!("RITORNEL_VERSION_DISPLAY").to_owned(),
                         contract_version: CONTRACT_VERSION,
+                        min_contract_version: MIN_CONTRACT_VERSION,
                     })
                     .await?;
                 Ok::<_, ritornel_client::Error>(client)

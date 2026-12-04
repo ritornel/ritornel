@@ -201,7 +201,15 @@ mod tests {
         let uplink = uplink();
         let at = |uplink: &Uplink, port: u16| {
             let address = SocketAddr::from(([127, 0, 0, 1], port));
-            uplink.answered(Some((address.to_string(), address)));
+            uplink.answered(
+                Some((address.to_string(), address)),
+                Some(crate::uplink::HubInfo {
+                    contract_version: ritornel_contract::CONTRACT_VERSION,
+                    min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+                    capabilities: Vec::new(),
+                    permissions: Vec::new(),
+                }),
+            );
             uplink.media_place().unwrap()
         };
         assert_eq!(uplink.media_place(), None);

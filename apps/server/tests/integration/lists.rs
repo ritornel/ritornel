@@ -616,6 +616,7 @@ async fn a_session_holds_at_most_its_limit_of_views(via: Via) {
             kind: ClientKind::Cli,
             version: "1".to_owned(),
             contract_version: CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
         })
         .await
         .unwrap();
@@ -709,7 +710,7 @@ async fn the_media_token_is_the_same_for_the_session(via: Via) {
     let running = start(5).await;
     let client = running.greeted(via).await;
     let token = client.media_token().await.unwrap().token;
-    assert_eq!(token.len(), 64);
+    assert_eq!(token.expose().len(), 64);
     assert_eq!(client.media_token().await.unwrap().token, token);
     let other = running.greeted(via).await;
     assert_ne!(other.media_token().await.unwrap().token, token);
@@ -773,7 +774,7 @@ async fn a_cover_is_served_at_a_size_with_immutable_headers_and_kept_for_next_ti
     bounded(async {
         let running = start(10).await;
         let client = running.greeted(Via::Socket).await;
-        let token = client.media_token().await.unwrap().token;
+        let token = client.media_token().await.unwrap().token.into_inner();
         let arts = arts(&client).await;
         let first = &arts[0];
 
@@ -847,7 +848,7 @@ async fn a_cover_needs_the_media_token_and_the_token_opens_nothing_else() {
     bounded(async {
         let running = start(5).await;
         let client = running.greeted(Via::Socket).await;
-        let token = client.media_token().await.unwrap().token;
+        let token = client.media_token().await.unwrap().token.into_inner();
         let first = arts(&client).await.remove(0);
         let endpoint = running.endpoint();
         // No token, a wrong one, and the session token in its place.
@@ -944,10 +945,11 @@ async fn neither_the_media_token_nor_a_cover_url_is_in_the_log_at_its_most_verbo
                 kind: ClientKind::Cli,
                 version: "1".to_owned(),
                 contract_version: CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             })
             .await
             .unwrap();
-        let media = client.media_token().await.unwrap().token;
+        let media = client.media_token().await.unwrap().token.into_inner();
         let arts = arts(&client).await;
         for (index, id) in arts.iter().enumerate() {
             // Made, then from the cache, and one refused.

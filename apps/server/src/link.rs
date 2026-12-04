@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::route;
 use ritornel_contract::{
-    CONTRACT_VERSION, Id, InviteLink, LinkGranted, LinkRequest, NONCE_PARAM, PublicDescriptor,
-    ServerRole, descriptor_proof, hex, link_request_proof,
+    CONTRACT_VERSION, ContractRange, Id, InviteLink, LinkGranted, LinkRequest,
+    MIN_CONTRACT_VERSION, NONCE_PARAM, PublicDescriptor, SecretString, ServerRole,
+    descriptor_proof, hex, legacy_contract_version, link_request_proof,
 };
 use ritornel_engine::{Client, Entropy, LinkSession, SessionToken, Signer, SubjectKind};
 
@@ -541,8 +542,21 @@ pub(crate) async fn reach(
     if answer.status != 200 {
         return Err(format!("it answered with HTTP {}", answer.status));
     }
-    let descriptor: PublicDescriptor = serde_json::from_slice(&answer.body)
-        .map_err(|_| "what answered is not a Ritornel server".to_owned())?;
+    let descriptor: PublicDescriptor = match serde_json::from_slice(&answer.body) {
+        Ok(descriptor) => descriptor,
+        Err(_) => {
+            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&answer.body)
+                && let Some(version) = legacy_contract_version(&raw)
+            {
+                return Err(format!(
+                    "this server and its hub speak incompatible versions of the contract \
+                     (the hub {version}, this server {CONTRACT_VERSION} \
+                     [min {MIN_CONTRACT_VERSION}]): update the hub, which is the older"
+                ));
+            }
+            return Err("what answered is not a Ritornel server".to_owned());
+        }
+    };
     let proof = descriptor
         .proof
         .as_deref()
@@ -550,15 +564,29 @@ pub(crate) async fn reach(
     let proved = descriptor.server_id == hub
         && descriptor.public_key.as_deref() == Some(hex::encode(key).as_str())
         && proof.is_some_and(|proof| {
-            ritornel_engine::verify_signature(key, &descriptor_proof(hub, &nonce), &proof)
+            ritornel_engine::verify_signature(
+                key,
+                &descriptor_proof(
+                    hub,
+                    descriptor.contract_version,
+                    descriptor.min_contract_version,
+                    &nonce,
+                ),
+                &proof,
+            )
         });
     if !proved {
         return Err("another server answered there, not the hub the link names".to_owned());
     }
-    if descriptor.contract_version != CONTRACT_VERSION {
-        return Err(versions_differ(
+    if !ContractRange::CURRENT.overlaps(ContractRange::new(
+        descriptor.contract_version,
+        descriptor.min_contract_version,
+    )) {
+        return Err(versions_incompatible(
             descriptor.contract_version,
+            descriptor.min_contract_version,
             CONTRACT_VERSION,
+            MIN_CONTRACT_VERSION,
         ));
     }
     if descriptor.role != ServerRole::Hub {
@@ -567,18 +595,27 @@ pub(crate) async fn reach(
     Ok(descriptor)
 }
 
-/// What a satellite is told when it and its hub speak different contract
-/// versions: which side is behind, and so which to update. The hub says it
-/// from the satellite's side too, since the satellite shows it.
-pub(crate) fn versions_differ(hub: u32, satellite: u32) -> String {
-    let behind = if hub < satellite {
+/// What a satellite is told when it and its hub have no overlapping contract
+/// range: which side is behind, and so which to update. The hub says it from
+/// the satellite's side too, since the satellite shows it.
+pub(crate) fn versions_incompatible(
+    hub: u32,
+    hub_min: u32,
+    satellite: u32,
+    satellite_min: u32,
+) -> String {
+    let hub_range = ContractRange::new(hub, hub_min);
+    let sat_range = ContractRange::new(satellite, satellite_min);
+    let advice = if !hub_range.is_valid() || !sat_range.is_valid() {
+        "one side advertised an invalid contract range"
+    } else if hub < satellite_min {
         "update the hub, which is the older"
     } else {
         "update this server, which is the older"
     };
     format!(
-        "this server and its hub speak different versions of the contract (the hub {hub}, this \
-         server {satellite}): {behind}, so both run the same release"
+        "this server and its hub speak incompatible versions of the contract (the hub \
+         {hub} [min {hub_min}], this server {satellite} [min {satellite_min}]): {advice}"
     )
 }
 
@@ -591,7 +628,7 @@ pub(crate) async fn request(
     signer: &Signer,
 ) -> Result<LinkGranted, String> {
     let asked = LinkRequest {
-        secret: hex::encode(&invite.secret),
+        secret: SecretString::new(hex::encode(&invite.secret)),
         server_id,
         name: name.to_owned(),
         public_key: hex::encode(&signer.public_key()),
@@ -599,9 +636,11 @@ pub(crate) async fn request(
             invite.hub,
             server_id,
             CONTRACT_VERSION,
+            MIN_CONTRACT_VERSION,
             &invite.secret,
         ))),
         contract_version: CONTRACT_VERSION,
+        min_contract_version: MIN_CONTRACT_VERSION,
     };
     // The secret travels inside TLS pinned to the invite's key, so only
     // the hub can read it.
@@ -677,9 +716,12 @@ mod tests {
 
     #[test]
     fn a_version_mismatch_says_which_side_to_update() {
-        assert!(versions_differ(3, 2).contains("update this server"));
-        assert!(versions_differ(2, 3).contains("update the hub"));
-        assert!(versions_differ(2, 3).contains("the hub 2, this server 3"));
+        assert!(versions_incompatible(15, 15, 14, 14).contains("update this server"));
+        assert!(versions_incompatible(13, 13, 14, 14).contains("update the hub"));
+        assert!(
+            versions_incompatible(13, 13, 14, 14)
+                .contains("the hub 13 [min 13], this server 14 [min 14]")
+        );
     }
 
     #[test]
@@ -693,7 +735,7 @@ mod tests {
                 ritornel_contract::CONTRACT_VERSION,
                 ritornel_engine::LISTEN_RECORD_VERSION
             ),
-            (13, 1),
+            (14, 1),
             "the listen record changed: raise CONTRACT_VERSION too"
         );
     }

@@ -450,7 +450,7 @@ mod enabled {
             let approval_url = lastfm.begin_sign_in(sign_in)?;
             Ok(SignInStarted {
                 sign_in,
-                approval_url,
+                approval_url: ritornel_contract::SecretUrl::new(approval_url),
             })
         }
 
@@ -728,7 +728,11 @@ mod tests {
     fn hello(core: &Core, kind: &str) -> Arc<Session> {
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         let hello = json!({
-            "name": "test", "kind": kind, "version": "1", "contractVersion": CONTRACT_VERSION
+            "name": "test",
+            "kind": kind,
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         });
         call(core, &session, "server.hello", hello).unwrap();
         session
@@ -1103,7 +1107,11 @@ mod tests {
             )
             .unwrap();
         let hello = json!({
-            "name": "test", "kind": "cli", "version": "1", "contractVersion": CONTRACT_VERSION
+            "name": "test",
+            "kind": "cli",
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         });
         call(core, &opened, "server.hello", hello).unwrap();
         (

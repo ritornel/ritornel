@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use ritornel_contract::{CONTRACT_VERSION, RpcError, local};
+use ritornel_contract::{CONTRACT_VERSION, MIN_CONTRACT_VERSION, RpcError, local};
 
 /// Why the client could not find a server, reach it, or get an answer.
 ///
@@ -28,11 +28,12 @@ pub enum Error {
         /// The file.
         path: PathBuf,
     },
-    /// The server speaks another version of the contract than this program
-    /// was built with.
+    /// The server and this program have no overlapping contract version range.
     ContractVersion {
-        /// The server's version.
+        /// The server's contract version.
         server: u32,
+        /// The minimum contract version the server accepts.
+        server_min: u32,
     },
     /// A file in the data directory could not be read.
     File {
@@ -120,11 +121,21 @@ impl fmt::Display for Error {
             Self::ServerJson { path } => {
                 write!(f, "{} is not what a server writes", path.display())
             }
-            Self::ContractVersion { server } => write!(
-                f,
-                "the server speaks contract version {server} and this program version \
-                 {CONTRACT_VERSION}: use the two from one release"
-            ),
+            Self::ContractVersion { server, server_min } => {
+                let advice =
+                    if !ritornel_contract::ContractRange::new(*server, *server_min).is_valid() {
+                        "the server advertised an invalid contract version range"
+                    } else if *server < MIN_CONTRACT_VERSION {
+                        "update the server, which is older than this program's minimum"
+                    } else {
+                        "update this program, which is older than the server's minimum"
+                    };
+                write!(
+                    f,
+                    "the server speaks contract version {server} (minimum {server_min}) and this \
+                     program speaks {CONTRACT_VERSION} (minimum {MIN_CONTRACT_VERSION}): {advice}"
+                )
+            }
             Self::File {
                 doing,
                 path,
@@ -208,10 +219,15 @@ mod tests {
             "no data directory: give --data-dir or set RITORNEL_DATA_DIR"
         );
         assert_eq!(
-            Error::ContractVersion { server: 7 }.to_string(),
+            Error::ContractVersion {
+                server: 7,
+                server_min: 7
+            }
+            .to_string(),
             format!(
-                "the server speaks contract version 7 and this program version \
-                 {CONTRACT_VERSION}: use the two from one release"
+                "the server speaks contract version 7 (minimum 7) and this program speaks \
+                 {CONTRACT_VERSION} (minimum {MIN_CONTRACT_VERSION}): update the server, which is \
+                 older than this program's minimum"
             )
         );
         assert_eq!(

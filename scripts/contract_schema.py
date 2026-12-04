@@ -259,10 +259,10 @@ class Comparison:
                     issue = self.compare(definition, current[name], side, path)
                     if issue:
                         yield issue
-        for key in ("methods", "topics", "routes", "capabilities", "tokenRoles"):
-            for name, row in a[key].items():
+        for key in ("methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles"):
+            for name, row in a.get(key, {}).items():
                 path = f"{key}.{name}"
-                if name not in b[key]:
+                if name not in b.get(key, {}):
                     yield path + " removed"
                     continue
                 current = b[key][name]
@@ -274,8 +274,8 @@ class Comparison:
                     row, current = without(row, "params", "result"), without(current, "params", "result")
                 if row != current:
                     yield path
-            if key in ("methods", "topics", "routes"):
-                for name in b[key].keys() - a[key].keys():
+            if key in ("methods", "topics", "routes", "capabilityInfo"):
+                for name in b.get(key, {}).keys() - a.get(key, {}).keys():
                     if not self.stamped(b[key][name], "since"):
                         yield f"{key}.{name} needs since"
         if not set(a["permissions"]) <= set(b["permissions"]):
@@ -284,7 +284,7 @@ class Comparison:
             issue = self.compare(a.get(key), b.get(key), "fromServer", key)
             if issue:
                 yield issue
-        rest = ("$defs", "methods", "topics", "routes", "capabilities", "tokenRoles", "permissions", "event", "error")
+        rest = ("$defs", "methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles", "permissions", "event", "error")
         if canonical(without(a, *rest)) != canonical(without(b, *rest)):
             yield "contract constants"
 
