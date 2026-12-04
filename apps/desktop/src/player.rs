@@ -54,6 +54,14 @@ pub(crate) struct UpNext {
     pub entries: Vec<QueueEntry>,
 }
 
+/// Emitted when only playback progress or the quiet buffering threshold
+/// changes, so views that display the clock or seek bar refresh without
+/// waking `Shell` or `PlayerBar`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlayerProgress;
+
+impl gpui::EventEmitter<PlayerProgress> for Player {}
+
 /// Where the playing entry was at a tick, and when.
 #[derive(Debug, Clone, Copy)]
 struct Tick {
@@ -413,8 +421,6 @@ pub(crate) struct Player {
     /// The player's state, whole, or `None` before it is read or on a server with none.
     pub state: Option<PlaybackState>,
     tick: Tick,
-    /// Moves the position on while playing, four times a second.
-    ticker: Option<Task<()>>,
     /// How long the bars of the song playing have moved, and since when
     /// they have been moving: they hold while it is paused.
     eq_base: Duration,
@@ -499,7 +505,7 @@ impl Player {
                 player.stale = false;
                 player.sounds_unanswered = 0;
                 player.tick.playing = false;
-                player.carry(cx);
+                player.carry();
                 cx.notify();
             }
             // Only the place followed: the others' events pass.
@@ -552,7 +558,6 @@ impl Player {
                 at: Instant::now(),
                 playing: false,
             },
-            ticker: None,
             eq_base: Duration::ZERO,
             eq_since: None,
             rated: Ratings::default(),
@@ -730,7 +735,7 @@ impl Player {
             playing: state.status == PlaybackStatus::Playing,
         };
         self.wait_for_audio(was_buffering, buffering, cx);
-        self.carry(cx);
+        self.carry();
         // What is next moves on with the entry.
         if self.open && before != entry {
             self.read_up_next(cx);
@@ -749,6 +754,8 @@ impl Player {
         {
             return;
         }
+        let was_playing = self.tick.playing;
+        let was_buffering = self.buffering_since.is_some();
         self.tick = Tick {
             position_ms: event.position_ms,
             at: Instant::now(),
@@ -759,22 +766,29 @@ impl Player {
         if event.playing {
             self.end_wait();
         }
-        self.carry(cx);
-        cx.notify();
+        self.carry();
+        if event.playing != was_playing || (event.playing && was_buffering) {
+            cx.notify();
+        } else {
+            cx.emit(PlayerProgress);
+        }
     }
 
-    /// Follows a wait for audio: the bar is woken when it has gone on long
-    /// enough to show and again to say, and is shown no more once it ends.
+    /// Follows a wait for audio: `ScrubBar` wakes when it has gone on long
+    /// enough to breathe, the bar wakes when it is long enough to say, and
+    /// neither runs once it ends.
     fn wait_for_audio(&mut self, was: bool, is: bool, cx: &mut Context<Self>) {
         let since = waiting_since(was, is, self.buffering_since, Instant::now());
         if since.is_some() && self.buffering_since.is_none() {
             self.buffering_wakes = Some(cx.spawn(async move |this, cx| {
-                for wait in [BUFFER_QUIET, BUFFER_SAY.saturating_sub(BUFFER_QUIET)] {
-                    cx.background_executor().timer(wait).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        return;
-                    }
+                cx.background_executor().timer(BUFFER_QUIET).await;
+                if this.update(cx, |_, cx| cx.emit(PlayerProgress)).is_err() {
+                    return;
                 }
+                cx.background_executor()
+                    .timer(BUFFER_SAY.saturating_sub(BUFFER_QUIET))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
             }));
         }
         if since.is_none() {
@@ -798,8 +812,8 @@ impl Player {
         crate::marks::Equalizer::playback(self.eq_base, self.eq_since, cx)
     }
 
-    /// Moves the position on while playing, a few times a second.
-    fn carry(&mut self, cx: &mut Context<Self>) {
+    /// Tracks equalizer animation time as playback starts and pauses.
+    fn carry(&mut self) {
         match (self.tick.playing, self.eq_since) {
             (true, None) => self.eq_since = Some(Instant::now()),
             (false, Some(since)) => {
@@ -808,23 +822,6 @@ impl Player {
             }
             _ => {}
         }
-        if !self.tick.playing {
-            self.ticker = None;
-            return;
-        }
-        if self.ticker.is_some() {
-            return;
-        }
-        self.ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
     }
 
     /// Says once that the hub has gone, when it has been away long enough
@@ -964,7 +961,7 @@ impl Player {
         let Some(key) = self.key(cx) else { return };
         self.tick.position_ms = position_ms;
         self.tick.at = Instant::now();
-        cx.notify();
+        cx.emit(PlayerProgress);
         self.send::<PlaybackSeek>(
             PlaybackSeekParams {
                 player: self.target,
@@ -1219,7 +1216,7 @@ impl Player {
             at: Instant::now(),
             playing: false,
         };
-        self.carry(cx);
+        self.carry();
         if !kept {
             self.state = None;
             self.up_next = None;

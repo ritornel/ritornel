@@ -262,6 +262,7 @@ impl HistoryPage {
     }
 
     /// Scrolls the page by `dy` at once, as a script's jump does.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn jump(&mut self, dy: f32, viewport: f32) {
         let max = (self.height.get() - viewport).max(0.);
         self.top = (self.top + dy).clamp(0., max);
@@ -289,12 +290,14 @@ impl HistoryPage {
     }
 
     /// The pointer held at `at`, in the window, as a script holds it.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn point(&mut self, at: Point<Pixels>) {
         self.hover = self.pointed(at);
     }
 
     /// Holds the `n`th layer (newest first) as if clicked with no pointer
     /// position, anchoring the caption at the first month.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn hold(&mut self, n: usize) {
         self.held = self
             .drawn

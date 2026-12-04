@@ -21,7 +21,7 @@ use gpui::{
 
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
-use crate::bar::PlayerBar;
+use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
 use crate::frame::{self, Back};
 use crate::frost;
@@ -305,6 +305,47 @@ pub(crate) struct Shell {
     _player: Subscription,
     _notices: Subscription,
     _devices: Subscription,
+    #[cfg(test)]
+    pub(crate) renders: usize,
+}
+
+/// Main window root view. Keeps [`Shell`] behind a cached view boundary while
+/// rendering [`ScrubBar`] as a sibling at `PlayerBar`'s flex-laid-out slot so
+/// the 4 Hz playback ticker re-renders only `ScrubBar`.
+pub(crate) struct MainWindow {
+    pub(crate) shell: Entity<Shell>,
+    pub(crate) scrub: Entity<ScrubBar>,
+    slot: ScrubSlot,
+}
+
+impl MainWindow {
+    pub(crate) fn new(
+        link: Entity<Link>,
+        wall: Entity<Wall>,
+        player: Entity<Player>,
+        notices: Entity<Notices>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let slot = ScrubSlot::default();
+        let shell = cx.new(|cx| Shell::new(link, wall, player, notices, window, cx));
+        let scrub = shell.update(cx, |shell, cx| shell.host_scrub(slot.clone(), cx));
+        Self { shell, scrub, slot }
+    }
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "dev-tools")]
+        crate::script::frame();
+        crate::covers::flush_dropped(window, cx);
+        let full = gpui::StyleRefinement::default().size_full();
+        div()
+            .relative()
+            .size_full()
+            .child(self.shell.clone().cached(full))
+            .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
+    }
 }
 
 impl Shell {
@@ -401,7 +442,17 @@ impl Shell {
             _player: heard,
             _notices: noticed,
             _devices: badged,
+            #[cfg(test)]
+            renders: 0,
         }
+    }
+
+    pub(crate) fn host_scrub(&mut self, slot: ScrubSlot, cx: &mut gpui::App) -> Entity<ScrubBar> {
+        self.bar.update(cx, |bar, _| bar.host_scrub(slot))
+    }
+
+    pub(crate) fn bar_covered(&self) -> bool {
+        self.lean.is_some() || self.carry.is_some()
     }
 
     /// Opens Lean back while something is playing, or closes it.
@@ -476,6 +527,7 @@ impl Shell {
     }
 
     /// The devices page open, if it is.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn devices_page(&self) -> Option<Entity<DevicesPage>> {
         match self.pages.current() {
             Page::Devices(devices) => Some(devices.clone()),
@@ -492,6 +544,7 @@ impl Shell {
     }
 
     /// The History page open, if it is.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn history_page(&self) -> Option<Entity<HistoryPage>> {
         match self.pages.current() {
             Page::History(history) => Some(history.clone()),
@@ -1213,6 +1266,7 @@ impl Shell {
         ));
     }
 
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn open_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let found = self.wall.update(cx, |wall, _| {
             Some((wall.row(index)?, wall.art_bounds(index)?))
@@ -1652,7 +1706,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::script::frame();
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         crate::carry::settle(cx);
         if let Some(devices) = self.left_devices.take()
             && devices.read(cx).holds_keys(window, cx)
@@ -1660,7 +1717,6 @@ impl Render for Shell {
             window.focus(&self.focus, cx);
         }
         theme::flush_soft(window, cx);
-        crate::covers::flush_dropped(window, cx);
         let now = Instant::now();
         let size_now = window.viewport_size();
         let (width, height) = (f32::from(size_now.width), f32::from(size_now.height));
@@ -2059,7 +2115,11 @@ impl Render for Shell {
         if animating {
             window.request_animation_frame();
         }
-        self.bar.update(cx, |bar, _| bar.washed = washed);
+        let inline_scrub = self.bar_covered();
+        self.bar.update(cx, |bar, _| {
+            bar.washed = washed;
+            bar.inline_scrub = inline_scrub;
+        });
         let (card, flying_card) = self.card(height, washed, cx);
         if card.is_none() {
             frost::forget(window);
@@ -2210,7 +2270,7 @@ impl Render for Shell {
             .relative()
             .size_full()
             .bg(theme::bg())
-            .font_family(".SystemUIFont")
+            .font_family(crate::platform::UI_FONT)
             // Base body text: 14 points on a 1.4 line height. GPUI's default
             // line height is taller, and every block of text grows with it.
             .text_size(px(14.))
@@ -2550,5 +2610,672 @@ mod notice_tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(cx.debug_bounds("toast").is_none());
+    }
+}
+
+#[cfg(test)]
+mod scrub_isolation_tests {
+    use std::time::Duration;
+
+    use gpui::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        VisualContext as _, point,
+    };
+    use ritornel_contract::{Event, PlaybackEvent, PlaybackState, ProgressEvent};
+
+    use super::*;
+    use crate::link::LinkEvent;
+
+    fn playback_state(revision: u64, status: &str, entry: Id, position_ms: u64) -> PlaybackState {
+        serde_json::from_value(serde_json::json!({
+            "revision": revision,
+            "status": status,
+            "positionMs": position_ms,
+            "durationMs": 120_000,
+            "volume": 1.0,
+            "muted": false,
+            "shuffle": false,
+            "repeat": "off",
+            "queueRevision": 1,
+            "queueLength": 2,
+            "entryId": entry,
+            "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
+        }))
+        .unwrap_or_else(|err| unreachable!("invented playback state parses: {err}"))
+    }
+
+    struct Mounted {
+        _root: Entity<MainWindow>,
+        link: Entity<Link>,
+        shell: Entity<Shell>,
+        bar: Entity<PlayerBar>,
+        scrub: Entity<ScrubBar>,
+    }
+
+    fn mount_main(cx: &mut gpui::TestAppContext) -> (Mounted, &mut gpui::VisualTestContext) {
+        let link = cx.update(crate::link::unlinked);
+        let link_for_window = link.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let notices = cx.new(|_| Notices::default());
+            let player = cx.new(|cx| Player::new(&link_for_window, notices.clone(), cx));
+            let wall = cx.new(|cx| Wall::new(link_for_window.clone(), player.clone(), 1., cx));
+            MainWindow::new(link_for_window, wall, player, notices, window, cx)
+        });
+        cx.run_until_parked();
+        let (shell, scrub) = root.read_with(cx, |root, _| (root.shell.clone(), root.scrub.clone()));
+        let bar = shell.read_with(cx, |shell, _| shell.bar.clone());
+        (
+            Mounted {
+                _root: root,
+                link,
+                shell,
+                bar,
+                scrub,
+            },
+            cx,
+        )
+    }
+
+    #[gpui::test]
+    fn playback_progress_ticks_re_render_only_scrub_bar(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                link,
+                shell,
+                bar,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let entry = Id::from_bytes([7; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "playing", entry, 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+
+        let before = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        }
+        for position_ms in [15_000, 16_000] {
+            link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(Event::Progress(ProgressEvent {
+                    player: None,
+                    entry_id: entry,
+                    position_ms,
+                    playing: true,
+                })));
+            });
+            cx.run_until_parked();
+        }
+
+        let after = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        assert_eq!(
+            after.0, before.0,
+            "Shell must not re-render on progress ticks"
+        );
+        assert_eq!(
+            after.1, before.1,
+            "PlayerBar must not re-render on progress ticks"
+        );
+        assert!(
+            after.2 >= before.2 + 6,
+            "ScrubBar should re-render on 4 Hz ticks and progress events: {} -> {}",
+            before.2,
+            after.2
+        );
+        let player = shell.read_with(cx, |shell, _| shell.player.clone());
+        assert!(player.read_with(cx, |player, _| player.position()) >= 16_000);
+
+        // Pausing stops the 4 Hz ticker completely.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(2, "paused", entry, 16_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+        let paused_scrub = scrub.read_with(cx, |scrub, _| scrub.renders);
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+            paused_scrub,
+            "ScrubBar must stop ticking when paused"
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_the_scrub_bar_seeks_without_waking_shell_or_player_bar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (
+            Mounted {
+                link,
+                shell,
+                bar,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let entry = Id::from_bytes([8; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "playing", entry, 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+
+        let bounds = cx.debug_bounds("bar-seek");
+        assert!(bounds.is_some(), "seek track is drawn in ScrubBar");
+        let bounds = bounds.unwrap_or_default();
+        let mid_y = bounds.origin.y + bounds.size.height / 2.;
+        let at = |frac: f32| point(bounds.origin.x + bounds.size.width * frac, mid_y);
+
+        // Hover and start the drag so hover styling settles before counting
+        // mid-drag renders.
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: at(0.25),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::default(),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: at(0.25),
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            scrub.read_with(cx, |scrub, _| scrub.is_held()),
+            "MouseDown at {:?} inside {:?} should start a seek drag (seek_bounds={:?})",
+            at(0.25),
+            bounds,
+            scrub.read_with(cx, |scrub, _| scrub.track_bounds())
+        );
+
+        let before = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        for frac in [0.40, 0.55, 0.75] {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: at(frac),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: gpui::Modifiers::default(),
+                    }),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        let mid_drag = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        assert_eq!(
+            mid_drag.0, before.0,
+            "Shell must not re-render during seek drag"
+        );
+        assert_eq!(
+            mid_drag.1, before.1,
+            "PlayerBar must not re-render during seek drag"
+        );
+        assert!(
+            mid_drag.2 >= before.2 + 3,
+            "ScrubBar should re-render on each drag move: {} -> {}",
+            before.2,
+            mid_drag.2
+        );
+
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at(0.75),
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let player = shell.read_with(cx, |shell, _| shell.player.clone());
+        let pos = player.read_with(cx, |player, _| player.position());
+        assert!(
+            (85_000..=95_000).contains(&pos),
+            "releasing at 75% of 120s should seek near 90s, got {pos} ms"
+        );
+    }
+
+    #[gpui::test]
+    fn out_of_reach_stops_the_scrub_bar_ticker(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                link, shell, scrub, ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let entry = Id::from_bytes([10; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "playing", entry, 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+
+        let player = shell.read_with(cx, |shell, _| shell.player.clone());
+        player.update(cx, |player, cx| {
+            player.out_of_reach = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let before = scrub.read_with(cx, |scrub, _| scrub.renders);
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+            before,
+            "ScrubBar must not tick while the active player is out of reach"
+        );
+    }
+
+    #[gpui::test]
+    fn lean_back_moves_scrub_bar_inline_and_restores_overlay_on_close(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (
+            Mounted {
+                link,
+                shell,
+                bar,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let entry = Id::from_bytes([11; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "playing", entry, 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |bar, _| bar.inline_scrub));
+
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_lean(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.bar_covered()));
+        assert!(bar.read_with(cx, |bar, _| bar.inline_scrub));
+
+        // Closing Lean back emits `LeanEvent::Gone`, clearing `shell.lean` and
+        // restoring sibling overlay isolation.
+        let lean = shell.read_with(cx, |shell, _| shell.lean.as_ref().map(|(l, _)| l.clone()));
+        assert!(lean.is_some(), "Lean back entity is mounted while open");
+        if let Some(lean) = lean {
+            lean.update(cx, |_, cx| cx.emit(crate::lean::LeanEvent::Gone));
+        }
+        cx.run_until_parked();
+        assert!(
+            !shell.read_with(cx, |shell, _| shell.bar_covered()),
+            "Lean back must be closed before asserting overlay restoration"
+        );
+        assert!(!bar.read_with(cx, |bar, _| bar.inline_scrub));
+
+        // Verify ticker isolation resumes once Lean back is gone.
+        let settled = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, _| shell.renders), settled.0);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.renders), settled.1);
+        assert!(scrub.read_with(cx, |scrub, _| scrub.renders) > settled.2);
+    }
+
+    #[gpui::test]
+    fn scrub_overlay_matches_inline_bar_layout_across_scales_and_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct InlineBar(Entity<PlayerBar>);
+        impl Render for InlineBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .font_family(crate::platform::UI_FONT)
+                    .text_size(px(14.))
+                    .line_height(gpui::relative(1.4))
+                    .child(self.0.clone())
+            }
+        }
+
+        let entry = Id::from_bytes([12; 16]);
+        let emit_playing = |link: &Entity<Link>, cx: &mut gpui::VisualTestContext| {
+            link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                    PlaybackEvent {
+                        player: None,
+                        state: playback_state(1, "playing", entry, 30_000),
+                    },
+                ))));
+            });
+            cx.run_until_parked();
+        };
+
+        let inline_link = cx.update(crate::link::unlinked);
+        let inline_link_for_window = inline_link.clone();
+        let (_inline, inline_cx) = cx.add_window_view(|_, cx| {
+            let notices = cx.new(|_| Notices::default());
+            let player = cx.new(|cx| Player::new(&inline_link_for_window, notices.clone(), cx));
+            let places = cx.new(|cx| {
+                crate::places::Places::new(&inline_link_for_window, player.clone(), notices, cx)
+            });
+            InlineBar(cx.new(|cx| PlayerBar::new(inline_link_for_window, player, places, cx)))
+        });
+        emit_playing(&inline_link, inline_cx);
+
+        let mut inline_rects = Vec::new();
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            inline_cx.simulate_scale_factor_change(scale);
+            for width in [860., 1004., 1440.] {
+                inline_cx.simulate_window_resize(
+                    inline_cx.window_handle(),
+                    gpui::size(px(width), px(700.)),
+                );
+                assert!(inline_cx.refresh().is_ok());
+                inline_rects.push((
+                    scale,
+                    width,
+                    inline_cx.debug_bounds("bar-scrub"),
+                    inline_cx.debug_bounds("bar-seek"),
+                    inline_cx.debug_bounds("bar-seek-track"),
+                    inline_cx.debug_bounds("bar-transport"),
+                ));
+            }
+        }
+
+        let assert_same_bounds = |label: &str,
+                                  scale: f32,
+                                  width: f32,
+                                  a: Option<Bounds<Pixels>>,
+                                  b: Option<Bounds<Pixels>>| {
+            assert!(
+                a.is_some() && b.is_some(),
+                "{label} missing bounds at scale={scale} width={width}: {a:?} vs {b:?}"
+            );
+            let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+            let diff = (f32::from(a.origin.x) - f32::from(b.origin.x))
+                .abs()
+                .max((f32::from(a.origin.y) - f32::from(b.origin.y)).abs())
+                .max((f32::from(a.size.width) - f32::from(b.size.width)).abs())
+                .max((f32::from(a.size.height) - f32::from(b.size.height)).abs());
+            assert!(
+                diff < 1e-3,
+                "{label} bounds drifted by {diff} px at scale={scale} width={width}: \
+                     overlay={a:?} inline={b:?}"
+            );
+        };
+
+        let (Mounted { link, shell, .. }, main_cx) = mount_main(cx);
+        emit_playing(&link, main_cx);
+        for (scale, width, inline_scrub, inline_seek, inline_track, inline_transport) in
+            inline_rects
+        {
+            main_cx.simulate_scale_factor_change(scale);
+            main_cx
+                .simulate_window_resize(main_cx.window_handle(), gpui::size(px(width), px(700.)));
+            assert!(main_cx.refresh().is_ok());
+            assert_same_bounds(
+                "bar-scrub",
+                scale,
+                width,
+                main_cx.debug_bounds("bar-scrub"),
+                inline_scrub,
+            );
+            assert_same_bounds(
+                "bar-seek",
+                scale,
+                width,
+                main_cx.debug_bounds("bar-seek"),
+                inline_seek,
+            );
+            assert_same_bounds(
+                "bar-seek-track",
+                scale,
+                width,
+                main_cx.debug_bounds("bar-seek-track"),
+                inline_track,
+            );
+            assert_same_bounds(
+                "bar-transport",
+                scale,
+                width,
+                main_cx.debug_bounds("bar-transport"),
+                inline_transport,
+            );
+        }
+
+        // Verify scrub_overlay's upper spacer never intercepts clicks on the
+        // transport Play button underneath it.
+        let transport = main_cx
+            .debug_bounds("bar-transport")
+            .unwrap_or_else(|| unreachable!("bar-transport bounds recorded"));
+        let play_center = gpui::point(transport.center().x, transport.top() + px(17.));
+        assert!(shell.read_with(main_cx, |shell, cx| {
+            shell.notices.read(cx).shown().is_none()
+        }));
+        main_cx.simulate_click(play_center, gpui::Modifiers::default());
+        main_cx.run_until_parked();
+        assert!(
+            shell.read_with(main_cx, |shell, cx| shell
+                .notices
+                .read(cx)
+                .shown()
+                .is_some()),
+            "clicking Play passes through scrub_overlay to PlayerBar"
+        );
+    }
+
+    #[gpui::test]
+    fn buffering_wakes_scrub_bar_before_waking_player_bar(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                link,
+                shell,
+                bar,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let entry = Id::from_bytes([9; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "buffering", entry, 0),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+
+        let before = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        cx.executor().advance_clock(crate::player::BUFFER_QUIET);
+        cx.run_until_parked();
+        let after_quiet = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        assert_eq!(
+            after_quiet.0, before.0,
+            "Shell stays cached at BUFFER_QUIET"
+        );
+        assert_eq!(
+            after_quiet.1, before.1,
+            "PlayerBar stays cached at BUFFER_QUIET"
+        );
+        assert!(after_quiet.2 > before.2, "ScrubBar wakes at BUFFER_QUIET");
+
+        cx.executor()
+            .advance_clock(crate::player::BUFFER_SAY.saturating_sub(crate::player::BUFFER_QUIET));
+        cx.run_until_parked();
+        assert!(
+            bar.read_with(cx, |bar, _| bar.renders) > after_quiet.1,
+            "PlayerBar wakes at BUFFER_SAY to display buffering source"
+        );
+    }
+
+    #[gpui::test]
+    fn carry_completion_keeps_scrub_bar_visible_on_every_frame(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                link,
+                shell,
+                bar,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        let entry = Id::from_bytes([15; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player: None,
+                    state: playback_state(1, "playing", entry, 30_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bar-scrub").is_some());
+
+        let box_bounds = gpui::Bounds::new(
+            gpui::point(px(24.), px(96.)),
+            gpui::size(px(120.), px(120.)),
+        );
+        let now = Instant::now();
+        shell.update(cx, |shell, cx| {
+            shell.carry = Some(Carry {
+                image: None,
+                ground: (gpui::Hsla::default(), gpui::Hsla::default()),
+                from: box_bounds,
+                radius: (8., 8.),
+                round: (false, false),
+                shadow: (0., 0.),
+                to_image: None,
+                target: Target::Nowhere,
+                phase: Phase::Flying {
+                    to: box_bounds,
+                    start: now,
+                },
+                back: false,
+                hidden: Vec::new(),
+                started: now,
+                frames: Vec::new(),
+            });
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(shell.read_with(cx, |shell, _| shell.bar_covered()));
+        assert!(bar.read_with(cx, |bar, _| bar.inline_scrub));
+        assert!(
+            cx.debug_bounds("bar-scrub").is_some(),
+            "bar-scrub stays visible inline during cover flight"
+        );
+
+        // Transition carry to Holding with arrival settled so the next
+        // Shell::render calls finish_carry() mid-frame and flips inline_scrub
+        // back to false on that exact frame.
+        shell.update(cx, |shell, cx| {
+            shell.arrival.ready = Some(now - Duration::from_secs(5));
+            if let Some(carry) = &mut shell.carry {
+                carry.phase = Phase::Holding { to: box_bounds };
+            }
+            cx.notify();
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(
+            !shell.read_with(cx, |shell, _| shell.bar_covered()),
+            "finish_carry cleared carry inside Shell::render"
+        );
+        assert!(
+            !bar.read_with(cx, |bar, _| bar.inline_scrub),
+            "PlayerBar switched back to overlay placeholder on the finishing frame"
+        );
+        assert!(
+            cx.debug_bounds("bar-scrub").is_some(),
+            "bar-scrub must not blank on the frame carry finishes"
+        );
+
+        cx.run_until_parked();
+        let settled = (
+            shell.read_with(cx, |shell, _| shell.renders),
+            bar.read_with(cx, |bar, _| bar.renders),
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+        );
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, _| shell.renders), settled.0);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.renders), settled.1);
+        assert!(scrub.read_with(cx, |scrub, _| scrub.renders) > settled.2);
     }
 }

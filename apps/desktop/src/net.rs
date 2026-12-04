@@ -31,6 +31,7 @@ use tokio::sync::Semaphore;
 static ART_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many covers have been asked of the server so far.
+#[cfg(feature = "dev-tools")]
 pub(crate) fn art_reads() -> u64 {
     ART_READS.load(std::sync::atomic::Ordering::Relaxed)
 }

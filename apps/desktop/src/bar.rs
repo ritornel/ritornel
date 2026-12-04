@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -24,7 +24,7 @@ use crate::link::{Link, LinkEvent};
 use crate::net::NoArt;
 use crate::notices::Notice;
 use crate::places::Places;
-use crate::player::{Player, stars_of};
+use crate::player::{Player, PlayerProgress, stars_of};
 use crate::settings::words::{Clock, Style, when};
 use crate::speaker::Speaker;
 use crate::theme::{self, Status};
@@ -36,6 +36,8 @@ const SIDE: f32 = 240.;
 /// How wide the transport is when there is room: narrower windows take
 /// from it, down to its buttons' width.
 const TRANSPORT: f32 = 440.;
+/// Playback progress redraw cadence inside `ScrubBar`.
+const SCRUB_TICK: Duration = Duration::from_millis(250);
 
 /// Minutes and seconds, with seconds rounded.
 pub(crate) fn clock(ms: u64) -> String {
@@ -87,11 +89,301 @@ impl SeekDrag {
     }
 }
 
+/// Shared slot bounds written by `PlayerBar` during prepaint so a sibling
+/// overlay paints [`ScrubBar`] at the exact flex-laid-out track position while
+/// keeping `Shell` and `PlayerBar` behind a cached view.
+pub(crate) type ScrubSlot = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// Sibling element that lays out and paints [`ScrubBar`] into `slot` during
+/// the same frame's prepaint pass, mirroring `PlayerBar`'s vertical centering
+/// so subpixel rounding matches inline layout across all display scales.
+pub(crate) fn scrub_overlay(scrub: Entity<ScrubBar>, slot: ScrubSlot) -> impl IntoElement {
+    canvas(
+        move |_, window, cx| {
+            let bounds = slot.get()?;
+            let origin = gpui::point(
+                bounds.origin.x,
+                window.viewport_size().height - px(PLAYER_BAR),
+            );
+            let size = gpui::size(bounds.size.width, px(PLAYER_BAR));
+            let mut element = div()
+                .w(bounds.size.width)
+                .h(px(PLAYER_BAR))
+                .border_t_1()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().h(px(34.)))
+                        .child(scrub.clone()),
+                )
+                .into_any_element();
+            element.prepaint_as_root(origin, size.into(), window, cx);
+            Some(element)
+        },
+        |_, element, window, cx| {
+            if let Some(mut element) = element {
+                element.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+}
+
+/// The seek track and its elapsed/duration clocks, isolated in its own entity
+/// so the 4 Hz playback ticker re-renders only this row.
+pub(crate) struct ScrubBar {
+    player: Entity<Player>,
+    places: Entity<Places>,
+    /// The entry and position held by the pointer.
+    held: Option<SeekDrag>,
+    /// Where the seek bar is, as last drawn.
+    seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Moves the position on while playing, four times a second.
+    ticker: Option<Task<()>>,
+    _subs: [Subscription; 3],
+    #[cfg(test)]
+    pub(crate) renders: usize,
+}
+
+fn place_reachable(places: &Entity<Places>, cx: &gpui::App) -> bool {
+    places.read(cx).chosen(cx).is_none_or(|row| row.reachable)
+}
+
+impl ScrubBar {
+    pub(crate) fn new(
+        player: Entity<Player>,
+        places: Entity<Places>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut bar = Self {
+            _subs: [
+                cx.observe(&player, |bar: &mut Self, _, cx| bar.sync(cx)),
+                cx.subscribe(&player, |bar: &mut Self, _, _: &PlayerProgress, cx| {
+                    bar.sync(cx);
+                }),
+                cx.observe(&places, |bar: &mut Self, _, cx| bar.sync(cx)),
+            ],
+            player,
+            places,
+            held: None,
+            seek_bounds: Rc::default(),
+            ticker: None,
+            #[cfg(test)]
+            renders: 0,
+        };
+        bar.sync(cx);
+        bar
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let player = self.player.read(cx);
+        let ticking =
+            player.advancing() && !player.out_of_reach && place_reachable(&self.places, cx);
+        if !ticking {
+            self.ticker = None;
+        } else if self.ticker.is_none() {
+            self.ticker = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(SCRUB_TICK).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn fraction_at(&self, x: Pixels) -> Option<f32> {
+        let bounds = self.seek_bounds.get()?;
+        let width = f32::from(bounds.size.width);
+        (width > 0.).then(|| (f32::from(x - bounds.origin.x) / width).clamp(0., 1.))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.seek_bounds.get()
+    }
+}
+
+impl Render for ScrubBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let player = self.player.read(cx);
+        let state = player.state.as_ref();
+        let duration = state.and_then(|state| state.duration_ms).unwrap_or(0);
+        let entry = state.and_then(|state| state.entry_id);
+        self.held = self.held.filter(|drag| drag.for_entry(entry));
+        let shown_ms = self.held.map_or(player.position(), SeekDrag::position);
+        let fraction = if duration > 0 {
+            (shown_ms as f32 / duration as f32).min(1.)
+        } else {
+            0.
+        };
+        let reachable = place_reachable(&self.places, cx);
+        let on = player.on() && reachable;
+        let live = on && duration > 0;
+        let waited = player.buffering().filter(|_| reachable);
+        let breath = waited.map_or(0., crate::player::breath);
+        if waited.is_some_and(|waited| waited >= crate::player::BUFFER_QUIET) {
+            window.request_animation_frame();
+        }
+        let clock_cell = |text: String, right: bool| {
+            div()
+                .min_w(px(30.))
+                .flex()
+                .when(right, |clock| clock.justify_end())
+                .child(text)
+        };
+        let seek_bounds = Rc::clone(&self.seek_bounds);
+        let this = cx.entity().downgrade();
+        let held = self.held.is_some();
+        let bar_color = if held { theme::acc() } else { theme::ink() };
+        let seek = div()
+            .id("seek")
+            .debug_selector(|| "bar-seek".into())
+            .flex_1()
+            .py(px(5.))
+            .relative()
+            .group("seek")
+            .child(
+                div()
+                    .debug_selector(|| "bar-seek-track".into())
+                    .h(px(3.))
+                    .rounded(px(2.))
+                    .overflow_hidden()
+                    .bg(theme::mix(theme::fill2(), theme::faint(), 0.5 * breath))
+                    .when(live, |track| {
+                        track.child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(fraction))
+                                .rounded(px(2.))
+                                .bg(bar_color)
+                                .group_hover("seek", |style| style.bg(theme::acc())),
+                        )
+                    }),
+            )
+            // The bar's place, and while it is held the pointer anywhere in the window.
+            .child(
+                canvas(
+                    move |bounds, _, _| seek_bounds.set(Some(bounds)),
+                    move |bounds, (), window, _| {
+                        let down = this.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                            if phase.bubble()
+                                && event.button == MouseButton::Left
+                                && bounds.contains(&event.position)
+                            {
+                                let _ = down.update(cx, |bar, cx| {
+                                    if live {
+                                        bar.held = entry
+                                            .zip(bar.fraction_at(event.position.x))
+                                            .map(|(entry, fraction)| SeekDrag {
+                                                entry,
+                                                duration,
+                                                fraction,
+                                            });
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        if held {
+                            let moved = this.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase.bubble() {
+                                    let _ = moved.update(cx, |bar, cx| {
+                                        if let Some(at) = bar.fraction_at(event.position.x)
+                                            && let Some(drag) = &mut bar.held
+                                        {
+                                            drag.fraction = at;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            });
+                            let up = this.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase.bubble() && event.button == MouseButton::Left {
+                                    let _ = up.update(cx, |bar, cx| {
+                                        let Some(mut drag) = bar.held.take() else {
+                                            return;
+                                        };
+                                        if let Some(at) = bar.fraction_at(event.position.x) {
+                                            drag.fraction = at;
+                                            bar.player.update(cx, |player, cx| {
+                                                player.seek(drag.entry, drag.position(), cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        div()
+            .debug_selector(|| "bar-scrub".into())
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .font_family(crate::platform::UI_FONT)
+            .text_size(px(11.5))
+            .line_height(gpui::relative(1.4))
+            .text_color(theme::dim())
+            .font_features(tabular())
+            .child(clock_cell(
+                if on {
+                    clock(shown_ms)
+                } else {
+                    "–:––".to_owned()
+                },
+                true,
+            ))
+            .child(seek)
+            .child(clock_cell(
+                if live {
+                    clock(duration)
+                } else {
+                    "–:––".to_owned()
+                },
+                false,
+            ))
+    }
+}
+
 pub(crate) struct PlayerBar {
     link: Entity<Link>,
     player: Entity<Player>,
     places: Entity<Places>,
     speaker: Entity<Speaker>,
+    scrub: Entity<ScrubBar>,
+    /// Slot bounds filled during prepaint when `MainWindow` hosts `ScrubBar`
+    /// as a sibling overlay outside the cached `Shell`.
+    scrub_slot: Option<ScrubSlot>,
+    /// Renders `ScrubBar` inline inside `PlayerBar` while an overlay inside
+    /// `Shell` (such as Lean back) covers the bar.
+    pub inline_scrub: bool,
     /// The cover of the song playing, by its art, and when it came.
     cover: Option<(Id, Arc<RenderImage>, Instant)>,
     /// The art being read, so that it is read once.
@@ -103,10 +395,6 @@ pub(crate) struct PlayerBar {
     retries: crate::covers::Retries,
     /// When the song playing changed, for its cover to settle into place.
     arrived: Option<(Id, Instant)>,
-    /// The entry and position held by the pointer.
-    held: Option<SeekDrag>,
-    /// Where the seek bar is, as last drawn.
-    seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The star the pointer is on.
     star: Option<u32>,
     /// Whether the pointer is on the album's name.
@@ -120,6 +408,8 @@ pub(crate) struct PlayerBar {
     _player: Subscription,
     _places: Subscription,
     _link: Subscription,
+    #[cfg(test)]
+    pub(crate) renders: usize,
 }
 
 impl PlayerBar {
@@ -132,6 +422,7 @@ impl PlayerBar {
         let followed = cx.observe(&player, |_, _, cx| cx.notify());
         let placed = cx.observe(&places, |_, _, cx| cx.notify());
         let speaker = cx.new(|cx| Speaker::new(places.clone(), player.clone(), cx));
+        let scrub = cx.new(|cx| ScrubBar::new(player.clone(), places.clone(), cx));
         // A new session: the cover is asked for again at once, and a read
         // through the session before is let go.
         let session = cx.subscribe(&link, |bar: &mut Self, _, event: &LinkEvent, cx| {
@@ -152,13 +443,14 @@ impl PlayerBar {
             player,
             places,
             speaker,
+            scrub,
+            scrub_slot: None,
+            inline_scrub: false,
             cover: None,
             reading: None,
             missing: None,
             retries: crate::covers::Retries::default(),
             arrived: None,
-            held: None,
-            seek_bounds: Rc::default(),
             star: None,
             album_hovered: false,
             washed: false,
@@ -169,7 +461,14 @@ impl PlayerBar {
             _player: followed,
             _places: placed,
             _link: session,
+            #[cfg(test)]
+            renders: 0,
         }
+    }
+
+    pub(crate) fn host_scrub(&mut self, slot: ScrubSlot) -> Entity<ScrubBar> {
+        self.scrub_slot = Some(slot);
+        self.scrub.clone()
     }
 
     /// Reads the cover of the song playing, at the pixels it is drawn at.
@@ -226,12 +525,6 @@ impl PlayerBar {
             .ok();
         });
         self.reading = Some((art, task));
-    }
-
-    fn fraction_at(&self, x: Pixels) -> Option<f32> {
-        let bounds = self.seek_bounds.get()?;
-        let width = f32::from(bounds.size.width);
-        (width > 0.).then(|| (f32::from(x - bounds.origin.x) / width).clamp(0., 1.))
     }
 }
 
@@ -295,17 +588,16 @@ impl PlayerBar {
 
 impl Render for PlayerBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         theme::flush_soft(window, cx);
         let player = self.player.read(cx);
         let state = player.state.clone();
         let track = state.as_ref().and_then(|state| state.track.clone());
         let on = player.on();
         let playing = player.playing();
-        let duration = state
-            .as_ref()
-            .and_then(|state| state.duration_ms)
-            .unwrap_or(0);
-        let position = player.position();
         let shuffle = state.as_ref().is_some_and(|state| state.shuffle);
         let repeat = state.as_ref().map_or(Repeat::Off, |state| state.repeat);
         let own = track.as_ref().and_then(|track| {
@@ -314,29 +606,18 @@ impl Render for PlayerBar {
                 .map(|recording| player.own(recording, track.rating, None))
         });
         let entry = state.as_ref().and_then(|state| state.entry_id);
-        self.held = self.held.filter(|drag| drag.for_entry(entry));
-        let shown_ms = self.held.map_or(position, SeekDrag::position);
-        let fraction = if duration > 0 {
-            (shown_ms as f32 / duration as f32).min(1.)
-        } else {
-            0.
-        };
         // Another place out of reach: the transport dims, and the clock holds.
         let there = self.places.read(cx).chosen(cx).cloned();
         let reachable = there.as_ref().is_none_or(|row| row.reachable);
         let on = on && reachable;
-        let live = on && duration > 0;
-        // While the player waits for its audio (`Buffering`), after a moment
-        // the seek bar's empty part breathes, and after a while the line
-        // under the title says where it is coming from. The clock and the
-        // moving bars hold already: they move only while it plays.
+        // While the player waits for its audio (`Buffering`), after a while the
+        // line under the title says where it is coming from (`ScrubBar` drives
+        // the seek track's breathing animation on its own).
         // Out of reach, the place's wait says nothing: that it is out of reach does.
-        let waited = player.buffering().filter(|_| reachable);
-        let breath = waited.map_or(0., crate::player::breath);
-        let getting = waited
-            .filter(|waited| *waited >= crate::player::BUFFER_SAY)
+        let getting = player
+            .buffering()
+            .filter(|waited| reachable && *waited >= crate::player::BUFFER_SAY)
             .map(|_| crate::player::getting_from(player.hub_name()));
-        let breathing = waited.is_some_and(|waited| waited >= crate::player::BUFFER_QUIET);
         // While the sound output isn't working, the words under the title
         // say so in place of the artist, or of the hint with nothing on;
         // for another place, briefly, since the widget names it. A state
@@ -367,7 +648,7 @@ impl Render for PlayerBar {
         }
         self.want_cover(track.as_ref().and_then(|track| track.art_id), window, cx);
         crate::covers::flush_dropped(window, cx);
-        let mut animating = breathing;
+        let mut animating = false;
 
         // What is playing: the cover, the words, and the rating in a place
         // of its own at the end, which does not move with the length of a title.
@@ -719,102 +1000,33 @@ impl Render for PlayerBar {
             play = play.on_click(act(|player, cx| player.toggle(cx)));
         }
 
-        let clock_cell = |text: String, right: bool| {
-            div()
-                .min_w(px(30.))
-                .flex()
-                .when(right, |clock| clock.justify_end())
-                .child(text)
-        };
-        let seek_bounds = Rc::clone(&self.seek_bounds);
-        let this = cx.entity().downgrade();
-        let held = self.held.is_some();
-        let bar_color = if held { theme::acc() } else { theme::ink() };
-        let seek = div()
-            .id("seek")
-            .flex_1()
-            .py(px(5.))
-            .relative()
-            .group("seek")
-            .child(
+        let scrub_row = match &self.scrub_slot {
+            Some(slot) if !self.inline_scrub => {
+                let slot = slot.clone();
                 div()
-                    .h(px(3.))
-                    .rounded(px(2.))
-                    .overflow_hidden()
-                    .bg(theme::mix(theme::fill2(), theme::faint(), 0.5 * breath))
-                    .when(live, |track| {
-                        track.child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(fraction))
-                                .rounded(px(2.))
-                                .bg(bar_color)
-                                .group_hover("seek", |style| style.bg(theme::acc())),
-                        )
-                    }),
-            )
-            // The bar's place, and while it is held the pointer anywhere in the window.
-            .child(
-                canvas(
-                    move |bounds, _, _| seek_bounds.set(Some(bounds)),
-                    move |bounds, (), window, _| {
-                        let down = this.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                            if phase.bubble()
-                                && event.button == MouseButton::Left
-                                && bounds.contains(&event.position)
-                            {
-                                let _ = down.update(cx, |bar, cx| {
-                                    if live {
-                                        bar.held = entry
-                                            .zip(bar.fraction_at(event.position.x))
-                                            .map(|(entry, fraction)| SeekDrag {
-                                                entry,
-                                                duration,
-                                                fraction,
-                                            });
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                        if held {
-                            let moved = this.clone();
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                                if phase.bubble() {
-                                    let _ = moved.update(cx, |bar, cx| {
-                                        if let Some(at) = bar.fraction_at(event.position.x)
-                                            && let Some(drag) = &mut bar.held
-                                        {
-                                            drag.fraction = at;
-                                            cx.notify();
-                                        }
-                                    });
-                                }
-                            });
-                            let up = this.clone();
-                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                                if phase.bubble() && event.button == MouseButton::Left {
-                                    let _ = up.update(cx, |bar, cx| {
-                                        let Some(mut drag) = bar.held.take() else {
-                                            return;
-                                        };
-                                        if let Some(at) = bar.fraction_at(event.position.x) {
-                                            drag.fraction = at;
-                                            bar.player.update(cx, |player, cx| {
-                                                player.seek(drag.entry, drag.position(), cx)
-                                            });
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            });
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
+                    .w_full()
+                    .relative()
+                    .font_family(crate::platform::UI_FONT)
+                    .text_size(px(11.5))
+                    .line_height(gpui::relative(1.4))
+                    .font_features(tabular())
+                    .child(div().invisible().child("0:00"))
+                    .child(
+                        canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                    .into_any_element()
+            }
+            slot => {
+                if let Some(slot) = slot {
+                    slot.set(None);
+                }
+                self.scrub.clone().into_any_element()
+            }
+        };
 
         let side_button = |id: &'static str, name: &'static str, enabled: bool| {
             div()
@@ -879,33 +1091,7 @@ impl Render for PlayerBar {
                             .child(next)
                             .child(repeat_button),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .text_size(px(11.5))
-                            .text_color(theme::dim())
-                            .font_features(tabular())
-                            .child(clock_cell(
-                                if on {
-                                    clock(shown_ms)
-                                } else {
-                                    "–:––".to_owned()
-                                },
-                                true,
-                            ))
-                            .child(seek)
-                            .child(clock_cell(
-                                if live {
-                                    clock(duration)
-                                } else {
-                                    "–:––".to_owned()
-                                },
-                                false,
-                            )),
-                    ),
+                    .child(scrub_row),
             )
             .child(
                 div()

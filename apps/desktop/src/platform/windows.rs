@@ -25,10 +25,9 @@ use std::time::Duration;
 use ::windows::Foundation::TypedEventHandler;
 use ::windows::UI::ViewManagement::{UIColorType, UISettings};
 use ::windows::core::IInspectable;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use ritornel_client::launch::Program;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -38,15 +37,20 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SYNCHRONIZATION_SYNCHRONIZE,
     TerminateProcess, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use super::{Chrome, Feel};
 
 pub(crate) use super::fallback::{
-    FITTING_SHOWS, KEYS, THIS_COMPUTER, bring_forward_quietly, choose_folder, dismiss_menu,
-    fit_window, forget_main_window, give_back, hold_appearance, keep_out_of_the_dock, key_text,
-    main_window, pop_up_menu, scroll_details, start, swiped_back,
+    FITTING_SHOWS, KEYS, THIS_COMPUTER, UI_FONT, bring_forward_quietly, choose_folder, fit_window,
+    forget_main_window, give_back, hold_appearance, keep_out_of_the_dock, key_text, main_window,
+    pop_up_menu, scroll_details, start, swiped_back,
 };
+
+#[cfg(feature = "dev-tools")]
+pub(crate) use super::fallback::dismiss_menu;
+
+/// Windows' monospaced face.
+pub(crate) const MONO_FONT: &str = "Consolas";
 
 pub(crate) use ritornel_windows::locale::user_locale as locale;
 
@@ -274,37 +278,224 @@ fn memory() -> Option<(u64, u64)> {
     (ok != 0).then_some((counters.WorkingSetSize as u64, counters.PrivateUsage as u64))
 }
 
-/// Saves a picture of the window's rectangle on screen. The window must be
-/// in front: what covers it is in the picture.
-pub(crate) fn screenshot(window: &gpui::Window, path: &std::path::Path) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
+#[cfg(feature = "dev-tools")]
+pub(crate) use capture::screenshot;
+
+#[cfg(feature = "dev-tools")]
+mod capture {
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC,
+        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
     };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    // SAFETY: GPUI's live HWND, and a RECT to fill.
-    if unsafe { GetWindowRect(win32.hwnd.get() as HWND, &mut rect) } == 0 {
-        return;
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
+
+    const HGDI_ERROR: HGDIOBJ = (-1isize) as HGDIOBJ;
+
+    /// Owns GDI capture handles and releases them in reverse dependency order on drop.
+    struct Capture {
+        screen: HDC,
+        memory: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
     }
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    let script = format!(
-        "Add-Type -AssemblyName System.Drawing; $b = New-Object System.Drawing.Bitmap {w},{h}; \
-         $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen({},{},0,0,$b.Size); \
-         $b.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png)",
-        rect.left,
-        rect.top,
-        path.display()
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .status();
+
+    impl Capture {
+        fn new(w: i32, h: i32) -> Option<Self> {
+            // SAFETY: null requests the screen DC; non-null check guards `ReleaseDC`.
+            let screen = unsafe { GetDC(null_mut()) };
+            if screen.is_null() {
+                return None;
+            }
+            let mut gdi = Self {
+                screen,
+                memory: null_mut(),
+                bitmap: null_mut(),
+                previous: null_mut(),
+            };
+            // SAFETY: `screen` is live; `Drop` releases `screen` on any early return.
+            gdi.memory = unsafe { CreateCompatibleDC(gdi.screen) };
+            // SAFETY: `screen` is live and `w > 0 && h > 0`.
+            gdi.bitmap = (!gdi.memory.is_null())
+                .then(|| unsafe { CreateCompatibleBitmap(gdi.screen, w, h) })
+                .filter(|&b| !b.is_null())?;
+            // SAFETY: both handles are live; `deselect` / `Drop` restores `previous`.
+            let previous = unsafe { SelectObject(gdi.memory, gdi.bitmap) };
+            gdi.previous = (!previous.is_null() && previous != HGDI_ERROR).then_some(previous)?;
+            Some(gdi)
+        }
+
+        /// Deselects `bitmap` from `memory` before `GetDIBits`, as Win32 requires.
+        fn deselect(&mut self) {
+            if !self.previous.is_null() {
+                // SAFETY: `memory` is live and `previous` came from `SelectObject`.
+                unsafe { SelectObject(self.memory, self.previous) };
+                self.previous = null_mut();
+            }
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.deselect();
+            // SAFETY: each non-null handle was created by `Capture::new` and is freed once.
+            unsafe {
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                }
+                if !self.memory.is_null() {
+                    DeleteDC(self.memory);
+                }
+                ReleaseDC(null_mut(), self.screen);
+            }
+        }
+    }
+
+    /// Captures the window through Win32 GDI and writes a PNG to `path`.
+    pub(crate) fn screenshot(window: gpui::AnyWindowHandle, path: &Path, cx: &mut gpui::AsyncApp) {
+        let _ = capture_png(window, path, cx);
+    }
+
+    fn capture_png(
+        window: gpui::AnyWindowHandle,
+        path: &Path,
+        cx: &mut gpui::AsyncApp,
+    ) -> Option<()> {
+        // Extract the HWND inside `window.update` and release GPUI's App/Window
+        // borrow before calling `PrintWindow`, which can dispatch synchronous
+        // messages back to the window procedure on the UI thread.
+        let hwnd = window
+            .update(cx, |_, window, _| {
+                match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+                    RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+                    _ => None,
+                }
+            })
+            .ok()?? as HWND;
+        let mut rect = RECT::default();
+        // SAFETY: GPUI's live HWND and a writable RECT.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        let (w, h, width, height, byte_len) = capture_dimensions(rect)?;
+        let mut gdi = Capture::new(w, h)?;
+        // SAFETY: `hwnd` is live and `gdi.memory` has the `w x h` bitmap selected.
+        // Prefer `PrintWindow` for D3D/DirectComposition content; fall back to `BitBlt`.
+        let rop = SRCCOPY | CAPTUREBLT;
+        let captured = unsafe { PrintWindow(hwnd, gdi.memory, PW_RENDERFULLCONTENT) != 0 }
+            || unsafe { BitBlt(gdi.memory, 0, 0, w, h, gdi.screen, rect.left, rect.top, rop) != 0 };
+        if !captured {
+            return None;
+        }
+        gdi.deselect();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                // Negative height requests a top-down 32-bit DIB in PNG row order.
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+        let mut pixels = vec![0u8; byte_len];
+        let ptr = pixels.as_mut_ptr().cast();
+        // SAFETY: `gdi.bitmap` is deselected, `pixels` holds `width * height * 4` bytes,
+        // and `info.bmiHeader.biSize` is set.
+        if unsafe {
+            GetDIBits(
+                gdi.memory,
+                gdi.bitmap,
+                0,
+                height,
+                ptr,
+                &mut info,
+                DIB_RGB_COLORS,
+            )
+        } == 0
+        {
+            return None;
+        }
+        bgra_to_opaque_rgba(&mut pixels);
+        let image = image::RgbaImage::from_raw(width, height, pixels)?;
+        let _ = image.save_with_format(path, image::ImageFormat::Png);
+        Some(())
+    }
+
+    fn capture_dimensions(rect: RECT) -> Option<(i32, i32, u32, u32, usize)> {
+        let (w, h) = (
+            rect.right.checked_sub(rect.left)?,
+            rect.bottom.checked_sub(rect.top)?,
+        );
+        let (width, height) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let byte_len = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        Some((w, h, width, height, byte_len))
+    }
+
+    fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
+        for [b, _, r, a] in pixels.as_chunks_mut::<4>().0 {
+            std::mem::swap(b, r);
+            *a = 255;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn capture_dimensions_rejects_empty_and_inverted_rects() {
+            assert_eq!(
+                capture_dimensions(RECT {
+                    left: 10,
+                    top: 20,
+                    right: 110,
+                    bottom: 70,
+                }),
+                Some((100, 50, 100, 50, 20_000))
+            );
+            assert_eq!(
+                capture_dimensions(RECT {
+                    left: 10,
+                    top: 20,
+                    right: 10,
+                    bottom: 70,
+                }),
+                None
+            );
+            assert_eq!(
+                capture_dimensions(RECT {
+                    left: 50,
+                    top: 20,
+                    right: 10,
+                    bottom: 70,
+                }),
+                None
+            );
+        }
+
+        #[test]
+        fn bgra_to_opaque_rgba_swaps_red_and_blue_and_sets_opaque_alpha() {
+            let mut pixels = [0x11, 0x22, 0x33, 0x00, 0xaa, 0xbb, 0xcc, 0x40];
+            bgra_to_opaque_rgba(&mut pixels);
+            assert_eq!(pixels, [0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+        }
+    }
 }
 
 /// Log files inherit access from the data directory.

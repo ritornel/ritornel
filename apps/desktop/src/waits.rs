@@ -107,6 +107,7 @@ impl Surface {
 
     /// What it has counted, and how long each tile on screen still waiting
     /// has waited so far; it starts again, with every tile shown anew.
+    #[cfg(any(test, feature = "dev-tools"))]
     fn take(&mut self, now: Instant) -> (Vec<f32>, usize, Vec<f32>) {
         // A tile that left on the last frame drawn has left.
         self.frame += 1;
@@ -176,6 +177,7 @@ pub(crate) fn drawn(surface: &'static str, art: Id, px: u32, painted: bool) {
 /// Prints what each surface's tiles waited since the last report, as one
 /// line of JSON for each, and starts again; with the label `-`, only starts
 /// again.
+#[cfg(feature = "dev-tools")]
 pub(crate) fn report(label: &str) {
     if !on() {
         return;

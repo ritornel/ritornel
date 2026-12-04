@@ -45,6 +45,7 @@ mod pretty;
 mod problem;
 mod record;
 mod remember;
+#[cfg(feature = "dev-tools")]
 mod script;
 mod search;
 #[cfg(test)]
@@ -73,7 +74,7 @@ use gpui::{
 };
 
 use crate::measure::Fling;
-use crate::shell::Shell;
+use crate::shell::MainWindow;
 use crate::wall::Wall;
 
 struct Args {
@@ -90,6 +91,10 @@ struct Args {
 }
 
 fn args() -> Result<Args, String> {
+    parse_args(std::env::args().skip(1))
+}
+
+fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         data_dir: None,
         width: 1400.,
@@ -100,7 +105,7 @@ fn args() -> Result<Args, String> {
         label: String::new(),
         script: None,
     };
-    let mut list = std::env::args().skip(1);
+    let mut list = list.into_iter();
     while let Some(arg) = list.next() {
         let mut value = || list.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -117,7 +122,10 @@ fn args() -> Result<Args, String> {
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "--seed" => args.seed = value()?.parse().map_err(|_| "--seed takes a number")?,
             "--label" => args.label = value()?,
-            "--script" => args.script = Some(value()?),
+            "--script" if cfg!(feature = "dev-tools") => args.script = Some(value()?),
+            "--script" => {
+                return Err("--script requires building with `--features dev-tools`".to_owned());
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -188,7 +196,8 @@ fn main() {
         let link = link::new(args.data_dir.as_deref(), cx);
         // How the app looks, as remembered, for every window to follow.
         cx.set_global(remember::Looks::remembered());
-        settings::install(link.clone(), args.script.is_some(), cx);
+        let scripted = args.script.is_some();
+        settings::install(link.clone(), scripted, cx);
         // Quit stops a server the app started; one it found it leaves.
         let quitting = link.clone();
         cx.on_action(move |_: &frame::Quit, cx| {
@@ -241,13 +250,13 @@ fn main() {
             width: args.width,
             height: args.height,
             // A measure and a script run whether or not the window has focus.
-            unfocused_frames: args.measure.is_some() || args.script.is_some(),
+            unfocused_frames: args.measure.is_some() || scripted,
             measure: args.measure.map(|seconds| Measure {
                 seconds,
                 out: args.out.clone(),
                 seed: args.seed,
                 label: args.label.clone(),
-                stay: args.script.is_some(),
+                stay: scripted,
             }),
         };
         // On a Mac, closing the window leaves the app running, and the
@@ -258,7 +267,7 @@ fn main() {
             let shown = cx
                 .windows()
                 .into_iter()
-                .find(|window| window.downcast::<Shell>().is_some());
+                .find(|window| window.downcast::<MainWindow>().is_some());
             match shown {
                 Some(window) => {
                     let _ = window.update(cx, |_, window, _| window.activate_window());
@@ -278,21 +287,25 @@ fn main() {
             }
             cx.activate(true);
         }));
-        let window = open_main(first, link, cx);
-        let Ok(window) = window else {
+        let Ok(window) = open_main(first, link, cx) else {
             complain(format_args!("the window could not be opened"));
             cx.quit();
             return;
         };
-        match args.script.clone() {
-            // A script must not take the keyboard from whoever is at the machine.
-            Some(script) => {
-                let _ = window.update(cx, |_, window, _| platform::bring_forward_quietly(window));
-                script::run(script, window.into(), &mut cx.to_async()).detach();
-            }
-            None => cx.activate(true),
-        }
+        start_or_activate(args.script.clone(), window.into(), cx);
     });
+}
+
+/// Starts a `--script` run without stealing focus, or activates the app normally.
+fn start_or_activate(script: Option<String>, window: gpui::AnyWindowHandle, cx: &mut App) {
+    #[cfg(feature = "dev-tools")]
+    if let Some(script) = script {
+        let _ = window.update(cx, |_, window, _| platform::bring_forward_quietly(window));
+        script::run(script, window, &mut cx.to_async()).detach();
+        return;
+    }
+    let _ = (script, window);
+    cx.activate(true);
 }
 
 /// The display no one sees that a test runs on (`RITORNEL_TEST_DISPLAY`),
@@ -326,7 +339,7 @@ fn open_main(
     opening: Opening,
     link: gpui::Entity<link::Link>,
     cx: &mut App,
-) -> gpui::Result<gpui::WindowHandle<Shell>> {
+) -> gpui::Result<gpui::WindowHandle<MainWindow>> {
     let Opening {
         display,
         width,
@@ -385,6 +398,33 @@ fn open_main(
                 .detach();
             });
         }
-        cx.new(|cx| Shell::new(link, wall, player, notices, window, cx))
+        cx.new(|cx| MainWindow::new(link, wall, player, notices, window, cx))
     })
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::parse_args;
+
+    #[test]
+    fn parse_args_gates_script_behind_dev_tools() {
+        let res = parse_args(["--script".to_owned(), "wait 10; quit".to_owned()]);
+        #[cfg(feature = "dev-tools")]
+        {
+            assert!(res.is_ok(), "dev-tools build should accept --script");
+            assert_eq!(
+                res.ok().and_then(|args| args.script).as_deref(),
+                Some("wait 10; quit")
+            );
+        }
+        #[cfg(not(feature = "dev-tools"))]
+        {
+            assert!(
+                res.as_ref()
+                    .err()
+                    .is_some_and(|err| err.contains("dev-tools")),
+                "default build should reject --script with a dev-tools hint"
+            );
+        }
+    }
 }

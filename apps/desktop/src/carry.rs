@@ -86,6 +86,7 @@ pub(crate) fn clear(cx: &mut App) {
 
 /// Whether what was carried last still holds a picture, for the script's
 /// `held` step.
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) fn holds_picture(cx: &App) -> bool {
     cx.try_global::<Carrying>()
         .is_some_and(|carrying| match &carrying.0 {

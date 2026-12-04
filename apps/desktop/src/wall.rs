@@ -177,6 +177,7 @@ const ALBUM_ORDERS: &[Order] = &[
 ];
 
 /// An order by the name the remembered choice gives it.
+#[cfg(feature = "dev-tools")]
 pub(crate) fn order_named(id: &str) -> Option<Order> {
     ALBUM_ORDERS
         .iter()
