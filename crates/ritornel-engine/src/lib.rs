@@ -37,15 +37,12 @@ mod answer_store;
 mod answer_tests;
 mod artist_pictures;
 pub mod backup;
-mod clock;
 pub mod covers;
 mod delivery_store;
 #[cfg(feature = "portable-sync")]
 mod device_counter;
 #[cfg(feature = "portable-sync")]
 mod device_log;
-mod entropy;
-mod error;
 mod evidence_store;
 #[cfg(test)]
 mod evidence_tests;
@@ -58,22 +55,17 @@ mod history_size;
 mod history_store;
 mod history_stream;
 mod history_streams;
-mod id;
 mod identity_store;
 #[cfg(test)]
 mod identity_tests;
 mod import_store;
 mod inspect;
 pub mod invent;
-mod jobs;
-mod library_store;
-mod link_store;
 mod list;
 mod lookup_store;
 mod media;
 #[cfg(test)]
 mod media_fixtures;
-mod migrate;
 mod platform;
 pub mod playback;
 mod proposal_store;
@@ -89,11 +81,10 @@ mod scan_store;
 mod scan_tests;
 #[cfg(test)]
 mod schema_snapshot;
-mod secret;
-mod server_store;
-mod service_session;
-mod sqlite;
 mod stats;
+mod store_bridge;
+#[cfg(test)]
+mod store_tests;
 mod stream_import;
 #[cfg(feature = "portable-sync")]
 pub mod sync;
@@ -105,16 +96,19 @@ mod timekeeping;
 pub mod transcode;
 mod walk;
 
+pub(crate) use ritornel_store::{
+    id, jobs, library_store, link_store, migrate, service_session, sqlite,
+};
+
 /// The schema version of a freshly migrated `library.db`.
-pub const LIBRARY_SCHEMA_VERSION: i64 = migrate::LIBRARY.len() as i64;
+pub const LIBRARY_SCHEMA_VERSION: i64 = ritornel_store::LIBRARY_SCHEMA_VERSION;
 
 /// The schema version of a freshly migrated `server.db`.
-pub const SERVER_SCHEMA_VERSION: i64 = migrate::SERVER.len() as i64;
+pub const SERVER_SCHEMA_VERSION: i64 = ritornel_store::SERVER_SCHEMA_VERSION;
 
 pub use artist_pictures::{
     KnownPictureFolder, LastPictureImport, PictureFolder, PicturesImported, check_picture_folder,
 };
-pub use clock::{Clock, SystemClock};
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
     Settled,
@@ -126,8 +120,6 @@ pub use device_counter::{
 };
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
-pub use entropy::{Entropy, OsEntropy};
-pub use error::Error;
 pub use evidence_store::{LAYOUTS_METHOD, SIDECARS_METHOD};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
 pub use history_pages::Today;
@@ -136,7 +128,6 @@ pub use history_store::{
     ListenRow, ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps,
     ZonePeriodRow,
 };
-pub use id::new_id;
 pub use identity_store::is_policy;
 pub use import_store::{
     Doubtful, ImportReport, LOVES_METHOD, LoveRow, MATCH_METHOD, SERVICES, ServiceAccount,
@@ -145,12 +136,6 @@ pub use import_store::{
 pub use inspect::{
     InspectTableError, LibraryConflicts, LibraryQueueDepths, ServerOutboxPage, ServerQueueDepths,
 };
-pub use jobs::{Job, JobCancel, JobState, JobStop, NewJob, Progress, step_command};
-pub use library_store::{
-    Client, Command, CommitHook, Committed, Fingerprint, LibraryMeta, LibraryStore, SubjectKind,
-    WriteRequest, Written,
-};
-pub use link_store::{HubLink, LinkSession};
 pub use list::{ListError, View};
 pub use lookup_store::{Asked, FACTS_METHOD, KeptReply, reads_as_disc_reply};
 pub use ratings::Said;
@@ -162,14 +147,16 @@ pub use ritornel_contract::Id;
 pub use ritornel_domain::history::GROUPER_VERSION;
 /// The wall clock in a zone at an instant: what a local date is read with.
 pub use ritornel_domain::history::{LocalTime, known_zone, local_time, start_of_day_ms};
+pub use ritornel_store::{
+    BackupFailed, BackupTaken, Changed, Client, Clock, Command, CommitHook, Committed, Entropy,
+    Error, Fingerprint, HubLink, InvalidationSet, Job, JobCancel, JobState, JobStop, LibraryMeta,
+    LinkSession, NewJob, OsEntropy, PlaceCheck, Progress, Role, SQLITE_VERSION, ScrobblingPlace,
+    SelectSpec, ServerIdentity, ServiceKey, ServiceSession, SessionToken, SettingChange, Signer,
+    SubjectKind, SystemClock, WriteRequest, Written, new_id, step_command, verify_signature,
+};
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
 pub use scan_store::Source;
-pub use secret::{SessionToken, Signer, verify_signature};
-pub use server_store::{
-    BackupFailed, BackupTaken, Changed, Role, ServerIdentity, ServerStore, SettingChange,
-};
-pub use service_session::{PlaceCheck, ScrobblingPlace, ServiceKey, ServiceSession};
-pub use sqlite::SQLITE_VERSION;
+pub use store_bridge::{LibraryStore, ServerStore};
 pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 
 /// The version of the play rule in force, which a dry run's report records.

@@ -27,7 +27,8 @@ The main Cargo workspace (`Cargo.toml`) holds the library crates and two binarie
 | `crates/ritornel-contract` | Every RPC call, event, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts` and `contract/contract.json`. |
 | `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, and copy selection. No I/O, clock, or SQLite. |
 | `crates/ritornel-audio` | Probes audio streams, hashes packets, preserves raw tags and reads playback gain. |
-| `crates/ritornel-engine` | SQLite stores, migrations, library scanning, cover art, audio pipeline, backups, record health, and export. No networking. |
+| `crates/ritornel-store` | Pure-SQLite storage layer: connection pools, migrations, typed row decoding (`sql_row!`/`SelectSpec`), `ServerStore`, `LibraryStore`, jobs, links, service sessions, and `InvalidationSet`. No async runtime, audio, or networking. |
+| `crates/ritornel-engine` | Domain-specific store extensions, library scanning, cover art, audio pipeline, backups, record health, and export built on `ritornel-store` and `ritornel-audio`. No networking. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch and typed contract calls. |
 | `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
 | `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`), and the session every mounted volume shares. |
@@ -44,6 +45,7 @@ Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 
 ```text
 ritornel-contract ◄── ritornel-domain ◄── ritornel-audio ◄── ritornel-engine ◄── ritornel-server
+ritornel-contract ◄── ritornel-domain ◄── ritornel-store ◄── ritornel-engine ◄── ritornel-server
 ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-engine
 ritornel-device   ◄── ritornel-engine
@@ -55,8 +57,9 @@ ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (opti
 
 Key boundary rules:
 
-- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`) links `ritornel-engine`, `ritornel-audio`, or `rusqlite`.
+- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`) links `ritornel-engine`, `ritornel-store`, `ritornel-audio`, or `rusqlite`.
 - `ritornel-audio` depends directly on `ritornel-domain` for payload types. It has no SQLite, async runtime, or platform audio dependency.
+- `ritornel-store` depends only on `ritornel-domain` and `ritornel-contract` among workspace crates. It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
 - The core engine never depends on any plugin crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox`, `ritornel-device-zune`, `scrobl`, `reqwest`), and among workspace crates a plugin depends only on `ritornel-source`, and a device family only on `ritornel-device` (plus `ritornel-windows` transitively on Windows).
 - Every crate in the main workspace forbids `unsafe_code` except `ritornel-windows`.

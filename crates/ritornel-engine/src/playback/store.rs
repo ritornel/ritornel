@@ -669,12 +669,6 @@ impl ServerStore {
         Ok(first)
     }
 
-    /// The stored result of a server-local command that was carried out
-    /// before. The same ID with another request is refused.
-    pub fn stored_result(&self, command: Command) -> Result<Option<String>, Error> {
-        self.read(|connection| receipt(connection, &command))
-    }
-
     /// Records the receipt of a command that changed nothing in this file
     /// but the session's revision, with the session's place.
     pub(crate) fn record_command(

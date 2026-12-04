@@ -176,12 +176,19 @@ pub fn deliver_listens(
 pub type Ingest<'a> = &'a dyn Fn(&ListenRecord, SendStamps) -> Result<Ingested, Error>;
 
 /// Where listens are delivered.
-#[allow(missing_debug_implementations)]
 pub struct Destination<'a> {
     /// The library that takes them in. A listen heard from another waits.
     pub library: crate::Id,
     /// What takes one in.
     pub ingest: Ingest<'a>,
+}
+
+impl std::fmt::Debug for Destination<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Destination")
+            .field("library", &self.library)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Delivers listens as [`deliver_listens`] does, to wherever `to` takes

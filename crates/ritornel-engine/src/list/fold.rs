@@ -2,25 +2,7 @@
 //! matching what was typed. See "Large lists" in docs/internals/contract.md
 //! and "Library walls and cover loading" in docs/internals/desktop.md.
 
-use ritornel_domain::normalize::fold_accents;
-use unicode_normalization::UnicodeNormalization;
-
-/// `text` with case and accents taken away: lower-cased, and its accents
-/// folded as the resolver folds them, so "Éclair" and "eclair", or "Røyksopp"
-/// and "Royksopp", fold the same while a mark that makes another letter in
-/// another script stays.
-pub(crate) fn fold(text: &str) -> String {
-    // FTS5 treats NUL as the end of a MATCH expression, even inside quotes.
-    if text.contains('\0') {
-        return fold(&text.replace('\0', ""));
-    }
-    // Most names are plain ASCII, which has nothing to fold but case.
-    if text.is_ascii() {
-        return text.to_ascii_lowercase();
-    }
-    let lower: String = text.nfkc().flat_map(char::to_lowercase).collect();
-    fold_accents(&lower)
-}
+pub(crate) use ritornel_domain::normalize::fold;
 
 /// The words a person files a name under, from the start: folded, with
 /// anything that is not a letter or a digit read as a space between words.

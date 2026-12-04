@@ -114,6 +114,10 @@ shipped = true
 baseline_loc = 126
 shipped = true
 
+[crates."crates/ritornel-store"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-windows"]
 baseline_loc = 1207
 shipped = true

@@ -1,6 +1,6 @@
 [package]
 name = "ritornel-engine"
-description = "Both stores, migrations, writers, jobs, outbox, scanner, playback and sync."
+description = "Store extensions, outbox, scanner, playback and sync over ritornel-store."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ tempfile = "3.27.0"
 ritornel-contract.workspace = true
 ritornel-domain.workspace = true
 ritornel-audio.workspace = true
+ritornel-store.workspace = true
 # What a history source hands over: import records, a cursor and loves.
 ritornel-source.workspace = true
 # What a device family hands over, and what a file on a device must be.
@@ -27,9 +28,7 @@ blake3.workspace = true
 # The domain reads local dates with the same crate; this side only asks the
 # system for its zone.
 jiff = { version = "=0.2.43", default-features = false, features = ["std", "tz-system"] }
-# The Ed25519 key pair that is half of a server's identity.
-ed25519-dalek = "3.0.0"
-# The operating system's random numbers, for IDs, keys and tokens.
+# The operating system's random numbers, for platform IDs on iOS.
 getrandom = "0.4.3"
 # Pinned exactly, because the SQLite it bundles is the one the server asserts
 # at startup. See "SQLite" in docs/internals/server.md.
@@ -111,6 +110,7 @@ portable-sync = ["dep:ritornel-device"]
 audio-output = ["dep:cpal"]
 
 [dev-dependencies]
+ritornel-store = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt"] }
 # Reads a player's log as the server does, so that what is tested is a log.
 ritornel-device-rockbox.workspace = true

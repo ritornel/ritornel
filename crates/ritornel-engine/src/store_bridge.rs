@@ -1,0 +1,157 @@
+//! Thin newtype wrappers over [`ritornel_store::ServerStore`] and
+//! [`ritornel_store::LibraryStore`] so subsystem modules still inside
+//! `ritornel-engine` can attach inherent `impl` blocks while delegating core
+//! storage operations to `ritornel-store`.
+
+use std::ops::Deref;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::{Clock, Entropy, Error, Id, LibraryMeta, ServerIdentity, WriteRequest, Written};
+
+/// An open `server.db`, backed by [`ritornel_store::ServerStore`].
+#[derive(Debug)]
+pub struct ServerStore {
+    inner: ritornel_store::ServerStore,
+    /// The next row ID for `queue_entry`, kept in memory so every player's
+    /// entries draw unique row IDs during a run.
+    pub(crate) next_entry_row: Mutex<i64>,
+}
+
+impl Deref for ServerStore {
+    type Target = ritornel_store::ServerStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl AsRef<ritornel_store::ServerStore> for ServerStore {
+    fn as_ref(&self) -> &ritornel_store::ServerStore {
+        &self.inner
+    }
+}
+
+impl ServerStore {
+    fn wrap(inner: ritornel_store::ServerStore) -> Self {
+        Self {
+            inner,
+            next_entry_row: Mutex::new(1),
+        }
+    }
+
+    /// Opens the database at `path`, creating it if it is missing, and brings
+    /// its schema up to date.
+    pub fn open(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<Self, Error> {
+        ritornel_store::ServerStore::open(path, clock, entropy).map(Self::wrap)
+    }
+
+    /// Opens an existing `server.db` at `path` only if it is already at the
+    /// current schema version.
+    pub fn open_existing(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<Self, Error> {
+        ritornel_store::ServerStore::open_existing(path, clock, entropy).map(Self::wrap)
+    }
+
+    /// Opens a new, empty database in memory, for tests.
+    pub fn open_in_memory(clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) -> Result<Self, Error> {
+        ritornel_store::ServerStore::open_in_memory(clock, entropy).map(Self::wrap)
+    }
+
+    /// Closes the database cleanly: drains the writer, checkpoints and
+    /// truncates the WAL, and joins the writer thread.
+    pub fn close(self) -> Result<(), Error> {
+        self.inner.close()
+    }
+}
+
+/// An open `library.db`, backed by [`ritornel_store::LibraryStore`].
+#[derive(Debug)]
+pub struct LibraryStore {
+    inner: ritornel_store::LibraryStore,
+}
+
+impl Deref for LibraryStore {
+    type Target = ritornel_store::LibraryStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl AsRef<ritornel_store::LibraryStore> for LibraryStore {
+    fn as_ref(&self) -> &ritornel_store::LibraryStore {
+        &self.inner
+    }
+}
+
+impl LibraryStore {
+    fn wrap(inner: ritornel_store::LibraryStore) -> Self {
+        Self { inner }
+    }
+
+    /// Creates the library in the file at `path`, with `server` as its hub,
+    /// and opens it.
+    pub fn create<R>(
+        path: &Path,
+        server: &ServerIdentity,
+        request: WriteRequest,
+        receipt: R,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<(Self, Written), Error>
+    where
+        R: FnOnce(&LibraryMeta) -> String + Send + 'static,
+    {
+        let (store, written) =
+            ritornel_store::LibraryStore::create(path, server, request, receipt, clock, entropy)?;
+        Ok((Self::wrap(store), written))
+    }
+
+    /// Creates a library in a new database in memory, for tests.
+    pub fn create_in_memory<R>(
+        server: &ServerIdentity,
+        request: WriteRequest,
+        receipt: R,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<(Self, Written), Error>
+    where
+        R: FnOnce(&LibraryMeta) -> String + Send + 'static,
+    {
+        let (store, written) = ritornel_store::LibraryStore::create_in_memory(
+            server, request, receipt, clock, entropy,
+        )?;
+        Ok((Self::wrap(store), written))
+    }
+
+    /// Opens the library at `path` for the server `server_id` to write, and
+    /// brings its schema up to date.
+    pub fn open(
+        path: &Path,
+        server_id: Id,
+        clock: Arc<dyn Clock>,
+        entropy: Arc<dyn Entropy>,
+    ) -> Result<Self, Error> {
+        ritornel_store::LibraryStore::open(path, server_id, clock, entropy).map(Self::wrap)
+    }
+
+    /// Reads the library at `path` without modifying it and checks that
+    /// `server_id` may write it.
+    pub fn check(path: &Path, server_id: Id) -> Result<LibraryMeta, Error> {
+        ritornel_store::LibraryStore::check(path, server_id)
+    }
+
+    /// Closes the database cleanly: drains the writer, checkpoints and
+    /// truncates the WAL, and joins the writer thread.
+    pub fn close(self) -> Result<(), Error> {
+        self.inner.close()
+    }
+}

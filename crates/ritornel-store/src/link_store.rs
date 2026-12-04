@@ -6,11 +6,13 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use ritornel_contract::{PermissionSet, TokenRole};
 
-use crate::history_store::{OWN_PLAYER, add_player_endpoint};
 use crate::jobs::{receipt, record_receipt};
+use crate::library_store::{OWN_PLAYER, add_player_endpoint};
 use crate::server_store::{
     ServerIdentity, permissions_from_json, permissions_to_json, read_identity,
 };
+use crate::sql_row;
+use crate::sql_row::SelectSpec;
 use crate::{
     Client, Command, Error, Id, LibraryStore, ServerStore, SessionToken, WriteRequest, new_id,
 };
@@ -74,6 +76,33 @@ pub struct LinkSession {
     pub permissions: PermissionSet,
     /// When it was issued, as Unix milliseconds.
     pub created_at_ms: i64,
+}
+
+sql_row! {
+    struct LinkSessionRow {
+        public_id: [u8; 16],
+        peer_server_pid: [u8; 16],
+        label: String,
+        token_hash: [u8; 32],
+        created_at_ms: i64,
+        peer_public_key: [u8; 32],
+        role: Option<String>,
+        permissions_json: String,
+        has_player: bool = "EXISTS (SELECT 1 FROM server_setting WHERE key = 'player.' || hex(session.peer_server_pid))",
+    }
+}
+
+sql_row! {
+    struct HubLinkRow {
+        hub_server_id: [u8; 16],
+        hub_public_key: [u8; 32],
+        hub_name: String,
+        library_id: [u8; 16],
+        hub_epoch: i64,
+        routes_json: String,
+        token: String,
+        linked_at_ms: i64,
+    }
 }
 
 impl ServerStore {
@@ -214,7 +243,7 @@ impl ServerStore {
                      WHERE peer_server_pid = ?1 AND peer_public_key IS NOT NULL
                      ORDER BY id DESC LIMIT 1",
                     [peer.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?)
         })
@@ -246,7 +275,7 @@ impl ServerStore {
                      WHERE peer_server_pid = ?1 AND peer_public_key IS NOT NULL
                      ORDER BY id DESC LIMIT 1",
                     [peer.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             if known.is_some_and(|known| known != public_key) {
@@ -299,7 +328,7 @@ impl ServerStore {
                      WHERE public_id = ?1 AND revoked_at_ms IS NULL
                        AND peer_server_pid IS NOT NULL",
                     [current.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             let Some(row) = held else {
@@ -429,32 +458,27 @@ impl ServerStore {
     /// again.
     pub fn link_sessions(&self) -> Result<Vec<LinkSession>, Error> {
         self.read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT public_id, peer_server_pid, label, token_hash, created_at_ms,
-                        peer_public_key, role, permissions_json, EXISTS (
-                            SELECT 1 FROM server_setting
-                            WHERE key = 'player.' || hex(session.peer_server_pid))
-                 FROM session
+            let rows = LinkSessionRow::query_all(
+                connection,
+                "FROM session
                  WHERE peer_server_pid IS NOT NULL AND revoked_at_ms IS NULL
                  ORDER BY id",
+                [],
             )?;
-            let mut sessions = Vec::new();
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let role_raw: Option<String> = row.get(6)?;
-                let role = role_raw.as_deref().and_then(TokenRole::parse);
-                let perms_raw: String = row.get(7)?;
-                let permissions = permissions_from_json(&perms_raw)?;
+            let mut sessions = Vec::with_capacity(rows.len());
+            for row in rows {
+                let role = row.role.as_deref().and_then(TokenRole::parse);
+                let permissions = permissions_from_json(&row.permissions_json)?;
                 sessions.push(LinkSession {
-                    session: Id::from_bytes(row.get(0)?),
-                    peer: Id::from_bytes(row.get(1)?),
-                    label: row.get(2)?,
-                    token_hash: row.get(3)?,
-                    created_at_ms: row.get(4)?,
-                    public_key: row.get(5)?,
+                    session: Id::from_bytes(row.public_id),
+                    peer: Id::from_bytes(row.peer_server_pid),
+                    label: row.label,
+                    token_hash: row.token_hash,
+                    created_at_ms: row.created_at_ms,
+                    public_key: row.peer_public_key,
                     role,
                     permissions,
-                    has_player: row.get(8)?,
+                    has_player: row.has_player,
                 });
             }
             Ok(sessions)
@@ -463,7 +487,7 @@ impl ServerStore {
 }
 
 /// What a library write that registers a satellite is recorded as.
-pub(crate) const REGISTER_METHOD: &str = "link.register";
+pub const REGISTER_METHOD: &str = "link.register";
 
 impl LibraryStore {
     /// The name the library's registry gives the server `server`, if it
@@ -474,7 +498,7 @@ impl LibraryStore {
                 .query_row(
                     "SELECT name FROM server WHERE public_id = ?1",
                     [server.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?)
         })
@@ -507,12 +531,12 @@ impl LibraryStore {
                 let row: i64 = connection.query_row(
                     "SELECT id FROM server WHERE public_id = ?1",
                     [server.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )?;
-                let has_player = connection.query_row(
+                let has_player: bool = connection.query_row(
                     "SELECT EXISTS (SELECT 1 FROM history_endpoint WHERE kind = 'player' AND player_pid = ?1)",
                     [server.as_bytes()],
-                    |row| row.get::<_, bool>(0),
+                    sql_row::scalar,
                 )?;
                 if !has_player {
                     add_player_endpoint(write, row, server, OWN_PLAYER)?;
@@ -527,7 +551,7 @@ impl LibraryStore {
 /// What marks a listen staged here as one for the library it was heard from,
 /// by the listen's ID in hex: while this server is not linked to that
 /// library, it waits. One with no mark is for the library there is.
-pub(crate) const LISTEN_LIBRARY: &str = "outbox.library.";
+pub const LISTEN_LIBRARY: &str = "outbox.library.";
 
 /// Marks each listen staged and not marked yet as one for `library`.
 fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Error> {
@@ -541,11 +565,7 @@ fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Err
 }
 
 /// Marks the listen `listen`, if it is not marked yet, as one for `library`.
-pub(crate) fn mark_listen(
-    transaction: &Transaction<'_>,
-    listen: Id,
-    library: Id,
-) -> Result<(), Error> {
+pub fn mark_listen(transaction: &Transaction<'_>, listen: Id, library: Id) -> Result<(), Error> {
     transaction.execute(
         "INSERT INTO server_setting (key, value_json) VALUES (?1 || hex(?2), json_quote(?3))
          ON CONFLICT (key) DO NOTHING",
@@ -570,46 +590,27 @@ fn revoke(
     let mut all: Vec<&dyn rusqlite::ToSql> = vec![&now_ms];
     all.extend(params);
     let revoked = statement
-        .query_map(all.as_slice(), |row| Ok(Id::from_bytes(row.get(0)?)))?
+        .query_map(all.as_slice(), |row| {
+            Ok(Id::from_bytes(sql_row::scalar::<[u8; 16]>(row)?))
+        })?
         .collect::<Result<_, _>>()?;
     Ok(revoked)
 }
 
 fn read_hub_link(connection: &Connection) -> Result<Option<HubLink>, Error> {
-    let row = connection
-        .query_row(
-            "SELECT hub_server_id, hub_public_key, hub_name, library_id, hub_epoch, routes_json,
-                    token, linked_at_ms
-             FROM hub_link WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    Id::from_bytes(row.get(0)?),
-                    row.get::<_, [u8; 32]>(1)?,
-                    row.get::<_, String>(2)?,
-                    Id::from_bytes(row.get(3)?),
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                ))
-            },
-        )
-        .optional()?;
-    row.map(
-        |(hub, hub_public_key, hub_name, library_id, hub_epoch, routes, token, linked_at_ms)| {
-            Ok(HubLink {
-                hub,
-                hub_public_key,
-                hub_name,
-                library_id,
-                hub_epoch,
-                routes: serde_json::from_str(&routes)?,
-                token: SessionToken::new(token),
-                linked_at_ms,
-            })
-        },
-    )
+    let row = HubLinkRow::query_optional(connection, "FROM hub_link WHERE id = 1", [])?;
+    row.map(|row| {
+        Ok(HubLink {
+            hub: Id::from_bytes(row.hub_server_id),
+            hub_public_key: row.hub_public_key,
+            hub_name: row.hub_name,
+            library_id: Id::from_bytes(row.library_id),
+            hub_epoch: row.hub_epoch,
+            routes: serde_json::from_str(&row.routes_json)?,
+            token: SessionToken::new(row.token),
+            linked_at_ms: row.linked_at_ms,
+        })
+    })
     .transpose()
 }
 
@@ -777,7 +778,14 @@ mod tests {
         store.link_to_hub(&link(), command(2)).unwrap();
         let player = store.identity().unwrap().unwrap().server_id;
         store
-            .set_listener(player, Id::from_bytes([0x66; 16]))
+            .transact(move |tx, now_ms, _| {
+                tx.execute(
+                    "INSERT INTO playback_session (player_pid, listener_pid, updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    (player.as_bytes(), [0x66_u8; 16], now_ms),
+                )?;
+                Ok(())
+            })
             .unwrap();
         let identity = store.unlink_from_hub(command(3)).unwrap().unwrap();
         assert_eq!(
@@ -785,7 +793,16 @@ mod tests {
             (Role::Unassigned, None)
         );
         assert!(store.hub_link().unwrap().is_none());
-        assert_eq!(store.playback_listener(player).unwrap(), None);
+        let listener: Option<[u8; 16]> = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT listener_pid FROM playback_session WHERE player_pid = ?1",
+                    [player.as_bytes()],
+                    sql_row::scalar,
+                )?)
+            })
+            .unwrap();
+        assert_eq!(listener, None);
 
         let other = HubLink {
             hub: Id::from_bytes([9; 16]),

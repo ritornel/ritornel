@@ -10,17 +10,19 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+use crate::sql_row;
+use crate::sql_row::SelectSpec;
 use crate::{Clock, Error};
 
 /// One migration, as shipped.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Migration {
+pub struct Migration {
     /// Its number. A database's migrations are numbered from 1 with no gaps.
-    pub(crate) version: i64,
+    pub version: i64,
     /// The file's name without `.sql`.
-    pub(crate) name: &'static str,
+    pub name: &'static str,
     /// The file. It is never edited once it has shipped.
-    pub(crate) sql: &'static str,
+    pub sql: &'static str,
 }
 
 impl Migration {
@@ -31,124 +33,139 @@ impl Migration {
     }
 }
 
-// A change to a schema is the next numbered file, `0002_<name>.sql`,
-// added to its list below. It runs over data, so it comes with a saved
-// database at the schema before it: a dump of a database the migrations
-// so far made, with rows in it, in `saved/<server or library>/0001.sql`,
-// and a test, among the tests of the store it changes, that opens the
-// dump through that store and finds what it held. AGENTS.md has the rule.
-
 /// The migrations of `server.db`.
-pub(crate) const SERVER: &[Migration] = &[
+pub const SERVER: &[Migration] = &[
     Migration {
         version: 1,
         name: "0001_server",
-        sql: include_str!("../migrations/server/0001_server.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/server/0001_server.sql"),
     },
     Migration {
         version: 2,
         name: "0002_hub_link",
-        sql: include_str!("../migrations/server/0002_hub_link.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/server/0002_hub_link.sql"),
     },
     Migration {
         version: 3,
         name: "0003_transcode_cache",
-        sql: include_str!("../migrations/server/0003_transcode_cache.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/server/0003_transcode_cache.sql"),
     },
     Migration {
         version: 4,
         name: "0004_session_permissions",
-        sql: include_str!("../migrations/server/0004_session_permissions.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/server/0004_session_permissions.sql"),
     },
     Migration {
         version: 5,
         name: "0005_multi_player",
-        sql: include_str!("../migrations/server/0005_multi_player.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/server/0005_multi_player.sql"),
     },
     Migration {
         version: 6,
         name: "0006_portable_sync",
-        sql: include_str!("../migrations/server/0006_portable_sync.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/server/0006_portable_sync.sql"),
     },
 ];
 
 /// The migrations of `library.db`.
-pub(crate) const LIBRARY: &[Migration] = &[
+pub const LIBRARY: &[Migration] = &[
     Migration {
         version: 1,
         name: "0001_library",
-        sql: include_str!("../migrations/library/0001_library.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0001_library.sql"),
     },
     Migration {
         version: 2,
         name: "0002_fold_search_text",
-        sql: include_str!("../migrations/library/0002_fold_search_text.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0002_fold_search_text.sql"),
     },
     Migration {
         version: 3,
         name: "0003_claim_and_love_indexes",
-        sql: include_str!("../migrations/library/0003_claim_and_love_indexes.sql"),
+        sql: include_str!(
+            "../../ritornel-engine/migrations/library/0003_claim_and_love_indexes.sql"
+        ),
     },
     Migration {
         version: 4,
         name: "0004_observation_recording_correction",
-        sql: include_str!("../migrations/library/0004_observation_recording_correction.sql"),
+        sql: include_str!(
+            "../../ritornel-engine/migrations/library/0004_observation_recording_correction.sql"
+        ),
     },
     Migration {
         version: 5,
         name: "0005_artist_keys",
-        sql: include_str!("../migrations/library/0005_artist_keys.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0005_artist_keys.sql"),
     },
     Migration {
         version: 6,
         name: "0006_alias_spellings_and_unbind",
-        sql: include_str!("../migrations/library/0006_alias_spellings_and_unbind.sql"),
+        sql: include_str!(
+            "../../ritornel-engine/migrations/library/0006_alias_spellings_and_unbind.sql"
+        ),
     },
     Migration {
         version: 7,
         name: "0007_delivery_sender",
-        sql: include_str!("../migrations/library/0007_delivery_sender.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0007_delivery_sender.sql"),
     },
     Migration {
         version: 8,
         name: "0008_spotify_streams",
-        sql: include_str!("../migrations/library/0008_spotify_streams.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0008_spotify_streams.sql"),
     },
     Migration {
         version: 9,
         name: "0009_corrections",
-        sql: include_str!("../migrations/library/0009_corrections.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0009_corrections.sql"),
     },
     Migration {
         version: 10,
         name: "0010_actor_attribution",
-        sql: include_str!("../migrations/library/0010_actor_attribution.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0010_actor_attribution.sql"),
     },
     Migration {
         version: 11,
         name: "0011_external_players",
-        sql: include_str!("../migrations/library/0011_external_players.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0011_external_players.sql"),
     },
     Migration {
         version: 12,
         name: "0012_portable_sync",
-        sql: include_str!("../migrations/library/0012_portable_sync.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0012_portable_sync.sql"),
     },
     Migration {
         version: 13,
         name: "0013_mtp_zune_sync",
-        sql: include_str!("../migrations/library/0013_mtp_zune_sync.sql"),
+        sql: include_str!("../../ritornel-engine/migrations/library/0013_mtp_zune_sync.sql"),
     },
 ];
 
 /// What a run did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Migrated {
+pub struct Migrated {
     /// How many migrations this run applied. 0 when the database was up to
     /// date.
-    pub(crate) applied: usize,
+    pub applied: usize,
     /// The schema version the database is at now.
-    pub(crate) version: i64,
+    pub version: i64,
+}
+
+sql_row! {
+    struct ForeignKeyViolationRow {
+        table: String,
+        _rowid: Option<i64>,
+        _parent: String,
+        _fkid: i64,
+    }
+}
+
+sql_row! {
+    struct MigrationRecordRow {
+        version: i64,
+        checksum: Vec<u8>,
+    }
 }
 
 fn pending_slice<'a>(
@@ -184,16 +201,13 @@ fn pending_slice<'a>(
 }
 
 /// Accepts an empty ledger or a prefix of the shipped migrations with matching checksums.
-pub(crate) fn check_compatible(
-    connection: &Connection,
-    migrations: &[Migration],
-) -> Result<(), Error> {
+pub fn check_compatible(connection: &Connection, migrations: &[Migration]) -> Result<(), Error> {
     pending_slice(connection, migrations).map(|_| ())
 }
 
 /// Checks that an existing database is already at the newest of `migrations`
 /// without applying any migrations or writing to the database.
-pub(crate) fn verify(connection: &Connection, migrations: &[Migration]) -> Result<Migrated, Error> {
+pub fn verify(connection: &Connection, migrations: &[Migration]) -> Result<Migrated, Error> {
     let (known, recorded_count, remaining) = pending_slice(connection, migrations)?;
     if recorded_count == 0 {
         return Err(Error::Invalid("this database has not been initialized yet"));
@@ -217,7 +231,7 @@ pub(crate) fn verify(connection: &Connection, migrations: &[Migration]) -> Resul
 /// migration with the checksum it had when it was applied. Each migration
 /// then runs in a transaction of its own with its ledger row, so a failure
 /// leaves the database at the migration before it.
-pub(crate) fn run(
+pub fn run(
     connection: &mut Connection,
     migrations: &[Migration],
     clock: &dyn Clock,
@@ -239,7 +253,7 @@ pub(crate) fn run(
             Ok(ctx
                 .get::<Option<String>>(0)?
                 .as_deref()
-                .map(crate::list::fold::fold))
+                .map(ritornel_domain::normalize::fold))
         },
     )?;
 
@@ -248,7 +262,7 @@ pub(crate) fn run(
     // keys off for the migration, which only works outside a transaction,
     // and checks them before the commit, so a migration can never leave a
     // dangling reference behind. They are on again whatever happens.
-    let enforced: bool = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    let enforced: bool = connection.query_row("PRAGMA foreign_keys", [], sql_row::scalar)?;
     connection.pragma_update(None, "foreign_keys", false)?;
     let applied = apply(connection, shipped, clock);
     connection.pragma_update(None, "foreign_keys", enforced)?;
@@ -276,15 +290,20 @@ fn apply<'a>(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         transaction.execute_batch(migration.sql).map_err(failed)?;
-        let dangling: Option<String> = transaction
-            .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
+        let dangling = transaction
+            .query_row(
+                "PRAGMA foreign_key_check",
+                [],
+                ForeignKeyViolationRow::decode,
+            )
             .optional()
             .map_err(failed)?;
-        if let Some(table) = dangling {
+        if let Some(violation) = dangling {
             return Err(failed(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
                 Some(format!(
-                    "the migration leaves a dangling reference in {table}"
+                    "the migration leaves a dangling reference in {}",
+                    violation.table
                 )),
             )));
         }
@@ -309,27 +328,29 @@ fn apply<'a>(
 /// The ledger, oldest first: each applied migration's number and checksum.
 /// An empty database has none. A database with tables and no ledger is not
 /// ours.
-pub(crate) fn recorded(connection: &Connection) -> Result<Vec<(i64, Vec<u8>)>, Error> {
+pub fn recorded(connection: &Connection) -> Result<Vec<(i64, Vec<u8>)>, Error> {
     let ledger: Option<String> = connection
         .query_row(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migration'",
             [],
-            |row| row.get(0),
+            sql_row::scalar,
         )
         .optional()?;
     if ledger.is_none() {
         let objects: i64 =
-            connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+            connection.query_row("SELECT count(*) FROM sqlite_schema", [], sql_row::scalar)?;
         return if objects == 0 {
             Ok(Vec::new())
         } else {
             Err(Error::ForeignDatabase)
         };
     }
-    let mut statement =
-        connection.prepare("SELECT version, checksum FROM schema_migration ORDER BY version")?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows =
+        MigrationRecordRow::query_all(connection, "FROM schema_migration ORDER BY version", [])?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.version, row.checksum))
+        .collect())
 }
 
 #[cfg(test)]
@@ -358,21 +379,41 @@ mod tests {
               INSERT INTO no_such_table VALUES (1);",
     };
 
+    sql_row! {
+        struct LedgerRow {
+            version: i64,
+            name: String,
+            applied_at_ms: i64,
+        }
+    }
+
+    sql_row! {
+        struct SchemaRow {
+            name: String,
+            sql: Option<String>,
+        }
+    }
+
+    sql_row! {
+        struct ActorRow {
+            actor_kind: String,
+            actor_session_pid: [u8; 16],
+        }
+    }
+
     fn ledger(connection: &Connection) -> Vec<(i64, String, i64)> {
-        connection
-            .prepare("SELECT version, name, applied_at_ms FROM schema_migration ORDER BY version")
+        LedgerRow::query_all(connection, "FROM schema_migration ORDER BY version", [])
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+            .into_iter()
+            .map(|r| (r.version, r.name, r.applied_at_ms))
+            .collect()
     }
 
     fn tables(connection: &Connection) -> Vec<String> {
         connection
             .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
             .unwrap()
-            .query_map([], |row| row.get(0))
+            .query_map([], sql_row::scalar)
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -401,7 +442,7 @@ mod tests {
             .query_row(
                 "SELECT checksum FROM schema_migration WHERE version = 2",
                 [],
-                |row| row.get(0),
+                sql_row::scalar,
             )
             .unwrap();
         assert_eq!(checksum, Sha256::digest(SECOND.sql.as_bytes()).to_vec());
@@ -548,36 +589,6 @@ mod tests {
         assert_eq!(tables(&connection), ["fixture_album", "schema_migration"]);
     }
 
-    /// The steps of the plan SQLite makes for `sql`.
-    fn plan(connection: &Connection, sql: &str) -> Vec<String> {
-        connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap()
-            .query_map([1], |row| row.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn a_files_claims_and_an_accounts_loves_are_found_without_reading_every_row() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        run(&mut connection, LIBRARY, &FixedClock::at(0)).unwrap();
-        // A rescan clears each changed file's claims before it writes them
-        // again, and an import of loves reads the newest of each.
-        for sql in [
-            "DELETE FROM metadata_claim WHERE source_item_id = ?1",
-            "DELETE FROM identifier_claim WHERE source_item_id = ?1",
-            crate::import_store::LOVED_NOW,
-        ] {
-            let plan = plan(&connection, sql);
-            assert!(
-                plan.iter().all(|step| !step.starts_with("SCAN")),
-                "{sql}: {plan:?}"
-            );
-        }
-    }
-
     #[test]
     fn the_shipped_migrations_are_numbered_from_1_and_named_by_number() {
         for database in [SERVER, LIBRARY] {
@@ -614,7 +625,7 @@ mod tests {
                 .query_row(
                     &format!("SELECT count(DISTINCT actor_kind) FROM {table}"),
                     [],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .unwrap();
             assert!(kinds >= 2, "{table} has rows of several kinds");
@@ -630,7 +641,7 @@ mod tests {
                 let columns: Vec<String> = connection
                     .prepare("SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?1)")
                     .unwrap()
-                    .query_map([&table], |row| row.get(0))
+                    .query_map([&table], sql_row::scalar)
                     .unwrap()
                     .collect::<Result<_, _>>()
                     .unwrap();
@@ -640,7 +651,7 @@ mod tests {
                         columns.join(", ")
                     ))
                     .unwrap()
-                    .query_map([], |row| row.get(0))
+                    .query_map([], sql_row::scalar)
                     .unwrap()
                     .collect::<Result<_, _>>()
                     .unwrap();
@@ -651,13 +662,11 @@ mod tests {
 
     /// Every table, index, trigger and view, by its name, with its SQL.
     fn schema(connection: &Connection) -> std::collections::BTreeMap<String, Option<String>> {
-        connection
-            .prepare("SELECT name, sql FROM sqlite_schema")
+        SchemaRow::query_all(connection, "FROM sqlite_schema", [])
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect()
     }
 
     #[test]
@@ -706,17 +715,19 @@ mod tests {
         assert_eq!(squeeze(schema(&connection)), squeeze(expected));
 
         let sound: String = connection
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .query_row("PRAGMA integrity_check", [], sql_row::scalar)
             .unwrap();
         assert_eq!(sound, "ok");
         let dangling: i64 = connection
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                sql_row::scalar,
+            )
             .unwrap();
         assert_eq!(dangling, 0);
         let enforced: bool = connection
-            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .query_row("PRAGMA foreign_keys", [], sql_row::scalar)
             .unwrap();
         assert!(enforced);
     }
@@ -777,17 +788,16 @@ mod tests {
                 let said = transaction.execute(&said(table, kind), []);
                 assert_eq!(said.is_ok(), taken, "{table} of {kind}: {said:?}");
                 if taken {
-                    let kept: (String, [u8; 16]) = transaction
-                        .query_row(
-                            &format!(
-                                "SELECT actor_kind, actor_session_pid FROM {table}
-                                 ORDER BY id DESC LIMIT 1"
-                            ),
-                            [],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .unwrap();
-                    assert_eq!(kept, (kind.to_owned(), [0x7c; 16]));
+                    let kept = ActorRow::query_one(
+                        &transaction,
+                        &format!("FROM {table} ORDER BY id DESC LIMIT 1"),
+                        [],
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        (kept.actor_kind, kept.actor_session_pid),
+                        (kind.to_owned(), [0x7c; 16])
+                    );
                 }
             }
         }

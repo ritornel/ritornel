@@ -1,5 +1,5 @@
-# Fails if a dependency points the wrong way: contract <- domain <- audio <- engine <-
-# server, and contract <- client <- each client program. See "Workspace and
+# Fails if a dependency points the wrong way: contract <- domain <- {audio, store} <-
+# engine <- server, and contract <- client <- each client program. See "Workspace and
 # tooling" in docs/internals/server.md.
 #
 # A rule covers what a package is built with: its normal dependencies, direct
@@ -61,14 +61,17 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
     forbid(package, *(member for member in members if member != package and member not in allowed), direct=direct)
 
 
-# Clients do not link the engine, audio reader, or SQLite.
-forbid("ritornelctl", "ritornel-engine", "ritornel-audio", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "ritornel-audio", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
+# Clients do not link the engine, storage layer, audio reader, or SQLite.
+forbid("ritornelctl", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-client", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite")
+forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
+# Store is pure SQLite over domain and contract: no async runtime, audio, or network stack.
 only("ritornel-audio", "ritornel-domain", direct=True)
 forbid("ritornel-audio", "rusqlite", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows")
+only("ritornel-store", "ritornel-domain", "ritornel-contract")
+forbid("ritornel-store", "tokio", "ritornel-audio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-build")
 only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")

@@ -5,6 +5,7 @@ members = [
     "crates/ritornel-build",
     "crates/ritornel-contract",
     "crates/ritornel-domain",
+    "crates/ritornel-store",
     "crates/ritornel-engine",
     "crates/ritornel-client",
     "crates/ritornel-source",
@@ -28,9 +29,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Dependencies point one way: contract <- domain <- audio <- engine <- server, and
-# contract <- client <- each client program. A plugin stands beside them:
-# source <- engine, and source <- each plugin <- server, and no plugin
+# Dependencies point one way: contract <- domain <- {audio, store} <- engine <-
+# server, and contract <- client <- each client program. A plugin stands beside
+# them: source <- engine, and source <- each plugin <- server, and no plugin
 # depends on the engine. A device family stands the same way on device. `scripts/check-deps.py` enforces it. See "Workspace and tooling" in docs/internals/server.md.
 [workspace.dependencies]
 # Scheme 1 hashes the packets and codec headers delivered by these demuxers.
@@ -40,6 +41,7 @@ ritornel-audio = { path = "crates/ritornel-audio" }
 ritornel-build = { path = "crates/ritornel-build" }
 ritornel-contract = { path = "crates/ritornel-contract" }
 ritornel-domain = { path = "crates/ritornel-domain" }
+ritornel-store = { path = "crates/ritornel-store" }
 ritornel-engine = { path = "crates/ritornel-engine" }
 ritornel-client = { path = "crates/ritornel-client" }
 ritornel-source = { path = "crates/ritornel-source" }

@@ -1,10 +1,10 @@
-//! The engine's one error type.
+//! The store and engine error type.
 
 use std::fmt;
 
 use crate::Id;
 
-/// Why the engine refused or failed.
+/// Why the store or engine refused or failed.
 ///
 /// `Display` is one line that is safe to print and to log: it never carries
 /// a key or a token.
@@ -56,6 +56,9 @@ pub enum Error {
     CheckpointBusy,
     /// The writer thread has stopped, so nothing more can be written.
     WriterStopped,
+    /// A write job panicked; any active transaction was rolled back and the
+    /// writer continues serving subsequent jobs.
+    WriterPanicked,
     /// The writer thread could not be started.
     WriterSpawn(std::io::Error),
     /// The operating system gave no random bytes.
@@ -211,6 +214,7 @@ impl fmt::Display for Error {
                 f.write_str("the write-ahead log could not be truncated: a reader was still open")
             }
             Self::WriterStopped => f.write_str("the database writer has stopped"),
+            Self::WriterPanicked => f.write_str("a database write failed unexpectedly"),
             Self::WriterSpawn(error) => write!(f, "cannot start the database writer: {error}"),
             Self::Entropy(error) => write!(f, "no random numbers from the system: {error}"),
             Self::NoLibrary => f.write_str("there is no library here"),
