@@ -89,22 +89,6 @@ impl Thumbs {
         self.pictures.drain().map(|(_, image)| image).collect()
     }
 
-    /// Those that are no longer drawn, once there are too many.
-    fn prune(&mut self) -> Vec<Arc<RenderImage>> {
-        if self.pictures.len() <= MOST {
-            return Vec::new();
-        }
-        let gone: Vec<Id> = self
-            .pictures
-            .keys()
-            .copied()
-            .filter(|art| !self.drawn.contains(art))
-            .collect();
-        gone.iter()
-            .filter_map(|art| self.pictures.remove(art))
-            .collect()
-    }
-
     /// The covers of the frame just drawn that are yet to be read.
     fn wanted(&mut self) -> Vec<Id> {
         let now = Instant::now();
@@ -146,7 +130,12 @@ impl DevicesPage {
                         Ok(Ok((image, _, _))) => {
                             thumbs.retries.read(art);
                             let old = thumbs.pictures.insert(art, Arc::new(image));
-                            for image in old.into_iter().chain(thumbs.prune()) {
+                            let evicted = crate::covers::prune_unprotected(
+                                &mut thumbs.pictures,
+                                &thumbs.drawn,
+                                MOST,
+                            );
+                            for image in old.into_iter().chain(evicted) {
                                 crate::covers::drop_unshared(image, None, cx);
                             }
                             cx.notify();

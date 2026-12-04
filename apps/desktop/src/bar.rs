@@ -349,7 +349,7 @@ impl Render for PlayerBar {
             None => current.and_then(|state| {
                 let problem = state.output.problem.as_ref()?;
                 let clock = Clock {
-                    now: now_ms(),
+                    now: crate::away::now_ms(),
                     zone: jiff::tz::TimeZone::system(),
                     style: self.style,
                 };
@@ -973,13 +973,6 @@ fn trouble_lines(((wrong, then), status): ((String, String), Status)) -> [gpui::
             .text_color(theme::faint())
             .child(then),
     ]
-}
-
-/// Now, in Unix milliseconds.
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
 }
 
 /// How long a notice takes to come up, in seconds, and how far it comes, in

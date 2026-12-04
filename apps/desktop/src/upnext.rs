@@ -270,7 +270,7 @@ impl UpNextCard {
     /// Drops cached covers that are no longer in `current_arts` once the cache
     /// grows past `MAX_PICTURES`, returning the evicted images for atlas cleanup.
     fn prune_pictures(&mut self) -> Vec<Arc<RenderImage>> {
-        prune_unused(&mut self.pictures, &self.current_arts)
+        crate::covers::prune_unprotected(&mut self.pictures, &self.current_arts, MAX_PICTURES)
     }
 
     /// Takes what the player last read of Up next: entries that came in a
@@ -1164,28 +1164,6 @@ fn outside(shadow: BoxShadow, radius: f32) -> impl IntoElement {
     .size_full()
 }
 
-/// Prunes cached covers not in `keep` once `pictures` grows past `MAX_PICTURES`.
-fn prune_unused(
-    pictures: &mut HashMap<Id, Arc<RenderImage>>,
-    keep: &HashSet<Id>,
-) -> Vec<Arc<RenderImage>> {
-    if pictures.len() <= MAX_PICTURES {
-        return Vec::new();
-    }
-    let drop_ids: Vec<Id> = pictures
-        .keys()
-        .copied()
-        .filter(|id| !keep.contains(id))
-        .collect();
-    let mut evicted = Vec::with_capacity(drop_ids.len());
-    for id in drop_ids {
-        if let Some(image) = pictures.remove(&id) {
-            evicted.push(image);
-        }
-    }
-    evicted
-}
-
 /// Inserts a fetched cover if `art` is still in `keep`, otherwise returns it
 /// immediately for atlas cleanup so a late completion never repopulates a
 /// pruned queue entry.
@@ -1202,7 +1180,11 @@ fn take_picture(
     if let Some(old) = pictures.insert(art, image) {
         dropped.push(old);
     }
-    dropped.extend(prune_unused(pictures, keep));
+    dropped.extend(crate::covers::prune_unprotected(
+        pictures,
+        keep,
+        MAX_PICTURES,
+    ));
     dropped
 }
 
@@ -1265,7 +1247,7 @@ mod tests {
             pictures.insert(id, make());
         }
         let keep = HashSet::from([kept]);
-        let evicted = prune_unused(&mut pictures, &keep);
+        let evicted = crate::covers::prune_unprotected(&mut pictures, &keep, MAX_PICTURES);
         assert_eq!(evicted.len(), MAX_PICTURES + 9);
         assert_eq!(pictures.len(), 1);
         assert!(pictures.contains_key(&kept));

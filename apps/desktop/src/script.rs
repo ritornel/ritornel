@@ -55,9 +55,12 @@
 )]
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AsyncApp, TouchPhase, px, size};
+use ritornel_contract::methods::{ListClose, ListOpen};
+use ritornel_contract::{ListKind, ListOpenParams, Query, Row, ViewParams, Window};
 
 use crate::shell::Shell;
 
@@ -275,136 +278,8 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         });
                     });
                 }
-                "artist" => {
-                    let wanted = rest.trim().to_owned();
-                    let net = window
-                        .update(cx, |root, _, cx| {
-                            root.downcast::<Shell>()
-                                .ok()
-                                .and_then(|shell| shell.read(cx).net(cx))
-                        })
-                        .ok()
-                        .flatten();
-                    let Some(net) = net else { continue };
-                    let client = std::sync::Arc::clone(&net.client);
-                    let text = wanted.clone();
-                    let found = net
-                        .rt()
-                        .spawn(async move {
-                            let opened = client
-                                .call::<ritornel_contract::methods::ListOpen>(
-                                    &ritornel_contract::ListOpenParams {
-                                        kind: ritornel_contract::ListKind::Artists,
-                                        query: ritornel_contract::Query {
-                                            text: Some(text.clone()),
-                                            ..ritornel_contract::Query::default()
-                                        },
-                                        window: Some(ritornel_contract::Window {
-                                            offset: 0,
-                                            limit: 50,
-                                        }),
-                                        replaces: None,
-                                    },
-                                )
-                                .await
-                                .ok()?;
-                            let _ = client
-                                .call::<ritornel_contract::methods::ListClose>(
-                                    &ritornel_contract::ViewParams {
-                                        view: opened.view.clone(),
-                                    },
-                                )
-                                .await;
-                            opened.rows.into_iter().find_map(|row| match row {
-                                ritornel_contract::Row::Artist(artist)
-                                    if artist.name.as_deref() == Some(text.as_str()) =>
-                                {
-                                    Some(artist.artist_id)
-                                }
-                                _ => None,
-                            })
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(id) = found {
-                        let _ = window.update(cx, |root, window, cx| {
-                            if let Ok(shell) = root.downcast::<Shell>() {
-                                shell.update(cx, |shell, cx| {
-                                    shell.open_artist(id, wanted.clone().into(), window, cx);
-                                });
-                            }
-                        });
-                    } else {
-                        eprintln!("artist: no artist named {wanted}");
-                    }
-                }
-                "goto" => {
-                    let wanted = rest.trim().to_owned();
-                    let net = window
-                        .update(cx, |root, _, cx| {
-                            root.downcast::<Shell>()
-                                .ok()
-                                .and_then(|shell| shell.read(cx).net(cx))
-                        })
-                        .ok()
-                        .flatten();
-                    let Some(net) = net else { continue };
-                    let client = std::sync::Arc::clone(&net.client);
-                    let text = wanted.clone();
-                    let found = net
-                        .rt()
-                        .spawn(async move {
-                            let opened = client
-                                .call::<ritornel_contract::methods::ListOpen>(
-                                    &ritornel_contract::ListOpenParams {
-                                        kind: ritornel_contract::ListKind::Albums,
-                                        query: ritornel_contract::Query {
-                                            text: Some(text.clone()),
-                                            ..ritornel_contract::Query::default()
-                                        },
-                                        window: Some(ritornel_contract::Window {
-                                            offset: 0,
-                                            limit: 50,
-                                        }),
-                                        replaces: None,
-                                    },
-                                )
-                                .await
-                                .ok()?;
-                            let _ = client
-                                .call::<ritornel_contract::methods::ListClose>(
-                                    &ritornel_contract::ViewParams {
-                                        view: opened.view.clone(),
-                                    },
-                                )
-                                .await;
-                            opened.rows.into_iter().find_map(|row| match row {
-                                ritornel_contract::Row::Album(tile)
-                                    if tile.title.as_deref() == Some(text.as_str()) =>
-                                {
-                                    Some(tile)
-                                }
-                                _ => None,
-                            })
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(tile) = found {
-                        let _ = window.update(cx, |root, window, cx| {
-                            if let Ok(shell) = root.downcast::<Shell>() {
-                                shell.update(cx, |shell, cx| {
-                                    let row =
-                                        std::sync::Arc::new(crate::wall::TileRow::of_album(tile));
-                                    shell.open_album(row, None, None, window, cx);
-                                });
-                            }
-                        });
-                    } else {
-                        eprintln!("goto: no record titled {wanted}");
-                    }
-                }
+                "artist" => open_named(window, cx, Target::Artist, rest).await,
+                "goto" => open_named(window, cx, Target::Album, rest).await,
                 "record" => {
                     // A click on the nth record of the page open.
                     let n: usize = rest.trim().parse().unwrap_or(0);
@@ -665,6 +540,89 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
             }
         }
     })
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Artist,
+    Album,
+}
+
+/// Looks up an artist or album by exact name via a temporary 50-row server
+/// list view (closing the view even on a miss) and opens its page in `window`,
+/// or logs a miss to stderr. Does nothing when no server session is attached.
+async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, rest: &str) {
+    let wanted = rest.trim();
+    let net = window
+        .update(cx, |root, _, cx| {
+            root.downcast::<Shell>()
+                .ok()
+                .and_then(|shell| shell.read(cx).net(cx))
+        })
+        .ok()
+        .flatten();
+    let Some(net) = net else { return };
+    let client = Arc::clone(&net.client);
+    let text = wanted.to_owned();
+    let kind = match target {
+        Target::Artist => ListKind::Artists,
+        Target::Album => ListKind::Albums,
+    };
+    let found = net
+        .rt()
+        .spawn(async move {
+            let opened = client
+                .call::<ListOpen>(&ListOpenParams {
+                    kind,
+                    query: Query {
+                        text: Some(text.clone()),
+                        ..Query::default()
+                    },
+                    window: Some(Window {
+                        offset: 0,
+                        limit: 50,
+                    }),
+                    replaces: None,
+                })
+                .await
+                .ok()?;
+            let _ = client
+                .call::<ListClose>(&ViewParams {
+                    view: opened.view.clone(),
+                })
+                .await;
+            opened.rows.into_iter().find(|row| match (target, row) {
+                (Target::Artist, Row::Artist(artist)) => {
+                    artist.name.as_deref() == Some(text.as_str())
+                }
+                (Target::Album, Row::Album(tile)) => tile.title.as_deref() == Some(text.as_str()),
+                _ => false,
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+    if let Some(row) = found {
+        let _ = window.update(cx, |root, window, cx| {
+            if let Ok(shell) = root.downcast::<Shell>() {
+                shell.update(cx, |shell, cx| match row {
+                    Row::Artist(artist) => {
+                        shell.open_artist(artist.artist_id, wanted.to_owned().into(), window, cx);
+                    }
+                    Row::Album(tile) => {
+                        let row = Arc::new(crate::wall::TileRow::of_album(tile));
+                        shell.open_album(row, None, None, window, cx);
+                    }
+                    _ => {}
+                });
+            }
+        });
+    } else {
+        match target {
+            Target::Artist => eprintln!("artist: no artist named {wanted}"),
+            Target::Album => eprintln!("goto: no record titled {wanted}"),
+        }
+    }
 }
 
 /// A step of the Settings window's.
