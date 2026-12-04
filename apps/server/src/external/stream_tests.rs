@@ -124,6 +124,25 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
             .unwrap()
             .is_empty()
     );
+    let head_part = request(&http, Method::HEAD, audio.clone(), Some("bytes=2-5")).await;
+    assert_eq!(head_part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(head_part.headers()["content-range"], "bytes 2-5/10");
+    assert_eq!(head_part.headers()["content-length"], "4");
+    assert!(
+        to_bytes(Body::new(head_part.into_body()), 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let head_unsat = request(&http, Method::HEAD, audio.clone(), Some("bytes=999-")).await;
+    assert_eq!(head_unsat.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(head_unsat.headers()["content-range"], "bytes */10");
+    assert!(
+        to_bytes(Body::new(head_unsat.into_body()), 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         request(&http, Method::GET, audio.clone(), Some("bytes=999-"))
             .await
@@ -191,7 +210,6 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
 #[tokio::test]
 async fn only_successful_renderer_track_gets_carry_the_write_exemption() {
     use axum::{
-        Extension,
         extract::{Path, State},
         http::HeaderMap,
     };
@@ -225,7 +243,7 @@ async fn only_successful_renderer_track_gets_carry_the_write_exemption() {
         }
         let response = listener::stream_file(
             State(core.clone()),
-            Extension(peer),
+            listener::Transport::new(peer, false),
             Path((token.into(), name.into())),
             method,
             headers,
@@ -250,10 +268,7 @@ async fn only_successful_renderer_track_gets_carry_the_write_exemption() {
 
 #[tokio::test]
 async fn revocation_and_shutdown_cut_off_an_open_response_between_chunks() {
-    use axum::{
-        Extension,
-        extract::{Path, State},
-    };
+    use axum::extract::{Path, State};
     use futures_util::StreamExt;
     let (core, scratch) = core();
     let core = Arc::new(core);
@@ -277,7 +292,7 @@ async fn revocation_and_shutdown_cut_off_an_open_response_between_chunks() {
         let get = || {
             listener::stream_file(
                 State(core.clone()),
-                Extension(peer),
+                listener::Transport::new(peer, false),
                 Path((token.into(), "track.flac".into())),
                 Method::GET,
                 Default::default(),

@@ -400,8 +400,9 @@ impl Server {
         }
         if listen.is_private() {
             warn!(
-                "listening on the private network: satellites reach this server over TLS, and \
-                 any other client over plain HTTP, which anyone on the same network can read"
+                "listening on the private network: credentials require loopback or TLS; plain \
+                 HTTP off loopback serves only the public descriptor, session-scoped cover media \
+                 tokens, and renderer streams"
             );
         }
         // Before any job is claimed: a run of a device that an earlier run of

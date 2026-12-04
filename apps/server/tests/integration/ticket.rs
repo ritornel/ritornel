@@ -755,3 +755,114 @@ async fn neither_a_ticket_nor_the_credential_is_in_anything_the_server_writes() 
     })
     .await;
 }
+
+mod tls_listener {
+    use super::*;
+    use ritornel_client::contract::hex;
+
+    async fn tls_http(
+        endpoint: SocketAddr,
+        key: [u8; 32],
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Answered {
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if method == "POST" {
+            request.push_str("Content-Length: 0\r\n");
+        }
+        request.push_str("\r\n");
+
+        let mut stream = ritornel_server::test_support::dial_hub(endpoint, key)
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8(answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap();
+        Answered {
+            status: status.parse().unwrap(),
+            headers: lines.map(str::to_ascii_lowercase).collect(),
+            body: body.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_owner_credentials() {
+        bounded(async {
+            let running = start().await;
+            let endpoint = running.endpoint();
+            let key: [u8; 32] = hex::decode_array(&running.server.public_key()).unwrap();
+            let auth = format!("Bearer {}", running.token());
+
+            let get_desc = tls_http(endpoint, key, "GET", route::DESCRIPTOR, &[]).await;
+            let head_desc = tls_http(endpoint, key, "HEAD", route::DESCRIPTOR, &[]).await;
+            assert_eq!((get_desc.status, head_desc.status), (200, 200));
+            assert!(head_desc.body.is_empty());
+            assert!(
+                head_desc
+                    .headers
+                    .contains(&format!("content-length: {}", get_desc.body.len()))
+            );
+
+            let head_health = tls_http(
+                endpoint,
+                key,
+                "HEAD",
+                route::HEALTH,
+                &[("Authorization", &auth)],
+            )
+            .await;
+            assert_eq!(head_health.status, 200);
+            assert!(head_health.body.is_empty());
+
+            let ticket_resp = tls_http(
+                endpoint,
+                key,
+                "POST",
+                route::TICKET,
+                &[("Authorization", &auth)],
+            )
+            .await;
+            assert_eq!(ticket_resp.status, 200);
+            let issued: SocketTicket = serde_json::from_str(&ticket_resp.body).unwrap();
+
+            let stream = ritornel_server::test_support::dial_hub(endpoint, key)
+                .await
+                .unwrap();
+            let request = format!(
+                "ws://{endpoint}{}?{TICKET_PARAM}={}",
+                route::WS,
+                issued.ticket.expose()
+            )
+            .into_client_request()
+            .unwrap();
+            let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+                .await
+                .unwrap();
+            let hello_req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server.hello",
+                "params": hello(),
+            });
+            socket
+                .send(Message::Text(hello_req.to_string().into()))
+                .await
+                .unwrap();
+            let Message::Text(reply) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected hello reply");
+            };
+            let frame: Value = serde_json::from_str(reply.as_str()).unwrap();
+            assert_eq!(frame["result"]["tokenRole"], "owner");
+        })
+        .await;
+    }
+}

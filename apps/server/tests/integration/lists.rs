@@ -725,10 +725,16 @@ struct Answer {
     body: Vec<u8>,
 }
 
-/// Sends one GET with these headers and reads the whole answer.
-async fn get(endpoint: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answer {
+/// Sends one HTTP request with these headers and reads the whole answer.
+async fn request(
+    endpoint: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Answer {
     let mut stream = TcpStream::connect(endpoint).await.unwrap();
-    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -747,6 +753,11 @@ async fn get(endpoint: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answ
         head,
         body: answer[split + 4..].to_vec(),
     }
+}
+
+/// Sends one GET with these headers and reads the whole answer.
+async fn get(endpoint: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answer {
+    request(endpoint, "GET", path, headers).await
 }
 
 /// The art IDs of the first album tiles that have one.
@@ -811,7 +822,8 @@ async fn a_cover_is_served_at_a_size_with_immutable_headers_and_kept_for_next_ti
                 "{path}"
             );
         }
-        // The credential in a header reads covers too.
+        // The credential in a header reads covers too, and HEAD matches GET
+        // headers with an empty body for both media tokens and bearer auth.
         let bearer = format!("Bearer {}", running.token());
         let by_header = get(
             running.endpoint(),
@@ -820,6 +832,27 @@ async fn a_cover_is_served_at_a_size_with_immutable_headers_and_kept_for_next_ti
         )
         .await;
         assert_eq!(by_header.status, 200);
+        for (path, headers) in [
+            (art(first, 128, Some(&token)), vec![]),
+            (
+                art(first, 128, None),
+                vec![("Authorization", bearer.as_str())],
+            ),
+        ] {
+            let head_answer = request(running.endpoint(), "HEAD", &path, &headers).await;
+            assert_eq!(head_answer.status, 200, "{path}");
+            assert!(head_answer.body.is_empty(), "{path}");
+            let lower = head_answer.head.to_lowercase();
+            assert!(lower.contains("content-type: image/jpeg"), "{lower}");
+            assert!(
+                lower.contains("cache-control: private, max-age=31536000, immutable"),
+                "{lower}"
+            );
+            assert!(
+                lower.contains(&format!("content-length: {}", by_header.body.len())),
+                "{lower}"
+            );
+        }
     })
     .await;
 }
