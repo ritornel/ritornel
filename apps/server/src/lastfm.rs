@@ -231,6 +231,13 @@ impl Lastfm {
         self.playing.clear_all();
     }
 
+    /// Clears any in-memory refused session key after a new sign-in or
+    /// sign-out commits under the session turn.
+    #[cfg(feature = "lastfm")]
+    pub(crate) fn clear_refused(&self) {
+        self.state.clear_refused();
+    }
+
     /// For tests: answers to a batch that could not be recorded.
     #[cfg(all(test, feature = "lastfm"))]
     pub(crate) async fn leave_unsettled(&self, settled: Vec<(i64, ritornel_engine::Settled)>) {
@@ -550,12 +557,40 @@ mod enabled {
         /// because Last.fm said the daily limit was reached, refused a
         /// request, or left a batch unanswered.
         paused: std::sync::Mutex<std::collections::HashMap<Id, tokio::time::Instant>>,
+        /// Session key that Last.fm refused when persisting `sign_in_again`
+        /// failed: kept suppressed and retried until recorded or replaced.
+        refused: std::sync::Mutex<Option<SessionKey>>,
         /// What became of the last batch sent, when it could not be recorded:
         /// recorded before anything more is sent.
         pub(super) unsettled: tokio::sync::Mutex<Vec<(i64, Settled)>>,
     }
 
     impl ScrobbleState {
+        fn note_refused(&self, key: SessionKey) {
+            *lock(&self.refused) = Some(key);
+        }
+
+        pub(super) fn clear_refused(&self) {
+            *lock(&self.refused) = None;
+        }
+
+        fn clear_refused_if(&self, key: &SessionKey) {
+            let mut refused = lock(&self.refused);
+            if refused.as_ref().is_some_and(|k| k.expose() == key.expose()) {
+                *refused = None;
+            }
+        }
+
+        fn pending_refused(&self) -> Option<SessionKey> {
+            lock(&self.refused).clone()
+        }
+
+        fn is_refused(&self, key: &str) -> bool {
+            lock(&self.refused)
+                .as_ref()
+                .is_some_and(|refused| refused.expose() == key)
+        }
+
         fn is_paused(&self, account: Id) -> bool {
             let now = tokio::time::Instant::now();
             let mut paused = lock(&self.paused);
@@ -606,8 +641,9 @@ mod enabled {
         /// could not be written.
         fn settle(&self, settled: Vec<(i64, Settled)>) -> impl Future<Output = bool> + Send;
 
-        /// Records that Last.fm refused `key`.
-        fn refuse_session(&self, key: &SessionKey) -> impl Future<Output = ()> + Send;
+        /// Records that Last.fm refused `key`. Returns `false` if the refusal
+        /// could not be persisted.
+        fn refuse_session(&self, key: &SessionKey) -> impl Future<Output = bool> + Send;
 
         /// Resolves the canonical appearance ID and track names for Now Playing.
         fn playing(&self, appearance: Id) -> impl Future<Output = Option<(Id, Playing)>> + Send;
@@ -656,8 +692,9 @@ mod enabled {
             let core = Arc::clone(&self.0);
             match tokio::task::spawn_blocking(move || work(&core)).await {
                 Ok(value) => Some(value),
-                // Fail safe for outbound sends: returning `None` prevents
-                // taking plays and keeps any unsettled answers for retry.
+                // Fail safe for outbound sends: returning `None` never sends
+                // what it could not confirm taking, and keeps any unsettled
+                // answers for retry.
                 Err(error) if error.is_panic() => {
                     error!(%error, "a Last.fm store task panicked");
                     None
@@ -742,17 +779,21 @@ mod enabled {
             }
         }
 
-        async fn refuse_session(&self, key: &SessionKey) {
+        async fn refuse_session(&self, key: &SessionKey) -> bool {
             let key = key.clone();
-            let _ = self
-                .blocking(move |core| {
-                    if let Some(Err(error)) = core
-                        .with_stores(|s| s.server().refuse_service_session(SERVICE, key.expose()))
-                    {
+            self.blocking(move |core| {
+                match core.with_stores(|s| s.server().refuse_service_session(SERVICE, key.expose()))
+                {
+                    Some(Ok(())) => true,
+                    Some(Err(error)) => {
                         error!(%error, "a refused session could not be recorded");
+                        false
                     }
-                })
-                .await;
+                    None => false,
+                }
+            })
+            .await
+            .unwrap_or(false)
         }
 
         async fn playing(&self, appearance: Id) -> Option<(Id, Playing)> {
@@ -787,6 +828,27 @@ mod enabled {
         }
     }
 
+    enum ShowOutcome {
+        Shown,
+        Refused,
+        Failed(String),
+    }
+
+    async fn flush_refused(state: &ScrobbleState, store: &impl ScrobbleStore) {
+        let Some(key) = state.pending_refused() else {
+            return;
+        };
+        if store.refuse_session(&key).await {
+            state.clear_refused_if(&key);
+        }
+    }
+
+    async fn refuse_key(state: &ScrobbleState, store: &impl ScrobbleStore, key: SessionKey) {
+        if !store.refuse_session(&key).await {
+            state.note_refused(key);
+        }
+    }
+
     /// Sends each settled start in arrival order. Returns the time until the
     /// next start settles, or until a busy account can be checked again.
     pub(crate) async fn show_settled(
@@ -803,33 +865,51 @@ mod enabled {
                 Taken::Show(began) => began,
             };
             // A real change clears the old starts. A replay may leave them pending.
-            let Some(_turn) = lastfm.state.turn.batch().await else {
+            let Some(turn) = lastfm.state.turn.batch().await else {
                 return Some(SETTLE);
             };
             let outgoing = match client {
-                Some(client) => playing_for(store, &began)
+                Some(client) => playing_for(&lastfm.state, store, &began)
                     .await
                     .map(|(appearance, session, playing)| (appearance, client, session, playing)),
                 None => None,
             };
             let canonical = outgoing.as_ref().map(|(id, ..)| *id);
-            if lastfm.playing.finish(&began, canonical)
+            let outcome = if lastfm.playing.finish(&began, canonical)
                 && !stop.load(Ordering::SeqCst)
                 && now().saturating_duration_since(began.at) <= STALE
                 && let Some((_, client, session, playing)) = outgoing
             {
-                show(store, client, &session, &playing).await;
+                Some(show(&lastfm.state, store, client, &session, &playing).await)
+            } else {
+                None
+            };
+            drop(turn);
+            match outcome {
+                Some(ShowOutcome::Shown) => debug!("Last.fm is told what is playing"),
+                Some(ShowOutcome::Refused) => {
+                    warn!("Last.fm refused the session: nothing is scrobbled until a new sign-in");
+                }
+                Some(ShowOutcome::Failed(detail)) => {
+                    debug!(error = %detail, "Last.fm could not be told what is playing");
+                }
+                None => {}
             }
         }
         None
     }
 
     async fn playing_for(
+        state: &ScrobbleState,
         store: &impl ScrobbleStore,
         began: &Began,
     ) -> Option<(Id, ServiceSession, Playing)> {
+        flush_refused(state, store).await;
         let session = store.session().await?;
-        if session.scrobble_from_ms.is_none() || session.sign_in_again {
+        if session.scrobble_from_ms.is_none()
+            || session.sign_in_again
+            || state.is_refused(session.key.expose())
+        {
             return None;
         }
         if store.held_for_import(session.account).await {
@@ -841,21 +921,20 @@ mod enabled {
     }
 
     async fn show(
+        state: &ScrobbleState,
         store: &impl ScrobbleStore,
         client: &impl ScrobbleClient,
         session: &ServiceSession,
         playing: &Playing,
-    ) {
+    ) -> ShowOutcome {
         let key = SessionKey::new(session.key.expose());
         match client.now_playing(&key, playing).await {
-            Ok(()) => debug!("Last.fm is told what is playing"),
+            Ok(()) => ShowOutcome::Shown,
             Err(NotShown::SignInAgain(_)) => {
-                warn!("Last.fm refused the session: nothing is scrobbled until a new sign-in");
-                store.refuse_session(&key).await;
+                refuse_key(state, store, key).await;
+                ShowOutcome::Refused
             }
-            Err(NotShown::Failed(detail)) => {
-                debug!(error = %detail, "Last.fm could not be told what is playing");
-            }
+            Err(NotShown::Failed(detail)) => ShowOutcome::Failed(detail),
         }
     }
 
@@ -970,7 +1049,7 @@ mod enabled {
                     account
                 }
             };
-            let _change = self.hold().await;
+            let change = self.hold().await;
             // Re-validate under the session turn so an in-flight HTTP reply
             // cannot undo a sign-out or overwrite a newer sign-in that
             // committed while this call waited.
@@ -984,12 +1063,14 @@ mod enabled {
             let name = account.name.clone();
             keep(account).await?;
             self.forget_now_playing();
+            self.clear_refused();
             {
                 let mut map = lock(&self.sign_ins);
                 map.insert(id, SignInSlot::Done(name.clone()));
                 map.retain(|_, slot| matches!(slot, SignInSlot::Done(_)));
             }
-            drop(_change);
+            drop(change);
+            drop(state);
             info!(account = %name, "signed in to Last.fm");
             Ok(Some(name))
         }
@@ -1467,16 +1548,21 @@ mod enabled {
         // What was sent is recorded first, whatever has become of the
         // session since: signed out, refused or with scrobbling off, the
         // answers it had are still the plays' own.
-        if !record_unsettled(&lastfm.state.unsettled, store).await {
+        let Some(recovered) = record_unsettled(&lastfm.state.unsettled, store).await else {
             return;
-        }
+        };
+        log_settled_earlier(recovered);
+        flush_refused(&lastfm.state, store).await;
         let Ok(client) = lastfm.client() else {
             return;
         };
         let Some(session) = store.session().await else {
             return;
         };
-        let Some(from) = session.scrobble_from_ms.filter(|_| !session.sign_in_again) else {
+        let Some(from) = session
+            .scrobble_from_ms
+            .filter(|_| !session.sign_in_again && !lastfm.state.is_refused(session.key.expose()))
+        else {
             return;
         };
         if !store.plan_deliveries(session.account, from).await {
@@ -1498,76 +1584,86 @@ mod enabled {
         .await;
     }
 
+    fn log_settled_earlier(settled: usize) {
+        if settled > 0 {
+            info!(
+                settled,
+                "what became of scrobbles sent earlier is recorded now"
+            );
+        }
+    }
+
     /// Records the answers to a batch that could not be recorded when they
-    /// came. Returns whether nothing is left to record.
+    /// came. Returns `Some(count)` once nothing is left to record, or `None`
+    /// if persisting them failed.
     async fn record_unsettled(
         unsettled: &tokio::sync::Mutex<Vec<(i64, Settled)>>,
         store: &impl ScrobbleStore,
-    ) -> bool {
+    ) -> Option<usize> {
         let mut unsettled = unsettled.lock().await;
         if unsettled.is_empty() {
-            return true;
+            return Some(0);
         }
         if !store.settle(unsettled.clone()).await {
-            return false;
+            return None;
         }
-        info!(
-            settled = unsettled.len(),
-            "what became of scrobbles sent earlier is recorded now"
-        );
+        let count = unsettled.len();
         unsettled.clear();
-        true
+        Some(count)
     }
 
-    /// Sends what is due, a batch at a time, until nothing is due. Before
-    /// each batch the session is read again: signed out, scrobbling turned
-    /// off, the session refused or the server stopping, nothing more is
-    /// sent, and a new sign-in's key is the one used. The session cannot
-    /// change from that read until the batch is recorded, and a change
-    /// waiting ends the sending: whoever made it wakes the scrobbler.
-    pub(crate) async fn send_due(
+    enum BatchStep {
+        Idle {
+            recovered: usize,
+        },
+        Sent {
+            recovered: usize,
+            warning: Option<&'static str>,
+            sent: Option<(usize, usize)>,
+            stop: bool,
+        },
+    }
+
+    async fn send_one_batch(
         state: &ScrobbleState,
         store: &impl ScrobbleStore,
         client: &impl ScrobbleClient,
-        mut stopping: impl FnMut() -> bool,
-    ) {
-        loop {
-            if stopping() {
-                return;
-            }
-            let Some(_turn) = state.turn.batch().await else {
-                return;
-            };
-            if !record_unsettled(&state.unsettled, store).await {
-                return;
-            }
-            let Some(session) = store.session().await else {
-                return;
-            };
-            let Some(from) = session.scrobble_from_ms.filter(|_| !session.sign_in_again) else {
-                return;
-            };
-            // This account met its daily limit, was refused or went
-            // unanswered: nothing goes until the wait is over, and then the
-            // plays held back go first, being the oldest due. Another account
-            // signed in since is not held back.
-            if state.is_paused(session.account) || store.held_for_import(session.account).await {
-                return;
-            }
-            let key = SessionKey::new(session.key.expose());
-            let due = match store
-                .take_due(session.account, from, ritornel_lastfm::MAX_BATCH)
-                .await
-            {
-                Some(due) if !due.is_empty() => due,
-                _ => return,
-            };
-            let plays: Vec<ToScrobble> = due.iter().map(to_send).collect();
-            let now = store.now_ms();
-            let (settled, stop): (Vec<(i64, Settled)>, bool) = match client
-                .scrobble(&key, &plays)
-                .await
-            {
+    ) -> BatchStep {
+        let Some(_turn) = state.turn.batch().await else {
+            return BatchStep::Idle { recovered: 0 };
+        };
+        let Some(recovered) = record_unsettled(&state.unsettled, store).await else {
+            return BatchStep::Idle { recovered: 0 };
+        };
+        flush_refused(state, store).await;
+        let Some(session) = store.session().await else {
+            return BatchStep::Idle { recovered };
+        };
+        let Some(from) = session
+            .scrobble_from_ms
+            .filter(|_| !session.sign_in_again && !state.is_refused(session.key.expose()))
+        else {
+            return BatchStep::Idle { recovered };
+        };
+        // This account met its daily limit, was refused or went
+        // unanswered: nothing goes until the wait is over, and then the
+        // plays held back go first, being the oldest due. Another account
+        // signed in since is not held back.
+        if state.is_paused(session.account) || store.held_for_import(session.account).await {
+            return BatchStep::Idle { recovered };
+        }
+        let key = SessionKey::new(session.key.expose());
+        let due = match store
+            .take_due(session.account, from, ritornel_lastfm::MAX_BATCH)
+            .await
+        {
+            Some(due) if !due.is_empty() => due,
+            _ => return BatchStep::Idle { recovered },
+        };
+        let plays: Vec<ToScrobble> = due.iter().map(to_send).collect();
+        let now = store.now_ms();
+        let (settled, warning, stop): (Vec<(i64, Settled)>, Option<&'static str>, bool) =
+            match client.scrobble(&key, &plays).await {
                 Ok(outcomes) => {
                     // A play over the daily limit is no answer about it: it
                     // is sent again later, and nothing more is sent now.
@@ -1600,69 +1696,129 @@ mod enabled {
                             )
                         })
                         .collect();
-                    if limited {
-                        warn!("Last.fm's daily limit is reached: nothing is scrobbled for an hour");
+                    let warning = limited.then(|| {
                         state.pause(session.account, DAILY_LIMIT_WAIT);
-                    }
-                    (settled, limited)
+                        "Last.fm's daily limit is reached: nothing is scrobbled for an hour"
+                    });
+                    (settled, warning, limited)
                 }
                 Err(unsent) => {
-                    let outcome = match unsent {
-                        Unsent::Later(detail) => Settled::Later {
-                            detail,
-                            at_ms: now + RETRY_MS,
-                        },
-                        Unsent::SignInAgain(detail) => {
-                            warn!(
-                                "Last.fm refused the session: nothing is scrobbled until a \
-                                     new sign-in"
-                            );
-                            store.refuse_session(&key).await;
+                    let (outcome, warning) = match unsent {
+                        Unsent::Later(detail) => (
                             Settled::Later {
                                 detail,
                                 at_ms: now + RETRY_MS,
-                            }
+                            },
+                            None,
+                        ),
+                        Unsent::SignInAgain(detail) => {
+                            refuse_key(state, store, key).await;
+                            (
+                                Settled::Later {
+                                    detail,
+                                    at_ms: now + RETRY_MS,
+                                },
+                                Some(
+                                    "Last.fm refused the session: nothing is scrobbled until a \
+                                     new sign-in",
+                                ),
+                            )
                         }
                         // Last.fm refuses the request itself: every batch
                         // would be, so nothing more goes for a while.
                         Unsent::Refused(detail) => {
-                            warn!("Last.fm refused the request: nothing is scrobbled for a while");
                             state.pause(session.account, REFUSED_WAIT);
-                            Settled::Refused(detail)
+                            (
+                                Settled::Refused(detail),
+                                Some(
+                                    "Last.fm refused the request: nothing is scrobbled for a while",
+                                ),
+                            )
                         }
                         // No answer: these may have arrived, and wait for
                         // an import to say. The rest wait, so that an
                         // outage does not use up every play waiting.
                         Unsent::Unknown(detail) => {
-                            warn!(
-                                "Last.fm did not answer a batch of scrobbles: nothing more is \
-                                     scrobbled for a while"
-                            );
                             state.pause(session.account, UNANSWERED_WAIT);
-                            Settled::Unknown(detail)
+                            (
+                                Settled::Unknown(detail),
+                                Some(
+                                    "Last.fm did not answer a batch of scrobbles: nothing more is \
+                                     scrobbled for a while",
+                                ),
+                            )
                         }
                     };
                     (
                         due.iter()
                             .map(|due| (due.delivery, outcome.clone()))
                             .collect(),
+                        warning,
                         true,
                     )
                 }
             };
-            let accepted = settled
-                .iter()
-                .filter(|(_, s)| matches!(s, Settled::Accepted { .. }))
-                .count();
-            // Kept to record again, rather than left `sending` until the
-            // server starts again.
-            if !store.settle(settled.clone()).await {
-                *state.unsettled.lock().await = settled;
+        let accepted = settled
+            .iter()
+            .filter(|(_, s)| matches!(s, Settled::Accepted { .. }))
+            .count();
+        // Kept to record again, rather than left `sending` until the
+        // server starts again.
+        if !store.settle(settled.clone()).await {
+            *state.unsettled.lock().await = settled;
+            return BatchStep::Sent {
+                recovered,
+                warning,
+                sent: None,
+                stop: true,
+            };
+        }
+        BatchStep::Sent {
+            recovered,
+            warning,
+            sent: Some((plays.len(), accepted)),
+            stop,
+        }
+    }
+
+    /// Sends what is due, a batch at a time, until nothing is due. Before
+    /// each batch the session is read again: signed out, scrobbling turned
+    /// off, the session refused or the server stopping, nothing more is
+    /// sent, and a new sign-in's key is the one used. The session cannot
+    /// change from that read until the batch is recorded, and a change
+    /// waiting ends the sending: whoever made it wakes the scrobbler.
+    pub(crate) async fn send_due(
+        state: &ScrobbleState,
+        store: &impl ScrobbleStore,
+        client: &impl ScrobbleClient,
+        mut stopping: impl FnMut() -> bool,
+    ) {
+        loop {
+            if stopping() {
                 return;
             }
-            info!(sent = plays.len(), accepted, "plays scrobbled to Last.fm");
-            if stop {
-                return;
+            match send_one_batch(state, store, client).await {
+                BatchStep::Idle { recovered } => {
+                    log_settled_earlier(recovered);
+                    return;
+                }
+                BatchStep::Sent {
+                    recovered,
+                    warning,
+                    sent,
+                    stop,
+                } => {
+                    log_settled_earlier(recovered);
+                    if let Some(message) = warning {
+                        warn!("{message}");
+                    }
+                    if let Some((sent, accepted)) = sent {
+                        info!(sent, accepted, "plays scrobbled to Last.fm");
+                    }
+                    if stop {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -2011,7 +2167,10 @@ mod enabled {
             taken: AtomicI64,
             fail_settle: AtomicBool,
             settled_batches: Mutex<Vec<Vec<(i64, Settled)>>>,
+            fail_refuse: AtomicBool,
+            refuse_attempts: AtomicUsize,
             refused: Mutex<Vec<String>>,
+            playing_track: Mutex<Option<(Id, Playing)>>,
             now: i64,
         }
 
@@ -2031,7 +2190,10 @@ mod enabled {
                     taken: AtomicI64::new(0),
                     fail_settle: AtomicBool::new(false),
                     settled_batches: Mutex::default(),
+                    fail_refuse: AtomicBool::new(false),
+                    refuse_attempts: AtomicUsize::new(0),
                     refused: Mutex::default(),
+                    playing_track: Mutex::default(),
                     now: 1_000,
                 }
             }
@@ -2053,7 +2215,17 @@ mod enabled {
         impl ScrobbleStore for FakeStore {
             async fn session(&self) -> Option<ServiceSession> {
                 let read = self.reads.fetch_add(1, Ordering::SeqCst);
-                (self.sessions)(read)
+                let mut current = (self.sessions)(read)?;
+                if self
+                    .refused
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == current.key.expose())
+                {
+                    current.sign_in_again = true;
+                }
+                Some(current)
             }
 
             async fn held_for_import(&self, account: Id) -> bool {
@@ -2077,12 +2249,17 @@ mod enabled {
                 true
             }
 
-            async fn refuse_session(&self, key: &SessionKey) {
+            async fn refuse_session(&self, key: &SessionKey) -> bool {
+                self.refuse_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.fail_refuse.load(Ordering::SeqCst) {
+                    return false;
+                }
                 self.refused.lock().unwrap().push(key.expose().to_owned());
+                true
             }
 
             async fn playing(&self, _: Id) -> Option<(Id, Playing)> {
-                None
+                self.playing_track.lock().unwrap().clone()
             }
 
             fn now_ms(&self) -> i64 {
@@ -2096,6 +2273,8 @@ mod enabled {
         struct FakeClient {
             sent_keys: Mutex<Vec<String>>,
             respond: Respond,
+            now_playing_calls: AtomicUsize,
+            fail_now_playing: AtomicBool,
         }
 
         impl FakeClient {
@@ -2108,6 +2287,8 @@ mod enabled {
                 Self {
                     sent_keys: Mutex::default(),
                     respond: Box::new(respond),
+                    now_playing_calls: AtomicUsize::new(0),
+                    fail_now_playing: AtomicBool::new(false),
                 }
             }
 
@@ -2139,6 +2320,10 @@ mod enabled {
             }
 
             async fn now_playing(&self, _: &SessionKey, _: &Playing) -> Result<(), NotShown> {
+                self.now_playing_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_now_playing.load(Ordering::SeqCst) {
+                    return Err(NotShown::SignInAgain("invalid session key".to_owned()));
+                }
                 Ok(())
             }
         }
@@ -2475,6 +2660,71 @@ mod enabled {
             tokio::time::advance(DAILY_LIMIT_WAIT - UNANSWERED_WAIT).await;
             send_due(&state, &store_a, &accept, || accept.sent_count() >= 1).await;
             assert_eq!(accept.sent_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn refused_session_key_stays_suppressed_until_refusal_is_recorded() {
+            let scratch = crate::testing::Scratch::new();
+            let lastfm = Lastfm::new(Default::default(), scratch.path());
+            let store = FakeStore::new(session("KEY_A", true));
+            store.fail_refuse.store(true, Ordering::SeqCst);
+            let appearance = Id::from_bytes([0x41; 16]);
+            *store.playing_track.lock().unwrap() = Some((
+                appearance,
+                Playing {
+                    artist: "Invented Artist".to_owned(),
+                    title: "Now Playing".to_owned(),
+                    album: None,
+                    album_artist: None,
+                    track_number: None,
+                    duration_ms: None,
+                },
+            ));
+
+            let client = FakeClient::accept_all();
+            client.fail_now_playing.store(true, Ordering::SeqCst);
+
+            let player = Id::from_bytes([0x42; 16]);
+            let now = Instant::now();
+            let stop = AtomicBool::new(false);
+            lastfm.playing.put(Began {
+                player,
+                appearance,
+                duration_ms: 180_000,
+                at: now - SETTLE,
+            });
+            super::show_settled(&lastfm, &store, Some(&client), || now, &stop).await;
+            assert_eq!(client.now_playing_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.refuse_attempts.load(Ordering::SeqCst), 1);
+            assert!(store.refused.lock().unwrap().is_empty());
+            assert!(lastfm.state.is_refused("KEY_A"));
+
+            // With the refusal write still failing, scrobbling retries the write
+            // and never takes or sends a batch using the rejected key.
+            send_due(&lastfm.state, &store, &client, || false).await;
+            assert_eq!(client.sent_count(), 0);
+            assert_eq!(store.taken.load(Ordering::SeqCst), 0);
+            assert_eq!(store.refuse_attempts.load(Ordering::SeqCst), 2);
+
+            // A follow-up Now Playing start is suppressed too.
+            lastfm.playing.put(Began {
+                player,
+                appearance,
+                duration_ms: 180_000,
+                at: now - SETTLE,
+            });
+            super::show_settled(&lastfm, &store, Some(&client), || now, &stop).await;
+            assert_eq!(client.now_playing_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.refuse_attempts.load(Ordering::SeqCst), 3);
+
+            // Once the store recovers, `flush_refused` persists `sign_in_again`
+            // before `session()` is read, clears the in-memory suppression, and
+            // still sends zero batches.
+            store.fail_refuse.store(false, Ordering::SeqCst);
+            send_due(&lastfm.state, &store, &client, || false).await;
+            assert_eq!(store.refused.lock().unwrap().as_slice(), ["KEY_A"]);
+            assert!(!lastfm.state.is_refused("KEY_A"));
+            assert_eq!(client.sent_count(), 0);
         }
     }
 }

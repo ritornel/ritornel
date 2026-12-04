@@ -552,6 +552,7 @@ mod enabled {
             {
                 lastfm.forget_now_playing();
                 lastfm.clear_pending_sign_ins();
+                lastfm.clear_refused();
             }
             drop(change);
             Ok(SignedOut {

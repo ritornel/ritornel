@@ -25,7 +25,7 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::dispatch::Core;
 
@@ -1006,6 +1006,9 @@ pub(crate) struct Watcher {
     task: Option<JoinHandle<()>>,
 }
 
+const WATCHER_PANIC_STATUS: &str =
+    "the folder watcher stopped unexpectedly; restart the server to watch again";
+
 impl Watcher {
     /// Starts the watcher task on the current Tokio runtime, on a run that
     /// watches.
@@ -1033,8 +1036,12 @@ impl Watcher {
         if let Some(task) = self.task.take()
             && let Err(error) = task.await
             && error.is_panic()
+            && self
+                .core
+                .watching()
+                .is_none_or(|watching| watching.shown().0.as_deref() != Some(WATCHER_PANIC_STATUS))
         {
-            warn!(%error, "the folder watcher task panicked");
+            error!(%error, "the folder watcher task panicked");
         }
     }
 
@@ -1266,12 +1273,9 @@ async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::
             Err(error) => {
                 if error.is_panic() {
                     if let Some(watching) = core.watching() {
-                        watching.show(
-                            Some("the folder watcher stopped unexpectedly".to_owned()),
-                            Vec::new(),
-                        );
+                        watching.show(Some(WATCHER_PANIC_STATUS.to_owned()), Vec::new());
                     }
-                    warn!(%error, "the folder watcher pass panicked");
+                    error!(%error, "the folder watcher pass panicked");
                 }
                 if let Some(active) = active_import {
                     let _ = active.handle.await;
