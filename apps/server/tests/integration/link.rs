@@ -54,13 +54,9 @@ impl Scratch {
 }
 
 async fn start(scratch: &Scratch, name: &str) -> Server {
-    start_on(scratch, name, Listen::on_port(0)).await
-}
-
-async fn start_on(scratch: &Scratch, name: &str, listen: Listen) -> Server {
     Server::start(
         HeldDir::take(scratch.data_dir(name)).unwrap(),
-        listen,
+        Listen::on_port(0),
         Arc::new(SystemClock),
         Arc::new(OsEntropy),
     )
@@ -1791,7 +1787,7 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
         assert_eq!(waiting(&scratch), 1);
 
         // The hub comes back where it was, and takes the listen once.
-        let _hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        let _hub = restart_hub(&scratch, port).await;
         delivered(&scratch).await;
         assert_eq!(at_hub(&scratch, desk.server_id()).len(), 1);
     })
@@ -2236,7 +2232,7 @@ async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
                 break;
             }
         }
-        let _hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        let _hub = restart_hub(&scratch, port).await;
         loop {
             if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
                 && desk_client
@@ -2264,8 +2260,8 @@ struct Relay {
     /// What, once the hub has sent it and it has been passed on, holds back
     /// what follows on every connection.
     holds_after: Arc<std::sync::Mutex<Option<&'static [u8]>>>,
-    /// Everything the hub has sent through it, on every connection.
-    heard: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Everything the hub has sent through it, a connection each.
+    heard: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     /// Everything the satellite has sent through it, a connection each.
     asked: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     /// Whether the ranges the satellite asks for are kept from the hub, which
@@ -2326,6 +2322,11 @@ impl Relay {
                         asked.push(Vec::new());
                         asked.len() - 1
                     };
+                    let heard_connection = {
+                        let mut heard = hearing.lock().unwrap();
+                        heard.push(Vec::new());
+                        heard.len() - 1
+                    };
                     tokio::spawn(async move {
                         let mut chunk = vec![0; 16 * 1024];
                         while let Ok(read @ 1..) = from_satellite.read(&mut chunk).await {
@@ -2352,7 +2353,7 @@ impl Relay {
                             // long as the test says.
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        hearing.lock().unwrap().extend_from_slice(&chunk[..read]);
+                        hearing.lock().unwrap()[heard_connection].extend_from_slice(&chunk[..read]);
                         {
                             let mut after = holding_after.lock().unwrap();
                             if after.is_some_and(|after| {
@@ -2395,14 +2396,25 @@ impl Relay {
             .collect()
     }
 
+    /// How many times `needle` has appeared in bytes from the hub, counted
+    /// per connection so concurrent connections do not split a match.
+    fn heard_count(&self, needle: &[u8]) -> usize {
+        assert!(!needle.is_empty());
+        let heard = self.heard.lock().unwrap();
+        heard
+            .iter()
+            .map(|bytes| {
+                bytes
+                    .windows(needle.len())
+                    .filter(|seen| *seen == needle)
+                    .count()
+            })
+            .sum()
+    }
+
     /// How many of the hub's library events have come through it.
     fn library_events(&self) -> usize {
-        let heard = self.heard.lock().unwrap();
-        let topic = br#""topic":"library""#;
-        heard
-            .windows(topic.len())
-            .filter(|seen| seen == topic)
-            .count()
+        self.heard_count(br#""topic":"library""#)
     }
 
     fn hold(&self, holding: bool) {
@@ -2580,7 +2592,7 @@ async fn a_satellites_client_hears_the_hubs_events_again_after_the_hub_restarts(
         drop(hub_client);
         hub.stop().await.unwrap();
         hub_answers(&mut desk_client, false).await;
-        let hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        let hub = restart_hub(&scratch, port).await;
         let hub_client = client(&scratch, "hub", &hub).await;
         hub_answers(&mut desk_client, true).await;
 
@@ -2608,7 +2620,7 @@ async fn a_satellites_client_that_subscribes_while_the_hub_is_away_hears_it_when
         hub_answers(&mut desk_client, false).await;
 
         desk_client.subscribe(&[Topic::Library]).await.unwrap();
-        let hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        let hub = restart_hub(&scratch, port).await;
         let hub_client = client(&scratch, "hub", &hub).await;
         hub_answers(&mut desk_client, true).await;
 
@@ -3580,11 +3592,7 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
         // Count only summaries of a song other than the current entry, so a
         // background read of the current song cannot affect the measurement.
         let reply = format!(r#""appearanceId":"{probe}""#);
-        let count = || {
-            let heard = relay.heard.lock().unwrap();
-
-            heard.windows(reply.len()).filter(|w| *w == reply.as_bytes()).count()
-        };
+        let count = || relay.heard_count(reply.as_bytes());
         let before = count();
         let ids = vec![probe; 1001];
         let mut routed = request(ids.clone());
@@ -3712,7 +3720,7 @@ async fn player_subscriptions_follow_their_target_through_the_hub_and_a_restart(
         let port = hub.endpoint().port();
         hub.stop().await.unwrap();
         hub_answers(&mut o, false).await;
-        let restarted = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        let restarted = restart_hub(&scratch, port).await;
         hub_answers(&mut o, true).await;
         let mut observer = client(&scratch, "hub", &restarted).await;
         wait_for_player(&mut observer, id).await;
@@ -5854,7 +5862,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
 
         // Restart the hub on the same port: the open client refreshes its
         // cached descriptor via `servers` without another `server.hello`.
-        let hub = start_on(&scratch, "hub", Listen::on_port(port)).await;
+        let hub = restart_hub(&scratch, port).await;
         hub_answers(&mut desk_client, true).await;
         let back = desk_client.descriptor().unwrap();
         assert_eq!(back.hub_contract_version, Some(CONTRACT_VERSION));
