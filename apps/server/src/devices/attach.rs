@@ -423,11 +423,16 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                     .is_some_and(|there| there.same_attachment(&here))
             };
             if arriving {
-                let _ = core.writing_both(|server, library| {
-                    if let Err(failed) = server.clear_eject_on_attach(library, target.id) {
+                match core.writing_both(|server, library| {
+                    server.clear_eject_on_attach(library, target.id)
+                }) {
+                    Some(Ok(())) => {}
+                    Some(Err(failed)) => {
                         log_failed(target.id, "could not clear eject state on attach", &failed);
+                        return;
                     }
-                });
+                    None => return,
+                }
             }
             let (came, unread) = {
                 let ejecting = super::lock(&devices.ejecting);

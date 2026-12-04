@@ -445,44 +445,46 @@ impl TranscodeCache {
         let mut unavailable = 0;
         let mut failure = None;
         let mut evicted = false;
-        let outcome = loop {
-            let (needed, victims) = store.read(|db| victims(db, pins, budget, unavailable))?;
-            if needed == 0 {
-                break Ok(());
-            }
-            if victims.is_empty() {
-                break failure.map_or(Ok(()), Err);
-            }
-            for row in victims {
-                match fs::remove_file(row.path(&self.root)?) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                        failure.get_or_insert(Error::Io(e));
-                        unavailable += 1;
-                        continue;
-                    }
-                    _ => {}
+        let outcome: Result<(), Error> = (|| {
+            loop {
+                let (needed, victims) = store.read(|db| victims(db, pins, budget, unavailable))?;
+                if needed == 0 {
+                    return Ok(());
                 }
-                store.transact(move |tx, now, _| {
-                    // Retain the evicted entry's size hint in place; excess
-                    // hints beyond 65,536 are trimmed once after the loop.
-                    tx.execute(
-                        "UPDATE transcode_entry
-                         SET present = 0, codec = NULL, file_hash = NULL,
-                             sampled_hash = NULL, created_at_ms = NULL,
-                             last_used_at_ms = ?2
-                         WHERE id = ?1",
-                        params![row.id, now],
-                    )?;
-                    Ok(())
-                })?;
-                evicted = true;
+                if victims.is_empty() {
+                    return failure.map_or(Ok(()), Err);
+                }
+                for row in victims {
+                    match fs::remove_file(row.path(&self.root)?) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            failure.get_or_insert(Error::Io(e));
+                            unavailable += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    store.transact(move |tx, now, _| {
+                        // Retain the evicted entry's size hint in place; excess
+                        // hints beyond 65,536 are trimmed once after the loop.
+                        tx.execute(
+                            "UPDATE transcode_entry
+                             SET present = 0, codec = NULL, file_hash = NULL,
+                                 sampled_hash = NULL, created_at_ms = NULL,
+                                 last_used_at_ms = ?2
+                             WHERE id = ?1",
+                            params![row.id, now],
+                        )?;
+                        Ok(())
+                    })?;
+                    evicted = true;
+                }
+                if failure.is_none() {
+                    return Ok(());
+                }
             }
-            if failure.is_none() {
-                break Ok(());
-            }
-        };
+        })();
         if evicted {
-            trim_size_hints(store)?;
+            let _ = trim_size_hints(store);
         }
         outcome
     }
@@ -735,25 +737,36 @@ impl TranscodeCache {
 const MAX_SIZE_HINTS: i64 = 65_536;
 
 fn trim_size_hints(store: &ServerStore) -> Result<(), Error> {
-    store.transact(|tx, _, _| {
+    let count: i64 = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT count(*) FROM transcode_entry WHERE present = 0",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    if count <= MAX_SIZE_HINTS {
+        return Ok(());
+    }
+    store.transact(move |tx, _, _| {
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM transcode_entry WHERE present = 0",
             [],
             |r| r.get(0),
         )?;
         let excess = count - MAX_SIZE_HINTS;
-        if excess > 0 {
-            tx.execute(
-                "DELETE FROM transcode_entry
-                 WHERE id IN (
-                     SELECT id FROM transcode_entry
-                     WHERE present = 0
-                     ORDER BY last_used_at_ms ASC, id ASC
-                     LIMIT ?1
-                 )",
-                [excess],
-            )?;
+        if excess <= 0 {
+            return Ok(());
         }
+        tx.execute(
+            "DELETE FROM transcode_entry
+             WHERE id IN (
+                 SELECT id FROM transcode_entry
+                 WHERE present = 0
+                 ORDER BY last_used_at_ms ASC, id ASC
+                 LIMIT ?1
+             )",
+            [excess],
+        )?;
         Ok(())
     })
 }

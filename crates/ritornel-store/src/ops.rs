@@ -16,7 +16,8 @@ use std::collections::HashMap;
 
 use ritornel_contract::{
     ColumnSchema, DbSummary, Id, IndexSchema, InspectDb, InspectOrder, InspectTableParams,
-    MAX_INSPECT_ROWS, MigrationSummary, TableLayer, TableObjectKind, TablePage, TableSchema, hex,
+    InspectedOutboxItem, MAX_INSPECT_ROWS, MigrationSummary, TableLayer, TableObjectKind,
+    TablePage, TableSchema, hex,
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::types::Value as SqlValue;
@@ -125,8 +126,9 @@ fn server_ops_authorizer(ctx: AuthContext<'_>) -> Authorization {
 
 /// Dedicated read-only `server.db` connection guarded by the `SQLITE_DENY`
 /// public-column allowlist authorizer. Kept private to this module so callers
-/// can only run the fixed-template `ORDER BY rowid` queries in
-/// [`ServerStore::ops_table`] and can never supply arbitrary SQL.
+/// can only run the fixed-template queries in [`ServerStore::ops_table`],
+/// [`ServerStore::queue_depths`], and [`ServerStore::inspect_outbox`], and can
+/// never supply arbitrary SQL.
 #[derive(Debug)]
 struct OpsConnection {
     connection: Connection,
@@ -457,7 +459,114 @@ fn db_header(connection: &Connection) -> Result<(u64, u64, u64, Vec<MigrationSum
     ))
 }
 
+/// Queue counts from `server.db`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerQueueDepths {
+    /// Closed listens queued for delivery in `observation_outbox`.
+    pub outbox: u64,
+    /// Open listens currently staged in `observation_outbox`.
+    pub listen_staging_open: u64,
+    /// Closed listens currently staged in `observation_outbox`.
+    pub listen_staging_closed: u64,
+}
+
+/// Paged outbox items from `server.db`.
+#[derive(Debug, Clone)]
+pub struct ServerOutboxPage {
+    /// Total queued rows in `observation_outbox`.
+    pub total: u64,
+    /// Paged queued rows from `observation_outbox`.
+    pub items: Vec<InspectedOutboxItem>,
+}
+
+sql_row! {
+    struct OutboxInspectRow {
+        id: i64,
+        listen_uuid: Vec<u8>,
+        attempts: i64,
+        next_attempt_at_ms: i64,
+        last_error: Option<String>,
+        queued_at_ms: i64,
+    }
+}
+
+fn format_listen_key(bytes: &[u8]) -> String {
+    id_from_blob(bytes).map_or_else(|| hex::encode(bytes), |id| id.to_string())
+}
+
 impl ServerStore {
+    /// Reads queue depths for `observation_outbox` over a `SQLITE_DENY` ops
+    /// connection.
+    pub fn queue_depths(&self) -> Result<ServerQueueDepths, Error> {
+        let ops = OpsConnection::open(self.location())?;
+        sqlite::snapshot(&ops.connection, |connection| {
+            let outbox: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
+                [],
+                scalar,
+            )?;
+            let listen_staging_open: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM observation_outbox WHERE ended_at_ms IS NULL",
+                [],
+                scalar,
+            )?;
+            let listen_staging_closed: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM observation_outbox WHERE ended_at_ms IS NOT NULL",
+                [],
+                scalar,
+            )?;
+            Ok(ServerQueueDepths {
+                outbox: unsigned(outbox),
+                listen_staging_open: unsigned(listen_staging_open),
+                listen_staging_closed: unsigned(listen_staging_closed),
+            })
+        })
+    }
+
+    /// Reads paged queued listens from `observation_outbox`, oldest due first,
+    /// over a `SQLITE_DENY` ops connection.
+    pub fn inspect_outbox(
+        &self,
+        offset: u64,
+        limit: Option<u32>,
+        show_paths: bool,
+    ) -> Result<ServerOutboxPage, OpsTableError> {
+        let limit = clamp_limit(limit)?;
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let limit_i64 = i64::from(limit);
+        let ops = OpsConnection::open(self.location())?;
+        run_ops_snapshot(&ops.connection, |connection| {
+            let total: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
+                [],
+                scalar,
+            )?;
+            let items = OutboxInspectRow::query_all(
+                connection,
+                "FROM observation_outbox
+                 WHERE next_attempt_at_ms IS NOT NULL
+                 ORDER BY next_attempt_at_ms ASC, id ASC
+                 LIMIT ?1 OFFSET ?2",
+                [limit_i64, offset_i64],
+            )?
+            .into_iter()
+            .map(|row| InspectedOutboxItem {
+                id: row.id,
+                kind: "history.ingest".to_owned(),
+                dedupe_key: format_listen_key(&row.listen_uuid),
+                attempts: unsigned_u32(row.attempts),
+                next_attempt_at_ms: row.next_attempt_at_ms,
+                last_error: show_paths.then_some(row.last_error).flatten(),
+                created_at_ms: row.queued_at_ms,
+            })
+            .collect();
+            Ok(ServerOutboxPage {
+                total: unsigned(total),
+                items,
+            })
+        })
+    }
+
     /// Introspects `server.db` for `ops.db` / `inspect.db`: sizes, migrations,
     /// tables, public columns (omitting all five `secret_*` columns), public
     /// indexes, triggers, and row counts.

@@ -301,9 +301,10 @@ pub enum Eject {
 
 impl ServerStore {
     /// Lazily advances `sync.plan_epoch` in `server_setting` so every boot
-    /// receives a strictly disjoint, strictly higher `planRevision` block.
+    /// (including after restoring an older `server.db` backup at a later wall
+    /// time) receives a strictly disjoint, strictly higher `planRevision` block.
     fn claim_plan_epoch(&self) -> Result<(u64, u64), Error> {
-        let epoch = self.transact(|tx, _, _| {
+        let epoch = self.transact(|tx, now_ms, _| {
             use rusqlite::OptionalExtension;
             let raw: Option<String> = tx
                 .query_row(
@@ -317,7 +318,9 @@ impl ServerStore {
                     .map_err(|_| Error::Corrupt("sync.plan_epoch is not an unsigned integer"))?,
                 None => 0,
             };
-            let next = current
+            let wall_floor = u64::try_from(now_ms / 1_000).unwrap_or(0);
+            let claimed = current.max(wall_floor);
+            let next = claimed
                 .checked_add(1)
                 .ok_or(Error::Corrupt("sync.plan_epoch overflowed"))?;
             tx.execute(
@@ -325,7 +328,7 @@ impl ServerStore {
                  ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
                 (PLAN_EPOCH_KEY, next.to_string()),
             )?;
-            Ok(current)
+            Ok(claimed)
         })?;
         let base = epoch
             .checked_mul(PLAN_EPOCH_STRIDE)
@@ -544,13 +547,17 @@ impl ServerStore {
     }
 
     /// Carries out the command that makes choices on a target's conflicts,
-    /// once, atomically validating that `plan_revision` is still the current
-    /// unspent preview, verifying conflict action IDs and signatures, recording
-    /// durable `skip` choices (and their `library_command` receipt) atomically
-    /// in `library.db` or recording a server-local receipt when only ephemeral
-    /// choices change, superseding that preview so competing resolves cannot
-    /// overwrite them, and updating RAM choices without holding `sync_state`
-    /// across database writes.
+    /// once, atomically validating and consuming `plan_revision` under the
+    /// RAM lock so no concurrent run can consume the same preview, verifying
+    /// conflict action IDs and signatures, recording durable `skip` choices
+    /// (and their `library_command` receipt) atomically in `library.db` or
+    /// recording a server-local receipt when only ephemeral choices change,
+    /// invalidating any preview saved during the write, and updating RAM
+    /// choices without holding `sync_state` across database writes.
+    ///
+    /// Returns `Ok(Some(rev))` when `library.db` committed (or replayed) a
+    /// library revision, or `Ok(None)` when only ephemeral choices were
+    /// recorded in `server.db`.
     pub fn choose_sync(
         &self,
         library: &LibraryStore,
@@ -559,32 +566,61 @@ impl ServerStore {
         plan_revision: u64,
         all: Option<SyncDeviceChoice>,
         choices: &[SyncDeviceResolution],
-    ) -> Result<(), ChooseSyncError> {
+    ) -> Result<Option<i64>, ChooseSyncError> {
+        self.choose_sync_inner(
+            library,
+            request,
+            (target, plan_revision),
+            all,
+            choices,
+            || {},
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn choose_sync_with_hook(
+        &self,
+        library: &LibraryStore,
+        request: WriteRequest,
+        target_plan: (Id, u64),
+        all: Option<SyncDeviceChoice>,
+        choices: &[SyncDeviceResolution],
+        after_reserve: impl FnOnce(),
+    ) -> Result<Option<i64>, ChooseSyncError> {
+        self.choose_sync_inner(library, request, target_plan, all, choices, after_reserve)
+    }
+
+    fn choose_sync_inner(
+        &self,
+        library: &LibraryStore,
+        request: WriteRequest,
+        (target, plan_revision): (Id, u64),
+        all: Option<SyncDeviceChoice>,
+        choices: &[SyncDeviceResolution],
+        after_reserve: impl FnOnce(),
+    ) -> Result<Option<i64>, ChooseSyncError> {
         let _resolve = self
             .choose_sync_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(command) = request.command {
-            if library
-                .replay(&command)
-                .map_err(ChooseSyncError::Engine)?
-                .is_some()
-            {
-                return Ok(());
+            if let Some(written) = library.replay(&command).map_err(ChooseSyncError::Engine)? {
+                return Ok(Some(written.revision));
             }
             if self
                 .read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
                 .map_err(ChooseSyncError::Engine)?
             {
-                return Ok(());
+                return Ok(None);
             }
         }
 
-        // Validate against the current preview under a brief RAM-only lock,
-        // then release `sync_state` before any database I/O so other devices'
-        // previews and reads never block behind slow library writes.
+        // Validate against the current preview and remove it under the same
+        // brief RAM-only lock before releasing `sync_state`, so neither a
+        // concurrent run preflight (`consume_sync_plan`) nor another resolve
+        // can reuse `plan_revision` while database I/O runs.
         let made: Vec<(i64, Choice)> = {
-            let state = self
+            let mut state = self
                 .sync_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -606,7 +642,7 @@ impl ServerStore {
                 let signature = Some(conflict.signature.clone()).filter(|one| !one.is_empty())?;
                 Some((conflict.object?, signature))
             };
-            match all {
+            let made = match all {
                 Some(choice) => conflict_rows
                     .iter()
                     .filter_map(|(id, detail)| {
@@ -658,8 +694,11 @@ impl ServerStore {
                     }
                     collapsed
                 }
-            }
+            };
+            state.plans.remove(&target);
+            made
         };
+        after_reserve();
 
         let mut skips = Vec::new();
         let mut cleared_skips = Vec::new();
@@ -674,10 +713,10 @@ impl ServerStore {
         // Commit at most ONE database transaction: if durable skip rows change,
         // `library.db` commits them together with `library_command`; otherwise
         // `server.db` records `command_receipt` for the ephemeral choice.
-        let wrote_library = library
+        let library_revision = library
             .apply_device_skip_choices(request, target, &skips, &cleared_skips)
             .map_err(ChooseSyncError::Engine)?;
-        let now = if wrote_library {
+        let now = if library_revision.is_some() {
             library.clock().now_ms()
         } else if let Some(command) = request.command {
             self.transact(move |tx, now, _| {
@@ -716,8 +755,10 @@ impl ServerStore {
                 );
             }
         }
+        // Also clear any preview computed concurrently during the write before
+        // these choices became visible; `devices_resolve` immediately replans.
         state.plans.remove(&target);
-        Ok(())
+        Ok(library_revision)
     }
 
     /// Lets go of the ephemeral choices that a run which did all of it has left
@@ -836,17 +877,6 @@ impl ServerStore {
             .unwrap_or_else(PoisonError::into_inner);
         self.transact(move |tx, _, _| prune_open_ejects_tx(tx, target))?;
         library.clear_sync_ejected_at(target)
-    }
-
-    /// Drops `target` from any open `devices.eject` receipt so a later
-    /// crash-retry never stamps a device that has since reattached or been
-    /// forgotten.
-    pub fn prune_open_ejects(&self, target: Id) -> Result<(), Error> {
-        let _eject = self
-            .eject_transition
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.transact(move |tx, _, _| prune_open_ejects_tx(tx, target))
     }
 }
 

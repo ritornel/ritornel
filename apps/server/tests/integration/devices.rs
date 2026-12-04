@@ -6020,9 +6020,11 @@ async fn run_error_redacts_detail_without_folders_manage_and_resolve_rejects_sup
         rig.read_again(device).await;
         let conflicted = rig.ready(device).await;
         let conflict_rev = conflicted.plan.unwrap().plan_revision;
-        rig.client
+        let resolve_key = key();
+        let resolved = rig
+            .client
             .call::<DevicesResolve>(&ResolveSyncDeviceParams {
-                idempotency_key: key(),
+                idempotency_key: resolve_key,
                 device_id: device,
                 plan_revision: conflict_rev,
                 choices: Vec::new(),
@@ -6030,6 +6032,19 @@ async fn run_error_redacts_detail_without_folders_manage_and_resolve_rejects_sup
             })
             .await
             .unwrap();
+        assert!(resolved.receipt.revision.is_some());
+        let replayed = rig
+            .client
+            .call::<DevicesResolve>(&ResolveSyncDeviceParams {
+                idempotency_key: resolve_key,
+                device_id: device,
+                plan_revision: conflict_rev,
+                choices: Vec::new(),
+                all: Some(SyncDeviceChoice::Skip),
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed.receipt.revision, resolved.receipt.revision);
         let after_resolve = rig.ready(device).await;
         assert!(
             after_resolve

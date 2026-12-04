@@ -278,7 +278,9 @@ pub(crate) struct Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Delivery {
     pub(crate) row: i64,
-    pub(crate) listen_id: Id,
+    /// `None` when `listen_uuid` is malformed on disk so the delivery loop
+    /// can quarantine the row by integer `row` ID without blocking later rows.
+    pub(crate) listen_id: Option<Id>,
     pub(crate) attempts: i64,
 }
 
@@ -1041,9 +1043,15 @@ impl ServerStore {
                 .query_map(
                     (now_ms, QUARANTINED_AT_MS, LISTEN_LIBRARY, &library, limit),
                     |row| {
+                        let listen_id = row
+                            .get_ref(1)?
+                            .as_blob()
+                            .ok()
+                            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                            .map(Id::from_bytes);
                         Ok(Delivery {
                             row: row.get(0)?,
-                            listen_id: id(row, 1)?,
+                            listen_id,
                             attempts: row.get(2)?,
                         })
                     },

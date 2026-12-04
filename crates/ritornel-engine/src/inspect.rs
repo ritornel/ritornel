@@ -9,17 +9,17 @@ use ritornel_contract::{
     DbSummary, EntityProvenance, Id, InspectEntityKind, InspectTableParams, InspectedAssignment,
     InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim, InspectedIdentityDecision,
     InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection, InspectedSourceItem,
-    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance,
-    TableLayer, TablePage, hex,
+    InspectedObservation, InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision,
+    LibraryRevisionEntry, LibraryRevisionsPage, PlayProvenance, TableLayer, TablePage, hex,
 };
 use ritornel_store::ops::{clamp_limit, truncate_text};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
-use crate::{Error, LibraryStore, ServerStore};
+use crate::{Error, LibraryStore};
 
 pub use ritornel_store::OpsTableError as InspectTableError;
+pub use ritornel_store::ops::{ServerOutboxPage, ServerQueueDepths};
 
 /// Tables and views in `library.db` that `inspect.table` explicitly allows reading.
 pub(crate) const LIBRARY_ALLOWLIST: &[&str] = &[
@@ -132,17 +132,6 @@ const MAX_ENTITY_SOURCE_ITEMS: i64 = 64;
 /// `decisions`, `exclusions`, `observations`, `deliveries`, `corrections`).
 const MAX_PROVENANCE_CHILDREN: i64 = 64;
 
-/// Queue counts from `server.db`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ServerQueueDepths {
-    /// Closed listens queued for delivery in `observation_outbox`.
-    pub outbox: u64,
-    /// Open listens currently staged in `observation_outbox`.
-    pub listen_staging_open: u64,
-    /// Closed listens currently staged in `observation_outbox`.
-    pub listen_staging_closed: u64,
-}
-
 /// Queue and conflict counts from `library.db`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LibraryQueueDepths {
@@ -167,15 +156,6 @@ pub struct LibraryConflicts {
     pub stuck_deliveries_total: u64,
     /// Paged stuck/refused/unknown rows in `history_delivery`.
     pub stuck_deliveries: Vec<InspectedDelivery>,
-}
-
-/// Paged outbox items from `server.db`.
-#[derive(Debug, Clone)]
-pub struct ServerOutboxPage {
-    /// Total rows in `outbox`.
-    pub total: u64,
-    /// Paged rows from `outbox`.
-    pub items: Vec<InspectedOutboxItem>,
 }
 
 fn unsigned(value: i64) -> u64 {
@@ -294,83 +274,6 @@ fn parse_json_or_string(raw: &str) -> Value {
         });
     }
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(truncate_text(raw.to_owned())))
-}
-
-impl ServerStore {
-    /// Reads queue depths for `observation_outbox`.
-    pub fn queue_depths(&self) -> Result<ServerQueueDepths, Error> {
-        self.read(|connection| {
-            crate::sqlite::snapshot(connection, |connection| {
-                let outbox: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let listen_staging_open: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM observation_outbox WHERE ended_at_ms IS NULL",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let listen_staging_closed: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM observation_outbox WHERE ended_at_ms IS NOT NULL",
-                    [],
-                    |row| row.get(0),
-                )?;
-                Ok(ServerQueueDepths {
-                    outbox: unsigned(outbox),
-                    listen_staging_open: unsigned(listen_staging_open),
-                    listen_staging_closed: unsigned(listen_staging_closed),
-                })
-            })
-        })
-    }
-
-    /// Reads paged queued listens from `observation_outbox`, oldest due first.
-    pub fn inspect_outbox(
-        &self,
-        offset: u64,
-        limit: Option<u32>,
-        show_paths: bool,
-    ) -> Result<ServerOutboxPage, InspectTableError> {
-        let limit = clamp_limit(limit)?;
-        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
-        let limit_i64 = i64::from(limit);
-        self.read(move |connection| {
-            crate::sqlite::snapshot(connection, |connection| {
-                let total: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let mut stmt = connection.prepare(
-                    "SELECT id, listen_uuid, attempts, next_attempt_at_ms, last_error, queued_at_ms
-                     FROM observation_outbox
-                     WHERE next_attempt_at_ms IS NOT NULL
-                     ORDER BY next_attempt_at_ms ASC, id ASC
-                     LIMIT ?1 OFFSET ?2",
-                )?;
-                let rows = stmt.query_map([limit_i64, offset_i64], |row| {
-                    let listen_uuid: Vec<u8> = row.get(1)?;
-                    let last_error: Option<String> = if show_paths { row.get(4)? } else { None };
-                    Ok(InspectedOutboxItem {
-                        id: row.get(0)?,
-                        kind: "history.ingest".to_owned(),
-                        dedupe_key: format_source_key(&listen_uuid),
-                        attempts: unsigned_u32(row.get(2)?),
-                        next_attempt_at_ms: row.get(3)?,
-                        last_error,
-                        created_at_ms: row.get(5)?,
-                    })
-                })?;
-                let items = rows.collect::<Result<Vec<_>, _>>()?;
-                Ok(ServerOutboxPage {
-                    total: unsigned(total),
-                    items,
-                })
-            })
-        })
-        .map_err(InspectTableError::Engine)
-    }
 }
 
 struct EntityTarget {
@@ -1362,7 +1265,7 @@ mod tests {
     use ritornel_contract::InspectDb;
 
     use super::*;
-    use crate::{OsEntropy, SystemClock};
+    use crate::{OsEntropy, ServerStore, SystemClock};
 
     #[test]
     fn every_server_table_is_manifest_browsable_without_secret_columns() {

@@ -630,9 +630,9 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         choice: None,
         object: Some(live_object),
     });
-    assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
-    assert_eq!(save(preview(1, vec![conflict.clone()])), 1);
-    let rows = at.servers.sync_plan_rows(at.target, 1).unwrap().unwrap();
+    let rev1 = save(preview(1, vec![conflict.clone()]));
+    assert_eq!(save(preview(1, vec![conflict.clone()])), rev1);
+    let rows = at.servers.sync_plan_rows(at.target, rev1).unwrap().unwrap();
     assert_eq!((rows.len(), &rows[0].path), (1, &conflict.path));
     let command = |n: u8| Command {
         id: Id::from_bytes([n; 16]),
@@ -657,23 +657,29 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
             &[one],
         )
     };
-    choose(1, 1, SyncDeviceChoice::Skip).unwrap();
+    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
     // A second resolve against the same superseded plan revision is rejected.
     assert!(matches!(
-        choose(2, 1, SyncDeviceChoice::KeepDevice),
+        choose(2, rev1, SyncDeviceChoice::KeepDevice),
         Err(ChooseSyncError::PlanStale)
     ));
     // Replaying command 1 succeeds without changing anything.
-    choose(1, 1, SyncDeviceChoice::Skip).unwrap();
+    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
     // Saving a fresh preview advances the revision and allows the next resolve.
-    assert_eq!(save(preview(1, vec![conflict.clone()])), 2);
-    choose(2, 2, SyncDeviceChoice::KeepDevice).unwrap();
+    let rev2 = save(preview(1, vec![conflict.clone()]));
+    assert!(rev2 > rev1);
+    assert!(
+        choose(2, rev2, SyncDeviceChoice::KeepDevice)
+            .unwrap()
+            .is_some()
+    );
     // Sent again after revision moved on, command 1 still changes nothing.
-    choose(1, 1, SyncDeviceChoice::Skip).unwrap();
-    assert_eq!(save(preview(2, Vec::new())), 3);
-    assert_eq!(at.servers.sync_plan_rows(at.target, 2).unwrap(), None);
+    assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
+    let rev3 = save(preview(2, Vec::new()));
+    assert!(rev3 > rev2);
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev2).unwrap(), None);
     assert_eq!(
-        at.servers.sync_plan_rows(at.target, 3).unwrap(),
+        at.servers.sync_plan_rows(at.target, rev3).unwrap(),
         Some(Vec::new())
     );
     // It is of the file that is recorded: once that is another, it has been
@@ -697,8 +703,9 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     assert!(choices(live_object + 1).is_empty());
     at.servers.choices_carried_out(at.target).unwrap();
     assert!(choices(live_object).is_empty());
-    assert_eq!(save(preview(3, vec![conflict.clone()])), 4);
-    choose(3, 4, SyncDeviceChoice::Skip).unwrap();
+    let rev4 = save(preview(3, vec![conflict.clone()]));
+    assert!(rev4 > rev3);
+    assert!(choose(3, rev4, SyncDeviceChoice::Skip).unwrap().is_some());
     at.servers.choices_carried_out(at.target).unwrap();
     assert_eq!(choices(live_object).len(), 1);
     at.library.forget_sync_target(request(), at.target).unwrap();
@@ -936,9 +943,14 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
         cache: Some(cache(r#"{"basis":"lastSeen"}"#, "[1]")),
         rows: vec![row(1, Kind::Add, Reason::Rule)],
     };
-    assert_eq!(at.servers.save_sync_plan(at.target, preview(1)).unwrap(), 1);
+    let rev1 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
-    assert!(at.servers.sync_plan_rows(at.target, 1).unwrap().is_some());
+    assert!(
+        at.servers
+            .sync_plan_rows(at.target, rev1)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         at.servers.sync_target_cache(at.target).unwrap(),
         Some(cache(r#"{"basis":"lastSeen"}"#, "[1]"))
@@ -947,12 +959,12 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     // Wrong fingerprint or wrong revision leaves the plan untouched.
     assert!(
         !at.servers
-            .consume_sync_plan(at.target, 1, Some([9; 32]), None)
+            .consume_sync_plan(at.target, rev1, Some([9; 32]), None)
             .unwrap()
     );
     assert!(
         !at.servers
-            .consume_sync_plan(at.target, 2, Some([1; 32]), None)
+            .consume_sync_plan(at.target, rev1 + 1, Some([1; 32]), None)
             .unwrap()
     );
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
@@ -963,14 +975,14 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
         at.servers
             .consume_sync_plan(
                 at.target,
-                1,
+                rev1,
                 Some([1; 32]),
                 Some(cache(r#"{"basis":"lastSeen"}"#, "[2]")),
             )
             .unwrap()
     );
     assert!(at.servers.sync_plan(at.target).unwrap().is_none());
-    assert_eq!(at.servers.sync_plan_rows(at.target, 1).unwrap(), None);
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev1).unwrap(), None);
     assert_eq!(
         at.servers.sync_target_cache(at.target).unwrap(),
         Some(cache(r#"{"basis":"lastSeen"}"#, "[2]"))
@@ -978,15 +990,21 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     // A second consume on the same revision returns false.
     assert!(
         !at.servers
-            .consume_sync_plan(at.target, 1, Some([1; 32]), None)
+            .consume_sync_plan(at.target, rev1, Some([1; 32]), None)
             .unwrap()
     );
 
-    // A fresh save after consuming advances plan_revision via AUTOINCREMENT
-    // even if the fingerprint matches.
-    assert_eq!(at.servers.save_sync_plan(at.target, preview(1)).unwrap(), 2);
+    // A fresh save after consuming advances plan_revision strictly even when
+    // the fingerprint matches.
+    let rev2 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
+    assert!(rev2 > rev1);
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
-    assert!(at.servers.sync_plan_rows(at.target, 2).unwrap().is_some());
+    assert!(
+        at.servers
+            .sync_plan_rows(at.target, rev2)
+            .unwrap()
+            .is_some()
+    );
 
     // `clear_sync_plan` drops the plan row without touching `sync_target_cache`.
     at.servers.clear_sync_plan(at.target).unwrap();
@@ -1591,9 +1609,10 @@ mod sync_preview {
     }
 
     #[test]
-    fn plan_revision_advances_across_restart_rejecting_pre_restart_requests() {
+    fn plan_revision_advances_across_restart_and_backup_restore() {
         let dir = tempfile::tempdir().unwrap();
         let server_path = dir.path().join("server.db");
+        let backup_path = dir.path().join("server.backup.db");
         let clock = Arc::new(FixedClock::at(1_760_000_000_000));
         let at = rig();
         let live_object = seed_live_object(&at);
@@ -1606,13 +1625,20 @@ mod sync_preview {
         .unwrap();
         let (preview1, _) = conflict_preview(1, live_object, "1:ab");
         let rev_boot1 = boot1.save_sync_plan(at.target, preview1).unwrap();
-        assert_eq!(rev_boot1, 1);
+        assert!(rev_boot1 >= 1);
         drop(boot1);
 
-        // Reopen on the same server.db: first preview on boot 2 must get a
-        // strictly higher plan_revision so held pre-restart requests fail.
-        let boot2 =
-            ServerStore::open(&server_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        // Snapshot boot 1's server.db as an older backup before boot 2 runs.
+        std::fs::copy(&server_path, &backup_path).unwrap();
+
+        // Reopen on the same server.db without advancing wall time: boot 2
+        // must still get a strictly higher plan_revision.
+        let boot2 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
         let (preview2, _) = conflict_preview(2, live_object, "2:cd");
         let rev_boot2 = boot2.save_sync_plan(at.target, preview2).unwrap();
         assert!(
@@ -1643,6 +1669,75 @@ mod sync_preview {
             )
             .unwrap_err();
         assert!(matches!(resolve_err, ChooseSyncError::PlanStale));
+        drop(boot2);
+
+        // Restore boot 1's older backup at a later wall clock: the wall-clock
+        // epoch floor ensures boot 3 never reissues boot 2's plan_revision.
+        clock.set(1_760_000_005_000);
+        let restored =
+            ServerStore::open(&backup_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        let (preview3, _) = conflict_preview(3, live_object, "3:ef");
+        let rev_restored = restored.save_sync_plan(at.target, preview3).unwrap();
+        assert!(
+            rev_restored > rev_boot2,
+            "rev_restored={rev_restored} rev_boot2={rev_boot2}"
+        );
+    }
+
+    #[test]
+    fn paused_resolve_blocks_concurrent_consume_and_clears_stale_replan() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview1, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev1 = at.servers.save_sync_plan(at.target, preview1).unwrap();
+
+        let (preview2, _) = conflict_preview(2, live_object, "1:ab");
+        let resolution = SyncDeviceResolution {
+            action_id: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice: SyncDeviceChoice::Skip,
+        };
+        let mut replanned_rev = 0_u64;
+        let committed_rev = at
+            .servers
+            .choose_sync_with_hook(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x49; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"race"),
+                    }),
+                    client: None,
+                },
+                (at.target, rev1),
+                None,
+                &[resolution],
+                || {
+                    // During the DB-write window after reservation, run
+                    // preflight must NOT be able to consume `rev1`.
+                    assert!(
+                        !at.servers
+                            .consume_sync_plan(at.target, rev1, Some([1; 32]), None)
+                            .unwrap()
+                    );
+                    // A concurrent replan saving a stale preview before the
+                    // resolve finishes gets a higher revision, which the
+                    // resolve clears once its choices land.
+                    replanned_rev = at.servers.save_sync_plan(at.target, preview2).unwrap();
+                    assert!(replanned_rev > rev1);
+                },
+            )
+            .unwrap();
+        assert!(committed_rev.is_some());
+        // The concurrent stale preview saved mid-resolve was invalidated so no
+        // run can consume it without seeing the newly committed choice.
+        assert!(
+            !at.servers
+                .consume_sync_plan(at.target, replanned_rev, Some([2; 32]), None)
+                .unwrap()
+        );
+        assert!(at.servers.sync_plan(at.target).unwrap().is_none());
     }
 
     #[test]
@@ -1716,7 +1811,8 @@ mod sync_preview {
             signature: "1:ab".to_owned(),
             choice: SyncDeviceChoice::Skip,
         };
-        at.servers
+        let initial_rev = at
+            .servers
             .choose_sync(
                 &at.library,
                 WriteRequest {
@@ -1729,21 +1825,23 @@ mod sync_preview {
                 None,
                 std::slice::from_ref(&resolution),
             )
-            .unwrap();
+            .unwrap()
+            .expect("durable skip returns committed library revision");
 
         // Receipt committed atomically inside library_command (not split across server.db).
-        assert!(at.library.replay(&cmd).unwrap().is_some());
+        let stored_receipt = at.library.replay(&cmd).unwrap().unwrap();
+        assert_eq!(stored_receipt.revision, initial_rev);
         assert!(!at.servers.device_command_done(&cmd).unwrap());
         assert_eq!(at.count("SELECT count(*) FROM device_skip_choice"), 1);
 
         // Even with a fresh ServerStore (no preview in RAM, no server.db receipt),
-        // replaying the same command succeeds cleanly from library_command.
+        // replaying the same command returns the exact committed library revision.
         let restarted = ServerStore::open_in_memory(
             Arc::new(FixedClock::at(1_760_000_000_000)),
             Arc::new(CountingEntropy::default()),
         )
         .unwrap();
-        restarted
+        let replayed_rev = restarted
             .choose_sync(
                 &at.library,
                 WriteRequest {
@@ -1757,6 +1855,38 @@ mod sync_preview {
                 &[resolution],
             )
             .unwrap();
+        assert_eq!(replayed_rev, Some(initial_rev));
+
+        // Pure ephemeral choice (no skip added or cleared) returns None and
+        // writes only a server.db command_receipt.
+        let (mut fresh_preview, conflict2) = conflict_preview(2, live_object, "2:cd");
+        fresh_preview.rows[0].id = Id::from_bytes([0xb9; 16]);
+        let rev2 = restarted.save_sync_plan(at.target, fresh_preview).unwrap();
+        let ephem_cmd = Command {
+            id: Id::from_bytes([0x4a; 16]),
+            fingerprint: Fingerprint::of("devices.resolve", b"ephem"),
+        };
+        let ephem_rev = restarted
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(ephem_cmd),
+                    client: None,
+                },
+                at.target,
+                rev2,
+                None,
+                &[SyncDeviceResolution {
+                    action_id: Id::from_bytes([0xb9; 16]),
+                    signature: conflict2.detail.conflict.unwrap().signature,
+                    choice: SyncDeviceChoice::KeepLibrary,
+                }],
+            )
+            .unwrap();
+        assert_eq!(ephem_rev, None);
+        assert!(at.library.replay(&ephem_cmd).unwrap().is_none());
+        assert!(restarted.device_command_done(&ephem_cmd).unwrap());
     }
 
     #[test]

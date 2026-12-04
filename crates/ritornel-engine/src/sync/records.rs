@@ -2021,16 +2021,16 @@ impl LibraryStore {
     /// Persists `skip` choices in `library.db` and removes any prior `skip`
     /// choices overridden by non-skip resolutions (`keep_library`/`keep_device`),
     /// recording the command's `library_command` receipt atomically in the same
-    /// transaction. Returns `Ok(true)` when a library write occurred (including
-    /// command replay), or `Ok(false)` when no skip rows were added or cleared
-    /// so the caller can record a server-local receipt instead.
+    /// transaction. Returns `Ok(Some(rev))` with the committed library revision
+    /// (including on command replay), or `Ok(None)` when no skip rows were
+    /// added or cleared so the caller can record a server-local receipt instead.
     pub(crate) fn apply_device_skip_choices(
         &self,
         request: WriteRequest,
         target: Id,
         skips: &[(i64, Id, String)],
         cleared_actions: &[Id],
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<i64>, Error> {
         if skips.is_empty()
             && !self.read(|db| {
                 let mut check = db.prepare_cached(
@@ -2045,10 +2045,10 @@ impl LibraryStore {
                 Ok(false)
             })?
         {
-            return Ok(false);
+            return Ok(None);
         }
         let (skips, cleared) = (skips.to_vec(), cleared_actions.to_vec());
-        self.write(request, move |write| {
+        let written = self.write(request, move |write| {
             let db = write.connection();
             let row = used_row(db, target)?;
             let mut del = db.prepare_cached(
@@ -2078,7 +2078,7 @@ impl LibraryStore {
             }
             Ok(target.to_string())
         })?;
-        Ok(true)
+        Ok(Some(written.revision))
     }
 
     /// When `target` was cleanly ejected, if it has not been attached since.

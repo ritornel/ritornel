@@ -919,18 +919,6 @@ mod tests {
             let server_path = dir.path().join("server.db");
             let library_path = dir.path().join("library.db");
             let server = open(&server_path);
-            let command = crate::Command {
-                id: Id::from_bytes([0x55; 16]),
-                fingerprint: crate::Fingerprint::of("devices.eject", b"target"),
-            };
-            let boot = Id::from_bytes([0x66; 16]);
-            let target = Id::from_bytes([0x77; 16]);
-            server
-                .begin_eject(command, "devices.eject", boot, 1, vec![target])
-                .unwrap();
-            let before = MigrationState::read(&server_path, &library_path).unwrap();
-            assert!(before.unchanged(&server_path, &library_path).unwrap());
-
             let (identity, _) = server.ensure_identity("desk").unwrap();
             let (library, _) = crate::LibraryStore::create_in_memory(
                 &identity,
@@ -944,6 +932,20 @@ mod tests {
                 Arc::new(crate::testing::CountingEntropy::default()),
             )
             .unwrap();
+            let command = crate::Command {
+                id: Id::from_bytes([0x55; 16]),
+                fingerprint: crate::Fingerprint::of("devices.eject", b"target"),
+            };
+            let boot = Id::from_bytes([0x66; 16]);
+            let target = Id::from_bytes([0x77; 16]);
+            server
+                .begin_eject(command, "devices.eject", boot, 1, vec![target])
+                .unwrap();
+            let before = MigrationState::read(&server_path, &library_path).unwrap();
+            assert!(before.unchanged(&server_path, &library_path).unwrap());
+
+            // Only the in-place `Begun -> Refused` UPDATE runs after `before`
+            // is captured, proving the fingerprint covers eject receipt state.
             server
                 .end_eject(&library, command, Some(crate::sync::Eject::Refused), None)
                 .unwrap();
