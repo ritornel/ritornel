@@ -21,7 +21,7 @@
     )
 )]
 
-#[cfg(all(test, feature = "bundled-mtpz-keys"))]
+#[cfg(test)]
 mod fake;
 mod mtpz;
 mod platform;

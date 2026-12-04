@@ -2,9 +2,10 @@
 //! tests for [`crate::session::ZuneSession`].
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
 
+use futures::StreamExt;
 use ritornel_device::{
     Authority, CarryUsage, Close, DeviceError, DeviceSession, Digest, Expected, InventoryScope,
     Logging, Marker, MtpEndpoint, ObjectKey, ObjectPath, Progress, Put, Replaces, Result,
@@ -22,7 +23,8 @@ use crate::proto::{
     PROP_SAMPLE_FORMAT, PROP_TRACK, PROP_USE_COUNT, PROP_ZUNE_ARTIST_ID, PROP_ZUNE_OWNERSHIP_TOKEN,
     PropListBuilder, PropValue, PtpDeviceInfo, PtpObjectInfo, PtpStorageInfo, PtpTransport,
     RESP_INVALID_OBJECT_HANDLE, RESP_OK, RESP_OPERATION_NOT_SUPPORTED, RESP_STORE_FULL,
-    StagedUpload, encode_auint8, encode_u32_array, parse_auint8, parse_prop_list, parse_u32_array,
+    UPLOAD_CHUNK_BYTES, drive_upload_stream, encode_auint8, encode_u32_array, parse_auint8,
+    parse_prop_list, parse_u32_array,
 };
 use crate::session::{
     ROOT_MARKER_FILENAME, ZuneSession, ritornel_album_token, ritornel_artist_token,
@@ -466,39 +468,54 @@ impl PtpTransport for FakeTransport {
         Ok(())
     }
 
-    fn send_object_staged(&mut self, staged: StagedUpload, progress: &dyn Progress) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        Self::require_trusted(&state)?;
-        let handle = state
-            .pending_upload
-            .take()
-            .ok_or_else(|| DeviceError::Io(io::Error::other("no pending SendObject")))?;
-        if let Some(kind) = state.fail_next_send_object.take() {
-            return Err(DeviceError::Io(io::Error::new(
-                kind,
-                "injected send failure",
-            )));
-        }
-        let mut data = Vec::with_capacity(staged.bytes as usize);
-        let mut written = 0u64;
-        for chunk in staged.chunks {
-            if progress.cancelled() {
-                return Err(DeviceError::Cancelled);
+    fn send_object_stream(
+        &mut self,
+        reader: &mut dyn Read,
+        expected_bytes: u64,
+        expected_digest: Digest,
+        progress: &dyn Progress,
+    ) -> Result<()> {
+        let handle = {
+            let mut state = self.state.lock().unwrap();
+            Self::require_trusted(&state)?;
+            let handle = state
+                .pending_upload
+                .take()
+                .ok_or_else(|| DeviceError::Io(io::Error::other("no pending SendObject")))?;
+            if let Some(kind) = state.fail_next_send_object.take() {
+                return Err(DeviceError::Io(io::Error::new(
+                    kind,
+                    "injected send failure",
+                )));
             }
-            data.extend_from_slice(&chunk);
-            written += chunk.len() as u64;
-            progress.written(written);
-        }
-        if state.corrupt_next_upload {
-            state.corrupt_next_upload = false;
-            if let Some(first) = data.first_mut() {
-                *first ^= 0xff;
-            }
-        }
-        if let Some(obj) = state.objects.get_mut(&handle) {
-            obj.bytes = data;
-        }
-        Ok(())
+            handle
+        };
+        let state = Arc::clone(&self.state);
+        drive_upload_stream(
+            reader,
+            expected_bytes,
+            expected_digest,
+            progress,
+            |mut stream| async move {
+                let mut data = Vec::with_capacity(expected_bytes as usize);
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(DeviceError::Io)?;
+                    data.extend_from_slice(&chunk);
+                }
+                let mut state = state.lock().unwrap();
+                if state.corrupt_next_upload {
+                    state.corrupt_next_upload = false;
+                    if let Some(first) = data.first_mut() {
+                        *first ^= 0xff;
+                    }
+                }
+                if let Some(obj) = state.objects.get_mut(&handle) {
+                    obj.bytes = data;
+                }
+                Ok(())
+            },
+            |err| err,
+        )
     }
 
     fn delete_object(&mut self, handle: u32) -> Result<()> {
@@ -954,7 +971,8 @@ fn test_endpoint() -> MtpEndpoint {
 }
 
 fn open_fake(state: Arc<Mutex<FakeState>>) -> ZuneSession {
-    ZuneSession::open_with_transport(Box::new(FakeTransport::new(state)), test_endpoint()).unwrap()
+    ZuneSession::open_with_test_transport(Box::new(FakeTransport::new(state)), test_endpoint())
+        .unwrap()
 }
 
 fn expected_of(bytes: &[u8]) -> Expected {
@@ -1446,7 +1464,7 @@ fn put_rejects_preflight_errors_and_rolls_back_both_mp3_and_orphan_album() {
         Err(DeviceError::NoSpace)
     ));
 
-    // 3. Wrong source bytes fail with DigestMismatch before USB.
+    // 3. Wrong source bytes fail with DigestMismatch and roll back the new handle.
     let wrong_body = vec![0x99u8; 4096];
     assert!(matches!(
         session.put(
@@ -2913,4 +2931,460 @@ fn cancelled_inventory_returns_cancelled_and_clears_authority() {
         }),
         Err(DeviceError::NotAuthorised)
     ));
+}
+
+#[test]
+fn put_enforces_album_artist_and_cover_space_budgets() {
+    // 1. New 0xBA03 album cluster budget on classic Zune.
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x41, 0x91, 1);
+
+    let audio = vec![0x11u8; 8192];
+    let exp = expected_of(&audio);
+    let album_meta = TrackMetadata {
+        title: Some("Track".to_owned()),
+        artist: Some("Band".to_owned()),
+        album: Some("Record".to_owned()),
+        album_artist: Some("Band".to_owned()),
+        track: Some(1),
+        disc: Some(1),
+        year: Some(2026),
+        genre: None,
+        duration_ms: Some(180_000),
+        cover_jpeg: None,
+        album_token: Some(Token([0x12; 16])),
+        carry: None,
+    };
+    let free = state.lock().unwrap().free_bytes();
+    // Needed: 8192 (audio) + 4096 (new album) = 12288.
+    let short_album_auth = Authority {
+        reserve_bytes: free - (8192 + 4096 - 1),
+        ..auth
+    };
+    assert!(matches!(
+        session.put(
+            &short_album_auth,
+            Put {
+                path: &ObjectPath::new("01 Track.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&album_meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        ),
+        Err(DeviceError::NoSpace)
+    ));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|o| matches!(o.format, FMT_MP3 | FMT_ABSTRACT_AUDIO_ALBUM))
+            .count(),
+        0
+    );
+
+    // 2. New cover art budget (8192 audio + 4096 album + 8192 cover = 20480).
+    let cover = vec![0xaa_u8; 6000]; // rounds to 8192 on 4096-byte clusters
+    let cover_meta = TrackMetadata {
+        cover_jpeg: Some(cover),
+        ..album_meta.clone()
+    };
+    let short_cover_auth = Authority {
+        reserve_bytes: free - (8192 + 4096 + 8192 - 1),
+        ..auth
+    };
+    assert!(matches!(
+        session.put(
+            &short_cover_auth,
+            Put {
+                path: &ObjectPath::new("01 Track.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&cover_meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        ),
+        Err(DeviceError::NoSpace)
+    ));
+
+    // Exact budget succeeds.
+    let exact_auth = Authority {
+        reserve_bytes: free - (8192 + 4096),
+        ..auth
+    };
+    let placed = session
+        .put(
+            &exact_auth,
+            Put {
+                path: &ObjectPath::new("01 Track.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&album_meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    // 3. delete_first = true must still refuse BEFORE deleting the old track when a
+    //    new album cluster pushes total space past free + freed - reserve.
+    let free_after = state.lock().unwrap().free_bytes();
+    let new_album_meta = TrackMetadata {
+        album: Some("Second Record".to_owned()),
+        album_token: Some(Token([0x34; 16])),
+        ..album_meta
+    };
+    // Audio (8192) is offset by freed (8192), leaving 4096 needed for new album.
+    let short_replace_auth = Authority {
+        reserve_bytes: free_after - (4096 - 1),
+        ..auth
+    };
+    assert!(matches!(
+        session.put(
+            &short_replace_auth,
+            Put {
+                path: &ObjectPath::new("01 Track.mp3").unwrap(),
+                expected: exp,
+                replaces: Some(Replaces {
+                    key: &placed.key,
+                    signature: exp.signature,
+                    delete_first: true,
+                }),
+                metadata: Some(&new_album_meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        ),
+        Err(DeviceError::NoSpace)
+    ));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|o| o.format == FMT_MP3)
+            .count(),
+        1,
+        "NoSpace on delete_first replace must leave the existing track intact"
+    );
+
+    // 4. Zune HD budgets BOTH track artist and distinct album artist 0xB218 clusters.
+    let (hd_state, _) = FakeState::zune_hd();
+    let hd_state = Arc::new(Mutex::new(hd_state));
+    let mut hd_session = open_fake(Arc::clone(&hd_state));
+    let hd_auth = authorise_session(&mut hd_session, 0x42, 0x92, 1);
+    let hd_meta = TrackMetadata {
+        title: Some("Guest Feature".to_owned()),
+        artist: Some("Soloist".to_owned()),
+        album: Some("Compilation".to_owned()),
+        album_artist: Some("Various Artists".to_owned()),
+        track: Some(1),
+        disc: Some(1),
+        year: Some(2026),
+        genre: None,
+        duration_ms: Some(200_000),
+        cover_jpeg: None,
+        album_token: Some(Token([0x56; 16])),
+        carry: None,
+    };
+    let hd_free = hd_state.lock().unwrap().free_bytes();
+    // Needed: 8192 audio + 4096 album + 8192 (two new 0xB218 artists) = 20480.
+    let short_artists_auth = Authority {
+        reserve_bytes: hd_free - (8192 + 4096 + 8192 - 1),
+        ..hd_auth
+    };
+    assert!(matches!(
+        hd_session.put(
+            &short_artists_auth,
+            Put {
+                path: &ObjectPath::new("01 Guest.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&hd_meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        ),
+        Err(DeviceError::NoSpace)
+    ));
+    assert_eq!(
+        hd_state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|o| o.format == FMT_MP3)
+            .count(),
+        0
+    );
+    let exact_artists_auth = Authority {
+        reserve_bytes: hd_free - (8192 + 4096 + 8192),
+        ..hd_auth
+    };
+    hd_session
+        .put(
+            &exact_artists_auth,
+            Put {
+                path: &ObjectPath::new("01 Guest.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&hd_meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn retag_enforces_album_artist_and_cover_space_budgets() {
+    let (hd_state, _) = FakeState::zune_hd();
+    let state = Arc::new(Mutex::new(hd_state));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x43, 0x93, 1);
+
+    let audio = vec![0x33u8; 8192];
+    let exp = expected_of(&audio);
+    let cover_a = vec![0x1a_u8; 5000]; // rounds to 8192
+    let meta = TrackMetadata {
+        title: Some("Original".to_owned()),
+        artist: Some("Band".to_owned()),
+        album: Some("Album A".to_owned()),
+        album_artist: Some("Band".to_owned()),
+        track: Some(1),
+        disc: Some(1),
+        year: Some(2026),
+        genre: None,
+        duration_ms: Some(180_000),
+        cover_jpeg: Some(cover_a.clone()),
+        album_token: Some(Token([0x61; 16])),
+        carry: None,
+    };
+    let placed = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Original.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    let free = state.lock().unwrap().free_bytes();
+
+    // 1. Retagging onto a NEW 0xBA03 album (same artist, no cover) must enforce the
+    //    4096-byte album cluster budget before mutating the track.
+    let new_album = TrackMetadata {
+        album: Some("Album B".to_owned()),
+        cover_jpeg: None,
+        album_token: Some(Token([0x62; 16])),
+        ..meta.clone()
+    };
+    let short_album_auth = Authority {
+        reserve_bytes: free - (4096 - 1),
+        ..auth
+    };
+    assert!(matches!(
+        session.retag(&short_album_auth, &placed.key, exp.signature, &new_album),
+        Err(DeviceError::NoSpace)
+    ));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|o| o.format == FMT_ABSTRACT_AUDIO_ALBUM)
+            .count(),
+        1,
+        "NoSpace on retag must not create the new album"
+    );
+
+    // 2. Retagging to a NEW Zune HD artist (same album, same cover) enforces the
+    //    4096-byte 0xB218 artist cluster budget.
+    let new_artist = TrackMetadata {
+        artist: Some("New Artist".to_owned()),
+        ..meta.clone()
+    };
+    assert!(matches!(
+        session.retag(&short_album_auth, &placed.key, exp.signature, &new_artist),
+        Err(DeviceError::NoSpace)
+    ));
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .any(|o| o.format == FMT_ABSTRACT_ARTIST
+                && o.props.get(&PROP_NAME) == Some(&PropValue::Str("New Artist".to_owned())))
+    );
+
+    // 3. Retagging with CHANGED cover art enforces the cover byte budget.
+    let cover_b = vec![0x2b_u8; 9000]; // rounds to 12288
+    let changed_cover = TrackMetadata {
+        cover_jpeg: Some(cover_b),
+        ..meta.clone()
+    };
+    let short_cover_auth = Authority {
+        reserve_bytes: free - (12288 - 1),
+        ..auth
+    };
+    assert!(matches!(
+        session.retag(
+            &short_cover_auth,
+            &placed.key,
+            exp.signature,
+            &changed_cover
+        ),
+        Err(DeviceError::NoSpace)
+    ));
+    let album_obj = state
+        .lock()
+        .unwrap()
+        .objects
+        .values()
+        .find(|o| o.format == FMT_ABSTRACT_AUDIO_ALBUM)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        album_obj.props.get(&PROP_SAMPLE_DATA),
+        Some(&PropValue::Bytes(cover_a))
+    );
+
+    // 4. Pure in-place tag edit (existing album, existing artist, identical cover ->
+    //    total budget == 0) succeeds even when free_bytes < reserve_bytes.
+    let below_reserve_auth = Authority {
+        reserve_bytes: free + 64 * 1024,
+        ..auth
+    };
+    let title_only = TrackMetadata {
+        title: Some("Renamed In Place".to_owned()),
+        ..meta
+    };
+    session
+        .retag(&below_reserve_auth, &placed.key, exp.signature, &title_only)
+        .unwrap();
+
+    // 5. Exact album budget (free - 4096 reserve) succeeds for creating Album B.
+    let exact_album_auth = Authority {
+        reserve_bytes: free - 4096,
+        ..auth
+    };
+    session
+        .retag(&exact_album_auth, &placed.key, exp.signature, &new_album)
+        .unwrap();
+}
+
+#[test]
+fn put_streams_multi_chunk_payload_and_rolls_back_on_late_mismatch() {
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x44, 0x94, 1);
+
+    // 1. Multi-chunk streaming upload succeeds with monotonically increasing progress.
+    let big: Vec<u8> = (0..(UPLOAD_CHUNK_BYTES * 3 + 777))
+        .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+        .collect();
+    let big_exp = expected_of(&big);
+    let progress = TestProgress::none();
+    let placed = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Long.mp3").unwrap(),
+                expected: big_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(&big),
+            },
+            &progress,
+        )
+        .unwrap();
+    assert_eq!(placed.bytes, big.len() as u64);
+    let seen = progress.seen.lock().unwrap().clone();
+    assert!(seen.len() >= 4);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(seen.last().copied(), Some(big.len() as u64));
+
+    // 2. Final-byte digest mismatch aborts stream and rolls back the new handle.
+    let mut corrupted = big.clone();
+    *corrupted.last_mut().unwrap() ^= 0xff;
+    let err = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("02 Corrupt.mp3").unwrap(),
+                expected: big_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(&corrupted),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::DigestMismatch));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|o| o.format == FMT_MP3)
+            .count(),
+        1,
+        "late digest mismatch must roll back the uncommitted MP3 handle"
+    );
+
+    // 3. Zero-byte upload succeeds when empty and rejects trailing bytes before USB.
+    let empty_exp = expected_of(&[]);
+    let err = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("03 BadEmpty.mp3").unwrap(),
+                expected: empty_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(b"x"),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::DigestMismatch));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .filter(|o| o.format == FMT_MP3)
+            .count(),
+        1
+    );
+
+    let zero_obj = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("04 Empty.mp3").unwrap(),
+                expected: empty_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(&[]),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+    assert_eq!(zero_obj.bytes, 0);
 }

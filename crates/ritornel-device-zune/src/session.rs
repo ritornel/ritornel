@@ -20,8 +20,8 @@ use crate::proto::{
     PROP_SAMPLE_DATA, PROP_SAMPLE_FORMAT, PROP_TRACK, PROP_USE_COUNT, PROP_ZUNE_ARTIST_ID,
     PROP_ZUNE_OWNERSHIP_TOKEN, PropEntry, PropListBuilder, PropValue, PtpTransport,
     RESP_INVALID_OBJECT_HANDLE, check_response, encode_auint8, encode_u32_array, parse_auint8,
-    parse_prop_list, parse_u16_prop, parse_u32_array, parse_u32_prop, parse_u128_prop,
-    sanitize_album_filename, sanitize_artist_filename, stage_upload, validate_object_handle,
+    parse_prop_list, parse_u16_prop, parse_u32_array, parse_u32_prop, parse_u128_prop, probe_eof,
+    sanitize_album_filename, sanitize_artist_filename, validate_object_handle,
 };
 
 /// Filename of the `0x3000` (`Undefined`) root marker stored at `parent = 0`.
@@ -132,6 +132,27 @@ struct AlbumSpec<'a> {
     desired_cover_hash: Option<Digest>,
 }
 
+/// Explicit pre-flight storage budget for a Zune `put` or `retag`, accounting
+/// for audio bytes plus any newly created `0xBA03` album object, Zune HD
+/// `0xB218` artist object(s), and new or changed `0xDC86` cover art.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WriteBudget {
+    audio_bytes: u64,
+    album_bytes: u64,
+    artist_bytes: u64,
+    cover_bytes: u64,
+}
+
+impl WriteBudget {
+    fn base_bytes(self) -> u128 {
+        u128::from(self.audio_bytes) + u128::from(self.album_bytes) + u128::from(self.artist_bytes)
+    }
+
+    fn total_bytes(self) -> u128 {
+        self.base_bytes() + u128::from(self.cover_bytes)
+    }
+}
+
 /// An open MTPZ session with a Microsoft Zune device.
 ///
 /// `inventory()` lists MP3 (`0x3009`) objects across primary storage and
@@ -195,6 +216,25 @@ impl ZuneSession {
             let _ = transport.close();
             return Err(err);
         }
+        Self::open_after_handshake(transport, endpoint)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_test_transport(
+        mut transport: Box<dyn PtpTransport>,
+        endpoint: MtpEndpoint,
+    ) -> Result<Self> {
+        if let Err(err) = mtpz::perform_test_handshake(transport.as_mut()) {
+            let _ = transport.close();
+            return Err(err);
+        }
+        Self::open_after_handshake(transport, endpoint)
+    }
+
+    fn open_after_handshake(
+        mut transport: Box<dyn PtpTransport>,
+        endpoint: MtpEndpoint,
+    ) -> Result<Self> {
         let (supports_abstract_artist, playback_formats) = match transport.get_device_info() {
             Ok(info) => (info.supports_abstract_artist, info.playback_formats),
             Err(err) => {
@@ -1250,6 +1290,72 @@ impl ZuneSession {
         })
     }
 
+    fn album_extra_bytes(
+        &self,
+        root: Token,
+        meta: Option<&TrackMetadata>,
+        cluster_bytes: u64,
+    ) -> u64 {
+        let Some(token) = meta.and_then(|m| m.album_token) else {
+            return 0;
+        };
+        let wire = ritornel_album_token(root, token);
+        let exists = self
+            .albums
+            .as_ref()
+            .is_some_and(|(_, albums)| albums.iter().any(|a| a.token == wire));
+        if exists { 0 } else { cluster_bytes }
+    }
+
+    /// Checks whether the device has enough free room (preserving
+    /// `authority.reserve_bytes`) for the audio payload plus any new `0xBA03`
+    /// album object, new Zune HD `0xB218` artist object(s), and new or changed
+    /// `0xDC86` cover art.
+    ///
+    /// When `require_reserve_when_empty` is `false` (used by `retag`), pure
+    /// in-place metadata updates whose total storage budget is zero are allowed
+    /// even when free space is already below `authority.reserve_bytes`.
+    fn check_write_budget(
+        &mut self,
+        authority: &Authority,
+        expected_audio_bytes: u64,
+        meta: Option<&TrackMetadata>,
+        freed_object_bytes: Option<u64>,
+        require_reserve_when_empty: bool,
+    ) -> Result<()> {
+        let room = self.storage()?;
+        let freed = freed_object_bytes.map_or(0, |b| on_disk(b, room.cluster_bytes));
+        let mut budget = WriteBudget {
+            audio_bytes: on_disk(expected_audio_bytes, room.cluster_bytes),
+            album_bytes: self.album_extra_bytes(authority.root, meta, room.cluster_bytes),
+            artist_bytes: self.artist_extra_bytes(authority.root, meta, room.cluster_bytes),
+            cover_bytes: 0,
+        };
+
+        let available = u128::from(room.free_bytes) + u128::from(freed);
+        let reserve = u128::from(authority.reserve_bytes);
+        let base_bytes = budget.base_bytes();
+        if (base_bytes > 0 || require_reserve_when_empty) && available < base_bytes + reserve {
+            return Err(DeviceError::NoSpace);
+        }
+
+        let available_for_cover = available
+            .saturating_sub(base_bytes + reserve)
+            .min(u128::from(u64::MAX)) as u64;
+        budget.cover_bytes = self.album_cover_extra_bytes(
+            authority.root,
+            meta,
+            room.cluster_bytes,
+            available_for_cover,
+        )?;
+        let total_bytes = budget.total_bytes();
+        if (total_bytes > 0 || require_reserve_when_empty) && available < total_bytes + reserve {
+            return Err(DeviceError::NoSpace);
+        }
+
+        Ok(())
+    }
+
     /// Returns the extra bytes needed if `meta`'s cover art must be written to
     /// its managed `0xBA03` album (0 when the primary album already holds the
     /// exact cover bytes, avoiding premature `NoSpace` rejections).
@@ -1783,8 +1889,8 @@ impl DeviceSession for ZuneSession {
         progress: &dyn Progress,
     ) -> Result<Object> {
         // Strictly pre-publish checks: NotAuthorised, NoSpace, Unsupported,
-        // DigestMismatch (on source reader), Conflict (on old target), and
-        // pre-transfer Cancelled leave the device completely untouched.
+        // Conflict (on old target), pre-transfer Cancelled, and 0-byte
+        // DigestMismatch leave the device completely untouched.
         self.authorised(authority)?;
         let expected_bytes = put.expected.signature.bytes;
         if expected_bytes > u64::from(u32::MAX) {
@@ -1795,43 +1901,16 @@ impl DeviceSession for ZuneSession {
             self.ensure_artists_loaded(authority.root)?;
         }
 
-        let room = self.storage()?;
-        let freed = put
+        let freed_bytes = put
             .replaces
             .filter(|old| old.delete_first)
-            .map_or(0, |old| on_disk(old.signature.bytes, room.cluster_bytes));
-        let album_extra = put.metadata.and_then(|m| m.album_token).map_or(0, |tok| {
-            let wire = ritornel_album_token(authority.root, tok);
-            let exists = self
-                .albums
-                .as_ref()
-                .is_some_and(|(_, albums)| albums.iter().any(|a| a.token == wire));
-            if exists { 0 } else { room.cluster_bytes }
-        });
-        let artist_extra =
-            self.artist_extra_bytes(authority.root, put.metadata, room.cluster_bytes);
-        let base_needed = on_disk(expected_bytes, room.cluster_bytes)
-            .saturating_add(album_extra)
-            .saturating_add(artist_extra)
-            .saturating_add(authority.reserve_bytes);
-        let available = room.free_bytes.saturating_add(freed);
-        if available < base_needed {
-            return Err(DeviceError::NoSpace);
-        }
-        let cover_extra = self.album_cover_extra_bytes(
-            authority.root,
-            put.metadata,
-            room.cluster_bytes,
-            available.saturating_sub(base_needed),
-        )?;
-        if available < base_needed.saturating_add(cover_extra) {
-            return Err(DeviceError::NoSpace);
-        }
+            .map(|old| old.signature.bytes);
+        self.check_write_budget(authority, expected_bytes, put.metadata, freed_bytes, true)?;
         if progress.cancelled() {
             return Err(DeviceError::Cancelled);
         }
 
-        // Verify replacement target exists and matches before staging or mutating.
+        // Verify replacement target exists and matches before mutating.
         let replaced = match put.replaces {
             Some(old) => {
                 let puoid = Self::persistent_id(old.key)?;
@@ -1855,11 +1934,15 @@ impl DeviceSession for ZuneSession {
             None => None,
         };
 
-        // Stage and verify the source reader's exact byte length & BLAKE3 digest
-        // before sending anything to the device.
-        let staged = stage_upload(put.reader, expected_bytes, progress)?;
-        if staged.digest != put.expected.digest {
-            return Err(DeviceError::DigestMismatch);
+        // Empty uploads carry no data chunks, so verify EOF and the empty
+        // BLAKE3 digest up front before touching USB. Non-empty uploads stream
+        // chunk by chunk in O(1) memory and verify length + digest before
+        // releasing the final chunk.
+        if expected_bytes == 0 {
+            probe_eof(put.reader, progress)?;
+            if Digest(*blake3::hash(&[]).as_bytes()) != put.expected.digest {
+                return Err(DeviceError::DigestMismatch);
+            }
         }
 
         // From this point on, device mutation begins. Never return the three
@@ -1921,7 +2004,12 @@ impl DeviceSession for ZuneSession {
                 }
             };
 
-            if let Err(err) = self.transport.send_object_staged(staged, progress) {
+            if let Err(err) = self.transport.send_object_stream(
+                put.reader,
+                expected_bytes,
+                put.expected.digest,
+                progress,
+            ) {
                 self.rollback_new_handle(authority.root, new_handle);
                 return Err(err);
             }
@@ -1992,22 +2080,7 @@ impl DeviceSession for ZuneSession {
         self.authorised(authority)?;
         self.ensure_albums_loaded(authority.root)?;
         self.ensure_artists_loaded(authority.root)?;
-        let room = self.storage()?;
-        let artist_extra =
-            self.artist_extra_bytes(authority.root, Some(metadata), room.cluster_bytes);
-        let base_needed = artist_extra.saturating_add(authority.reserve_bytes);
-        if artist_extra > 0 && room.free_bytes < base_needed {
-            return Err(DeviceError::NoSpace);
-        }
-        let cover_extra = self.album_cover_extra_bytes(
-            authority.root,
-            Some(metadata),
-            room.cluster_bytes,
-            room.free_bytes.saturating_sub(base_needed),
-        )?;
-        if cover_extra > 0 && room.free_bytes < base_needed.saturating_add(cover_extra) {
-            return Err(DeviceError::NoSpace);
-        }
+        self.check_write_budget(authority, 0, Some(metadata), None, false)?;
         let (_, handle) = match self.handle_for(key) {
             Ok(found) => found,
             Err(DeviceError::NotFound) => return Err(DeviceError::Conflict(None)),

@@ -4,17 +4,16 @@
 //! [`PtpTransport`] so [`crate::session::ZuneSession`] can be tested completely
 //! offline against an in-memory responder as well as live over USB.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::channel::oneshot;
+use futures::channel::{mpsc, oneshot};
 use futures::executor::block_on;
 use futures::future::{Either, select};
 use futures::{Stream, StreamExt};
@@ -167,63 +166,209 @@ pub(crate) enum PropValue {
     Bytes(Vec<u8>),
 }
 
-/// Verified upload chunks staged from a synchronous [`Read`] before issuing
-/// `SendObjectPropList`, so length/digest mismatches fail before touching USB.
-#[derive(Debug, Clone)]
-pub(crate) struct StagedUpload {
-    pub(crate) chunks: Vec<Bytes>,
-    pub(crate) bytes: u64,
-    pub(crate) digest: Digest,
-}
-
-/// Reads `reader` in [`UPLOAD_CHUNK_BYTES`] chunks while computing its BLAKE3
-/// digest and checking cancellation and `expected_bytes`.
-pub(crate) fn stage_upload(
-    reader: &mut dyn Read,
-    expected_bytes: u64,
-    progress: &dyn Progress,
-) -> Result<StagedUpload> {
-    let mut chunks = Vec::new();
-    let mut hasher = blake3::Hasher::new();
-    let mut total: u64 = 0;
-    let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
+/// Verifies that `reader` is at EOF by probing a single byte, retrying
+/// `Interrupted` and honouring `progress.cancelled()`.
+pub(crate) fn probe_eof(reader: &mut dyn Read, progress: &dyn Progress) -> Result<()> {
+    let mut extra = [0u8; 1];
     loop {
         if progress.cancelled() {
             return Err(DeviceError::Cancelled);
         }
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            let Some(tail) = buf.get_mut(filled..) else {
-                break;
-            };
-            match reader.read(tail) {
-                Ok(0) => break,
-                Ok(n) => {
-                    filled += n;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(DeviceError::Io(err)),
+        match reader.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(DeviceError::DigestMismatch),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(DeviceError::Io(err)),
+        }
+    }
+}
+
+/// `Send + Unpin` chunk stream fed incrementally from the calling thread so
+/// synchronous [`Read`] sources stream directly to USB in O(1) memory.
+pub(crate) struct UploadStream {
+    rx: mpsc::Receiver<std::result::Result<Bytes, io::Error>>,
+    sent: Arc<AtomicU64>,
+}
+
+impl Stream for UploadStream {
+    type Item = std::result::Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.rx).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                self.sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                Poll::Ready(Some(Ok(chunk)))
             }
+            other => other,
         }
-        if filled == 0 {
+    }
+}
+
+fn abort_io_error(err: &DeviceError) -> io::Error {
+    let kind = match err {
+        DeviceError::Cancelled => io::ErrorKind::Interrupted,
+        DeviceError::DigestMismatch => io::ErrorKind::InvalidData,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, "upload stream aborted")
+}
+
+fn read_next_verified_chunk(
+    reader: &mut dyn Read,
+    buf: &mut [u8],
+    hasher: &mut blake3::Hasher,
+    total: &mut u64,
+    expected_bytes: u64,
+    expected_digest: Digest,
+    progress: &dyn Progress,
+) -> Result<(Bytes, bool)> {
+    let want = buf
+        .len()
+        .min(usize::try_from(expected_bytes - *total).unwrap_or(usize::MAX));
+    let mut filled = 0usize;
+    while filled < want {
+        if progress.cancelled() {
+            return Err(DeviceError::Cancelled);
+        }
+        let Some(tail) = buf.get_mut(filled..want) else {
             break;
+        };
+        match reader.read(tail) {
+            Ok(0) => return Err(DeviceError::DigestMismatch),
+            Ok(n) if n <= tail.len() => filled += n,
+            Ok(_) => return Err(bad_data("upload reader exceeded requested buffer length")),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(DeviceError::Io(err)),
         }
-        total = total.saturating_add(filled as u64);
-        if total > expected_bytes {
+    }
+    let slice = buf.get(..filled).unwrap_or_default();
+    *total = total.saturating_add(filled as u64);
+    hasher.update(slice);
+    let is_last = *total == expected_bytes;
+    if is_last {
+        probe_eof(reader, progress)?;
+        if Digest(*hasher.finalize().as_bytes()) != expected_digest {
             return Err(DeviceError::DigestMismatch);
         }
-        let slice = buf.get(..filled).unwrap_or_default();
-        hasher.update(slice);
-        chunks.push(Bytes::copy_from_slice(slice));
     }
-    if total != expected_bytes {
-        return Err(DeviceError::DigestMismatch);
+    Ok((Bytes::copy_from_slice(slice), is_last))
+}
+
+/// Streams `reader` into an async MTP `SendObject` future in fixed-size chunks
+/// (`UPLOAD_CHUNK_BYTES`) with O(1) memory overhead, verifying exact byte length
+/// and BLAKE3 digest before releasing the final chunk.
+pub(crate) fn drive_upload_stream<F, E>(
+    reader: &mut dyn Read,
+    expected_bytes: u64,
+    expected_digest: Digest,
+    progress: &dyn Progress,
+    start: impl FnOnce(UploadStream) -> F,
+    map_err: impl FnOnce(E) -> DeviceError,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+{
+    if expected_bytes == 0 {
+        probe_eof(reader, progress)?;
+        if Digest(*blake3::hash(&[]).as_bytes()) != expected_digest {
+            return Err(DeviceError::DigestMismatch);
+        }
     }
-    Ok(StagedUpload {
-        chunks,
-        bytes: total,
-        digest: Digest(*hasher.finalize().as_bytes()),
-    })
+
+    let (tx, rx) = mpsc::channel(0);
+    let sent = Arc::new(AtomicU64::new(0));
+    let stream = UploadStream {
+        rx,
+        sent: Arc::clone(&sent),
+    };
+    let mut fut = std::pin::pin!(start(stream));
+    let mut tx = (expected_bytes > 0).then_some(tx);
+    let chunk_cap =
+        UPLOAD_CHUNK_BYTES.min(usize::try_from(expected_bytes).unwrap_or(UPLOAD_CHUNK_BYTES));
+    let mut buf = vec![0u8; chunk_cap];
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    let mut digest_verified = expected_bytes == 0;
+    let mut stream_error: Option<DeviceError> = None;
+    let mut last_reported: u64 = 0;
+
+    let report_progress = |last: &mut u64| {
+        let now = sent.load(Ordering::Relaxed);
+        if now > *last {
+            *last = now;
+            progress.written(now);
+        }
+    };
+
+    let result = block_on(futures::future::poll_fn(|cx| {
+        loop {
+            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                report_progress(&mut last_reported);
+                return Poll::Ready(res);
+            }
+            report_progress(&mut last_reported);
+
+            let Some(sender) = tx.as_mut() else {
+                return Poll::Pending;
+            };
+            match sender.poll_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => {
+                    tx = None;
+                    continue;
+                }
+                Poll::Ready(Ok(())) => {}
+            }
+
+            match read_next_verified_chunk(
+                reader,
+                &mut buf,
+                &mut hasher,
+                &mut total,
+                expected_bytes,
+                expected_digest,
+                progress,
+            ) {
+                Ok((chunk, is_last)) => {
+                    let _ = sender.start_send(Ok(chunk));
+                    if is_last {
+                        digest_verified = true;
+                        tx = None;
+                    }
+                }
+                Err(err) => {
+                    let _ = sender.start_send(Err(abort_io_error(&err)));
+                    stream_error = Some(err);
+                    tx = None;
+                }
+            }
+        }
+    }));
+
+    match result {
+        Ok(()) => {
+            if let Some(err) = stream_error {
+                return Err(err);
+            }
+            if total != expected_bytes
+                || !digest_verified
+                || sent.load(Ordering::Relaxed) != expected_bytes
+            {
+                return Err(DeviceError::DigestMismatch);
+            }
+            if last_reported < expected_bytes || expected_bytes == 0 {
+                progress.written(expected_bytes);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let mapped = map_err(err);
+            if matches!(mapped, DeviceError::Detached) {
+                return Err(DeviceError::Detached);
+            }
+            Err(stream_error.unwrap_or(mapped))
+        }
+    }
 }
 
 /// Narrow synchronous PTP/MTP transport implemented by [`MtpRsTransport`] (live
@@ -252,7 +397,13 @@ pub(crate) trait PtpTransport: Send {
         filename: &str,
     ) -> Result<u32>;
     fn send_object_bytes(&mut self, data: &[u8]) -> Result<()>;
-    fn send_object_staged(&mut self, staged: StagedUpload, progress: &dyn Progress) -> Result<()>;
+    fn send_object_stream(
+        &mut self,
+        reader: &mut dyn Read,
+        expected_bytes: u64,
+        expected_digest: Digest,
+        progress: &dyn Progress,
+    ) -> Result<()>;
     fn delete_object(&mut self, handle: u32) -> Result<()>;
     fn set_object_prop_value(&mut self, handle: u32, prop: u16, data: &[u8]) -> Result<()>;
     fn get_object_prop_value(&mut self, handle: u32, prop: u16) -> Result<Vec<u8>>;
@@ -686,36 +837,6 @@ pub(crate) fn map_neutral_error(error: mtp_rs::Error) -> DeviceError {
     }
 }
 
-/// `Send + Unpin` chunk stream that honours an atomic cancel flag and tracks
-/// bytes yielded for live progress reporting on the calling thread.
-struct UploadChunkStream {
-    chunks: VecDeque<Bytes>,
-    sent: Arc<AtomicU64>,
-    cancelled: Arc<AtomicBool>,
-    aborted: Arc<AtomicBool>,
-}
-
-impl Stream for UploadChunkStream {
-    type Item = std::result::Result<Bytes, io::Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            self.aborted.store(true, Ordering::Relaxed);
-            return Poll::Ready(Some(Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "upload cancelled",
-            ))));
-        }
-        match self.chunks.pop_front() {
-            Some(chunk) => {
-                self.sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            None => Poll::Ready(None),
-        }
-    }
-}
-
 impl PtpTransport for MtpRsTransport {
     fn get_device_info(&mut self) -> Result<PtpDeviceInfo> {
         let info = block_on(self.session()?.get_device_info()).map_err(map_ptp_error)?;
@@ -844,39 +965,22 @@ impl PtpTransport for MtpRsTransport {
         block_on(self.session()?.send_object(data)).map_err(map_ptp_error)
     }
 
-    fn send_object_staged(&mut self, staged: StagedUpload, progress: &dyn Progress) -> Result<()> {
+    fn send_object_stream(
+        &mut self,
+        reader: &mut dyn Read,
+        expected_bytes: u64,
+        expected_digest: Digest,
+        progress: &dyn Progress,
+    ) -> Result<()> {
         let session = self.session()?;
-        let sent = Arc::new(AtomicU64::new(0));
-        let cancelled = Arc::new(AtomicBool::new(progress.cancelled()));
-        let aborted = Arc::new(AtomicBool::new(false));
-        let stream = UploadChunkStream {
-            chunks: VecDeque::from(staged.chunks),
-            sent: Arc::clone(&sent),
-            cancelled: Arc::clone(&cancelled),
-            aborted: Arc::clone(&aborted),
-        };
-        let mut fut = std::pin::pin!(session.send_object_stream(staged.bytes, stream));
-        let mut last_reported = 0u64;
-        let result = block_on(futures::future::poll_fn(|cx| {
-            if progress.cancelled() {
-                cancelled.store(true, Ordering::Relaxed);
-            }
-            let poll = fut.as_mut().poll(cx);
-            let now = sent.load(Ordering::Relaxed);
-            if now > last_reported {
-                last_reported = now;
-                progress.written(now);
-            }
-            poll
-        }));
-        match result {
-            Ok(()) => {
-                progress.written(staged.bytes);
-                Ok(())
-            }
-            Err(_) if aborted.load(Ordering::Relaxed) => Err(DeviceError::Cancelled),
-            Err(err) => Err(map_ptp_error(err)),
-        }
+        drive_upload_stream(
+            reader,
+            expected_bytes,
+            expected_digest,
+            progress,
+            |stream| session.send_object_stream(expected_bytes, stream),
+            map_ptp_error,
+        )
     }
 
     fn delete_object(&mut self, handle: u32) -> Result<()> {
@@ -1268,5 +1372,320 @@ mod tests {
         assert_eq!(attempts, 1);
         assert!(sleeps.is_empty());
         assert!(matches!(err, DeviceError::NoSpace));
+    }
+
+    struct RecordingProgress {
+        cancel_after: Option<u64>,
+        written: std::sync::Mutex<Vec<u64>>,
+        latest: AtomicU64,
+    }
+
+    impl RecordingProgress {
+        fn new(cancel_after: Option<u64>) -> Self {
+            Self {
+                cancel_after,
+                written: std::sync::Mutex::new(Vec::new()),
+                latest: AtomicU64::new(0),
+            }
+        }
+
+        fn recorded(&self) -> Vec<u64> {
+            self.written.lock().unwrap().clone()
+        }
+    }
+
+    impl Progress for RecordingProgress {
+        fn cancelled(&self) -> bool {
+            self.cancel_after
+                .is_some_and(|limit| self.latest.load(Ordering::Relaxed) >= limit)
+        }
+
+        fn written(&self, bytes: u64) {
+            self.latest.store(bytes, Ordering::Relaxed);
+            self.written.lock().unwrap().push(bytes);
+        }
+    }
+
+    struct CountingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        read_bytes: Arc<AtomicU64>,
+        fail_at: Option<(usize, io::ErrorKind)>,
+        interrupt_once_at: Option<usize>,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(at) = self.interrupt_once_at
+                && self.pos >= at
+            {
+                self.interrupt_once_at = None;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry me"));
+            }
+            if let Some((at, kind)) = self.fail_at
+                && self.pos >= at
+            {
+                return Err(io::Error::new(kind, "injected source read failure"));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            self.read_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn drive_upload_stream_reads_at_most_one_chunk_ahead_of_sink() {
+        let payload: Vec<u8> = (0..(UPLOAD_CHUNK_BYTES * 4 + 1234))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let digest = Digest(*blake3::hash(&payload).as_bytes());
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let mut reader = CountingReader {
+            data: &payload,
+            pos: 0,
+            read_bytes: Arc::clone(&read_bytes),
+            fail_at: None,
+            interrupt_once_at: Some(UPLOAD_CHUNK_BYTES + 17),
+        };
+        let progress = RecordingProgress::new(None);
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let max_lead = Arc::new(AtomicU64::new(0));
+
+        let received_sink = Arc::clone(&received);
+        let read_sink = Arc::clone(&read_bytes);
+        let lead_sink = Arc::clone(&max_lead);
+        drive_upload_stream(
+            &mut reader,
+            payload.len() as u64,
+            digest,
+            &progress,
+            move |mut stream| async move {
+                let mut consumed = 0u64;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(DeviceError::Io)?;
+                    consumed += chunk.len() as u64;
+                    let lead = read_sink.load(Ordering::Relaxed).saturating_sub(consumed);
+                    lead_sink.fetch_max(lead, Ordering::Relaxed);
+                    received_sink.lock().unwrap().extend_from_slice(&chunk);
+                }
+                Ok::<(), DeviceError>(())
+            },
+            |err| err,
+        )
+        .unwrap();
+
+        assert_eq!(*received.lock().unwrap(), payload);
+        assert!(
+            max_lead.load(Ordering::Relaxed) <= UPLOAD_CHUNK_BYTES as u64,
+            "stream must never read more than one chunk ahead of sink"
+        );
+        let written = progress.recorded();
+        assert!(!written.is_empty());
+        assert!(written.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(written.last().copied(), Some(payload.len() as u64));
+    }
+
+    #[test]
+    fn drive_upload_stream_rejects_mismatch_short_trailing_and_io_errors() {
+        let base = vec![0x42u8; UPLOAD_CHUNK_BYTES * 2 + 512];
+        let digest = Digest(*blake3::hash(&base).as_bytes());
+        let drain = |mut stream: UploadStream, received: Arc<AtomicU64>| async move {
+            while let Some(item) = stream.next().await {
+                let chunk = item.map_err(DeviceError::Io)?;
+                received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            Ok::<(), DeviceError>(())
+        };
+
+        // 1. Short read stops before delivering full length.
+        let short = &base[..base.len() - 10];
+        let got = Arc::new(AtomicU64::new(0));
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(short),
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(None),
+            |s| drain(s, Arc::clone(&got)),
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::DigestMismatch));
+        assert!(got.load(Ordering::Relaxed) < base.len() as u64);
+
+        // 2. Trailing byte past expected_bytes withholds the final chunk.
+        let mut long = base.clone();
+        long.push(0x99);
+        let got = Arc::new(AtomicU64::new(0));
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(&long),
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(None),
+            |s| drain(s, Arc::clone(&got)),
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::DigestMismatch));
+        assert_eq!(got.load(Ordering::Relaxed), (UPLOAD_CHUNK_BYTES * 2) as u64);
+
+        // 3. Digest mismatch on final byte withholds the final chunk.
+        let mut flipped = base.clone();
+        *flipped.last_mut().unwrap() ^= 0xff;
+        let got = Arc::new(AtomicU64::new(0));
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(&flipped),
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(None),
+            |s| drain(s, Arc::clone(&got)),
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::DigestMismatch));
+        assert_eq!(got.load(Ordering::Relaxed), (UPLOAD_CHUNK_BYTES * 2) as u64);
+
+        // 4. Mid-stream source I/O error preserves its exact ErrorKind.
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let mut failing = CountingReader {
+            data: &base,
+            pos: 0,
+            read_bytes: Arc::clone(&read_bytes),
+            fail_at: Some((UPLOAD_CHUNK_BYTES, io::ErrorKind::BrokenPipe)),
+            interrupt_once_at: None,
+        };
+        let got = Arc::new(AtomicU64::new(0));
+        let err = drive_upload_stream(
+            &mut failing,
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(None),
+            |s| drain(s, Arc::clone(&got)),
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DeviceError::Io(ref io_err) if io_err.kind() == io::ErrorKind::BrokenPipe
+        ));
+
+        // 5. Mid-stream cancellation stops reading after the first chunk.
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let mut reader = CountingReader {
+            data: &base,
+            pos: 0,
+            read_bytes: Arc::clone(&read_bytes),
+            fail_at: None,
+            interrupt_once_at: None,
+        };
+        let got = Arc::new(AtomicU64::new(0));
+        let err = drive_upload_stream(
+            &mut reader,
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(Some(UPLOAD_CHUNK_BYTES as u64)),
+            |s| drain(s, Arc::clone(&got)),
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::Cancelled));
+        assert_eq!(
+            read_bytes.load(Ordering::Relaxed),
+            UPLOAD_CHUNK_BYTES as u64
+        );
+
+        // 6. Transport Detached takes precedence over stream abort error.
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(&flipped),
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(None),
+            |mut stream| async move {
+                while let Some(item) = stream.next().await {
+                    if item.is_err() {
+                        return Err(DeviceError::Detached);
+                    }
+                }
+                Ok(())
+            },
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::Detached));
+
+        // 7. Premature Ok(()) from a transport that ignores the stream fails defensively.
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(&base),
+            base.len() as u64,
+            digest,
+            &RecordingProgress::new(None),
+            |_stream| async { Ok::<(), DeviceError>(()) },
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::DigestMismatch));
+    }
+
+    #[test]
+    fn drive_upload_stream_handles_zero_byte_uploads_and_rejects_mismatches() {
+        let empty_digest = Digest(*blake3::hash(&[]).as_bytes());
+        let progress = RecordingProgress::new(None);
+        let started = Arc::new(AtomicU64::new(0));
+        let started_ok = Arc::clone(&started);
+        drive_upload_stream(
+            &mut io::Cursor::new(&[]),
+            0,
+            empty_digest,
+            &progress,
+            move |mut stream| async move {
+                started_ok.fetch_add(1, Ordering::Relaxed);
+                assert!(stream.next().await.is_none());
+                Ok::<(), DeviceError>(())
+            },
+            |err| err,
+        )
+        .unwrap();
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+        assert_eq!(progress.recorded(), vec![0]);
+
+        // Trailing byte when expected_bytes == 0 fails before invoking the sink.
+        let started = Arc::new(AtomicU64::new(0));
+        let started_extra = Arc::clone(&started);
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(b"x"),
+            0,
+            empty_digest,
+            &RecordingProgress::new(None),
+            move |_stream| async move {
+                started_extra.fetch_add(1, Ordering::Relaxed);
+                Ok::<(), DeviceError>(())
+            },
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::DigestMismatch));
+        assert_eq!(started.load(Ordering::Relaxed), 0);
+
+        // Wrong digest when expected_bytes == 0 fails before invoking the sink.
+        let bad_digest = Digest(*blake3::hash(b"non-empty").as_bytes());
+        let started_bad = Arc::clone(&started);
+        let err = drive_upload_stream(
+            &mut io::Cursor::new(&[]),
+            0,
+            bad_digest,
+            &RecordingProgress::new(None),
+            move |_stream| async move {
+                started_bad.fetch_add(1, Ordering::Relaxed);
+                Ok::<(), DeviceError>(())
+            },
+            |err| err,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeviceError::DigestMismatch));
+        assert_eq!(started.load(Ordering::Relaxed), 0);
     }
 }
