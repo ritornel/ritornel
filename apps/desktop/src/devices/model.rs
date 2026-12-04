@@ -1235,29 +1235,16 @@ impl Devices {
         let read = net
             .rt()
             .spawn(async move { client.call::<DevicesList>(&NoParams {}).await });
-        self.list_reading.under_way = Some(cx.spawn(async move |this, cx| {
-            let answer = read.await;
-            let again = this
-                .update(cx, |devices, cx| {
-                    match flat(answer) {
-                        Ok(list) => devices.listed(list.devices, cx),
-                        Err(detail) => fail(&mut devices.list_problem, detail),
-                    }
-                    cx.notify();
-                    devices.list_reading.again
-                })
-                .unwrap_or(false);
-            if again {
-                cx.background_executor().timer(SPACING).await;
-            }
-            this.update(cx, |devices, cx| {
-                if devices.list_reading.ends() {
-                    devices.read_list(cx);
-                }
-            })
-            .ok();
-        }));
-        cx.notify();
+        self.follow(
+            cx,
+            read,
+            |devices| Some(&mut devices.list_reading),
+            |devices, answer, cx| match flat(answer) {
+                Ok(list) => devices.listed(list.devices, cx),
+                Err(detail) => fail(&mut devices.list_problem, detail),
+            },
+            Self::read_list,
+        );
     }
 
     /// The devices there are. The one chosen stays, or else the first is.
@@ -1343,36 +1330,23 @@ impl Devices {
             let left = left_by(&client, &detail, before).await;
             Ok::<_, Error>((detail, left))
         });
-        open.reading.under_way = Some(cx.spawn(async move |this, cx| {
-            let answer = read.await;
-            let again = this
-                .update(cx, |devices, cx| {
-                    match answer {
-                        Ok(Ok((detail, left))) => devices.have(id, detail, left, settled, cx),
-                        Ok(Err(error)) if code(&error) == Some(ErrorCode::NotFound) => {
-                            devices.read_list(cx);
-                        }
-                        answer => {
-                            if let (Err(detail), Some(open)) = (flat(answer), devices.opened(id)) {
-                                fail(&mut open.problem, detail);
-                            }
-                        }
-                    }
-                    cx.notify();
-                    devices.opened(id).is_some_and(|open| open.reading.again)
-                })
-                .unwrap_or(false);
-            if again {
-                cx.background_executor().timer(SPACING).await;
-            }
-            this.update(cx, |devices, cx| {
-                if devices.opened(id).is_some_and(|open| open.reading.ends()) {
-                    devices.read_detail(cx);
+        self.follow(
+            cx,
+            read,
+            move |devices| devices.opened(id).map(|open| &mut open.reading),
+            move |devices, answer, cx| match answer {
+                Ok(Ok((detail, left))) => devices.have(id, detail, left, settled, cx),
+                Ok(Err(error)) if code(&error) == Some(ErrorCode::NotFound) => {
+                    devices.read_list(cx);
                 }
-            })
-            .ok();
-        }));
-        cx.notify();
+                answer => {
+                    if let (Err(detail), Some(open)) = (flat(answer), devices.opened(id)) {
+                        fail(&mut open.problem, detail);
+                    }
+                }
+            },
+            Self::read_detail,
+        );
     }
 
     /// The device chosen, if it is `id` still.
@@ -1600,31 +1574,13 @@ impl Devices {
         };
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move { ask.read(&client).await });
-        open.rows_reading.under_way = Some(cx.spawn(async move |this, cx| {
-            let answer = read.await;
-            let again = this
-                .update(cx, |devices, cx| {
-                    devices.have_rows(id, whose, answer, cx);
-                    cx.notify();
-                    devices
-                        .opened(id)
-                        .is_some_and(|open| open.rows_reading.again)
-                })
-                .unwrap_or(false);
-            if again {
-                cx.background_executor().timer(SPACING).await;
-            }
-            this.update(cx, |devices, cx| {
-                if devices
-                    .opened(id)
-                    .is_some_and(|open| open.rows_reading.ends())
-                {
-                    devices.read_rows(cx);
-                }
-            })
-            .ok();
-        }));
-        cx.notify();
+        self.follow(
+            cx,
+            read,
+            move |devices| devices.opened(id).map(|open| &mut open.rows_reading),
+            move |devices, answer, cx| devices.have_rows(id, whose, answer, cx),
+            Self::read_rows,
+        );
     }
 
     fn have_rows(
@@ -1715,55 +1671,41 @@ impl Devices {
         let read = net
             .rt()
             .spawn(async move { read_paged(&ask, &client).await });
-        open.music_reading.under_way = Some(cx.spawn(async move |this, cx| {
-            let answer = read.await;
-            let again = this
-                .update(cx, |devices, cx| {
-                    let open = devices.opened(id)?;
-                    match flat(answer) {
-                        Ok(Some((total, rows, groups))) => {
-                            // A group that is no longer there is not asked
-                            // for again.
-                            open.music_expanded.retain(|group| {
-                                rows.iter().any(|row| {
-                                    matches!(row, SyncDeviceMusicRow::Group(row) if row.group_id == *group)
-                                })
-                            });
-                            open.music = Some(Music {
-                                total,
-                                rows,
-                                groups,
-                            });
-                            open.music_problem = None;
-                        }
-                        // The device moved between pages or open groups: keep
-                        // the last coherent list and read again.
-                        Ok(None) => {
-                            open.music_problem = None;
-                            open.music_reading.again = true;
-                        }
-                        Err(detail) => fail(&mut open.music_problem, detail),
+        self.follow(
+            cx,
+            read,
+            move |devices| devices.opened(id).map(|open| &mut open.music_reading),
+            move |devices, answer, _| {
+                let Some(open) = devices.opened(id) else {
+                    return;
+                };
+                match flat(answer) {
+                    Ok(Some((total, rows, groups))) => {
+                        // A group that is no longer there is not asked
+                        // for again.
+                        open.music_expanded.retain(|group| {
+                            rows.iter().any(|row| {
+                                matches!(row, SyncDeviceMusicRow::Group(row) if row.group_id == *group)
+                            })
+                        });
+                        open.music = Some(Music {
+                            total,
+                            rows,
+                            groups,
+                        });
+                        open.music_problem = None;
                     }
-                    cx.notify();
-                    Some(open.music_reading.again)
-                })
-                .ok()
-                .flatten()
-                .unwrap_or(false);
-            if again {
-                cx.background_executor().timer(SPACING).await;
-            }
-            this.update(cx, |devices, cx| {
-                if devices
-                    .opened(id)
-                    .is_some_and(|open| open.music_reading.ends())
-                {
-                    devices.read_music(cx);
+                    // The device moved between pages or open groups: keep
+                    // the last coherent list and read again.
+                    Ok(None) => {
+                        open.music_problem = None;
+                        open.music_reading.again = true;
+                    }
+                    Err(detail) => fail(&mut open.music_problem, detail),
                 }
-            })
-            .ok();
-        }));
-        cx.notify();
+            },
+            Self::read_music,
+        );
     }
 
     /// Groups the music on it otherwise: from the first again.
@@ -1905,35 +1847,63 @@ impl Devices {
                 }
             }
         });
-        list.reading.under_way = Some(cx.spawn(async move |this, cx| {
-            let answer = read.await;
-            let repeat = this
-                .update(cx, |devices, cx| {
-                    let list = devices.opened(id).and_then(pages)?;
-                    match flat(answer) {
-                        Ok(read) => {
-                            list.read = Some(read);
-                            list.problem = None;
-                        }
-                        Err(detail) => fail(&mut list.problem, detail),
+        self.follow(
+            cx,
+            read,
+            move |devices| {
+                devices
+                    .opened(id)
+                    .and_then(pages)
+                    .map(|list| &mut list.reading)
+            },
+            move |devices, answer, _| {
+                let Some(list) = devices.opened(id).and_then(pages) else {
+                    return;
+                };
+                match flat(answer) {
+                    Ok(read) => {
+                        list.read = Some(read);
+                        list.problem = None;
                     }
-                    cx.notify();
-                    Some(list.reading.again)
-                })
-                .ok()
-                .flatten()
-                .unwrap_or(false);
-            if repeat {
-                cx.background_executor().timer(SPACING).await;
-            }
-            this.update(cx, |devices, cx| {
-                let list = devices.opened(id).and_then(pages);
-                if list.is_some_and(|list| list.reading.ends()) {
-                    again(devices, cx);
+                    Err(detail) => fail(&mut list.problem, detail),
                 }
-            })
-            .ok();
-        }));
+            },
+            again,
+        );
+    }
+
+    /// Waits for `read`, hands its result to `apply`, and if another refresh
+    /// was requested while it was in flight waits [`SPACING`] before calling
+    /// `reread`.
+    fn follow<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        read: tokio::task::JoinHandle<T>,
+        reading: impl Fn(&mut Self) -> Option<&mut Reading> + 'static,
+        apply: impl FnOnce(&mut Self, Result<T, tokio::task::JoinError>, &mut Context<Self>) + 'static,
+        reread: fn(&mut Self, &mut Context<Self>),
+    ) {
+        if let Some(slot) = reading(self) {
+            slot.under_way = Some(cx.spawn(async move |this, cx| {
+                let answer = read.await;
+                let again = this
+                    .update(cx, |devices, cx| {
+                        apply(devices, answer, cx);
+                        cx.notify();
+                        reading(devices).is_some_and(|reading| reading.again)
+                    })
+                    .unwrap_or(false);
+                if again {
+                    cx.background_executor().timer(SPACING).await;
+                }
+                this.update(cx, |devices, cx| {
+                    if reading(devices).is_some_and(Reading::ends) {
+                        reread(devices, cx);
+                    }
+                })
+                .ok();
+            }));
+        }
         cx.notify();
     }
 
