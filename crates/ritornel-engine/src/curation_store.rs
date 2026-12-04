@@ -1598,8 +1598,6 @@ impl LibraryStore {
         let value = value.to_owned();
         let touched = Arc::new(AtomicI64::new(0));
         let slot = Arc::clone(&touched);
-        #[cfg(test)]
-        let t_dec = std::time::Instant::now();
         let written = self.write(request, move |write| {
             let connection = write.connection();
             let entity_id = entity_id_by_public(connection, kind, entity)?;
@@ -1620,8 +1618,6 @@ impl LibraryStore {
             slot.store(entity_id, Ordering::Relaxed);
             Ok(serde_json::to_string(&write.rev())?)
         })?;
-        #[cfg(test)]
-        self.record_decision_us(t_dec.elapsed().as_micros() as u64);
         let hint = match touched.load(Ordering::Relaxed) {
             0 => DirtyHint::All,
             id => DirtyHint::Entities(vec![(kind, EntityKey::from_raw(id))]),

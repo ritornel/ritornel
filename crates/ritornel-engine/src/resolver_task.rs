@@ -2831,18 +2831,6 @@ struct ExplicitJob {
 }
 
 #[cfg(test)]
-#[derive(Default, Clone, Copy, Debug)]
-pub(crate) struct PassTimings {
-    pub(crate) decision_us: u64,
-    pub(crate) sync_us: u64,
-    pub(crate) resolve_us: u64,
-    pub(crate) plan_us: u64,
-    pub(crate) commit_us: u64,
-    pub(crate) apply_us: u64,
-    pub(crate) total_us: u64,
-}
-
-#[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
     fail_next_projections: usize,
@@ -2850,7 +2838,6 @@ struct TestHooks {
     last_pass_was_full: Option<bool>,
     last_pass_items: usize,
     stale_retries: usize,
-    last_timings: PassTimings,
 }
 
 #[derive(Default)]
@@ -3253,8 +3240,6 @@ fn run_projection_cycle(
 ) -> Result<Option<(Written, Resolved)>, Error> {
     let mut tries = 0usize;
     loop {
-        #[cfg(test)]
-        let t_cycle = std::time::Instant::now();
         if let Some(cancel) = &job.cancel {
             cancel.check()?;
         }
@@ -3276,8 +3261,6 @@ fn run_projection_cycle(
                 (cat_rev, proj_rev)
             }
         };
-        #[cfg(test)]
-        let sync_us = t_cycle.elapsed().as_micros() as u64;
         let Some(state) = resident.as_mut() else {
             return Err(Error::Corrupt("resident catalog missing after hydrate"));
         };
@@ -3302,8 +3285,6 @@ fn run_projection_cycle(
             return Ok(None);
         }
 
-        #[cfg(test)]
-        let t_resolve = std::time::Instant::now();
         let resolved = state.index.resolve_dirty(
             &state.library,
             policy,
@@ -3312,15 +3293,11 @@ fn run_projection_cycle(
             job.force_full || job.wipe_display || versions_stale || !state.pending_facts.is_empty(),
         );
         #[cfg(test)]
-        let resolve_us = t_resolve.elapsed().as_micros() as u64;
-        #[cfg(test)]
         {
             let mut ctrl = shared.ctrl();
             ctrl.test_hooks.last_pass_was_full = Some(resolved.scope.full);
             ctrl.test_hooks.last_pass_items = resolved.scope.items.len();
         }
-        #[cfg(test)]
-        let t_plan = std::time::Instant::now();
         let plan = Plan::for_scope(
             resolved.resolution,
             resolved.scope,
@@ -3330,8 +3307,6 @@ fn run_projection_cycle(
             policy.version,
             (state.pending_facts.clone(), job.wipe_display),
         );
-        #[cfg(test)]
-        let plan_us = t_plan.elapsed().as_micros() as u64;
         if plan.is_empty() && !behind && !job.wipe_display {
             if !state.index.is_seeded() {
                 state.index.seed_from_full(resolved.commit_state);
@@ -3339,8 +3314,6 @@ fn run_projection_cycle(
             return Ok(None);
         }
         let new_entities = plan.new_entities();
-        #[cfg(test)]
-        let t_commit = std::time::Instant::now();
         match shared.store.commit_catalog_projection(
             job.request,
             target_cat_rev,
@@ -3349,12 +3322,8 @@ fn run_projection_cycle(
             move |projection, allocated| plan.project(projection, allocated),
         ) {
             Ok(commit) => {
-                #[cfg(test)]
-                let commit_us = t_commit.elapsed().as_micros() as u64;
                 if let (Some(patch), Some(delta)) = (commit.output, commit.delta) {
                     let done = patch.resolved;
-                    #[cfg(test)]
-                    let t_apply = std::time::Instant::now();
                     state.apply_committed(
                         policy,
                         commit.written.revision,
@@ -3363,18 +3332,6 @@ fn run_projection_cycle(
                         delta,
                         resolved.commit_state,
                     );
-                    #[cfg(test)]
-                    {
-                        let apply_us = t_apply.elapsed().as_micros() as u64;
-                        let total_us = t_cycle.elapsed().as_micros() as u64;
-                        let mut ctrl = shared.ctrl();
-                        ctrl.test_hooks.last_timings.sync_us = sync_us;
-                        ctrl.test_hooks.last_timings.resolve_us = resolve_us;
-                        ctrl.test_hooks.last_timings.plan_us = plan_us;
-                        ctrl.test_hooks.last_timings.commit_us = commit_us;
-                        ctrl.test_hooks.last_timings.apply_us = apply_us;
-                        ctrl.test_hooks.last_timings.total_us = total_us;
-                    }
                     return Ok(Some((commit.written, done)));
                 }
                 *resident = None;
@@ -4371,21 +4328,6 @@ impl LibraryStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn last_catalog_pass_timings(&self) -> PassTimings {
-        self.resolver().shared.ctrl().test_hooks.last_timings
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_decision_us(&self, us: u64) {
-        self.resolver()
-            .shared
-            .ctrl()
-            .test_hooks
-            .last_timings
-            .decision_us = us;
-    }
-
-    #[cfg(test)]
     pub fn last_catalog_pass_stats(&self) -> (Option<bool>, usize, usize) {
         self.resolver().last_pass_stats()
     }
@@ -4602,211 +4544,5 @@ mod tests {
             !std::sync::Arc::ptr_eq(&cache_after, &cache_edit),
             "catalog edit must refresh evidence cache"
         );
-    }
-
-    #[test]
-    #[ignore = "release-mode latency benchmark on invented library"]
-    fn bench_invent_interactive_edits() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
-
-        use ritornel_contract::{ListKind, Query};
-
-        let scratch = crate::testing::Scratch::new();
-        let clock: Arc<dyn crate::Clock> = Arc::new(crate::SystemClock);
-        let entropy: Arc<dyn crate::Entropy> = Arc::new(crate::OsEntropy);
-        let servers = crate::ServerStore::open(
-            &scratch.path().join("server.db"),
-            Arc::clone(&clock),
-            Arc::clone(&entropy),
-        )
-        .unwrap();
-        let (identity, _) = servers.ensure_identity("bench-hub").unwrap();
-        let (store, _) = crate::LibraryStore::create(
-            &scratch.path().join("library.db"),
-            &identity,
-            req("library.create"),
-            |_| String::new(),
-            Arc::clone(&clock),
-            Arc::clone(&entropy),
-        )
-        .unwrap();
-        let t_seed = Instant::now();
-        let invented = crate::invent::seed(
-            &store,
-            &servers,
-            &crate::invent::Plan {
-                albums: 2_000,
-                seed: 11,
-                root: scratch.path().join("root"),
-                now_ms: clock.now_ms(),
-                cover_sides: (16, 16),
-            },
-            |_, _| {},
-        )
-        .unwrap();
-        eprintln!(
-            "seeded: {} artists, {} groups, {} releases, {} tracks in {:.2}s",
-            invented.artists,
-            invented.groups,
-            invented.releases,
-            invented.tracks,
-            t_seed.elapsed().as_secs_f64()
-        );
-
-        let t_hydrate = Instant::now();
-        store.resolve(req("bench.hydrate")).unwrap();
-        let needs_review: i64 = store
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT count(*) FROM identity_decision WHERE needs_review = 1",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .unwrap();
-        eprintln!(
-            "initial hydrate + resolve: {:.2} ms (needs_review decisions: {needs_review})",
-            t_hydrate.elapsed().as_secs_f64() * 1000.0
-        );
-
-        let releases: Vec<Id> = store
-            .read(|c| {
-                let mut stmt = c.prepare(
-                    "SELECT DISTINCT rel.public_id
-                     FROM release rel
-                     JOIN track_appearance ta ON ta.release_id = rel.id
-                     JOIN assignment a ON a.appearance_id = ta.id AND a.superseded_at_ms IS NULL
-                     LEFT JOIN entity_successor s ON s.entity_id = rel.id
-                     WHERE s.entity_id IS NULL
-                     ORDER BY rel.id LIMIT 80",
-                )?;
-                Ok(stmt
-                    .query_map([], |r| Ok(Id::from_bytes(r.get(0)?)))?
-                    .collect::<Result<_, _>>()?)
-            })
-            .unwrap();
-
-        let pct = |mut v: Vec<u64>, p: usize| -> f64 {
-            v.sort_unstable();
-            let idx = (v.len().saturating_sub(1) * p) / 100;
-            v[idx] as f64 / 1000.0
-        };
-
-        let run_batch = |label: &str, slice: &[Id]| {
-            let mut dec = Vec::new();
-            let mut pass = Vec::new();
-            let mut e2e = Vec::new();
-            let mut sync = Vec::new();
-            let mut resolve = Vec::new();
-            let mut plan = Vec::new();
-            let mut commit = Vec::new();
-            let mut apply = Vec::new();
-            let mut items = Vec::new();
-            for (i, &rel) in slice.iter().enumerate() {
-                let t0 = Instant::now();
-                let out = store
-                    .set_metadata_edit(
-                        req("edit.set"),
-                        Kind::Release,
-                        rel,
-                        "album",
-                        &format!("Bench {label} {i}"),
-                    )
-                    .unwrap();
-                let total_e2e = t0.elapsed().as_micros() as u64;
-                assert!(out.projected, "edit {i} must project");
-                let (was_full, n_items, retries) = store.last_catalog_pass_stats();
-                assert_eq!(was_full, Some(false), "edit {i} must be incremental");
-                let tm = store.last_catalog_pass_timings();
-                dec.push(tm.decision_us);
-                pass.push(tm.total_us);
-                e2e.push(total_e2e);
-                sync.push(tm.sync_us);
-                resolve.push(tm.resolve_us);
-                plan.push(tm.plan_us);
-                commit.push(tm.commit_us);
-                apply.push(tm.apply_us);
-                items.push(n_items as u64);
-                let _ = retries;
-            }
-            let big = items.iter().filter(|&&n| n > 500).count();
-            eprintln!(
-                "[{label}] n={} items(med={:.0},max={:.0},big>500={big}) | decision med={:.2}ms p95={:.2}ms max={:.2}ms | pass med={:.2}ms p95={:.2}ms max={:.2}ms | e2e med={:.2}ms p95={:.2}ms",
-                slice.len(),
-                pct(items.clone(), 50) * 1000.0,
-                pct(items.clone(), 100) * 1000.0,
-                pct(dec.clone(), 50),
-                pct(dec.clone(), 95),
-                pct(dec, 100),
-                pct(pass.clone(), 50),
-                pct(pass.clone(), 95),
-                pct(pass.clone(), 100),
-                pct(e2e.clone(), 50),
-                pct(e2e, 95),
-            );
-            let small_pass: Vec<u64> = pass
-                .iter()
-                .zip(&items)
-                .filter(|&(_, &n)| n <= 500)
-                .map(|(&p, _)| p)
-                .collect();
-            if !small_pass.is_empty() && big > 0 {
-                eprintln!(
-                    "  typical clusters (<=500 items, n={}): pass med={:.2}ms p95={:.2}ms max={:.2}ms",
-                    small_pass.len(),
-                    pct(small_pass.clone(), 50),
-                    pct(small_pass.clone(), 95),
-                    pct(small_pass, 100),
-                );
-            }
-            eprintln!(
-                "  breakdown p50/p95 (ms): sync={:.2}/{:.2} resolve={:.2}/{:.2} plan={:.2}/{:.2} commit={:.2}/{:.2} apply={:.2}/{:.2}",
-                pct(sync.clone(), 50),
-                pct(sync, 95),
-                pct(resolve.clone(), 50),
-                pct(resolve, 95),
-                pct(plan.clone(), 50),
-                pct(plan, 95),
-                pct(commit.clone(), 50),
-                pct(commit, 95),
-                pct(apply.clone(), 50),
-                pct(apply, 95),
-            );
-        };
-
-        // Warm up 5 edits, then measure 30 normal edits.
-        run_batch("warmup", &releases[0..5]);
-        run_batch("normal", &releases[5..35]);
-
-        // Now measure 30 edits under background reader + listen-writer contention.
-        let stop = Arc::new(AtomicBool::new(false));
-        std::thread::scope(|s| {
-            let stop_r = Arc::clone(&stop);
-            let r_store = &store;
-            let reader = s.spawn(move || {
-                while !stop_r.load(Ordering::Relaxed) {
-                    let _ = r_store.list_open(ListKind::Albums, &Query::default());
-                    let _ = r_store.stats();
-                }
-            });
-            let stop_w = Arc::clone(&stop);
-            let w_store = &store;
-            let writer = s.spawn(move || {
-                while !stop_w.load(Ordering::Relaxed) {
-                    let _ = w_store.write(req("listen.record"), |w| {
-                        w.mark_non_catalog();
-                        w.changes_nothing_shown();
-                        Ok(String::new())
-                    });
-                    std::thread::sleep(Duration::from_millis(3));
-                }
-            });
-            run_batch("bg-contention", &releases[35..65]);
-            stop.store(true, Ordering::Relaxed);
-            reader.join().unwrap();
-            writer.join().unwrap();
-        });
     }
 }
