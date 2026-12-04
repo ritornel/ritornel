@@ -1096,16 +1096,13 @@ fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
     BoxShadow::new(px(0.), px(y), Hsla::from(color)).blur_radius(px(blur / 2.))
 }
 
-/// How tall each row of a corner's sliver is: a pixel of a Retina screen.
-const SLIVER_ROW: f32 = 0.5;
-
 /// A box's outer shadow, drawn only outside it, as CSS draws one: GPUI
 /// draws a shadow under the box too, which would darken a see-through
 /// card from within. The shadow is clipped to four strips round the box,
 /// as far as GPUI draws it (three deviations of its blur past its shape),
-/// and to the slivers outside its rounded corners, in rows a pixel tall
-/// that each run in to where the corner's curve meets the row's outer
-/// side; what of a row lies inside the curve is under the card's edge.
+/// and to a square at each rounded corner. What of a square lies inside
+/// the curve is under the card's frost, which is opaque, so only what is
+/// outside the curve is seen.
 fn outside(shadow: BoxShadow, width: f32, height: f32, radius: f32) -> Vec<gpui::Div> {
     let reach = 3. * f32::from(shadow.blur_radius)
         + f32::from(shadow.spread_radius)
@@ -1137,20 +1134,12 @@ fn outside(shadow: BoxShadow, width: f32, height: f32, radius: f32) -> Vec<gpui:
         strip(-reach, 0., reach, height),
         strip(width, 0., reach, height),
     ];
-    let mut y = 0.;
-    while y < radius {
-        let h = SLIVER_ROW.min(radius - y);
-        let rise = radius - y;
-        let x = radius - (radius * radius - rise * rise).max(0.).sqrt();
-        if x > 0.01 {
-            let bottom = height - y - h;
-            strips.push(strip(0., y, x, h));
-            strips.push(strip(width - x, y, x, h));
-            strips.push(strip(0., bottom, x, h));
-            strips.push(strip(width - x, bottom, x, h));
-        }
-        y += SLIVER_ROW;
-    }
+    strips.extend([
+        strip(0., 0., radius, radius),
+        strip(width - radius, 0., radius, radius),
+        strip(0., height - radius, radius, radius),
+        strip(width - radius, height - radius, radius, radius),
+    ]);
     strips
 }
 
