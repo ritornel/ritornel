@@ -12,11 +12,12 @@ use ritornel_engine::transcode::{
 };
 use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
-use crate::dispatch::{Core, Stores};
+use crate::dispatch::{Core, CoreServices, Stores, Transcodes};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
@@ -61,8 +62,8 @@ fn takes_computer_name(current: &str, computer: &str, legacy: Option<&str>) -> b
     current == DEFAULT_NAME || (legacy == Some(current) && current != computer)
 }
 
-/// Ends a server's transports when it is dropped. After a stop there are
-/// none, and this does nothing.
+/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`].
+/// After a clean stop the shutdown steps are idempotent no-ops.
 #[derive(Debug)]
 struct Transports(Arc<Core>);
 
@@ -72,22 +73,11 @@ impl Drop for Transports {
     }
 }
 
-/// A task of the server's own, ended when the server stops or is dropped,
-/// so that it never outlives the server it holds.
-#[derive(Debug)]
-struct Task(tokio::task::JoinHandle<()>);
-
-impl Drop for Task {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// A running server.
 #[derive(Debug)]
 pub struct Server {
     core: Arc<Core>,
-    transcodes: Arc<crate::dispatch::Transcodes>,
+    transcodes: Arc<Transcodes>,
     /// The worker that runs jobs.
     worker: Worker,
     /// The player's control loop and the delivery of listens.
@@ -99,17 +89,10 @@ pub struct Server {
     /// The threads that tend the players and folders synced from here.
     #[cfg(feature = "portable-sync")]
     synced: crate::devices::Tending,
-    /// What follows a satellite's hub and tells its clients when the hub
-    /// is away, or back.
-    hub: Task,
-    /// What follows the devices a hub finds.
-    devices: Task,
-    /// What lets a hub's machine sleep again once no linked server is
-    /// active.
-    awake: Task,
-    /// Removes the staged imports that have expired.
-    sweep: Task,
-    moves: Task,
+    /// Server-owned background loops (`moves`, `hub`, `devices`, `awake`,
+    /// `sweep`), cancelled via `core.begin_shutdown()` and joined on stop
+    /// (and aborted on drop if never stopped).
+    background: JoinSet<()>,
     transports: Transports,
     listening: Listening,
     bounds: Bounds,
@@ -353,50 +336,59 @@ impl Server {
         }
 
         let listener = listener::bind(listen).await?;
+        let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let store = Arc::new(store);
         let transcode_cache = TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
         let transcode_pool =
             TranscodePool::new(store.clone(), transcode_cache, run.transcode.workers)?;
-        let stores = Stores::new(store, library);
-        let core = Arc::new(Core::new(
-            stores, &identity, dir, verifier, clock, entropy, bounds,
-        )?);
-        core.set_audio_telemetry(audio_telemetry);
-        if let Some(player) = player {
-            core.set_player(player);
-        }
-        core.follow_awake_at_start(run.keep_awake);
-        // Before a move left unfinished is taken up again: it may be theirs.
-        core.start_external_players(listener.local_addr().map_err(Error::Runtime)?, boot_id)?;
-        core.set_lastfm(crate::lastfm::Lastfm::new(run.lastfm, dir.root()));
-        if let Some(catalogue) = crate::dispatch::catalogue(run.musicbrainz_url.as_deref()) {
-            core.set_catalogue(catalogue);
-        }
-        core.set_watch(run.watch);
-        core.set_backups(crate::backup::Backups::new(run.backup_dir));
-        core.set_cache_bytes(run.cache_bytes);
-        core.set_audio_pace(run.audio_pace);
-        core.set_start_up(crate::dispatch::StartUp {
-            listen,
-            log_level: run.log_level.unwrap_or(tracing::Level::INFO),
-            origins: run.origins,
-        });
-        let transcodes = Arc::new(crate::dispatch::Transcodes {
+        let transcodes = Arc::new(Transcodes {
             pool: Arc::new(transcode_pool),
             config: run.transcode,
             encoders: probe_encoders().await,
             origins: run.origins,
         });
-        core.attach_transcodes(&transcodes);
-        let moves = Task(core.start_moves());
+        let stores = Stores::new(store, library);
+        let core = Core::new(
+            stores,
+            &identity,
+            dir,
+            verifier,
+            clock,
+            entropy,
+            CoreServices {
+                bounds,
+                private_port: listen.is_private().then_some(endpoint.port()),
+                audio_telemetry,
+                audio_pace: run.audio_pace,
+                lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
+                catalogue: crate::dispatch::catalogue(run.musicbrainz_url.as_deref()),
+                watch: Some(crate::watch::Watching::new(run.watch)),
+                backups: Some(crate::backup::Backups::new(run.backup_dir)),
+                transcodes: Some(Arc::downgrade(&transcodes)),
+                cache_bytes: run.cache_bytes,
+                start_up: crate::dispatch::StartUp {
+                    listen,
+                    log_level: run.log_level.unwrap_or(tracing::Level::INFO),
+                    origins: run.origins,
+                },
+                external_start: Some((endpoint, boot_id)),
+                external_players: run.external_players,
+                keep_awake: run.keep_awake,
+                #[cfg(feature = "portable-sync")]
+                devices: run.devices,
+            },
+        )?;
+        if let Some(player) = player {
+            core.set_player(player);
+        }
+        core.tidy_audio_cache();
+        // Before a move left unfinished is taken up again: it may be theirs.
+        core.start_external_players()?;
+        let mut background = JoinSet::new();
+        background.spawn(Arc::clone(&core).run_moves());
         let listening = Listening::start(Arc::clone(&core), tickets, listener, listen, bounds)?;
         info!(endpoint = %listening.endpoint(), "listening");
-        if listen.is_private() {
-            core.set_private_port(listening.endpoint().port());
-        }
-        if let Some(manual) = run.external_players {
-            core.configure_discovery(listen, manual);
-        }
+        core.start_discovery();
         if listen.is_private() {
             warn!(
                 "listening on the private network: credentials require loopback or TLS; plain \
@@ -407,19 +399,16 @@ impl Server {
         // Before any job is claimed: a run of a device that an earlier run of
         // the server left open is closed first.
         #[cfg(feature = "portable-sync")]
-        let synced = crate::devices::Tending::start(Arc::clone(&core), run.devices, boot_id)
-            .map_err(Error::Runtime)?;
+        let synced = crate::devices::Tending::start(Arc::clone(&core)).map_err(Error::Runtime)?;
         let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
         let playback = playback::Workers::start(Arc::clone(&core), run.playback, boot_id)
             .map_err(Error::Runtime)?;
         let scrobbler = crate::lastfm::Scrobbler::start(Arc::clone(&core));
         let watcher = crate::watch::Watcher::start(Arc::clone(&core));
-        let hub = Task(tokio::spawn(crate::uplink::follow(Arc::clone(&core))));
-        let devices = Task(tokio::spawn(crate::dispatch::follow_devices(Arc::clone(
-            &core,
-        ))));
-        let awake = Task(tokio::spawn(crate::awake::check(Arc::clone(&core))));
-        let sweep = Task(tokio::spawn(crate::imports::sweep(Arc::clone(&core))));
+        background.spawn(crate::uplink::follow(Arc::clone(&core)));
+        background.spawn(crate::dispatch::follow_devices(Arc::clone(&core)));
+        background.spawn(crate::awake::check(Arc::clone(&core)));
+        background.spawn(crate::imports::sweep(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(
@@ -437,11 +426,7 @@ impl Server {
             watcher,
             #[cfg(feature = "portable-sync")]
             synced,
-            hub,
-            devices,
-            awake,
-            sweep,
-            moves,
+            background,
             core,
             listening,
             bounds,
@@ -606,40 +591,45 @@ impl Server {
     /// ended, and waited for until it is gone. The one thing waited for
     /// without a bound is a call that has started: closing the database
     /// waits for it to finish.
-    pub async fn stop(self) -> Result<(), Error> {
-        // From here on every wait on a satellite's hub ends within the
-        // grace: a hub that does not answer holds neither the player, nor
-        // a call, nor the outbox, past it. A listen not sent by then stays
-        // staged for the next run.
+    pub async fn stop(mut self) -> Result<(), Error> {
+        // Phase 1 — Ingress: stop accepting new connections and close client
+        // sessions before tearing down external renderers, keeping active
+        // renderer HTTP streams alive until devices are told to stop, then
+        // revoke stream grants, join the listener, and drain transports and
+        // followers before dropping the abandon guard.
+        self.listening.close();
         #[cfg(feature = "portable-sync")]
         self.synced.signal();
         self.core.stop_hub_within(self.bounds.stop_grace);
-        drop(self.hub);
-        drop(self.devices);
-        drop(self.awake);
-        drop(self.sweep);
         let stop_by = tokio::time::Instant::now() + self.bounds.stop_grace;
-        // Before the streams end under a device that plays, which would be
-        // taken for its own doing.
+        self.core.begin_shutdown();
+        self.core.close_client_sessions();
         let core = Arc::clone(&self.core);
-        let external = tokio::task::spawn_blocking(move || core.stop_external_players())
-            .await
-            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
-        self.core.stop_moves();
+        let external = run_blocking(move || core.stop_external_players()).await?;
         self.core.close_sessions();
-        let mut moves = self.moves;
-        let _ = (&mut moves.0).await;
         self.listening.stop().await;
-        self.core.end_transports(self.bounds.stop_grace).await;
+        // Share one remaining stop-grace budget across transports, media
+        // followers, and background loops so total grace stays at most twice
+        // `STOP_GRACE`.
+        let drain_by = tokio::time::Instant::now() + self.bounds.stop_grace;
+        let remaining = || drain_by.saturating_duration_since(tokio::time::Instant::now());
+        self.core.end_transports(remaining()).await;
+        #[cfg(feature = "media-session")]
+        self.core.stop_media_target(remaining()).await;
         drop(self.transports);
-        // The player pauses, saves where it is and closes its listen as a
+
+        // Phase 2 — Control & background work: join server-owned async loops,
+        // pause playback before jobs so quit silences audio at once, finish
+        // external stops, stop media controls, watcher, job worker, portable
+        // sync, scrobbler, and any detached in-flight calls.
+        if !crate::transport::end_within(&mut self.background, remaining()).await {
+            warn!("a background server task did not end in time and was aborted");
+        }
+        // The player pauses, saves where it is, and closes its listen as a
         // shutdown, and what that closed is delivered. It goes before the
-        // jobs, so that a quit silences the music at once.
-        let playback = self.playback;
-        tokio::task::spawn_blocking(move || playback.stop())
-            .await
-            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
-        // What tells each device to stop has had the same grace from then.
+        // jobs so a quit silences the music at once.
+        run_blocking(move || self.playback.stop()).await?;
+        // What tells each device to stop has had the same grace from phase 1.
         for mut task in external {
             if tokio::time::timeout_at(stop_by, &mut task).await.is_err() {
                 warn!("a device did not answer its stop in time");
@@ -654,51 +644,50 @@ impl Server {
         #[cfg(feature = "media-session")]
         if crate::platform::STOP_MEDIA_SESSION_WITH_SERVER {
             let core = Arc::clone(&self.core);
-            tokio::task::spawn_blocking(move || core.stop_media_session())
-                .await
-                .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
+            run_blocking(move || core.stop_media_session()).await?;
         }
         // The watcher first, so that it queues no scan the worker would
         // leave behind.
         self.watcher.stop().await;
         // The worker ends after the file it is reading or the write it is
-        // making. A job it leaves is taken up again by the next run.
-        let worker = self.worker;
-        tokio::task::spawn_blocking(move || worker.stop())
-            .await
-            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
-        // A read or a sync of a device ends after the block it is writing,
+        // making; any job it leaves is taken up again by the next run.
+        run_blocking(move || self.worker.stop()).await?;
+        // A read or sync of a device ends after the block it is writing,
         // and no job begins another.
         #[cfg(feature = "portable-sync")]
-        tokio::task::spawn_blocking(move || self.synced.stop())
-            .await
-            .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))?;
-        // The scrobbler ends after the batch it is sending.
-        // Before the stores close: see `lastfm::Turn`.
+        run_blocking(move || self.synced.stop()).await?;
+        // The scrobbler ends after the batch it is sending, before the stores
+        // close (see `lastfm::Turn`).
         self.scrobbler.stop().await;
-        // Closing waits for calls that are using the database, and then
-        // empties its log, so it is not done on an async worker either.
+        self.core.wait_in_flight().await;
+
+        // Phase 3 — Media & storage: every task holding a transcode lease or
+        // store reference has been joined, so closing the pool releases its
+        // `ServerStore` handle before both WALs are checkpointed and closed on
+        // a blocking thread (emptying their logs).
         let core = Arc::clone(&self.core);
-        let transcodes = self.transcodes;
-        tokio::task::spawn_blocking(move || {
-            let released = (|| {
-                let service = Arc::try_unwrap(transcodes).map_err(|_| {
-                    Error::Runtime(std::io::Error::other("transcode service is still in use"))
-                })?;
-                let pool = Arc::try_unwrap(service.pool).map_err(|_| {
-                    Error::Runtime(std::io::Error::other(
-                        "a transcode download is still in use",
-                    ))
-                })?;
-                pool.close().map_err(Error::Store)
-            })();
-            let closed = core.close_store();
-            released.and(closed)
+        run_blocking(move || {
+            let err = |msg| Error::Runtime(std::io::Error::other(msg));
+            let released = Arc::into_inner(self.transcodes)
+                .ok_or_else(|| err("transcode service is still in use"))
+                .and_then(|s| {
+                    Arc::into_inner(s.pool)
+                        .ok_or_else(|| err("a transcode download is still in use"))
+                })
+                .and_then(|pool| pool.close().map_err(Error::Store));
+            released.and(core.close_store())
         })
-        .await
-        .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))??;
+        .await??;
         self.server_json.remove()
     }
+}
+
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))
 }
 
 /// Derives history again if any play was judged by a rule other than the
@@ -1338,6 +1327,121 @@ mod tests {
             while !from_server.is_closed() {
                 tokio::task::yield_now().await;
             }
+        });
+    }
+
+    #[test]
+    fn a_stop_waits_for_in_flight_work_before_closing_transcodes_and_stores() {
+        watched(|| async {
+            let scratch = Scratch::new();
+            let before = alive();
+            let server = start(&scratch).await;
+            let core = Arc::clone(server.core());
+            let pool = Arc::clone(&server.transcodes.pool);
+            let guard = core.enter_in_flight();
+
+            let stop_task = tokio::spawn(server.stop());
+            while !core.waiting_in_flight() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!stop_task.is_finished());
+            assert!(core.with_stores(|_| ()).is_some());
+
+            drop(pool);
+            drop(guard);
+            stop_task.await.unwrap().unwrap();
+            assert!(core.with_stores(|_| ()).is_none());
+            assert_eq!(alive(), before);
+        });
+    }
+
+    #[test]
+    fn a_stop_closes_ingress_before_external_player_teardown() {
+        watched(|| async {
+            let scratch = Scratch::new();
+            let before = alive();
+            let bounds = Bounds {
+                stop_grace: Duration::from_millis(50),
+                ..Bounds::default()
+            };
+            let server = start_with(&scratch, bounds).await;
+            let endpoint = server.endpoint();
+            let core = Arc::clone(server.core());
+            let (_to_server, from_server) = server.connect_in_memory(TokenRole::Owner);
+            only_session(&server).await;
+
+            // Open an active renderer HTTP audio stream larger than loopback
+            // socket buffers so backpressure keeps it mid-response.
+            let audio_path = scratch.path().join("renderer-audio.flac");
+            let audio_file = std::fs::File::create(&audio_path).unwrap();
+            audio_file.set_len(6 * 1024 * 1024).unwrap();
+            let (lease, path) = core.stream_tokens.publish_test_stream(audio_path, endpoint);
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            let mut renderer = socket.connect(endpoint).await.unwrap();
+            renderer
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut head = [0u8; 15];
+            renderer.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200 OK");
+
+            // Pause `stop_external_players` on a thread (avoiding holding a
+            // mutex guard across `.await`) so we can observe ingress closure
+            // and active renderer stream preservation past `stop_grace`.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let hold_core = Arc::clone(&core);
+            let holder = std::thread::spawn(move || {
+                let _hold = hold_core.hold_external_stop();
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            entered_rx.recv().unwrap();
+            let stop_task = tokio::spawn(server.stop());
+            while !from_server.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            assert!(core.is_stopping());
+            assert!(
+                core.open_session(crate::session::SessionGrant::OWNER)
+                    .is_none()
+            );
+            // The listener has stopped accepting new TCP connections.
+            if let Ok(mut stream) = TcpStream::connect(endpoint).await {
+                let _ = stream
+                    .write_all(b"GET /v1/descriptor HTTP/1.1\r\nHost: test\r\n\r\n")
+                    .await;
+                let mut buf = [0; 16];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                assert_eq!(n, 0, "unexpected response after listener close");
+            }
+            // sleep: verify the active renderer stream is NOT aborted when
+            // external teardown outlasts `stop_grace` (50 ms).
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut streamed = 0usize;
+            let mut chunk = [0u8; 16 * 1024];
+            while streamed < 3 * 1024 * 1024 {
+                let n = renderer.read(&mut chunk).await.unwrap();
+                assert!(
+                    n > 0,
+                    "renderer stream ended early after {streamed} bytes during external teardown"
+                );
+                streamed += n;
+            }
+            assert!(!stop_task.is_finished());
+
+            let _ = release_tx.send(());
+            holder.join().unwrap();
+            stop_task.await.unwrap().unwrap();
+            drop(lease);
+            // After `close_sessions()` and `Listening::stop()`, the renderer
+            // stream has been cut off rather than serving the remaining 3 MiB.
+            let mut tail = Vec::new();
+            let _ = renderer.read_to_end(&mut tail).await;
+            assert!(streamed + tail.len() < 6 * 1024 * 1024);
+            assert_eq!(alive(), before);
         });
     }
 }

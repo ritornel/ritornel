@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, HubStatus, Id, MIN_CONTRACT_VERSION,
@@ -36,6 +36,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 
+use crate::dispatch::lock;
 use crate::link;
 use crate::session::Session;
 
@@ -159,10 +160,6 @@ pub(crate) struct Uplink {
     stop_by: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The route where the hub last answered, while it does.
 fn route_of(reach: &Reach) -> Option<SocketAddr> {
     if reach.answers != Some(true) {
@@ -279,6 +276,21 @@ impl Uplink {
         }
     }
 
+    /// Awaits `work` for at most `wait`, if given, and never past the stop's
+    /// deadline. Returns `None` if either deadline passes first.
+    async fn wait_async<T>(
+        &self,
+        wait: Option<std::time::Duration>,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.stop_passed() => None,
+            done = work => Some(done),
+            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => None,
+        }
+    }
+
     /// Runs `work` on the server's runtime and waits for it: for at most
     /// `wait`, if given, and never past the stop's deadline, though the
     /// stop began after the wait did. `None` if the wait ran out first.
@@ -290,20 +302,7 @@ impl Uplink {
     ) -> Option<T> {
         // The timers are made inside the runtime: a caller may be a thread
         // of the server's own, outside it, such as the outbox's.
-        self.runtime.block_on(async {
-            let waited = async {
-                match wait {
-                    Some(wait) => tokio::time::sleep(wait).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                () = self.stop_passed() => None,
-                done = work => Some(done),
-                () = waited => None,
-            }
-        })
+        self.runtime.block_on(self.wait_async(wait, work))
     }
 
     pub(crate) fn renamed(&self, name: &str) {
@@ -362,7 +361,7 @@ impl Uplink {
     pub(crate) fn confirm_token(&self) -> Result<(), RpcError> {
         use ritornel_contract::methods::{LinkConfirm, Method};
         let client = Arc::new(
-            self.wait_on(None, self.connect(None))
+            self.wait_on(None, self.connect(None, true))
                 .ok_or_else(|| self.stopping())?
                 .map_err(|_| self.unreachable())?,
         );
@@ -638,8 +637,14 @@ impl Uplink {
     }
 
     /// Opens a connection to the hub on the first route that works, and
-    /// says hello.
-    async fn connect(&self, presence: Option<PresenceHello>) -> Result<Client, String> {
+    /// says hello. When `report_loss` is `false` (used by the media-target
+    /// follower), dial or handshake failures do not mark a healthy hub away or
+    /// arm the shared reconnect backoff.
+    async fn connect(
+        &self,
+        presence: Option<PresenceHello>,
+        report_loss: bool,
+    ) -> Result<Client, String> {
         {
             let reach = lock(&self.reach);
             if let (Some(failed), Some(problem)) = (reach.failed_at_ms, &reach.problem)
@@ -668,24 +673,22 @@ impl Uplink {
             Ok((via, address, (client, ordinary_info))) => {
                 // Only the winning route may register a presence socket.
                 let info = match (presence, ordinary_info) {
-                    (Some(presence), _) => {
-                        let hello = tokio::time::timeout(
-                            link::CONNECT_WAIT,
-                            self.hello(&client, Some(presence)),
-                        )
-                        .await;
-                        match hello.map_err(|e| e.to_string()).and_then(|answer| answer) {
-                            Ok(info) => info,
-                            Err(why) => {
-                                self.lost(&why);
-                                return Err(why);
-                            }
+                    (Some(presence), _) => tokio::time::timeout(
+                        link::CONNECT_WAIT,
+                        self.hello(&client, Some(presence)),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|answer| answer),
+                    (None, Some(info)) => Ok(info),
+                    (None, None) => Err("the hub did not answer hello".to_owned()),
+                };
+                let info = match info {
+                    Ok(info) => info,
+                    Err(why) => {
+                        if report_loss {
+                            self.lost(&why);
                         }
-                    }
-                    (None, Some(info)) => info,
-                    (None, None) => {
-                        let why = "the hub did not answer hello".to_owned();
-                        self.lost(&why);
                         return Err(why);
                     }
                 };
@@ -699,8 +702,10 @@ impl Uplink {
         } else {
             tried.join("; ")
         };
-        self.lost(&why);
-        lock(&self.reach).failed_at_ms = Some(self.clock.now_ms());
+        if report_loss {
+            self.lost(&why);
+            lock(&self.reach).failed_at_ms = Some(self.clock.now_ms());
+        }
         Err(why)
     }
 
@@ -825,7 +830,7 @@ impl Uplink {
             Some(client) => (client, subscribe),
             None => {
                 let mut client = self
-                    .wait_on(None, self.connect(None))
+                    .wait_on(None, self.connect(None, true))
                     .ok_or_else(|| self.stopping())?
                     .map_err(|_| self.unreachable())?;
                 let events = client.take_events();
@@ -905,7 +910,7 @@ impl Uplink {
                 Some(client) => client,
                 None => {
                     let client = Arc::new(
-                        self.wait_on(None, self.connect(None))
+                        self.wait_on(None, self.connect(None, true))
                             .ok_or_else(|| self.stopping())?
                             .map_err(|_| self.unreachable())?,
                     );
@@ -937,6 +942,33 @@ impl Uplink {
             Some(result) => self.answer(result),
             None => Err(self.unreachable()),
         }
+    }
+
+    /// Converts a reply on the follower's dedicated hub connection without
+    /// marking the whole hub away on a follower-only transport drop.
+    #[cfg(feature = "media-session")]
+    fn follower_answer(
+        &self,
+        reply: Result<Value, ritornel_client::Error>,
+    ) -> Result<Value, RpcError> {
+        match reply {
+            reply @ (Ok(_) | Err(ritornel_client::Error::Call(_))) => self.answer(reply),
+            Err(_) if self.stopped() => Err(self.stopping()),
+            Err(_) => Err(self.unreachable()),
+        }
+    }
+
+    /// Calls the hub on an already-open follower connection without opening a
+    /// second hub session or marking the whole hub away if only this follower
+    /// socket closed. It waits, so it runs where waiting is allowed.
+    #[cfg(feature = "media-session")]
+    pub(crate) fn call_on(
+        &self,
+        client: &Client,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.follower_answer(self.ask(client, method, params).0)
     }
 
     /// Runs `work`, for what goes to the hub other than calls, such as a master
@@ -994,10 +1026,61 @@ impl Uplink {
         }
     }
 
+    /// Opens a hub event stream for the internal media-target follower,
+    /// subscribed to `player`'s playback events and `players` before any
+    /// initial state read. Both subscriptions must be acknowledged.
+    #[cfg(feature = "media-session")]
+    pub(crate) async fn subscribe_media(
+        &self,
+        player: Id,
+    ) -> Option<(Arc<Client>, ritornel_client::EventReceiver)> {
+        let mut client = self
+            .wait_async(None, self.connect(None, false))
+            .await?
+            .ok()?;
+        let events = client.take_events();
+        let client = Arc::new(client);
+        self.subscribe_media_topics(&client, player)
+            .await
+            .then_some((client, events))
+    }
+
+    #[cfg(feature = "media-session")]
+    async fn subscribe_media_topics(&self, client: &Client, player: Id) -> bool {
+        let wait = wait_for("events.subscribe", self.call_wait);
+        for (scope, topic) in [(Some(player), Topic::Playback), (None, Topic::Players)] {
+            let params = serde_json::json!({ "topics": [topic], "player": scope });
+            let sent = self
+                .wait_async(Some(wait), client.call_raw("events.subscribe", params))
+                .await
+                .unwrap_or_else(|| {
+                    Err(ritornel_client::Error::Transport(format!(
+                        "no answer in {} seconds",
+                        wait.as_secs()
+                    )))
+                });
+            if let Err(error) = self.follower_answer(sent) {
+                warn!(%error, "the hub refused to send its events");
+                return false;
+            }
+        }
+        true
+    }
+
     /// Lets go of a session's connection: the session has closed.
     pub(crate) fn forget(&self, session: u64) {
         lock(&self.sessions).remove(&session);
         lock(&self.cut.sessions).remove(&session);
+    }
+
+    #[cfg(all(test, feature = "media-session"))]
+    pub(crate) fn clear_own(&self) {
+        *lock(&self.own) = None;
+    }
+
+    #[cfg(all(test, feature = "media-session"))]
+    pub(crate) fn has_own(&self) -> bool {
+        lock(&self.own).is_some()
     }
 }
 
@@ -1120,9 +1203,12 @@ async fn notify_hub_changed(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) 
 /// Maintains satellite presence and restores subscriptions when the hub returns.
 /// A server can join a library after startup, so wait until it has an uplink.
 pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
+    let mut stop = core.shutdown_signal();
     loop {
         let Some(uplink) = core.uplink() else {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if !crate::dispatch::wait_or_stop(&mut stop, std::time::Duration::from_secs(2)).await {
+                return;
+            }
             continue;
         };
         let mut changes = uplink.changes();
@@ -1142,6 +1228,8 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
             }
         };
         tokio::select! {
+            biased;
+            () = crate::dispatch::stopped(&mut stop) => return,
             () = monitor => (),
             // Its link is over, or the server is stopping. It may be linked
             // anew already.
@@ -1207,22 +1295,30 @@ async fn answer_player_calls(
                 }
                 continue;
             };
-            let (core, session, client) =
-                (Arc::clone(core), Arc::clone(&session), Arc::clone(client));
+            let session = Arc::clone(&session);
+            let run = core.run_in_flight(move |core| core.answer_hub_call(&session, request));
+            let mut stop = core.shutdown_signal();
+            let client = Arc::clone(client);
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok(response) =
-                    tokio::task::spawn_blocking(move || core.answer_hub_call(&session, request))
-                        .await
-                {
-                    let _ = client.respond(response).await;
+                let Some(response) = run.await else {
+                    return;
+                };
+                // The in-flight guard and `Arc<Core>` are already released;
+                // bound response delivery by shutdown so a backpressured hub
+                // cannot hold shutdown open.
+                tokio::select! {
+                    biased;
+                    () = crate::dispatch::stopped(&mut stop) => {}
+                    _ = client.respond(response) => {}
                 }
             });
             continue;
         }
-        let (core, session) = (Arc::clone(core), Arc::clone(&session));
-        let Ok(response) =
-            tokio::task::spawn_blocking(move || core.answer_hub_call(&session, request)).await
+        let session_for_call = Arc::clone(&session);
+        let Some(response) = core
+            .run_in_flight(move |core| core.answer_hub_call(&session_for_call, request))
+            .await
         else {
             break;
         };
@@ -1350,7 +1446,7 @@ async fn presence(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) {
             };
             let mut accepted = false;
             let mut rotated = false;
-            if let Ok(mut client) = uplink.connect(Some(hello)).await
+            if let Ok(mut client) = uplink.connect(Some(hello), true).await
                 && let Some(requests) = client.take_requests()
             {
                 let mut events = client.take_events();
@@ -1652,5 +1748,227 @@ mod relay_tests {
             .cloned()
             .unwrap();
         assert!(Arc::ptr_eq(&held, &replacement));
+    }
+
+    #[cfg(feature = "media-session")]
+    #[tokio::test]
+    async fn subscribe_media_topics_rejects_refused_rpc_on_open_session() {
+        use ritornel_contract::{ErrorCode, Response, RpcError};
+
+        async fn run_case(refuse_first: bool, refuse_second: bool) -> bool {
+            let (to_hub, mut from_client) = mpsc::channel::<String>(8);
+            let (to_client, from_hub) = mpsc::channel::<String>(8);
+            let client = Client::over_memory(to_hub, from_hub);
+            let hub = tokio::spawn(async move {
+                for refuse in [refuse_first, refuse_second] {
+                    let Some(raw) = from_client.recv().await else {
+                        break;
+                    };
+                    let Frame::Request(req) = Frame::decode(&raw).unwrap() else {
+                        panic!("expected request frame");
+                    };
+                    let outcome = if refuse {
+                        Err(RpcError::new(ErrorCode::Forbidden, "refused"))
+                    } else {
+                        Ok(json!({ "topics": [] }))
+                    };
+                    let reply = Frame::Response(Response {
+                        id: Some(req.id),
+                        outcome,
+                    });
+                    to_client.send(reply.encode()).await.unwrap();
+                }
+            });
+            let uplink = super::wait_tests::uplink();
+            let ok = uplink
+                .subscribe_media_topics(&client, Id::from_bytes([7; 16]))
+                .await;
+            drop(client);
+            hub.await.unwrap();
+            ok
+        }
+
+        assert!(!run_case(true, false).await);
+        assert!(!run_case(false, true).await);
+        assert!(run_case(false, false).await);
+
+        // A follower socket closing before subscribe replies must return false
+        // without marking an otherwise healthy hub away.
+        let (to_hub, from_client) = mpsc::channel::<String>(1);
+        let (_to_client, from_hub) = mpsc::channel::<String>(1);
+        drop(from_client);
+        let client = Client::over_memory(to_hub, from_hub);
+        let uplink = super::wait_tests::uplink();
+        let _ = uplink.answered(None, None);
+        assert!(!uplink.away());
+        assert!(
+            !uplink
+                .subscribe_media_topics(&client, Id::from_bytes([7; 16]))
+                .await
+        );
+        assert!(!uplink.away());
+    }
+
+    #[cfg(feature = "media-session")]
+    #[tokio::test]
+    async fn call_on_transport_error_does_not_mark_hub_away() {
+        let (to_hub, from_client) = mpsc::channel::<String>(1);
+        let (_to_client, from_hub) = mpsc::channel::<String>(1);
+        drop(from_client);
+        let client = Client::over_memory(to_hub, from_hub);
+        let uplink = Arc::new(super::wait_tests::uplink());
+        let _ = uplink.answered(None, None);
+        assert!(!uplink.away());
+
+        let u = Arc::clone(&uplink);
+        let err =
+            tokio::task::spawn_blocking(move || u.call_on(&client, "playback.get", json!({})))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(err.kind(), ritornel_contract::ErrorCode::Unavailable);
+        assert!(!uplink.away());
+    }
+
+    #[tokio::test]
+    async fn detached_diagnostic_releases_in_flight_guard_before_backpressured_respond() {
+        use ritornel_contract::methods::{InspectRuntime, Method};
+        use ritornel_contract::{Request, RequestId, Response};
+
+        let (core, _scratch) = crate::testing::core();
+        let (to_hub, _from_client) = mpsc::channel::<String>(1);
+        to_hub.try_send("full".to_owned()).unwrap();
+        let (_to_client, from_hub) = mpsc::channel::<String>(1);
+        let client = Arc::new(Client::over_memory(to_hub, from_hub));
+
+        // Fill the client's bounded outbound queue so `client.respond` blocks
+        // on backpressure while `_from_client` stays unread.
+        let mut backpressured = false;
+        for id in 0..256 {
+            let reply = Response {
+                id: Some(RequestId::Number(id)),
+                outcome: Ok(json!({})),
+            };
+            if tokio::time::timeout(Duration::from_millis(25), client.respond(reply))
+                .await
+                .is_err()
+            {
+                backpressured = true;
+                break;
+            }
+        }
+        assert!(backpressured, "client outbound queue must be backpressured");
+
+        let (req_tx, req_rx) = mpsc::channel(4);
+        let calls = tokio::spawn({
+            let core = Arc::clone(&core);
+            let client = Arc::clone(&client);
+            async move {
+                super::answer_player_calls(&core, &client, req_rx).await;
+            }
+        });
+        req_tx
+            .send(Request {
+                id: RequestId::Number(999),
+                method: InspectRuntime::NAME.to_owned(),
+                params: None,
+            })
+            .await
+            .unwrap();
+        drop(req_tx);
+        calls.await.unwrap();
+
+        // The diagnostic work releases its in-flight guard and `Arc<Core>`
+        // before awaiting the backpressured `client.respond`.
+        tokio::time::timeout(Duration::from_secs(5), core.wait_in_flight())
+            .await
+            .expect("backpressured hub response must not hold in-flight guard");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&core) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached diagnostic kept Arc<Core> across backpressured respond"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            Arc::strong_count(&client),
+            2,
+            "detached diagnostic should still be blocked in backpressured respond"
+        );
+
+        // Shutdown cancels the blocked response send cleanly.
+        core.begin_shutdown();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&client) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shutdown did not cancel backpressured diagnostic response"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_diagnostic_registers_in_flight_before_spawn_returns() {
+        use ritornel_contract::methods::{InspectRuntime, Method};
+        use ritornel_contract::{Request, RequestId};
+
+        let (core, _scratch) = crate::testing::core();
+        let (to_hub, mut from_client) = mpsc::channel::<String>(8);
+        let (_to_client, from_hub) = mpsc::channel::<String>(8);
+        let client = Arc::new(Client::over_memory(to_hub, from_hub));
+
+        let (req_tx, req_rx) = mpsc::channel(4);
+        req_tx
+            .try_send(Request {
+                id: RequestId::Number(1),
+                method: InspectRuntime::NAME.to_owned(),
+                params: None,
+            })
+            .unwrap();
+        drop(req_tx);
+
+        // Hold `core.stores` on a helper thread so the blocking `inspect.runtime`
+        // call cannot finish before `wait_in_flight()` is polled (even under
+        // CPU load), without holding an RwLock guard across `.await`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let core = Arc::clone(&core);
+            move || {
+                let _stall = core.stall();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        // On a current-thread runtime, `answer_player_calls` dequeues the
+        // diagnostic, starts `run_in_flight` and spawns its task, sees the
+        // closed channel, and returns in a single poll. The in-flight guard
+        // must already be registered so `wait_in_flight()` cannot observe zero.
+        super::answer_player_calls(&core, &client, req_rx).await;
+        tokio::select! {
+            biased;
+            () = core.wait_in_flight() => {
+                drop(release_tx);
+                let _ = holder.join();
+                panic!("wait_in_flight observed zero before spawned diagnostic ran");
+            }
+            () = std::future::ready(()) => {}
+        }
+
+        drop(release_tx);
+        holder.join().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), core.wait_in_flight())
+            .await
+            .expect("spawned diagnostic finishes and releases in-flight guard");
+        let raw = tokio::time::timeout(Duration::from_secs(5), from_client.recv())
+            .await
+            .expect("diagnostic response sent")
+            .expect("outbound frame present");
+        assert!(matches!(Frame::decode(&raw).unwrap(), Frame::Response(_)));
     }
 }

@@ -26,7 +26,7 @@ use ritornel_engine::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::dispatch::Core;
+use crate::dispatch::{Core, lock};
 
 /// How often the control loop reads what the output has played.
 const TICK: Duration = Duration::from_millis(50);
@@ -66,16 +66,24 @@ pub(crate) struct Wake {
 impl Wake {
     /// Wakes the worker. A wake that comes while it is busy is kept.
     pub(crate) fn wake(&self) {
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        *lock(&self.pending) = true;
         self.woken.notify_all();
     }
 
     /// Waits until woken, or for `at_most`.
     pub(crate) fn wait(&self, at_most: Duration) {
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut pending, _) = self
             .woken
-            .wait_timeout_while(pending, at_most, |pending| !*pending)
+            .wait_timeout_while(lock(&self.pending), at_most, |pending| !*pending)
+            .unwrap_or_else(PoisonError::into_inner);
+        *pending = false;
+    }
+
+    /// Waits until woken.
+    pub(crate) fn wait_forever(&self) {
+        let mut pending = self
+            .woken
+            .wait_while(lock(&self.pending), |pending| !*pending)
             .unwrap_or_else(PoisonError::into_inner);
         *pending = false;
     }
@@ -171,7 +179,7 @@ fn window_total(window: &mut VecDeque<(i64, u64)>, now_ms: i64) -> u64 {
 
 impl AudioTelemetry {
     pub(crate) fn record(&self, report: &AudioDiagnostic, now_ms: i64) {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = lock(&self.counts);
         match report {
             AudioDiagnostic::Callback { delta, .. } => {
                 record_counter(&mut counts.underruns, delta.underruns, now_ms);
@@ -206,7 +214,7 @@ impl AudioTelemetry {
         problem: Option<OutputProblem>,
         pending: PendingAudioGlitches,
     ) -> AudioRuntime {
-        let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let counts = lock(&self.counts);
         AudioRuntime {
             underruns: with_delta(counts.underruns, pending.underruns, now_ms),
             underrun_frames: with_delta(counts.underrun_frames, pending.underrun_frames, now_ms),
@@ -227,7 +235,7 @@ impl AudioTelemetry {
     /// sliding window. Returns `None` once the window elapses with no new
     /// problems above threshold.
     pub(crate) fn coarse_problem(&self, now_ms: i64) -> Option<String> {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = lock(&self.counts);
         if window_total(&mut counts.recent_stream_errors, now_ms) > 0 {
             return Some("audio output reported recent stream errors".to_owned());
         }

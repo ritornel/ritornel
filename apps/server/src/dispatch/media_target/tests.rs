@@ -4,17 +4,19 @@ use std::time::Instant;
 use ritornel_client::Client;
 use ritornel_contract::methods::{LibraryCreate, ScanStart, SourcesAdd};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, HelloParams, LibraryCreateParams, LinkPlayerEvent, MediaTarget,
-    OutputInfo, OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat, Response,
-    ScanStartParams, SourcesAddParams, TrackSummary,
+    CONTRACT_VERSION, ClientKind, Frame, HelloParams, LibraryCreateParams, LinkPlayerEvent,
+    MediaTarget, OutputInfo, OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat,
+    Response, ScanStartParams, SourcesAddParams, TokenRole, Topic, TrackSummary,
 };
 use ritornel_engine::playback::{PlayerState, Status};
 use ritornel_engine::{OsEntropy, SystemClock};
 use serde_json::json;
+use tokio::runtime::Handle;
 
 use super::*;
 use crate::data_dir::HeldDir;
 use crate::media_session::{Controls, Key, Keys, MediaSession};
+use crate::session::SessionGrant;
 use crate::testing::Scratch;
 use crate::{Bounds, Listen, Run, Server};
 
@@ -194,8 +196,11 @@ struct Hub {
 
 impl Hub {
     fn new() -> Self {
-        let (core, scratch) = crate::testing::core();
-        let core = Arc::new(core);
+        Self::with_services(super::super::CoreServices::default())
+    }
+
+    fn with_services(services: super::super::CoreServices) -> Self {
+        let (core, scratch) = crate::testing::core_with(services);
         let system = System::attach(&core);
         Self {
             core,
@@ -238,7 +243,7 @@ impl Hub {
     async fn until_heard(&self, heard: Heard) {
         until(&format!("heard that it is {heard:?}"), || {
             let target = lock(&self.core.media_target.0);
-            let known = target.as_ref().map(|followed| followed.heard);
+            let known = target.followed.as_ref().map(|followed| followed.heard);
             (known == Some(heard), known)
         })
         .await;
@@ -280,6 +285,8 @@ impl Hub {
             session,
             state: Arc::new(Mutex::new(state(1, PlaybackStatus::Stopped, "Salt Road"))),
             asked: Arc::default(),
+            fail_get: Arc::default(),
+            get_seen: Arc::default(),
         };
         tokio::spawn(speaker.clone().answer());
         speaker
@@ -293,6 +300,8 @@ struct Speaker {
     session: Arc<Session>,
     state: Arc<Mutex<PlaybackState>>,
     asked: Arc<Mutex<Vec<(String, Value)>>>,
+    fail_get: Arc<std::sync::atomic::AtomicBool>,
+    get_seen: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>>,
 }
 
 impl Speaker {
@@ -301,16 +310,26 @@ impl Speaker {
             let Frame::Request(request) = frame else {
                 continue;
             };
-            let answer = if request.method == "playback.get" {
-                json!(*lock(&self.state))
+            let outcome = if request.method == "playback.get" {
+                if let Some(tx) = lock(&self.get_seen).as_ref() {
+                    let _ = tx.send(());
+                }
+                if self.fail_get.load(std::sync::atomic::Ordering::Acquire) {
+                    Err(RpcError::new(
+                        ErrorCode::Unavailable,
+                        "temporary player error",
+                    ))
+                } else {
+                    Ok(json!(*lock(&self.state)))
+                }
             } else {
                 let params = request.params.unwrap_or_default();
                 lock(&self.asked).push((request.method, params));
-                json!({})
+                Ok(json!({}))
             };
             self.session.answered(Response {
                 id: Some(request.id),
-                outcome: Ok(answer),
+                outcome,
             });
         }
     }
@@ -420,16 +439,17 @@ async fn a_player_followed_is_shown_and_takes_the_keys() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_player_of_this_hub_takes_the_keys_until_it_has_gone() {
     use crate::external::discovery::Devices;
-    let hub = Hub::new();
+    let hub = Hub::with_services(super::super::CoreServices {
+        external_start: Some(("127.0.0.1:9".parse().unwrap(), id(2))),
+        ..Default::default()
+    });
     let mock = crate::external::mock::Mock::new().await;
     let device = mock.device().await;
     let player = device.player_id;
     let desktop = hub.client();
     let key = json!({ "idempotencyKey": id(1) });
     hub.call(&desktop, "library.create", key).await.unwrap();
-    hub.core
-        .start_external_players("127.0.0.1:9".parse().unwrap(), id(2))
-        .unwrap();
+    hub.core.start_external_players().unwrap();
     let following = tokio::spawn(crate::dispatch::follow_devices(Arc::clone(&hub.core)));
     let unknown = json!(MediaTarget {
         player: Some(player)
@@ -672,15 +692,15 @@ async fn a_stop_overtaken_by_a_call_that_plays_is_not_the_end() {
 
     // Or it was read before the call was carried out.
     let stopped = || Some(state(20, PlaybackStatus::Stopped, "Paper Wings"));
-    let plays = hub.core.media_plays(&following);
+    let plays = hub.core.media_plays(following);
     hub.call(&cli, "playback.resume", command(0xc2, KITCHEN))
         .await
         .unwrap();
-    assert!(hub.core.media_heard(&following, stopped(), plays));
+    assert!(hub.core.media_heard(following, stopped(), plays));
     assert_eq!(hub.target(), Some(KITCHEN));
     // With none since, it is over.
-    let plays = hub.core.media_plays(&following);
-    assert!(!hub.core.media_heard(&following, stopped(), plays));
+    let plays = hub.core.media_plays(following);
+    assert!(!hub.core.media_heard(following, stopped(), plays));
     assert_eq!(hub.target(), None);
 }
 
@@ -1164,6 +1184,469 @@ async fn a_server_that_leaves_its_hub_follows_none_of_its_players() {
         // The hub plays on, and nothing of it is shown here.
         assert_eq!(Pair::status(&pair.hub_client, None).await, "playing");
         assert_eq!(pair.desk_system.shown(), None);
+        pair.stop().await;
+    })
+    .await;
+}
+
+/// Following a player uses an internal async subscription rather than opening a
+/// synthetic client session, so it succeeds even when `max_sessions` is full.
+#[tokio::test(flavor = "multi_thread")]
+async fn following_a_player_uses_no_client_session_slot() {
+    let hub = Hub::new();
+    let speaker = hub.link(KITCHEN);
+    speaker.now(PlaybackStatus::Playing, "Salt Road");
+    let desktop = hub.client();
+    let _filler_a = hub.client();
+    let _filler_b = hub.client();
+    assert!(
+        hub.core.open_session(SessionGrant::OWNER).is_none(),
+        "all client session slots should be occupied"
+    );
+
+    assert_eq!(hub.set_target(&desktop, Some(KITCHEN)).await, Some(KITCHEN));
+    hub.system.until_shows("Salt Road", Status::Playing).await;
+    assert_eq!(hub.core.sessions().len(), 4);
+
+    hub.core.stop_media_target(Duration::from_secs(5)).await;
+    assert!(hub.core.media_followed().is_none());
+}
+
+/// Stopping a server cleanly cancels and joins active media-target followers on
+/// both hub and satellite without hanging or leaking tasks.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_server_joins_an_active_media_target_follower() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let hub_id = pair.hub.server_id();
+        let desk_id = pair.desk.server_id();
+        pair.hub_client
+            .call_raw("playback.setMediaTarget", json!({ "player": desk_id }))
+            .await
+            .unwrap();
+        pair.play(&pair.hub_client, Some(desk_id)).await;
+        pair.hub_system
+            .until("hub shows satellite track", |shown| title(shown).is_some())
+            .await;
+        // Ask the satellite to follow the hub after the satellite is already
+        // playing, so both servers hold an active follower when stopped.
+        pair.desk_client
+            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .await
+            .unwrap();
+
+        let hub_core = Arc::clone(pair.hub.core());
+        let desk_core = Arc::clone(pair.desk.core());
+        assert!(hub_core.media_followed().is_some());
+        assert!(desk_core.media_followed().is_some());
+        pair.stop().await;
+        assert!(hub_core.media_followed().is_none());
+        assert!(desk_core.media_followed().is_none());
+    })
+    .await;
+}
+
+/// When the hub cannot admit the satellite's media-event stream (e.g., all hub
+/// session slots are occupied after the satellite's ordinary uplink is open),
+/// the follower must not bypass subscribe-before-read by calling `playback.get`
+/// over the ordinary uplink (which would also refresh the hub's wake window).
+#[tokio::test(flavor = "multi_thread")]
+async fn satellite_does_not_read_when_media_subscription_is_refused() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let hub_id = pair.hub.server_id();
+        pair.play(&pair.hub_client, None).await;
+        Pair::until_status(&pair.hub_client, None, "playing").await;
+
+        // Open the satellite's ordinary uplink connection first.
+        pair.desk_client
+            .call_raw("players.list", json!({}))
+            .await
+            .unwrap();
+
+        // Fill every remaining session slot on the hub so `subscribe_media` is
+        // refused while `uplink.call` over the already-open uplink still works.
+        let mut fillers = Vec::new();
+        while let Some(session) = pair.hub.core().open_session(SessionGrant::OWNER) {
+            fillers.push(session);
+        }
+
+        pair.desk_client
+            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .await
+            .unwrap();
+
+        let desk_core = Arc::clone(pair.desk.core());
+        until("refused event stream marks target unreachable", || {
+            let heard = lock(&desk_core.media_target.0)
+                .followed
+                .as_ref()
+                .map(|followed| followed.heard);
+            (
+                heard == Some(Heard::Unreachable),
+                format!("heard {heard:?}"),
+            )
+        })
+        .await;
+        assert_eq!(pair.desk_system.shown(), None);
+
+        // A follower-only HTTP 503 refusal must not mark a healthy hub away,
+        // clear its shared hub metadata, or arm the shared reconnect backoff.
+        let desk_uplink = desk_core.uplink().unwrap();
+        assert!(!desk_uplink.away(), "healthy hub must stay reachable");
+        assert!(
+            desk_uplink.snapshot().1.is_some(),
+            "shared hub metadata must remain populated"
+        );
+        pair.desk_client
+            .call_raw("players.list", json!({}))
+            .await
+            .unwrap();
+
+        // Stop the follower and release all filler slots, then verify a fresh
+        // ordinary uplink connection succeeds right away (no `failed_at_ms`
+        // backoff from the follower's HTTP 503).
+        desk_core.unfollow();
+        for session in &fillers {
+            pair.hub.core().close_session(session);
+        }
+        drop(fillers);
+        desk_uplink.clear_own();
+        let check = Arc::clone(&desk_uplink);
+        tokio::task::spawn_blocking(move || check.call("players.list", json!({})))
+            .await
+            .unwrap()
+            .expect("fresh uplink call must not be blocked by follower 503 backoff");
+
+        pair.stop().await;
+    })
+    .await;
+}
+
+/// Once shutdown begins (clearing the followed remote target), a queued media
+/// key must not divert onto the local player or resume it after its final
+/// shutdown checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_media_key_during_shutdown_does_not_resume_local_player() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let desk_id = pair.desk.server_id();
+        // Load a local track on the hub, then pause it.
+        pair.play(&pair.hub_client, None).await;
+        Pair::until_status(&pair.hub_client, None, "playing").await;
+        pair.hub_client
+            .call_raw("playback.pause", json!({ "idempotencyKey": key() }))
+            .await
+            .unwrap();
+        Pair::until_status(&pair.hub_client, None, "paused").await;
+
+        // Follow the satellite so media keys point away from the hub's player.
+        pair.hub_client
+            .call_raw("playback.setMediaTarget", json!({ "player": desk_id }))
+            .await
+            .unwrap();
+        assert_eq!(
+            pair.hub.core().media_followed().map(|(id, _)| id),
+            Some(desk_id)
+        );
+
+        // Shutdown clears the remote target; a late queued Play key must be
+        // dropped rather than resuming the paused local player.
+        let hub_core = Arc::clone(pair.hub.core());
+        hub_core.begin_shutdown();
+        assert!(hub_core.media_followed().is_none());
+        let key_core = Arc::clone(&hub_core);
+        tokio::task::spawn_blocking(move || key_core.media_key(Key::Play))
+            .await
+            .unwrap();
+        assert!(!hub_core.playing());
+
+        // Shutting down the local player also removes it so nothing can resume
+        // it after the final checkpoint.
+        let shut_core = Arc::clone(&hub_core);
+        tokio::task::spawn_blocking(move || shut_core.shutdown_player())
+            .await
+            .unwrap();
+        assert!(!hub_core.has_player());
+
+        pair.stop().await;
+    })
+    .await;
+}
+
+/// With only one hub session slot free and no open ordinary uplink connection,
+/// a satellite follower reuses its subscribed hub connection for its initial
+/// `playback.get` read and subsequent media keys rather than opening a second
+/// hub socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn satellite_follows_and_handles_media_key_with_one_free_hub_slot() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let hub_id = pair.hub.server_id();
+        pair.play(&pair.hub_client, None).await;
+        Pair::until_status(&pair.hub_client, None, "playing").await;
+        pair.hub_client
+            .call_raw("playback.pause", json!({ "idempotencyKey": key() }))
+            .await
+            .unwrap();
+        Pair::until_status(&pair.hub_client, None, "paused").await;
+
+        // Ensure the satellite has no open ordinary uplink connection, then
+        // occupy every hub session slot except one.
+        pair.desk.core().uplink().unwrap().clear_own();
+        let mut fillers = Vec::new();
+        while let Some(session) = pair.hub.core().open_session(SessionGrant::OWNER) {
+            fillers.push(session);
+        }
+        let free_slot = fillers.pop().expect("at least one filler slot");
+        pair.hub.core().close_session(&free_slot);
+        drop(free_slot);
+        let before_ids: BTreeSet<u64> = pair
+            .hub
+            .core()
+            .sessions()
+            .iter()
+            .map(|session| session.id())
+            .collect();
+
+        pair.desk_client
+            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .await
+            .unwrap();
+        pair.desk_system
+            .until(
+                "satellite shows paused hub track using single hub slot",
+                |s| {
+                    s.as_ref()
+                        .is_some_and(|st| st.status == Some(Status::Paused))
+                },
+            )
+            .await;
+
+        // Media keys reuse the same subscribed hub connection without needing
+        // a second hub session slot.
+        pair.desk_system.press(Key::Play);
+        Pair::until_status(&pair.hub_client, None, "playing").await;
+        pair.desk_system
+            .until("satellite shows playing hub track before disconnect", |s| {
+                s.as_ref()
+                    .is_some_and(|st| st.status == Some(Status::Playing))
+            })
+            .await;
+        assert!(!pair.desk.core().uplink().unwrap().has_own());
+
+        // Force the follower's hub connection closed while keeping the hub at
+        // the exact same one-free-slot capacity. Even a media key pressed
+        // while disconnected must not open `uplink.own` and steal the sole
+        // hub slot; recovery must re-subscribe on that single slot.
+        let follower_sessions: Vec<_> = pair
+            .hub
+            .core()
+            .sessions()
+            .into_iter()
+            .filter(|session| !before_ids.contains(&session.id()))
+            .collect();
+        assert_eq!(follower_sessions.len(), 1);
+        let desk_core = Arc::clone(pair.desk.core());
+        // Free one hub slot while clearing `Followed.hub` so a buggy fallback
+        // to `Uplink::call` would open and cache `uplink.own` instead of
+        // hitting 503; verify the key neither opens `uplink.own` nor pauses
+        // the hub.
+        let temp_slot = fillers.pop().expect("a second filler slot");
+        pair.hub.core().close_session(&temp_slot);
+        drop(temp_slot);
+        if let Some(followed) = lock(&desk_core.media_target.0).followed.as_mut() {
+            followed.hub = None;
+        }
+        let key_core = Arc::clone(&desk_core);
+        tokio::task::spawn_blocking(move || key_core.media_key(Key::Pause))
+            .await
+            .unwrap();
+        assert!(!pair.desk.core().uplink().unwrap().has_own());
+        let hub_state = pair
+            .hub_client
+            .call_raw("playback.get", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(hub_state["status"], "playing");
+        fillers.push(
+            pair.hub
+                .core()
+                .open_session(SessionGrant::OWNER)
+                .expect("refill temporary hub slot"),
+        );
+
+        pair.hub.core().close_session(&follower_sessions[0]);
+        pair.hub_client
+            .call_raw("playback.pause", json!({ "idempotencyKey": key() }))
+            .await
+            .unwrap();
+        Pair::until_status(&pair.hub_client, None, "paused").await;
+        pair.desk_system
+            .until("satellite reconnects and shows paused hub track", |s| {
+                s.as_ref()
+                    .is_some_and(|st| st.status == Some(Status::Paused))
+            })
+            .await;
+        pair.desk_system.press(Key::Play);
+        Pair::until_status(&pair.hub_client, None, "playing").await;
+        assert!(!pair.desk.core().uplink().unwrap().has_own());
+
+        for session in &fillers {
+            pair.hub.core().close_session(session);
+        }
+        drop(fillers);
+        pair.stop().await;
+    })
+    .await;
+}
+
+/// Unrelated playback events from another player must not reset a held target's
+/// `ASK_AGAIN` retry deadline while the followed player is still unread.
+#[tokio::test(start_paused = true)]
+async fn unrelated_playback_events_do_not_postpone_held_target_retry() {
+    use std::sync::atomic::Ordering;
+
+    let hub = Hub::new();
+    let kitchen = hub.link(KITCHEN);
+    let bedroom = hub.link(id(10));
+    kitchen.fail_get.store(true, Ordering::Release);
+    let (get_tx, mut get_rx) = tokio::sync::mpsc::unbounded_channel();
+    *lock(&kitchen.get_seen) = Some(get_tx);
+
+    let desktop = hub.client();
+    assert_eq!(hub.set_target(&desktop, Some(KITCHEN)).await, Some(KITCHEN));
+    get_rx.recv().await.expect("initial playback.get");
+    let deadline = Instant::now() + WAIT;
+    while lock(&hub.core.media_target.0)
+        .followed
+        .as_ref()
+        .map(|followed| followed.heard)
+        != Some(Heard::Unreachable)
+    {
+        assert!(Instant::now() < deadline, "never marked unreachable");
+        tokio::task::yield_now().await;
+    }
+    // Let `Following::drive` enter its `select!` and arm the retry deadline.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let start = tokio::time::Instant::now();
+
+    // Kitchen can answer again, without emitting `Event::Players` or its own
+    // playback event; bedroom emits unrelated playback events every 4s.
+    *lock(&kitchen.state) = state(2, PlaybackStatus::Playing, "Salt Road");
+    kitchen.fail_get.store(false, Ordering::Release);
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    bedroom.now(PlaybackStatus::Playing, "Noise 1");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(get_rx.try_recv().is_err(), "retried too early at 4s");
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    bedroom.now(PlaybackStatus::Playing, "Noise 2");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(get_rx.try_recv().is_err(), "retried too early at 8s");
+
+    // Tokio's paused clock advances directly to the retry deadline: ~10s if
+    // preserved across unrelated events, vs ~18s if bedroom's 8s event reset it.
+    get_rx.recv().await.expect("retry playback.get");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= ASK_AGAIN && elapsed < Duration::from_secs(12),
+        "unrelated events postponed retry deadline to {elapsed:?}"
+    );
+
+    let deadline = Instant::now() + WAIT;
+    while hub.system.shown().as_ref().and_then(|s| s.title.as_deref()) != Some("Salt Road") {
+        assert!(Instant::now() < deadline, "recovered track never shown");
+        tokio::task::yield_now().await;
+    }
+    hub.core.stop_media_target(Duration::from_secs(5)).await;
+}
+
+/// When a satellite's presence marks the hub away (`hub_changed`) while the
+/// follower's own hub socket stays open, local `Event::Players` must clear OS
+/// controls immediately, release an unheld target, and recover a held target
+/// once the hub answers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn satellite_clears_and_releases_target_when_hub_becomes_away_with_open_stream() {
+    bounded(async {
+        let pair = Pair::start().await;
+        let hub_id = pair.hub.server_id();
+        let desk_core = Arc::clone(pair.desk.core());
+        let desk_uplink = desk_core.uplink().unwrap();
+
+        // Unheld target: playing on the hub follows it without `asked_by`.
+        pair.play(&pair.desk_client, Some(hub_id)).await;
+        pair.desk_system
+            .until("satellite shows playing hub track", |shown| {
+                shown.is_some_and(|st| st.status == Some(Status::Playing))
+            })
+            .await;
+        assert_eq!(desk_core.media_followed().map(|(id, _)| id), Some(hub_id));
+
+        // Mark the hub away while keeping the follower's hub socket open.
+        desk_uplink.lost_for_test("presence ping timed out");
+        desk_core.hub_changed();
+        pair.desk_system.until_closed().await;
+        until("unheld target released on hub outage", || {
+            let followed = desk_core.media_followed();
+            (followed.is_none(), followed)
+        })
+        .await;
+
+        // Restore hub reachability via a fresh uplink hello, then follow held.
+        desk_uplink.clear_own();
+        let recover = Arc::clone(&desk_uplink);
+        tokio::task::spawn_blocking(move || recover.call("players.list", json!({})))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!desk_uplink.away());
+
+        pair.desk_client
+            .call_raw("playback.setMediaTarget", json!({ "player": hub_id }))
+            .await
+            .unwrap();
+        pair.desk_system
+            .until("satellite shows held hub track", |shown| {
+                shown.is_some_and(|st| st.status == Some(Status::Playing))
+            })
+            .await;
+
+        // Held target clears OS controls and becomes unreachable while staying
+        // followed, then recovers immediately once the hub answers again.
+        desk_uplink.lost_for_test("presence ping timed out");
+        desk_core.hub_changed();
+        pair.desk_system.until_closed().await;
+        until("held target marked unreachable on hub outage", || {
+            let heard = lock(&desk_core.media_target.0)
+                .followed
+                .as_ref()
+                .map(|followed| followed.heard);
+            (heard == Some(Heard::Unreachable), heard)
+        })
+        .await;
+        assert_eq!(desk_core.media_followed().map(|(id, _)| id), Some(hub_id));
+
+        desk_uplink.clear_own();
+        let recover = Arc::clone(&desk_uplink);
+        tokio::task::spawn_blocking(move || recover.call("players.list", json!({})))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!desk_uplink.away());
+        pair.desk_system
+            .until("held target recovers immediately on hub return", |shown| {
+                shown.is_some_and(|st| st.status == Some(Status::Playing))
+            })
+            .await;
+
         pair.stop().await;
     })
     .await;

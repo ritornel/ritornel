@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ use ritornel_engine::sync::SyncTarget;
 use ritornel_engine::{Error, SendingTo, ServerStore};
 use tracing::{error, warn};
 
-use crate::dispatch::Core;
+use crate::dispatch::{Core, lock};
 
 pub(crate) use plan::{
     MUSIC_ROOT, NoPlan, Summary, description, format_offers, known_description, replan,
@@ -493,11 +493,6 @@ impl fmt::Debug for Device {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // Nothing done under these can leave what they guard half changed.
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Device {
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
@@ -620,9 +615,10 @@ struct Forgotten {
 /// The devices of a server.
 #[derive(Debug, Default)]
 pub(crate) struct Devices {
-    run: OnceLock<DevicesRun>,
-    /// What tells a job of this run of the server from one before it.
-    boot: OnceLock<Id>,
+    run: DevicesRun,
+    /// What tells a job of this run of the server from one before it. Wired at
+    /// construction; `state.here` gates sync until `Tending::start` runs.
+    boot: Option<Id>,
     known: Mutex<BTreeMap<Id, Arc<Device>>>,
     lines: Arc<Lines>,
     outbox: Outbox,
@@ -638,28 +634,35 @@ pub(crate) struct Devices {
     /// True while USB MTP enumeration is failing, so repeated polls log once
     /// per outage rather than warning on every tick.
     mtp_enum_failed: AtomicBool,
-    first_revision: OnceLock<u64>,
+    first_revision: u64,
 }
 
 impl Devices {
+    pub(crate) fn new(run: DevicesRun, boot: Option<Id>, first_revision: u64) -> Self {
+        Self {
+            run,
+            boot,
+            first_revision: first_revision.max(1),
+            ..Self::default()
+        }
+    }
+
     /// What tells the thread that tends devices of a change to the library.
     pub(crate) fn lines(&self) -> Arc<Lines> {
         Arc::clone(&self.lines)
     }
 
     pub(crate) fn boot(&self) -> Option<Id> {
-        self.boot.get().copied()
+        self.boot
     }
 
     /// What a test does at a point: `false` is told of it.
     fn at(&self, point: RunPoint) -> bool {
-        self.run()
-            .and_then(|run| run.hook.clone())
-            .is_none_or(|hook| hook(point))
+        self.run.hook.as_ref().is_none_or(|hook| hook(point))
     }
 
-    pub(crate) fn run(&self) -> Option<&DevicesRun> {
-        self.run.get()
+    pub(crate) fn run(&self) -> &DevicesRun {
+        &self.run
     }
 
     pub(crate) fn get(&self, id: Id) -> Option<Arc<Device>> {
@@ -668,7 +671,7 @@ impl Devices {
 
     /// The device, known from now on if it was not.
     pub(crate) fn known(&self, id: Id) -> Arc<Device> {
-        let first = self.first_revision.get().copied().unwrap_or(1);
+        let first = self.first_revision;
         let mut known = lock(&self.known);
         Arc::clone(known.entry(id).or_insert_with(|| {
             Arc::new(Device {
@@ -745,9 +748,10 @@ impl Devices {
         if ejecting.is_empty() || !volume.removable {
             return false;
         }
-        self.run()
-            .and_then(|run| run.host.as_ref())
-            .and_then(|host| host.disk(&whole(host.as_ref(), volume)).ok())
+        self.run
+            .host
+            .as_deref()
+            .and_then(|host| host.disk(&whole(host, volume)).ok())
             .is_none_or(|disk| ejecting.contains(&disk))
     }
 
@@ -784,7 +788,7 @@ impl Devices {
     }
 
     fn families(&self) -> Vec<Arc<dyn DeviceDriver>> {
-        match self.run().and_then(|run| run.families.clone()) {
+        match self.run().families.clone() {
             Some(families) => families,
             None => {
                 #[cfg(feature = "mtp")]
@@ -820,7 +824,7 @@ impl Devices {
         if usb_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(mtp) = self.run().and_then(|run| run.mtp.as_ref()) else {
+        let Some(mtp) = self.run().mtp.as_ref() else {
             return Ok(Vec::new());
         };
         let mut endpoints = mtp.endpoints(usb_ids)?;
@@ -836,22 +840,22 @@ impl Devices {
     }
 
     fn eject(&self) -> Option<Arc<dyn Eject>> {
-        let host = self.run()?.host.clone()?;
-        Some(Arc::new(HostEject(host)))
+        Some(Arc::new(HostEject(self.run.host.clone()?)))
     }
 
     pub(crate) fn is_hidden_removable(&self, path: &Path) -> bool {
-        self.run()
-            .and_then(|run| run.host.as_ref())
-            .is_some_and(|host| host.is_hidden_removable(path))
+        self.run
+            .host
+            .as_deref()
+            .is_some_and(|h| h.is_hidden_removable(path))
     }
 
     /// The volumes there are now.
     pub(crate) fn volumes(&self) -> Vec<Volume> {
-        self.run()
-            .and_then(|run| run.host.as_ref())
-            .map(|host| host.volumes())
-            .unwrap_or_default()
+        self.run
+            .host
+            .as_deref()
+            .map_or_else(Vec::new, VolumeHost::volumes)
     }
 }
 
@@ -899,11 +903,7 @@ impl Tending {
     /// of the server left open is closed first, with its job: no session
     /// holds it now, and a job left queued or running would stand in for one
     /// that is asked for from now on.
-    pub(crate) fn start(core: Arc<Core>, run: DevicesRun, boot: Id) -> std::io::Result<Self> {
-        let devices = core.synced();
-        let _ = devices
-            .first_revision
-            .set(u64::try_from(core.now_ms()).unwrap_or(1));
+    pub(crate) fn start(core: Arc<Core>) -> std::io::Result<Self> {
         let closed =
             core.with_library(|server, library| -> Result<usize, ritornel_engine::Error> {
                 let ended = library.close_open_sync_runs(|job| {
@@ -933,9 +933,6 @@ impl Tending {
                 error!(error = %failed, "syncs an earlier server left could not be failed");
             }
         }
-        let _ = devices.run.set(run);
-        // What a sync is started by: none is before this.
-        let _ = devices.boot.set(boot);
         let mut threads = Vec::new();
         for (name, work) in [
             ("ritornel-devices", tend as fn(&Arc<Core>)),
@@ -989,22 +986,16 @@ impl Drop for Tending {
 fn tend(core: &Arc<Core>) {
     let devices = core.synced();
     let lines = devices.lines();
-    let quiet = devices.run().and_then(|run| run.quiet).unwrap_or(QUIET);
-    let _watching = devices
-        .run()
-        .and_then(|run| run.host.clone())
-        .and_then(|host| {
-            let lines = Arc::clone(&lines);
-            host.watch(Box::new(move || lines.look()))
-        });
+    let quiet = devices.run().quiet.unwrap_or(QUIET);
+    let _watching = devices.run().host.clone().and_then(|host| {
+        let lines = Arc::clone(&lines);
+        host.watch(Box::new(move || lines.look()))
+    });
     let mtp_ids = devices.mtp_usb_ids();
-    let _watching_mtp = devices
-        .run()
-        .and_then(|run| run.mtp.clone())
-        .and_then(|mtp| {
-            let lines = Arc::clone(&lines);
-            mtp.watch(&mtp_ids, Box::new(move || lines.look()))
-        });
+    let _watching_mtp = devices.run().mtp.clone().and_then(|mtp| {
+        let lines = Arc::clone(&lines);
+        mtp.watch(&mtp_ids, Box::new(move || lines.look()))
+    });
     lines.look();
     let mut look_at = Instant::now();
     while let Some((look, settled)) = lines.wait(quiet, look_at) {
@@ -1098,13 +1089,10 @@ impl Core {
         here: &Here,
     ) -> Result<Disk<'a>, DiskHeld> {
         let devices = self.synced();
-        let host = devices.run().and_then(|run| run.host.as_ref());
-        let host = host.ok_or_else(|| {
-            DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        })?;
-        let volume = here.volume().ok_or_else(|| {
-            DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        })?;
+        let unsupported =
+            || DiskHeld::Unknown(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        let host = devices.run().host.as_ref().ok_or_else(unsupported)?;
+        let volume = here.volume().ok_or_else(unsupported)?;
         let name = host
             .disk(&whole(host.as_ref(), volume))
             .map_err(DiskHeld::Unknown)?;

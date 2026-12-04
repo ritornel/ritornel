@@ -41,7 +41,6 @@ async fn request(
 #[tokio::test]
 async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
     let (core, scratch) = core();
-    let core = Arc::new(core);
     let listen = Listen::on_port(0);
     let bounds = Bounds::default();
     let server = Listening::start(
@@ -214,7 +213,6 @@ async fn only_successful_renderer_track_gets_carry_the_write_exemption() {
         http::HeaderMap,
     };
     let (core, scratch) = core();
-    let core = Arc::new(core);
     let peer: SocketAddr = "127.0.0.1:3333".parse().unwrap();
     let other: SocketAddr = "127.0.0.2:3333".parse().unwrap();
     let path = scratch.path().join("track.flac");
@@ -271,7 +269,6 @@ async fn revocation_and_shutdown_cut_off_an_open_response_between_chunks() {
     use axum::extract::{Path, State};
     use futures_util::StreamExt;
     let (core, scratch) = core();
-    let core = Arc::new(core);
     let path = scratch.path().join("audio.flac");
     let file = std::fs::File::create(&path).unwrap();
     file.set_len(4 * 1024 * 1024).unwrap();

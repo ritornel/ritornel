@@ -2,10 +2,11 @@
 //! this server's own, or another one it follows. See "OS integration" in
 //! docs/internals/playback.md.
 //!
-//! The server follows another player as a client of its own would: on a
-//! session of its own it subscribes to that player's events, reads its
-//! state and sends it the keys, so that a hub and a satellite reach it by
-//! the routes they have for any client.
+//! The server follows another player through an internal async subscription
+//! rather than a synthetic client session: on a hub it subscribes directly to
+//! server playback and player-list events; on a satellite it subscribes over a
+//! hub event stream before its initial read and reuses that subscribed hub
+//! connection for reads and commands.
 //!
 //! Only a client on this machine makes it follow one. It asks to, with
 //! `playback.setMediaTarget`, or it plays something there. What another
@@ -15,16 +16,19 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use ritornel_client::{Client, EventReceiver};
 use ritornel_contract::methods::{
-    EventsSubscribe, Method, PlaybackGet, PlaybackJump, PlaybackMove, PlaybackPlay, PlaybackResume,
-    PlaybackSkip, QueueAdd,
+    Method, PlaybackGet, PlaybackJump, PlaybackMove, PlaybackPlay, PlaybackResume, PlaybackSkip,
+    PlayersListCall, QueueAdd,
 };
 use ritornel_contract::{
-    ErrorCode, Event, Frame, Id, PlaybackGetParams, PlaybackState, PlaybackStatus, RpcError,
-    TokenRole, Topic, TopicsParams,
+    ErrorCode, Event, Id, NoParams, PlaybackGetParams, PlaybackState, PlaybackStatus, RpcError,
+    TokenRole,
 };
 use serde_json::Value;
-use tokio::runtime::Handle;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinSet;
 use tracing::debug;
 
 use super::{Core, lock};
@@ -34,16 +38,25 @@ use crate::session::{Caller, Session, SessionGrant};
 /// event says sooner that it is back.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 
-/// The player followed, if any.
+/// The player followed, if any, and its async follower task(s).
 #[derive(Debug, Default)]
-pub(super) struct MediaTargets(Mutex<Option<Followed>>);
+pub(super) struct MediaTargets(Mutex<MediaTargetState>);
+
+#[derive(Debug, Default)]
+struct MediaTargetState {
+    next_id: u64,
+    followed: Option<Followed>,
+    tasks: JoinSet<()>,
+}
 
 #[derive(Debug)]
 struct Followed {
+    id: u64,
     player: Id,
-    /// The server's own session, which it follows and controls the player
-    /// on.
-    session: Arc<Session>,
+    /// Dropped when this target ends so its follower task exits immediately.
+    _stop: oneshot::Sender<()>,
+    /// On a satellite, the subscribed hub connection reused for reads and keys.
+    hub: Option<Arc<Client>>,
     /// The open client sessions that asked for it. While there is one, a
     /// player that has stopped or cannot be reached is followed too, as it
     /// may play again.
@@ -112,147 +125,143 @@ impl Core {
         }
     }
 
-    /// This server's own player has begun to play: the keys are its own.
-    /// Called with the player held, as its new state is about to be shown.
-    pub(super) fn media_plays_here(&self) {
-        self.unfollow();
-    }
-
     /// A session closed. The player it asked for is followed on until it
     /// stops or cannot be reached.
     pub(super) fn media_asker_closed(&self, session: &Session) {
-        let mut target = lock(&self.media_target.0);
-        let Some(followed) = &mut *target else { return };
-        if followed.asked_by.remove(&session.id()) && followed.is_over() {
-            let over = self.let_go(&mut target);
-            drop(target);
-            self.close_followed(over);
+        let mut state = lock(&self.media_target.0);
+        if let Some(followed) = &mut state.followed
+            && followed.asked_by.remove(&session.id())
+            && followed.is_over()
+        {
+            self.let_go(&mut state);
         }
     }
 
     /// `player` is no longer linked to this hub, so it is followed no more,
     /// whoever asked for it. Linked again, it is asked for again.
     pub(super) fn media_player_unlinked(&self, player: Id) {
-        let mut target = lock(&self.media_target.0);
-        if target
-            .as_ref()
-            .is_some_and(|followed| followed.player == player)
-        {
-            let over = self.let_go(&mut target);
-            drop(target);
-            self.close_followed(over);
+        let mut state = lock(&self.media_target.0);
+        if state.followed.as_ref().is_some_and(|f| f.player == player) {
+            self.let_go(&mut state);
         }
     }
 
-    /// This server is no longer linked to its hub, through which it reaches
-    /// every other player.
-    pub(super) fn media_left_hub(&self) {
-        self.unfollow();
+    /// Target for a media key: `None` once shutdown begins so a queued remote
+    /// key cannot divert to this server's own player after `unfollow()`.
+    pub(super) fn media_key_target(&self) -> Option<Option<Id>> {
+        let state = lock(&self.media_target.0);
+        (!self.is_stopping()).then(|| state.followed.as_ref().map(|f| f.player))
     }
 
-    /// The player followed, and the session it is controlled on.
-    pub(super) fn media_followed(&self) -> Option<(Id, Arc<Session>)> {
+    #[cfg(test)]
+    pub(super) fn media_followed(&self) -> Option<(Id, u64)> {
         lock(&self.media_target.0)
+            .followed
             .as_ref()
-            .map(|followed| (followed.player, Arc::clone(&followed.session)))
+            .map(|followed| (followed.player, followed.id))
     }
 
     /// Follows `player`, for the session `asker` if one asked. Says whether
     /// it does: a server with no media session has no need to.
     pub(super) fn follow(&self, player: Id, asker: Option<&Session>) -> Result<bool, RpcError> {
-        let Some(media) = self.media_session.get() else {
+        if self.media_session().is_none() {
             return Ok(false);
+        }
+        let mut state = lock(&self.media_target.0);
+        let Some(runtime) = self.runtime.as_ref().filter(|_| !self.is_stopping()) else {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the server is stopping",
+            ));
         };
-        let mut target = lock(&self.media_target.0);
-        // One that closed meanwhile has been forgotten already, or will be
-        // once this lets the target go.
         let asker = asker
             .filter(|asker| !asker.is_closed())
             .map(|asker| asker.id());
-        if let Some(followed) = &mut *target
+        if let Some(followed) = &mut state.followed
             && followed.player == player
         {
             followed.asked_by.extend(asker);
             followed.plays += u64::from(asker.is_none());
             return Ok(true);
         }
-        let caller = Caller {
-            client: None,
-            grant: SessionGrant::for_role(TokenRole::Guest),
+        while state.tasks.try_join_next().is_some() {}
+        state.next_id += 1;
+        let id = state.next_id;
+        // Subscribe before spawning so no local event (including satellite
+        // `hub_changed()` notifications) falls before the initial read.
+        let local = self.media_events.subscribe();
+        let feed = if self.uplink().is_some() {
+            Feed::Hub(None)
+        } else {
+            Feed::Local
         };
-        let session = self
-            .open(&mut lock(&self.sessions), caller, None)
-            .ok_or_else(|| {
-                RpcError::new(
-                    ErrorCode::Unavailable,
-                    "this server has as many sessions open as it takes",
-                )
-            })?;
-        session.greet();
-        let started = media.follow(player, &session);
-        // What was shown stays until the player has been read.
-        let before = started.is_ok().then(|| {
-            target.replace(Followed {
-                player,
-                session: Arc::clone(&session),
-                asked_by: asker.into_iter().collect(),
-                heard: Heard::Unread,
-                plays: 0,
-            })
+        let (stop, stop_rx) = oneshot::channel();
+        let following = Following {
+            id,
+            player,
+            revision: None,
+            local,
+            feed,
+        };
+        state
+            .tasks
+            .spawn_on(following.run(self.me.clone(), stop_rx), runtime);
+        state.followed = Some(Followed {
+            id,
+            player,
+            _stop: stop,
+            hub: None,
+            asked_by: asker.into_iter().collect(),
+            heard: Heard::Unread,
+            plays: 0,
         });
-        drop(target);
-        if let Err(error) = started {
-            self.close_session(&session);
-            return Err(RpcError::new(ErrorCode::Unavailable, error.to_string()));
-        }
         debug!(%player, "the media keys follow a player");
-        self.close_followed(before.flatten());
         Ok(true)
     }
 
     /// Follows no other player.
     pub(super) fn unfollow(&self) {
-        let over = self.let_go(&mut lock(&self.media_target.0));
-        self.close_followed(over);
+        self.let_go(&mut lock(&self.media_target.0));
     }
 
-    /// Takes what is followed away, and shows this server's own player. The
-    /// session is for [`close_followed`](Self::close_followed) once the
-    /// target is let go.
-    fn let_go(&self, target: &mut Option<Followed>) -> Option<Followed> {
-        let over = target.take()?;
-        debug!(player = %over.player, "the media keys are this server's own");
-        if let Some(media) = self.media_session.get() {
-            media.show_own();
+    /// Stops any active media-target follower and joins all follower tasks
+    /// within `grace`.
+    pub(crate) async fn stop_media_target(&self, grace: Duration) {
+        let mut tasks = {
+            let mut state = lock(&self.media_target.0);
+            self.let_go(&mut state);
+            std::mem::take(&mut state.tasks)
+        };
+        let _ = crate::transport::end_within(&mut tasks, grace).await;
+    }
+
+    /// Aborts follower tasks immediately when a server is dropped unstopped.
+    pub(super) fn abandon_media_target(&self) {
+        lock(&self.media_target.0).tasks = JoinSet::new();
+    }
+
+    fn let_go(&self, state: &mut MediaTargetState) {
+        if let Some(over) = state.followed.take() {
+            debug!(player = %over.player, "the media keys are this server's own");
+            if let Some(media) = self.media_session() {
+                media.show_own();
+            }
         }
-        Some(over)
     }
 
-    fn close_followed(&self, over: Option<Followed>) {
-        if let Some(over) = over {
-            self.close_session(&over.session);
-        }
-    }
-
-    /// How many calls have played on the player followed on `session`.
-    fn media_plays(&self, session: &Session) -> u64 {
+    fn media_plays(&self, target_id: u64) -> u64 {
         lock(&self.media_target.0)
+            .followed
             .as_ref()
-            .filter(|followed| followed.session.id() == session.id())
-            .map_or(0, |followed| followed.plays)
+            .filter(|f| f.id == target_id)
+            .map_or(0, |f| f.plays)
     }
 
-    /// Takes what the player followed on `session` says, or that it cannot
-    /// be reached, as it was when `plays` calls had played on it. Says
-    /// whether to read it again: one has since, and it seemed to be over.
-    fn media_heard(&self, session: &Session, state: Option<PlaybackState>, plays: u64) -> bool {
-        let mut target = lock(&self.media_target.0);
-        let Some(followed) = &mut *target else {
+    fn media_heard(&self, target_id: u64, state: Option<PlaybackState>, plays: u64) -> bool {
+        let mut targets = lock(&self.media_target.0);
+        let Some(followed) = targets.followed.as_mut().filter(|f| f.id == target_id) else {
             return false;
         };
-        if followed.session.id() != session.id() {
-            return false;
-        }
         followed.heard = state
             .as_ref()
             .map_or(Heard::Unreachable, |state| Heard::Reachable(state.status));
@@ -261,153 +270,266 @@ impl Core {
                 followed.heard = Heard::Unread;
                 return true;
             }
-            let over = self.let_go(&mut target);
-            drop(target);
-            self.close_followed(over);
+            self.let_go(&mut targets);
             return false;
         }
-        if let Some(media) = self.media_session.get() {
+        // Enqueue while holding `targets` (same lock order as `let_go`) so a
+        // concurrent `ShowOwn` cannot overtake this `Followed` update.
+        if let Some(media) = self.media_session() {
             media.show_followed(state);
         }
         false
     }
 
-    /// Whether `player` can be reached now.
-    fn is_reachable(&self, player: Id) -> bool {
-        self.players_list().is_ok_and(|list| {
-            list.players
-                .iter()
-                .any(|row| row.player_id == player && row.reachable)
-        })
+    fn set_media_hub(&self, target_id: u64, client: Option<Arc<Client>>) -> bool {
+        let mut state = lock(&self.media_target.0);
+        let Some(followed) = state.followed.as_mut().filter(|f| f.id == target_id) else {
+            return false;
+        };
+        followed.hub = client;
+        true
     }
 
-    /// Makes a call of the server's own, by the path a client's takes.
+    /// Whether `player` can be reached now.
+    fn is_reachable(&self, player: Id) -> bool {
+        if self.uplink().is_some_and(|uplink| uplink.away()) {
+            return false;
+        }
+        self.ask::<PlayersListCall>(Some(player), &NoParams {})
+            .is_ok_and(|list| {
+                list.players
+                    .iter()
+                    .any(|row| row.player_id == player && row.reachable)
+            })
+    }
+
+    /// Dispatches an internal playback call without opening a client session:
+    /// remote targets on a satellite reuse the follower's subscribed hub
+    /// connection (returning `unavailable` while disconnected rather than
+    /// opening the server's own uplink), while local or hub-routed targets run
+    /// through an ephemeral unregistered caller.
     pub(super) fn ask<M: Method>(
         &self,
-        session: &Session,
+        player: Option<Id>,
         params: &M::Params,
     ) -> Result<M::Result, RpcError> {
         let internal =
             |error: serde_json::Error| RpcError::new(ErrorCode::Internal, error.to_string());
-        let params = serde_json::to_value(params).map_err(internal)?;
-        let answer = self.call(session, M::NAME, Some(params))?;
+        let encoded = serde_json::to_value(params).map_err(internal)?;
+        let answer = if let (Some(target), Some(uplink)) = (player, self.uplink()) {
+            let hub = lock(&self.media_target.0)
+                .followed
+                .as_ref()
+                .filter(|f| f.player == target)
+                .and_then(|f| f.hub.clone())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::Unavailable,
+                        "the player followed is not connected",
+                    )
+                })?;
+            uplink.call_on(&hub, M::NAME, encoded)?
+        } else {
+            let caller = Caller {
+                client: None,
+                grant: SessionGrant::for_role(TokenRole::Guest),
+            };
+            let session = Session::linked(0, caller, None);
+            session.greet();
+            self.call(&session, M::NAME, Some(encoded))?
+        };
         serde_json::from_value(answer).map_err(internal)
     }
 }
 
-/// Follows `player` on `session` until the session closes, as it does once
-/// another player is followed and when the server stops.
-pub(crate) fn run(core: &Weak<Core>, session: &Arc<Session>, player: Id, runtime: &Handle) {
-    let mut following = Following {
-        session,
-        player,
-        revision: None,
-    };
-    match core.upgrade() {
-        Some(core) => following.begin(&core),
-        None => return,
-    }
-    loop {
-        let unread = following.revision.is_none();
-        let next = runtime.block_on(async {
-            if unread {
-                tokio::time::timeout(ASK_AGAIN, session.next()).await.ok()
-            } else {
-                Some(session.next().await)
-            }
-        });
-        let Some(core) = core.upgrade() else { return };
-        match next {
-            None => following.look(&core),
-            Some(Some(frame)) => following.take(&core, frame),
-            Some(None) => return,
-        }
-    }
+enum Feed {
+    Local,
+    Hub(Option<EventReceiver>),
 }
 
-struct Following<'a> {
-    session: &'a Arc<Session>,
+enum Next {
+    Event(Event),
+    Resync,
+    Lost,
+}
+
+struct Following {
+    id: u64,
     player: Id,
     /// The revision of the state last shown: `None` while there is none.
     revision: Option<u64>,
+    local: broadcast::Receiver<Event>,
+    feed: Feed,
 }
 
-impl Following<'_> {
-    /// Subscribes before reading, so that no change falls between.
-    fn begin(&mut self, core: &Core) {
-        for (player, topic) in [(Some(self.player), Topic::Playback), (None, Topic::Players)] {
-            let topics = vec![topic];
-            if let Err(error) =
-                core.ask::<EventsSubscribe>(self.session, &TopicsParams { player, topics })
-            {
-                debug!(%error, "a player's events could not be followed");
-            }
+impl Following {
+    async fn run(mut self, core: Weak<Core>, stop: oneshot::Receiver<()>) {
+        tokio::select! {
+            biased;
+            _ = stop => {}
+            () = self.drive(core) => {}
         }
-        self.read(core);
     }
 
-    fn take(&mut self, core: &Core, frame: Frame) {
-        let Frame::Notification(note) = frame else {
-            return;
+    async fn next_event(&mut self) -> Option<Next> {
+        let Feed::Hub(stream) = &mut self.feed else {
+            return match self.local.recv().await {
+                Ok(event) => Some(Next::Event(event)),
+                Err(RecvError::Lagged(_)) => Some(Next::Resync),
+                Err(RecvError::Closed) => None,
+            };
         };
-        match note.params.map(serde_json::from_value) {
-            Some(Ok(Event::Playback(event))) if event.player == Some(self.player) => {
-                // An older one was sent before the state was read, or by a
-                // player that has started again: it is asked which. A stop
-                // may have been overtaken by a call that plays, so it is
-                // asked too before anything ends.
-                if event.state.status == PlaybackStatus::Stopped
-                    || self
-                        .revision
-                        .is_some_and(|held| event.state.revision < held)
-                {
-                    self.read(core);
-                } else {
-                    // It plays or is paused, which ends nothing.
-                    self.show(core, Some(event.state), 0);
+        loop {
+            tokio::select! {
+                res = self.local.recv() => match res {
+                    Ok(Event::Players) | Err(RecvError::Lagged(_)) => {
+                        return Some(Next::Event(Event::Players));
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => return None,
+                },
+                res = async {
+                    match stream.as_mut() {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match res {
+                    Some(Ok(event)) => return Some(Next::Event(event)),
+                    Some(Err(_)) => return Some(Next::Resync),
+                    None => {
+                        *stream = None;
+                        return Some(Next::Lost);
+                    }
                 }
             }
-            Some(Ok(Event::Players)) => self.look(core),
+        }
+    }
+
+    async fn drive(&mut self, core: Weak<Core>) {
+        let Some(first) = core.upgrade() else { return };
+        self.read(&first).await;
+        drop(first);
+        let mut retry_at = None;
+        loop {
+            let poll = self.revision.is_none() || matches!(self.feed, Feed::Hub(None));
+            let deadline = poll
+                .then(|| *retry_at.get_or_insert_with(|| tokio::time::Instant::now() + ASK_AGAIN));
+            if !poll {
+                retry_at = None;
+            }
+            tokio::select! {
+                next = self.next_event() => {
+                    let (Some(core), Some(next)) = (core.upgrade(), next) else { return };
+                    match next {
+                        Next::Event(event) => self.take_event(&core, event).await,
+                        Next::Resync => self.read(&core).await,
+                        Next::Lost => self.look(&core).await,
+                    }
+                }
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if deadline.is_some() =>
+                {
+                    retry_at = None;
+                    let Some(core) = core.upgrade() else { return };
+                    self.look(&core).await;
+                }
+            }
+        }
+    }
+
+    async fn ensure_hub(&mut self, core: &Arc<Core>) -> bool {
+        if let Feed::Hub(slot @ None) = &mut self.feed {
+            core.set_media_hub(self.id, None);
+            let Some(uplink) = core.uplink() else {
+                return false;
+            };
+            let Some((client, events)) = uplink.subscribe_media(self.player).await else {
+                return false;
+            };
+            if !core.set_media_hub(self.id, Some(client)) {
+                return false;
+            }
+            *slot = Some(events);
+        }
+        true
+    }
+
+    async fn take_event(&mut self, core: &Arc<Core>, event: Event) {
+        match event {
+            Event::Playback(playback)
+                if playback.player.or_else(|| core.uplink().map(|u| u.hub()))
+                    == Some(self.player) =>
+            {
+                if playback.state.status == PlaybackStatus::Stopped
+                    || self.revision.is_some_and(|r| playback.state.revision < r)
+                {
+                    self.read(core).await;
+                } else {
+                    self.show(core, Some(playback.state), 0);
+                }
+            }
+            Event::Players => self.look(core).await,
             _ => {}
         }
     }
 
-    /// Looks whether the player can be reached, and reads it once it can.
-    /// Whether it can is asked first, as that alone does not keep a hub's
-    /// machine awake.
-    fn look(&mut self, core: &Core) {
-        let plays = core.media_plays(self.session);
-        match (core.is_reachable(self.player), self.revision) {
-            (false, _) => {
-                if self.show(core, None, plays) {
-                    self.read(core);
-                }
-            }
-            (true, None) => self.read(core),
-            (true, Some(_)) => {}
+    /// Re-subscribes on a satellite before checking reachability so recovery
+    /// reuses one hub connection instead of opening the server's own uplink,
+    /// without waking the hub (`events.subscribe` and `players.list` are not
+    /// activity). When the satellite already knows its hub is away, drops any
+    /// stale follower socket and clears controls immediately.
+    async fn look(&mut self, core: &Arc<Core>) {
+        let (player, plays) = (self.player, core.media_plays(self.id));
+        let away = core.uplink().is_some_and(|uplink| uplink.away());
+        if away && let Feed::Hub(stream) = &mut self.feed {
+            *stream = None;
+            core.set_media_hub(self.id, None);
+        }
+        let reconnected = matches!(self.feed, Feed::Hub(None));
+        let reachable = if !away && self.ensure_hub(core).await {
+            core.run_in_flight(move |core| core.is_reachable(player))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if (reachable && (self.revision.is_none() || reconnected))
+            || (!reachable && self.show(core, None, plays))
+        {
+            self.read(core).await;
         }
     }
 
-    fn read(&mut self, core: &Core) {
+    /// Subscribes to the hub event stream (on a satellite) before reading
+    /// state. If subscribing fails, clears shown state without calling
+    /// `playback.get`, preserving subscribe-before-read and avoiding hub wake
+    /// activity when hub event sessions are unavailable.
+    async fn read(&mut self, core: &Arc<Core>) {
         let params = PlaybackGetParams {
             player: Some(self.player),
         };
         loop {
-            let plays = core.media_plays(self.session);
-            let state = core
-                .ask::<PlaybackGet>(self.session, &params)
-                .inspect_err(|error| debug!(%error, "a player followed could not be read"))
-                .ok();
+            let (player, plays) = (self.player, core.media_plays(self.id));
+            let state = if self.ensure_hub(core).await {
+                core.run_in_flight(move |core| {
+                    core.ask::<PlaybackGet>(Some(player), &params)
+                        .inspect_err(|e| debug!(error = %e, "a player followed could not be read"))
+                        .ok()
+                })
+                .await
+                .flatten()
+            } else {
+                None
+            };
             if !self.show(core, state, plays) {
                 return;
             }
         }
     }
 
-    /// Says whether it is to be read again ([`Core::media_heard`]).
     fn show(&mut self, core: &Core, state: Option<PlaybackState>, plays: u64) -> bool {
         self.revision = state.as_ref().map(|state| state.revision);
-        core.media_heard(self.session, state, plays)
+        core.media_heard(self.id, state, plays)
     }
 }
 

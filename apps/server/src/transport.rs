@@ -293,9 +293,14 @@ async fn exchange_async<W, F, Fut>(
                 } else {
                     None
                 };
+                let guard = core.enter_in_flight();
                 let (core, session, answer) =
                     (Arc::clone(core), Arc::clone(session), answer.clone());
                 let run = async move {
+                    let _guard = guard;
+                    // Rebind after `_guard` so `session` and `answer` drop before
+                    // releasing the in-flight slot.
+                    let (session, answer) = (session, answer);
                     let reply = answer(core, Arc::clone(&session), request).await;
                     // Free permits before queuing the reply so the caller can
                     // reuse the slot as soon as it receives the response.

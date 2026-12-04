@@ -4,7 +4,7 @@
 //! answers: a yes, a no, a keep-apart and an undo, and the ledger of them.
 //! See docs/internals/corrections.md.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use ritornel_contract::methods::{
     CorrectionsConfirm, CorrectionsDecline, CorrectionsKeepApart, CorrectionsLookup,
@@ -21,7 +21,7 @@ use ritornel_engine::{Asked, Command, KeptReply, WriteRequest, reads_as_disc_rep
 use ritornel_source::Catalogue;
 
 use super::playback::refused;
-use super::{Core, Stores, fingerprint, revision};
+use super::{Core, Stores, fingerprint, lock, revision};
 use crate::session::Session;
 
 /// The library's settings, from whether a call let it be asked about.
@@ -112,17 +112,6 @@ fn stored<T: serde::de::DeserializeOwned>(method: &str, json: &str) -> Result<T,
 }
 
 impl Core {
-    /// Sets the catalogue for this run. Called once, at start.
-    pub(crate) fn set_catalogue(&self, catalogue: Arc<dyn Catalogue>) {
-        // A second call is a mistake of the caller's, and keeps the first.
-        let _ = self.catalogue.set(catalogue);
-    }
-
-    /// The catalogue, on a server built with one, once it has started.
-    pub(crate) fn catalogue(&self) -> Option<&Arc<dyn Catalogue>> {
-        self.catalogue.get()
-    }
-
     /// `corrections.discs`: the disc layouts the sidecars give.
     pub(super) fn corrections_discs(
         &self,
@@ -194,10 +183,7 @@ impl Core {
         params: &ConfirmParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
-        let _answering = self
-            .answering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _answering = lock(&self.answering);
         no_scan_running(stores)?;
         let key = params.idempotency_key;
         let request = WriteRequest {
@@ -236,10 +222,7 @@ impl Core {
         params: &UndoParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
-        let _answering = self
-            .answering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _answering = lock(&self.answering);
         no_scan_running(stores)?;
         let key = params.idempotency_key;
         let request = WriteRequest {
@@ -315,10 +298,7 @@ impl Core {
         params: &KeepApartParams,
     ) -> Result<Answered, RpcError> {
         // No scan is claimed from this check to the end of the write.
-        let _answering = self
-            .answering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _answering = lock(&self.answering);
         no_scan_running(stores)?;
         let key = params.idempotency_key;
         let request = WriteRequest {
@@ -470,7 +450,7 @@ impl Core {
                 "name one album: a release or a folder",
             ));
         }
-        let Some(catalogue) = self.catalogue().cloned() else {
+        let Some(catalogue) = self.services.catalogue.clone() else {
             return Err(RpcError::new(
                 ErrorCode::Unavailable,
                 "this server is built without MusicBrainz",
@@ -613,8 +593,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Core, Stores};
-    use crate::Bounds;
     use crate::data_dir::DataDir;
+    use crate::dispatch::CoreServices;
     use crate::session::{Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
 
@@ -801,11 +781,14 @@ mod tests {
     /// A hub with a library of one folder: the invented disc and its log,
     /// scanned. The catalogue is recorded, so nothing is sent anywhere.
     fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
-        hub_with_clock(catalogue, Arc::new(SystemClock))
+        hub_with_clock(
+            catalogue.map(|catalogue| catalogue as Arc<dyn Catalogue>),
+            Arc::new(SystemClock),
+        )
     }
 
     fn hub_with_clock(
-        catalogue: Option<Arc<Recorded>>,
+        catalogue: Option<Arc<dyn Catalogue>>,
         clock: Arc<dyn ritornel_engine::Clock>,
     ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let scratch = Scratch::new();
@@ -815,21 +798,19 @@ mod tests {
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
-        let core = Arc::new(
-            Core::new(
-                Stores::new(store, None),
-                &identity,
-                &dir,
-                verifier,
-                clock,
-                Arc::new(OsEntropy),
-                Bounds::default(),
-            )
-            .unwrap(),
-        );
-        if let Some(catalogue) = catalogue {
-            core.set_catalogue(catalogue);
-        }
+        let core = Core::new(
+            Stores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            clock,
+            Arc::new(OsEntropy),
+            CoreServices {
+                catalogue,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         let hello = json!({
             "name": "test",
@@ -1160,8 +1141,10 @@ mod tests {
 
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 200, REPLY);
-        let (core, _scratch, session) = hub(None);
-        core.set_catalogue(super::catalogue(Some(&fake.base_url())).unwrap());
+        let (core, _scratch, session) = hub_with_clock(
+            super::catalogue(Some(&fake.base_url())),
+            Arc::new(SystemClock),
+        );
         switch(&core, &session, 2, true);
         let done = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(done["discs"][0]["albums"][0]["title"], "Tin Weather");
@@ -1208,8 +1191,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (core, _scratch, session) = hub(None);
-            core.set_catalogue(Arc::new(DnsLikeCatalogue));
+            let (core, _scratch, session) =
+                hub_with_clock(Some(Arc::new(DnsLikeCatalogue)), Arc::new(SystemClock));
             switch(&core, &session, 2, true);
             let done = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -1284,8 +1267,10 @@ mod tests {
             let t0 = 1_700_000_000_000;
             let t1 = t0 + 10_000;
             let clock = Arc::new(SetClock::at(t0));
-            let (core, _scratch, owner) =
-                hub_with_clock(Some(Arc::clone(&catalogue)), clock.clone());
+            let (core, _scratch, owner) = hub_with_clock(
+                Some(Arc::clone(&catalogue) as Arc<dyn Catalogue>),
+                clock.clone(),
+            );
             switch(&core, &owner, 2, true);
 
             let peer = ritornel_contract::Id::from_bytes([0x6b; 16]);

@@ -29,7 +29,6 @@ impl Hub {
         let fake = FakeLastfm::start("someone", vec![]);
         let clock = Arc::new(SetClock::at(T0));
         let (core, dir) = server_at(&clock, fake.base_url());
-        let core = Arc::new(core);
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(1)).unwrap();
         let folder = dir.path().join("music");

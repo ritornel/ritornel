@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::Error;
-use crate::dispatch::Core;
+use crate::dispatch::{Core, lock};
 use crate::error::io_error;
 use crate::jobs::AskedBy;
 use crate::platform::{create_private_dir, create_private_file};
@@ -168,10 +168,7 @@ impl Staging {
     /// lock: a run is never removed while a piece of it is stored or a
     /// report saved.
     pub(crate) fn sweep(&self, now: i64) {
-        let _writing = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writing = lock(&self.writing);
         self.sweep_held(now);
     }
 
@@ -228,10 +225,7 @@ impl Staging {
                  longer than a day",
             ));
         }
-        let _writing = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writing = lock(&self.writing);
         self.sweep_held(now);
         let dir = self.run_dir(run);
         let mut meta = match self.meta(run).map_err(Refused::Disk)? {
@@ -295,10 +289,7 @@ impl Staging {
     /// every stream, when it was begun, what read it, and its report.
     /// `None` when the run has expired or a piece is missing.
     pub(crate) fn whole(&self, run: Id, now: i64) -> Result<Option<Whole>, Error> {
-        let _writing = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writing = lock(&self.writing);
         let Some(meta) = self.meta(run)? else {
             return Ok(None);
         };
@@ -323,10 +314,7 @@ impl Staging {
         run: Id,
         now: i64,
     ) -> Result<Option<(Vec<SpotifyStream>, i64)>, Error> {
-        let _writing = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writing = lock(&self.writing);
         self.streams_held(run, now)
     }
 
@@ -376,10 +364,7 @@ impl Staging {
         report: &ImportReport,
         cancel: &JobCancel,
     ) -> Result<Result<bool, JobStop>, Error> {
-        let _writing = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writing = lock(&self.writing);
         if let Some(stop) = cancel.stopped() {
             return Ok(Err(stop));
         }
@@ -412,10 +397,7 @@ impl Staging {
         report: &ImportReport,
         name: &str,
     ) -> Result<bool, Error> {
-        let _writing = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writing = lock(&self.writing);
         self.save_held(run, begun_at, report, name)
     }
 
@@ -445,10 +427,11 @@ const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60)
 /// the server runs: a run is not kept past its day because nothing else was
 /// staged after it.
 pub(crate) async fn sweep(core: std::sync::Arc<Core>) {
-    loop {
-        tokio::time::sleep(SWEEP_EVERY).await;
-        let core = std::sync::Arc::clone(&core);
-        let _ = tokio::task::spawn_blocking(move || core.staging().sweep(core.now_ms())).await;
+    let mut stop = core.shutdown_signal();
+    while crate::dispatch::wait_or_stop(&mut stop, SWEEP_EVERY).await {
+        let _ = core
+            .run_in_flight(|core| core.staging().sweep(core.now_ms()))
+            .await;
     }
 }
 

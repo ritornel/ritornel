@@ -214,7 +214,7 @@ impl Stores {
 
 impl Core {
     /// What wakes the worker that runs jobs.
-    pub(crate) fn jobs(&self) -> &crate::jobs::Wake {
+    pub(crate) fn jobs(&self) -> &crate::playback::Wake {
         &self.jobs
     }
 
@@ -252,6 +252,12 @@ impl Core {
     pub(crate) fn publish(&self, event: &Event) {
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
+        }
+        #[cfg(feature = "media-session")]
+        if self.media_events.receiver_count() > 0
+            && matches!(event, Event::Playback(_) | Event::Players)
+        {
+            let _ = self.media_events.send(event.clone());
         }
     }
 

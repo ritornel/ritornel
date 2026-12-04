@@ -27,11 +27,14 @@ use ritornel_engine::{
     ServerStore, SessionToken, WriteRequest, Written,
 };
 use serde_json::{Map, Value};
+use tokio::sync::watch as tokio_watch;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::credential::Verifier;
 use crate::data_dir::DataDir;
+use crate::external::discovery::Devices as ExternalDevices;
+use crate::hub_catalog::DEFAULT_CACHE_BYTES;
 use crate::media::{CoverPool, MediaTokens};
 use crate::session::{Caller, Session, SessionGrant};
 use crate::transport::{self, Wire};
@@ -98,8 +101,6 @@ pub(crate) use devices::track_row;
 pub(crate) use external::{Slot, follow_devices};
 use lists::Fanout;
 pub use lists::NoCover;
-#[cfg(feature = "media-session")]
-pub(crate) use media_target::run as follow_player;
 #[cfg(feature = "media-session")]
 pub(crate) use playback::repeat_of;
 pub(crate) use settings::StartUp;
@@ -181,21 +182,88 @@ impl Stores {
         }
     }
 
+    /// Reads the hub's library store guard, recovering from rwlock poison.
+    pub(super) fn library_read(&self) -> std::sync::RwLockReadGuard<'_, Option<LibraryStore>> {
+        self.library.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs `work` with the library, where there is one.
     fn with_library<T>(&self, work: impl FnOnce(&ServerStore, &LibraryStore) -> T) -> Option<T> {
-        let library = self.library.read().unwrap_or_else(PoisonError::into_inner);
-        library.as_ref().map(|library| work(&self.server, library))
+        self.library_read()
+            .as_ref()
+            .map(|library| work(&self.server, library))
     }
+}
+
+/// Immutable service handles and startup configuration wired once into
+/// [`Core::new`].
+#[derive(Debug, Default)]
+pub(crate) struct CoreServices {
+    pub(crate) bounds: Bounds,
+    pub(crate) private_port: Option<u16>,
+    pub(crate) audio_telemetry: Arc<crate::playback::AudioTelemetry>,
+    pub(crate) audio_pace: Option<Duration>,
+    pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
+    pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
+    pub(crate) watch: Option<crate::watch::Watching>,
+    pub(crate) backups: Option<crate::backup::Backups>,
+    pub(crate) transcodes: Option<std::sync::Weak<Transcodes>>,
+    pub(crate) cache_bytes: Option<u64>,
+    pub(crate) start_up: settings::StartUp,
+    /// Listener endpoint and boot ID for this server run (shared by external
+    /// players and portable-device sync).
+    pub(crate) external_start: Option<(std::net::SocketAddr, Id)>,
+    pub(crate) external_players: Option<Vec<url::Url>>,
+    pub(crate) keep_awake: bool,
+    #[cfg(feature = "portable-sync")]
+    pub(crate) devices: crate::devices::DevicesRun,
+}
+
+/// Releases one in-flight detached RPC or hub-call slot when dropped.
+#[derive(Debug)]
+pub(crate) struct InFlightGuard(Arc<tokio_watch::Sender<usize>>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+/// Resolves once a shutdown channel reports `true` or closes.
+pub(crate) async fn stopped(stop: &mut tokio_watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+/// Sleeps for `duration` unless `stop` fires first; returns `false` on stop.
+pub(crate) async fn wait_or_stop(
+    stop: &mut tokio_watch::Receiver<bool>,
+    duration: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = stopped(stop) => false,
+        () = tokio::time::sleep(duration) => true,
+    }
+}
+
+/// Satellite uplink handle together with any active shutdown deadline so
+/// [`Core::stop_hub_within`] and [`Core::follow_hub`] serialize under one lock.
+#[derive(Debug, Default)]
+struct HubLinkState {
+    link: Option<Arc<crate::uplink::Uplink>>,
+    stop_by: Option<tokio::time::Instant>,
 }
 
 /// What every session of a running server shares.
 #[derive(Debug)]
 pub(crate) struct Core {
-    devices: tokio::sync::watch::Sender<crate::external::discovery::Devices>,
+    me: std::sync::Weak<Core>,
+    shutdown: tokio_watch::Sender<bool>,
+    in_flight: Arc<tokio_watch::Sender<usize>>,
+    devices: tokio_watch::Sender<ExternalDevices>,
     /// The players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     synced: crate::devices::Devices,
-    discovery_config: Mutex<Option<(crate::Listen, Vec<url::Url>)>>,
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
     pub(crate) stream_tokens: crate::external::StreamTokens,
     server_id: Id,
@@ -219,21 +287,17 @@ pub(crate) struct Core {
     /// The link sessions this hub has issued, checked as the local
     /// credential is.
     link_sessions: crate::link::LinkSessions,
-    /// The port other machines reach this server on, once it listens on
-    /// the private network. None when it listens on loopback only.
-    private_port: std::sync::OnceLock<u16>,
+    /// Immutable service handles and startup configuration wired at construction.
+    pub(crate) services: CoreServices,
     /// The runtime the server runs on, for the calls that go out to
     /// another server. `None` in the dispatcher's own tests.
     runtime: Option<tokio::runtime::Handle>,
-    /// On a satellite, its link to its hub.
-    uplink: RwLock<Option<Arc<crate::uplink::Uplink>>>,
+    /// On a satellite, its link to its hub and any shutdown deadline.
+    uplink: RwLock<HubLinkState>,
     /// On a satellite, the local cache of hub copy metadata and track
     /// summaries, shared with every [`crate::hub_catalog::HubCatalog`] so the player lock never
     /// waits on hub RPCs and cached masters remain playable while offline.
     hub_cache: Arc<crate::hub_catalog::HubCache>,
-    /// Once the server is stopping: when every wait on its hub ends, on
-    /// the link it has and on one a join still under way makes.
-    hub_stop_by: std::sync::OnceLock<tokio::time::Instant>,
     /// On a hub, its linked servers' activity, and what keeps the machine
     /// from sleeping while one is active.
     awake: Mutex<crate::awake::KeptAwake>,
@@ -243,13 +307,12 @@ pub(crate) struct Core {
     /// What a library created here takes its times and its IDs from.
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
-    bounds: Bounds,
     /// Server-wide bound on concurrent slow calls across all sessions,
     /// including calls detached after a session closes.
     slow_calls: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<Sessions>,
     /// What wakes the worker that runs jobs.
-    jobs: crate::jobs::Wake,
+    jobs: crate::playback::Wake,
     /// Who is told after a library write.
     fanout: Arc<Fanout>,
     /// The media tokens sessions hold.
@@ -264,8 +327,6 @@ pub(crate) struct Core {
     own: Arc<Slot>,
     /// The external players, on a hub.
     externals: external::Externals,
-    /// Since-boot audio pipeline diagnostic counters.
-    audio_telemetry: std::sync::OnceLock<Arc<crate::playback::AudioTelemetry>>,
     /// Whether there is one, read without waiting on it.
     has_player: std::sync::atomic::AtomicBool,
     /// What wakes the thread that delivers finished listens.
@@ -276,16 +337,8 @@ pub(crate) struct Core {
     masters: Arc<crate::masters::Masters>,
     /// What wakes the control loop of a server that had no player.
     ticks: crate::playback::Wake,
-    /// For the tests alone: how long the audio route waits before each
-    /// chunk of a master it sends, so that a pull can be held open.
-    audio_pace: std::sync::OnceLock<std::time::Duration>,
-    /// Last.fm, once the server has started.
-    lastfm: std::sync::OnceLock<crate::lastfm::Lastfm>,
     /// The runs of streams staged for a dry run.
     staging: crate::imports::Staging,
-    /// The catalogue the library is asked about at, once the server has
-    /// started, on a server built with one.
-    catalogue: std::sync::OnceLock<Arc<dyn ritornel_source::Catalogue>>,
     /// Held while a satellite's link sessions change, so that `server.db` and
     /// `link_sessions` agree: a join's key checks, invite redemption and
     /// publication, a renewal, and a revocation. It holds the sessions ended
@@ -309,22 +362,14 @@ pub(crate) struct Core {
     /// runs to the end of its write, and by the job worker while it claims
     /// a job, so that no scan is claimed between the two.
     pub(crate) answering: Mutex<()>,
-    /// Watching the hub's folders, once the server has started.
-    watch: std::sync::OnceLock<crate::watch::Watching>,
-    /// Where backups go, once the server has started.
-    backups: std::sync::OnceLock<crate::backup::Backups>,
-    /// The most a satellite's cache of pulled masters holds, in bytes,
-    /// once the server has started.
-    transcodes: std::sync::OnceLock<std::sync::Weak<Transcodes>>,
-    cache_bytes: std::sync::OnceLock<u64>,
-    /// The settings given as the server started that it reports and does
-    /// not keep elsewhere, once it has started.
-    start_up: std::sync::OnceLock<settings::StartUp>,
     /// What the record's sign knows only while the server runs.
     signs: Mutex<record::Signs>,
-    /// The system's media session, once `serve` has started one.
+    /// The system's media session, attached on the main thread when enabled.
     #[cfg(feature = "media-session")]
-    media_session: std::sync::OnceLock<crate::media_session::MediaSession>,
+    media_session: Mutex<Option<Arc<crate::media_session::MediaSession>>>,
+    /// Internal playback and player-list feed for the media-target follower.
+    #[cfg(feature = "media-session")]
+    media_events: tokio::sync::broadcast::Sender<Event>,
     /// The other player it shows and controls, if any.
     #[cfg(feature = "media-session")]
     media_target: media_target::MediaTargets,
@@ -365,7 +410,7 @@ pub(super) fn role(role: Role) -> ServerRole {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing done under these locks can leave what they guard half
     // changed.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -379,20 +424,22 @@ impl Core {
         local_credential: Verifier,
         clock: Arc<dyn Clock>,
         entropy: Arc<dyn Entropy>,
-        bounds: Bounds,
-    ) -> Result<Self, Error> {
+        services: CoreServices,
+    ) -> Result<Arc<Self>, Error> {
+        let started_at_ms = clock.now_ms();
         #[cfg(feature = "portable-sync")]
-        let synced = crate::devices::Devices::default();
+        let mut services = services;
+        #[cfg(feature = "portable-sync")]
+        let synced = crate::devices::Devices::new(
+            std::mem::take(&mut services.devices),
+            services.external_start.map(|(_, boot)| boot),
+            u64::try_from(started_at_ms).unwrap_or(1),
+        );
         #[cfg(feature = "portable-sync")]
         let fanout = Arc::new(Fanout::telling(synced.lines()));
         #[cfg(not(feature = "portable-sync"))]
         let fanout = Arc::new(Fanout::default());
-        if let Some(library) = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+        if let Some(library) = stores.library_read().as_ref() {
             lists::hook(library, &fanout);
         }
         let signer = stores
@@ -402,7 +449,6 @@ impl Core {
             .ok_or(Error::Store(ritornel_engine::Error::Corrupt(
                 "a running server with no identity",
             )))?;
-        let started_at_ms = clock.now_ms();
         let peers = stores.server.link_sessions().map_err(Error::Store)?;
         let players = players::Players::new(started_at_ms, &peers);
         let link_sessions = crate::link::LinkSessions::new(peers);
@@ -413,7 +459,7 @@ impl Core {
                 identity.name.clone(),
                 runtime.clone(),
                 Arc::clone(&clock),
-                bounds.hub_call_wait,
+                services.bounds.hub_call_wait,
             ))),
             _ => None,
         };
@@ -428,12 +474,14 @@ impl Core {
             path: cache.clone(),
             source: std::io::Error::other(error.to_string()),
         })?;
-        Ok(Self {
+        let core = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            shutdown: tokio_watch::Sender::new(false),
+            in_flight: Arc::new(tokio_watch::Sender::new(0)),
             fanout,
             #[cfg(feature = "portable-sync")]
             synced,
-            devices: tokio::sync::watch::channel(Default::default()).0,
-            discovery_config: Default::default(),
+            devices: tokio_watch::channel(Default::default()).0,
             discovery: Default::default(),
             stream_tokens: Default::default(),
             media_tokens: MediaTokens::default(),
@@ -446,12 +494,14 @@ impl Core {
             players,
             moves: Default::default(),
             link_sessions,
-            private_port: std::sync::OnceLock::new(),
             runtime,
-            uplink: RwLock::new(uplink),
+            uplink: RwLock::new(HubLinkState {
+                link: uplink,
+                stop_by: None,
+            }),
             hub_cache,
-            hub_stop_by: std::sync::OnceLock::new(),
             awake: Mutex::default(),
+            services,
             naming: Mutex::default(),
             linking: Mutex::default(),
             own_link: Mutex::default(),
@@ -460,7 +510,6 @@ impl Core {
             rotating: Mutex::default(),
             clock,
             entropy,
-            bounds,
             slow_calls: Arc::new(tokio::sync::Semaphore::new(
                 crate::bounds::MAX_SERVER_SLOW_CALLS,
             )),
@@ -478,32 +527,83 @@ impl Core {
             }),
             stores: RwLock::new(Some(stores)),
             sessions: Mutex::default(),
-            jobs: crate::jobs::Wake::default(),
+            jobs: crate::playback::Wake::default(),
             own: Arc::new(Slot::own(identity.server_id)),
             externals: external::Externals::default(),
-            audio_telemetry: std::sync::OnceLock::new(),
             has_player: std::sync::atomic::AtomicBool::new(false),
             deliveries: crate::playback::Wake::default(),
             masters: Arc::new(crate::masters::Masters::new(Arc::clone(&pulls))),
             pulls,
             ticks: crate::playback::Wake::default(),
-            audio_pace: std::sync::OnceLock::new(),
-            lastfm: std::sync::OnceLock::new(),
             staging,
-            catalogue: std::sync::OnceLock::new(),
             lookup: tokio::sync::Mutex::new(()),
             answering: Mutex::new(()),
-            watch: std::sync::OnceLock::new(),
-            backups: std::sync::OnceLock::new(),
-            transcodes: Default::default(),
-            cache_bytes: std::sync::OnceLock::new(),
-            start_up: std::sync::OnceLock::new(),
             signs: Mutex::default(),
             #[cfg(feature = "media-session")]
-            media_session: std::sync::OnceLock::new(),
+            media_session: Mutex::default(),
+            #[cfg(feature = "media-session")]
+            media_events: tokio::sync::broadcast::Sender::new(64),
             #[cfg(feature = "media-session")]
             media_target: media_target::MediaTargets::default(),
-        })
+        });
+        core.with_stores(|stores| core.follow_stored_awake(stores));
+        Ok(core)
+    }
+
+    /// Signals background server loops and media followers to wind down cleanly.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+        #[cfg(feature = "media-session")]
+        self.unfollow();
+    }
+
+    /// Whether server shutdown has begun.
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// Subscribes to the server-wide shutdown signal.
+    pub(crate) fn shutdown_signal(&self) -> tokio_watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// Registers one started RPC or satellite hub-call task for shutdown drain.
+    pub(crate) fn enter_in_flight(&self) -> InFlightGuard {
+        self.in_flight.send_modify(|count| *count += 1);
+        InFlightGuard(Arc::clone(&self.in_flight))
+    }
+
+    /// Runs `work` on the blocking pool while holding an in-flight guard that
+    /// drops strictly after `Arc<Core>`. Registers the guard and starts the
+    /// blocking task synchronously before returning the join future.
+    pub(crate) fn run_in_flight<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> impl std::future::Future<Output = Option<T>> + Send + 'static {
+        let core = Arc::clone(self);
+        let guard = self.enter_in_flight();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            // Rebind after `_guard` so `Arc<Core>` drops before the in-flight slot releases.
+            let core = core;
+            work(&core)
+        });
+        async move { handle.await.ok() }
+    }
+
+    /// Waits until every started RPC or satellite hub-call task has finished.
+    pub(crate) async fn wait_in_flight(&self) {
+        let mut rx = self.in_flight.subscribe();
+        let _ = rx.wait_for(|&count| count == 0).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_in_flight(&self) -> bool {
+        self.in_flight.receiver_count() > 0
+    }
+
+    pub(super) fn cache_bytes(&self) -> u64 {
+        self.services.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES)
     }
 
     pub(crate) fn server_id(&self) -> Id {
@@ -543,9 +643,7 @@ impl Core {
         lock(&self.this).name.clone()
     }
 
-    pub(crate) fn external_devices(
-        &self,
-    ) -> tokio::sync::watch::Receiver<crate::external::discovery::Devices> {
+    pub(crate) fn external_devices(&self) -> tokio_watch::Receiver<ExternalDevices> {
         self.devices.subscribe()
     }
 
@@ -578,21 +676,21 @@ impl Core {
             Default::default(),
         )
     }
-    pub(crate) fn configure_discovery(&self, listen: crate::Listen, manual: Vec<url::Url>) {
-        *lock(&self.discovery_config) = Some((listen, manual));
-        if self.is_hub() {
-            self.start_discovery();
+    pub(crate) fn start_discovery(&self) {
+        if !self.is_hub() {
+            return;
         }
-    }
-    fn start_discovery(&self) {
         let mut registry = lock(&self.discovery);
-        if let (Some((listen, manual)), Some(runtime)) =
-            (lock(&self.discovery_config).take(), self.runtime.as_ref())
+        if registry.is_some() || self.is_stopping() || lock(&self.sessions).closed {
+            return;
+        }
+        if let (Some(manual), Some(runtime)) =
+            (&self.services.external_players, self.runtime.as_ref())
         {
             let _runtime = runtime.enter();
             *registry = crate::external::discovery::ExternalDiscovery::start_for_hub(
-                listen,
-                manual,
+                self.services.start_up.listen,
+                manual.clone(),
                 self.clock.clone(),
                 self.devices.clone(),
             );
@@ -651,6 +749,7 @@ impl Core {
         self.uplink
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .link
             .clone()
     }
 
@@ -658,10 +757,13 @@ impl Core {
     /// from now, on the link it has and on one a join still under way
     /// makes ([`Uplink::stop_by`](crate::uplink::Uplink::stop_by)).
     pub(crate) fn stop_hub_within(&self, within: std::time::Duration) {
-        let by = *self
-            .hub_stop_by
-            .get_or_init(|| tokio::time::Instant::now() + within);
-        if let Some(uplink) = self.uplink() {
+        let mut state = self.uplink.write().unwrap_or_else(PoisonError::into_inner);
+        let by = *state
+            .stop_by
+            .get_or_insert(tokio::time::Instant::now() + within);
+        let uplink = state.link.clone();
+        drop(state);
+        if let Some(uplink) = uplink {
             uplink.stop_by(by);
         }
     }
@@ -714,6 +816,7 @@ impl Core {
     /// followed. The machine is held, or let go, at once.
     pub(crate) fn follow_stored_awake(&self, stores: &Stores) {
         let mut awake = lock(&self.awake);
+        awake.asks = self.services.keep_awake;
         (awake.setting, awake.set_by_call) = match stores.server().awake() {
             Ok(Some(setting)) if setting.is_valid() => (setting, true),
             Ok(None) => (ritornel_contract::Awake::default(), false),
@@ -730,16 +833,6 @@ impl Core {
             }
         };
         awake.follow_the_rule(self.clock.now_ms());
-    }
-
-    /// Follows the wake setting `server.db` keeps, as a server starts:
-    /// asking the system to keep the machine awake only if `asks`.
-    pub(crate) fn follow_awake_at_start(&self, asks: bool) {
-        lock(&self.awake).asks = asks;
-        let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(stores) = stores.as_ref() {
-            self.follow_stored_awake(stores);
-        }
     }
 
     /// This server's wake setting, and whether the machine is kept awake
@@ -788,19 +881,13 @@ impl Core {
         self.own.lock()
     }
 
-    /// Says which port other machines reach this server on: once, when it
-    /// starts listening on the private network.
-    pub(crate) fn set_private_port(&self, port: u16) {
-        let _ = self.private_port.set(port);
-    }
-
     /// The routes an invite offers when it is not told which, found as it
     /// is made, so that a tailnet brought up since the server started is
     /// offered too. None when this server listens on loopback only.
     fn offered_routes(&self) -> Vec<String> {
-        self.private_port
-            .get()
-            .map(|port| crate::link::found_routes(*port))
+        self.services
+            .private_port
+            .map(crate::link::found_routes)
             .unwrap_or_default()
     }
 
@@ -856,7 +943,7 @@ impl Core {
         if self.has_player() {
             capabilities.push(capability::PLAYBACK.to_owned());
         }
-        if self.catalogue().is_some() {
+        if self.services.catalogue.is_some() {
             capabilities.push(capability::CORRECTIONS_LOOKUP.to_owned());
         }
         if cfg!(feature = "lastfm") && matches!(this.role, ServerRole::Hub) {
@@ -915,21 +1002,14 @@ impl Core {
         self.public_descriptor_for(&this, nonce)
     }
 
-    /// Attaches the shared audio telemetry collector created when restoring
-    /// the local player.
-    pub(crate) fn set_audio_telemetry(&self, telemetry: Arc<crate::playback::AudioTelemetry>) {
-        let _ = self.audio_telemetry.set(telemetry);
-    }
-
-    pub(crate) fn audio_telemetry(&self) -> &Arc<crate::playback::AudioTelemetry> {
-        self.audio_telemetry.get_or_init(Arc::default)
-    }
-
     /// Coarse audio problem note for `server.status` and satellite presence
     /// pings. Never takes the player lock.
     pub(crate) fn audio_problem(&self) -> Option<String> {
-        self.local_output_problem()
-            .or_else(|| self.audio_telemetry().coarse_problem(self.clock.now_ms()))
+        self.local_output_problem().or_else(|| {
+            self.services
+                .audio_telemetry
+                .coarse_problem(self.clock.now_ms())
+        })
     }
 
     fn info(&self, this: &This) -> ServerInfo {
@@ -947,7 +1027,7 @@ impl Core {
     /// Whether one more session may open now.
     pub(crate) fn has_room(&self) -> bool {
         let sessions = lock(&self.sessions);
-        !sessions.closed && sessions.open.len() < self.bounds.max_sessions
+        !sessions.closed && sessions.open.len() < self.services.bounds.max_sessions
     }
 
     /// Opens a session for this caller. `None` once the server is stopping,
@@ -958,7 +1038,7 @@ impl Core {
         caller: Caller,
         peer: Option<Id>,
     ) -> Option<Arc<Session>> {
-        if sessions.closed || sessions.open.len() >= self.bounds.max_sessions {
+        if sessions.closed || sessions.open.len() >= self.services.bounds.max_sessions {
             return None;
         }
         sessions.next_id += 1;
@@ -1065,24 +1145,27 @@ impl Core {
         self.media_asker_closed(session);
     }
 
-    /// Stops taking calls: every session is closed, which makes its
-    /// transport stop whatever it is waiting on, and no session opens from
-    /// here on.
-    pub(crate) fn close_sessions(&self) {
-        self.stream_tokens.shutdown();
-        {
-            let mut discovery = lock(&self.discovery);
-            lock(&self.discovery_config).take();
-            discovery.take();
-        }
+    /// Refuses new sessions and closes every open client session, stopping
+    /// external discovery and catalogue lookups while leaving active renderer
+    /// stream grants open until [`close_sessions`](Self::close_sessions) runs.
+    pub(crate) fn close_client_sessions(&self) {
         let mut sessions = lock(&self.sessions);
         sessions.closed = true;
-        if let Some(catalogue) = self.catalogue() {
+        if let Some(catalogue) = &self.services.catalogue {
             catalogue.stop();
         }
         for session in sessions.open.values() {
             session.close();
         }
+        drop(sessions);
+        lock(&self.discovery).take();
+    }
+
+    /// Stops taking calls: revokes renderer stream grants, closes every open
+    /// session so transports exit, and refuses new sessions from here on.
+    pub(crate) fn close_sessions(&self) {
+        self.stream_tokens.shutdown();
+        self.close_client_sessions();
     }
 
     /// Waits for every transport to end, for at most `grace`, then ends
@@ -1099,7 +1182,10 @@ impl Core {
     /// Ends every transport at once, without waiting for any. It is what
     /// is left to do for a server that is dropped and was never stopped.
     pub(crate) fn abandon(&self) {
+        self.begin_shutdown();
         self.close_sessions();
+        #[cfg(feature = "media-session")]
+        self.abandon_media_target();
         // Dropping the set ends its tasks.
         drop(std::mem::take(&mut lock(&self.sessions).transports));
     }
@@ -1125,8 +1211,8 @@ impl Core {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
             .map_or(Ok(()), |library| library.close().map_err(Error::Library));
-        Arc::try_unwrap(stores.server)
-            .map_err(|_| Error::Runtime(std::io::Error::other("server store is still in use")))?
+        Arc::into_inner(stores.server)
+            .ok_or_else(|| Error::Runtime(std::io::Error::other("server store is still in use")))?
             .close()?;
         library
     }
@@ -1143,10 +1229,7 @@ impl Core {
         // order could wait on a call while that call waits on this.
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref().ok_or(Error::Stopped)?;
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library = stores.library_read();
         // Held from the write to the last publish, so two renames reach
         // every session, and the registry, in the order they were stored.
         let mut this = lock(&self.this);
@@ -2353,10 +2436,7 @@ impl Core {
         stores: &Stores,
         show_paths: bool,
     ) -> Result<ritornel_contract::ServerStatus, RpcError> {
-        let read = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let read = stores.library_read();
         let (library_schema, library) = match read.as_ref() {
             Some(library) => {
                 let meta = library.meta().map_err(Error::Library).map_err(failed)?;
@@ -2692,15 +2772,16 @@ mod tests {
 
     #[test]
     fn folders_are_registered_while_the_library_is_asked_for_to_be_written() {
-        let (core, scratch) = core();
-        let core = Arc::new(core);
+        let (core, scratch) = crate::testing::core_with(CoreServices {
+            backups: Some(crate::backup::Backups::new(None)),
+            ..Default::default()
+        });
         let session = greeted(&core, SessionGrant::OWNER);
         let create = json!({ "idempotencyKey": Id::from_bytes([9; 16]) });
         call(&core, &session, "library.create", Some(create)).unwrap();
         // Two ways to register one, one that writes both files, what takes
         // the library to itself, and a backup, which takes both files: each
         // waits for another, and none for ever.
-        assert!(core.backups.set(crate::backup::Backups::new(None)).is_ok());
         let (done, over) = std::sync::mpsc::channel();
         let path = scratch.path().join("invented");
         let path = path.to_str().unwrap().to_owned();
@@ -2742,7 +2823,7 @@ mod tests {
         }
         std::thread::spawn(move || {
             for _ in 1..=250 {
-                drop(core.backups.get().unwrap().alone());
+                drop(core.backups().unwrap().alone());
             }
             done.send("server.backup").unwrap();
         });
@@ -2754,14 +2835,15 @@ mod tests {
 
     #[test]
     fn a_call_that_waits_for_a_backup_holds_up_nothing_that_writes_the_library() {
-        let (core, scratch) = core();
-        let core = Arc::new(core);
+        let (core, scratch) = crate::testing::core_with(CoreServices {
+            backups: Some(crate::backup::Backups::new(None)),
+            ..Default::default()
+        });
         let session = greeted(&core, SessionGrant::OWNER);
         let create = |key: u8| json!({ "idempotencyKey": Id::from_bytes([key; 16]) });
         call(&core, &session, "library.create", Some(create(9))).unwrap();
-        assert!(core.backups.set(crate::backup::Backups::new(None)).is_ok());
         for (at, method) in [(1, "devices.addFolder"), (2, "devices.forget")] {
-            let backup = core.backups.get().unwrap().alone();
+            let backup = core.backups().unwrap().alone();
             let waits = {
                 let (core, session) = (Arc::clone(&core), Arc::clone(&session));
                 let gone = scratch.path().join("gone");
@@ -2794,18 +2876,39 @@ mod tests {
     #[test]
     fn a_transcode_receipt_replays_after_cancellation_and_rejects_changed_params() {
         use ritornel_engine::transcode::{TranscodeCache, TranscodePool};
-        let (core, scratch) = core();
-        let store = core.with_stores(|s| s.server.clone()).unwrap();
+        let scratch = crate::testing::Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store = Arc::new(
+            ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap(),
+        );
+        let (identity, issued) = store.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
         let config = crate::TranscodeConfig::default();
         let cache =
             TranscodeCache::open(&store, &scratch.path().join("cache"), config.budget).unwrap();
         let service = Arc::new(Transcodes {
-            pool: Arc::new(TranscodePool::new(store, cache, config.workers).unwrap()),
+            pool: Arc::new(TranscodePool::new(Arc::clone(&store), cache, config.workers).unwrap()),
             config,
             origins: Default::default(),
             encoders: vec![],
         });
-        core.attach_transcodes(&service);
+        let core = Core::new(
+            Stores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices {
+                bounds: Bounds {
+                    max_sessions: 4,
+                    ..Bounds::default()
+                },
+                transcodes: Some(Arc::downgrade(&service)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         call(&core, &session, "server.hello", Some(hello())).unwrap();
         call(
@@ -3177,7 +3280,30 @@ mod tests {
 
     #[test]
     fn a_backup_that_failed_is_said_until_one_works_and_one_since_removed_is_no_backup() {
-        let (core, scratch) = core();
+        let scratch = crate::testing::Scratch::new();
+        let place = scratch.path().join("elsewhere");
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store =
+            ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let (identity, issued) = store.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            Stores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices {
+                bounds: Bounds {
+                    max_sessions: 4,
+                    ..Bounds::default()
+                },
+                backups: Some(crate::backup::Backups::new(Some(place.clone()))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // This core's server.db is in memory; a backup copies the file.
         ServerStore::open(
             &scratch.path().join("data").join("server.db"),
@@ -3187,8 +3313,6 @@ mod tests {
         .unwrap()
         .ensure_identity("desk")
         .unwrap();
-        let place = scratch.path().join("elsewhere");
-        core.set_backups(crate::backup::Backups::new(Some(place.clone())));
         let session = greeted(&core, SessionGrant::OWNER);
         let status = || call(&core, &session, "server.status", Some(json!({}))).unwrap();
 
@@ -3638,7 +3762,6 @@ mod tests {
         use ritornel_contract::LinkPlayerEvent;
         use std::time::Duration;
         let (core, _scratch) = core();
-        let core = Arc::new(core);
         with_player(&core);
         let session = greeted(&core, SessionGrant::OWNER);
         let (out, mut requests) = tokio::sync::mpsc::channel(1);
@@ -3899,7 +4022,6 @@ mod tests {
     #[tokio::test]
     async fn every_method_in_the_table_has_a_handler() {
         let (core, _scratch) = core();
-        let core = Arc::new(core);
         with_player(&core);
         let session = greeted(&core, SessionGrant::OWNER);
         for method in METHODS {
@@ -4299,7 +4421,7 @@ mod tests {
     async fn satellite_descriptor_snapshots_uplink_and_advances_revision() {
         let (core, _scratch) = core();
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
-        *core.uplink.write().unwrap() = Some(Arc::clone(&uplink));
+        core.uplink.write().unwrap().link = Some(Arc::clone(&uplink));
         lock(&core.this).role = ServerRole::Satellite;
 
         let greet = || {
@@ -4364,7 +4486,6 @@ mod tests {
     #[tokio::test]
     async fn concurrent_unlink_cannot_overwrite_library_create_role() {
         let (core, _scratch) = core();
-        let core = Arc::new(core);
         let link = ritornel_engine::HubLink {
             hub: Id::from_bytes([1; 16]),
             hub_public_key: [2; 32],
@@ -4382,7 +4503,7 @@ mod tests {
         core.with_stores(|s| s.server.link_to_hub(&link, cmd).unwrap())
             .unwrap();
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
-        *core.uplink.write().unwrap() = Some(Arc::clone(&uplink));
+        core.uplink.write().unwrap().link = Some(Arc::clone(&uplink));
         lock(&core.this).role = ServerRole::Satellite;
 
         // Hold `while_linked` so `leave_hub` pauses inside `uplink.end()` after

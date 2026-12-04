@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::PoisonError;
 
 use ritornel_contract::{
     ActiveOutputRuntime, CONTRACT_VERSION, ConflictsReport, DEFAULT_LOG_LIMIT, DbInspection,
@@ -129,10 +128,7 @@ impl Core {
             .queue_depths()
             .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?;
 
-        let library_guard = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library_guard = stores.library_read();
         let (library, library_revision, lib_queues) = match library_guard.as_ref() {
             Some(lib) => {
                 let lib_sizes = db_file_sizes(&self.dir.library_db());
@@ -181,10 +177,7 @@ impl Core {
                 .ops_table(params, show_paths)
                 .map_err(map_inspect_error),
             InspectDb::Library => {
-                let library = stores
-                    .library
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let library = stores.library_read();
                 let Some(lib) = library.as_ref() else {
                     if self.uplink().is_some() {
                         return Err(RpcError::new(
@@ -216,10 +209,7 @@ impl Core {
         } else {
             None
         };
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library = stores.library_read();
         let Some(lib) = library.as_ref() else {
             return Err(no_library());
         };
@@ -234,10 +224,7 @@ impl Core {
         stores: &Stores,
         params: &InspectPlayParams,
     ) -> Result<PlayProvenance, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library = stores.library_read();
         let Some(lib) = library.as_ref() else {
             return Err(no_library());
         };
@@ -257,10 +244,7 @@ impl Core {
             .server
             .inspect_outbox(params.offset, params.limit, show_paths)
             .map_err(map_inspect_error)?;
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library = stores.library_read();
         let (ingest_conflicts_total, ingest_conflicts, stuck_deliveries_total, stuck_deliveries) =
             match library.as_ref() {
                 Some(lib) => {
@@ -292,10 +276,7 @@ impl Core {
         stores: &Stores,
         params: &LibraryRevisionsParams,
     ) -> Result<LibraryRevisionsPage, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let library = stores.library_read();
         let Some(lib) = library.as_ref() else {
             return Err(no_library());
         };
@@ -343,7 +324,8 @@ impl Core {
                 source: f.source,
             });
             Some(
-                self.audio_telemetry()
+                self.services
+                    .audio_telemetry
                     .snapshot(now_ms, output, problem, pending),
             )
         } else {

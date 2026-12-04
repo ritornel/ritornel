@@ -29,7 +29,7 @@ use ritornel_engine::playback::{
 use ritornel_engine::{Command, LibraryStore, ServerStore};
 use tracing::{error, warn};
 
-use crate::hub_catalog::{DEFAULT_CACHE_BYTES, FetchFailure, HubCatalog, LocalHubCatalog};
+use crate::hub_catalog::{FetchFailure, HubCatalog, LocalHubCatalog};
 
 use super::external::{External, Slot};
 use super::lists::expired;
@@ -410,20 +410,17 @@ impl Core {
         ticked.unwrap_or(Ok(()))
     }
 
-    /// The most a satellite's cache of pulled masters holds, in bytes: the
-    /// `cache_size` setting, or [`DEFAULT_CACHE_BYTES`] without one.
-    /// The cache is tidied here, as the server starts and before anything
-    /// is pulled.
-    pub(crate) fn set_cache_bytes(&self, bytes: Option<u64>) {
-        let bytes = bytes.unwrap_or(DEFAULT_CACHE_BYTES);
-        let _ = self.cache_bytes.set(bytes);
+    /// Tidies a satellite's cache of pulled masters against [`Self::cache_bytes`],
+    /// keeping the masters currently held by the local player. Called once as
+    /// the server starts, before anything is pulled.
+    pub(crate) fn tidy_audio_cache(&self) {
         let cache = self.audio_cache();
         let keep = self
             .own
             .lock()
             .as_ref()
             .map_or_else(Vec::new, |player| self.playing_masters(player));
-        crate::hub_catalog::tidy(&cache, bytes, &keep);
+        crate::hub_catalog::tidy(&cache, self.cache_bytes(), &keep);
         self.hub_cache.prune_missing(&cache);
     }
 
@@ -487,23 +484,10 @@ impl Core {
         }
         #[cfg(feature = "media-session")]
         if sounds && !sounded {
-            self.media_plays_here();
+            self.unfollow();
         }
         #[cfg(not(feature = "media-session"))]
         let _ = sounded;
-    }
-
-    /// For the tests alone: how long the audio route waits before each
-    /// chunk of a master.
-    pub(crate) fn set_audio_pace(&self, pace: Option<std::time::Duration>) {
-        if let Some(pace) = pace {
-            let _ = self.audio_pace.set(pace);
-        }
-    }
-
-    /// How long the audio route waits before each chunk: none but in tests.
-    pub(crate) fn audio_pace(&self) -> Option<std::time::Duration> {
-        self.audio_pace.get().copied()
     }
 
     /// What wakes the pulling of a master the player waits for.
@@ -555,12 +539,7 @@ impl Core {
             if let Some(player) = player.as_ref() {
                 keep.extend(self.playing_masters(player));
             }
-            let limit = self
-                .cache_bytes
-                .get()
-                .copied()
-                .unwrap_or(DEFAULT_CACHE_BYTES);
-            crate::hub_catalog::trim(&self.audio_cache(), limit, &keep);
+            crate::hub_catalog::trim(&self.audio_cache(), self.cache_bytes(), &keep);
         }
         self.hub_cache.prune_missing(&self.audio_cache());
     }
@@ -834,20 +813,17 @@ impl Core {
         if let Some(lastfm) = self.lastfm() {
             lastfm.cancel_now_playing(self.server_id);
         }
+        let mut current = None;
         let done = self.with_stores(|stores| {
-            let mut player = self.own.lock();
-            player.as_mut().map(|player| {
-                player
-                    .shutdown(&stores.server)
-                    .map(|_| player.save_failing().map(str::to_owned))
-            })
+            let mut player = self.own.lock().take()?;
+            let res = player
+                .shutdown(&stores.server)
+                .map(|_| player.save_failing().map(str::to_owned));
+            current = player.current_appearance();
+            Some(res)
         });
+        self.has_player.store(false, Ordering::SeqCst);
         if self.hub_catalog().is_some() {
-            let current = self
-                .own
-                .lock()
-                .as_ref()
-                .and_then(Player::current_appearance);
             self.hub_cache.keep_shown(current);
         }
         match done {

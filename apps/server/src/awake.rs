@@ -173,11 +173,12 @@ impl KeptAwake {
 /// Lets a hub's machine sleep again once no linked server is active, and
 /// finishes what could not be revoked before, for as long as the server runs.
 pub(crate) async fn check(core: std::sync::Arc<crate::dispatch::Core>) {
-    loop {
-        tokio::time::sleep(CHECK_EVERY).await;
+    let mut stop = core.shutdown_signal();
+    while crate::dispatch::wait_or_stop(&mut stop, CHECK_EVERY).await {
         core.check_awake();
-        let core = std::sync::Arc::clone(&core);
-        let _ = tokio::task::spawn_blocking(move || core.finish_revocations()).await;
+        let _ = core
+            .run_in_flight(crate::dispatch::Core::finish_revocations)
+            .await;
     }
 }
 

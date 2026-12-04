@@ -15,7 +15,6 @@ use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summa
 use serde_json::{Value, json};
 
 use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
-use crate::Bounds;
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
 use crate::session::{Session, SessionGrant};
@@ -85,7 +84,7 @@ fn fixture(name: &str) -> PathBuf {
 /// A hub with a music root, scanned, and a watcher whose events the test
 /// hands in.
 struct Rig {
-    core: Core,
+    core: Arc<Core>,
     clock: Arc<SetClock>,
     /// How far the monotonic clock is ahead of the wall clock: the wall
     /// clock set back leaves it where it was.
@@ -113,6 +112,10 @@ impl Rig {
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let run = WatchRun {
+            injected: true,
+            ..WatchRun::on()
+        };
         let core = Core::new(
             Stores::new(store, None),
             &identity,
@@ -120,14 +123,12 @@ impl Rig {
             verifier,
             clock.clone(),
             Arc::new(OsEntropy),
-            Bounds::default(),
+            crate::dispatch::CoreServices {
+                watch: Some(crate::watch::Watching::new(run.clone())),
+                ..Default::default()
+            },
         )
         .unwrap();
-        let run = WatchRun {
-            injected: true,
-            ..WatchRun::on()
-        };
-        core.set_watch(run.clone());
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         let fake = Shared::default();
         fake.0.lock().unwrap().refuse = refuse;
@@ -991,13 +992,15 @@ fn a_server_that_is_not_the_hub_watches_nothing() {
         verifier,
         clock,
         Arc::new(OsEntropy),
-        Bounds::default(),
+        crate::dispatch::CoreServices {
+            watch: Some(crate::watch::Watching::new(WatchRun {
+                injected: true,
+                ..WatchRun::on()
+            })),
+            ..Default::default()
+        },
     )
     .unwrap();
-    core.set_watch(WatchRun {
-        injected: true,
-        ..WatchRun::on()
-    });
     assert_eq!(
         core.watch_off().as_deref(),
         Some("this server is not the library's hub")

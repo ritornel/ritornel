@@ -19,7 +19,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,9 +29,8 @@ use ritornel_engine::playback::{NowPlaying, PlayerState, Status, TrackDisplay};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
-use crate::dispatch::Core;
+use crate::dispatch::{Core, lock};
 use crate::platform::MediaControls;
-use crate::session::Session;
 
 /// How long a key waits for the ones before it. One that has waited longer
 /// is dropped: a player that could not be reached does not carry out, once
@@ -105,8 +104,6 @@ enum Message {
 /// The session's threads. Dropping it, or [`stop`](Self::stop), stops them.
 #[derive(Debug)]
 pub(crate) struct MediaSession {
-    core: Weak<Core>,
-    runtime: Handle,
     send: Sender<Message>,
     /// Set as the session stops, so that the thread does not work through
     /// what is queued before the stop, opening the controls again.
@@ -161,8 +158,6 @@ impl MediaSession {
                 }
             })?;
         Ok(Self {
-            core,
-            runtime,
             send,
             stopping,
             thread: Mutex::new(Some(thread)),
@@ -187,17 +182,6 @@ impl MediaSession {
         self.send(Message::ShowOwn);
     }
 
-    /// Follows `player` on `session`, on a thread of its own that ends when
-    /// the session closes.
-    pub(crate) fn follow(&self, player: Id, session: &Arc<Session>) -> std::io::Result<()> {
-        let (core, session) = (self.core.clone(), Arc::clone(session));
-        let runtime = self.runtime.clone();
-        std::thread::Builder::new()
-            .name("ritornel-media-follow".to_owned())
-            .spawn(move || crate::dispatch::follow_player(&core, &session, player, &runtime))
-            .map(|_| ())
-    }
-
     fn send(&self, message: Message) {
         let _ = self.send.send(message);
     }
@@ -209,11 +193,7 @@ impl MediaSession {
     pub(crate) fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         self.send(Message::Stop);
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             let _ = thread.join();
         }

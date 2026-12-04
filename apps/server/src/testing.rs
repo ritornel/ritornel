@@ -9,18 +9,23 @@ use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
 
 use crate::Bounds;
 use crate::data_dir::DataDir;
-use crate::dispatch::{Core, Stores};
+use crate::dispatch::{Core, CoreServices, Stores};
 
 /// A core on a database in memory, and the directory it reports on.
-pub(crate) fn core() -> (Core, Scratch) {
+pub(crate) fn core() -> (Arc<Core>, Scratch) {
+    core_with(CoreServices::default())
+}
+
+/// As [`core`], wiring caller-provided [`CoreServices`] at construction time.
+pub(crate) fn core_with(mut services: CoreServices) -> (Arc<Core>, Scratch) {
     let scratch = Scratch::new();
     let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
     let store = ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
     let (identity, issued) = store.ensure_identity("desk").unwrap();
     let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
-    let bounds = Bounds {
+    services.bounds = Bounds {
         max_sessions: 4,
-        ..Bounds::default()
+        ..services.bounds
     };
     let core = Core::new(
         Stores::new(store, None),
@@ -29,7 +34,7 @@ pub(crate) fn core() -> (Core, Scratch) {
         verifier,
         Arc::new(SystemClock),
         Arc::new(OsEntropy),
-        bounds,
+        services,
     )
     .unwrap();
     (core, scratch)

@@ -764,17 +764,16 @@ impl Core {
             name,
             runtime.clone(),
             Arc::clone(&self.clock),
-            self.bounds.hub_call_wait,
+            self.services.bounds.hub_call_wait,
         ));
         let before = {
             let mut held = self.uplink.write().unwrap_or_else(PoisonError::into_inner);
             // A stop that began meanwhile holds this link to its deadline.
-            // It is read with the link held, so that of the stop and this
-            // join, one sees the other's.
-            if let Some(by) = self.hub_stop_by.get() {
-                uplink.stop_by(*by);
+            // Both live under `self.uplink`, so stop and join serialize cleanly.
+            if let Some(by) = held.stop_by {
+                uplink.stop_by(by);
             }
-            held.replace(Arc::clone(&uplink))
+            held.link.replace(Arc::clone(&uplink))
         };
         if let Some(before) = before {
             before.end();
@@ -848,6 +847,7 @@ impl Core {
                 .uplink
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
+                .link
                 .take();
             Ok(Some((uplink, super::role(identity.role))))
         })?;
@@ -867,7 +867,7 @@ impl Core {
             uplink.end();
         }
         #[cfg(feature = "media-session")]
-        self.media_left_hub();
+        self.unfollow();
         self.forget_hub_library();
         Ok(())
     }

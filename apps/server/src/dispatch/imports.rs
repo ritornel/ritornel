@@ -298,8 +298,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Core, Stores};
-    use crate::Bounds;
     use crate::data_dir::DataDir;
+    use crate::dispatch::CoreServices;
     use crate::imports::KEEP_MS;
     use crate::session::{Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
@@ -307,7 +307,7 @@ mod tests {
     /// 2026-11-16 12:00 UTC.
     const T0: i64 = 1_763_294_400_000;
 
-    fn server(clock: &Arc<SetClock>) -> (Core, Scratch) {
+    fn server(clock: &Arc<SetClock>) -> (Arc<Core>, Scratch) {
         let scratch = Scratch::new();
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
@@ -320,7 +320,7 @@ mod tests {
             verifier,
             clock.clone(),
             Arc::new(OsEntropy),
-            Bounds::default(),
+            CoreServices::default(),
         )
         .unwrap();
         (core, scratch)
@@ -349,7 +349,7 @@ mod tests {
 
     /// A server with a library, a session on it, and one stream staged as
     /// run 9, in a run of `pieces` pieces.
-    fn staged(clock: &Arc<SetClock>, pieces: u32) -> (Core, Scratch, Arc<Session>) {
+    fn staged(clock: &Arc<SetClock>, pieces: u32) -> (Arc<Core>, Scratch, Arc<Session>) {
         let (core, scratch) = server(clock);
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         let hello = json!({
@@ -602,7 +602,6 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        let core = Arc::new(core);
         {
             let (core_hook, session_hook, job_id_hook) =
                 (Arc::downgrade(&core), Arc::clone(&session), job_id.clone());

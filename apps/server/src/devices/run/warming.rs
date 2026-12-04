@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::{lock, plan};
-use crate::dispatch::Transcodes;
+use crate::dispatch::{InFlightGuard, Transcodes};
 
 #[derive(Clone, Copy)]
 pub(super) struct WarmWork {
@@ -60,11 +60,17 @@ pub(super) struct Warming<T> {
 }
 
 impl Warming<EncodeItem> {
-    pub(super) fn for_run(runtime: &Handle, transcodes: &Transcodes, cancel: JobCancel) -> Self {
+    pub(super) fn for_run(
+        runtime: &Handle,
+        transcodes: &Transcodes,
+        cancel: JobCancel,
+        guard: InFlightGuard,
+    ) -> Self {
         let pool = transcodes.pool.clone();
         let stopping = cancel.clone();
         Self::start(
             runtime,
+            Some(guard),
             move || stopping.stopped().is_some(),
             move |item| {
                 let pool = pool.clone();
@@ -83,6 +89,7 @@ impl Warming<EncodeItem> {
 impl<T: Send + 'static> Warming<T> {
     fn start<F: Future<Output = ()> + Send + 'static>(
         runtime: &Handle,
+        guard: Option<InFlightGuard>,
         stopped: impl Fn() -> bool + Send + 'static,
         encode: impl Fn(T) -> F + Send + 'static,
     ) -> Self {
@@ -91,6 +98,10 @@ impl<T: Send + 'static> Warming<T> {
         let pending = Arc::new(Mutex::new(HashSet::new()));
         let in_progress = pending.clone();
         let task = runtime.spawn(async move {
+            let _guard = guard;
+            // Rebind after `_guard` so any captured `Arc<TranscodePool>` drops
+            // before releasing the server's in-flight shutdown drain.
+            let encode = encode;
             let mut queue = VecDeque::new();
             let mut running = JoinSet::new();
             let mut receiving = true;
@@ -297,6 +308,7 @@ mod tests {
         let (started, rx) = mpsc::unbounded_channel();
         let warmer = Warming::start(
             &Handle::current(),
+            None,
             || false,
             move |ordinal| {
                 let (finish, wait) = oneshot::channel();
@@ -399,5 +411,36 @@ mod tests {
         let unsent = (2..4).map(|n| (n, MP3));
         assert_eq!(warmer.base_limit(POOL, 5_000_000, unsent).get(), 4);
         warmer.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_warmer_without_stop_releases_captured_state_before_in_flight_guard() {
+        let (core, _scratch) = crate::testing::core();
+        let held = Arc::new(());
+        let captured = Arc::clone(&held);
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut warmer = Warming::start(
+            &Handle::current(),
+            Some(core.enter_in_flight()),
+            || false,
+            move |ordinal: u64| {
+                let held = Arc::clone(&captured);
+                let started_tx = started_tx.clone();
+                async move {
+                    let _held = held;
+                    let (_tx, rx) = oneshot::channel::<()>();
+                    let _ = started_tx.send(ordinal);
+                    let _ = rx.await;
+                }
+            },
+        );
+        warmer.fill(1, tracks(0), Some);
+        assert_eq!(started_rx.recv().await, Some(0));
+        assert!(Arc::strong_count(&held) > 1);
+
+        // Simulate a sync worker unwinding without calling `warmer.stop()`.
+        drop(warmer);
+        core.wait_in_flight().await;
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 }

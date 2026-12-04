@@ -9,7 +9,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,33 +25,6 @@ use crate::dispatch::Core;
 /// How often a job's counters are saved, and sent to subscribers, while it
 /// reads files. Each step's end is saved and sent as well.
 pub(crate) const SAVE_EVERY: Duration = Duration::from_secs(1);
-
-/// What wakes the worker: a job was queued, or the server is stopping.
-#[derive(Debug, Default)]
-pub(crate) struct Wake {
-    pending: Mutex<bool>,
-    woken: Condvar,
-}
-
-impl Wake {
-    /// Wakes the worker. A wake that comes while it is busy is kept.
-    pub(crate) fn wake(&self) {
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.woken.notify_all();
-    }
-
-    /// Waits until woken.
-    fn wait(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*pending {
-            pending = self
-                .woken
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *pending = false;
-    }
-}
 
 /// How this run does its jobs.
 #[derive(Debug, Clone, Default)]
@@ -167,7 +140,7 @@ impl Drop for Worker {
 
 fn work(core: &Arc<Core>, boot: Id, scan: ScanSettings, stop: &Arc<AtomicBool>) {
     loop {
-        core.jobs().wait();
+        core.jobs().wait_forever();
         while !stop.load(Ordering::SeqCst) {
             // Not while an answer is between its check that no scan runs
             // and its write: the gate is taken inside the stores' lock, in
