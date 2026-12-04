@@ -1716,6 +1716,118 @@ mod tests {
         assert_eq!(name, "music");
     }
 
+    #[cfg(feature = "portable-sync")]
+    #[test]
+    fn backup_waits_for_paired_eject_writes_under_writing_both() {
+        use ritornel_engine::{Command, Fingerprint, LibraryStore, WriteRequest};
+
+        let req = |method: &'static str| WriteRequest {
+            method,
+            command: None,
+            client: None,
+        };
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let (library, _) = LibraryStore::create(
+            &dir.library_db(),
+            &identity,
+            req("library.create"),
+            |_| String::new(),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        let target_id = Id::from_bytes([0x99; 16]);
+        library
+            .write(req("test.target"), move |write| {
+                write.connection().execute(
+                    "INSERT INTO sync_target
+                       (public_id, kind, family, removable, name, setup, format_json, id3v1,
+                        layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+                        created_at_ms, rev)
+                     VALUES (?1, 'player', 'rockbox', 1, 'Player', 'ready', '{}', 0,
+                             'artist_album', 'Music', 'ask', 'nothing', 0, 0, 1, ?2)",
+                    rusqlite::params![target_id.as_bytes(), write.rev()],
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+        let eject_cmd = Command {
+            id: Id::from_bytes([0x9a; 16]),
+            fingerprint: Fingerprint::of("devices.eject", b"eject"),
+        };
+        server
+            .begin_eject(
+                eject_cmd,
+                "devices.eject",
+                Id::from_bytes([0x9b; 16]),
+                1,
+                vec![target_id],
+            )
+            .unwrap();
+
+        let place = elsewhere(&scratch);
+        let backups = Backups::new(Some(place));
+        let (half, halfway) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let (backups, server, library, dir) = (&backups, &server, &library, &dir);
+        let taken = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let both = backups.writing_both();
+                // Simulate the mid-write window between library.db and server.db.
+                library.set_sync_ejected_at(&[target_id], AT).unwrap();
+                half.send(()).unwrap();
+                going.recv().unwrap();
+                server
+                    .end_eject(
+                        library,
+                        eject_cmd,
+                        Some(ritornel_engine::sync::Eject::Done),
+                        Some(AT),
+                    )
+                    .unwrap();
+                drop(both);
+            });
+            halfway.recv().unwrap();
+            scope.spawn(move || {
+                let taken = backups.take(dir, AT, BackupReason::OnDemand, About::default());
+                done.send(taken).unwrap();
+            });
+            let early = finished.recv_timeout(std::time::Duration::from_millis(500));
+            go.send(()).unwrap();
+            assert!(
+                early.is_err(),
+                "a backup finished with eject state half written"
+            );
+            finished.recv().unwrap().unwrap()
+        });
+
+        let copied_server = ServerStore::open(
+            &taken.path.join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert_eq!(
+            copied_server.eject(&eject_cmd).unwrap(),
+            Some(ritornel_engine::sync::Eject::Done)
+        );
+        let copied_library = rusqlite::Connection::open(taken.path.join("library.db")).unwrap();
+        let stamped: Option<i64> = copied_library
+            .query_row(
+                "SELECT ejected_at_ms FROM sync_target WHERE public_id = ?1",
+                [target_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamped, Some(AT));
+    }
+
     fn backup(dir: &DataDir, place: &Path, about: About) -> Result<Taken, BackupError> {
         Backups::new(Some(place.to_owned())).take(dir, AT, BackupReason::OnDemand, about)
     }

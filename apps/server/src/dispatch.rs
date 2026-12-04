@@ -2626,13 +2626,8 @@ mod tests {
         let (core, scratch) = core();
         let store = core.with_stores(|s| s.server.clone()).unwrap();
         let config = crate::TranscodeConfig::default();
-        let cache = TranscodeCache::open(
-            &store,
-            &scratch.path().join("cache"),
-            Id::from_bytes([6; 16]),
-            config.budget,
-        )
-        .unwrap();
+        let cache =
+            TranscodeCache::open(&store, &scratch.path().join("cache"), config.budget).unwrap();
         let service = Arc::new(Transcodes {
             pool: Arc::new(TranscodePool::new(store, cache, config.workers).unwrap()),
             config,

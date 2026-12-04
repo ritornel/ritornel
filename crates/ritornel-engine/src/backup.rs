@@ -240,14 +240,21 @@ fn server_digest(db: &rusqlite::Connection, history: HistoryStart) -> Result<Str
                 "SELECT * FROM job WHERE id >= {} AND {ACTIVE_JOB} ORDER BY id",
                 history.job
             ),
-            // A move receipt can change from accepted to done with no new
-            // receipt. Its recovery journal may already be gone by the retry.
+            // Move and eject receipts can change in place (accepted -> done,
+            // Begun -> Refused/Done, or open-eject sibling pruning) without
+            // adding a new receipt row.
             "command_receipt" => {
                 // A new receipt advances the last ID. Expiry of older receipts
                 // changes the row count even when no command has been issued.
                 hash_rows(
                     db,
                     "SELECT coalesce(max(id), 0) FROM command_receipt",
+                    &mut digest,
+                )?;
+                hash_rows(
+                    db,
+                    "SELECT id, result_json FROM command_receipt \
+                     WHERE method = 'devices.eject' ORDER BY id",
                     &mut digest,
                 )?;
                 format!(
@@ -900,5 +907,47 @@ mod tests {
         // And one that knows fewer would refuse to open it, so there is
         // nothing to copy for.
         assert_eq!(pending_in(&connection, &[]).unwrap(), None);
+    }
+
+    #[cfg(feature = "portable-sync")]
+    mod migration_state {
+        use super::*;
+
+        #[test]
+        fn eject_receipt_transition_invalidates_fingerprint() {
+            let dir = tempfile::tempdir().unwrap();
+            let server_path = dir.path().join("server.db");
+            let library_path = dir.path().join("library.db");
+            let server = open(&server_path);
+            let command = crate::Command {
+                id: Id::from_bytes([0x55; 16]),
+                fingerprint: crate::Fingerprint::of("devices.eject", b"target"),
+            };
+            let boot = Id::from_bytes([0x66; 16]);
+            let target = Id::from_bytes([0x77; 16]);
+            server
+                .begin_eject(command, "devices.eject", boot, 1, vec![target])
+                .unwrap();
+            let before = MigrationState::read(&server_path, &library_path).unwrap();
+            assert!(before.unchanged(&server_path, &library_path).unwrap());
+
+            let (identity, _) = server.ensure_identity("desk").unwrap();
+            let (library, _) = crate::LibraryStore::create_in_memory(
+                &identity,
+                crate::WriteRequest {
+                    method: "test.init",
+                    command: None,
+                    client: None,
+                },
+                |_| String::new(),
+                Arc::new(FixedClock::at(1_760_000_000_000)),
+                Arc::new(crate::testing::CountingEntropy::default()),
+            )
+            .unwrap();
+            server
+                .end_eject(&library, command, Some(crate::sync::Eject::Refused), None)
+                .unwrap();
+            assert!(!before.unchanged(&server_path, &library_path).unwrap());
+        }
     }
 }

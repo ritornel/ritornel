@@ -1224,12 +1224,17 @@ impl Core {
                     self.devices_add_folder(at, &registering, session, &p)
                 })
             }
-            DeviceMethod::Resolve => self
-                .on_the_hub::<DevicesResolve>(stores, params, |at, p| self.devices_resolve(at, &p)),
+            DeviceMethod::Resolve => {
+                let _both = self.backups().map(Backups::writing_both);
+                self.on_the_hub::<DevicesResolve>(stores, params, |at, p| {
+                    self.devices_resolve(at, session, &p)
+                })
+            }
             DeviceMethod::Sync => self.on_the_hub::<DevicesSync>(stores, params, |at, p| {
                 self.devices_sync(at, stores, session, p, show_paths)
             }),
             DeviceMethod::Eject => {
+                let _both = self.backups().map(Backups::writing_both);
                 self.on_the_hub::<DevicesEject>(stores, params, |at, p| self.devices_eject(at, p))
             }
             DeviceMethod::Forget => {
@@ -2010,13 +2015,16 @@ impl Core {
     fn devices_resolve(
         &self,
         at: &Shown<'_>,
+        session: &Session,
         params: &ResolveSyncDeviceParams,
     ) -> Result<SyncDeviceUpdated, RpcError> {
         let command = Command {
             id: params.idempotency_key,
             fingerprint: fingerprint::<DevicesResolve>(params)?,
         };
-        if at.server.device_command_done(&command).map_err(stored)? {
+        if at.library.replay(&command).map_err(in_library)?.is_some()
+            || at.server.device_command_done(&command).map_err(stored)?
+        {
             return self.changed_device(at, command.id, None, params.device_id);
         }
         let target = self.target(at, params.device_id)?;
@@ -2030,7 +2038,11 @@ impl Core {
         at.server
             .choose_sync(
                 at.library,
-                (command, DevicesResolve::NAME),
+                WriteRequest {
+                    method: DevicesResolve::NAME,
+                    command: Some(command),
+                    client: session.client(),
+                },
                 target.id,
                 params.plan_revision,
                 params.all,

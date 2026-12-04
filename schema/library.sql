@@ -17,7 +17,7 @@
 --   0011_external_players  6edfa0cbf846ddd34496f299625f01e9ccb53c577905a3cbcfacde5660201b8e
 --   0012_portable_sync  3d914927a3e61868c895fc77280cb30330795a6bacd6486894293a23172b979e
 --   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
---   0014_device_skip_choice  088902719479122b2b4319a4eee54a611bc1d2758c16a1670965750a51f6d08f
+--   0014_device_skip_choice  f824811452ddb57e76ac61bd134b6c3e7cb5153807917a128daa386ce1c7d539
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -2219,16 +2219,16 @@ END;
 CREATE TABLE device_skip_choice (
   id             INTEGER PRIMARY KEY,
   target_id      INTEGER NOT NULL REFERENCES sync_target(id) ON DELETE CASCADE,
-  action_pid     BLOB NOT NULL CHECK (length(action_pid) = 16),
-  sync_object_id INTEGER NOT NULL REFERENCES sync_object(id),
+  action_uuid    BLOB NOT NULL CHECK (length(action_uuid) = 16),
+  sync_object_id INTEGER NOT NULL,
   signature      TEXT NOT NULL CHECK (length(signature) > 0),
   updated_at_ms  INTEGER NOT NULL,
   rev            INTEGER NOT NULL,
   FOREIGN KEY (sync_object_id, target_id) REFERENCES sync_object (id, target_id),
-  UNIQUE (target_id, action_pid)
+  UNIQUE (target_id, action_uuid)
 ) STRICT;
 
-CREATE INDEX device_skip_choice_target ON device_skip_choice (target_id, updated_at_ms, action_pid);
+CREATE INDEX device_skip_choice_target ON device_skip_choice (target_id, updated_at_ms, action_uuid);
 
 CREATE TRIGGER sync_object_ends_once
 BEFORE UPDATE ON sync_object

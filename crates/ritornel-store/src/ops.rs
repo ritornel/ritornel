@@ -1,13 +1,16 @@
-//! Read-only ops inspection for `server.db`: manifest-driven `SQLITE_DENY`
-//! public-column isolation and fixed-template `ops.table` browsing.
+//! Read-only ops inspection for `server.db` and `library.db`: manifest-driven
+//! `SQLITE_DENY` public-column isolation and fixed-template `ops.table` browsing.
 //!
 //! Every `server.db` table is classified in `schema/tables.toml` (compiled into
-//! [`SERVER_TABLES`] by `build.rs`). Read-only ops connections install a
-//! `SQLITE_DENY` SQLite authorizer allowing reads solely on declared
+//! [`SERVER_TABLES`] by `build.rs`). Read-only `server.db` ops connections are
+//! private to this module: callers can only invoke [`ServerStore::ops_table`],
+//! which executes fixed-template queries projecting explicit `ops_public_columns`
+//! with `ORDER BY rowid` (closing covering-index sort-order leaks as well as
+//! `EXPLAIN` and `SELECT *`). As defense in depth, every ops connection installs
+//! a `SQLITE_DENY` SQLite authorizer allowing reads solely on declared
 //! `ops_public_columns` (plus `rowid` and `COUNT(*)`), blocking all five
-//! `secret_*` columns, `sqlite_schema`, `PRAGMA`, `ATTACH`, writes, and DDL.
-//! `ops.table` executes only fixed-template queries (`ORDER BY rowid`) and
-//! rejects `EXPLAIN` and wildcard projections (`SELECT *`).
+//! `secret_*` columns, `sqlite_schema`, `PRAGMA`, `ATTACH`, writes, DDL, and
+//! non-allowlisted functions.
 
 use std::collections::HashMap;
 
@@ -25,28 +28,13 @@ use crate::sql_row::{RowCursor, SelectSpec, scalar};
 use crate::sqlite::{self, Location};
 use crate::{Error, LibraryStore, ServerStore};
 
-/// Durability classification of a manifest table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableRole {
-    /// Append-only table guarded by `_no_update` and `_no_delete` triggers.
-    DurableImmutable,
-    /// Mutable durable or cache table.
-    DurableMutable,
-}
-
 /// Static schema classification generated from `schema/tables.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableManifest {
     /// SQLite table name.
     pub name: &'static str,
-    /// Durability role.
-    pub role: TableRole,
     /// Inspection layer reported by `ops.db` / `inspect.db`.
     pub layer: TableLayer,
-    /// Whether the table is included in backups.
-    pub backup: bool,
-    /// Whether the table replicates to satellite `catalog.db`.
-    pub replica: bool,
     /// Columns holding keys, token hashes, or service secrets (always blocked on ops).
     pub secret_columns: &'static [&'static str],
     /// Non-secret columns exposed by `ops.db` and `ops.table`.
@@ -136,136 +124,36 @@ fn server_ops_authorizer(ctx: AuthContext<'_>) -> Authorization {
 }
 
 /// Dedicated read-only `server.db` connection guarded by the `SQLITE_DENY`
-/// public-column allowlist authorizer and checked statement preparation.
+/// public-column allowlist authorizer. Kept private to this module so callers
+/// can only run the fixed-template `ORDER BY rowid` queries in
+/// [`ServerStore::ops_table`] and can never supply arbitrary SQL.
 #[derive(Debug)]
-pub struct OpsConnection {
+struct OpsConnection {
     connection: Connection,
 }
 
 impl OpsConnection {
     /// Opens a fresh read-only `server.db` connection and installs the
     /// `SQLITE_DENY` authorizer.
-    pub(crate) fn open(location: &Location) -> Result<Self, Error> {
+    fn open(location: &Location) -> Result<Self, Error> {
         let mut connection = location.open_reader()?;
         connection.authorizer(Some(server_ops_authorizer))?;
         Ok(Self { connection })
     }
 
-    /// Prepares a read-only ops statement after rejecting `EXPLAIN` and
-    /// wildcard projections (`SELECT *` / `table.*`) outside `COUNT(*)`.
-    /// SQLite's `SQLITE_DENY` authorizer also runs during `prepare`.
-    pub fn prepare_checked(&self, sql: &str) -> Result<rusqlite::Statement<'_>, OpsTableError> {
-        reject_explain_and_wildcards(sql)?;
-        self.connection.prepare(sql).map_err(OpsTableError::from)
-    }
-
     /// Underlying `rusqlite::Connection` with the `SQLITE_DENY` authorizer
-    /// installed, exposed to tests to prove direct SQLite-level denials without
-    /// any Rust pre-filter.
+    /// installed, exposed to tests to prove direct SQLite-level denials.
     #[cfg(test)]
-    pub(crate) fn raw(&self) -> &Connection {
+    fn raw(&self) -> &Connection {
         &self.connection
     }
 }
 
-/// Strips SQL comments and string/identifier literals to reject `EXPLAIN`
-/// statements and wildcard projections (`*` outside `COUNT(*)`), closing
-/// `EXPLAIN` and all-public `SELECT *` bypasses that SQLite's authorizer alone
-/// does not distinguish.
-fn reject_explain_and_wildcards(sql: &str) -> Result<(), OpsTableError> {
-    let bytes = sql.as_bytes();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut i = 0;
-
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Line comment: `-- ... \n`
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while bytes.get(i).is_some_and(|&c| c != b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment: `/* ... */`
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while bytes.get(i).is_some()
-                && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/'))
-            {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        // Single-quoted literal or double-quoted / backticked identifier.
-        if matches!(b, b'\'' | b'"' | b'`') {
-            let quote = b;
-            i += 1;
-            while let Some(&c) = bytes.get(i) {
-                if c == quote {
-                    if bytes.get(i + 1) == Some(&quote) {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            tokens.push(String::from("<quoted>"));
-            continue;
-        }
-        if b == b'[' {
-            i += 1;
-            while bytes.get(i).is_some_and(|&c| c != b']') {
-                i += 1;
-            }
-            i = (i + 1).min(bytes.len());
-            tokens.push(String::from("<quoted>"));
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while bytes
-                .get(i)
-                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
-            {
-                i += 1;
-            }
-            if let Some(word) = sql.get(start..i) {
-                tokens.push(word.to_ascii_uppercase());
-            }
-            continue;
-        }
-        tokens.push((b as char).to_string());
-        i += 1;
-    }
-
-    if tokens.iter().any(|tok| tok == "EXPLAIN") {
-        return Err(OpsTableError::Forbidden(
-            "EXPLAIN statements are forbidden on ops connections".to_owned(),
-        ));
-    }
-
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok == "*" {
-            let is_count_star = idx >= 2
-                && tokens.get(idx - 1).map(String::as_str) == Some("(")
-                && tokens.get(idx - 2).map(String::as_str) == Some("COUNT")
-                && tokens.get(idx + 1).map(String::as_str) == Some(")");
-            if !is_count_star {
-                return Err(OpsTableError::Forbidden(
-                    "wildcard projections (SELECT *) are forbidden on ops connections".to_owned(),
-                ));
-            }
-        }
-    }
-
-    Ok(())
+fn run_ops_snapshot<T>(
+    connection: &Connection,
+    work: impl FnOnce(&Connection) -> Result<T, OpsTableError>,
+) -> Result<T, OpsTableError> {
+    sqlite::snapshot(connection, |conn| Ok(work(conn)))?
 }
 
 /// Validates and defaults a page limit for `ops.table` and `inspect.*`.
@@ -570,12 +458,6 @@ fn db_header(connection: &Connection) -> Result<(u64, u64, u64, Vec<MigrationSum
 }
 
 impl ServerStore {
-    /// Opens a dedicated read-only `server.db` ops connection with the
-    /// `SQLITE_DENY` public-column allowlist authorizer installed.
-    pub fn open_ops_connection(&self) -> Result<OpsConnection, Error> {
-        OpsConnection::open(self.location())
-    }
-
     /// Introspects `server.db` for `ops.db` / `inspect.db`: sizes, migrations,
     /// tables, public columns (omitting all five `secret_*` columns), public
     /// indexes, triggers, and row counts.
@@ -750,55 +632,50 @@ impl ServerStore {
             Ok(cells)
         };
 
-        let ops = self.open_ops_connection()?;
-        sqlite::snapshot(&ops.connection, |_| {
-            let page = (|| -> Result<TablePage, OpsTableError> {
-                let (count_sql, page_sql, count_params, page_params): (
-                    String,
-                    String,
-                    Vec<&dyn rusqlite::ToSql>,
-                    Vec<&dyn rusqlite::ToSql>,
-                ) = match &filter {
-                    Some((col, val)) => (
-                        format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{col}\" = ?1"),
-                        format!(
-                            "SELECT {select_list} FROM \"{table}\" WHERE \"{col}\" = ?1 \
-                             ORDER BY rowid {dir} LIMIT ?2 OFFSET ?3"
-                        ),
-                        vec![val],
-                        vec![val, &limit_i64, &offset_i64],
+        let ops = OpsConnection::open(self.location())?;
+        run_ops_snapshot(&ops.connection, |conn| {
+            let (count_sql, page_sql, count_params, page_params): (
+                String,
+                String,
+                Vec<&dyn rusqlite::ToSql>,
+                Vec<&dyn rusqlite::ToSql>,
+            ) = match &filter {
+                Some((col, val)) => (
+                    format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{col}\" = ?1"),
+                    format!(
+                        "SELECT {select_list} FROM \"{table}\" WHERE \"{col}\" = ?1 \
+                         ORDER BY rowid {dir} LIMIT ?2 OFFSET ?3"
                     ),
-                    None => (
-                        format!("SELECT COUNT(*) FROM \"{table}\""),
-                        format!(
-                            "SELECT {select_list} FROM \"{table}\" \
-                             ORDER BY rowid {dir} LIMIT ?1 OFFSET ?2"
-                        ),
-                        Vec::new(),
-                        vec![&limit_i64, &offset_i64],
+                    vec![val],
+                    vec![val, &limit_i64, &offset_i64],
+                ),
+                None => (
+                    format!("SELECT COUNT(*) FROM \"{table}\""),
+                    format!(
+                        "SELECT {select_list} FROM \"{table}\" \
+                         ORDER BY rowid {dir} LIMIT ?1 OFFSET ?2"
                     ),
-                };
-                let mut count_stmt = ops.prepare_checked(&count_sql)?;
-                let total: i64 = count_stmt.query_row(count_params.as_slice(), scalar)?;
-                let mut stmt = ops.prepare_checked(&page_sql)?;
-                let mut mapped = stmt.query_map(page_params.as_slice(), map_row)?;
-                let (rows, truncated) = collect_bounded_rows(&mut mapped)?;
+                    Vec::new(),
+                    vec![&limit_i64, &offset_i64],
+                ),
+            };
+            let total: i64 = conn.query_row(&count_sql, count_params.as_slice(), scalar)?;
+            let mut stmt = conn.prepare(&page_sql)?;
+            let mut mapped = stmt.query_map(page_params.as_slice(), map_row)?;
+            let (rows, truncated) = collect_bounded_rows(&mut mapped)?;
 
-                Ok(TablePage {
-                    db: InspectDb::Server,
-                    table: table.to_owned(),
-                    layer: manifest.layer,
-                    columns,
-                    total: unsigned(total),
-                    offset: params.offset,
-                    limit,
-                    truncated,
-                    rows,
-                })
-            })();
-            Ok(page)
+            Ok(TablePage {
+                db: InspectDb::Server,
+                table: table.to_owned(),
+                layer: manifest.layer,
+                columns,
+                total: unsigned(total),
+                offset: params.offset,
+                limit,
+                truncated,
+                rows,
+            })
         })
-        .map_err(OpsTableError::Engine)?
     }
 }
 
@@ -913,8 +790,6 @@ impl LibraryStore {
         let limit = clamp_limit(params.limit)?;
         let order = params.order.unwrap_or_default();
         let offset = params.offset;
-        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
-        let limit_i64 = i64::from(limit);
         let filter_spec = match (&params.column, &params.equals) {
             (None, None) => None,
             (Some(col), Some(raw)) => Some((col.as_str(), raw.as_str())),
@@ -926,124 +801,139 @@ impl LibraryStore {
         };
 
         self.read_snapshot(move |connection| {
-            let page = (|| -> Result<TablePage, OpsTableError> {
-                let exists = connection
-                    .query_row(
-                        "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1",
-                        [table],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if !exists {
-                    return Err(OpsTableError::NotFound(format!(
-                        "table '{table}' does not exist in {}",
-                        InspectDb::Library.as_str()
-                    )));
-                }
-
-                let columns = table_columns_schema(connection, table, None)?;
-                let filter = match filter_spec {
-                    None => None,
-                    Some((col, raw)) => {
-                        let Some(schema) = columns.iter().find(|c| c.name == col) else {
-                            return Err(OpsTableError::Invalid(format!(
-                                "column '{col}' does not exist on '{table}'"
-                            )));
-                        };
-                        Some((
-                            schema.name.clone(),
-                            bind_filter_value(&schema.col_type, raw),
-                        ))
-                    }
-                };
-
-                let order_cols: Vec<String> = {
-                    let pks: Vec<String> = columns
-                        .iter()
-                        .filter(|c| c.pk)
-                        .map(|c| format!("\"{}\"", c.name))
-                        .collect();
-                    if pks.is_empty() {
-                        columns.iter().map(|c| format!("\"{}\"", c.name)).collect()
-                    } else {
-                        pks
-                    }
-                };
-                let dir = match order {
-                    InspectOrder::Asc => "ASC",
-                    InspectOrder::Desc => "DESC",
-                };
-                let order_sql = if order_cols.is_empty() {
-                    String::new()
-                } else {
-                    let clauses: Vec<String> = order_cols
-                        .iter()
-                        .map(|col| format!("{col} {dir}"))
-                        .collect();
-                    format!(" ORDER BY {}", clauses.join(", "))
-                };
-                let select_list = columns
-                    .iter()
-                    .map(|c| format!("\"{}\"", c.name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
-                let (count_sql, page_sql, count_params, page_params): (
-                    String,
-                    String,
-                    Vec<&dyn rusqlite::ToSql>,
-                    Vec<&dyn rusqlite::ToSql>,
-                ) = match &filter {
-                    Some((col, val)) => (
-                        format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{col}\" = ?1"),
-                        format!(
-                            "SELECT {select_list} FROM \"{table}\" WHERE \"{col}\" = ?1\
-                             {order_sql} LIMIT ?2 OFFSET ?3"
-                        ),
-                        vec![val],
-                        vec![val, &limit_i64, &offset_i64],
-                    ),
-                    None => (
-                        format!("SELECT COUNT(*) FROM \"{table}\""),
-                        format!(
-                            "SELECT {select_list} FROM \"{table}\"{order_sql} LIMIT ?1 OFFSET ?2"
-                        ),
-                        Vec::new(),
-                        vec![&limit_i64, &offset_i64],
-                    ),
-                };
-
-                let total: i64 =
-                    connection.query_row(&count_sql, count_params.as_slice(), scalar)?;
-                let mut stmt = connection.prepare(&page_sql)?;
-                let mut mapped = stmt.query_map(page_params.as_slice(), |row| {
-                    let mut cursor = RowCursor::new(row, columns.len())?;
-                    let mut cells = Vec::with_capacity(columns.len());
-                    for col in &columns {
-                        let val: SqlValue = cursor.next_col()?;
-                        cells.push(cell_to_json(&col.name, val));
-                    }
-                    Ok(cells)
-                })?;
-                let (rows, truncated) = collect_bounded_rows(&mut mapped)?;
-
-                Ok(TablePage {
-                    db: InspectDb::Library,
-                    table: table.to_owned(),
-                    layer: layer_of(table),
-                    columns,
-                    total: unsigned(total),
-                    offset,
-                    limit,
-                    truncated,
-                    rows,
-                })
-            })();
-            Ok(page)
-        })
-        .map_err(OpsTableError::Engine)?
+            Ok(query_library_page(
+                connection,
+                table,
+                layer_of(table),
+                limit,
+                order,
+                offset,
+                filter_spec,
+            ))
+        })?
     }
+}
+
+fn query_library_page(
+    connection: &Connection,
+    table: &str,
+    layer: TableLayer,
+    limit: u32,
+    order: InspectOrder,
+    offset: u64,
+    filter_spec: Option<(&str, &str)>,
+) -> Result<TablePage, OpsTableError> {
+    let exists = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1",
+            [table],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(OpsTableError::NotFound(format!(
+            "table '{table}' does not exist in {}",
+            InspectDb::Library.as_str()
+        )));
+    }
+
+    let columns = table_columns_schema(connection, table, None)?;
+    let filter = match filter_spec {
+        None => None,
+        Some((col, raw)) => {
+            let Some(schema) = columns.iter().find(|c| c.name == col) else {
+                return Err(OpsTableError::Invalid(format!(
+                    "column '{col}' does not exist on '{table}'"
+                )));
+            };
+            Some((
+                schema.name.clone(),
+                bind_filter_value(&schema.col_type, raw),
+            ))
+        }
+    };
+
+    let order_cols: Vec<String> = {
+        let pks: Vec<String> = columns
+            .iter()
+            .filter(|c| c.pk)
+            .map(|c| format!("\"{}\"", c.name))
+            .collect();
+        if pks.is_empty() {
+            columns.iter().map(|c| format!("\"{}\"", c.name)).collect()
+        } else {
+            pks
+        }
+    };
+    let dir = match order {
+        InspectOrder::Asc => "ASC",
+        InspectOrder::Desc => "DESC",
+    };
+    let order_sql = if order_cols.is_empty() {
+        String::new()
+    } else {
+        let clauses: Vec<String> = order_cols
+            .iter()
+            .map(|col| format!("{col} {dir}"))
+            .collect();
+        format!(" ORDER BY {}", clauses.join(", "))
+    };
+    let select_list = columns
+        .iter()
+        .map(|c| format!("\"{}\"", c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+    let limit_i64 = i64::from(limit);
+
+    let (count_sql, page_sql, count_params, page_params): (
+        String,
+        String,
+        Vec<&dyn rusqlite::ToSql>,
+        Vec<&dyn rusqlite::ToSql>,
+    ) = match &filter {
+        Some((col, val)) => (
+            format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{col}\" = ?1"),
+            format!(
+                "SELECT {select_list} FROM \"{table}\" WHERE \"{col}\" = ?1\
+                 {order_sql} LIMIT ?2 OFFSET ?3"
+            ),
+            vec![val],
+            vec![val, &limit_i64, &offset_i64],
+        ),
+        None => (
+            format!("SELECT COUNT(*) FROM \"{table}\""),
+            format!("SELECT {select_list} FROM \"{table}\"{order_sql} LIMIT ?1 OFFSET ?2"),
+            Vec::new(),
+            vec![&limit_i64, &offset_i64],
+        ),
+    };
+
+    let total: i64 = connection.query_row(&count_sql, count_params.as_slice(), scalar)?;
+    let mut stmt = connection.prepare(&page_sql)?;
+    let mut mapped = stmt.query_map(page_params.as_slice(), |row| {
+        let mut cursor = RowCursor::new(row, columns.len())?;
+        let mut cells = Vec::with_capacity(columns.len());
+        for col in &columns {
+            let val: SqlValue = cursor.next_col()?;
+            cells.push(cell_to_json(&col.name, val));
+        }
+        Ok(cells)
+    })?;
+    let (rows, truncated) = collect_bounded_rows(&mut mapped)?;
+
+    Ok(TablePage {
+        db: InspectDb::Library,
+        table: table.to_owned(),
+        layer,
+        columns,
+        total: unsigned(total),
+        offset,
+        limit,
+        truncated,
+        rows,
+    })
 }
 
 fn collect_bounded_rows(
@@ -1151,7 +1041,7 @@ mod tests {
         #[test]
         fn blocks_all_five_secret_columns() {
             let (store, _) = populated_store();
-            let ops = store.open_ops_connection().unwrap();
+            let ops = OpsConnection::open(store.location()).unwrap();
             let raw = ops.raw();
 
             let secret_probes = [
@@ -1182,7 +1072,7 @@ mod tests {
         #[test]
         fn blocks_catalog_pragma_attach_writes_and_functions() {
             let (store, _) = populated_store();
-            let ops = store.open_ops_connection().unwrap();
+            let ops = OpsConnection::open(store.location()).unwrap();
             let raw = ops.raw();
 
             let statement_blocks = [
@@ -1215,33 +1105,10 @@ mod tests {
         }
 
         #[test]
-        fn prepare_checked_blocks_explain_and_wildcards() {
-            let (store, _) = populated_store();
-            let ops = store.open_ops_connection().unwrap();
-
-            let checked_blocks = [
-                "EXPLAIN SELECT id FROM root",
-                "EXPLAIN QUERY PLAN SELECT id FROM root",
-                "/* sneaky */ EXPLAIN SELECT id FROM root",
-                "-- comment\nEXPLAIN SELECT id FROM root",
-                "SELECT * FROM root",
-                "SELECT root.* FROM root",
-                "SELECT id, * FROM server_setting",
-                "SELECT * FROM session",
-            ];
-            for sql in checked_blocks {
-                let err = ops.prepare_checked(sql).unwrap_err();
-                assert!(
-                    matches!(err, OpsTableError::Forbidden(_)),
-                    "expected Forbidden for `{sql}`, got {err:?}"
-                );
-            }
-        }
-
-        #[test]
         fn allows_manifest_public_queries() {
             let (store, _) = populated_store();
-            let ops = store.open_ops_connection().unwrap();
+            let ops = OpsConnection::open(store.location()).unwrap();
+            let raw = ops.raw();
 
             for manifest in SERVER_TABLES {
                 let cols = manifest
@@ -1254,10 +1121,90 @@ mod tests {
                     "SELECT {cols} FROM \"{}\" ORDER BY rowid ASC LIMIT 5 OFFSET 0",
                     manifest.name
                 );
-                ops.prepare_checked(&sql).unwrap_or_else(|e| {
+                raw.prepare(&sql).unwrap_or_else(|e| {
                     panic!("manifest query failed for {}: {e:?}", manifest.name)
                 });
             }
+        }
+
+        #[test]
+        fn fixed_template_orders_by_rowid_not_secret_covering_index() {
+            let (store, _) = populated_store();
+            // Insert two sessions whose `secret_media_token_hash` values sort
+            // opposite to their `rowid` order. An unconstrained `SELECT id FROM
+            // session` can scan the unique index on `secret_media_token_hash`,
+            // leaking secret byte order; `ops_table`'s fixed `ORDER BY rowid`
+            // template must always return rows in `rowid` order.
+            store
+                .transact(|tx, now, _| {
+                    tx.execute(
+                        "INSERT INTO session
+                           (public_uuid, actor_kind, label, is_local_owner, role,
+                            permissions_json, secret_token_hash, secret_media_token_hash,
+                            created_at_ms)
+                         VALUES (?1, 'person', 'first-high-secret', 0, 'guest', '[]', ?2, ?3, ?4)",
+                        ([0xA1u8; 16], [0xB1u8; 32], [0xFFu8; 32], now),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO session
+                           (public_uuid, actor_kind, label, is_local_owner, role,
+                            permissions_json, secret_token_hash, secret_media_token_hash,
+                            created_at_ms)
+                         VALUES (?1, 'person', 'second-low-secret', 0, 'guest', '[]', ?2, ?3, ?4)",
+                        ([0xA2u8; 16], [0xB2u8; 32], [0x01u8; 32], now),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let asc = store
+                .ops_table(
+                    &InspectTableParams {
+                        db: InspectDb::Server,
+                        table: "session".to_owned(),
+                        offset: 0,
+                        limit: Some(10),
+                        order: Some(InspectOrder::Asc),
+                        column: None,
+                        equals: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            let label_idx = asc.columns.iter().position(|c| c.name == "label").unwrap();
+            let labels_asc: Vec<&str> = asc
+                .rows
+                .iter()
+                .filter_map(|r| r[label_idx].as_str())
+                .collect();
+            assert_eq!(
+                labels_asc,
+                vec!["local owner", "first-high-secret", "second-low-secret"]
+            );
+
+            let desc = store
+                .ops_table(
+                    &InspectTableParams {
+                        db: InspectDb::Server,
+                        table: "session".to_owned(),
+                        offset: 0,
+                        limit: Some(10),
+                        order: Some(InspectOrder::Desc),
+                        column: None,
+                        equals: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            let labels_desc: Vec<&str> = desc
+                .rows
+                .iter()
+                .filter_map(|r| r[label_idx].as_str())
+                .collect();
+            assert_eq!(
+                labels_desc,
+                vec!["second-low-secret", "first-high-secret", "local owner"]
+            );
         }
     }
 

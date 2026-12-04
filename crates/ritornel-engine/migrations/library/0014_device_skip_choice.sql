@@ -1,21 +1,21 @@
 -- Move persistent device skip choices and clean-eject timestamps into
 -- library.db, and fold device_counter_observed into sync_object.last_observed_at_ms.
 
--- [sync|decision] Conflicts the owner chose to skip on a device: outlives
+-- [sync|decision] Conflicts a listener chose to skip on a device: outlives
 -- ephemeral sync previews until the object on the device changes or ends.
 CREATE TABLE device_skip_choice (
   id             INTEGER PRIMARY KEY,
   target_id      INTEGER NOT NULL REFERENCES sync_target(id) ON DELETE CASCADE,
-  action_pid     BLOB NOT NULL CHECK (length(action_pid) = 16),
-  sync_object_id INTEGER NOT NULL REFERENCES sync_object(id),
+  action_uuid    BLOB NOT NULL CHECK (length(action_uuid) = 16),
+  sync_object_id INTEGER NOT NULL,
   signature      TEXT NOT NULL CHECK (length(signature) > 0),
   updated_at_ms  INTEGER NOT NULL,
   rev            INTEGER NOT NULL,
   FOREIGN KEY (sync_object_id, target_id) REFERENCES sync_object (id, target_id),
-  UNIQUE (target_id, action_pid)
+  UNIQUE (target_id, action_uuid)
 ) STRICT;
 
-CREATE INDEX device_skip_choice_target ON device_skip_choice (target_id, updated_at_ms, action_pid);
+CREATE INDEX device_skip_choice_target ON device_skip_choice (target_id, updated_at_ms, action_uuid);
 
 -- Clean-eject timestamp folded from server.db's sync_eject onto sync_target.
 ALTER TABLE sync_target ADD COLUMN ejected_at_ms INTEGER;

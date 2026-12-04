@@ -985,10 +985,13 @@ impl ServerStore {
         })
     }
 
-    /// The staged listen with this ID.
+    /// The staged listen with this ID. Permanent row-decoding errors (such as
+    /// an unknown enum word or invalid UUID blob) classify as [`Error::Corrupt`]
+    /// so the delivery worker can quarantine the malformed row without stalling
+    /// later listens, while SQLite I/O or lock errors remain [`Error::Sqlite`].
     pub(crate) fn staged_listen(&self, listen_id: Id) -> Result<Option<Staged>, Error> {
         self.read(|connection| {
-            Ok(connection
+            match connection
                 .query_row(
                     &format!(
                         "SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"
@@ -996,7 +999,19 @@ impl ServerStore {
                     [listen_id.as_bytes()],
                     staged,
                 )
-                .optional()?)
+                .optional()
+            {
+                Ok(found) => Ok(found),
+                Err(
+                    rusqlite::Error::InvalidQuery
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::Utf8Error(..),
+                ) => Err(Error::Corrupt(
+                    "corrupt staged listen in observation_outbox",
+                )),
+                Err(other) => Err(Error::from(other)),
+            }
         })
     }
 

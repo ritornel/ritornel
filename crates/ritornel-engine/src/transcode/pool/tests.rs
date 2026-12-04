@@ -1,7 +1,7 @@
 use super::*;
+use crate::JobStop;
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::transcode::{FakeEncoder, tests::mp3};
-use crate::{Id, JobStop};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -31,8 +31,7 @@ impl Setup {
             )
             .unwrap(),
         );
-        let cache =
-            TranscodeCache::open(&store, dir.path(), Id::from_bytes([1; 16]), budget).unwrap();
+        let cache = TranscodeCache::open(&store, dir.path(), budget).unwrap();
         let pool =
             TranscodePool::new(store.clone(), cache, NonZeroUsize::new(workers).unwrap()).unwrap();
         Self {

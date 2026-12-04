@@ -1,5 +1,9 @@
 //! Compiles `schema/tables.toml` into static `SERVER_TABLES` metadata for
 //! `ritornel-store`'s `SQLITE_DENY` ops authorizer and fixed-template `ops.table`.
+//!
+//! Uses a minimal built-in parser for `schema/tables.toml` instead of pulling
+//! in a `toml` build-dependency (keeping the workspace dependency count flat);
+//! `scripts/check-schema.py` validates the full manifest with Python's `tomllib`.
 
 use std::error::Error;
 use std::{env, fs, path::PathBuf};
@@ -7,10 +11,7 @@ use std::{env, fs, path::PathBuf};
 #[derive(Default)]
 struct Entry {
     name: String,
-    role: String,
     layer: String,
-    backup: bool,
-    replica: bool,
     secret_columns: Vec<String>,
     ops_public_columns: Vec<String>,
     path_redacted_columns: Vec<String>,
@@ -98,10 +99,16 @@ fn parse_server_tables(content: &str) -> Result<Vec<Entry>, String> {
 
 fn apply(e: &mut Entry, k: &str, v: &str) -> Result<(), String> {
     match k {
-        "role" => e.role = unquote(v)?,
+        "role" => {
+            let role = unquote(v)?;
+            if !matches!(role.as_str(), "durable_immutable" | "durable_mutable") {
+                return Err(format!("unknown role {role:?}"));
+            }
+        }
         "layer" => e.layer = unquote(v)?,
-        "backup" => e.backup = v.parse().map_err(|_| format!("bad bool: {v}"))?,
-        "replica" => e.replica = v.parse().map_err(|_| format!("bad bool: {v}"))?,
+        "backup" | "replica" => {
+            v.parse::<bool>().map_err(|_| format!("bad bool: {v}"))?;
+        }
         "secret_columns" => e.secret_columns = parse_list(v)?,
         "ops_public_columns" => e.ops_public_columns = parse_list(v)?,
         "path_redacted_columns" => e.path_redacted_columns = parse_list(v)?,
@@ -137,14 +144,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "bookkeeping" => "ritornel_contract::TableLayer::Bookkeeping",
             other => return Err(format!("unknown layer {other:?}").into()),
         };
-        let role = match e.role.as_str() {
-            "durable_immutable" => "TableRole::DurableImmutable",
-            "durable_mutable" => "TableRole::DurableMutable",
-            other => return Err(format!("unknown role {other:?}").into()),
-        };
         out.push_str(&format!(
-            "    TableManifest {{ name: {:?}, role: {role}, layer: {layer}, backup: {}, replica: {}, secret_columns: &{:?}, ops_public_columns: &{:?}, path_redacted_columns: &{:?} }},\n",
-            e.name, e.backup, e.replica, e.secret_columns, e.ops_public_columns, e.path_redacted_columns,
+            "    TableManifest {{ name: {:?}, layer: {layer}, secret_columns: &{:?}, ops_public_columns: &{:?}, path_redacted_columns: &{:?} }},\n",
+            e.name, e.secret_columns, e.ops_public_columns, e.path_redacted_columns,
         ));
     }
     out.push_str("];\n");

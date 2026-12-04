@@ -297,22 +297,6 @@ fn parse_json_or_string(raw: &str) -> Value {
 }
 
 impl ServerStore {
-    /// Introspects `server.db` via `ritornel-store`'s manifest-driven ops view
-    /// (omitting all five `secret_*` columns and any index referencing them).
-    pub fn inspect_db(&self, file_sizes: Option<(u64, u64)>) -> Result<DbSummary, Error> {
-        self.ops_db(file_sizes)
-    }
-
-    /// Reads one manifest-allowlisted page from `server.db` over a `SQLITE_DENY`
-    /// read-only ops connection.
-    pub fn inspect_table(
-        &self,
-        params: &InspectTableParams,
-        show_paths: bool,
-    ) -> Result<TablePage, InspectTableError> {
-        self.ops_table(params, show_paths)
-    }
-
     /// Reads queue depths for `observation_outbox`.
     pub fn queue_depths(&self) -> Result<ServerQueueDepths, Error> {
         self.read(|connection| {
@@ -1384,7 +1368,7 @@ mod tests {
     fn every_server_table_is_manifest_browsable_without_secret_columns() {
         let store =
             ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
-        let summary = store.inspect_db(None).unwrap();
+        let summary = store.ops_db(None).unwrap();
         assert_eq!(summary.tables.len(), ritornel_store::SERVER_TABLES.len());
         for table in &summary.tables {
             assert!(
@@ -1536,7 +1520,7 @@ mod tests {
             ("hub_link", "secret_token"),
         ] {
             let page = store
-                .inspect_table(
+                .ops_table(
                     &InspectTableParams {
                         db: InspectDb::Server,
                         table: tbl.to_owned(),
@@ -1551,10 +1535,10 @@ mod tests {
                 .unwrap();
             assert!(
                 page.columns.iter().all(|c| c.name != secret_col),
-                "expected {tbl}.{secret_col} to be omitted from inspect_table"
+                "expected {tbl}.{secret_col} to be omitted from ops_table"
             );
             let err = store
-                .inspect_table(
+                .ops_table(
                     &InspectTableParams {
                         db: InspectDb::Server,
                         table: tbl.to_owned(),
@@ -1575,7 +1559,7 @@ mod tests {
 
         // With show_paths = true, root.abs_path is visible.
         let with_paths = store
-            .inspect_table(
+            .ops_table(
                 &InspectTableParams {
                     db: InspectDb::Server,
                     table: "root".to_owned(),
@@ -1600,7 +1584,7 @@ mod tests {
 
         // With show_paths = false, root.abs_path is redacted to null and cannot be filtered on.
         let redacted = store
-            .inspect_table(
+            .ops_table(
                 &InspectTableParams {
                     db: InspectDb::Server,
                     table: "root".to_owned(),
@@ -1616,7 +1600,7 @@ mod tests {
         assert_eq!(redacted.rows[0][abs_idx], Value::Null);
 
         let probe = store
-            .inspect_table(
+            .ops_table(
                 &InspectTableParams {
                     db: InspectDb::Server,
                     table: "root".to_owned(),
@@ -1633,7 +1617,7 @@ mod tests {
 
         // backup.last and backup.failed in server_setting carry paths and are redacted without folders:manage.
         let settings = store
-            .inspect_table(
+            .ops_table(
                 &InspectTableParams {
                     db: InspectDb::Server,
                     table: "server_setting".to_owned(),
@@ -1678,7 +1662,7 @@ mod tests {
             ("observation_outbox", "last_error"),
         ] {
             let err = store
-                .inspect_table(
+                .ops_table(
                     &InspectTableParams {
                         db: InspectDb::Server,
                         table: tbl.to_owned(),

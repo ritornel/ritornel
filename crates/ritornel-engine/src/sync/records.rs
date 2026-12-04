@@ -1992,10 +1992,10 @@ impl LibraryStore {
         let open: std::collections::HashSet<i64> = recorded.iter().map(|one| one.object).collect();
         self.read(move |db| {
             let mut stmt = db.prepare_cached(
-                "SELECT c.action_pid, c.sync_object_id, c.signature
+                "SELECT c.action_uuid, c.sync_object_id, c.signature
                  FROM device_skip_choice c JOIN sync_target t ON t.id = c.target_id
                  WHERE t.public_id = ?1 AND t.setup <> 'forgotten'
-                 ORDER BY c.updated_at_ms, c.action_pid",
+                 ORDER BY c.updated_at_ms, c.action_uuid",
             )?;
             let mut found = Vec::new();
             for row in stmt.query_map([target.as_bytes()], |row| {
@@ -2019,19 +2019,23 @@ impl LibraryStore {
     }
 
     /// Persists `skip` choices in `library.db` and removes any prior `skip`
-    /// choices overridden by non-skip resolutions (`keep_library`/`keep_device`).
-    /// Skips opening a library write transaction when nothing changes.
+    /// choices overridden by non-skip resolutions (`keep_library`/`keep_device`),
+    /// recording the command's `library_command` receipt atomically in the same
+    /// transaction. Returns `Ok(true)` when a library write occurred (including
+    /// command replay), or `Ok(false)` when no skip rows were added or cleared
+    /// so the caller can record a server-local receipt instead.
     pub(crate) fn apply_device_skip_choices(
         &self,
+        request: WriteRequest,
         target: Id,
         skips: &[(i64, Id, String)],
         cleared_actions: &[Id],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if skips.is_empty()
             && !self.read(|db| {
                 let mut check = db.prepare_cached(
                     "SELECT 1 FROM device_skip_choice c JOIN sync_target t ON t.id = c.target_id
-                     WHERE t.public_id = ?1 AND t.setup <> 'forgotten' AND c.action_pid = ?2",
+                     WHERE t.public_id = ?1 AND t.setup <> 'forgotten' AND c.action_uuid = ?2",
                 )?;
                 for action in cleared_actions {
                     if check.exists((target.as_bytes(), action.as_bytes()))? {
@@ -2041,14 +2045,14 @@ impl LibraryStore {
                 Ok(false)
             })?
         {
-            return Ok(());
+            return Ok(false);
         }
         let (skips, cleared) = (skips.to_vec(), cleared_actions.to_vec());
-        self.internal_sync_write("devices.resolve", move |write| {
+        self.write(request, move |write| {
             let db = write.connection();
             let row = used_row(db, target)?;
             let mut del = db.prepare_cached(
-                "DELETE FROM device_skip_choice WHERE target_id = ?1 AND action_pid = ?2",
+                "DELETE FROM device_skip_choice WHERE target_id = ?1 AND action_uuid = ?2",
             )?;
             for action in &cleared {
                 del.execute(params![row, action.as_bytes()])?;
@@ -2056,9 +2060,9 @@ impl LibraryStore {
             drop(del);
             let mut upsert = db.prepare_cached(
                 "INSERT INTO device_skip_choice
-                   (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+                   (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (target_id, action_pid) DO UPDATE SET
+                 ON CONFLICT (target_id, action_uuid) DO UPDATE SET
                    sync_object_id = excluded.sync_object_id, signature = excluded.signature,
                    updated_at_ms = excluded.updated_at_ms, rev = excluded.rev",
             )?;
@@ -2072,8 +2076,9 @@ impl LibraryStore {
                     write.rev()
                 ])?;
             }
-            Ok(())
-        })
+            Ok(target.to_string())
+        })?;
+        Ok(true)
     }
 
     /// When `target` was cleanly ejected, if it has not been attached since.

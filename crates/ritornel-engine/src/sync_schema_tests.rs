@@ -492,33 +492,33 @@ fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
     refused(
         &db,
         "INSERT INTO device_skip_choice
-           (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
          VALUES (2, randomblob(16), 1, 'sig', 10, 9)",
     );
-    // Empty signature or wrong action_pid length are rejected.
+    // Empty signature or wrong action_uuid length are rejected.
     refused(
         &db,
         "INSERT INTO device_skip_choice
-           (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
          VALUES (1, randomblob(16), 1, '', 10, 9)",
     );
     refused(
         &db,
         "INSERT INTO device_skip_choice
-           (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
          VALUES (1, X'01', 1, 'sig', 10, 9)",
     );
     db.execute_batch(
         "INSERT INTO device_skip_choice
-           (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
          VALUES (1, zeroblob(16), 1, '1:ab', 10, 9);",
     )
     .unwrap();
-    // Duplicate (target_id, action_pid) rejected.
+    // Duplicate (target_id, action_uuid) rejected.
     refused(
         &db,
         "INSERT INTO device_skip_choice
-           (target_id, action_pid, sync_object_id, signature, updated_at_ms, rev)
+           (target_id, action_uuid, sync_object_id, signature, updated_at_ms, rev)
          VALUES (1, zeroblob(16), 1, '1:cd', 11, 9)",
     );
 

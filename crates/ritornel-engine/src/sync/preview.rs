@@ -16,7 +16,17 @@ use serde::{Deserialize, Serialize};
 
 use super::plan::{Action, Baseline, Choice, Plan, signature_text};
 use super::records::SyncLabel;
-use crate::{Command, Error, Id, LibraryStore, ServerStore};
+use crate::{Command, Error, Id, LibraryStore, ServerStore, WriteRequest};
+
+/// Key in `server_setting` holding the next monotonic boot epoch for
+/// `planRevision`, guaranteeing revisions never repeat across server restarts.
+const PLAN_EPOCH_KEY: &str = "sync.plan_epoch";
+
+/// Per-boot revision block size (`2^20 = 1,048,576` revisions per epoch),
+/// keeping `planRevision` strictly increasing across boots and safely within
+/// 53-bit JSON integers.
+const PLAN_EPOCH_SHIFT: u32 = 20;
+const PLAN_EPOCH_STRIDE: u64 = 1 << PLAN_EPOCH_SHIFT;
 
 /// One row of a plan or of a run.
 #[derive(Debug, Clone, PartialEq)]
@@ -234,23 +244,16 @@ struct EphemeralChoice {
 }
 
 /// Ephemeral per-target sync state kept in RAM on [`ServerStore`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct SyncRuntimeState {
+    /// Next revision to issue in the active boot epoch (`0` until lazily seeded
+    /// from `server_setting` on the first preview save of this boot).
     next_revision: u64,
+    /// Exclusive upper bound of the current boot epoch's revision block.
+    revision_limit: u64,
     plans: HashMap<Id, MemoryPlan>,
     target_cache: HashMap<Id, TargetCache>,
     ephemeral_choices: HashMap<(Id, Id), EphemeralChoice>,
-}
-
-impl Default for SyncRuntimeState {
-    fn default() -> Self {
-        Self {
-            next_revision: 1,
-            plans: HashMap::new(),
-            target_cache: HashMap::new(),
-            ephemeral_choices: HashMap::new(),
-        }
-    }
 }
 
 /// Why [`ServerStore::choose_sync`] refused a conflict resolution request.
@@ -297,45 +300,100 @@ pub enum Eject {
 }
 
 impl ServerStore {
+    /// Lazily advances `sync.plan_epoch` in `server_setting` so every boot
+    /// receives a strictly disjoint, strictly higher `planRevision` block.
+    fn claim_plan_epoch(&self) -> Result<(u64, u64), Error> {
+        let epoch = self.transact(|tx, _, _| {
+            use rusqlite::OptionalExtension;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [PLAN_EPOCH_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = match raw {
+                Some(text) => serde_json::from_str::<u64>(&text)
+                    .map_err(|_| Error::Corrupt("sync.plan_epoch is not an unsigned integer"))?,
+                None => 0,
+            };
+            let next = current
+                .checked_add(1)
+                .ok_or(Error::Corrupt("sync.plan_epoch overflowed"))?;
+            tx.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                (PLAN_EPOCH_KEY, next.to_string()),
+            )?;
+            Ok(current)
+        })?;
+        let base = epoch
+            .checked_mul(PLAN_EPOCH_STRIDE)
+            .and_then(|start| start.checked_add(1))
+            .ok_or(Error::Corrupt("sync.plan_epoch revision range overflowed"))?;
+        let limit = base
+            .checked_add(PLAN_EPOCH_STRIDE - 1)
+            .ok_or(Error::Corrupt("sync.plan_epoch revision limit overflowed"))?;
+        Ok((base, limit))
+    }
+
     /// Keeps the preview of a target's next sync in place of the one before,
     /// and returns its `planRevision`. When the fingerprint matches the stored
     /// preview, updates it in place so `revision` stays stable; when changed
-    /// or absent, advances `revision` strictly. Also updates the target cache
-    /// when `preview.cache` is provided.
+    /// or absent, advances `revision` strictly across both saves and server
+    /// restarts. Also updates the target cache when `preview.cache` is provided.
     pub fn save_sync_plan(&self, target: Id, mut preview: PlanPreview) -> Result<u64, Error> {
         for (ordinal, row) in preview.rows.iter_mut().enumerate() {
             row.ordinal = ordinal as u64;
         }
-        let mut state = self
-            .sync_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(cache) = preview.cache {
-            state.target_cache.insert(target, cache);
+        loop {
+            let needs_epoch = {
+                let mut state = self
+                    .sync_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(cache) = preview.cache.take() {
+                    state.target_cache.insert(target, cache);
+                }
+                if let Some(existing) = state.plans.get_mut(&target)
+                    && existing.fingerprint == preview.fingerprint
+                {
+                    existing.basis = preview.basis;
+                    existing.fits = preview.fits;
+                    existing.summary_json = preview.summary_json;
+                    existing.rows = preview.rows;
+                    return Ok(existing.revision);
+                }
+                if state.next_revision > 0 && state.next_revision < state.revision_limit {
+                    let revision = state.next_revision;
+                    state.next_revision += 1;
+                    state.plans.insert(
+                        target,
+                        MemoryPlan {
+                            revision,
+                            fingerprint: preview.fingerprint,
+                            basis: preview.basis,
+                            fits: preview.fits,
+                            summary_json: preview.summary_json,
+                            rows: preview.rows,
+                        },
+                    );
+                    return Ok(revision);
+                }
+                true
+            };
+            if needs_epoch {
+                let (base, limit) = self.claim_plan_epoch()?;
+                let mut state = self
+                    .sync_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.next_revision < base {
+                    state.next_revision = base;
+                    state.revision_limit = limit;
+                }
+            }
         }
-        if let Some(existing) = state.plans.get_mut(&target)
-            && existing.fingerprint == preview.fingerprint
-        {
-            existing.basis = preview.basis;
-            existing.fits = preview.fits;
-            existing.summary_json = preview.summary_json;
-            existing.rows = preview.rows;
-            return Ok(existing.revision);
-        }
-        let revision = state.next_revision;
-        state.next_revision = state.next_revision.saturating_add(1);
-        state.plans.insert(
-            target,
-            MemoryPlan {
-                revision,
-                fingerprint: preview.fingerprint,
-                basis: preview.basis,
-                fits: preview.fits,
-                summary_json: preview.summary_json,
-                rows: preview.rows,
-            },
-        );
-        Ok(revision)
     }
 
     /// Atomically consumes a target's stored preview if it still stands at
@@ -430,6 +488,10 @@ impl ServerStore {
             state.target_cache.remove(&target);
             state.ephemeral_choices.retain(|(t, _), _| *t != target);
         }
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.transact(move |tx, _, _| {
             tx.execute(
                 "DELETE FROM server_setting WHERE key = ?1",
@@ -484,84 +546,118 @@ impl ServerStore {
     /// Carries out the command that makes choices on a target's conflicts,
     /// once, atomically validating that `plan_revision` is still the current
     /// unspent preview, verifying conflict action IDs and signatures, recording
-    /// durable `skip` choices in `library.db` and ephemeral non-skip choices
-    /// in memory, superseding that preview so competing resolves cannot
-    /// overwrite them, and recording the command receipt.
+    /// durable `skip` choices (and their `library_command` receipt) atomically
+    /// in `library.db` or recording a server-local receipt when only ephemeral
+    /// choices change, superseding that preview so competing resolves cannot
+    /// overwrite them, and updating RAM choices without holding `sync_state`
+    /// across database writes.
     pub fn choose_sync(
         &self,
         library: &LibraryStore,
-        (command, method): (Command, &'static str),
+        request: WriteRequest,
         target: Id,
         plan_revision: u64,
         all: Option<SyncDeviceChoice>,
         choices: &[SyncDeviceResolution],
     ) -> Result<(), ChooseSyncError> {
-        let mut state = self
-            .sync_state
+        let _resolve = self
+            .choose_sync_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self
-            .read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
-            .map_err(ChooseSyncError::Engine)?
-        {
-            return Ok(());
+        if let Some(command) = request.command {
+            if library
+                .replay(&command)
+                .map_err(ChooseSyncError::Engine)?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if self
+                .read(move |db| Ok(crate::jobs::receipt(db, &command)?.is_some()))
+                .map_err(ChooseSyncError::Engine)?
+            {
+                return Ok(());
+            }
         }
-        let Some(plan) = state
-            .plans
-            .get(&target)
-            .filter(|plan| plan.revision == plan_revision)
-        else {
-            return Err(ChooseSyncError::PlanStale);
-        };
-        let conflict_rows: Vec<(Id, &RowDetail)> = plan
-            .rows
-            .iter()
-            .filter(|row| row.kind == Kind::Conflict)
-            .map(|row| (row.id, &row.detail))
-            .collect();
-        let file = |detail: &RowDetail| {
-            let conflict = detail.conflict.as_ref()?;
-            let signature = Some(conflict.signature.clone()).filter(|one| !one.is_empty())?;
-            Some((conflict.object?, signature))
-        };
-        let made: Vec<(i64, Choice)> = match all {
-            Some(choice) => conflict_rows
+
+        // Validate against the current preview under a brief RAM-only lock,
+        // then release `sync_state` before any database I/O so other devices'
+        // previews and reads never block behind slow library writes.
+        let made: Vec<(i64, Choice)> = {
+            let state = self
+                .sync_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(plan) = state
+                .plans
+                .get(&target)
+                .filter(|plan| plan.revision == plan_revision)
+            else {
+                return Err(ChooseSyncError::PlanStale);
+            };
+            let conflict_rows: Vec<(Id, &RowDetail)> = plan
+                .rows
                 .iter()
-                .filter_map(|(id, detail)| {
-                    let (object, signature) = file(detail)?;
-                    Some((
-                        object,
-                        Choice {
-                            action: *id,
-                            signature,
-                            choice,
-                        },
-                    ))
-                })
-                .collect(),
-            None => {
-                let mut out = Vec::with_capacity(choices.len());
-                for one in choices {
-                    let Some((_, detail)) =
-                        conflict_rows.iter().find(|(id, _)| *id == one.action_id)
-                    else {
-                        return Err(ChooseSyncError::NotFound);
-                    };
-                    let Some((object, _)) =
-                        file(detail).filter(|(_, signature)| *signature == one.signature)
-                    else {
-                        return Err(ChooseSyncError::Signature(one.action_id));
-                    };
-                    out.push((
-                        object,
-                        Choice {
-                            action: one.action_id,
-                            signature: one.signature.clone(),
-                            choice: one.choice,
-                        },
-                    ));
+                .filter(|row| row.kind == Kind::Conflict)
+                .map(|row| (row.id, &row.detail))
+                .collect();
+            let file = |detail: &RowDetail| {
+                let conflict = detail.conflict.as_ref()?;
+                let signature = Some(conflict.signature.clone()).filter(|one| !one.is_empty())?;
+                Some((conflict.object?, signature))
+            };
+            match all {
+                Some(choice) => conflict_rows
+                    .iter()
+                    .filter_map(|(id, detail)| {
+                        let (object, signature) = file(detail)?;
+                        Some((
+                            object,
+                            Choice {
+                                action: *id,
+                                signature,
+                                choice,
+                            },
+                        ))
+                    })
+                    .collect(),
+                None => {
+                    // Validate every item first, then collapse duplicate action
+                    // IDs to their final choice so library.db and RAM always
+                    // converge to the same state before and after restart.
+                    let mut validated = Vec::with_capacity(choices.len());
+                    for one in choices {
+                        let Some((_, detail)) =
+                            conflict_rows.iter().find(|(id, _)| *id == one.action_id)
+                        else {
+                            return Err(ChooseSyncError::NotFound);
+                        };
+                        let Some((object, _)) =
+                            file(detail).filter(|(_, signature)| *signature == one.signature)
+                        else {
+                            return Err(ChooseSyncError::Signature(one.action_id));
+                        };
+                        validated.push((
+                            object,
+                            Choice {
+                                action: one.action_id,
+                                signature: one.signature.clone(),
+                                choice: one.choice,
+                            },
+                        ));
+                    }
+                    let mut collapsed: Vec<(i64, Choice)> = Vec::with_capacity(validated.len());
+                    for (object, choice) in validated {
+                        if let Some(pos) = collapsed
+                            .iter()
+                            .position(|(_, c)| c.action == choice.action)
+                        {
+                            collapsed.remove(pos);
+                        }
+                        collapsed.push((object, choice));
+                    }
+                    collapsed
                 }
-                out
             }
         };
 
@@ -574,19 +670,37 @@ impl ServerStore {
                 cleared_skips.push(choice.action);
             }
         }
-        library
-            .apply_device_skip_choices(target, &skips, &cleared_skips)
-            .map_err(ChooseSyncError::Engine)?;
 
-        let now = self
-            .transact(move |tx, now, _| {
+        // Commit at most ONE database transaction: if durable skip rows change,
+        // `library.db` commits them together with `library_command`; otherwise
+        // `server.db` records `command_receipt` for the ephemeral choice.
+        let wrote_library = library
+            .apply_device_skip_choices(request, target, &skips, &cleared_skips)
+            .map_err(ChooseSyncError::Engine)?;
+        let now = if wrote_library {
+            library.clock().now_ms()
+        } else if let Some(command) = request.command {
+            self.transact(move |tx, now, _| {
                 if crate::jobs::receipt(tx, &command)?.is_none() {
-                    crate::jobs::record_receipt(tx, &command, method, &target.to_string(), now)?;
+                    crate::jobs::record_receipt(
+                        tx,
+                        &command,
+                        request.method,
+                        &target.to_string(),
+                        now,
+                    )?;
                 }
                 Ok(now)
             })
-            .map_err(ChooseSyncError::Engine)?;
+            .map_err(ChooseSyncError::Engine)?
+        } else {
+            library.clock().now_ms()
+        };
 
+        let mut state = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for (object, choice) in made {
             if choice.choice == SyncDeviceChoice::Skip {
                 state.ephemeral_choices.remove(&(target, choice.action));
@@ -684,6 +798,10 @@ impl ServerStore {
         came_to: Option<Eject>,
         stamp_at: Option<i64>,
     ) -> Result<Option<Eject>, Error> {
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if matches!(came_to, Some(Eject::Done))
             && let Some(stamped) = stamp_at
             && let Some(Eject::Begun { devices, .. }) =
@@ -708,10 +826,26 @@ impl ServerStore {
         })
     }
 
+    /// Atomically prunes `target` from any open `devices.eject` receipts and
+    /// clears its persisted `ejected_at_ms` under `eject_transition` so a
+    /// concurrent `end_eject` retry can never stamp a reattaching device.
+    pub fn clear_eject_on_attach(&self, library: &LibraryStore, target: Id) -> Result<(), Error> {
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.transact(move |tx, _, _| prune_open_ejects_tx(tx, target))?;
+        library.clear_sync_ejected_at(target)
+    }
+
     /// Drops `target` from any open `devices.eject` receipt so a later
     /// crash-retry never stamps a device that has since reattached or been
     /// forgotten.
     pub fn prune_open_ejects(&self, target: Id) -> Result<(), Error> {
+        let _eject = self
+            .eject_transition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.transact(move |tx, _, _| prune_open_ejects_tx(tx, target))
     }
 }

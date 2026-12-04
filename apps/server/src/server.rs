@@ -354,8 +354,7 @@ impl Server {
 
         let listener = listener::bind(listen).await?;
         let store = Arc::new(store);
-        let transcode_cache =
-            TranscodeCache::open(&store, &dir.cache()?, boot_id, run.transcode.budget)?;
+        let transcode_cache = TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
         let transcode_pool =
             TranscodePool::new(store.clone(), transcode_cache, run.transcode.workers)?;
         let stores = Stores::new(store, library);

@@ -28,6 +28,7 @@ pub mod library_store;
 pub mod link_store;
 pub mod migrate;
 pub mod ops;
+mod platform;
 mod secret;
 mod server_store;
 pub mod service_session;
@@ -56,9 +57,7 @@ pub use library_store::{
     SubjectKind, Write, WriteRequest, Written, add_player_endpoint,
 };
 pub use link_store::{HubLink, LinkSession};
-pub use ops::{
-    OpsConnection, OpsTableError, SERVER_TABLES, TableManifest, TableRole, server_table,
-};
+pub use ops::{OpsTableError, SERVER_TABLES, TableManifest, server_table};
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;

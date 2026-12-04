@@ -146,6 +146,7 @@ impl PinTable {
         self.by_entry.contains_key(&entry)
     }
 
+    #[cfg(test)]
     fn count(&self) -> usize {
         self.by_entry.values().map(HashSet::len).sum()
     }
@@ -162,7 +163,8 @@ impl TranscodeCache {
     pub const DEFAULT_BUDGET: u64 = 10 * 1024 * 1024 * 1024;
 
     /// Number of active in-memory pin leases held on cached entries.
-    pub fn active_pins(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn active_pins(&self) -> usize {
         self.publication
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -172,12 +174,7 @@ impl TranscodeCache {
     /// Open once while the server owns the data directory, before workers
     /// start. Reconcile either side of a filesystem/SQLite commit interrupted
     /// by a crash, including a restored index with absent files.
-    pub fn open(
-        store: &ServerStore,
-        root: &Path,
-        _boot_id: Id,
-        budget: u64,
-    ) -> Result<Self, Error> {
+    pub fn open(store: &ServerStore, root: &Path, budget: u64) -> Result<Self, Error> {
         ensure_directory(root)?;
         for name in ["tmp", ENCODES] {
             ensure_directory(&root.join(name))?;
@@ -447,13 +444,14 @@ impl TranscodeCache {
     fn prune_to(&self, store: &ServerStore, pins: &PinTable, budget: u64) -> Result<(), Error> {
         let mut unavailable = 0;
         let mut failure = None;
-        loop {
+        let mut evicted = false;
+        let outcome = loop {
             let (needed, victims) = store.read(|db| victims(db, pins, budget, unavailable))?;
             if needed == 0 {
-                return Ok(());
+                break Ok(());
             }
             if victims.is_empty() {
-                return failure.map_or(Ok(()), Err);
+                break failure.map_or(Ok(()), Err);
             }
             for row in victims {
                 match fs::remove_file(row.path(&self.root)?) {
@@ -465,8 +463,8 @@ impl TranscodeCache {
                     _ => {}
                 }
                 store.transact(move |tx, now, _| {
-                    // Retain the evicted entry's size hint in place and bound
-                    // stored hints to 65,536 most recently evicted entries.
+                    // Retain the evicted entry's size hint in place; excess
+                    // hints beyond 65,536 are trimmed once after the loop.
                     tx.execute(
                         "UPDATE transcode_entry
                          SET present = 0, codec = NULL, file_hash = NULL,
@@ -475,23 +473,18 @@ impl TranscodeCache {
                          WHERE id = ?1",
                         params![row.id, now],
                     )?;
-                    tx.execute(
-                        "DELETE FROM transcode_entry
-                         WHERE id IN (
-                             SELECT id FROM transcode_entry
-                             WHERE present = 0
-                             ORDER BY last_used_at_ms DESC, id DESC
-                             LIMIT -1 OFFSET 65536
-                         )",
-                        [],
-                    )?;
                     Ok(())
                 })?;
+                evicted = true;
             }
             if failure.is_none() {
-                return Ok(());
+                break Ok(());
             }
+        };
+        if evicted {
+            trim_size_hints(store)?;
         }
+        outcome
     }
 
     /// The length of an encode that was made once, and whether it is in the
@@ -734,6 +727,35 @@ impl TranscodeCache {
         let codec = codec_named(&codec)?;
         self.hit(store, &mut pins, Object { key, codec }, pin)
     }
+}
+
+/// Keeps at most `MAX_SIZE_HINTS` evicted size-hint rows (`present = 0`),
+/// removing only the oldest excess rows via the `transcode_entry_hint_lru`
+/// partial index.
+const MAX_SIZE_HINTS: i64 = 65_536;
+
+fn trim_size_hints(store: &ServerStore) -> Result<(), Error> {
+    store.transact(|tx, _, _| {
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM transcode_entry WHERE present = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let excess = count - MAX_SIZE_HINTS;
+        if excess > 0 {
+            tx.execute(
+                "DELETE FROM transcode_entry
+                 WHERE id IN (
+                     SELECT id FROM transcode_entry
+                     WHERE present = 0
+                     ORDER BY last_used_at_ms ASC, id ASC
+                     LIMIT ?1
+                 )",
+                [excess],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

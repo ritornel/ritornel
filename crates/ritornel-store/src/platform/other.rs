@@ -1,0 +1,8 @@
+use std::path::Path;
+
+use crate::Error;
+
+/// Non-Unix platforms inherit per-user directory ACLs rather than POSIX modes.
+pub(crate) fn ensure_owner_only(_path: &Path, _create: bool) -> Result<(), Error> {
+    Ok(())
+}

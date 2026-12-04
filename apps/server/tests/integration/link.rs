@@ -2753,7 +2753,9 @@ async fn a_streaming_download_survives_prune_and_releases_its_pin_at_shutdown() 
         // Publish a synthetic file larger than the socket buffers while the hub is offline.
         let root = scratch.data_dir("hub");
         let store = ritornel_engine::ServerStore::open(&root.join("server.db"), Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
-        let cache = TranscodeCache::open(&store, &root.join("cache"), key(), TranscodeCache::DEFAULT_BUDGET).unwrap();
+        let cache =
+            TranscodeCache::open(&store, &root.join("cache"), TranscodeCache::DEFAULT_BUDGET)
+                .unwrap();
         let pin = Pin { id: key(), owner: PinOwner::SyncBatch };
         let entry = cache.derivative(&store, Derivative {
             asset:AudioAsset { scheme:1, hash:[81;32].into() },

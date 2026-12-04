@@ -221,13 +221,16 @@ pub fn deliver_listens_to(
             next_due_ms = None;
             break;
         }
-        let sent = server
-            .staged_listen(delivery.listen_id)?
-            .ok_or(Error::Corrupt(
+        let sent = match server.staged_listen(delivery.listen_id) {
+            Ok(Some(staged)) => {
+                record_of(server, &staged).and_then(|record| (to.ingest)(&record, stamps()))
+            }
+            Ok(None) => Err(Error::Corrupt(
                 "an outbox row for a listen that is not staged",
-            ))
-            .and_then(|staged| record_of(server, &staged))
-            .and_then(|record| (to.ingest)(&record, stamps()));
+            )),
+            Err(error) if is_permanent(&error) => Err(error),
+            Err(error) => return Err(error),
+        };
         match sent {
             Ok(ingested) => {
                 after_ingest()?;
@@ -259,4 +262,95 @@ pub fn deliver_listens_to(
     }
     done.next_due_ms = next_due_ms;
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::Id;
+    use crate::testing::{CountingEntropy, FixedClock};
+
+    #[test]
+    fn delivery_quarantines_malformed_row_without_blocking_later_listens() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let bad_id = Id::from_bytes([0x11; 16]);
+        let good_id = Id::from_bytes([0x22; 16]);
+        let library_id = Id::from_bytes([0x33; 16]);
+
+        server
+            .transact(move |tx, _, _| {
+                // Row 1: corrupt end_reason written past CHECK constraints.
+                tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                tx.execute(
+                    "INSERT INTO observation_outbox (
+                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       start_reason, start_position_ms, track_duration_ms, context_kind,
+                       shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       end_position_ms, end_reason, ended_at_ms,
+                       next_attempt_at_ms, queued_at_ms)
+                     VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                       zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                       'user_pick', 0, 1000, 'manual', 0, 1000, ?2,
+                       1000, 'corrupt_reason', ?2, ?2, ?2)",
+                    (bad_id.as_bytes(), T0),
+                )?;
+                tx.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                // Row 2: valid closed listen queued right after the corrupt row.
+                tx.execute(
+                    "INSERT INTO observation_outbox (
+                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       start_reason, start_position_ms, track_duration_ms, context_kind,
+                       shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       end_position_ms, end_reason, ended_at_ms,
+                       next_attempt_at_ms, queued_at_ms)
+                     VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                       zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                       'user_pick', 0, 1000, 'manual', 0, 1000, ?2,
+                       1000, 'finished', ?2, ?2, ?2)",
+                    (good_id.as_bytes(), T0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library: library_id,
+                ingest: &|record, _| {
+                    assert_eq!(record.listen_id, good_id);
+                    Ok(Ingested::Stored(1))
+                },
+            },
+            &*clock,
+            &|| SendStamps {
+                sent_at_ms: T0,
+                sent_mono_ms: 0,
+                sent_boot: Id::from_bytes([0; 16]),
+            },
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(delivered.delivered, vec![good_id]);
+        assert_eq!(delivered.quarantined.len(), 1);
+        assert_eq!(delivered.quarantined[0].0, bad_id);
+        assert!(delivered.failed.is_empty());
+
+        let depths = server.outbox_depths(T0).unwrap();
+        assert_eq!(depths.pending, 0);
+        assert_eq!(depths.quarantined, 1);
+    }
 }

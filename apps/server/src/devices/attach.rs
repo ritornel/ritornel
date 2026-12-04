@@ -423,20 +423,9 @@ fn settle(core: &Arc<Core>, target: &SyncTarget, place: Place, ejected: u64) {
                     .is_some_and(|there| there.same_attachment(&here))
             };
             if arriving {
-                let _ = core.with_library(|server, library| {
-                    if let Err(failed) = server.prune_open_ejects(target.id) {
-                        log_failed(
-                            target.id,
-                            "could not prune open eject receipts on attach",
-                            &failed,
-                        );
-                    }
-                    if let Err(failed) = library.clear_sync_ejected_at(target.id) {
-                        log_failed(
-                            target.id,
-                            "could not clear eject timestamp on attach",
-                            &failed,
-                        );
+                let _ = core.writing_both(|server, library| {
+                    if let Err(failed) = server.clear_eject_on_attach(library, target.id) {
+                        log_failed(target.id, "could not clear eject state on attach", &failed);
                     }
                 });
             }

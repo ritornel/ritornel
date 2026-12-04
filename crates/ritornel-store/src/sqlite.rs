@@ -99,41 +99,11 @@ impl Location {
 
     /// Ensures a file-backed database (and any WAL/SHM sidecars) is owner-only
     /// (`0600` on Unix) before and after opening.
-    #[cfg(unix)]
     pub(crate) fn ensure_owner_only(&self, create: bool) -> Result<(), Error> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let Self::File(path) = self else {
             return Ok(());
         };
-        if create {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-            {
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(Error::Io(err)),
-            }
-            return Ok(());
-        }
-        for suffix in ["", "-wal", "-shm"] {
-            let mut os = path.as_os_str().to_owned();
-            os.push(suffix);
-            let file = PathBuf::from(os);
-            match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(Error::Io(err)),
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn ensure_owner_only(&self, _create: bool) -> Result<(), Error> {
-        Ok(())
+        crate::platform::ensure_owner_only(path, create)
     }
 
     /// Opens the write connection: the only one a process ever has for the

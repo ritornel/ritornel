@@ -646,7 +646,11 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
         };
         at.servers.choose_sync(
             &at.library,
-            (command(n), "devices.resolve"),
+            WriteRequest {
+                method: "devices.resolve",
+                command: Some(command(n)),
+                client: None,
+            },
             at.target,
             revision,
             None,
@@ -1535,4 +1539,245 @@ fn record_sync_unmanaged_with_duplicate_names_is_idempotent() {
     let (total, files) = at.library.sync_unmanaged(at.target, 0, 10).unwrap();
     assert_eq!(total, 2);
     assert_eq!(files.len(), 2);
+}
+
+mod sync_preview {
+    use super::*;
+
+    fn seed_live_object(at: &Rig) -> i64 {
+        at.frozen(1, 1, true);
+        at.issue(1, Vec::new(), &[0]).unwrap();
+        at.issue(1, vec![done(0)], &[]).unwrap();
+        at.library
+            .close_sync_run(
+                run_id(1),
+                SyncDeviceOutcome::Complete,
+                None,
+                Some(SyncDeviceStepName::Finish),
+                None,
+            )
+            .unwrap();
+        at.library
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT id FROM sync_object WHERE ended_at_ms IS NULL LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn conflict_preview(fingerprint: u8, object: i64, sig: &str) -> (PlanPreview, PlanRow) {
+        let mut conflict = row(1, Kind::Conflict, Reason::ChangedOnDevice);
+        conflict.detail.conflict = Some(RowConflict {
+            library_bytes: Some(10),
+            device_bytes: 12,
+            device_ms: None,
+            signature: sig.to_owned(),
+            choice: None,
+            object: Some(object),
+        });
+        let preview = PlanPreview {
+            fingerprint: [fingerprint; 32],
+            library_revision: 1,
+            basis: SyncDeviceBasis::Live,
+            fits: true,
+            summary_json: "{}".to_owned(),
+            cache: None,
+            rows: vec![conflict.clone()],
+        };
+        (preview, conflict)
+    }
+
+    #[test]
+    fn plan_revision_advances_across_restart_rejecting_pre_restart_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_path = dir.path().join("server.db");
+        let clock = Arc::new(FixedClock::at(1_760_000_000_000));
+        let at = rig();
+        let live_object = seed_live_object(&at);
+
+        let boot1 = ServerStore::open(
+            &server_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        let (preview1, _) = conflict_preview(1, live_object, "1:ab");
+        let rev_boot1 = boot1.save_sync_plan(at.target, preview1).unwrap();
+        assert_eq!(rev_boot1, 1);
+        drop(boot1);
+
+        // Reopen on the same server.db: first preview on boot 2 must get a
+        // strictly higher plan_revision so held pre-restart requests fail.
+        let boot2 =
+            ServerStore::open(&server_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        let (preview2, _) = conflict_preview(2, live_object, "2:cd");
+        let rev_boot2 = boot2.save_sync_plan(at.target, preview2).unwrap();
+        assert!(
+            rev_boot2 > rev_boot1,
+            "rev_boot2={rev_boot2} rev_boot1={rev_boot1}"
+        );
+
+        assert!(
+            !boot2
+                .consume_sync_plan(at.target, rev_boot1, None, None)
+                .unwrap()
+        );
+        let resolve_err = boot2
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x41; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"stale"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev_boot1,
+                Some(SyncDeviceChoice::KeepLibrary),
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(resolve_err, ChooseSyncError::PlanStale));
+    }
+
+    #[test]
+    fn duplicate_conflict_choices_converge_across_library_and_ram() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev = at.servers.save_sync_plan(at.target, preview).unwrap();
+
+        let resolutions = [
+            SyncDeviceResolution {
+                action_id: conflict.id,
+                signature: "1:ab".to_owned(),
+                choice: SyncDeviceChoice::Skip,
+            },
+            SyncDeviceResolution {
+                action_id: conflict.id,
+                signature: "1:ab".to_owned(),
+                choice: SyncDeviceChoice::KeepLibrary,
+            },
+        ];
+        at.servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x42; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"dup"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev,
+                None,
+                &resolutions,
+            )
+            .unwrap();
+
+        // Final choice (KeepLibrary) won in RAM AND no stale Skip remains in library.db.
+        assert_eq!(at.count("SELECT count(*) FROM device_skip_choice"), 0);
+        let recorded = Baseline {
+            object: live_object,
+            appearance: 1,
+            id: Id::from_bytes([1; 16]),
+            album: None,
+            object_key: ObjectKey::Path(ObjectPath::new("Music/1.flac").unwrap()),
+            key: ProjectionKey::from_bytes([7; 32]),
+            signature: expected(1).signature,
+        };
+        let choices = at
+            .servers
+            .sync_choices(&at.library, at.target, &[recorded])
+            .unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].choice, SyncDeviceChoice::KeepLibrary);
+    }
+
+    #[test]
+    fn durable_skip_choice_replays_from_atomic_library_receipt() {
+        let at = rig();
+        let live_object = seed_live_object(&at);
+        let (preview, conflict) = conflict_preview(1, live_object, "1:ab");
+        let rev = at.servers.save_sync_plan(at.target, preview).unwrap();
+        let cmd = Command {
+            id: Id::from_bytes([0x43; 16]),
+            fingerprint: Fingerprint::of("devices.resolve", b"skip"),
+        };
+        let resolution = SyncDeviceResolution {
+            action_id: conflict.id,
+            signature: "1:ab".to_owned(),
+            choice: SyncDeviceChoice::Skip,
+        };
+        at.servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(cmd),
+                    client: None,
+                },
+                at.target,
+                rev,
+                None,
+                std::slice::from_ref(&resolution),
+            )
+            .unwrap();
+
+        // Receipt committed atomically inside library_command (not split across server.db).
+        assert!(at.library.replay(&cmd).unwrap().is_some());
+        assert!(!at.servers.device_command_done(&cmd).unwrap());
+        assert_eq!(at.count("SELECT count(*) FROM device_skip_choice"), 1);
+
+        // Even with a fresh ServerStore (no preview in RAM, no server.db receipt),
+        // replaying the same command succeeds cleanly from library_command.
+        let restarted = ServerStore::open_in_memory(
+            Arc::new(FixedClock::at(1_760_000_000_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+        restarted
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(cmd),
+                    client: None,
+                },
+                at.target,
+                rev,
+                None,
+                &[resolution],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn clear_eject_on_attach_prevents_stale_eject_stamp() {
+        let at = rig();
+        let cmd = Command {
+            id: Id::from_bytes([0x44; 16]),
+            fingerprint: Fingerprint::of("devices.eject", b"eject"),
+        };
+        let boot = Id::from_bytes([0x45; 16]);
+        at.servers
+            .begin_eject(cmd, "devices.eject", boot, 1, vec![at.target])
+            .unwrap();
+
+        // Target reattaches before an absent-device eject retry finishes.
+        at.servers
+            .clear_eject_on_attach(&at.library, at.target)
+            .unwrap();
+        at.servers
+            .end_eject(&at.library, cmd, Some(Eject::Done), Some(9_999))
+            .unwrap();
+        assert_eq!(at.library.sync_ejected_at(at.target).unwrap(), None);
+    }
 }

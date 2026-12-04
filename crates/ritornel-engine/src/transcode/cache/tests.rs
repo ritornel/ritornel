@@ -46,7 +46,7 @@ fn encoder() -> EncoderId {
 fn a_hold_keeps_an_encode_over_the_budget_and_a_hit_only_touches_the_index() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let mut cache = TranscodeCache::open(&db, temp.path(), pin(1).id, u64::MAX).unwrap();
+    let mut cache = TranscodeCache::open(&db, temp.path(), u64::MAX).unwrap();
     let id = encoder();
     let base = cache
         .derivative(&db, spec(&id, 1), pin(2), |p, _| {
@@ -77,7 +77,7 @@ fn a_hold_keeps_an_encode_over_the_budget_and_a_hit_only_touches_the_index() {
 fn room_is_made_before_an_encode_is_published() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 5).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 5).unwrap();
     let id = encoder();
     let build = |n: u8, held: u8| {
         cache
@@ -105,10 +105,10 @@ fn the_folder_tagged_copies_were_kept_in_is_removed_when_the_cache_opens() {
     let retired = temp.path().join("packaged/aa");
     fs::create_dir_all(&retired).unwrap();
     fs::write(retired.join("copy.mp3"), b"tagged").unwrap();
-    TranscodeCache::open(&db, temp.path(), pin(1).id, 0).unwrap();
+    TranscodeCache::open(&db, temp.path(), 0).unwrap();
     assert!(!temp.path().join("packaged").exists());
     // It is not made again, and a cache with none of it opens.
-    TranscodeCache::open(&db, temp.path(), pin(2).id, 0).unwrap();
+    TranscodeCache::open(&db, temp.path(), 0).unwrap();
     assert!(!temp.path().join("packaged").exists());
 }
 
@@ -116,7 +116,7 @@ fn the_folder_tagged_copies_were_kept_in_is_removed_when_the_cache_opens() {
 fn failed_production_and_restart_clear_partials_orphans_missing_rows_and_old_pins() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 0).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 0).unwrap();
     let id = encoder();
     assert!(
         cache
@@ -148,7 +148,7 @@ fn failed_production_and_restart_clear_partials_orphans_missing_rows_and_old_pin
     fs::write(copy.join("audio.part"), b"part").unwrap();
     let loose = temp.path().join("tmp/lost.part");
     fs::write(&loose, b"part").unwrap();
-    TranscodeCache::open(&db, temp.path(), pin(3).id, 0).unwrap();
+    TranscodeCache::open(&db, temp.path(), 0).unwrap();
     assert!(
         [entry.path(), &stale, &copy, &orphan]
             .iter()
@@ -174,7 +174,7 @@ fn failed_production_and_restart_clear_partials_orphans_missing_rows_and_old_pin
 fn an_encode_in_a_codec_this_server_does_not_know_goes_when_the_cache_opens() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 100).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 100).unwrap();
     let id = encoder();
     let [known, unknown] = [1, 2].map(|n| {
         cache
@@ -195,7 +195,7 @@ fn an_encode_in_a_codec_this_server_does_not_know_goes_when_the_cache_opens() {
     })
     .unwrap();
 
-    let cache = TranscodeCache::open(&db, temp.path(), pin(2).id, 100).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 100).unwrap();
     assert_eq!(cache.usage(&db).unwrap(), (5, 1));
     assert!(known.path().exists());
     assert!(beside.exists());
@@ -206,7 +206,7 @@ fn an_encode_in_a_codec_this_server_does_not_know_goes_when_the_cache_opens() {
 fn a_case_only_extension_rename_of_a_live_encode_is_not_swept() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 100).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 100).unwrap();
     let id = encoder();
     let entry = cache
         .derivative(&db, spec(&id, 1), pin(1), |p, _| fs::write(p, b"audio"))
@@ -214,7 +214,7 @@ fn a_case_only_extension_rename_of_a_live_encode_is_not_swept() {
     let upper = entry.path().with_extension("MP3");
     fs::rename(entry.path(), &upper).unwrap();
 
-    let cache = TranscodeCache::open(&db, temp.path(), pin(2).id, 100).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 100).unwrap();
     assert!(upper.exists());
     if entry.path().exists() {
         assert_eq!(cache.usage(&db).unwrap(), (5, 1));
@@ -246,7 +246,7 @@ fn a_hit_protects_the_recently_used_derivative_at_eviction() {
     let clock = Arc::new(FixedClock::at(10));
     let db =
         ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default())).unwrap();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 2).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 2).unwrap();
     let id = encoder();
     let build = |n| {
         cache
@@ -273,7 +273,7 @@ fn a_hit_protects_the_recently_used_derivative_at_eviction() {
 fn competing_producers_return_the_same_published_bytes_and_both_hold_pins() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 0).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 0).unwrap();
     let id = encoder();
     let ready = std::sync::Barrier::new(2);
     let produce = |n| {
@@ -302,7 +302,7 @@ fn competing_producers_return_the_same_published_bytes_and_both_hold_pins() {
 fn eviction_can_skip_an_unremovable_file_and_meet_the_budget() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 2).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 2).unwrap();
     let id = encoder();
     let build = |n| {
         cache
@@ -326,7 +326,7 @@ fn known_all_reports_cached_entries_and_evicted_size_hints() {
     let clock = Arc::new(FixedClock::at(10));
     let db =
         ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default())).unwrap();
-    let cache = TranscodeCache::open(&db, temp.path(), pin(1).id, 5).unwrap();
+    let cache = TranscodeCache::open(&db, temp.path(), 5).unwrap();
     let id = encoder();
     let first = cache
         .derivative(&db, spec(&id, 1), pin(2), |path, _| {
