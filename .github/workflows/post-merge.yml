@@ -3,9 +3,19 @@ name: Post-merge
 on:
   push:
     branches: [main, v0.2]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: >-
+    post-merge-${{
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.run_attempt > 1)) && format('isolated-{0}-{1}', github.run_id, github.run_attempt) ||
+      github.ref == 'refs/heads/main' && github.run_id ||
+      github.ref
+    }}
+  cancel-in-progress: true
 
 # The same build settings as CI, so each job's Rust cache key is the same as
 # when these jobs ran there.
@@ -14,15 +24,17 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   NEXTEST_PROFILE: ci
 
-# Builds that run only after merge, on pushes to `main` or `v0.2`, apart from
-# pull-request CI: the desktop app in release on each system and the headless
-# player on arm64 Linux. No run is cancelled, so each one saves its caches.
-# prune-caches.yml prunes caches after push runs on the default branch.
+# Release desktop builds on each system and the headless player on arm64 Linux.
+# On `v0.2`, `player-arm64` runs on every push (debounced) so arm64 binary
+# size budgets stay enforced automatically, while `desktop-release` runs on
+# `main` pushes and on demand via `workflow_dispatch` so `v0.2` merges do not
+# compete with CI for macOS runners.
 jobs:
   desktop-release:
     # Release build of the desktop app (thin LTO, single CGU) on each system,
     # using its own cache key so PRs never download release artifacts.
     name: Desktop release on ${{ matrix.name }}
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:

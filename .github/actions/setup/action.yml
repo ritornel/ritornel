@@ -22,14 +22,20 @@ inputs:
   rust-cache:
     description: >-
       The Rust build cache the job uses. `own` restores the job's cache and,
-      on main, saves it. `crates` keeps only the crates downloaded, for a job
-      that rebuilds quickly enough to be worth no build cache. `none` skips
-      rust-cache altogether, for jobs that compile nothing.
+      on main or v0.2, saves it. `crates` keeps only the crates downloaded,
+      for a job that rebuilds quickly enough to be worth no build cache.
+      `none` skips rust-cache altogether, for jobs that compile nothing.
     default: own
+  save-cache:
+    description: >-
+      Whether this job may save caches when running on a trunk branch (`main`
+      or `v0.2`). Set to `false` on secondary matrix shards that share a cache
+      key with shard 1.
+    default: 'true'
   shared-key:
     description: >-
       Optional shared cache key passed to Swatinem/rust-cache (for example
-      `workspace` or `desktop-release`). Empty uses the job id.
+      `linux-test` or `desktop-release`). Empty uses the job id.
     default: ''
 
 runs:
@@ -46,18 +52,41 @@ runs:
       env:
         PACKAGES: ${{ inputs.packages }}
       run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends $PACKAGES
-    # Only main saves caches, so that PRs restore from it and do not fill
-    # the repository's cache quota, 10 GB, which evicts the least recently
-    # used when it is full.
+    # Only trunk branches (`main` and `v0.2`) save caches, so that PRs restore
+    # from them and do not fill the repository's 10 GB cache quota.
     - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
       with:
         # Keep CI on the same mise release until we update it here.
         version: 2026.11.16
-        cache_save: ${{ github.ref == 'refs/heads/main' }}
+        cache_save: ${{ inputs.save-cache == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2') }}
+    # Runner images preinstall a moving stable Rust toolchain alongside the
+    # version `rust-toolchain.toml` pins. Swatinem/rust-cache hashes every
+    # installed rustup toolchain into its restore-key prefix, so an image bump
+    # would otherwise bust the cache across half the fleet. Remove any extra
+    # preinstalled toolchains once the pinned one is present.
+    - if: inputs.rust-cache != 'none'
+      shell: bash
+      run: |
+        if [[ -n "${RUSTUP_TOOLCHAIN:-}" ]] && command -v rustup >/dev/null 2>&1; then
+          toolchains=$(rustup toolchain list | tr -d '\r' | awk '{print $1}')
+          has_pinned=false
+          while IFS= read -r tc; do
+            if [[ "$tc" == "${RUSTUP_TOOLCHAIN}" || "$tc" == "${RUSTUP_TOOLCHAIN}-"* ]]; then
+              has_pinned=true
+            fi
+          done <<<"$toolchains"
+          if [[ "$has_pinned" == true ]]; then
+            while IFS= read -r tc; do
+              if [[ -n "$tc" && "$tc" != "${RUSTUP_TOOLCHAIN}" && "$tc" != "${RUSTUP_TOOLCHAIN}-"* ]]; then
+                rustup toolchain uninstall "$tc" || true
+              fi
+            done <<<"$toolchains"
+          fi
+        fi
     - if: inputs.rust-cache != 'none'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: ${{ inputs.workspaces }}
         shared-key: ${{ inputs.shared-key }}
         cache-targets: ${{ inputs.rust-cache != 'crates' }}
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        save-if: ${{ inputs.save-cache == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2') }}
