@@ -1100,10 +1100,11 @@ fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
 /// under the box too, which would darken a see-through card from within.
 /// The shadow is clipped to four strips round the box, as far as GPUI
 /// draws it (three deviations of its blur past its shape), and to a square
-/// at each rounded corner, all on device pixels so that they meet without
-/// gap or overlap. A square only approximates its corner's curve: what of
-/// it lies inside is under the card's opaque frost, except partly along
-/// the curve's antialiased edge, and faintly while the card fades in or out.
+/// at each rounded corner, all snapped to device pixels so that GPUI lays
+/// them out edge to edge. A square only approximates its corner's curve:
+/// what of it lies inside is under the card's opaque frost, except partly
+/// along the curve's antialiased edge, and faintly while the card fades in
+/// or out.
 fn outside(
     shadow: BoxShadow,
     width: f32,
