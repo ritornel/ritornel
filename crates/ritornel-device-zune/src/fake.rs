@@ -2934,7 +2934,7 @@ fn cancelled_inventory_returns_cancelled_and_clears_authority() {
 }
 
 #[test]
-fn put_enforces_album_artist_and_cover_space_budgets() {
+fn put_enforces_metadata_space_budgets() {
     // 1. New 0xBA03 album cluster budget on classic Zune.
     let state = Arc::new(Mutex::new(FakeState::default()));
     let mut session = open_fake(Arc::clone(&state));
@@ -3143,7 +3143,7 @@ fn put_enforces_album_artist_and_cover_space_budgets() {
 }
 
 #[test]
-fn retag_enforces_album_artist_and_cover_space_budgets() {
+fn retag_enforces_metadata_space_budgets() {
     let (hd_state, _) = FakeState::zune_hd();
     let state = Arc::new(Mutex::new(hd_state));
     let mut session = open_fake(Arc::clone(&state));
@@ -3287,7 +3287,7 @@ fn retag_enforces_album_artist_and_cover_space_budgets() {
 }
 
 #[test]
-fn put_streams_multi_chunk_payload_and_rolls_back_on_late_mismatch() {
+fn put_streams_multi_chunk_uploads() {
     let state = Arc::new(Mutex::new(FakeState::default()));
     let mut session = open_fake(Arc::clone(&state));
     let auth = authorise_session(&mut session, 0x44, 0x94, 1);
@@ -3387,4 +3387,312 @@ fn put_streams_multi_chunk_payload_and_rolls_back_on_late_mismatch() {
         )
         .unwrap();
     assert_eq!(zero_obj.bytes, 0);
+}
+
+#[test]
+fn put_cancels_during_replace_verification_before_delete_first() {
+    struct CancelOnSecondCheck {
+        checks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Progress for CancelOnSecondCheck {
+        fn cancelled(&self) -> bool {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        }
+
+        fn written(&self, _bytes: u64) {}
+    }
+
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x45, 0x95, 1);
+
+    let old_audio = vec![0x21u8; 4096];
+    let old_exp = expected_of(&old_audio);
+    let placed = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Old.mp3").unwrap(),
+                expected: old_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(&old_audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    let new_audio = vec![0x22u8; 4096];
+    let new_exp = expected_of(&new_audio);
+    let progress = CancelOnSecondCheck {
+        checks: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let err = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 New.mp3").unwrap(),
+                expected: new_exp,
+                replaces: Some(Replaces {
+                    key: &placed.key,
+                    signature: old_exp.signature,
+                    delete_first: true,
+                }),
+                metadata: None,
+                reader: &mut io::Cursor::new(&new_audio),
+            },
+            &progress,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::Cancelled));
+    let s = state.lock().unwrap();
+    assert!(
+        s.deleted_handles.is_empty(),
+        "cancel before mutation must not delete the replaced track"
+    );
+    assert_eq!(
+        s.objects.values().filter(|o| o.format == FMT_MP3).count(),
+        1
+    );
+}
+
+#[test]
+fn put_replaces_empty_object_without_reading_past_verified_eof() {
+    struct EofOnceThenError {
+        reads: usize,
+    }
+
+    impl Read for EofOnceThenError {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 1 {
+                Ok(0)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "read called again after verified EOF",
+                ))
+            }
+        }
+    }
+
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x46, 0x96, 1);
+
+    let old_audio = vec![0x31u8; 4096];
+    let old_exp = expected_of(&old_audio);
+    let placed = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Old.mp3").unwrap(),
+                expected: old_exp,
+                replaces: None,
+                metadata: None,
+                reader: &mut io::Cursor::new(&old_audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    let mut reader = EofOnceThenError { reads: 0 };
+    let replaced = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Empty.mp3").unwrap(),
+                expected: expected_of(&[]),
+                replaces: Some(Replaces {
+                    key: &placed.key,
+                    signature: old_exp.signature,
+                    delete_first: true,
+                }),
+                metadata: None,
+                reader: &mut reader,
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+    assert_eq!(replaced.bytes, 0);
+    assert_eq!(reader.reads, 1);
+}
+
+#[test]
+fn retag_enforces_cover_budget_with_duplicate_album_handles() {
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x47, 0x97, 1);
+
+    let track_a = vec![0x41u8; 4096];
+    let exp_a = expected_of(&track_a);
+    let token = Token([0x71; 16]);
+    let cover = vec![0xcc_u8; 8192];
+
+    let meta_no_cover = TrackMetadata {
+        title: Some("Track A".to_owned()),
+        artist: Some("Band".to_owned()),
+        album: Some("Dup Album".to_owned()),
+        album_artist: Some("Band".to_owned()),
+        track: Some(1),
+        disc: Some(1),
+        year: Some(2026),
+        genre: None,
+        duration_ms: Some(120_000),
+        cover_jpeg: None,
+        album_token: Some(token),
+        carry: None,
+    };
+    let placed_a = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 A.mp3").unwrap(),
+                expected: exp_a,
+                replaces: None,
+                metadata: Some(&meta_no_cover),
+                reader: &mut io::Cursor::new(&track_a),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    // Seed a second populated managed album with a higher handle sharing the
+    // same wire token that ALREADY holds the requested cover art.
+    {
+        let mut s = state.lock().unwrap();
+        let (other_mp3, _) = s.add_mp3("02 B.mp3", vec![0x42u8; 4096], 0, 0);
+        let wire = ritornel_album_token(auth.root, token);
+        let dup_handle = s.alloc_handle();
+        let dup_puoid = s.alloc_puoid();
+        let mut props = BTreeMap::new();
+        props.insert(PROP_PUOID, PropValue::U128(dup_puoid));
+        props.insert(PROP_ZUNE_OWNERSHIP_TOKEN, PropValue::U128(wire));
+        props.insert(PROP_NAME, PropValue::Str("Dup Album".to_owned()));
+        props.insert(PROP_ARTIST, PropValue::Str("Band".to_owned()));
+        props.insert(PROP_SAMPLE_FORMAT, PropValue::U16(0x3801));
+        props.insert(PROP_SAMPLE_DATA, PropValue::Bytes(cover.clone()));
+        s.objects.insert(
+            dup_handle,
+            FakeObject {
+                format: FMT_ABSTRACT_AUDIO_ALBUM,
+                parent: 0,
+                filename: "Dup Album.alb".to_owned(),
+                puoid: dup_puoid,
+                bytes: Vec::new(),
+                props,
+                refs: vec![other_mp3],
+            },
+        );
+    }
+
+    // Reopen session so both duplicate managed albums are loaded fresh.
+    drop(session);
+    let mut session = open_fake(Arc::clone(&state));
+    let inv2 = Token([0x48; 16]);
+    let _ = session
+        .inventory(
+            &InventoryScope {
+                inventory: inv2,
+                music_root: None,
+            },
+            None,
+            &|| false,
+        )
+        .unwrap();
+    let free = state.lock().unwrap().free_bytes();
+    let tight_auth = Authority {
+        inventory: inv2,
+        reserve_bytes: free,
+        ..auth
+    };
+    let meta_with_cover = TrackMetadata {
+        cover_jpeg: Some(cover),
+        ..meta_no_cover
+    };
+    let err = session
+        .retag(
+            &tight_auth,
+            &placed_a.key,
+            exp_a.signature,
+            &meta_with_cover,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::NoSpace));
+    assert_eq!(state.lock().unwrap().free_bytes(), free);
+}
+
+#[test]
+fn retag_refuses_vanished_album_recreation_into_reserve() {
+    let state = Arc::new(Mutex::new(FakeState::default()));
+    let mut session = open_fake(Arc::clone(&state));
+    let auth = authorise_session(&mut session, 0x49, 0x99, 1);
+
+    let audio = vec![0x51u8; 4096];
+    let exp = expected_of(&audio);
+    let cover = vec![0xdd_u8; 8192];
+    let meta = TrackMetadata {
+        title: Some("Track".to_owned()),
+        artist: Some("Band".to_owned()),
+        album: Some("Vanishing".to_owned()),
+        album_artist: Some("Band".to_owned()),
+        track: Some(1),
+        disc: Some(1),
+        year: Some(2026),
+        genre: None,
+        duration_ms: Some(120_000),
+        cover_jpeg: Some(cover),
+        album_token: Some(Token([0x72; 16])),
+        carry: None,
+    };
+    let placed = session
+        .put(
+            &auth,
+            Put {
+                path: &ObjectPath::new("01 Track.mp3").unwrap(),
+                expected: exp,
+                replaces: None,
+                metadata: Some(&meta),
+                reader: &mut io::Cursor::new(&audio),
+            },
+            &TestProgress::none(),
+        )
+        .unwrap();
+
+    // Remove the cached managed album behind the session's back, then set
+    // reserve_bytes == free_bytes so recreating it would steal from reserve.
+    let album_handle = {
+        let mut s = state.lock().unwrap();
+        let h = *s
+            .objects
+            .iter()
+            .find(|(_, o)| o.format == FMT_ABSTRACT_AUDIO_ALBUM)
+            .unwrap()
+            .0;
+        s.objects.remove(&h);
+        h
+    };
+    let free = state.lock().unwrap().free_bytes();
+    let tight_auth = Authority {
+        reserve_bytes: free,
+        ..auth
+    };
+    let err = session
+        .retag(&tight_auth, &placed.key, exp.signature, &meta)
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::Io(_)));
+    let s = state.lock().unwrap();
+    assert_eq!(s.free_bytes(), free);
+    assert!(!s.objects.contains_key(&album_handle));
+    assert_eq!(
+        s.objects
+            .values()
+            .filter(|o| o.format == FMT_ABSTRACT_AUDIO_ALBUM)
+            .count(),
+        0,
+        "vanished album must not be recreated when doing so would violate reserve"
+    );
 }

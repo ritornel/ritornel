@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -184,16 +184,28 @@ pub(crate) fn probe_eof(reader: &mut dyn Read, progress: &dyn Progress) -> Resul
 }
 
 /// `Send + Unpin` chunk stream fed incrementally from the calling thread so
-/// synchronous [`Read`] sources stream directly to USB in O(1) memory.
+/// synchronous [`Read`] sources stream directly to USB in O(1) memory while
+/// keeping cancellation observable until the transport takes each chunk.
 pub(crate) struct UploadStream {
     rx: mpsc::Receiver<std::result::Result<Bytes, io::Error>>,
     sent: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
 }
 
 impl Stream for UploadStream {
     type Item = std::result::Result<Bytes, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            if self.aborted.swap(true, Ordering::Relaxed) {
+                return Poll::Ready(None);
+            }
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ))));
+        }
         match Pin::new(&mut self.rx).poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 self.sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -277,9 +289,13 @@ where
 
     let (tx, rx) = mpsc::channel(0);
     let sent = Arc::new(AtomicU64::new(0));
+    let cancelled = Arc::new(AtomicBool::new(progress.cancelled()));
+    let aborted = Arc::new(AtomicBool::new(false));
     let stream = UploadStream {
         rx,
         sent: Arc::clone(&sent),
+        cancelled: Arc::clone(&cancelled),
+        aborted: Arc::clone(&aborted),
     };
     let mut fut = std::pin::pin!(start(stream));
     let mut tx = (expected_bytes > 0).then_some(tx);
@@ -302,6 +318,9 @@ where
 
     let result = block_on(futures::future::poll_fn(|cx| {
         loop {
+            if progress.cancelled() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
             if let Poll::Ready(res) = fut.as_mut().poll(cx) {
                 report_progress(&mut last_reported);
                 return Poll::Ready(res);
@@ -350,14 +369,14 @@ where
             if let Some(err) = stream_error {
                 return Err(err);
             }
-            if total != expected_bytes
-                || !digest_verified
-                || sent.load(Ordering::Relaxed) != expected_bytes
-            {
+            if aborted.load(Ordering::Relaxed) {
+                return Err(DeviceError::Cancelled);
+            }
+            if !digest_verified || sent.load(Ordering::Relaxed) != expected_bytes {
                 return Err(DeviceError::DigestMismatch);
             }
-            if last_reported < expected_bytes || expected_bytes == 0 {
-                progress.written(expected_bytes);
+            if expected_bytes == 0 {
+                progress.written(0);
             }
             Ok(())
         }
@@ -366,7 +385,13 @@ where
             if matches!(mapped, DeviceError::Detached) {
                 return Err(DeviceError::Detached);
             }
-            Err(stream_error.unwrap_or(mapped))
+            if let Some(source_err) = stream_error {
+                return Err(source_err);
+            }
+            if aborted.load(Ordering::Relaxed) {
+                return Err(DeviceError::Cancelled);
+            }
+            Err(mapped)
         }
     }
 }
@@ -1376,6 +1401,7 @@ mod tests {
 
     struct RecordingProgress {
         cancel_after: Option<u64>,
+        cancel_now: Arc<AtomicBool>,
         written: std::sync::Mutex<Vec<u64>>,
         latest: AtomicU64,
     }
@@ -1384,6 +1410,16 @@ mod tests {
         fn new(cancel_after: Option<u64>) -> Self {
             Self {
                 cancel_after,
+                cancel_now: Arc::new(AtomicBool::new(false)),
+                written: std::sync::Mutex::new(Vec::new()),
+                latest: AtomicU64::new(0),
+            }
+        }
+
+        fn with_flag(cancel_now: Arc<AtomicBool>) -> Self {
+            Self {
+                cancel_after: None,
+                cancel_now,
                 written: std::sync::Mutex::new(Vec::new()),
                 latest: AtomicU64::new(0),
             }
@@ -1396,14 +1432,33 @@ mod tests {
 
     impl Progress for RecordingProgress {
         fn cancelled(&self) -> bool {
-            self.cancel_after
-                .is_some_and(|limit| self.latest.load(Ordering::Relaxed) >= limit)
+            self.cancel_now.load(Ordering::Relaxed)
+                || self
+                    .cancel_after
+                    .is_some_and(|limit| self.latest.load(Ordering::Relaxed) >= limit)
         }
 
         fn written(&self, bytes: u64) {
             self.latest.store(bytes, Ordering::Relaxed);
             self.written.lock().unwrap().push(bytes);
         }
+    }
+
+    /// Yields `Poll::Pending` for `remaining` polls while self-waking so tests
+    /// can hold the sink busy without threads or sleeps and assert backpressure
+    /// or mid-transfer cancellation.
+    async fn pause_sink(mut remaining: usize, mut on_poll: impl FnMut(usize)) {
+        futures::future::poll_fn(|cx| {
+            on_poll(remaining);
+            if remaining == 0 {
+                Poll::Ready(())
+            } else {
+                remaining -= 1;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     struct CountingReader<'a> {
@@ -1439,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn drive_upload_stream_reads_at_most_one_chunk_ahead_of_sink() {
+    fn drive_upload_stream_bounds_read_ahead_to_one_chunk() {
         let payload: Vec<u8> = (0..(UPLOAD_CHUNK_BYTES * 4 + 1234))
             .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
             .collect();
@@ -1466,11 +1521,26 @@ mod tests {
             &progress,
             move |mut stream| async move {
                 let mut consumed = 0u64;
+                // Hold the sink busy across several polls before touching the
+                // stream: an unbounded channel would drain the entire reader here.
+                pause_sink(5, |_| {
+                    let lead = read_sink.load(Ordering::Relaxed).saturating_sub(consumed);
+                    lead_sink.fetch_max(lead, Ordering::Relaxed);
+                })
+                .await;
+                assert_eq!(
+                    read_sink.load(Ordering::Relaxed),
+                    UPLOAD_CHUNK_BYTES as u64,
+                    "producer must park after queuing one chunk while sink is busy"
+                );
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(DeviceError::Io)?;
                     consumed += chunk.len() as u64;
-                    let lead = read_sink.load(Ordering::Relaxed).saturating_sub(consumed);
-                    lead_sink.fetch_max(lead, Ordering::Relaxed);
+                    pause_sink(3, |_| {
+                        let lead = read_sink.load(Ordering::Relaxed).saturating_sub(consumed);
+                        lead_sink.fetch_max(lead, Ordering::Relaxed);
+                    })
+                    .await;
                     received_sink.lock().unwrap().extend_from_slice(&chunk);
                 }
                 Ok::<(), DeviceError>(())
@@ -1491,7 +1561,58 @@ mod tests {
     }
 
     #[test]
-    fn drive_upload_stream_rejects_mismatch_short_trailing_and_io_errors() {
+    fn drive_upload_stream_cancels_queued_final_chunk() {
+        let payload = vec![0x6du8; UPLOAD_CHUNK_BYTES + 1024];
+        let expected_len = payload.len() as u64;
+        let digest = Digest(*blake3::hash(&payload).as_bytes());
+        let read_bytes = Arc::new(AtomicU64::new(0));
+        let mut reader = CountingReader {
+            data: &payload,
+            pos: 0,
+            read_bytes: Arc::clone(&read_bytes),
+            fail_at: None,
+            interrupt_once_at: None,
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let progress = RecordingProgress::with_flag(Arc::clone(&cancel_flag));
+        let received = Arc::new(AtomicU64::new(0));
+
+        let read_sink = Arc::clone(&read_bytes);
+        let cancel_sink = Arc::clone(&cancel_flag);
+        let received_sink = Arc::clone(&received);
+        let err = drive_upload_stream(
+            &mut reader,
+            expected_len,
+            digest,
+            &progress,
+            move |mut stream| async move {
+                let first = stream.next().await.unwrap().map_err(DeviceError::Io)?;
+                received_sink.fetch_add(first.len() as u64, Ordering::Relaxed);
+                // Keep the sink busy until the producer has queued the final
+                // chunk and dropped tx, then cancel before polling it.
+                pause_sink(3, |remaining| {
+                    if remaining == 1 {
+                        assert_eq!(read_sink.load(Ordering::Relaxed), expected_len);
+                        cancel_sink.store(true, Ordering::Relaxed);
+                    }
+                })
+                .await;
+                while let Some(item) = stream.next().await {
+                    let chunk = item.map_err(DeviceError::Io)?;
+                    received_sink.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }
+                Ok::<(), DeviceError>(())
+            },
+            |err| err,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, DeviceError::Cancelled));
+        assert_eq!(received.load(Ordering::Relaxed), UPLOAD_CHUNK_BYTES as u64);
+    }
+
+    #[test]
+    fn drive_upload_stream_aborts_on_source_or_sink_faults() {
         let base = vec![0x42u8; UPLOAD_CHUNK_BYTES * 2 + 512];
         let digest = Digest(*blake3::hash(&base).as_bytes());
         let drain = |mut stream: UploadStream, received: Arc<AtomicU64>| async move {
@@ -1631,7 +1752,7 @@ mod tests {
     }
 
     #[test]
-    fn drive_upload_stream_handles_zero_byte_uploads_and_rejects_mismatches() {
+    fn drive_upload_stream_validates_zero_byte_uploads() {
         let empty_digest = Digest(*blake3::hash(&[]).as_bytes());
         let progress = RecordingProgress::new(None);
         let started = Arc::new(AtomicU64::new(0));
