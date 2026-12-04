@@ -1613,6 +1613,7 @@ mod sync_preview {
         let dir = tempfile::tempdir().unwrap();
         let server_path = dir.path().join("server.db");
         let backup_path = dir.path().join("server.backup.db");
+        let backup_same_ms_path = dir.path().join("server.backup.same_ms.db");
         let clock = Arc::new(FixedClock::at(1_760_000_000_000));
         let at = rig();
         let live_object = seed_live_object(&at);
@@ -1630,9 +1631,10 @@ mod sync_preview {
 
         // Snapshot boot 1's server.db as an older backup before boot 2 runs.
         std::fs::copy(&server_path, &backup_path).unwrap();
+        std::fs::copy(&server_path, &backup_same_ms_path).unwrap();
 
-        // Reopen on the same server.db without advancing wall time: boot 2
-        // must still get a strictly higher plan_revision.
+        // Reopen on the same server.db in the same clock second: boot 2 must
+        // get a strictly higher plan_revision than boot 1.
         let boot2 = ServerStore::open(
             &server_path,
             clock.clone(),
@@ -1671,21 +1673,64 @@ mod sync_preview {
         assert!(matches!(resolve_err, ChooseSyncError::PlanStale));
         drop(boot2);
 
-        // Restore boot 1's older backup at a later wall clock: the wall-clock
-        // epoch floor ensures boot 3 never reissues boot 2's plan_revision.
-        clock.set(1_760_000_005_000);
-        let restored =
-            ServerStore::open(&backup_path, clock, Arc::new(CountingEntropy::default())).unwrap();
+        // Case A: restore boot 1's backup just 1 second later with the same
+        // deterministic test entropy; must NOT reissue boot 2's revision.
+        clock.set(1_760_000_001_000);
+        let restored = ServerStore::open(
+            &backup_path,
+            clock.clone(),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
         let (preview3, _) = conflict_preview(3, live_object, "3:ef");
         let rev_restored = restored.save_sync_plan(at.target, preview3).unwrap();
+        assert_ne!(rev_restored, rev_boot2);
+        assert!(rev_restored > rev_boot1);
         assert!(
-            rev_restored > rev_boot2,
-            "rev_restored={rev_restored} rev_boot2={rev_boot2}"
+            !restored
+                .consume_sync_plan(at.target, rev_boot2, None, None)
+                .unwrap()
+        );
+        let stale_all = restored
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4b; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"stale-backup"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev_boot2,
+                Some(SyncDeviceChoice::KeepLibrary),
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(stale_all, ChooseSyncError::PlanStale));
+        drop(restored);
+
+        // Case B: restore boot 1's backup at the exact same millisecond as
+        // boot 2 using OS entropy; fresh CSPRNG salt prevents collision.
+        clock.set(1_760_000_000_000);
+        let restored_same_ms =
+            ServerStore::open(&backup_same_ms_path, clock, Arc::new(crate::OsEntropy)).unwrap();
+        let (preview4, _) = conflict_preview(4, live_object, "4:01");
+        let rev_same_ms = restored_same_ms
+            .save_sync_plan(at.target, preview4)
+            .unwrap();
+        assert_ne!(rev_same_ms, rev_boot2);
+        assert!(rev_same_ms > rev_boot1);
+        assert!(
+            !restored_same_ms
+                .consume_sync_plan(at.target, rev_boot2, None, None)
+                .unwrap()
         );
     }
 
     #[test]
-    fn paused_resolve_blocks_concurrent_consume_and_clears_stale_replan() {
+    fn paused_resolve_blocks_concurrent_consume_and_replacement_and_recovers_on_write_error() {
         let at = rig();
         let live_object = seed_live_object(&at);
         let (preview1, conflict) = conflict_preview(1, live_object, "1:ab");
@@ -1712,7 +1757,7 @@ mod sync_preview {
                 },
                 (at.target, rev1),
                 None,
-                &[resolution],
+                std::slice::from_ref(&resolution),
                 || {
                     // During the DB-write window after reservation, run
                     // preflight must NOT be able to consume `rev1`.
@@ -1721,23 +1766,78 @@ mod sync_preview {
                             .consume_sync_plan(at.target, rev1, Some([1; 32]), None)
                             .unwrap()
                     );
-                    // A concurrent replan saving a stale preview before the
-                    // resolve finishes gets a higher revision, which the
-                    // resolve clears once its choices land.
+                    // A concurrent replan saving a preview computed from old
+                    // choices advances the revision but MUST NOT become
+                    // consumable while the resolve is still in flight.
                     replanned_rev = at.servers.save_sync_plan(at.target, preview2).unwrap();
                     assert!(replanned_rev > rev1);
+                    assert!(at.servers.sync_plan(at.target).unwrap().is_none());
+                    assert!(
+                        !at.servers
+                            .consume_sync_plan(at.target, replanned_rev, Some([2; 32]), None)
+                            .unwrap()
+                    );
                 },
             )
             .unwrap();
         assert!(committed_rev.is_some());
-        // The concurrent stale preview saved mid-resolve was invalidated so no
-        // run can consume it without seeing the newly committed choice.
         assert!(
             !at.servers
                 .consume_sync_plan(at.target, replanned_rev, Some([2; 32]), None)
                 .unwrap()
         );
         assert!(at.servers.sync_plan(at.target).unwrap().is_none());
+
+        // Once the resolve finishes, a fresh replan succeeds and is consumable.
+        let (preview3, _) = conflict_preview(3, live_object, "1:ab");
+        let rev3 = at.servers.save_sync_plan(at.target, preview3).unwrap();
+        assert!(rev3 > replanned_rev);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_some());
+
+        // If `choose_sync` fails on a DB write after reserving `target`, the
+        // target reservation is released so a subsequent replan immediately
+        // restores a consumable preview.
+        at.library
+            .write(request(), |write| {
+                write.connection().execute_batch(
+                    "CREATE TEMP TRIGGER fail_skip_write
+                     BEFORE INSERT ON device_skip_choice
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated write error');
+                     END;",
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+        let write_err = at
+            .servers
+            .choose_sync(
+                &at.library,
+                WriteRequest {
+                    method: "devices.resolve",
+                    command: Some(Command {
+                        id: Id::from_bytes([0x4c; 16]),
+                        fingerprint: Fingerprint::of("devices.resolve", b"fail-write"),
+                    }),
+                    client: None,
+                },
+                at.target,
+                rev3,
+                None,
+                &[resolution],
+            )
+            .unwrap_err();
+        assert!(matches!(write_err, ChooseSyncError::Engine(_)));
+        // Reservation dropped cleanly on error; saving a fresh preview installs it.
+        let (preview4, _) = conflict_preview(4, live_object, "1:ab");
+        let rev4 = at.servers.save_sync_plan(at.target, preview4).unwrap();
+        assert!(rev4 > rev3);
+        assert!(at.servers.sync_plan(at.target).unwrap().is_some());
+        assert!(
+            at.servers
+                .consume_sync_plan(at.target, rev4, Some([4; 32]), None)
+                .unwrap()
+        );
     }
 
     #[test]

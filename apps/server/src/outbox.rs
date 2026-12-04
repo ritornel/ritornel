@@ -70,7 +70,8 @@ struct MutateArgs {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ListedRow<'a> {
-    listen_id: Id,
+    row_id: i64,
+    listen_id: Option<Id>,
     status: &'static str,
     attempts: i64,
     created_at_ms: i64,
@@ -133,9 +134,15 @@ fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
     Ok(OutboxSelection::Ids(ids))
 }
 
+fn display_label(item: &OutboxListen) -> String {
+    item.listen_id
+        .map_or_else(|| format!("row#{}", item.row_id), |id| id.to_string())
+}
+
 fn listed_row(item: &OutboxListen) -> ListedRow<'_> {
     let record = item.record.as_ref().ok();
     ListedRow {
+        row_id: item.row_id,
         listen_id: item.listen_id,
         status: item.status.as_str(),
         attempts: item.attempts,
@@ -177,7 +184,7 @@ pub(crate) fn run(
                 writeln!(out, "{label}").map_err(Error::Output)?;
             } else {
                 for item in &items {
-                    let id = item.listen_id;
+                    let id = display_label(item);
                     let status = item.status.as_str();
                     write!(out, "{id}  {status}  attempts={}", item.attempts)
                         .map_err(Error::Output)?;
@@ -199,20 +206,29 @@ pub(crate) fn run(
             let items = store.outbox_listens(export.quarantined)?;
             let mut skipped = 0usize;
             for item in &items {
-                let record = match item.record.as_ref() {
-                    Ok(record) => record,
-                    Err(why) => {
+                let (listen_id, record) = match (item.listen_id, item.record.as_ref()) {
+                    (Some(listen_id), Ok(record)) => (listen_id, record),
+                    (_, Err(why)) => {
                         skipped += 1;
                         let _ = writeln!(
                             err,
                             "ritornel-server: skipping corrupt outbox listen {}: {why}",
-                            item.listen_id
+                            display_label(item)
+                        );
+                        continue;
+                    }
+                    (None, Ok(_)) => {
+                        skipped += 1;
+                        let _ = writeln!(
+                            err,
+                            "ritornel-server: skipping corrupt outbox listen {}: corrupt listen_uuid",
+                            display_label(item)
                         );
                         continue;
                     }
                 };
                 let row = ExportRow {
-                    listen_id: item.listen_id,
+                    listen_id,
                     status: item.status.as_str(),
                     attempts: item.attempts,
                     created_at_ms: item.created_at_ms,
@@ -220,7 +236,7 @@ pub(crate) fn run(
                     record,
                 };
                 let line = serde_json::to_string(&row).map_err(|error| {
-                    Error::Outbox(format!("cannot encode listen {}: {error}", item.listen_id))
+                    Error::Outbox(format!("cannot encode listen {listen_id}: {error}"))
                 })?;
                 writeln!(out, "{line}").map_err(Error::Output)?;
             }
@@ -249,11 +265,12 @@ pub(crate) fn run(
 
 fn write_mutation(
     action: &'static str,
-    listen_ids: Vec<Id>,
+    targets: Vec<Option<Id>>,
     json: bool,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let affected = listen_ids.len();
+    let affected = targets.len();
+    let listen_ids: Vec<Id> = targets.into_iter().flatten().collect();
     if json {
         let encoded = serde_json::to_string(&MutationSummary {
             action,
@@ -580,5 +597,79 @@ mod tests {
             "err={err}"
         );
         assert!(!err.contains("standard output"), "err={err}");
+    }
+
+    #[test]
+    fn outbox_cli_recovers_from_malformed_listen_uuid_row() {
+        let scratch = Scratch::new();
+        let data = scratch.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db_path = data.join("server.db");
+        let t0 = 1_794_776_400_000_i64;
+        let clock = Arc::new(SetClock::at(t0));
+        let store = ServerStore::open(&db_path, clock, Arc::new(OsEntropy)).unwrap();
+        drop(store);
+
+        let valid = Id::from_bytes([0x55; 16]);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO observation_outbox (
+                listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid, asset_uuid,
+                copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
+                context_kind, shuffle, checkpoint_at_ms, checkpoint_position_ms,
+                end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms
+             ) VALUES (
+                ?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                'master', zeroblob(16), 1, ?2, 0, zeroblob(16), 'user_pick', 0, 1000,
+                'manual', 0, ?2, 0, 0, 'finished', ?2, ?3, ?2
+             )",
+            rusqlite::params![&[0x11_u8; 15][..], t0, ritornel_engine::playback::QUARANTINED_AT_MS],
+        )
+        .unwrap();
+        drop(conn);
+        stage_closed(&db_path, valid, t0);
+
+        let dir = data.to_str().unwrap();
+
+        // `outbox list` surfaces both the malformed-UUID quarantined row and the valid row.
+        let (code, out, err) = cli(&["outbox", "list", "--data-dir", dir, "--json"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0]["listenId"].is_null());
+        assert_eq!(rows[0]["status"], "quarantined");
+        assert!(rows[0]["recordError"].as_str().is_some());
+        assert_eq!(rows[1]["listenId"], valid.to_string());
+
+        // `outbox export` emits the valid listen around the malformed row.
+        let (code, out, err) = cli(&["outbox", "export", "--data-dir", dir]);
+        assert_ne!(code, 0);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(exported["listenId"], valid.to_string());
+        assert!(err.contains("row#"), "err={err}");
+
+        // `outbox discard --quarantined` removes the malformed row by integer row ID.
+        let (code, out, err) = cli(&[
+            "outbox",
+            "discard",
+            "--quarantined",
+            "--data-dir",
+            dir,
+            "--json",
+        ]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let discarded: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(discarded["affected"], 1);
+
+        let (code, out, err) = cli(&["outbox", "list", "--data-dir", dir, "--json"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let left: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["listenId"], valid.to_string());
     }
 }

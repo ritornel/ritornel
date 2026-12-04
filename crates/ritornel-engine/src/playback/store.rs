@@ -47,7 +47,11 @@ impl OutboxStatus {
 /// record or why reconstruction failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxListen {
-    pub listen_id: Id,
+    /// Integer row ID in `observation_outbox` (present even when `listen_uuid`
+    /// is malformed on disk).
+    pub row_id: i64,
+    /// Decoded listen UUID, or `None` if `listen_uuid` is malformed on disk.
+    pub listen_id: Option<Id>,
     pub status: OutboxStatus,
     pub attempts: i64,
     pub created_at_ms: i64,
@@ -290,6 +294,15 @@ fn id(row: &Row<'_>, column: usize) -> rusqlite::Result<Id> {
 
 fn optional_id(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Id>> {
     Ok(row.get::<_, Option<[u8; 16]>>(column)?.map(Id::from_bytes))
+}
+
+fn decode_id_lossy(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Id>> {
+    Ok(row
+        .get_ref(column)?
+        .as_blob()
+        .ok()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(Id::from_bytes))
 }
 
 fn parsed<T>(text: String, parse: impl FnOnce(&str) -> Option<T>) -> rusqlite::Result<T> {
@@ -1043,15 +1056,9 @@ impl ServerStore {
                 .query_map(
                     (now_ms, QUARANTINED_AT_MS, LISTEN_LIBRARY, &library, limit),
                     |row| {
-                        let listen_id = row
-                            .get_ref(1)?
-                            .as_blob()
-                            .ok()
-                            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-                            .map(Id::from_bytes);
                         Ok(Delivery {
                             row: row.get(0)?,
-                            listen_id,
+                            listen_id: decode_id_lossy(row, 1)?,
                             attempts: row.get(2)?,
                         })
                     },
@@ -1167,48 +1174,60 @@ impl ServerStore {
 
     /// Lists waiting listens in `server.db`'s outbox, oldest first, with each
     /// staged [`ListenRecord`](crate::ListenRecord) reconstructed for inspection
-    /// or JSONL export.
+    /// or JSONL export. Rows with a malformed `listen_uuid` on disk are
+    /// surfaced with `listen_id: None` and a `record` error instead of failing
+    /// the whole listing.
     pub fn outbox_listens(&self, quarantined_only: bool) -> Result<Vec<OutboxListen>, Error> {
+        struct RawOutboxRow {
+            row_id: i64,
+            listen_id: Option<Id>,
+            attempts: i64,
+            created_at_ms: i64,
+            next_attempt_at_ms: i64,
+            last_error: Option<String>,
+        }
+        let map_row = |row: &Row<'_>| -> rusqlite::Result<RawOutboxRow> {
+            Ok(RawOutboxRow {
+                row_id: row.get(0)?,
+                listen_id: decode_id_lossy(row, 1)?,
+                attempts: row.get(2)?,
+                created_at_ms: row.get(3)?,
+                next_attempt_at_ms: row.get(4)?,
+                last_error: row.get(5)?,
+            })
+        };
         self.read(move |connection| {
-            let rows: Vec<(Id, i64, i64, i64, Option<String>)> = if quarantined_only {
+            let rows: Vec<RawOutboxRow> = if quarantined_only {
                 let mut statement = connection.prepare(
-                    "SELECT listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
+                    "SELECT id, listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
                      FROM observation_outbox
                      WHERE next_attempt_at_ms IS NOT NULL AND next_attempt_at_ms >= ?1
                      ORDER BY id",
                 )?;
                 statement
-                    .query_map([QUARANTINED_AT_MS], |row| {
-                        Ok((
-                            id(row, 0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })?
+                    .query_map([QUARANTINED_AT_MS], map_row)?
                     .collect::<Result<_, _>>()?
             } else {
                 let mut statement = connection.prepare(
-                    "SELECT listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
+                    "SELECT id, listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
                      FROM observation_outbox
                      WHERE next_attempt_at_ms IS NOT NULL
                      ORDER BY id",
                 )?;
                 statement
-                    .query_map([], |row| {
-                        Ok((
-                            id(row, 0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })?
+                    .query_map([], map_row)?
                     .collect::<Result<_, _>>()?
             };
             let mut out = Vec::with_capacity(rows.len());
-            for (listen_id, attempts, created_at_ms, next_attempt_at_ms, last_error) in rows {
+            for RawOutboxRow {
+                row_id,
+                listen_id,
+                attempts,
+                created_at_ms,
+                next_attempt_at_ms,
+                last_error,
+            } in rows
+            {
                 let quarantined = next_attempt_at_ms == QUARANTINED_AT_MS;
                 let status = if quarantined {
                     OutboxStatus::Quarantined
@@ -1217,47 +1236,54 @@ impl ServerStore {
                 } else {
                     OutboxStatus::Pending
                 };
-                let staged_result = connection
-                    .query_row(
-                        &format!(
-                            "SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"
-                        ),
-                        [listen_id.as_bytes()],
-                        staged,
-                    )
-                    .optional();
-                let record = match staged_result {
-                    Ok(Some(ref staged)) => {
-                        let actor = match staged.started.actor_session {
-                            Some(row) => connection
-                                .query_row(
-                                    "SELECT public_uuid FROM session WHERE id = ?1",
-                                    [row],
-                                    |r| r.get::<_, [u8; 16]>(0),
-                                )
-                                .optional()?
-                                .map(Id::from_bytes),
-                            None => None,
-                        };
-                        let pause = if staged.ended.as_ref().is_some_and(|end| {
-                            end.end_reason == ritornel_domain::history::EndReason::Shutdown
-                        }) {
-                            connection
-                                .query_row(
-                                    "SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key = ?1",
-                                    [format!("handoff.shutdown.{listen_id}")],
-                                    |r| r.get(0),
-                                )
-                                .optional()?
-                        } else {
-                            None
-                        };
-                        super::outbox::record(staged, actor, pause).map_err(|err| err.to_string())
+                let record = match listen_id {
+                    None => Err("corrupt listen_uuid in observation_outbox".to_owned()),
+                    Some(valid_id) => {
+                        let staged_result = connection
+                            .query_row(
+                                &format!(
+                                    "SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE id = ?1"
+                                ),
+                                [row_id],
+                                staged,
+                            )
+                            .optional();
+                        match staged_result {
+                            Ok(Some(ref staged)) => {
+                                let actor = match staged.started.actor_session {
+                                    Some(row) => connection
+                                        .query_row(
+                                            "SELECT public_uuid FROM session WHERE id = ?1",
+                                            [row],
+                                            |r| r.get::<_, [u8; 16]>(0),
+                                        )
+                                        .optional()?
+                                        .map(Id::from_bytes),
+                                    None => None,
+                                };
+                                let pause = if staged.ended.as_ref().is_some_and(|end| {
+                                    end.end_reason == ritornel_domain::history::EndReason::Shutdown
+                                }) {
+                                    connection
+                                        .query_row(
+                                            "SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key = ?1",
+                                            [format!("handoff.shutdown.{valid_id}")],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()?
+                                } else {
+                                    None
+                                };
+                                super::outbox::record(staged, actor, pause)
+                                    .map_err(|err| err.to_string())
+                            }
+                            Ok(None) => Err("staged listen row is missing".to_owned()),
+                            Err(err) => Err(err.to_string()),
+                        }
                     }
-                    Ok(None) => Err("staged listen row is missing".to_owned()),
-                    Err(err) => Err(err.to_string()),
                 };
                 out.push(OutboxListen {
+                    row_id,
                     listen_id,
                     status,
                     attempts,
@@ -1272,36 +1298,51 @@ impl ServerStore {
     }
 
     /// Removes the selected closed listens from `observation_outbox` (never
-    /// touching an open listen). Returns the IDs actually discarded, in outbox
-    /// order.
-    pub fn discard_outbox_listens(&self, selection: OutboxSelection) -> Result<Vec<Id>, Error> {
+    /// touching an open listen), keying by integer row ID so malformed-UUID
+    /// rows can also be discarded. Returns the decoded listen ID (`None` for a
+    /// corrupt UUID) of each row discarded, in outbox order.
+    pub fn discard_outbox_listens(
+        &self,
+        selection: OutboxSelection,
+    ) -> Result<Vec<Option<Id>>, Error> {
         self.transact(move |transaction, _, _| {
-            let targets = select_outbox_ids(transaction, &selection)?;
-            for listen_id in &targets {
+            let targets = select_outbox_rows(transaction, &selection)?;
+            let mut discarded = Vec::with_capacity(targets.len());
+            for (row_id, listen_id) in targets {
                 transaction.execute(
                     "DELETE FROM observation_outbox
-                     WHERE listen_uuid = ?1 AND ended_at_ms IS NOT NULL",
-                    [listen_id.as_bytes()],
+                     WHERE id = ?1 AND ended_at_ms IS NOT NULL",
+                    [row_id],
                 )?;
-                forget_settings(transaction, *listen_id)?;
+                if let Some(id) = listen_id {
+                    forget_settings(transaction, id)?;
+                }
+                discarded.push(listen_id);
             }
-            Ok(targets)
+            Ok(discarded)
         })
     }
 
     /// Resets selected listens in `observation_outbox` so the delivery worker
-    /// tries them again immediately with fresh backoff. Returns the IDs updated.
-    pub fn retry_outbox_listens(&self, selection: OutboxSelection) -> Result<Vec<Id>, Error> {
+    /// tries them again immediately with fresh backoff, keying by integer row
+    /// ID. Returns the decoded listen ID (`None` for a corrupt UUID) of each
+    /// row updated.
+    pub fn retry_outbox_listens(
+        &self,
+        selection: OutboxSelection,
+    ) -> Result<Vec<Option<Id>>, Error> {
         self.transact(move |transaction, now_ms, _| {
-            let targets = select_outbox_ids(transaction, &selection)?;
-            for listen_id in &targets {
+            let targets = select_outbox_rows(transaction, &selection)?;
+            let mut retried = Vec::with_capacity(targets.len());
+            for (row_id, listen_id) in targets {
                 transaction.execute(
                     "UPDATE observation_outbox SET attempts = 0, next_attempt_at_ms = ?2
-                     WHERE listen_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
-                    (listen_id.as_bytes(), now_ms),
+                     WHERE id = ?1 AND next_attempt_at_ms IS NOT NULL",
+                    (row_id, now_ms),
                 )?;
+                retried.push(listen_id);
             }
-            Ok(targets)
+            Ok(retried)
         })
     }
 
@@ -1333,42 +1374,48 @@ fn forget_settings(transaction: &Transaction<'_>, listen_id: Id) -> Result<(), E
     Ok(())
 }
 
-fn select_outbox_ids(
+fn select_outbox_rows(
     transaction: &Transaction<'_>,
     selection: &OutboxSelection,
-) -> Result<Vec<Id>, Error> {
+) -> Result<Vec<(i64, Option<Id>)>, Error> {
     match selection {
         OutboxSelection::Ids(ids) => {
             let mut found = Vec::new();
             let mut check = transaction.prepare(
-                "SELECT 1 FROM observation_outbox
+                "SELECT id FROM observation_outbox
                  WHERE listen_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
             )?;
             for listen_id in ids {
-                if check.exists([listen_id.as_bytes()])? && !found.contains(listen_id) {
-                    found.push(*listen_id);
+                if let Some(row_id) = check
+                    .query_row([listen_id.as_bytes()], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    && !found.iter().any(|(existing, _)| *existing == row_id)
+                {
+                    found.push((row_id, Some(*listen_id)));
                 }
             }
             Ok(found)
         }
         OutboxSelection::Quarantined => {
             let mut statement = transaction.prepare(
-                "SELECT listen_uuid FROM observation_outbox
+                "SELECT id, listen_uuid FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL AND next_attempt_at_ms >= ?1
                  ORDER BY id",
             )?;
             let rows = statement
-                .query_map([QUARANTINED_AT_MS], |row| id(row, 0))?
+                .query_map([QUARANTINED_AT_MS], |row| {
+                    Ok((row.get(0)?, decode_id_lossy(row, 1)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }
         OutboxSelection::All => {
             let mut statement = transaction.prepare(
-                "SELECT listen_uuid FROM observation_outbox
+                "SELECT id, listen_uuid FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL ORDER BY id",
             )?;
             let rows = statement
-                .query_map([], |row| id(row, 0))?
+                .query_map([], |row| Ok((row.get(0)?, decode_id_lossy(row, 1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }

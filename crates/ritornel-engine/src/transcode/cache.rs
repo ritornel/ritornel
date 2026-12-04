@@ -442,51 +442,62 @@ impl TranscodeCache {
     // The publication lock excludes new pins while these rows are removed.
     // Keep a failed unlink indexed so a later eviction can retry it.
     fn prune_to(&self, store: &ServerStore, pins: &PinTable, budget: u64) -> Result<(), Error> {
-        let mut unavailable = 0;
-        let mut failure = None;
         let mut evicted = false;
-        let outcome: Result<(), Error> = (|| {
-            loop {
-                let (needed, victims) = store.read(|db| victims(db, pins, budget, unavailable))?;
-                if needed == 0 {
-                    return Ok(());
-                }
-                if victims.is_empty() {
-                    return failure.map_or(Ok(()), Err);
-                }
-                for row in victims {
-                    match fs::remove_file(row.path(&self.root)?) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                            failure.get_or_insert(Error::Io(e));
-                            unavailable += 1;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    store.transact(move |tx, now, _| {
-                        // Retain the evicted entry's size hint in place; excess
-                        // hints beyond 65,536 are trimmed once after the loop.
-                        tx.execute(
-                            "UPDATE transcode_entry
-                             SET present = 0, codec = NULL, file_hash = NULL,
-                                 sampled_hash = NULL, created_at_ms = NULL,
-                                 last_used_at_ms = ?2
-                             WHERE id = ?1",
-                            params![row.id, now],
-                        )?;
-                        Ok(())
-                    })?;
-                    evicted = true;
-                }
-                if failure.is_none() {
-                    return Ok(());
-                }
-            }
-        })();
+        let outcome = self.evict_until_under_budget(store, pins, budget, &mut evicted);
         if evicted {
-            let _ = trim_size_hints(store);
+            let trim = trim_size_hints(store);
+            if outcome.is_ok() {
+                trim?;
+            }
         }
         outcome
+    }
+
+    fn evict_until_under_budget(
+        &self,
+        store: &ServerStore,
+        pins: &PinTable,
+        budget: u64,
+        evicted: &mut bool,
+    ) -> Result<(), Error> {
+        let mut unavailable = 0;
+        let mut failure = None;
+        loop {
+            let (needed, victims) = store.read(|db| victims(db, pins, budget, unavailable))?;
+            if needed == 0 {
+                return Ok(());
+            }
+            if victims.is_empty() {
+                return failure.map_or(Ok(()), Err);
+            }
+            for row in victims {
+                match fs::remove_file(row.path(&self.root)?) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        failure.get_or_insert(Error::Io(e));
+                        unavailable += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+                store.transact(move |tx, now, _| {
+                    // Retain the evicted entry's size hint in place; excess
+                    // hints beyond 65,536 are trimmed once after the loop.
+                    tx.execute(
+                        "UPDATE transcode_entry
+                         SET present = 0, codec = NULL, file_hash = NULL,
+                             sampled_hash = NULL, created_at_ms = NULL,
+                             last_used_at_ms = ?2
+                         WHERE id = ?1",
+                        params![row.id, now],
+                    )?;
+                    Ok(())
+                })?;
+                *evicted = true;
+            }
+            if failure.is_none() {
+                return Ok(());
+            }
+        }
     }
 
     /// The length of an encode that was made once, and whether it is in the

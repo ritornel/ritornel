@@ -4862,7 +4862,7 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
     )
     .unwrap();
     assert_eq!(first.quarantined.len(), 1);
-    assert_eq!(first.quarantined[0].0, listen_id);
+    assert_eq!(first.quarantined[0].0, Some(listen_id));
     assert_eq!(first.next_due_ms, None);
 
     // Advancing the clock far into the future still schedules zero retries.
@@ -4889,7 +4889,7 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
     assert_eq!(second.next_due_ms, None);
     let listed = rig.server.outbox_listens(true).unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].listen_id, listen_id);
+    assert_eq!(listed[0].listen_id, Some(listen_id));
     assert_eq!(listed[0].status, super::OutboxStatus::Quarantined);
 }
 

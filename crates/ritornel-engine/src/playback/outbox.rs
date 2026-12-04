@@ -33,8 +33,9 @@ pub struct Delivered {
     /// Deliveries that failed transiently, each with why, to be tried again.
     pub failed: Vec<(crate::Id, String)>,
     /// Deliveries permanently rejected by the hub and quarantined until
-    /// retried or discarded by an operator.
-    pub quarantined: Vec<(crate::Id, String)>,
+    /// retried or discarded by an operator (`None` when the row's `listen_uuid`
+    /// itself is malformed on disk).
+    pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
     pub next_due_ms: Option<i64>,
 }
@@ -224,8 +225,7 @@ pub fn deliver_listens_to(
         let Some(listen_id) = delivery.listen_id else {
             let reason = Error::Corrupt("corrupt listen_uuid in observation_outbox").to_string();
             server.delivery_quarantined(delivery.row, reason.clone())?;
-            done.quarantined
-                .push((crate::Id::from_bytes([0; 16]), reason));
+            done.quarantined.push((None, reason));
             continue;
         };
         let sent = match server.staged_listen(listen_id) {
@@ -256,7 +256,7 @@ pub fn deliver_listens_to(
             Err(error) if is_permanent(&error) => {
                 let reason = error.to_string();
                 server.delivery_quarantined(delivery.row, reason.clone())?;
-                done.quarantined.push((listen_id, reason));
+                done.quarantined.push((Some(listen_id), reason));
             }
             Err(error) => {
                 let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
@@ -353,7 +353,7 @@ mod tests {
 
         assert_eq!(delivered.delivered, vec![good_id]);
         assert_eq!(delivered.quarantined.len(), 1);
-        assert_eq!(delivered.quarantined[0].0, bad_id);
+        assert_eq!(delivered.quarantined[0].0, Some(bad_id));
         assert!(delivered.failed.is_empty());
 
         let depths = server.outbox_depths(T0).unwrap();
@@ -434,6 +434,7 @@ mod tests {
 
         assert_eq!(delivered.delivered, vec![good_id]);
         assert_eq!(delivered.quarantined.len(), 1);
+        assert_eq!(delivered.quarantined[0].0, None);
         assert!(delivered.failed.is_empty());
 
         let depths = server.outbox_depths(T0).unwrap();
