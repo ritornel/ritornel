@@ -1101,8 +1101,8 @@ fn css_shadow(y: f32, blur: f32, color: gpui::Rgba) -> BoxShadow {
 /// card from within. The shadow is clipped to four strips round the box,
 /// as far as GPUI draws it (three deviations of its blur past its shape),
 /// and to a square at each rounded corner. What of a square lies inside
-/// the curve is under the card's frost, which is opaque, so only what is
-/// outside the curve is seen.
+/// the curve is under the card's frost, which is opaque: it shows only
+/// faintly, while the card fades in or out.
 fn outside(shadow: BoxShadow, width: f32, height: f32, radius: f32) -> Vec<gpui::Div> {
     let reach = 3. * f32::from(shadow.blur_radius)
         + f32::from(shadow.spread_radius)
@@ -1128,19 +1128,16 @@ fn outside(shadow: BoxShadow, width: f32, height: f32, radius: f32) -> Vec<gpui:
                     .shadow(vec![shadow.clone()]),
             )
     };
-    let mut strips = vec![
+    vec![
         strip(-reach, -reach, width + 2. * reach, reach),
         strip(-reach, height, width + 2. * reach, reach),
         strip(-reach, 0., reach, height),
         strip(width, 0., reach, height),
-    ];
-    strips.extend([
         strip(0., 0., radius, radius),
         strip(width - radius, 0., radius, radius),
         strip(0., height - radius, radius, radius),
         strip(width - radius, height - radius, radius, radius),
-    ]);
-    strips
+    ]
 }
 
 /// Prunes cached covers not in `keep` once `pictures` grows past `MAX_PICTURES`.
