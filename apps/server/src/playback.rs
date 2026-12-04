@@ -106,21 +106,29 @@ pub(crate) struct AudioTelemetry {
 
 #[derive(Debug, Default)]
 struct AudioCounts {
-    underruns: u64,
-    last_underrun_at_ms: Option<i64>,
-    underrun_frames: u64,
-    last_underrun_frames_at_ms: Option<i64>,
-    late_callbacks: u64,
-    last_late_callback_at_ms: Option<i64>,
-    stream_errors: u64,
-    last_stream_error_at_ms: Option<i64>,
-    bad_packets: u64,
-    last_bad_packet_at_ms: Option<i64>,
-    dropped_callback_events: u64,
-    last_dropped_callback_event_at_ms: Option<i64>,
+    underruns: RuntimeCounter,
+    underrun_frames: RuntimeCounter,
+    late_callbacks: RuntimeCounter,
+    stream_errors: RuntimeCounter,
+    bad_packets: RuntimeCounter,
+    dropped_callback_events: RuntimeCounter,
     recent_stream_errors: VecDeque<(i64, u64)>,
     recent_underruns: VecDeque<(i64, u64)>,
     recent_late_callbacks: VecDeque<(i64, u64)>,
+}
+
+fn with_delta(counter: RuntimeCounter, delta: u64, now_ms: i64) -> RuntimeCounter {
+    if delta == 0 {
+        return counter;
+    }
+    RuntimeCounter {
+        count: counter.count.saturating_add(delta),
+        last_seen_at_ms: Some(now_ms),
+    }
+}
+
+fn record_counter(counter: &mut RuntimeCounter, delta: u64, now_ms: i64) {
+    *counter = with_delta(*counter, delta, now_ms);
 }
 
 fn prune_window(window: &mut VecDeque<(i64, u64)>, now_ms: i64) {
@@ -166,45 +174,27 @@ impl AudioTelemetry {
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         match report {
             AudioDiagnostic::Callback { delta, .. } => {
-                if delta.underruns > 0 {
-                    counts.underruns = counts.underruns.saturating_add(delta.underruns);
-                    counts.last_underrun_at_ms = Some(now_ms);
-                    push_window(&mut counts.recent_underruns, now_ms, delta.underruns);
-                }
-                if delta.underrun_frames > 0 {
-                    counts.underrun_frames =
-                        counts.underrun_frames.saturating_add(delta.underrun_frames);
-                    counts.last_underrun_frames_at_ms = Some(now_ms);
-                }
-                if delta.late_callbacks > 0 {
-                    counts.late_callbacks =
-                        counts.late_callbacks.saturating_add(delta.late_callbacks);
-                    counts.last_late_callback_at_ms = Some(now_ms);
-                    push_window(
-                        &mut counts.recent_late_callbacks,
-                        now_ms,
-                        delta.late_callbacks,
-                    );
-                }
-                if delta.dropped_events > 0 {
-                    counts.dropped_callback_events = counts
-                        .dropped_callback_events
-                        .saturating_add(delta.dropped_events);
-                    counts.last_dropped_callback_event_at_ms = Some(now_ms);
-                }
+                record_counter(&mut counts.underruns, delta.underruns, now_ms);
+                push_window(&mut counts.recent_underruns, now_ms, delta.underruns);
+                record_counter(&mut counts.underrun_frames, delta.underrun_frames, now_ms);
+                record_counter(&mut counts.late_callbacks, delta.late_callbacks, now_ms);
+                push_window(
+                    &mut counts.recent_late_callbacks,
+                    now_ms,
+                    delta.late_callbacks,
+                );
+                record_counter(
+                    &mut counts.dropped_callback_events,
+                    delta.dropped_events,
+                    now_ms,
+                );
             }
             AudioDiagnostic::Stream { count, .. } => {
-                if *count > 0 {
-                    counts.stream_errors = counts.stream_errors.saturating_add(*count);
-                    counts.last_stream_error_at_ms = Some(now_ms);
-                    push_window(&mut counts.recent_stream_errors, now_ms, *count);
-                }
+                record_counter(&mut counts.stream_errors, *count, now_ms);
+                push_window(&mut counts.recent_stream_errors, now_ms, *count);
             }
             AudioDiagnostic::SkippedPackets { bad_packets, .. } => {
-                if *bad_packets > 0 {
-                    counts.bad_packets = counts.bad_packets.saturating_add(*bad_packets);
-                    counts.last_bad_packet_at_ms = Some(now_ms);
-                }
+                record_counter(&mut counts.bad_packets, *bad_packets, now_ms);
             }
         }
     }
@@ -217,40 +207,16 @@ impl AudioTelemetry {
         pending: PendingAudioGlitches,
     ) -> AudioRuntime {
         let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let merge = |count: u64, last: Option<i64>, delta: u64| RuntimeCounter {
-            count: count.saturating_add(delta),
-            last_seen_at_ms: if delta > 0 { Some(now_ms) } else { last },
-        };
         AudioRuntime {
-            underruns: merge(
-                counts.underruns,
-                counts.last_underrun_at_ms,
-                pending.underruns,
-            ),
-            underrun_frames: merge(
-                counts.underrun_frames,
-                counts.last_underrun_frames_at_ms,
-                pending.underrun_frames,
-            ),
-            late_callbacks: merge(
-                counts.late_callbacks,
-                counts.last_late_callback_at_ms,
-                pending.late_callbacks,
-            ),
-            stream_errors: merge(
-                counts.stream_errors,
-                counts.last_stream_error_at_ms,
-                pending.stream_errors,
-            ),
-            bad_packets: merge(
-                counts.bad_packets,
-                counts.last_bad_packet_at_ms,
-                pending.bad_packets,
-            ),
-            dropped_callback_events: merge(
+            underruns: with_delta(counts.underruns, pending.underruns, now_ms),
+            underrun_frames: with_delta(counts.underrun_frames, pending.underrun_frames, now_ms),
+            late_callbacks: with_delta(counts.late_callbacks, pending.late_callbacks, now_ms),
+            stream_errors: with_delta(counts.stream_errors, pending.stream_errors, now_ms),
+            bad_packets: with_delta(counts.bad_packets, pending.bad_packets, now_ms),
+            dropped_callback_events: with_delta(
                 counts.dropped_callback_events,
-                counts.last_dropped_callback_event_at_ms,
                 pending.dropped_callback_events,
+                now_ms,
             ),
             output,
             problem,
@@ -1027,5 +993,80 @@ mod tests {
         assert_eq!(snap_plain.bad_packets.count, 3);
         assert_eq!(snap_plain.dropped_callback_events.count, 0);
         assert_eq!(snap_plain.dropped_callback_events.last_seen_at_ms, None);
+    }
+
+    #[test]
+    fn audio_telemetry_saturates_and_ignores_zero_deltas() {
+        use super::AudioTelemetry;
+        use ritornel_engine::playback::{AudioDiagnostic, CallbackGlitches, PendingAudioGlitches};
+
+        let telemetry = AudioTelemetry::default();
+        telemetry.record(
+            &AudioDiagnostic::Callback {
+                rate_hz: 48_000,
+                installed_span: 1,
+                delta: CallbackGlitches::default(),
+                total: CallbackGlitches::default(),
+            },
+            1_000,
+        );
+        telemetry.record(
+            &AudioDiagnostic::Stream {
+                count: 0,
+                total: 0,
+                kind: "device".to_owned(),
+                message: String::new(),
+            },
+            1_000,
+        );
+        telemetry.record(
+            &AudioDiagnostic::SkippedPackets {
+                span: 1,
+                bad_packets: 0,
+            },
+            1_000,
+        );
+        let empty = telemetry.snapshot(2_000, None, None, PendingAudioGlitches::default());
+        assert_eq!(empty.underruns.last_seen_at_ms, None);
+        assert_eq!(empty.stream_errors.last_seen_at_ms, None);
+        assert_eq!(empty.bad_packets.last_seen_at_ms, None);
+
+        telemetry.record(
+            &AudioDiagnostic::SkippedPackets {
+                span: 1,
+                bad_packets: u64::MAX - 2,
+            },
+            3_000,
+        );
+        telemetry.record(
+            &AudioDiagnostic::SkippedPackets {
+                span: 1,
+                bad_packets: 10,
+            },
+            4_000,
+        );
+        // Zero delta after a positive count must preserve the previous timestamp.
+        telemetry.record(
+            &AudioDiagnostic::SkippedPackets {
+                span: 1,
+                bad_packets: 0,
+            },
+            5_000,
+        );
+        let saturated = telemetry.snapshot(
+            6_000,
+            None,
+            None,
+            PendingAudioGlitches {
+                bad_packets: 5,
+                ..PendingAudioGlitches::default()
+            },
+        );
+        assert_eq!(saturated.bad_packets.count, u64::MAX);
+        assert_eq!(saturated.bad_packets.last_seen_at_ms, Some(6_000));
+
+        let plain = telemetry.snapshot(7_000, None, None, PendingAudioGlitches::default());
+        assert_eq!(plain.bad_packets.count, u64::MAX);
+        assert_eq!(plain.bad_packets.last_seen_at_ms, Some(4_000));
     }
 }
