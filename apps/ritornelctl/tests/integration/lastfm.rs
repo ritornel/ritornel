@@ -344,6 +344,19 @@ fn a_last_fm_history_is_imported_through_a_kill_and_a_play_is_scrobbled_once() {
         serde_json::json!([{ "state": "accepted", "count": 2 }])
     );
 
+    // `LastfmSource::run` reads `[start, now)` in integer Unix seconds so
+    // advancing its cursor never skips scrobbles arriving in the current
+    // second. Wait for the clock to move past the latest scrobble before
+    // syncing its echoes back.
+    let latest = sent.iter().map(|scrobble| scrobble.at_s).max().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while now_s() <= latest {
+        assert!(Instant::now() < deadline, "clock never passed {latest}");
+        // sleep: wait for the integer Unix second after the last scrobble,
+        // bounded by the deadline.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     let synced = json(&data_dir, &["lastfm", "sync"]);
     assert_eq!(synced["sync"]["new"], 2);
     let report = json(&data_dir, &["lastfm", "report"]);

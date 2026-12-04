@@ -2027,6 +2027,7 @@ async fn a_sync_that_is_asked_for_as_another_ends_is_a_job_of_its_own() {
                     Ok(started) => break started,
                     Err(refused) => {
                         assert_eq!(refusal(refused).1.as_deref(), Some("busy"));
+                        tokio::task::yield_now().await;
                     }
                 }
             };
