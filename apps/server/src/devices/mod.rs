@@ -911,7 +911,7 @@ impl Tending {
                     matches!(server.job(job), Ok(Some(job)) if job.cancel_requested)
                 })?;
                 for &(target, _) in &ended {
-                    server.clear_sync_plan(target)?;
+                    server.clear_sync_plan(target);
                 }
                 Ok(ended.len())
             });

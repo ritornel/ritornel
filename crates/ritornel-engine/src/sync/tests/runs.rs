@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use ritornel_contract::{
     SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind, SyncDeviceActionReason as Reason,
-    SyncDeviceBasis, SyncDeviceChoice, SyncDeviceFormat, SyncDeviceHiRes, SyncDeviceKind,
-    SyncDeviceLogging, SyncDeviceOutcome, SyncDeviceResolution, SyncDeviceRunError,
-    SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceStepName,
+    SyncDeviceAmount, SyncDeviceBasis, SyncDeviceChoice, SyncDeviceFormat, SyncDeviceHiRes,
+    SyncDeviceKind, SyncDeviceLogging, SyncDeviceOutcome, SyncDeviceResolution, SyncDeviceRoom,
+    SyncDeviceRunError, SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceSpace,
+    SyncDeviceStepName,
 };
 use ritornel_device::{
     Digest, Expected, ObjectKey, ObjectKeyKind, ObjectPath, RootMarker, Signature, Token,
@@ -633,7 +634,7 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     });
     let rev1 = save(preview(1, vec![conflict.clone()]));
     assert_eq!(save(preview(1, vec![conflict.clone()])), rev1);
-    let rows = at.servers.sync_plan_rows(at.target, rev1).unwrap().unwrap();
+    let rows = at.servers.sync_plan_rows(at.target, rev1).unwrap();
     assert_eq!((rows.len(), &rows[0].path), (1, &conflict.path));
     let command = |n: u8| Command {
         id: Id::from_bytes([n; 16]),
@@ -678,11 +679,8 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     assert!(choose(1, rev1, SyncDeviceChoice::Skip).unwrap().is_some());
     let rev3 = save(preview(2, Vec::new()));
     assert!(rev3 > rev2);
-    assert_eq!(at.servers.sync_plan_rows(at.target, rev2).unwrap(), None);
-    assert_eq!(
-        at.servers.sync_plan_rows(at.target, rev3).unwrap(),
-        Some(Vec::new())
-    );
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev2), None);
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev3), Some(Vec::new()));
     // It is of the file that is recorded: once that is another, it has been
     // carried out, and its own record is let go of when there is one.
     let recorded = |object: i64| Baseline {
@@ -702,12 +700,12 @@ fn a_previews_revision_moves_with_what_it_does_and_its_choices_outlive_it() {
     assert_eq!(choices(live_object).len(), 1);
     assert_eq!(choices(live_object)[0].choice, SyncDeviceChoice::KeepDevice);
     assert!(choices(live_object + 1).is_empty());
-    at.servers.choices_carried_out(at.target).unwrap();
+    at.servers.choices_carried_out(at.target);
     assert!(choices(live_object).is_empty());
     let rev4 = save(preview(3, vec![conflict.clone()]));
     assert!(rev4 > rev3);
     assert!(choose(3, rev4, SyncDeviceChoice::Skip).unwrap().is_some());
-    at.servers.choices_carried_out(at.target).unwrap();
+    at.servers.choices_carried_out(at.target);
     assert_eq!(choices(live_object).len(), 1);
     at.library.forget_sync_target(request(), at.target).unwrap();
     at.servers.delete_sync_plan(at.target).unwrap();
@@ -931,9 +929,27 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
 #[test]
 fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     let at = rig();
-    let cache = |room: &str, wanted: &str| TargetCache {
-        room_json: room.to_owned(),
-        wanted_json: wanted.to_owned(),
+    let cache = |tracks: u64| TargetCache {
+        room: SyncDeviceRoom {
+            capacity_bytes: 100,
+            limit_bytes: None,
+            reserve_bytes: 0,
+            now: SyncDeviceSpace {
+                managed_bytes: 10,
+                unmanaged_bytes: 0,
+                free_bytes: 90,
+            },
+            after: None,
+            over_bytes: None,
+            basis: SyncDeviceBasis::LastSeen,
+        },
+        wanted: vec![(
+            Id::from_bytes([1; 16]),
+            SyncDeviceAmount {
+                tracks,
+                ..SyncDeviceAmount::default()
+            },
+        )],
     };
     let preview = |fingerprint: u8| PlanPreview {
         fingerprint: [fingerprint; 32],
@@ -941,22 +957,14 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
         basis: SyncDeviceBasis::Live,
         fits: true,
         summary_json: "{}".to_owned(),
-        cache: Some(cache(r#"{"basis":"lastSeen"}"#, "[1]")),
+        cache: Some(cache(1)),
         rows: vec![row(1, Kind::Add, Reason::Rule)],
         choice_generation: None,
     };
     let rev1 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
-    assert!(
-        at.servers
-            .sync_plan_rows(at.target, rev1)
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(
-        at.servers.sync_target_cache(at.target).unwrap(),
-        Some(cache(r#"{"basis":"lastSeen"}"#, "[1]"))
-    );
+    assert!(at.servers.sync_plan_rows(at.target, rev1).is_some());
+    assert_eq!(at.servers.sync_target_cache(at.target), Some(cache(1)));
 
     // Wrong fingerprint or wrong revision leaves the plan untouched.
     assert!(
@@ -975,20 +983,12 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     // updating `sync_target_cache` in the same transaction.
     assert!(
         at.servers
-            .consume_sync_plan(
-                at.target,
-                rev1,
-                Some([1; 32]),
-                Some(cache(r#"{"basis":"lastSeen"}"#, "[2]")),
-            )
+            .consume_sync_plan(at.target, rev1, Some([1; 32]), Some(cache(2)),)
             .unwrap()
     );
     assert!(at.servers.sync_plan(at.target).unwrap().is_none());
-    assert_eq!(at.servers.sync_plan_rows(at.target, rev1).unwrap(), None);
-    assert_eq!(
-        at.servers.sync_target_cache(at.target).unwrap(),
-        Some(cache(r#"{"basis":"lastSeen"}"#, "[2]"))
-    );
+    assert_eq!(at.servers.sync_plan_rows(at.target, rev1), None);
+    assert_eq!(at.servers.sync_target_cache(at.target), Some(cache(2)));
     // A second consume on the same revision returns false.
     assert!(
         !at.servers
@@ -1001,17 +1001,12 @@ fn consuming_a_preview_deletes_it_preserves_cache_and_forces_a_new_revision() {
     let rev2 = at.servers.save_sync_plan(at.target, preview(1)).unwrap();
     assert!(rev2 > rev1);
     assert!(at.servers.sync_plan(at.target).unwrap().is_some());
-    assert!(
-        at.servers
-            .sync_plan_rows(at.target, rev2)
-            .unwrap()
-            .is_some()
-    );
+    assert!(at.servers.sync_plan_rows(at.target, rev2).is_some());
 
     // `clear_sync_plan` drops the plan row without touching `sync_target_cache`.
-    at.servers.clear_sync_plan(at.target).unwrap();
+    at.servers.clear_sync_plan(at.target);
     assert!(at.servers.sync_plan(at.target).unwrap().is_none());
-    assert!(at.servers.sync_target_cache(at.target).unwrap().is_some());
+    assert!(at.servers.sync_target_cache(at.target).is_some());
 }
 
 #[test]

@@ -137,7 +137,7 @@ impl Core {
             Some(lib) => {
                 let lib_sizes = db_file_sizes(&self.dir.library_db());
                 let summary = lib
-                    .inspect_db(lib_sizes)
+                    .ops_db(lib_sizes)
                     .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?;
                 let queues = lib
                     .queue_depths()
@@ -168,7 +168,7 @@ impl Core {
         })
     }
 
-    /// `inspect.table`: paged read-only view of an allowlisted table.
+    /// `inspect.table`: paged read-only view of a browsable table.
     pub(super) fn inspect_table(
         &self,
         stores: &Stores,
@@ -195,8 +195,7 @@ impl Core {
                     }
                     return Err(no_library());
                 };
-                lib.inspect_table(params, show_paths)
-                    .map_err(map_inspect_error)
+                lib.ops_table(params).map_err(map_inspect_error)
             }
         }
     }

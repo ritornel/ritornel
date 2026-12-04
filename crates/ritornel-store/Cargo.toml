@@ -23,6 +23,9 @@ default = []
 # Deterministic synchronization hooks used by downstream integration tests.
 test-helpers = []
 
+[build-dependencies]
+toml = { version = "1.2.1", default-features = false, features = ["std", "parse", "serde"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

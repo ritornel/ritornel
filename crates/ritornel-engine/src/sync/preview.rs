@@ -9,8 +9,8 @@ use std::sync::PoisonError;
 
 use ritornel_contract::{
     Format, SyncDeviceActionErrorCode, SyncDeviceActionKind as Kind,
-    SyncDeviceActionReason as Reason, SyncDeviceBasis, SyncDeviceChoice, SyncDeviceHow,
-    SyncDeviceResolution,
+    SyncDeviceActionReason as Reason, SyncDeviceAmount, SyncDeviceBasis, SyncDeviceChoice,
+    SyncDeviceHow, SyncDeviceResolution, SyncDeviceRoom,
 };
 use serde::{Deserialize, Serialize};
 
@@ -188,10 +188,10 @@ pub fn group_key(name: &str) -> String {
 /// stay steady while a plan is absent during a run or post-run read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetCache {
-    /// Serialized `SyncDeviceRoom` (`LastSeen`, without `after`/`over_bytes`).
-    pub room_json: String,
-    /// Serialized `Vec<(Id, SyncDeviceAmount)>`.
-    pub wanted_json: String,
+    /// The room as last seen: `LastSeen`, without `after`/`over_bytes`.
+    pub room: SyncDeviceRoom,
+    /// What each rule wanted.
+    pub wanted: Vec<(Id, SyncDeviceAmount)>,
 }
 
 /// A preview to keep.
@@ -483,22 +483,21 @@ impl ServerStore {
     /// Drops a target's stored preview without touching its choices, eject
     /// state, or last-seen room/wanted cache (used on startup recovery when
     /// closing a crash-interrupted open run).
-    pub fn clear_sync_plan(&self, target: Id) -> Result<(), Error> {
+    pub fn clear_sync_plan(&self, target: Id) {
         let mut state = self
             .sync_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.plans.remove(&target);
-        Ok(())
     }
 
     /// The last-seen room and per-rule wanted amounts cached for `target`.
-    pub fn sync_target_cache(&self, target: Id) -> Result<Option<TargetCache>, Error> {
+    pub fn sync_target_cache(&self, target: Id) -> Option<TargetCache> {
         let state = self
             .sync_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(state.target_cache.get(&target).cloned())
+        state.target_cache.get(&target).cloned()
     }
 
     /// The preview of a target's next sync, where one was made.
@@ -517,16 +516,16 @@ impl ServerStore {
 
     /// The actions of the preview at `revision`, in order: `None` where that
     /// is no longer the preview.
-    pub fn sync_plan_rows(&self, target: Id, revision: u64) -> Result<Option<Vec<PlanRow>>, Error> {
+    pub fn sync_plan_rows(&self, target: Id, revision: u64) -> Option<Vec<PlanRow>> {
         let state = self
             .sync_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(state
+        state
             .plans
             .get(&target)
             .filter(|plan| plan.revision == revision)
-            .map(|plan| plan.rows.clone()))
+            .map(|plan| plan.rows.clone())
     }
 
     /// Forgets a target's in-memory preview, cached display state, ephemeral
@@ -841,13 +840,12 @@ impl ServerStore {
     /// Lets go of the ephemeral choices that a run which did all of it has left
     /// nothing for: those that destroy or give up a file. Durable `skip`
     /// choices in `library.db` stay for as long as their conflict does.
-    pub fn choices_carried_out(&self, target: Id) -> Result<(), Error> {
+    pub fn choices_carried_out(&self, target: Id) {
         let mut state = self
             .sync_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.ephemeral_choices.retain(|(t, _), _| *t != target);
-        Ok(())
     }
 
     /// Whether a command of this server's own was carried out before.
