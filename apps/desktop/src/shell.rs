@@ -72,6 +72,9 @@ struct Carry {
     /// on their page: whether each end is round, and the picture at the end
     /// it flies to, which comes in over the one it leaves on the way.
     round: (bool, bool),
+    /// How much of an album page's cover shadow each end casts: that cover
+    /// casts it all, and a tile none.
+    shadow: (f32, f32),
     to_image: Option<Arc<RenderImage>>,
     target: Target,
     phase: Phase,
@@ -720,6 +723,7 @@ impl Shell {
                     from: takeoff.from,
                     radius: (10., 12.),
                     round: (false, false),
+                    shadow: (0., 1.),
                     to_image: None,
                     target: Target::Album(album.clone()),
                     phase: Phase::Waiting,
@@ -877,6 +881,7 @@ impl Shell {
                     from,
                     radius: (0., 0.),
                     round: (true, false),
+                    shadow: (0., 0.),
                     to_image: None,
                     target: Target::Portrait(page.clone()),
                     phase: Phase::Waiting,
@@ -969,6 +974,7 @@ impl Shell {
             from: Self::portrait_bounds(self.width, top),
             radius: (0., 0.),
             round: (false, true),
+            shadow: (0., 0.),
             to_image: image,
             target: Target::Wall(index),
             phase: Phase::Waiting,
@@ -1048,6 +1054,7 @@ impl Shell {
             from,
             radius: (12., 10.),
             round: (false, false),
+            shadow: (1., 0.),
             to_image: None,
             target: Target::Nowhere,
             phase: Phase::Waiting,
@@ -1963,6 +1970,31 @@ impl Render for Shell {
             } else {
                 let radius = lerp(carry.radius.0, carry.radius.1, along);
                 let side = f32::from(bounds.size.width);
+                // The album's cover shadow comes in or goes out on the way,
+                // as large as the cover is against the album's, so that it is
+                // there already when the album's own cover takes its place.
+                let cast = lerp(carry.shadow.0, carry.shadow.1, along);
+                let album_side = match carry.phase {
+                    Phase::Flying { to, .. } | Phase::Holding { to }
+                        if carry.shadow.1 > carry.shadow.0 =>
+                    {
+                        to.size.width
+                    }
+                    _ => carry.from.size.width,
+                };
+                let scale = side / f32::from(album_side).max(1.);
+                let shadows = crate::banner::cover_shadow()
+                    .into_iter()
+                    .filter(|_| cast > 0.)
+                    .map(|mut shadow| {
+                        shadow.offset *= scale;
+                        shadow.blur_radius *= scale;
+                        // Faster than the cover where it fades in place:
+                        // GPUI draws the shadow under the cover too.
+                        shadow.color.a *= cast * opacity;
+                        shadow
+                    })
+                    .collect();
                 let mut cover = div()
                     .absolute()
                     .left(bounds.origin.x)
@@ -1970,6 +2002,7 @@ impl Render for Shell {
                     .size(px(side))
                     .rounded(px(radius))
                     .opacity(opacity)
+                    .shadow(shadows)
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(carry.ground.0, 0.),
