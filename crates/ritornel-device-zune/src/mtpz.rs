@@ -19,7 +19,7 @@
 
 use std::io;
 use std::path::Path;
-#[cfg(feature = "bundled-mtpz-keys")]
+#[cfg(any(test, feature = "bundled-mtpz-keys"))]
 use std::sync::OnceLock;
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
@@ -43,7 +43,7 @@ const MTPZ_DATA_ENV: &str = "RITORNEL_MTPZ_DATA";
 
 #[derive(Clone)]
 struct MtpzKeys {
-    #[cfg(all(test, feature = "bundled-mtpz-keys"))]
+    #[cfg(test)]
     e: BigUint,
     n: BigUint,
     d: BigUint,
@@ -116,7 +116,7 @@ impl MtpzKeys {
         }
 
         Ok(Self {
-            #[cfg(all(test, feature = "bundled-mtpz-keys"))]
+            #[cfg(test)]
             e,
             n,
             d,
@@ -510,7 +510,15 @@ fn enable_trusted_params(hash: &[u8; 20]) -> Result<[u32; 4]> {
 /// Executes the MTPZ handshake on an already-open PTP session.
 pub(crate) fn perform_handshake(transport: &mut dyn PtpTransport) -> Result<()> {
     let keys = load_keys()?;
+    perform_handshake_with_keys(transport, &keys)
+}
 
+#[cfg(test)]
+pub(crate) fn perform_test_handshake(transport: &mut dyn PtpTransport) -> Result<()> {
+    perform_handshake_with_keys(transport, test_keys::keys())
+}
+
+fn perform_handshake_with_keys(transport: &mut dyn PtpTransport, keys: &MtpzKeys) -> Result<()> {
     // 1. Identify as an MTPZ initiator.
     transport.set_device_prop_string(DEV_PROP_SESSION_INITIATOR, SESSION_INITIATOR)?;
 
@@ -522,14 +530,14 @@ pub(crate) fn perform_handshake(transport: &mut dyn PtpTransport) -> Result<()> 
     let mut random = [0u8; 16];
     getrandom::fill(&mut random)
         .map_err(|err| DeviceError::Io(io::Error::other(format!("OS randomness failed: {err}"))))?;
-    let acm = make_application_certificate_message(&keys, &random)?;
+    let acm = make_application_certificate_message(keys, &random)?;
     let (code, _) = transport.execute_with_send(OP_SEND_WMDRMPD_APP_REQUEST, &[], &acm)?;
     check_response(code, "SendWMDRMPDAppRequest(ACM)")?;
 
     // 4. Receive and decrypt the device's handshake response.
     let (code, _, data) = transport.execute_with_receive(OP_GET_WMDRMPD_APP_RESPONSE, &[])?;
     check_response(code, "GetWMDRMPDAppResponse")?;
-    let hash = parse_handshake_response(&keys, &data, &random)?;
+    let hash = parse_handshake_response(keys, &data, &random)?;
 
     // 5. Send CMAC confirmation message.
     let conf = make_confirmation_message(&hash)?;
@@ -549,16 +557,128 @@ pub(crate) fn end_handshake(transport: &mut dyn PtpTransport) {
     let _ = transport.execute(OP_END_TRUSTED_APP_SESSION, &[]);
 }
 
+/// Ephemeral 1024-bit RSA test keypair generated once per test process so
+/// offline MTPZ handshake and session tests never depend on `bundled-mtpz-keys`
+/// or embedded private keys.
+#[cfg(test)]
+mod test_keys {
+    use super::*;
+
+    const SMALL_PRIMES: &[u32] = &[
+        3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+        97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181,
+        191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251,
+    ];
+
+    fn is_probable_prime(n: &BigUint) -> bool {
+        let zero = BigUint::from(0u32);
+        let one = BigUint::from(1u32);
+        for &p in SMALL_PRIMES {
+            if (n % p) == zero {
+                return false;
+            }
+        }
+        let n_minus_1 = n - &one;
+        let s = n_minus_1.trailing_zeros().unwrap_or(0);
+        let d = &n_minus_1 >> s;
+        for base in [2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            let mut x = BigUint::from(base).modpow(&d, n);
+            if x == one || x == n_minus_1 {
+                continue;
+            }
+            let mut passed = false;
+            for _ in 1..s {
+                x = (&x * &x) % n;
+                if x == n_minus_1 {
+                    passed = true;
+                    break;
+                }
+            }
+            if !passed {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn random_512_bit_prime() -> BigUint {
+        loop {
+            let mut bytes = [0u8; RSA_BYTES / 2];
+            getrandom::fill(&mut bytes).unwrap();
+            // Setting the top two bits guarantees p * q is strictly in
+            // [2^1023, 2^1024), so the modulus is always 128 bytes with MSB 1.
+            bytes[0] |= 0xc0;
+            bytes[RSA_BYTES / 2 - 1] |= 1;
+            let mut candidate = BigUint::from_bytes_be(&bytes);
+            while candidate.bits() == (RSA_BYTES * 4) as u64 {
+                if is_probable_prime(&candidate) {
+                    return candidate;
+                }
+                candidate += 2u32;
+            }
+        }
+    }
+
+    fn encode_fixed_hex(val: &BigUint, byte_len: usize) -> String {
+        let raw = val.to_bytes_be();
+        assert!(raw.len() <= byte_len);
+        let mut padded = vec![0u8; byte_len];
+        padded[byte_len - raw.len()..].copy_from_slice(&raw);
+        let mut out = String::with_capacity(byte_len * 2);
+        for byte in padded {
+            use std::fmt::Write as _;
+            write!(&mut out, "{byte:02x}").unwrap();
+        }
+        out
+    }
+
+    fn bundle() -> &'static (String, MtpzKeys) {
+        static BUNDLE: OnceLock<(String, MtpzKeys)> = OnceLock::new();
+        BUNDLE.get_or_init(|| {
+            let e = BigUint::from(0x0001_0001_u32);
+            loop {
+                let p = random_512_bit_prime();
+                let q = random_512_bit_prime();
+                if p == q {
+                    continue;
+                }
+                let phi = (&p - 1u32) * (&q - 1u32);
+                let Some(d) = e.modinv(&phi) else {
+                    continue;
+                };
+                let n = &p * &q;
+                let text = format!(
+                    "10001\n{}\n{}\n{}\n02{}\n",
+                    "00".repeat(ENCRYPTION_KEY_BYTES),
+                    encode_fixed_hex(&n, RSA_BYTES),
+                    encode_fixed_hex(&d, RSA_BYTES),
+                    "11".repeat(CERTS_TOTAL_LEN - 1),
+                );
+                let parsed = MtpzKeys::parse(&text).unwrap();
+                return (text, parsed);
+            }
+        })
+    }
+
+    pub(super) fn keys() -> &'static MtpzKeys {
+        &bundle().1
+    }
+
+    pub(super) fn mtpz_data() -> &'static str {
+        &bundle().0
+    }
+}
+
 /// Test-only helper for building a valid device-side MTPZ handshake response
-/// encrypted under the bundled public key, used by both unit tests and the
-/// in-memory fake Zune responder.
-#[cfg(all(test, feature = "bundled-mtpz-keys"))]
+/// encrypted under the ephemeral test public key, used by both unit tests and
+/// the in-memory fake Zune responder.
+#[cfg(test)]
 pub(crate) fn build_test_device_response(
     host_random: &[u8; 16],
     aes_key: &[u8; 16],
     mac_hash: &[u8; 32],
 ) -> Vec<u8> {
-    let keys = bundled_keys().unwrap();
+    let keys = test_keys::keys();
 
     // Assemble plaintext device message (832 bytes, padded with zeroes).
     let mut plain = Vec::with_capacity(HANDSHAKE_ENCRYPTED_LEN);
@@ -673,6 +793,26 @@ mod tests {
         assert!(MtpzKeys::parse(&mismatched).is_err());
     }
 
+    #[test]
+    fn ephemeral_mtpz_data_parses_with_comments_and_satisfies_invariants() {
+        let keys = test_keys::keys();
+        assert_eq!(keys.e, BigUint::from(0x0001_0001_u32));
+        assert_eq!(keys.n.to_bytes_be().len(), RSA_BYTES);
+        assert_eq!(keys.certs.len(), CERTS_TOTAL_LEN);
+        assert_eq!(keys.certs[0], 0x02);
+
+        // Annotated copy with CRLF and comments parses identically.
+        let annotated = format!(
+            "# comment\r\n\r\n{}",
+            test_keys::mtpz_data().replace('\n', "\r\n")
+        );
+        let parsed = MtpzKeys::parse(&annotated).unwrap();
+        assert_eq!(parsed.e, keys.e);
+        assert_eq!(parsed.n, keys.n);
+        assert_eq!(parsed.d, keys.d);
+        assert_eq!(parsed.certs, keys.certs);
+    }
+
     #[cfg(feature = "bundled-mtpz-keys")]
     #[test]
     fn bundled_mtpz_data_parses_with_comments_and_satisfies_invariants() {
@@ -694,10 +834,9 @@ mod tests {
         assert_eq!(parsed.certs, keys.certs);
     }
 
-    #[cfg(feature = "bundled-mtpz-keys")]
     #[test]
     fn acm_signature_verifies_with_public_key_and_matches_expected_layout() {
-        let keys = bundled_keys().unwrap();
+        let keys = test_keys::keys();
         let random = [0x11; 16];
         let acm = make_application_certificate_message(keys, &random).unwrap();
         assert_eq!(acm.len(), ACM_TOTAL_LEN);
@@ -744,10 +883,9 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "bundled-mtpz-keys")]
     #[test]
     fn handshake_response_decrypts_and_computes_confirmation_and_unlock_params() {
-        let keys = bundled_keys().unwrap();
+        let keys = test_keys::keys();
         let random = [0x11; 16];
         let aes_key = [0x33; 16];
         let mac_hash: [u8; 32] = [
@@ -779,9 +917,8 @@ mod tests {
         assert!(parse_handshake_response(keys, &response[..20], &random).is_err());
     }
 
-    #[cfg(feature = "bundled-mtpz-keys")]
     fn encrypt_custom_plaintext(plain_in: &[u8], aes_key: &[u8; 16]) -> Vec<u8> {
-        let keys = bundled_keys().unwrap();
+        let keys = test_keys::keys();
         let mut plain = plain_in.to_vec();
         plain.resize(HANDSHAKE_ENCRYPTED_LEN, 0);
         let cipher = Aes128::new(aes_key.into());
@@ -818,10 +955,9 @@ mod tests {
         out
     }
 
-    #[cfg(feature = "bundled-mtpz-keys")]
     #[test]
     fn malformed_inner_handshake_lengths_are_rejected_without_panicking() {
-        let keys = bundled_keys().unwrap();
+        let keys = test_keys::keys();
         let random = [0x11; 16];
         let aes_key = [0x44; 16];
 
