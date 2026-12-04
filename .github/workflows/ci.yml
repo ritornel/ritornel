@@ -126,8 +126,14 @@ jobs:
               r"^(?:docs/.*|[^/]*\.md|\.agents/.*\.md|LICENSE|LICENSES/.*)\Z",
               re.DOTALL,
           )
+          # On fast-linux PRs, run linux-desktop for desktop, client/contract,
+          # and server startup/transport/session paths; full-matrix covers
+          # broader server/engine edits.
           desktop_re = re.compile(
               r"^(?:apps/desktop/|crates/ritornel-(?:client|contract|build|windows)/|"
+              r"apps/server/(?:Cargo\.toml\Z|"
+              r"src/(?:main|lib|serve|cli|config|data_dir|lock|server_json|credential|listener|transport|session|preparing|server)\.rs\Z|"
+              r"src/(?:listener|platform)/)|"
               r"scripts/(?:desktop\.|hidden-display\.sh|wait-for-server\.sh|install\.sh|tests/)|"
               r"Cargo\.(?:toml|lock)\Z|rust-toolchain\.toml\Z|mise\.toml\Z|\.config/)",
               re.DOTALL,
@@ -447,7 +453,7 @@ jobs:
       needs.plan.outputs.tier == 'full-matrix' ||
       (needs.plan.outputs.tier == 'fast-linux' && needs.plan.outputs.desktop_changed == 'true')
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
@@ -456,8 +462,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          packages: lld pkg-config libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
-          workspaces: apps/desktop
+          packages: lld pkg-config libasound2-dev libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+          workspaces: |
+            .
+            apps/desktop
           shared-key: linux-desktop
       - name: Desktop debug check
         run: mise run desktop:check
@@ -502,14 +510,16 @@ jobs:
     needs: plan
     if: needs.plan.outputs.tier == 'full-matrix'
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          workspaces: apps/desktop
+          workspaces: |
+            .
+            apps/desktop
           shared-key: macos-desktop
       - name: Desktop debug check
         run: mise run desktop:check
@@ -542,14 +552,16 @@ jobs:
     needs: plan
     if: needs.plan.outputs.tier == 'full-matrix'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          workspaces: apps/desktop
+          workspaces: |
+            .
+            apps/desktop
           shared-key: windows-desktop
       - name: Desktop debug check
         run: mise run desktop:check

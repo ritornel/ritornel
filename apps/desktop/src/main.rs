@@ -47,6 +47,8 @@ mod record;
 mod remember;
 mod script;
 mod search;
+#[cfg(test)]
+mod server_tests;
 mod settings;
 mod shell;
 mod speaker;

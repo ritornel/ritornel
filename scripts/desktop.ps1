@@ -53,6 +53,29 @@ function Build-Server([string[]]$Packages = @('ritornel-server')) {
     Assert-Exit
 }
 
+# Builds the debug `ritornel-server` binary (default features, matching
+# `mise run test` and `app`) for desktop real-server tests and returns its path.
+function Build-TestServer {
+    $lines = cargo build --locked --manifest-path "$root\Cargo.toml" `
+        --package ritornel-server --bin ritornel-server `
+        --message-format=json-render-diagnostics
+    Assert-Exit
+    $bin = $lines |
+        ForEach-Object {
+            if ($_.StartsWith('{')) { $_ | ConvertFrom-Json }
+        } |
+        Where-Object {
+            $_.reason -eq 'compiler-artifact' -and
+            $_.target.name -eq 'ritornel-server' -and
+            $_.executable
+        } |
+        Select-Object -Last 1 -ExpandProperty executable
+    if (-not $bin -or -not (Test-Path $bin -PathType Leaf)) {
+        throw 'Could not locate built ritornel-server binary for desktop tests.'
+    }
+    $bin
+}
+
 function Build-App {
     cargo build --locked --release --quiet --manifest-path "$app\Cargo.toml"
     Assert-Exit
@@ -116,8 +139,14 @@ switch ($Command) {
             $env:RUSTDOCFLAGS = $prevRustdocFlags
         }
         $nextestProfile = if ($env:NEXTEST_PROFILE) { $env:NEXTEST_PROFILE } else { 'ci' }
-        cargo nextest run --locked --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
-        Assert-Exit
+        $prevTestServerBin = $env:RITORNEL_TEST_SERVER_BIN
+        try {
+            $env:RITORNEL_TEST_SERVER_BIN = Build-TestServer
+            cargo nextest run --locked --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
+            Assert-Exit
+        } finally {
+            $env:RITORNEL_TEST_SERVER_BIN = $prevTestServerBin
+        }
         $tree = cargo tree --locked --manifest-path "$app\Cargo.toml" --target x86_64-unknown-linux-gnu --edges normal --invert gpui-pre-linux --depth 0
         Assert-Exit
         if (-not ($tree | Select-String -SimpleMatch 'github.com/ritornel/gpui' -Quiet)) {

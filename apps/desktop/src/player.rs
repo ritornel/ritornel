@@ -20,10 +20,9 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
-    AlbumGet, EventsSubscribe, EventsUnsubscribe, ListClose, ListOpen, Method, PlaybackGet,
-    PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
-    PlaybackSetMediaTarget, PlaybackSkip, QueueAdd, QueueMove, QueueRemove, QueueWindow,
-    RatingsSet,
+    AlbumGet, ListClose, ListOpen, Method, PlaybackGet, PlaybackJump, PlaybackPause, PlaybackPlay,
+    PlaybackResume, PlaybackSeek, PlaybackSet, PlaybackSetMediaTarget, PlaybackSkip, QueueAdd,
+    QueueMove, QueueRemove, QueueWindow, RatingsSet,
 };
 use ritornel_contract::{
     AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, ListKind,
@@ -31,8 +30,8 @@ use ritornel_contract::{
     PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackState, PlaybackStatus, Predicate, ProgressEvent, Query,
     QueueAddParams, QueueEntry, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams,
-    QueueWindowParams, RatingSetParams, Repeat, SkipDirection, Sort, SortKey, Topic, TopicsParams,
-    TrackSummary, ViewParams,
+    QueueWindowParams, RatingSetParams, Repeat, SkipDirection, Sort, SortKey, Topic, TrackSummary,
+    ViewParams,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -336,10 +335,6 @@ async fn follow_places(
     mut wanted: watch::Receiver<Option<Id>>,
     followed: mpsc::UnboundedSender<Id>,
 ) {
-    let topics = |player| TopicsParams {
-        player: Some(player),
-        topics: PLACE_TOPICS.to_vec(),
-    };
     let mut held: Option<Id> = None;
     let mut keys: Option<Id> = None;
     loop {
@@ -353,10 +348,10 @@ async fn follow_places(
         }
         if want != held {
             if let Some(old) = held.take() {
-                let _ = client.call::<EventsUnsubscribe>(&topics(old)).await;
+                let _ = client.unsubscribe_player(old, &PLACE_TOPICS).await;
             }
             if let Some(new) = want {
-                if client.call::<EventsSubscribe>(&topics(new)).await.is_ok() {
+                if client.subscribe_player(new, &PLACE_TOPICS).await.is_ok() {
                     held = Some(new);
                     let _ = followed.send(new);
                 } else {
@@ -370,7 +365,7 @@ async fn follow_places(
         }
         if wanted.changed().await.is_err() {
             if let Some(old) = held {
-                let _ = client.call::<EventsUnsubscribe>(&topics(old)).await;
+                let _ = client.unsubscribe_player(old, &PLACE_TOPICS).await;
             }
             return;
         }

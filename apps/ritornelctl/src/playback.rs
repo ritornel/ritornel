@@ -9,16 +9,15 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    EventsSubscribe, PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek,
-    PlaybackSet, PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod,
-    SourcesTracks,
+    PlaybackGet, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
+    PlaybackSkip, PlaybackStop, PlayersListCall, QueueWindow as QueueWindowMethod, SourcesTracks,
 };
 use ritornel_client::contract::{
     ContextKind, Event, Id, OutputInfo, OutputMode, OutputProblem, OutputProblemReason,
     PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams,
     PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
     PlayerInfo, QueueWindow, QueueWindowParams, Repeat, SkipDirection, SourcesTracksParams, Topic,
-    TopicsParams, TrackSummary,
+    TrackSummary,
 };
 use ritornel_client::local;
 
@@ -352,14 +351,11 @@ pub(crate) fn play(
             })
             .await?;
         if follow {
-            client
-                .call::<EventsSubscribe>(&TopicsParams {
-                    player,
-                    topics: vec![Topic::Playback],
-                })
-                .await?;
-            if player.is_some() {
+            if let Some(id) = player {
+                client.subscribe_player(id, &[Topic::Playback]).await?;
                 client.subscribe(&[Topic::Players]).await?;
+            } else {
+                client.subscribe(&[Topic::Playback]).await?;
             }
         }
         let mut now = state(client, player).await?;

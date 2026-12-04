@@ -82,6 +82,34 @@ gpui() {
     cargo "$1" --manifest-path "$app/Cargo.toml" "${@:2}"
 }
 
+# Builds the debug `ritornel-server` binary for desktop real-server tests and
+# prints its path. Uses default features (matching `mise run test` and `app`),
+# falling back to headless features on Linux only when ALSA dev files are absent.
+build_test_server() {
+    local out bin
+    local feature_args=()
+    if [[ $system == Linux ]] && ! pkg-config --exists alsa 2>/dev/null; then
+        feature_args=(--no-default-features --features musicbrainz,portable-sync,extra-image-formats)
+    fi
+    out=$(
+        cd "$root" && cargo build --locked --package ritornel-server --bin ritornel-server \
+            ${feature_args[@]+"${feature_args[@]}"} \
+            --message-format=json-render-diagnostics
+    ) || return 1
+    bin=$(
+        printf '%s\n' "$out" \
+            | grep '"reason":"compiler-artifact"' \
+            | grep '"name":"ritornel-server"' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' \
+            | tail -1
+    )
+    if [[ -z $bin || ! -f $bin ]]; then
+        echo "Could not locate built ritornel-server binary for desktop tests." >&2
+        exit 1
+    fi
+    printf '%s\n' "$bin"
+}
+
 # serve: starts a silent server on the invented library, stopped when this
 # script ends, and waits until it can be found.
 serve() {
@@ -111,7 +139,8 @@ case "${1:-}" in
         gpui fmt --check
         gpui clippy --locked --all-targets -- -D warnings
         RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --no-deps --document-private-items
-        cargo nextest run --locked --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
+        test_server=$(build_test_server)
+        RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
         # GPUI's Linux backend comes from Ritornel's patched copy. A
         # [patch] that no longer matches the pins is only a warning: Cargo
         # takes the published crate and records the patch as unused. So the

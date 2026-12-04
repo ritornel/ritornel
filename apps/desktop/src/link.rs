@@ -199,6 +199,21 @@ const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
 const OUTPUT_VAR: &str = "RITORNEL_TEST_OUTPUT";
 
 impl Link {
+    fn empty(launcher: Option<Arc<Launcher>>, apart: Option<Arc<Program>>) -> Self {
+        Self {
+            state: State::Looking,
+            launcher,
+            apart,
+            pending: Arc::default(),
+            looking: false,
+            attempt: None,
+            restating: 0,
+            connected_before: false,
+            preparing: None,
+            watching: None,
+        }
+    }
+
     pub(crate) fn new(data_dir: Option<&Path>, cx: &mut Context<Self>) -> Self {
         let env = |name: &str| std::env::var_os(name);
         let program = std::env::current_exe()
@@ -222,18 +237,7 @@ impl Link {
         let launcher = local::data_dir(data_dir, &env)
             .ok()
             .map(|dir| Arc::new(Launcher::new(dir, held)));
-        let mut link = Self {
-            state: State::Looking,
-            launcher,
-            apart,
-            pending: Arc::default(),
-            looking: false,
-            attempt: None,
-            restating: 0,
-            connected_before: false,
-            preparing: None,
-            watching: None,
-        };
+        let mut link = Self::empty(launcher, apart);
         link.look(cx);
         link
     }
@@ -698,17 +702,18 @@ async fn find_or_start(
 /// A link that never looks for a server, for tests of views that hold one.
 #[cfg(test)]
 pub(crate) fn unlinked(cx: &mut gpui::App) -> gpui::Entity<Link> {
-    cx.new(|_| Link {
-        state: State::Looking,
-        launcher: None,
-        apart: None,
-        pending: Arc::default(),
-        looking: false,
-        attempt: None,
-        restating: 0,
-        connected_before: false,
-        preparing: None,
-        watching: None,
+    cx.new(|_| Link::empty(None, None))
+}
+
+/// A link bound to an explicit test `Launcher`, exercising the owned
+/// readiness-pipe `find_or_start` -> `Net::open` -> `Link::connected` path
+/// across platforms without consulting `current_exe()`.
+#[cfg(test)]
+pub(crate) fn with_launcher(launcher: Arc<Launcher>, cx: &mut gpui::App) -> gpui::Entity<Link> {
+    cx.new(|cx| {
+        let mut link = Link::empty(Some(launcher), None);
+        link.look(cx);
+        link
     })
 }
 

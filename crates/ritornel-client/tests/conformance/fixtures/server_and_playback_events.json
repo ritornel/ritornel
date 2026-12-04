@@ -1,0 +1,357 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": 14,
+  "name": "server_and_playback_events",
+  "description": "Real ritornel-server Servers, Library, Queue, and Playback event stream updating descriptor state and monotonic playback revisions.",
+  "sessions": [
+    {
+      "steps": [
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "server.hello",
+            "params": {
+              "contractVersion": 14,
+              "kind": "cli",
+              "minContractVersion": 14,
+              "name": "conformance-client",
+              "version": "0.1.0"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "artSizes": [
+                64,
+                96,
+                128,
+                192,
+                256,
+                384,
+                512,
+                768,
+                1024
+              ],
+              "capabilities": [
+                "events.servers",
+                "events.library",
+                "lists",
+                "media.art",
+                "link",
+                "playback",
+                "corrections.lookup"
+              ],
+              "contractVersion": 14,
+              "limits": {
+                "maxMessageBytes": 1048576,
+                "maxViews": 16,
+                "maxWindowRows": 500,
+                "viewIdleMs": 600000
+              },
+              "lists": [
+                {
+                  "kind": "artists",
+                  "predicates": [],
+                  "sorts": [
+                    "name"
+                  ]
+                },
+                {
+                  "kind": "albums",
+                  "predicates": [
+                    "by_artist",
+                    "with_artist",
+                    "rated_at_least",
+                    "added_within",
+                    "played_within",
+                    "of_kind",
+                    "artists",
+                    "albums",
+                    "all"
+                  ],
+                  "sorts": [
+                    "artist",
+                    "title",
+                    "year",
+                    "added",
+                    "discography",
+                    "plays"
+                  ]
+                },
+                {
+                  "kind": "songs",
+                  "predicates": [
+                    "by_artist",
+                    "no_record",
+                    "rated_at_least",
+                    "added_within",
+                    "played_within",
+                    "of_kind",
+                    "artists",
+                    "albums",
+                    "tracks",
+                    "all"
+                  ],
+                  "sorts": [
+                    "title",
+                    "album",
+                    "plays"
+                  ]
+                }
+              ],
+              "minContractVersion": 14,
+              "name": "Conformance Hub",
+              "permissions": [
+                "library:read",
+                "library:write",
+                "playback:control",
+                "status:read",
+                "folders:manage",
+                "server:manage",
+                "services:connect",
+                "access:manage"
+              ],
+              "publicKey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "revision": 1,
+              "role": "unassigned",
+              "serverId": "00000000-0000-7000-8000-000000000001",
+              "tokenRole": "owner"
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 2,
+            "jsonrpc": "2.0",
+            "method": "events.subscribe",
+            "params": {
+              "topics": [
+                "servers",
+                "playback",
+                "library",
+                "queue"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 2,
+            "jsonrpc": "2.0",
+            "result": {
+              "server": {
+                "capabilities": [
+                  "events.servers",
+                  "events.library",
+                  "lists",
+                  "media.art",
+                  "link",
+                  "playback",
+                  "corrections.lookup"
+                ],
+                "server": {
+                  "isThisServer": true,
+                  "name": "Conformance Hub",
+                  "reachable": true,
+                  "revision": 1,
+                  "role": "unassigned",
+                  "serverId": "00000000-0000-7000-8000-000000000001"
+                }
+              },
+              "topics": [
+                "servers",
+                "library",
+                "playback",
+                "queue"
+              ]
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+              "capabilities": [
+                "events.servers",
+                "events.library",
+                "lists",
+                "media.art",
+                "link",
+                "players",
+                "devices",
+                "playback",
+                "corrections.lookup",
+                "lastfm"
+              ],
+              "server": {
+                "isThisServer": true,
+                "name": "Conformance Hub",
+                "reachable": true,
+                "revision": 2,
+                "role": "hub",
+                "serverId": "00000000-0000-7000-8000-000000000001"
+              },
+              "topic": "servers"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+              "changed": [
+                "membership",
+                "metadata",
+                "stats",
+                "ratings"
+              ],
+              "libraryRevision": 2,
+              "topic": "library"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+              "capabilities": [
+                "events.servers",
+                "events.library",
+                "lists",
+                "media.art",
+                "link",
+                "players",
+                "devices",
+                "playback",
+                "corrections.lookup",
+                "lastfm"
+              ],
+              "server": {
+                "isThisServer": true,
+                "name": "Conformance Hub Renamed",
+                "reachable": true,
+                "revision": 3,
+                "role": "hub",
+                "serverId": "00000000-0000-7000-8000-000000000001"
+              },
+              "topic": "servers"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+              "queueRevision": 1,
+              "topic": "queue"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+              "state": {
+                "muted": false,
+                "output": {
+                  "channels": 0,
+                  "mode": "shared",
+                  "name": "null",
+                  "sampleRateHz": 0
+                },
+                "positionMs": 0,
+                "queueLength": 0,
+                "queueRevision": 1,
+                "repeat": "all",
+                "revision": 1,
+                "shuffle": true,
+                "status": "stopped",
+                "volume": 0.5
+              },
+              "topic": "playback"
+            }
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+              "state": {
+                "muted": true,
+                "output": {
+                  "channels": 0,
+                  "mode": "shared",
+                  "name": "null",
+                  "sampleRateHz": 0
+                },
+                "positionMs": 0,
+                "queueLength": 0,
+                "queueRevision": 1,
+                "repeat": "all",
+                "revision": 2,
+                "shuffle": true,
+                "status": "stopped",
+                "volume": 0.25
+              },
+              "topic": "playback"
+            }
+          }
+        },
+        {
+          "dir": "c2s",
+          "frame": {
+            "id": 3,
+            "jsonrpc": "2.0",
+            "method": "playback.get",
+            "params": {}
+          }
+        },
+        {
+          "dir": "s2c",
+          "frame": {
+            "id": 3,
+            "jsonrpc": "2.0",
+            "result": {
+              "muted": true,
+              "output": {
+                "channels": 0,
+                "mode": "shared",
+                "name": "null",
+                "sampleRateHz": 0
+              },
+              "positionMs": 0,
+              "queueLength": 0,
+              "queueRevision": 1,
+              "repeat": "all",
+              "revision": 2,
+              "shuffle": true,
+              "status": "stopped",
+              "volume": 0.25
+            }
+          }
+        }
+      ],
+      "close": "clean"
+    }
+  ]
+}

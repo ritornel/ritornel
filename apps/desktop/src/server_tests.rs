@@ -1,0 +1,586 @@
+//! Real-server desktop integration tests.
+//!
+//! Launches a real `ritornel-server` binary pointed to by the test-only
+//! `RITORNEL_TEST_SERVER_BIN` environment variable through `Link` and
+//! `ritornel_client::launch::Launcher`, proving the owned readiness-pipe
+//! launch path, WebSocket connection and subscriptions, `Link::restate`,
+//! Settings/Wall/Player lifecycles, HTTP cover auth, targeted player
+//! subscriptions, and reconnect recovery without linking server or engine
+//! crates into the desktop workspace.
+
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::fmt::Debug;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext as _, Entity};
+use ritornel_client::Error;
+use ritornel_client::launch::{Launcher, Program, STOP_WAIT};
+use ritornel_contract::methods::{LibraryCreate, PlaybackGet, PlaybackPlay, SourcesTracks};
+use ritornel_contract::{
+    CONTRACT_VERSION, ErrorCode, Event, Id, LibraryCreateParams, PlaySource, PlaybackGetParams,
+    PlaybackPlayParams, PlaybackStatus, ServerRole, SourcesTracksParams, Topic,
+};
+
+use crate::link::{Link, LinkEvent, State, Why};
+use crate::net::{NoArt, rt};
+use crate::notices::Notices;
+use crate::player::Player;
+use crate::settings::{Busy, Zones};
+use crate::wall::Wall;
+
+/// Test-only environment variable naming the built `ritornel-server` binary.
+const TEST_SERVER_BIN_VAR: &str = "RITORNEL_TEST_SERVER_BIN";
+
+/// Upper bound on waiting for real-server process launch, scans, and RPCs.
+const REAL_SERVER_WAIT: Duration = Duration::from_secs(30);
+
+#[allow(clippy::expect_used, reason = "test helper")]
+fn must<T, E: Debug>(result: Result<T, E>, context: &str) -> T {
+    result.expect(context)
+}
+
+#[allow(clippy::expect_used, reason = "test helper")]
+fn must_some<T>(value: Option<T>, context: &str) -> T {
+    value.expect(context)
+}
+
+/// Resolves the test server executable from `RITORNEL_TEST_SERVER_BIN`.
+/// Hard-fails whenever the variable is unset, empty, or does not name a file
+/// so desktop real-server tests can never silently skip.
+fn server_bin_from(value: Option<OsString>) -> Result<PathBuf, String> {
+    let Some(raw) = value.filter(|val| !val.is_empty()) else {
+        return Err(format!(
+            "{TEST_SERVER_BIN_VAR} must be set to a built ritornel-server binary \
+             (run `scripts/desktop.sh check` or `scripts/desktop.ps1 check`)"
+        ));
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        return Err(format!(
+            "{TEST_SERVER_BIN_VAR} does not point to an existing file: {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Builds a `Program` launching the real `ritornel-server` quietly on an
+/// ephemeral loopback port with null audio output and no host media/volume
+/// hooks.
+fn server_program() -> Result<Program, String> {
+    let path = server_bin_from(std::env::var_os(TEST_SERVER_BIN_VAR))?;
+    let mut program = Program::new(path);
+    program.args = [
+        "--listen",
+        "127.0.0.1:0",
+        "--output",
+        "null",
+        "--log-level",
+        "warn",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    program.env = vec![
+        ("RITORNEL_TEST_NO_MEDIA_SESSION".into(), "1".into()),
+        ("RITORNEL_TEST_NO_VOLUMES".into(), "1".into()),
+    ];
+    Ok(program)
+}
+
+/// Holds a temporary data directory and an owned `Launcher` so any child
+/// `ritornel-server` is always stopped cleanly before the directory is removed
+/// (including on test failure and on Windows file locks).
+struct RealServerRig {
+    launcher: Arc<Launcher>,
+    root: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+impl RealServerRig {
+    fn new() -> Result<Self, String> {
+        let program = server_program()?;
+        let temp = tempfile::Builder::new()
+            .prefix("ritornel-desktop-real-")
+            .tempdir()
+            .map_err(|err| format!("failed to create tempdir: {err}"))?;
+        let root = temp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| temp.path().to_path_buf());
+        let data_dir = root.join("data");
+        let launcher = Arc::new(Launcher::new(data_dir, Some(program)));
+        Ok(Self {
+            launcher,
+            root,
+            _temp: temp,
+        })
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.launcher.data_dir().to_path_buf()
+    }
+
+    fn link(&self, cx: &mut gpui::TestAppContext) -> Entity<Link> {
+        let launcher = Arc::clone(&self.launcher);
+        cx.update(|cx| crate::link::with_launcher(launcher, cx))
+    }
+
+    fn stop(&self) {
+        let _ = self.launcher.stop_owned(STOP_WAIT);
+    }
+}
+
+impl Drop for RealServerRig {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn wait_until(
+    cx: &mut gpui::TestAppContext,
+    what: &str,
+    mut ready: impl FnMut(&mut gpui::TestAppContext) -> bool,
+) {
+    let deadline = Instant::now() + REAL_SERVER_WAIT;
+    loop {
+        cx.run_until_parked();
+        if ready(cx) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for real-server desktop test condition: {what}"
+        );
+        // sleep: yield briefly between GPUI foreground polls while the real
+        // server process and Tokio runtime make progress.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Copies two tagged FLAC audio fixtures into `folder` so real server scans
+/// populate artists, albums, and tracks for Wall and Settings queries.
+fn copy_fixture_album(folder: &Path) -> Result<PathBuf, String> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let album_dir = folder.join("Tin Weather");
+    std::fs::create_dir_all(&album_dir).map_err(|err| format!("create music dir: {err}"))?;
+    for (dest, src) in [("01.flac", "a.flac"), ("02.flac", "b.flac")] {
+        std::fs::copy(fixtures.join(src), album_dir.join(dest))
+            .map_err(|err| format!("copy {src}: {err}"))?;
+    }
+    Ok(album_dir)
+}
+
+/// Writes a valid 10-second mono 16-bit PCM WAV track so playback tests stay
+/// reliably in `Playing` state on slower runners without depending on ffmpeg.
+fn write_tone_wav(folder: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|err| format!("create music dir: {err}"))?;
+    let path = folder.join("01 Tone.wav");
+    let rate: u32 = 8_000;
+    let seconds: u32 = 10;
+    let frames = rate * seconds;
+    let data = frames * 2;
+    let mut bytes = Vec::with_capacity(44 + data as usize);
+    for part in [
+        &b"RIFF"[..],
+        &(36 + data).to_le_bytes(),
+        b"WAVEfmt ",
+        &16_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &rate.to_le_bytes(),
+        &(rate * 2).to_le_bytes(),
+        &2_u16.to_le_bytes(),
+        &16_u16.to_le_bytes(),
+        b"data",
+        &data.to_le_bytes(),
+    ] {
+        bytes.extend_from_slice(part);
+    }
+    for frame in 0..frames {
+        let t = f64::from(frame) / f64::from(rate);
+        let sample = (0.25 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32767.0) as i16;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let mut file =
+        std::fs::File::create(&path).map_err(|err| format!("create wav fixture: {err}"))?;
+    file.write_all(&bytes)
+        .map_err(|err| format!("write wav fixture: {err}"))?;
+    Ok(path)
+}
+
+fn key() -> Result<Id, String> {
+    ritornel_client::idempotency_key().map_err(|err| format!("idempotency key: {err}"))
+}
+
+#[test]
+fn missing_or_invalid_test_server_bin_hard_fails() {
+    let missing = server_bin_from(None);
+    assert!(missing.is_err());
+    if let Err(msg) = missing {
+        assert!(msg.contains(TEST_SERVER_BIN_VAR), "{msg}");
+    }
+
+    let empty = server_bin_from(Some(OsString::new()));
+    assert!(empty.is_err());
+
+    let bogus = server_bin_from(Some(OsString::from(
+        "/nonexistent/ritornel-test-server-binary",
+    )));
+    assert!(bogus.is_err());
+}
+
+#[gpui::test]
+fn link_launches_real_server_via_readiness_pipe_and_restates_on_library_create(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let rig = must(RealServerRig::new(), "real server rig setup");
+
+    let connected = Rc::new(Cell::new(0usize));
+    let restated = Rc::new(Cell::new(0usize));
+    let connected_flag = Rc::clone(&connected);
+    let restated_flag = Rc::clone(&restated);
+
+    let link = rig.link(cx);
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&link, move |_, event, _| match event {
+            LinkEvent::Connected(_) => connected_flag.set(connected_flag.get() + 1),
+            LinkEvent::Restated(_) => restated_flag.set(restated_flag.get() + 1),
+            _ => {}
+        })
+    });
+
+    wait_until(cx, "link connected to launched real server", |cx| {
+        connected.get() == 1 && link.read_with(cx, |link, _| link.net().is_some())
+    });
+
+    let initial_net = must_some(
+        link.read_with(cx, |link, _| {
+            assert!(link.quitting_stops_the_server());
+            link.net()
+        }),
+        "connected link holds Net",
+    );
+    assert_eq!(initial_net.role, ServerRole::Unassigned);
+    assert!(!initial_net.holds);
+    assert!(initial_net.reads_library);
+    assert!(initial_net.changes_library);
+    assert!(initial_net.manages_folders);
+    assert_eq!(
+        initial_net.versions.as_ref().map(|v| v.contract),
+        Some(CONTRACT_VERSION)
+    );
+
+    let created = rt().block_on(async {
+        let idempotency_key = key()?;
+        initial_net
+            .client
+            .call::<LibraryCreate>(&LibraryCreateParams { idempotency_key })
+            .await
+            .map_err(|err| err.to_string())
+    });
+    assert!(created.is_ok(), "library.create failed: {created:?}");
+
+    wait_until(cx, "link restated after library.create", |cx| {
+        restated.get() >= 1
+            && link.read_with(cx, |link, _| {
+                link.net().is_some_and(|now| {
+                    now.same_session(&initial_net)
+                        && !Arc::ptr_eq(&now, &initial_net)
+                        && now.role == ServerRole::Hub
+                        && now.holds
+                })
+            })
+    });
+
+    // Drop held Net handles and stop the owned server cleanly.
+    drop(initial_net);
+    link.read_with(cx, |link, _| link.stop_started());
+    assert!(!rig.data_dir().join("server.json").exists());
+}
+
+#[gpui::test]
+fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let rig = must(RealServerRig::new(), "real server rig setup");
+    let music_root = rig.root.join("music");
+    must(copy_fixture_album(&music_root), "copy audio fixtures");
+
+    let link = rig.link(cx);
+    let model = cx.update(|cx| crate::settings::new_model(link.clone(), true, cx));
+    let notices = cx.new(|_| Notices::default());
+    let player = cx.new(|cx| Player::new(&link, notices, cx));
+    let wall = cx.new(|cx| Wall::new(link.clone(), player, 1., cx));
+
+    wait_until(
+        cx,
+        "settings initial reads on unassigned real server",
+        |cx| {
+            link.read_with(cx, |link, _| link.net().is_some())
+                && model.read_with(cx, |m, _| {
+                    m.status.is_some()
+                        && m.sources == Some(Vec::new())
+                        && m.zones == Zones::NoLibrary
+                })
+        },
+    );
+
+    let music_path = music_root.to_string_lossy().into_owned();
+    let add_task = model.update(cx, |model, cx| model.add_folder(music_path, cx));
+    let add_done = Arc::new(AtomicBool::new(false));
+    let add_ok = Arc::new(AtomicBool::new(false));
+    {
+        let add_done = Arc::clone(&add_done);
+        let add_ok = Arc::clone(&add_ok);
+        cx.spawn(async move |_| {
+            let ok = add_task.await;
+            add_ok.store(ok, Ordering::SeqCst);
+            add_done.store(true, Ordering::SeqCst);
+        })
+        .detach();
+    }
+
+    wait_until(
+        cx,
+        "settings add_folder created library and scanned",
+        |cx| {
+            add_done.load(Ordering::SeqCst)
+                && model.read_with(cx, |m, _| {
+                    !m.is_busy(Busy::Adding)
+                        && m.sources.as_ref().is_some_and(|sources| sources.len() == 1)
+                        && m.zones.is_loaded()
+                })
+        },
+    );
+    assert!(add_ok.load(Ordering::SeqCst));
+
+    // Wall replaces its live list view once the scan commits and emits `Event::List`.
+    wait_until(cx, "wall opened list view and loaded scanned rows", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, _| {
+            wall.has_open_view() && wall.row_total() >= 1 && wall.loaded_rows() >= 1
+        })
+    });
+
+    // ArtHttp uses the real session's media token against `/v1/art/{id}/{size}`.
+    let net = must_some(
+        link.read_with(cx, |link, _| link.net()),
+        "connected link holds Net",
+    );
+    let missing_art = rt().block_on(net.art.get(Id::from_bytes([0xAB; 16]), 256));
+    assert_eq!(missing_art, Err(NoArt::Missing));
+
+    drop(net);
+    link.read_with(cx, |link, _| link.stop_started());
+}
+
+#[gpui::test]
+fn link_recovers_when_real_server_restarts(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let owner = must(RealServerRig::new(), "real server rig setup");
+    let data_dir = owner.data_dir();
+
+    // Start the real server via the first launcher before attaching `Link`.
+    must(
+        rt().block_on(owner.launcher.find_or_start()),
+        "initial server launch",
+    );
+
+    let connected = Rc::new(Cell::new(0usize));
+    let away = Rc::new(Cell::new(0usize));
+    let connected_flag = Rc::clone(&connected);
+    let away_flag = Rc::clone(&away);
+
+    let attach_launcher = Arc::new(Launcher::new(data_dir, None));
+    let link = cx.update(|cx| crate::link::with_launcher(attach_launcher, cx));
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&link, move |_, event, _| match event {
+            LinkEvent::Connected(_) => connected_flag.set(connected_flag.get() + 1),
+            LinkEvent::Away => away_flag.set(away_flag.get() + 1),
+            _ => {}
+        })
+    });
+
+    wait_until(cx, "link attached to existing real server", |cx| {
+        connected.get() == 1 && link.read_with(cx, |link, _| link.net().is_some())
+    });
+    let first_net = must_some(
+        link.read_with(cx, |link, _| {
+            assert!(!link.quitting_stops_the_server());
+            link.net()
+        }),
+        "attached link holds Net",
+    );
+
+    // Stop the real server: Link observes the real socket close and goes Away.
+    owner.stop();
+    wait_until(cx, "link observed real server shutdown", |cx| {
+        away.get() >= 1
+            && link.read_with(cx, |link, _| {
+                matches!(
+                    link.state,
+                    State::Away {
+                        why: Why::NotRunning | Why::Lost,
+                        ..
+                    }
+                )
+            })
+    });
+
+    // Restart the real server on the same data directory and reconnect.
+    must(
+        rt().block_on(owner.launcher.find_or_start()),
+        "server restart",
+    );
+    link.update(cx, |link, cx| link.look_again(cx));
+
+    wait_until(cx, "link reconnected to restarted real server", |cx| {
+        connected.get() == 2
+            && link.read_with(cx, |link, _| {
+                link.net().is_some_and(|now| !now.same_session(&first_net))
+            })
+    });
+
+    drop(first_net);
+    owner.stop();
+}
+
+#[gpui::test]
+fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let rig = must(RealServerRig::new(), "real server rig setup");
+    let music_root = rig.root.join("music");
+    let album_dir = music_root.join("Playback Artist").join("Playback Album");
+    must(write_tone_wav(&album_dir), "write wav fixture");
+
+    let scan_ended = Rc::new(Cell::new(false));
+    let scan_ended_flag = Rc::clone(&scan_ended);
+    let link = rig.link(cx);
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&link, move |_, event, _| {
+            if let LinkEvent::Server(Event::Jobs(ev)) = event
+                && ev.job.state.ended()
+            {
+                scan_ended_flag.set(true);
+            }
+        })
+    });
+
+    let notices = cx.new(|_| Notices::default());
+    let player = cx.new(|cx| Player::new(&link, notices, cx));
+
+    wait_until(cx, "link connected and player read initial state", |cx| {
+        link.read_with(cx, |link, _| link.net().is_some())
+            && player.read_with(cx, |p, _| p.state.is_some())
+    });
+
+    let model = cx.update(|cx| crate::settings::new_model(link.clone(), true, cx));
+    let music_path = music_root.to_string_lossy().into_owned();
+    let add_task = model.update(cx, |model, cx| model.add_folder(music_path, cx));
+    let add_done = Arc::new(AtomicBool::new(false));
+    let add_ok = Arc::new(AtomicBool::new(false));
+    {
+        let add_done = Arc::clone(&add_done);
+        let add_ok = Arc::clone(&add_ok);
+        cx.spawn(async move |_| {
+            let ok = add_task.await;
+            add_ok.store(ok, Ordering::SeqCst);
+            add_done.store(true, Ordering::SeqCst);
+        })
+        .detach();
+    }
+    wait_until(cx, "scan completed for playback test", |cx| {
+        add_done.load(Ordering::SeqCst)
+            && scan_ended.get()
+            && link.read_with(cx, |link, _| link.net().is_some_and(|net| net.holds))
+    });
+    assert!(add_ok.load(Ordering::SeqCst));
+
+    let net = must_some(
+        link.read_with(cx, |link, _| link.net()),
+        "connected link holds Net",
+    );
+
+    // Exercise desktop `Player::retarget` -> `follow_places` -> `subscribe_player`
+    // and `unsubscribe_player` on a distinct remote player ID so the local
+    // server's own `player: None` subscriptions stay intact.
+    let remote_player = Id::from_bytes([0x99; 16]);
+    player.update(cx, |p, cx| p.retarget(Some(remote_player), cx));
+    wait_until(cx, "player retargeted to remote_player", |cx| {
+        player.read_with(cx, |p, _| p.target() == Some(remote_player))
+    });
+    player.update(cx, |p, cx| p.retarget(None, cx));
+    wait_until(cx, "player returned to local target", |cx| {
+        player.read_with(cx, |p, _| p.target().is_none() && p.state.is_some())
+    });
+
+    // Verify invalid non-per-player targeted subscription is refused cleanly,
+    // then start playback on the real null output and verify `Player` observes it.
+    let status: Result<PlaybackStatus, String> = rt().block_on(async {
+        let bad = net
+            .client
+            .subscribe_player(remote_player, &[Topic::Servers])
+            .await;
+        assert!(
+            matches!(bad, Err(Error::Call(ref rpc)) if rpc.data.code == ErrorCode::Invalid),
+            "expected Invalid refusal for non-per-player topic, got {bad:?}"
+        );
+
+        let tracks = net
+            .client
+            .call::<SourcesTracks>(&SourcesTracksParams {
+                path: album_dir.to_string_lossy().into_owned(),
+            })
+            .await
+            .map_err(|err| format!("sources.tracks: {err}"))?
+            .tracks;
+        assert!(!tracks.is_empty(), "scanned wav track missing");
+
+        net.client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player: None,
+                idempotency_key: key()?,
+                source: PlaySource::Tracks {
+                    ids: tracks.iter().map(|t| t.appearance_id).collect(),
+                },
+                start: None,
+                context: None,
+                shuffle: None,
+            })
+            .await
+            .map_err(|err| format!("playback.play: {err}"))?;
+
+        let state = net
+            .client
+            .call::<PlaybackGet>(&PlaybackGetParams::default())
+            .await
+            .map_err(|err| format!("playback.get: {err}"))?;
+        Ok(state.status)
+    });
+    let initial_status = must(status, "real-server playback start");
+    assert!(
+        matches!(
+            initial_status,
+            PlaybackStatus::Playing | PlaybackStatus::Buffering
+        ),
+        "unexpected status after playback.play: {initial_status:?}"
+    );
+
+    wait_until(cx, "desktop Player observed live Playing state", |cx| {
+        player.read_with(cx, |p, _| {
+            p.state
+                .as_ref()
+                .is_some_and(|s| s.status == PlaybackStatus::Playing)
+        })
+    });
+
+    drop(net);
+    link.read_with(cx, |link, _| link.stop_started());
+}
