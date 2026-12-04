@@ -587,6 +587,7 @@ mod tests {
             revision: 9,
             method: ritornel_engine::INGEST_METHOD,
             shown: true,
+            touched: ritornel_engine::InvalidationSet::NONE,
         });
         let (library, lists) = told(&session);
         assert_eq!(library.len(), 1);
@@ -623,6 +624,7 @@ mod tests {
                 revision: 9,
                 method,
                 shown: true,
+                touched: ritornel_engine::InvalidationSet::NONE,
             });
             let (_, lists) = told(&session);
             assert_eq!(
@@ -642,6 +644,7 @@ mod tests {
             revision: 9,
             method: ritornel_contract::methods::HistoryRebuild::NAME,
             shown: true,
+            touched: ritornel_engine::InvalidationSet::NONE,
         });
         let (library, lists) = told(&session);
         assert_eq!(library[0].changed, [LibraryChange::Stats]);
@@ -650,6 +653,7 @@ mod tests {
             revision: 10,
             method: "scan.step",
             shown: true,
+            touched: ritornel_engine::InvalidationSet::NONE,
         });
         let (library, lists) = told(&session);
         assert_eq!(library[0].changed, LibraryChange::ALL);
@@ -673,6 +677,7 @@ mod tests {
                 revision,
                 method,
                 shown: true,
+                touched: ritornel_engine::InvalidationSet::NONE,
             });
         }
         let (library, lists) = told(&session);
@@ -694,6 +699,7 @@ mod tests {
                 revision: 11,
                 method,
                 shown: true,
+                touched: ritornel_engine::InvalidationSet::NONE,
             });
             let (library, lists) = told(&session);
             assert_eq!(library.len(), 1);

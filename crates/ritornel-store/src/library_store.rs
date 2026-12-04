@@ -11,17 +11,46 @@
 //! the receipt that makes a retry harmless. A transaction that fails leaves
 //! none of it.
 
+use std::cell::Cell;
+use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::history_store::{OWN_PLAYER, add_player_endpoint};
+use crate::invalidation::InvalidationSet;
 use crate::migrate::{self, Migrated};
+use crate::sql_row;
+use crate::sql_row::SelectSpec;
 use crate::sqlite::{self, Location, Reader, Writer};
 use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
+
+/// What the endpoint of a server's own player is called.
+pub const OWN_PLAYER: &str = "player";
+
+/// Adds the endpoint of `player`, which the server in row `server` drives.
+pub fn add_player_endpoint(
+    write: &Write<'_>,
+    server: i64,
+    player: Id,
+    name: &str,
+) -> Result<i64, Error> {
+    let connection = write.connection();
+    connection.execute(
+        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
+         VALUES (?1, 'player', ?2, ?3, ?4, ?5)",
+        (
+            write.new_id()?.as_bytes(),
+            server,
+            name,
+            write.rev(),
+            player.as_bytes(),
+        ),
+    )?;
+    Ok(connection.last_insert_rowid())
+}
 
 /// The classes of metadata source and their ranks, highest first: what a
 /// new library starts with. See "Catalog projection and displayed metadata"
@@ -58,10 +87,6 @@ impl Fingerprint {
 
     /// The fingerprint as it is stored.
     pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
@@ -129,7 +154,7 @@ impl WriteRequest {
     /// Who a row this write makes is attributed to, as its `actor_kind` and
     /// `actor_session_pid` hold it: the client's kind and session, or a
     /// person with no session when there is no client.
-    pub(crate) fn actor(&self) -> (&'static str, Option<[u8; 16]>) {
+    pub fn actor(&self) -> (&'static str, Option<[u8; 16]>) {
         match self.client {
             Some(client) => (client.kind.as_str(), Some(*client.session.as_bytes())),
             None => (SubjectKind::Person.as_str(), None),
@@ -147,6 +172,10 @@ pub struct Written {
     /// Whether this is the stored result of a command that had already
     /// been carried out. Nothing was written this time.
     pub replayed: bool,
+    /// Library domains touched by this write (`InvalidationSet::NONE` on replay
+    /// or when nothing shown changed; defaults to `InvalidationSet::ALL_VISIBLE`
+    /// when a write does not declare specific domains).
+    pub touched: InvalidationSet,
 }
 
 /// A write that has been committed: what a [`CommitHook`] is told.
@@ -157,9 +186,11 @@ pub struct Committed {
     /// The contract call or the internal writer it was, as its
     /// [`WriteRequest`] names it.
     pub method: &'static str,
-    /// Whether the write may have changed anything shown. A write that says
-    /// it did not, such as an answer that moved nothing, is told so here.
+    /// Whether the write may have changed anything shown. Always equals
+    /// `!touched.is_empty()`.
     pub shown: bool,
+    /// Library domains touched by the committed write.
+    pub touched: InvalidationSet,
 }
 
 /// Told of every write after it commits, on the writer thread and in the
@@ -186,51 +217,98 @@ pub struct LibraryMeta {
 
 /// One library write in progress: the transaction, and the revision to
 /// stamp on every row it inserts or changes.
-pub(crate) struct Write<'a> {
+pub struct Write<'a> {
     transaction: &'a Transaction<'a>,
     rev: i64,
     now_ms: i64,
     entropy: &'a dyn Entropy,
     /// Set when the write says it changed nothing shown.
-    nothing_shown: std::cell::Cell<bool>,
+    nothing_shown: Cell<bool>,
+    /// Domains explicitly marked via [`Write::touch`]; `None` means untagged
+    /// (fails safe to [`InvalidationSet::ALL_VISIBLE`] unless `nothing_shown`
+    /// is set).
+    touched: Cell<Option<InvalidationSet>>,
+}
+
+impl fmt::Debug for Write<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Write")
+            .field("rev", &self.rev)
+            .field("now_ms", &self.now_ms)
+            .field("touched", &self.touched())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Write<'_> {
     /// The connection, inside the write's transaction.
-    pub(crate) fn connection(&self) -> &Connection {
+    pub fn connection(&self) -> &Connection {
         self.transaction
     }
 
     /// The revision this write is: what goes in `rev`.
-    pub(crate) fn rev(&self) -> i64 {
+    pub fn rev(&self) -> i64 {
         self.rev
     }
 
     /// A new public ID.
-    pub(crate) fn new_id(&self) -> Result<Id, Error> {
+    pub fn new_id(&self) -> Result<Id, Error> {
         new_id(self.now_ms, self.entropy)
     }
 
     /// When the write began, as Unix milliseconds: the one time every row
     /// of the write is stamped with.
-    pub(crate) fn now_ms(&self) -> i64 {
+    pub fn now_ms(&self) -> i64 {
         self.now_ms
     }
 
-    /// Says that the write changed nothing shown: no event is sent for it.
-    pub(crate) fn changes_nothing_shown(&self) {
+    /// Says that the write changed nothing shown: records
+    /// [`InvalidationSet::NONE`] so no visible change event is emitted.
+    pub fn changes_nothing_shown(&self) {
         self.nothing_shown.set(true);
+    }
+
+    /// Marks `domains` as touched by this write.
+    pub fn touch(&self, domains: InvalidationSet) {
+        let current = self.touched.get().unwrap_or(InvalidationSet::NONE);
+        self.touched.set(Some(current | domains));
+    }
+
+    /// The resolved domains touched by this write.
+    pub fn touched(&self) -> InvalidationSet {
+        if self.nothing_shown.get() {
+            InvalidationSet::NONE
+        } else {
+            self.touched.get().unwrap_or(InvalidationSet::ALL_VISIBLE)
+        }
+    }
+}
+
+sql_row! {
+    struct StoredReceiptRow {
+        request_fingerprint: Vec<u8>,
+        result_json: String,
+        rev: i64,
+    }
+}
+
+sql_row! {
+    struct LibraryMetaRow {
+        library_id: [u8; 16],
+        hub_epoch: i64,
+        rev: i64,
+        hub_pid: Option<[u8; 16]> = "(SELECT public_id FROM server WHERE server.id = library_meta.hub_server_id)",
     }
 }
 
 /// An open `library.db` that this server may write: one write connection on
-/// a thread of its own, and a read-only connection for reads.
+/// a thread of its own, and a lazy pool of read-only connections for reads.
 #[derive(Debug)]
 pub struct LibraryStore {
     /// Where the database is, for a read that wants a connection of its
     /// own: an export.
     location: Location,
-    pub(crate) writer: Writer,
+    writer: Writer,
     reader: Reader,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
@@ -247,15 +325,15 @@ pub struct LibraryStore {
 #[derive(Default)]
 struct OnCommit(RwLock<Option<CommitHook>>);
 
-impl std::fmt::Debug for OnCommit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for OnCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("OnCommit")
     }
 }
 
 impl LibraryStore {
     /// The hub's clock now, read by the caller and not by the writer.
-    pub(crate) fn clock_now_ms(&self) -> i64 {
+    pub fn clock_now_ms(&self) -> i64 {
         self.clock.now_ms()
     }
 
@@ -362,7 +440,7 @@ impl LibraryStore {
             })?
         };
         let (migrated, library_id, written) = created;
-        let reader = Reader::open(&location)?;
+        let reader = Reader::open(&location);
         let store = Self {
             location,
             writer,
@@ -407,7 +485,7 @@ impl LibraryStore {
                 Ok((migrated, meta.library_id))
             })?
         };
-        let reader = Reader::open(&location)?;
+        let reader = Reader::open(&location);
         Ok(Self {
             location,
             writer,
@@ -487,7 +565,7 @@ impl LibraryStore {
     /// same ID with the same fingerprint returns the stored result, and
     /// with another fingerprint is [`Error::CommandMismatch`]. `work` runs
     /// in neither case.
-    pub(crate) fn write<F>(&self, request: WriteRequest, work: F) -> Result<Written, Error>
+    pub fn write<F>(&self, request: WriteRequest, work: F) -> Result<Written, Error>
     where
         F: FnOnce(&Write<'_>) -> Result<String, Error> + Send + 'static,
     {
@@ -496,7 +574,7 @@ impl LibraryStore {
 
     /// As [`write`](Self::write), checking `cancel` before queuing and
     /// again inside `BEGIN IMMEDIATE` before any mutation or revision bump.
-    pub(crate) fn write_guarded<F>(
+    pub fn write_guarded<F>(
         &self,
         request: WriteRequest,
         cancel: Option<crate::JobCancel>,
@@ -513,7 +591,7 @@ impl LibraryStore {
             .on_commit
             .0
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
+            .map_err(|_| Error::Corrupt("commit hook lock poisoned"))?
             .clone();
         self.writer.call(move |connection| {
             let transaction =
@@ -525,15 +603,27 @@ impl LibraryStore {
                 write_in(&transaction, hub, &request, clock.now_ms(), &*entropy, work)?;
             transaction.commit()?;
             // The one place a write is known to have committed. A replayed
-            // command wrote nothing, so there is nothing to tell.
+            // command wrote nothing, so there is nothing to tell. Catch any
+            // hook panic here so a durable commit is never reported as failed.
             if let Some(hook) = on_commit
                 && !written.replayed
             {
-                hook(Committed {
+                let committed = Committed {
                     revision: written.revision,
                     method: request.method,
                     shown,
-                });
+                    touched: written.touched,
+                };
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(committed)))
+                {
+                    tracing::error!(
+                        panic = %sqlite::panic_message(&*payload),
+                        method = request.method,
+                        revision = written.revision,
+                        "commit hook panicked after library write committed"
+                    );
+                }
             }
             Ok(written)
         })
@@ -543,7 +633,7 @@ impl LibraryStore {
     /// transaction with the next revision, and always rolls it back:
     /// nothing is kept, no revision is used up, and no one is told. A
     /// preview made so is what the write would do.
-    pub(crate) fn rehearse<F, T>(&self, work: F) -> Result<T, Error>
+    pub fn rehearse<F, T>(&self, work: F) -> Result<T, Error>
     where
         F: FnOnce(&Write<'_>) -> Result<T, Error> + Send + 'static,
         T: Send + 'static,
@@ -558,7 +648,7 @@ impl LibraryStore {
                      WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_id = ?1)
                      RETURNING rev",
                     [hub.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             let Some(rev) = rev else {
@@ -573,7 +663,8 @@ impl LibraryStore {
                     rev,
                     now_ms: clock.now_ms(),
                     entropy: &*entropy,
-                    nothing_shown: std::cell::Cell::new(false),
+                    nothing_shown: Cell::new(false),
+                    touched: Cell::new(None),
                 };
                 work(&write)
             };
@@ -585,11 +676,14 @@ impl LibraryStore {
     /// Tells `hook` of every write from now on, after it commits. A second
     /// hook replaces the first.
     pub fn on_commit(&self, hook: CommitHook) {
-        *self
-            .on_commit
-            .0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+        let previous = match self.on_commit.0.write() {
+            Ok(mut guard) => guard.replace(hook),
+            Err(_) => {
+                tracing::error!("commit hook lock poisoned; refusing to install commit hook");
+                return;
+            }
+        };
+        drop(previous);
     }
 
     /// Whether adding a music folder needs to check it against portable devices.
@@ -598,32 +692,29 @@ impl LibraryStore {
             Ok(db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sync_target WHERE setup <> 'forgotten')",
                 [],
-                |row| row.get(0),
+                sql_row::scalar,
             )?)
         })
     }
 
     /// Where the database is.
-    pub(crate) fn location(&self) -> &Location {
+    pub fn location(&self) -> &Location {
         &self.location
     }
 
     /// The clock the store takes its times from.
-    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+    pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
 
-    /// Runs a short read on the read connection.
-    pub(crate) fn read<T>(
-        &self,
-        work: impl FnOnce(&Connection) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    /// Runs a short read on a pooled read-only connection.
+    pub fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
         self.reader.call(work)
     }
 
-    /// Runs a read of several queries on the read connection, in one read
-    /// transaction, so that they all see the library as of one commit.
-    pub(crate) fn read_snapshot<T>(
+    /// Runs a read of several queries on a pooled read-only connection, in one
+    /// read transaction, so that they all see the library as of one commit.
+    pub fn read_snapshot<T>(
         &self,
         work: impl FnOnce(&Connection) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -632,7 +723,7 @@ impl LibraryStore {
     }
 
     /// The server whose library this is: this one.
-    pub(crate) fn hub(&self) -> Id {
+    pub fn hub(&self) -> Id {
         self.hub
     }
 
@@ -648,13 +739,13 @@ impl LibraryStore {
     /// The stored result of the command with this ID, if it has been
     /// carried out. A job asks before it redoes a step that a crash may have
     /// cut off after its commit.
-    pub(crate) fn command_result(&self, command: Id) -> Result<Option<String>, Error> {
+    pub fn command_result(&self, command: Id) -> Result<Option<String>, Error> {
         self.reader.call(|connection| {
             Ok(connection
                 .query_row(
                     "SELECT result_json FROM library_command WHERE command_id = ?1",
                     [command.as_bytes()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?)
         })
@@ -666,30 +757,40 @@ impl LibraryStore {
         drop(self.reader);
         self.writer.close()
     }
+
+    /// Runs `work` directly on the library writer thread for synchronization tests.
+    #[cfg(feature = "test-helpers")]
+    pub fn run_on_writer_for_test<T, F>(&self, work: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    {
+        self.writer.call(work)
+    }
+
+    /// Signals `tx` as soon as the next job is queued on the library writer thread.
+    #[cfg(feature = "test-helpers")]
+    pub fn notify_next_enqueue_for_test(&self, tx: std::sync::mpsc::SyncSender<()>) {
+        self.writer.notify_next_enqueue(tx);
+    }
 }
 
-/// One write, inside a transaction the caller commits. See
-/// [`LibraryStore::write`].
 /// The stored result of `command`, if it was carried out before: the same
 /// ID with another fingerprint is [`Error::CommandMismatch`].
 fn stored_receipt(connection: &Connection, command: &Command) -> Result<Option<Written>, Error> {
-    let stored: Option<(Vec<u8>, String, i64)> = connection
-        .query_row(
-            "SELECT request_fingerprint, result_json, rev
-             FROM library_command WHERE command_id = ?1",
-            [command.id.as_bytes()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
+    let stored = StoredReceiptRow::query_optional(
+        connection,
+        "FROM library_command WHERE command_id = ?1",
+        [command.id.as_bytes()],
+    )?;
     match stored {
         None => Ok(None),
-        Some((fingerprint, result_json, revision)) if fingerprint == command.fingerprint.0 => {
-            Ok(Some(Written {
-                revision,
-                result_json,
-                replayed: true,
-            }))
-        }
+        Some(row) if row.request_fingerprint == command.fingerprint.0 => Ok(Some(Written {
+            revision: row.rev,
+            result_json: row.result_json,
+            replayed: true,
+            touched: InvalidationSet::NONE,
+        })),
         Some(_) => Err(Error::CommandMismatch {
             command: command.id,
         }),
@@ -718,7 +819,7 @@ fn write_in(
              WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_id = ?1)
              RETURNING rev",
             [hub.as_bytes()],
-            |row| row.get(0),
+            sql_row::scalar,
         )
         .optional()?;
     let Some(rev) = rev else {
@@ -733,10 +834,12 @@ fn write_in(
         rev,
         now_ms,
         entropy,
-        nothing_shown: std::cell::Cell::new(false),
+        nothing_shown: Cell::new(false),
+        touched: Cell::new(None),
     };
     let result_json = work(&write)?;
-    let shown = !write.nothing_shown.get();
+    let touched = write.touched();
+    let shown = !touched.is_empty();
 
     let command_id = request.command.map(|command| command.id);
     transaction.execute(
@@ -775,6 +878,7 @@ fn write_in(
             revision: rev,
             result_json,
             replayed: false,
+            touched,
         },
         shown,
     ))
@@ -799,7 +903,7 @@ fn first_rows(write: &Write<'_>, hub_row: i64) -> Result<(), Error> {
     let hub: [u8; 16] = connection.query_row(
         "SELECT public_id FROM server WHERE id = ?1",
         [hub_row],
-        |row| row.get(0),
+        sql_row::scalar,
     )?;
     add_player_endpoint(write, hub_row, Id::from_bytes(hub), OWN_PLAYER)?;
     connection.execute(
@@ -817,28 +921,22 @@ fn read_meta(connection: &Connection) -> Result<Option<LibraryMeta>, Error> {
         .query_row(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'library_meta'",
             [],
-            |row| row.get(0),
+            sql_row::scalar,
         )
         .optional()?;
     if table.is_none() {
         return Ok(None);
     }
-    Ok(connection
-        .query_row(
-            "SELECT library_id, hub_epoch, rev,
-                    (SELECT public_id FROM server WHERE server.id = library_meta.hub_server_id)
-             FROM library_meta WHERE id = 1",
-            [],
-            |row| {
-                Ok(LibraryMeta {
-                    library_id: Id::from_bytes(row.get(0)?),
-                    hub_epoch: row.get(1)?,
-                    revision: row.get(2)?,
-                    hub: row.get::<_, Option<[u8; 16]>>(3)?.map(Id::from_bytes),
-                })
+    Ok(
+        LibraryMetaRow::query_optional(connection, "FROM library_meta WHERE id = 1", [])?.map(
+            |row| LibraryMeta {
+                library_id: Id::from_bytes(row.library_id),
+                hub_epoch: row.hub_epoch,
+                revision: row.rev,
+                hub: row.hub_pid.map(Id::from_bytes),
             },
-        )
-        .optional()?)
+        ),
+    )
 }
 
 fn not_the_hub(meta: &LibraryMeta, server_id: Id) -> Error {
@@ -852,9 +950,10 @@ fn not_the_hub(meta: &LibraryMeta, server_id: Id) -> Error {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use super::*;
-    use crate::testing::{CountingEntropy, FixedClock, Scratch};
+    use crate::testing::{CountingEntropy, FixedClock};
     use crate::{Role, ServerStore};
 
     const T0: i64 = 1_763_000_000_000;
@@ -946,6 +1045,10 @@ mod tests {
     }
 
     /// Every row a query returns, each as its columns' text.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only generic dynamic SQL row dumper"
+    )]
     fn rows(store: &LibraryStore, sql: &'static str) -> Vec<String> {
         store
             .reader
@@ -1041,6 +1144,7 @@ mod tests {
                 revision: 1,
                 result_json: format!("created {library_id} at 1"),
                 replayed: false,
+                touched: InvalidationSet::ALL_VISIBLE,
             }
         );
 
@@ -1124,7 +1228,7 @@ mod tests {
                     Ok(connection.query_row(
                         &format!("SELECT count(*) FROM {table} WHERE rev = 1"),
                         [],
-                        |row| row.get(0),
+                        sql_row::scalar,
                     )?)
                 })
                 .unwrap();
@@ -1134,7 +1238,7 @@ mod tests {
                     Ok(connection.query_row(
                         &format!("SELECT count(*) FROM {table}"),
                         [],
-                        |row| row.get(0),
+                        sql_row::scalar,
                     )?)
                 })
                 .unwrap();
@@ -1168,6 +1272,7 @@ mod tests {
                 revision: 2,
                 result_json: "set first at 2".to_owned(),
                 replayed: false,
+                touched: InvalidationSet::ALL_VISIBLE,
             }
         );
         assert_eq!(settings(&store), ["first|2"]);
@@ -1245,6 +1350,7 @@ mod tests {
             again,
             Written {
                 replayed: true,
+                touched: InvalidationSet::NONE,
                 ..first
             }
         );
@@ -1381,6 +1487,7 @@ mod tests {
                 revision: 1,
                 result_json: format!("created {} at 1", store.library_id()),
                 replayed: true,
+                touched: InvalidationSet::NONE,
             }
         );
 
@@ -1412,17 +1519,17 @@ mod tests {
             .map_or(0, |last| last.version)
     }
 
-    fn library_db(scratch: &Scratch) -> PathBuf {
-        scratch.path().join("library.db")
+    fn library_db(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("library.db")
     }
 
     #[test]
     fn opening_schema_one_reindexes_existing_songs_before_the_first_search() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         let mut db = Connection::open(&path).unwrap();
         migrate::run(&mut db, &migrate::LIBRARY[..1], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../saved/library/0001.sql"))
+        db.execute_batch(include_str!("../../ritornel-engine/saved/library/0001.sql"))
             .unwrap();
         drop(db);
 
@@ -1433,7 +1540,7 @@ mod tests {
                     Ok(db.query_row(
                         "SELECT rowid FROM search_text WHERE search_text MATCH ?1",
                         [query],
-                        |row| row.get(0),
+                        sql_row::scalar,
                     )?)
                 })
                 .unwrap();
@@ -1443,8 +1550,8 @@ mod tests {
 
     #[test]
     fn a_library_is_the_same_library_after_a_restart() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         let (store, _) = create_on_disk(&path).unwrap();
         assert_eq!(store.migrations_applied(), crate::migrate::LIBRARY.len());
         let created = store.meta().unwrap();
@@ -1452,7 +1559,7 @@ mod tests {
             .write(request("test.write", None), set("kept"))
             .unwrap();
         store.close().unwrap();
-        assert!(!scratch.path().join("library.db-wal").exists());
+        assert!(!dir.path().join("library.db-wal").exists());
 
         let store = open_on_disk(&path, id(0x11)).unwrap();
         assert_eq!(store.migrations_applied(), 0);
@@ -1475,8 +1582,8 @@ mod tests {
 
     #[test]
     fn creating_where_a_library_is_refuses_and_leaves_it_alone() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         let (store, _) = create_on_disk(&path).unwrap();
         let library_id = store.library_id();
         store.close().unwrap();
@@ -1494,8 +1601,8 @@ mod tests {
 
     #[test]
     fn a_file_with_the_tables_and_no_library_yet_can_have_one_created_in_it() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         // As a creation leaves the file if it stops between the migration
         // and the first write.
         {
@@ -1513,8 +1620,8 @@ mod tests {
 
     #[test]
     fn where_there_is_no_library_none_is_opened_and_none_is_made() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         let refused = open_on_disk(&path, id(0x11));
         assert!(matches!(refused, Err(Error::NoLibrary)), "{refused:?}");
         assert!(!path.exists());
@@ -1532,8 +1639,8 @@ mod tests {
 
     #[test]
     fn a_library_whose_pointer_names_another_server_or_none_is_not_opened_for_writing() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         let (store, _) = create_on_disk(&path).unwrap();
         let library = store.library_id();
         store.close().unwrap();
@@ -1587,8 +1694,8 @@ mod tests {
 
     #[test]
     fn a_library_is_not_migrated_for_a_server_that_may_not_write_it() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         create_on_disk(&path).unwrap().0.close().unwrap();
         // As a library at an older schema would be: the ledger is behind
         // what this program ships.
@@ -1601,17 +1708,15 @@ mod tests {
         drop(refused);
         let ledger: i64 = Connection::open(&path)
             .unwrap()
-            .query_row("SELECT count(*) FROM schema_migration", [], |row| {
-                row.get(0)
-            })
+            .query_row("SELECT count(*) FROM schema_migration", [], sql_row::scalar)
             .unwrap();
         assert_eq!(ledger, 0);
     }
 
     #[test]
     fn a_library_from_a_newer_program_is_not_opened() {
-        let scratch = Scratch::new();
-        let path = library_db(&scratch);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
         create_on_disk(&path).unwrap().0.close().unwrap();
         let future = newest() + 1;
         tamper_file(
@@ -1651,5 +1756,138 @@ mod tests {
             (claimed.role, claimed.library_id),
             (Role::Hub, Some(library.library_id()))
         );
+    }
+
+    mod write_commit {
+        use super::*;
+
+        #[test]
+        fn touched_domains_propagate_to_written_and_commit_hook() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            let observed: Arc<Mutex<Vec<Committed>>> = Arc::default();
+            let sink = Arc::clone(&observed);
+            store.on_commit(Arc::new(move |committed| {
+                sink.lock().unwrap().push(committed);
+            }));
+
+            let req = request("test.touch", Some(command(0xd1, "x")));
+            let written = store
+                .write(req, |write| {
+                    write.touch(InvalidationSet::METADATA | InvalidationSet::RATINGS);
+                    set("touched")(write)
+                })
+                .unwrap();
+            assert_eq!(
+                written.touched,
+                InvalidationSet::METADATA | InvalidationSet::RATINGS
+            );
+            assert_eq!(
+                observed.lock().unwrap().as_slice(),
+                [Committed {
+                    revision: 2,
+                    method: "test.touch",
+                    shown: true,
+                    touched: InvalidationSet::METADATA | InvalidationSet::RATINGS,
+                }]
+            );
+
+            // Replaying the same command writes nothing and reports empty invalidations.
+            let replay = store.write(req, |_| unreachable!()).unwrap();
+            assert!(replay.replayed);
+            assert_eq!(replay.touched, InvalidationSet::NONE);
+            assert_eq!(observed.lock().unwrap().len(), 1);
+
+            // An untagged write defaults safely to ALL_VISIBLE.
+            let untagged = store
+                .write(request("test.untagged", None), set("default"))
+                .unwrap();
+            assert_eq!(untagged.touched, InvalidationSet::ALL_VISIBLE);
+
+            // A write marked nothing-shown reports NONE and shown = false.
+            let silent = store
+                .write(request("test.silent", None), |write| {
+                    write.changes_nothing_shown();
+                    set("quiet")(write)
+                })
+                .unwrap();
+            assert_eq!(silent.touched, InvalidationSet::NONE);
+            assert_eq!(
+                observed.lock().unwrap().last(),
+                Some(&Committed {
+                    revision: 4,
+                    method: "test.silent",
+                    shown: false,
+                    touched: InvalidationSet::NONE,
+                })
+            );
+        }
+
+        #[test]
+        fn hook_panic_returns_committed_write_without_command() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
+
+            let written = store
+                .write(request("test.no_cmd", None), |write| {
+                    write.touch(InvalidationSet::STATS);
+                    set("durable")(write)
+                })
+                .unwrap();
+            assert_eq!(written.revision, 2);
+            assert!(!written.replayed);
+            assert_eq!(written.touched, InvalidationSet::STATS);
+            assert_eq!(settings(&store), ["durable|2"]);
+            assert_eq!(store.meta().unwrap().revision, 2);
+        }
+
+        #[test]
+        fn hook_panic_returns_committed_write_with_command_replay() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
+
+            let req = request("test.with_cmd", Some(command(0xd4, "cmd")));
+            let written = store.write(req, set("durable-cmd")).unwrap();
+            assert_eq!(written.revision, 2);
+            assert!(!written.replayed);
+            assert_eq!(settings(&store), ["durable-cmd|2"]);
+
+            // Retrying the same command replays its receipt without re-running work.
+            let replay = store.write(req, |_| unreachable!()).unwrap();
+            assert!(replay.replayed);
+            assert_eq!(replay.revision, 2);
+            assert_eq!(replay.result_json, written.result_json);
+            assert_eq!(replay.touched, InvalidationSet::NONE);
+        }
+
+        #[test]
+        fn panic_rolls_back_without_notifying_commit_hook() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            let observed: Arc<Mutex<Vec<Committed>>> = Arc::default();
+            let sink = Arc::clone(&observed);
+            store.on_commit(Arc::new(move |committed| {
+                sink.lock().unwrap().push(committed);
+            }));
+            let before = (bookkeeping(&store), settings(&store));
+
+            let panicked = store.write(request("test.panic", Some(command(0xd2, "p"))), |write| {
+                write.touch(InvalidationSet::MEMBERSHIP);
+                set("aborted")(write)?;
+                panic!("simulated library write panic");
+            });
+            assert!(matches!(panicked, Err(Error::WriterPanicked)));
+            assert_eq!((bookkeeping(&store), settings(&store)), before);
+            assert!(observed.lock().unwrap().is_empty());
+
+            // Subsequent writes proceed at the unused revision 2.
+            let next = store
+                .write(
+                    request("test.after", Some(command(0xd3, "ok"))),
+                    set("kept"),
+                )
+                .unwrap();
+            assert_eq!(next.revision, 2);
+            assert_eq!(settings(&store), ["kept|2"]);
+            assert_eq!(observed.lock().unwrap().len(), 1);
+        }
     }
 }

@@ -2081,12 +2081,11 @@ fn cancel_while_queued<T: Send + 'static>(
 
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|scope| {
         let holder = scope.spawn(move || {
             library
-                .writer
-                .call(move |_| {
+                .run_on_writer_for_test(move |_| {
                     let _ = held_tx.send(());
                     let _ = release_rx.recv();
                     Ok(())
@@ -2097,7 +2096,7 @@ fn cancel_while_queued<T: Send + 'static>(
         held_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the writer blocker never started");
-        library.writer.notify_next_enqueue(queued_tx);
+        library.notify_next_enqueue_for_test(queued_tx);
         let writer = scope.spawn(write);
         queued_rx
             .recv_timeout(std::time::Duration::from_secs(10))

@@ -2455,7 +2455,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cpal",
- "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
  "image",
@@ -2468,6 +2467,7 @@ dependencies = [
  "ritornel-device-rockbox",
  "ritornel-domain",
  "ritornel-source",
+ "ritornel-store",
  "ritornel-windows",
  "rtrb",
  "rubato",
@@ -2556,6 +2556,23 @@ dependencies = [
 [[package]]
 name = "ritornel-source"
 version = "0.1.0"
+
+[[package]]
+name = "ritornel-store"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "ritornel-contract",
+ "ritornel-domain",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+]
 
 [[package]]
 name = "ritornel-windows"

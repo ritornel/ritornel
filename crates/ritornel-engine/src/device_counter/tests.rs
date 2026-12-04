@@ -7,7 +7,7 @@ use ritornel_contract::{
 use ritornel_device::{Digest, Expected, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token};
 
 use super::*;
-use crate::clock::Clock;
+use crate::Clock;
 use crate::sync::{
     DoubtFound, FrozenAction, FrozenRun, Issue, MtpIdentity, NewTarget, OpenRun, PlanRow,
     RowDetail, Settled, StoredProbe, TargetChanges, TargetIdentity, WindowResult,

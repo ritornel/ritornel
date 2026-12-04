@@ -1,5 +1,5 @@
 //! Making IDs. The type is the contract's, because an ID is what a client
-//! sees. Making one needs random bytes, and those are the engine's.
+//! sees. Making one needs random bytes, and those are the store's.
 
 use ritornel_contract::Id;
 
@@ -15,7 +15,7 @@ pub fn new_id(now_ms: i64, entropy: &dyn Entropy) -> Result<Id, Error> {
 /// `count` new UUIDv7s for the time `now_ms`, from one draw of the source,
 /// in the order of their bytes: what a long run of new rows is keyed by,
 /// so that an index on them is written at its end.
-pub(crate) fn new_ids(now_ms: i64, count: usize, entropy: &dyn Entropy) -> Result<Vec<Id>, Error> {
+pub fn new_ids(now_ms: i64, count: usize, entropy: &dyn Entropy) -> Result<Vec<Id>, Error> {
     let mut random = vec![0; count.saturating_mul(10)];
     entropy.fill(&mut random)?;
     let mut ids: Vec<Id> = random

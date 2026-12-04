@@ -323,6 +323,25 @@ pub fn fold_accents(key: &str) -> String {
     folded.nfc().collect()
 }
 
+/// `text` with case and accents taken away: lower-cased, and its accents
+/// folded as the resolver folds them, so "Éclair" and "eclair", or "Røyksopp"
+/// and "Royksopp", fold the same while a mark that makes another letter in
+/// another script stays. Embedded NUL bytes are stripped so folded keys never
+/// truncate in C-string or search-index APIs.
+///
+/// Stored search and sort keys depend on this output staying stable.
+pub fn fold(text: &str) -> String {
+    if text.contains('\0') {
+        return fold(&text.replace('\0', ""));
+    }
+    // Most names are plain ASCII, which has nothing to fold but case.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let lower: String = text.nfkc().flat_map(char::to_lowercase).collect();
+    fold_accents(&lower)
+}
+
 /// The key an artist heard is told by, in History: [`normalize`]d with its
 /// accents folded, and without a featured credit or a leading "the" before
 /// a word. It is narrower than the scrobble matcher's loose key, which also
@@ -606,6 +625,16 @@ mod tests {
         // Letters of other scripts keep what is not a mark.
         assert_eq!(fold_accents("東京"), "東京");
         assert_eq!(fold_accents("がй"), "がй");
+    }
+
+    #[test]
+    fn search_fold_strips_nuls_lowercases_and_folds_latin_accents() {
+        assert_eq!(fold("\0  t\0in  \0"), "  tin  ");
+        assert_eq!(fold("Éclair Brûlée"), "eclair brulee");
+        assert_eq!(fold("MÖTLEY"), "motley");
+        assert_eq!(fold("ﬁne"), "fine");
+        assert_eq!(fold("Røyksopp Æther"), "royksopp aether");
+        assert_eq!(fold("Й"), "й");
     }
 
     #[test]

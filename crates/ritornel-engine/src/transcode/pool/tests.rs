@@ -235,7 +235,7 @@ async fn cancelling_one_job_leaves_its_shared_encode_and_surviving_pin_intact() 
     let mut second = Box::pin(batch(&setup.pool, vec![item(0, &encoder)], &b));
     let only = wait_for_encoder(&mut first, &mut started).await;
     assert!(second.as_mut().now_or_never().is_none());
-    setup.store.cancels.lock().unwrap().insert(1);
+    setup.store.mark_cancelled_for_test(1).unwrap();
     let e = tokio::time::timeout(WAIT, first)
         .await
         .unwrap()
@@ -802,7 +802,7 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
     })
     .await
     .unwrap();
-    setup.store.cancels.lock().unwrap().insert(10);
+    setup.store.mark_cancelled_for_test(10).unwrap();
     assert!(matches!(
         &*tokio::time::timeout(WAIT, run).await.unwrap().unwrap_err(),
         Error::JobStopped(JobStop::Cancelled)

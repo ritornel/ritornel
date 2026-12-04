@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::library_store::Write;
+use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, LibraryStore, WriteRequest};
 use ritornel_domain::scrobble::same_track;
 
@@ -1731,31 +1731,6 @@ pub(crate) fn rebind(write: &Write<'_>) -> Result<(), Error> {
         return Ok(());
     }
     rederive(write, &stale, PlayRule::CURRENT)
-}
-
-/// What the endpoint of a server's own player is called.
-pub(crate) const OWN_PLAYER: &str = "player";
-
-/// Adds the endpoint of `player`, which the server in row `server` drives.
-pub(crate) fn add_player_endpoint(
-    write: &Write<'_>,
-    server: i64,
-    player: Id,
-    name: &str,
-) -> Result<i64, Error> {
-    let connection = write.connection();
-    connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_pid)
-         VALUES (?1, 'player', ?2, ?3, ?4, ?5)",
-        (
-            write.new_id()?.as_bytes(),
-            server,
-            name,
-            write.rev(),
-            player.as_bytes(),
-        ),
-    )?;
-    Ok(connection.last_insert_rowid())
 }
 
 /// The endpoint of `player`, if it has one, with the public ID of the server

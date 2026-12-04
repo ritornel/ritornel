@@ -9,6 +9,8 @@ use std::fmt;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::sql_row;
+use crate::sql_row::SelectSpec;
 use crate::{Error, Id, ServerStore};
 
 /// A session key at a service. `Debug` prints a fixed redaction and there
@@ -54,6 +56,18 @@ pub struct ServiceSession {
     /// The service refused the session: nothing is sent until a new
     /// sign-in.
     pub sign_in_again: bool,
+}
+
+sql_row! {
+    struct ServiceSessionRow {
+        account_pid: [u8; 16],
+        account_name: String,
+        session_key: String,
+        subscriber: bool,
+        signed_in_at_ms: i64,
+        scrobble_from_ms: Option<i64>,
+        sign_in_again: bool,
+    }
 }
 
 /// Where a server runs: its machine and its data directory. Scrobbling is
@@ -145,19 +159,19 @@ pub(crate) fn set_scrobbling(
 /// one, sends nothing until the owner turns scrobbling on again, and this
 /// build says why ([`ServerStore::check_scrobbling_place`]). A file with no
 /// sessions table is left alone. Returns whether any session was marked.
-pub(crate) fn unbind_copy(connection: &Connection) -> Result<bool, Error> {
+pub fn unbind_copy(connection: &Connection) -> Result<bool, Error> {
     let is_server: bool = connection.query_row(
         "SELECT count(*) = 2 FROM sqlite_schema
          WHERE type = 'table' AND name IN ('service_session', 'server_setting')",
         [],
-        |row| row.get(0),
+        sql_row::scalar,
     )?;
     if !is_server {
         return Ok(false);
     }
     let services: Vec<String> = connection
         .prepare("SELECT service FROM service_session WHERE scrobble_from_ms IS NOT NULL")?
-        .query_map([], |row| row.get(0))?
+        .query_map([], sql_row::scalar)?
         .collect::<Result<_, _>>()?;
     for service in &services {
         keep_place(connection, service, None)?;
@@ -195,25 +209,20 @@ impl ServerStore {
     pub fn service_session(&self, service: &str) -> Result<Option<ServiceSession>, Error> {
         let service = service.to_owned();
         self.read(move |connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT account_pid, account_name, session_key, subscriber, signed_in_at_ms,
-                            scrobble_from_ms, sign_in_again
-                     FROM service_session WHERE service = ?1",
-                    [service],
-                    |row| {
-                        Ok(ServiceSession {
-                            account: Id::from_bytes(row.get(0)?),
-                            account_name: row.get(1)?,
-                            key: ServiceKey(row.get(2)?),
-                            subscriber: row.get(3)?,
-                            signed_in_at_ms: row.get(4)?,
-                            scrobble_from_ms: row.get(5)?,
-                            sign_in_again: row.get(6)?,
-                        })
-                    },
-                )
-                .optional()?)
+            Ok(ServiceSessionRow::query_optional(
+                connection,
+                "FROM service_session WHERE service = ?1",
+                [service],
+            )?
+            .map(|row| ServiceSession {
+                account: Id::from_bytes(row.account_pid),
+                account_name: row.account_name,
+                key: ServiceKey(row.session_key),
+                subscriber: row.subscriber,
+                signed_in_at_ms: row.signed_in_at_ms,
+                scrobble_from_ms: row.scrobble_from_ms,
+                sign_in_again: row.sign_in_again,
+            }))
         })
     }
 
@@ -290,7 +299,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT value_json FROM server_setting WHERE key = ?1",
                     [place_key(&service)],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             let bound = stored
@@ -304,7 +313,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT scrobble_from_ms IS NOT NULL FROM service_session WHERE service = ?1",
                     [&service],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?
                 .unwrap_or(false);

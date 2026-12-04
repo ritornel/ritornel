@@ -9,7 +9,7 @@
 //! have one or two; some records have more than one version, which collapse
 //! into one group; some have no cover. The same seed makes the same library:
 //! names, IDs, covers and all. Every row goes in through
-//! [`LibraryStore::write`], in batches, shaped as the scanner's would be,
+//! [`ritornel_store::LibraryStore::write`], in batches, shaped as the scanner's would be,
 //! the text search index included. No audio file is written: a track's file
 //! is a path in its source item, and only its folder's cover is on disk.
 //!

@@ -1,6 +1,6 @@
 # Schema
 
-Ritornel stores all persistent state in two SQLite databases managed by `crates/ritornel-engine`: `library.db` and `server.db`. The authoritative table, index, trigger, and view definitions live in the generated snapshots [`schema/library.sql`](../../schema/library.sql) and [`schema/server.sql`](../../schema/server.sql), produced directly from the numbered migrations in `crates/ritornel-engine/migrations/` and checked in CI by `schema_snapshot.rs`.
+Ritornel stores all persistent state in two SQLite databases opened and migrated by `crates/ritornel-store` (and extended by `crates/ritornel-engine`): `library.db` and `server.db`. The authoritative table, index, trigger, and view definitions live in the generated snapshots [`schema/library.sql`](../../schema/library.sql) and [`schema/server.sql`](../../schema/server.sql), produced directly from the numbered migrations in `crates/ritornel-engine/migrations/` and checked in CI by `schema_snapshot.rs`.
 
 This guide documents the cross-cutting rules behind those schemas: why state is split across two files, which tables are durable versus rebuildable, how immutability and ratings work, and how revisions and migrations are enforced. See [`docs/internals/server.md`](server.md) for SQLite connection pragmas, backups, and write serialization.
 
@@ -81,7 +81,7 @@ SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers enforce append-only history 
 - **`sync_object`** (`sync_object_ends_once`, `sync_object_no_delete`), **device logs** (`device_log_read`, `device_log_segment`), and **device counters** (`device_counter_read`, `device_counter_snapshot`, each `_no_update` and `_no_delete`) — What was written to a device, and what was read from it, stay as they were recorded ("Portable sync").
 - **Entity redirects** — `artist`, `recording`, `release`, and `track_appearance` support reversible merges via `redirect_to_id` and cached `canonical_id`, checked by `CHECK ((redirect_to_id IS NULL) = (canonical_id = id))`. Durable references store the row originally named and resolve through `canonical_id` on read, so undoing a merge restores original ownership.
 
-SQLite does not fire a `BEFORE DELETE` trigger for a row an `INSERT OR REPLACE` or `UPDATE OR REPLACE` removes to make room, so a replace would rewrite a row these triggers keep. `sidecar_revision`, `lookup_response` and the answer tables carry a `_no_replace` trigger that refuses it. For the others, which only a migration could give one, no statement in the engine or the server replaces into them, and the test `no_statement_replaces_a_row_of_a_table_that_keeps_its_rows` (`history_store/tests.rs`) fails on any `REPLACE INTO` or `UPDATE OR REPLACE` of a table with a `_no_delete` trigger and no `_no_replace` one.
+Every SQLite connection enables `PRAGMA recursive_triggers = ON`, so `INSERT OR REPLACE` and `UPDATE OR REPLACE` fire `BEFORE DELETE` triggers on any row replaced in place at runtime. As a second line of defense, `sidecar_revision`, `lookup_response`, and the answer tables also carry a `_no_replace` trigger, and the test `no_statement_replaces_a_row_of_a_table_that_keeps_its_rows` (`history_store/tests.rs`) fails on any `REPLACE INTO` or `UPDATE OR REPLACE` targeting a table with a `_no_delete` trigger and no `_no_replace` trigger.
 
 ## Attribution
 

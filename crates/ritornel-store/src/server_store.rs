@@ -12,6 +12,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::migrate::{self, Migrated};
 use crate::secret::SigningKey;
+use crate::sql_row;
+use crate::sql_row::SelectSpec;
 use crate::sqlite::{self, Location, Reader, Writer};
 use crate::{Clock, Entropy, Error, Id, SessionToken, new_id};
 
@@ -154,8 +156,19 @@ pub struct ServerIdentity {
     pub created_at_ms: i64,
 }
 
+sql_row! {
+    struct ServerIdentityRow {
+        server_id: [u8; 16],
+        public_key: [u8; 32],
+        name: String,
+        role: Role,
+        library_id: Option<[u8; 16]>,
+        created_at_ms: i64,
+    }
+}
+
 /// An open `server.db`: one write connection on a thread of its own, and a
-/// read-only connection for reads.
+/// lazy pool of read-only connections for reads.
 #[derive(Debug)]
 pub struct ServerStore {
     writer: Writer,
@@ -168,8 +181,6 @@ pub struct ServerStore {
     /// beginning its transaction sees the cancel at once without a second
     /// database read.
     pub(crate) cancels: Arc<Mutex<HashSet<i64>>>,
-    /// The first queue entry row no player has been given.
-    pub(crate) next_entry_row: Mutex<i64>,
 }
 
 impl ServerStore {
@@ -207,7 +218,7 @@ impl ServerStore {
         let migrated = migrate::verify(&ro, migrate::SERVER)?;
         drop(ro);
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
-        let reader = Reader::open(&location)?;
+        let reader = Reader::open(&location);
         Ok(Self {
             writer,
             reader,
@@ -215,7 +226,6 @@ impl ServerStore {
             entropy,
             migrated,
             cancels: Arc::default(),
-            next_entry_row: Mutex::new(1),
         })
     }
 
@@ -235,7 +245,7 @@ impl ServerStore {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| migrate::run(connection, migrate::SERVER, &*clock))?
         };
-        let reader = Reader::open(&location)?;
+        let reader = Reader::open(&location);
         Ok(Self {
             writer,
             reader,
@@ -243,7 +253,6 @@ impl ServerStore {
             entropy,
             migrated,
             cancels: Arc::default(),
-            next_entry_row: Mutex::new(1),
         })
     }
 
@@ -319,7 +328,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT signing_key FROM server_identity WHERE id = 1",
                     [],
-                    |row| row.get::<_, [u8; 32]>(0),
+                    sql_row::scalar::<[u8; 32]>,
                 )
                 .optional()?
                 .map(crate::Signer::from_seed))
@@ -363,7 +372,7 @@ impl ServerStore {
             let has_hub_link: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM hub_link WHERE id = 1)",
                 [],
-                |row| row.get(0),
+                sql_row::scalar,
             )?;
             if identity.role != Role::Unassigned || has_hub_link {
                 return Err(Error::Invalid(
@@ -388,7 +397,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT value_json FROM server_setting WHERE key = ?1",
                     [WATCH_SETTING],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             Ok(value.as_deref() != Some("false"))
@@ -405,7 +414,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT value_json FROM server_setting WHERE key = ?1",
                     [AWAKE_SETTING],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             value
@@ -482,7 +491,7 @@ impl ServerStore {
                     .query_row(
                         "SELECT value_json FROM server_setting WHERE key = ?1",
                         [key],
-                        |row| row.get(0),
+                        sql_row::scalar,
                     )
                     .optional()?)
             };
@@ -540,7 +549,7 @@ impl ServerStore {
                       AND session.id = CAST(server_setting.value_json AS INTEGER)
                      WHERE session.revoked_at_ms IS NULL",
                     [LOCAL_CREDENTIAL_SESSION],
-                    |row| row.get(0),
+                    sql_row::scalar::<[u8; 16]>,
                 )
                 .optional()?
                 .map(Id::from_bytes))
@@ -562,7 +571,7 @@ impl ServerStore {
                    WHERE session.token_hash = ?2 AND session.revoked_at_ms IS NULL
                  )",
                 (LOCAL_CREDENTIAL_SESSION, hash),
-                |row| row.get(0),
+                sql_row::scalar,
             )?)
         })
     }
@@ -603,7 +612,7 @@ impl ServerStore {
     }
 
     /// Runs `work` in one write transaction, with the time it began.
-    pub(crate) fn transact<T, F>(&self, work: F) -> Result<T, Error>
+    pub fn transact<T, F>(&self, work: F) -> Result<T, Error>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64, &dyn Entropy) -> Result<T, Error> + Send + 'static,
@@ -623,15 +632,13 @@ impl ServerStore {
         self.new_id()
     }
 
-    pub(crate) fn new_id(&self) -> Result<Id, Error> {
+    /// Generates a new UUIDv7 using this store's clock and entropy source.
+    pub fn new_id(&self) -> Result<Id, Error> {
         new_id(self.clock.now_ms(), &*self.entropy)
     }
 
-    /// Runs a short read on the read-only connection.
-    pub(crate) fn read<T>(
-        &self,
-        work: impl FnOnce(&Connection) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    /// Runs a short read on a pooled read-only connection.
+    pub fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
         self.reader.call(work)
     }
 
@@ -644,23 +651,17 @@ impl ServerStore {
 }
 
 pub(crate) fn read_identity(connection: &Connection) -> Result<Option<ServerIdentity>, Error> {
-    Ok(connection
-        .query_row(
-            "SELECT server_id, public_key, name, role, library_id, created_at_ms
-             FROM server_identity WHERE id = 1",
-            [],
-            |row| {
-                Ok(ServerIdentity {
-                    server_id: Id::from_bytes(row.get(0)?),
-                    public_key: row.get(1)?,
-                    name: row.get(2)?,
-                    role: row.get(3)?,
-                    library_id: row.get::<_, Option<[u8; 16]>>(4)?.map(Id::from_bytes),
-                    created_at_ms: row.get(5)?,
-                })
-            },
-        )
-        .optional()?)
+    Ok(
+        ServerIdentityRow::query_optional(connection, "FROM server_identity WHERE id = 1", [])?
+            .map(|row| ServerIdentity {
+                server_id: Id::from_bytes(row.server_id),
+                public_key: row.public_key,
+                name: row.name,
+                role: row.role,
+                library_id: row.library_id.map(Id::from_bytes),
+                created_at_ms: row.created_at_ms,
+            }),
+    )
 }
 
 /// Encodes a permission set as a canonical JSON array of wire names.
@@ -711,7 +712,7 @@ mod tests {
     use ed25519_dalek::{Signer, Verifier, VerifyingKey};
 
     use super::*;
-    use crate::testing::{CountingEntropy, FixedClock, Scratch};
+    use crate::testing::{CountingEntropy, FixedClock};
     use crate::{OsEntropy, SystemClock};
 
     const T0: i64 = 1_763_000_000_000;
@@ -724,41 +725,54 @@ mod tests {
         ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy))
     }
 
-    /// One row of `session`, as the tests look at it.
-    #[derive(Debug, PartialEq, Eq)]
-    struct Session {
-        subject_kind: String,
-        label: String,
-        kind: String,
-        token_hash: Vec<u8>,
-        has_listener: bool,
-        has_media_token: bool,
-        created_at_ms: i64,
-        revoked_at_ms: Option<i64>,
+    sql_row! {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Session {
+            subject_kind: String,
+            label: String,
+            kind: String,
+            token_hash: Vec<u8>,
+            has_listener: bool = "listener_pid IS NOT NULL",
+            has_media_token: bool = "media_token_hash IS NOT NULL",
+            created_at_ms: i64,
+            revoked_at_ms: Option<i64>,
+        }
+    }
+
+    sql_row! {
+        struct StoredKeyRow {
+            signing_key: [u8; 32],
+            role: String,
+            library_id: Option<Vec<u8>>,
+        }
+    }
+
+    sql_row! {
+        struct BackfilledSessionRow {
+            label: String,
+            role: Option<String>,
+            permissions_json: String,
+        }
+    }
+
+    sql_row! {
+        struct TranscodeEntryRow {
+            id: i64,
+            cache_key: String,
+            size_bytes: i64,
+            last_used_at_ms: i64,
+        }
     }
 
     fn sessions(store: &ServerStore) -> Vec<Session> {
         store
             .reader
             .call(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT subject_kind, label, kind, token_hash, listener_pid IS NOT NULL,
-                            media_token_hash IS NOT NULL, created_at_ms, revoked_at_ms
-                     FROM session ORDER BY id",
-                )?;
-                let rows = statement.query_map([], |row| {
-                    Ok(Session {
-                        subject_kind: row.get(0)?,
-                        label: row.get(1)?,
-                        kind: row.get(2)?,
-                        token_hash: row.get(3)?,
-                        has_listener: row.get(4)?,
-                        has_media_token: row.get(5)?,
-                        created_at_ms: row.get(6)?,
-                        revoked_at_ms: row.get(7)?,
-                    })
-                })?;
-                Ok(rows.collect::<Result<_, _>>()?)
+                Ok(Session::query_all(
+                    connection,
+                    "FROM session ORDER BY id",
+                    [],
+                )?)
             })
             .unwrap()
     }
@@ -852,23 +866,26 @@ mod tests {
     fn the_stored_key_pair_signs_and_verifies() {
         let store = in_memory(&Arc::new(FixedClock::at(T0)));
         let (identity, _) = store.ensure_identity("desk").unwrap();
-        let (signing_key, role, library): ([u8; 32], String, Option<Vec<u8>>) = store
+        let stored = store
             .reader
             .call(|connection| {
-                Ok(connection.query_row(
-                    "SELECT signing_key, role, library_id FROM server_identity",
+                Ok(StoredKeyRow::query_one(
+                    connection,
+                    "FROM server_identity",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?)
             })
             .unwrap();
-        let signature = ed25519_dalek::SigningKey::from_bytes(&signing_key).sign(b"nonce");
+        let signature = ed25519_dalek::SigningKey::from_bytes(&stored.signing_key).sign(b"nonce");
         VerifyingKey::from_bytes(&identity.public_key)
             .unwrap()
             .verify(b"nonce", &signature)
             .unwrap();
         // A new server claims no library.
-        assert_eq!((role.as_str(), library), ("unassigned", None));
+        assert_eq!(
+            (stored.role.as_str(), stored.library_id),
+            ("unassigned", None)
+        );
     }
 
     #[test]
@@ -889,7 +906,7 @@ mod tests {
                           + (SELECT count(*) FROM server_setting WHERE instr(value_json, ?1))
                           + (SELECT count(*) FROM server_identity WHERE name = ?1)",
                     [token.expose()],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )?)
             })
             .unwrap();
@@ -1057,11 +1074,11 @@ mod tests {
 
     #[test]
     fn adding_the_cache_to_schema_two_preserves_settings_and_roots() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.db");
         let mut db = Connection::open(&path).unwrap();
         migrate::run(&mut db, &migrate::SERVER[..2], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../saved/server/0002.sql"))
+        db.execute_batch(include_str!("../../ritornel-engine/saved/server/0002.sql"))
             .unwrap();
         drop(db);
         let store = on_disk(&path).unwrap();
@@ -1077,43 +1094,43 @@ mod tests {
     fn migrating_schema_three_backfills_session_roles_and_permissions() {
         use ritornel_contract::{PermissionSet, TokenRole};
 
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.db");
         let mut db = Connection::open(&path).unwrap();
         migrate::run(&mut db, &migrate::SERVER[..3], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../saved/server/0003.sql"))
+        db.execute_batch(include_str!("../../ritornel-engine/saved/server/0003.sql"))
             .unwrap();
         drop(db);
 
         let store = on_disk(&path).unwrap();
         assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 3);
-        let rows: Vec<(String, Option<String>, String)> = store
+        let rows = store
             .reader
             .call(|connection| {
-                let mut stmt = connection
-                    .prepare("SELECT label, role, permissions_json FROM session ORDER BY id")?;
-                let mapped =
-                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-                Ok(mapped.collect::<Result<_, _>>()?)
+                Ok(BackfilledSessionRow::query_all(
+                    connection,
+                    "FROM session ORDER BY id",
+                    [],
+                )?)
             })
             .unwrap();
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].0, "local owner");
-        assert_eq!(rows[0].1.as_deref(), Some("owner"));
+        assert_eq!(rows[0].label, "local owner");
+        assert_eq!(rows[0].role.as_deref(), Some("owner"));
         assert_eq!(
-            permissions_from_json(&rows[0].2).unwrap(),
+            permissions_from_json(&rows[0].permissions_json).unwrap(),
             PermissionSet::for_role(TokenRole::Owner)
         );
-        assert_eq!(rows[1].0, "Invented desk");
-        assert_eq!(rows[1].1.as_deref(), Some("personal"));
+        assert_eq!(rows[1].label, "Invented desk");
+        assert_eq!(rows[1].role.as_deref(), Some("personal"));
         assert_eq!(
-            permissions_from_json(&rows[1].2).unwrap(),
+            permissions_from_json(&rows[1].permissions_json).unwrap(),
             PermissionSet::for_role(TokenRole::Personal)
         );
-        assert_eq!(rows[2].0, "Invented guest");
-        assert_eq!(rows[2].1.as_deref(), Some("guest"));
+        assert_eq!(rows[2].label, "Invented guest");
+        assert_eq!(rows[2].role.as_deref(), Some("guest"));
         assert_eq!(
-            permissions_from_json(&rows[2].2).unwrap(),
+            permissions_from_json(&rows[2].permissions_json).unwrap(),
             PermissionSet::for_role(TokenRole::Guest)
         );
     }
@@ -1121,11 +1138,11 @@ mod tests {
     #[test]
     fn migrating_schema_five_keeps_the_encodes_and_ends_the_packaged_jobs() {
         use crate::JobState;
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.db");
         let mut db = Connection::open(&path).unwrap();
         migrate::run(&mut db, &migrate::SERVER[..5], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../saved/server/0005.sql"))
+        db.execute_batch(include_str!("../../ritornel-engine/saved/server/0005.sql"))
             .unwrap();
         drop(db);
 
@@ -1133,18 +1150,17 @@ mod tests {
         assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 5);
         let (entries, pins, hints) = store
             .read(|db| {
-                let entries: Vec<(i64, String, i64, i64)> = db
-                    .prepare(
-                        "SELECT id, cache_key, size_bytes, last_used_at_ms FROM transcode_entry",
-                    )?
-                    .query_map([], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                    })?
-                    .collect::<Result<_, _>>()?;
+                let entries: Vec<(i64, String, i64, i64)> =
+                    TranscodeEntryRow::query_all(db, "FROM transcode_entry", [])?
+                        .into_iter()
+                        .map(|r| (r.id, r.cache_key, r.size_bytes, r.last_used_at_ms))
+                        .collect();
                 let count = |table: &str| {
-                    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                        row.get::<_, i64>(0)
-                    })
+                    db.query_row(
+                        &format!("SELECT count(*) FROM {table}"),
+                        [],
+                        sql_row::scalar::<i64>,
+                    )
                 };
                 Ok((
                     entries,
@@ -1176,226 +1192,6 @@ mod tests {
         assert_eq!(
             job(0xc5).checkpoint_json.as_deref(),
             Some(r#"{"kept":true}"#)
-        );
-    }
-
-    #[test]
-    fn migrating_schema_four_gives_everything_played_to_the_servers_own_player() {
-        use crate::playback::Repeat;
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
-        db.execute_batch(include_str!("../saved/server/0004.sql"))
-            .unwrap();
-        // Each row as it was, with its column names, but for what is new.
-        let rows =
-            |db: &Connection, table: &str| -> Vec<std::collections::BTreeMap<String, String>> {
-                let columns: Vec<String> = db
-                    .prepare("SELECT name FROM pragma_table_info(?1)")
-                    .unwrap()
-                    .query_map([table], |row| row.get(0))
-                    .unwrap()
-                    .collect::<Result<_, _>>()
-                    .unwrap();
-                let quoted: Vec<String> = columns
-                    .iter()
-                    .map(|name| format!("quote({name})"))
-                    .collect();
-                db.prepare(&format!(
-                    "SELECT {} FROM {table} ORDER BY id",
-                    quoted.join(", ")
-                ))
-                .unwrap()
-                .query_map([], |row| {
-                    columns
-                        .iter()
-                        .enumerate()
-                        .map(|(at, name)| Ok((name.clone(), row.get(at)?)))
-                        .collect()
-                })
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-            };
-        let tables = [
-            "queue_entry",
-            "playback_session",
-            "listen_staging",
-            "outbox",
-        ];
-        let before = tables.map(|table| rows(&db, table));
-        drop(db);
-
-        let store = on_disk(&path).unwrap();
-        assert_eq!(store.migrations_applied(), migrate::SERVER.len() - 4);
-        let db = Connection::open(&path).unwrap();
-        for (table, before) in tables.iter().zip(before) {
-            assert!(!before.is_empty(), "{table}");
-            let mut after = rows(&db, table);
-            for row in &mut after {
-                if *table != "outbox" {
-                    assert_eq!(
-                        row.remove("player_pid").as_deref(),
-                        Some("X'01020304050607080910111213141516'"),
-                        "{table}"
-                    );
-                }
-                if *table == "listen_staging" {
-                    assert_eq!(row.remove("device_kind").as_deref(), Some("NULL"));
-                    assert_eq!(row.remove("via").as_deref(), Some("NULL"));
-                }
-            }
-            assert_eq!(after, before, "{table}");
-        }
-        let left: i64 = db
-            .query_row(
-                "SELECT (SELECT count(*) FROM sqlite_schema WHERE name GLOB '*_before')
-                      + (SELECT count(*) FROM pragma_foreign_key_check)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(left, 0);
-        // The move under way is the server's own player's, as is the last
-        // one loaded.
-        let settings: Vec<(String, String)> = db
-            .prepare(
-                "SELECT key, value_json FROM server_setting WHERE key GLOB 'handoff.*' ORDER BY key",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let own = "01020304-0506-0708-0910-111213141516";
-        assert_eq!(
-            settings,
-            [
-                (
-                    format!("handoff.load.{own}"),
-                    "\"78787878-7878-7878-7878-787878787878\"".to_owned()
-                ),
-                (
-                    format!("handoff.take.{own}.79797979-7979-7979-7979-797979797979"),
-                    "{\"taken\":true}".to_owned()
-                ),
-            ]
-        );
-
-        // And the player finds all of it.
-        let player = store.identity().unwrap().unwrap().server_id;
-        assert_eq!(player.to_string(), own);
-        let entries = store.queue(player).unwrap();
-        assert_eq!(
-            entries.iter().map(|entry| entry.row).collect::<Vec<_>>(),
-            [4, 9]
-        );
-        assert_eq!(entries[1].failed_reason.as_deref(), Some("missing"));
-        let session = store.playback_session(player).unwrap();
-        assert_eq!(
-            (session.current, session.position_ms, session.queue_revision),
-            (Some(4), 65_000, 12)
-        );
-        assert_eq!(
-            (
-                session.volume,
-                session.muted,
-                session.shuffle,
-                session.repeat
-            ),
-            (0.25, true, true, Repeat::All)
-        );
-        assert_eq!(store.reserve_entry_rows(3).unwrap(), 10);
-        assert_eq!(store.reserve_entry_rows(1).unwrap(), 13);
-        // The listen a crash left open is closed as its own, and resumed.
-        let open = Id::from_bytes([0xd2; 16]);
-        assert_eq!(store.close_crashed_listens().unwrap(), [open]);
-        let closed = store.staged_listen(open).unwrap().unwrap();
-        assert_eq!(closed.started.player, player);
-        assert_eq!(closed.ended.unwrap().end_position_ms, 60_000);
-        let session = store.playback_session(player).unwrap();
-        assert_eq!(
-            (session.resume_listen, session.position_ms),
-            (Some(open), 60_000)
-        );
-        assert_eq!(store.undelivered_listens().unwrap(), 2);
-    }
-
-    /// A server records its identity before it has a player, so a queue or a
-    /// session with no identity is a file made by hand. Nothing in it is
-    /// given away or dropped; without them, it is taken forward.
-    #[test]
-    fn migrating_schema_four_with_no_identity_stops_at_a_queue_or_a_session_and_keeps_both() {
-        let refused = [
-            "DELETE FROM server_identity",
-            "DELETE FROM server_identity; DELETE FROM playback_session",
-            "DELETE FROM server_identity; DELETE FROM playback_session;
-             DELETE FROM queue_entry;
-             INSERT INTO playback_session (id, updated_at_ms) VALUES (1, 0)",
-        ];
-        let at_four = |path: &Path, change: &str| {
-            let mut db = Connection::open(path).unwrap();
-            migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
-            db.execute_batch(include_str!("../saved/server/0004.sql"))
-                .unwrap();
-            db.execute_batch(change).unwrap();
-        };
-        let held = |path: &Path| -> (i64, i64, i64, i64) {
-            Connection::open(path)
-                .unwrap()
-                .query_row(
-                    "SELECT (SELECT max(version) FROM schema_migration),
-                            (SELECT count(*) FROM queue_entry),
-                            (SELECT count(*) FROM playback_session),
-                            (SELECT count(*) FROM listen_staging)",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .unwrap()
-        };
-        for change in refused {
-            let scratch = Scratch::new();
-            let path = scratch.path().join("server.db");
-            at_four(&path, change);
-            let before = held(&path);
-            assert_eq!(before.0, 4);
-            let opened = on_disk(&path);
-            assert!(
-                matches!(opened, Err(Error::MigrationFailed { version: 5, .. })),
-                "{change}: {opened:?}"
-            );
-            assert_eq!(held(&path), before, "{change}");
-        }
-
-        // With neither, there is nothing to give: the listens staged say
-        // whose they are.
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
-        at_four(
-            &path,
-            "DELETE FROM server_identity; DELETE FROM playback_session; DELETE FROM queue_entry",
-        );
-        let store = on_disk(&path).unwrap();
-        assert_eq!(store.schema_version(), crate::SERVER_SCHEMA_VERSION);
-        let own = "01020304-0506-0708-0910-111213141516".parse().unwrap();
-        for listen in [0xd1, 0xd2] {
-            let staged = store
-                .staged_listen(Id::from_bytes([listen; 16]))
-                .unwrap()
-                .unwrap();
-            assert_eq!(staged.started.player, own);
-        }
-
-        // As is a database with nothing in it.
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
-        let mut db = Connection::open(&path).unwrap();
-        migrate::run(&mut db, &migrate::SERVER[..4], &FixedClock::at(T0)).unwrap();
-        drop(db);
-        assert_eq!(
-            on_disk(&path).unwrap().schema_version(),
-            crate::SERVER_SCHEMA_VERSION
         );
     }
 
@@ -1438,7 +1234,7 @@ mod tests {
                 Ok(db.query_row(
                     "SELECT sql FROM sqlite_schema WHERE name = 'listen_staging'",
                     [],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )?)
             })
             .unwrap();
@@ -1455,15 +1251,15 @@ mod tests {
 
     #[test]
     fn the_identity_and_the_credential_survive_a_restart() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.db");
 
         let store = on_disk(&path).unwrap();
         assert_eq!(store.migrations_applied(), migrate::SERVER.len());
         let (first, token) = store.ensure_identity("desk").unwrap();
         let token = token.unwrap();
         store.close().unwrap();
-        assert!(!scratch.path().join("server.db-wal").exists());
+        assert!(!dir.path().join("server.db-wal").exists());
 
         let store = on_disk(&path).unwrap();
         assert_eq!(store.migrations_applied(), 0);
@@ -1503,8 +1299,8 @@ mod tests {
 
     #[test]
     fn a_database_whose_migration_has_changed_is_not_opened() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.db");
         on_disk(&path).unwrap().close().unwrap();
         tamper(
             &path,
@@ -1519,8 +1315,8 @@ mod tests {
 
     #[test]
     fn a_database_from_a_newer_program_is_not_opened() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.db");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.db");
         on_disk(&path).unwrap().close().unwrap();
         tamper(
             &path,

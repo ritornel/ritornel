@@ -9,7 +9,7 @@
 //! Everything here is invented for the purpose, as the word lists are:
 //! nothing is taken from a real catalogue, and a name that happens to be
 //! real is chance. It is written as [`seed`](super::seed) writes, through
-//! [`LibraryStore::write`], and its covers are painted the same way.
+//! [`ritornel_store::LibraryStore::write`], and its covers are painted the same way.
 
 use std::path::Path;
 

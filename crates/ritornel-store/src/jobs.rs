@@ -5,11 +5,13 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
+use crate::sql_row;
+use crate::sql_row::SelectSpec;
 use crate::{Command, Error, Id, ServerStore};
 
 /// Why a claimed job should stop before its next write or step.
@@ -36,13 +38,19 @@ impl JobCancel {
     /// Cancellation takes precedence over shutdown so a cancelled job ends
     /// rather than waiting for the next run.
     pub fn stopped(&self) -> Option<JobStop> {
-        if self
-            .cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&self.job)
-        {
-            return Some(JobStop::Cancelled);
+        match self.cancels.lock() {
+            Ok(cancels) => {
+                if cancels.contains(&self.job) {
+                    return Some(JobStop::Cancelled);
+                }
+            }
+            Err(_) => {
+                tracing::error!(
+                    job = self.job,
+                    "job cancel set lock poisoned; failing closed"
+                );
+                return Some(JobStop::Shutdown);
+            }
         }
         if self.shutdown.load(Ordering::SeqCst) {
             return Some(JobStop::Shutdown);
@@ -50,7 +58,9 @@ impl JobCancel {
         None
     }
 
-    pub(crate) fn check(&self) -> Result<(), Error> {
+    /// Fails with [`Error::JobStopped`] if this job was cancelled or the server
+    /// is shutting down.
+    pub fn check(&self) -> Result<(), Error> {
         match self.stopped() {
             Some(stop) => Err(Error::JobStopped(stop)),
             None => Ok(()),
@@ -192,52 +202,150 @@ pub struct Progress {
     pub label: Option<String>,
 }
 
-const COLUMNS: &str = "id, public_id, kind, target_pid, params_json, state, step, checkpoint_json,
-    cancel_requested_at_ms IS NOT NULL, done, total, bytes, failed_count, skipped_count,
-    current_label, error_json, created_at_ms, started_at_ms, finished_at_ms, target_kind";
+sql_row! {
+    struct JobRow {
+        id: i64,
+        public_id: [u8; 16],
+        kind: String,
+        target_pid: Option<[u8; 16]>,
+        params_json: String,
+        state: String,
+        step: i64,
+        checkpoint_json: Option<String>,
+        cancel_requested: bool = "cancel_requested_at_ms IS NOT NULL",
+        done: i64,
+        total: Option<i64>,
+        bytes: i64,
+        failed: i64 = "failed_count",
+        skipped: i64 = "skipped_count",
+        label: Option<String> = "current_label",
+        error: Option<String> = "error_json",
+        created_at_ms: i64,
+        started_at_ms: Option<i64>,
+        finished_at_ms: Option<i64>,
+        target_kind: Option<String>,
+    }
+}
 
-fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
-    let state: String = row.get(5)?;
-    Ok(Job {
-        id: row.get(0)?,
-        public_id: Id::from_bytes(row.get(1)?),
-        kind: row.get(2)?,
-        target_kind: row.get(19)?,
-        target: row.get::<_, Option<[u8; 16]>>(3)?.map(Id::from_bytes),
-        params_json: row.get(4)?,
-        state: JobState::parse(&state).ok_or(rusqlite::Error::InvalidQuery)?,
-        step: row.get(6)?,
-        checkpoint_json: row.get(7)?,
-        cancel_requested: row.get(8)?,
-        done: row.get(9)?,
-        total: row.get(10)?,
-        bytes: row.get(11)?,
-        failed: row.get(12)?,
-        skipped: row.get(13)?,
-        label: row.get(14)?,
-        error: row.get(15)?,
-        created_at_ms: row.get(16)?,
-        started_at_ms: row.get(17)?,
-        finished_at_ms: row.get(18)?,
-    })
+sql_row! {
+    struct ReceiptRow {
+        request_fingerprint: Vec<u8>,
+        result_json: String,
+    }
+}
+
+sql_row! {
+    struct RootRow {
+        name: String,
+        abs_path: String,
+    }
+}
+
+sql_row! {
+    struct FailedJobItemRow {
+        item_ref: String,
+        detail_json: String = "coalesce(detail_json, '')",
+    }
+}
+
+sql_row! {
+    struct JobTriggerRow {
+        id: i64,
+        params_json: String,
+    }
+}
+
+/// Matches SQLite's `json_extract(params_json, '$.trigger') IS NOT NULL`:
+/// rejects malformed JSON and inspects only the first `"trigger"` key in a
+/// top-level JSON object while validating the entire document.
+fn has_json_trigger(params_json: &str) -> Result<bool, Error> {
+    if !params_json.trim_start().starts_with('{') {
+        serde_json::from_str::<serde::de::IgnoredAny>(params_json)
+            .map_err(|_| Error::Corrupt("malformed JSON in job.params_json"))?;
+        return Ok(false);
+    }
+
+    struct FirstTrigger(bool);
+
+    impl<'de> serde::Deserialize<'de> for FirstTrigger {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct TriggerVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for TriggerVisitor {
+                type Value = FirstTrigger;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut first_trigger: Option<bool> = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if first_trigger.is_none() && key == "trigger" {
+                            let value: Option<serde::de::IgnoredAny> = map.next_value()?;
+                            first_trigger = Some(value.is_some());
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(FirstTrigger(first_trigger.unwrap_or(false)))
+                }
+            }
+
+            deserializer.deserialize_map(TriggerVisitor)
+        }
+    }
+
+    serde_json::from_str::<FirstTrigger>(params_json)
+        .map(|FirstTrigger(has)| has)
+        .map_err(|_| Error::Corrupt("malformed JSON in job.params_json"))
+}
+
+impl TryFrom<JobRow> for Job {
+    type Error = rusqlite::Error;
+
+    fn try_from(row: JobRow) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.id,
+            public_id: Id::from_bytes(row.public_id),
+            kind: row.kind,
+            target_kind: row.target_kind,
+            target: row.target_pid.map(Id::from_bytes),
+            params_json: row.params_json,
+            state: JobState::parse(&row.state).ok_or(rusqlite::Error::InvalidQuery)?,
+            step: row.step,
+            checkpoint_json: row.checkpoint_json,
+            cancel_requested: row.cancel_requested,
+            done: row.done,
+            total: row.total,
+            bytes: row.bytes,
+            failed: row.failed,
+            skipped: row.skipped,
+            label: row.label,
+            error: row.error,
+            created_at_ms: row.created_at_ms,
+            started_at_ms: row.started_at_ms,
+            finished_at_ms: row.finished_at_ms,
+        })
+    }
 }
 
 fn job_by_row(connection: &Connection, id: i64) -> Result<Job, Error> {
-    Ok(connection.query_row(
-        &format!("SELECT {COLUMNS} FROM job WHERE id = ?1"),
+    Ok(Job::try_from(JobRow::query_one(
+        connection,
+        "FROM job WHERE id = ?1",
         [id],
-        job,
-    )?)
+    )?)?)
 }
 
 fn job_by_id(connection: &Connection, id: Id) -> Result<Option<Job>, Error> {
-    Ok(connection
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM job WHERE public_id = ?1"),
-            [id.as_bytes()],
-            job,
-        )
-        .optional()?)
+    JobRow::query_optional(connection, "FROM job WHERE public_id = ?1", [id.as_bytes()])?
+        .map(Job::try_from)
+        .transpose()
+        .map_err(Error::from)
 }
 
 /// Ends a job in `transaction`, unless it has ended: one asked to stop
@@ -279,17 +387,15 @@ enum Like<U> {
 
 /// The stored result of a server-local command, if it was carried out
 /// before. The same ID with another request is refused.
-pub(crate) fn receipt(connection: &Connection, command: &Command) -> Result<Option<String>, Error> {
-    let stored: Option<(Vec<u8>, String)> = connection
-        .query_row(
-            "SELECT request_fingerprint, result_json FROM command_receipt WHERE command_id = ?1",
-            [command.id.as_bytes()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+pub fn receipt(connection: &Connection, command: &Command) -> Result<Option<String>, Error> {
+    let stored = ReceiptRow::query_optional(
+        connection,
+        "FROM command_receipt WHERE command_id = ?1",
+        [command.id.as_bytes()],
+    )?;
     match stored {
-        Some((fingerprint, result)) if fingerprint == command.fingerprint.bytes() => {
-            Ok(Some(result))
+        Some(row) if row.request_fingerprint == command.fingerprint.as_bytes() => {
+            Ok(Some(row.result_json))
         }
         Some(_) => Err(Error::CommandMismatch {
             command: command.id,
@@ -298,7 +404,8 @@ pub(crate) fn receipt(connection: &Connection, command: &Command) -> Result<Opti
     }
 }
 
-const RECEIPT_LIFE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+/// How long a server-local command receipt stays before pruning (30 days).
+pub const RECEIPT_LIFE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const RECEIPT_SWEEP_INTERVAL: i64 = 256;
 
 fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
@@ -308,12 +415,25 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     // send another load to the same destination. An attempt to renew a link is
     // kept for good: it may be sent again for as long as the link session it
     // renewed, which no time ends.
+    let mut statement = connection
+        .prepare_cached("SELECT value_json FROM server_setting WHERE key GLOB 'handoff.load.*'")?;
+    let raw_loads: Vec<String> = statement
+        .query_map([], sql_row::scalar::<String>)?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut latest_loads = Vec::with_capacity(raw_loads.len());
+    for raw in raw_loads {
+        let command_id = serde_json::from_str::<String>(&raw)
+            .ok()
+            .and_then(|text| text.parse::<Id>().ok())
+            .ok_or(Error::Corrupt(
+                "invalid handoff.load marker in server_setting",
+            ))?;
+        latest_loads.push(command_id.to_string());
+    }
+    let latest_loads_json = serde_json::to_string(&latest_loads)?;
     connection.execute(
-        "WITH latest_load AS (
-             SELECT unhex(json_extract(value_json, '$'), '-') AS command_id
-                 FROM server_setting WHERE key GLOB 'handoff.load.*'
-         ), handoff(command_id) AS (
-             SELECT command_id FROM latest_load
+        "WITH handoff(command_id) AS (
+             SELECT unhex(value, '-') FROM json_each(?2)
              UNION ALL SELECT unhex(substr(key, length('move.') + 1), '-')
                  FROM server_setting WHERE key GLOB 'move.*'
              UNION ALL SELECT unhex(substr(key, -36), '-')
@@ -326,12 +446,13 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
                SELECT 1 FROM job WHERE public_id = unhex(command_receipt.result_json, '-')
                  AND state IN ('queued', 'running', 'cancelling')
            )",
-        [now_ms.saturating_sub(RECEIPT_LIFE_MS)],
+        (now_ms.saturating_sub(RECEIPT_LIFE_MS), latest_loads_json),
     )?;
     Ok(())
 }
 
-pub(crate) fn record_receipt(
+/// Records the receipt of a server-local command inside an open transaction.
+pub fn record_receipt(
     transaction: &Transaction<'_>,
     command: &Command,
     method: &str,
@@ -341,11 +462,28 @@ pub(crate) fn record_receipt(
     transaction.execute(
         "INSERT INTO command_receipt (command_id, request_fingerprint, method, result_json, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        (command.id.as_bytes(), command.fingerprint.bytes(), method, result, now_ms),
+        (
+            command.id.as_bytes(),
+            command.fingerprint.as_bytes(),
+            method,
+            result,
+            now_ms,
+        ),
     )?;
     // There is no timestamp index. Amortize the scan across new receipts.
+    // A corrupt handoff.load marker aborts before DELETE; skip the amortized
+    // sweep rather than wedging every subsequent server-local command.
     if transaction.last_insert_rowid() % RECEIPT_SWEEP_INTERVAL == 0 {
-        prune_receipts(transaction, now_ms)?;
+        match prune_receipts(transaction, now_ms) {
+            Ok(()) => {}
+            Err(Error::Corrupt(why)) => {
+                tracing::error!(
+                    reason = why,
+                    "skipping amortized receipt sweep after invalid handoff.load marker"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -367,6 +505,12 @@ pub fn step_command(job: Id, step: i64) -> Id {
 }
 
 impl ServerStore {
+    /// The stored result of a server-local command that was carried out
+    /// before. The same ID with another request is refused.
+    pub fn stored_result(&self, command: Command) -> Result<Option<String>, Error> {
+        self.read(|connection| receipt(connection, &command))
+    }
+
     /// Removes expired server-local command receipts after startup migrations finish.
     pub fn prune_receipts(&self) -> Result<(), Error> {
         self.transact(|tx, now_ms, _| prune_receipts(tx, now_ms))
@@ -382,7 +526,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT abs_path FROM root WHERE name = ?1",
                     [&name],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             match existing {
@@ -402,10 +546,11 @@ impl ServerStore {
     /// Every root this server has a path for: its name and its path.
     pub fn roots(&self) -> Result<Vec<(String, String)>, Error> {
         self.read(|connection| {
-            let mut statement =
-                connection.prepare("SELECT name, abs_path FROM root ORDER BY id")?;
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let rows = RootRow::query_all(connection, "FROM root ORDER BY id", [])?;
+            Ok(rows
+                .into_iter()
+                .map(|row| (row.name, row.abs_path))
+                .collect())
         })
     }
 
@@ -482,7 +627,7 @@ impl ServerStore {
                     "SELECT id FROM job WHERE kind = ?1 AND dedupe_key = ?2
                        AND state IN ('queued', 'running', 'cancelling')",
                     (new.kind, &new.dedupe_key),
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             let (row, created) = match running {
@@ -584,7 +729,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT id FROM job WHERE state = 'queued' ORDER BY id LIMIT 1",
                     [],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?;
             let Some(row) = next else { return Ok(None) };
@@ -683,10 +828,27 @@ impl ServerStore {
     }
 
     fn forget_cancel(&self, job: i64) {
+        match self.cancels.lock() {
+            Ok(mut cancels) => {
+                cancels.remove(&job);
+            }
+            Err(_) => {
+                tracing::error!(
+                    job,
+                    "job cancel set lock poisoned after job finished; leaving committed finish intact"
+                );
+            }
+        }
+    }
+
+    /// Marks `job` as cancelled in memory for deterministic cancellation tests.
+    #[cfg(feature = "test-helpers")]
+    pub fn mark_cancelled_for_test(&self, job: i64) -> Result<(), Error> {
         self.cancels
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&job);
+            .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
+            .insert(job);
+        Ok(())
     }
 
     /// Whether this job has been asked to stop.
@@ -696,7 +858,7 @@ impl ServerStore {
                 .query_row(
                     "SELECT cancel_requested_at_ms IS NOT NULL FROM job WHERE id = ?1",
                     [job],
-                    |row| row.get(0),
+                    sql_row::scalar,
                 )
                 .optional()?
                 .unwrap_or(false))
@@ -710,7 +872,7 @@ impl ServerStore {
         if self.cancel_requested(job)? {
             self.cancels
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .map_err(|_| Error::Corrupt("job cancel set lock poisoned"))?
                 .insert(job);
         }
         Ok(JobCancel {
@@ -730,6 +892,9 @@ impl ServerStore {
         method: &'static str,
         id: Id,
     ) -> Result<Option<Job>, Error> {
+        if self.cancels.is_poisoned() {
+            return Err(Error::Corrupt("job cancel set lock poisoned"));
+        }
         let updated = self.transact(move |transaction, now_ms, _| {
             let Some(found) = job_by_id(transaction, id)? else {
                 return Ok(None);
@@ -753,10 +918,17 @@ impl ServerStore {
         if let Some(job) = &updated
             && job.state == JobState::Cancelling
         {
-            self.cancels
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(job.id);
+            match self.cancels.lock() {
+                Ok(mut cancels) => {
+                    cancels.insert(job.id);
+                }
+                Err(_) => {
+                    tracing::error!(
+                        job = job.id,
+                        "job cancel set lock poisoned after cancel committed"
+                    );
+                }
+            }
         }
         Ok(updated)
     }
@@ -782,11 +954,12 @@ impl ServerStore {
     /// The newest jobs, newest first, at most `limit` of them.
     pub fn jobs(&self, limit: u32) -> Result<Vec<Job>, Error> {
         self.read(|connection| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT {COLUMNS} FROM job ORDER BY id DESC LIMIT ?1"
-            ))?;
-            let rows = statement.query_map([limit], job)?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let rows =
+                JobRow::query_all(connection, "FROM job ORDER BY id DESC LIMIT ?1", [limit])?;
+            rows.into_iter()
+                .map(Job::try_from)
+                .collect::<rusqlite::Result<_>>()
+                .map_err(Error::from)
         })
     }
 
@@ -794,16 +967,15 @@ impl ServerStore {
     /// if there is one: there is at most one.
     pub fn active_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {
         self.read(|connection| {
-            Ok(connection
-                .query_row(
-                    &format!(
-                        "SELECT {COLUMNS} FROM job WHERE kind = ?1 AND dedupe_key = ?2
-                           AND state IN ('queued', 'running', 'cancelling')"
-                    ),
-                    (kind, dedupe_key),
-                    job,
-                )
-                .optional()?)
+            JobRow::query_optional(
+                connection,
+                "FROM job WHERE kind = ?1 AND dedupe_key = ?2
+                   AND state IN ('queued', 'running', 'cancelling')",
+                (kind, dedupe_key),
+            )?
+            .map(Job::try_from)
+            .transpose()
+            .map_err(Error::from)
         })
     }
 
@@ -813,7 +985,7 @@ impl ServerStore {
             Ok(connection.query_row(
                 "SELECT EXISTS (SELECT 1 FROM job WHERE kind = ?1 AND state IN ('running', 'cancelling'))",
                 [kind],
-                |row| row.get(0),
+                sql_row::scalar,
             )?)
         })
     }
@@ -821,17 +993,16 @@ impl ServerStore {
     /// The job of this kind and key that ended last, however it ended.
     pub fn last_ended_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {
         self.read(|connection| {
-            Ok(connection
-                .query_row(
-                    &format!(
-                        "SELECT {COLUMNS} FROM job WHERE kind = ?1 AND dedupe_key = ?2
-                           AND finished_at_ms IS NOT NULL
-                         ORDER BY finished_at_ms DESC, id DESC LIMIT 1"
-                    ),
-                    (kind, dedupe_key),
-                    job,
-                )
-                .optional()?)
+            JobRow::query_optional(
+                connection,
+                "FROM job WHERE kind = ?1 AND dedupe_key = ?2
+                   AND finished_at_ms IS NOT NULL
+                 ORDER BY finished_at_ms DESC, id DESC LIMIT 1",
+                (kind, dedupe_key),
+            )?
+            .map(Job::try_from)
+            .transpose()
+            .map_err(Error::from)
         })
     }
 
@@ -839,17 +1010,17 @@ impl ServerStore {
     /// own, however far it has got: one whose params name its `trigger`.
     pub fn last_automatic_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {
         self.read(|connection| {
-            Ok(connection
-                .query_row(
-                    &format!(
-                        "SELECT {COLUMNS} FROM job WHERE kind = ?1 AND dedupe_key = ?2
-                           AND json_extract(params_json, '$.trigger') IS NOT NULL
-                         ORDER BY id DESC LIMIT 1"
-                    ),
-                    (kind, dedupe_key),
-                    job,
-                )
-                .optional()?)
+            let mut statement = connection.prepare_cached(&JobTriggerRow::select_sql(
+                "FROM job WHERE kind = ?1 AND dedupe_key = ?2 ORDER BY id DESC",
+            ))?;
+            let mut rows = statement.query((kind, dedupe_key))?;
+            while let Some(row) = rows.next()? {
+                let candidate = JobTriggerRow::decode(row)?;
+                if has_json_trigger(&candidate.params_json)? {
+                    return job_by_row(connection, candidate.id).map(Some);
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -857,12 +1028,15 @@ impl ServerStore {
     /// most `limit` of them.
     pub fn failed_job_items(&self, job: i64, limit: u32) -> Result<Vec<(String, String)>, Error> {
         self.read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT item_ref, coalesce(detail_json, '') FROM job_item
-                 WHERE job_id = ?1 AND state = 'failed' ORDER BY id LIMIT ?2",
+            let rows = FailedJobItemRow::query_all(
+                connection,
+                "FROM job_item WHERE job_id = ?1 AND state = 'failed' ORDER BY id LIMIT ?2",
+                (job, limit),
             )?;
-            let rows = statement.query_map((job, limit), |row| Ok((row.get(0)?, row.get(1)?)))?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            Ok(rows
+                .into_iter()
+                .map(|row| (row.item_ref, row.detail_json))
+                .collect())
         })
     }
 }
@@ -964,80 +1138,6 @@ mod tests {
             store.job_of_command(command(3, "different")),
             Err(Error::CommandMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn handoff_recovery_keeps_its_evidence_past_the_retry_window() {
-        let clock = Arc::new(FixedClock::at(T0));
-        let store = store(&clock);
-        let movement = ritornel_contract::PlaybackMoveParams {
-            idempotency_key: id(1),
-            from: id(20),
-            to: id(21),
-            entry_id: id(22),
-        };
-        let pending = crate::playback::PendingMove {
-            movement,
-            attempt: id(10),
-            created_at_ms: 0,
-        };
-        store.begin_move(command(1, "move")).unwrap();
-        store.expect_load(pending).unwrap();
-        for (byte, method) in [
-            (2, "link.handoff.load"),
-            (3, "link.handoff.load"),
-            (4, "link.handoff.take"),
-            (6, "link.renew"),
-        ] {
-            store
-                .record_command(
-                    id(0x0d),
-                    command(byte, method),
-                    method,
-                    "null".to_owned(),
-                    None,
-                )
-                .unwrap();
-        }
-        // Another player's load, later, is not this one's latest, nor does
-        // what that player does end this one's take.
-        store
-            .record_command(
-                id(0x0e),
-                command(7, "link.handoff.load"),
-                "link.handoff.load",
-                "null".to_owned(),
-                None,
-            )
-            .unwrap();
-        clock.set(T0 + RECEIPT_LIFE_MS + 1);
-        let kept = |byte, method| {
-            store
-                .stored_result(command(byte, method))
-                .unwrap()
-                .is_some()
-        };
-        store.prune_receipts().unwrap();
-        assert!(kept(1, "move"));
-        assert!(!kept(2, "link.handoff.load"));
-        assert!(kept(3, "link.handoff.load"));
-        assert!(kept(4, "link.handoff.take"));
-        assert!(kept(7, "link.handoff.load"));
-
-        store.forget_move(pending).unwrap();
-        store
-            .record_command(
-                id(0x0d),
-                command(5, "queue.clear"),
-                "queue.clear",
-                "null".to_owned(),
-                None,
-            )
-            .unwrap();
-        store.prune_receipts().unwrap();
-        assert!(!kept(1, "move"));
-        assert!(!kept(4, "link.handoff.take"));
-        assert!(kept(6, "link.renew"));
     }
 
     #[test]
@@ -1531,5 +1631,143 @@ mod tests {
             store.failed_job_items(job.id, 10).unwrap(),
             [("a/1.flac".to_owned(), "{\"kind\":\"io\"}".to_owned())]
         );
+    }
+
+    mod receipt_pruning {
+        use super::*;
+
+        #[test]
+        fn invalid_handoff_load_fails_sweep_and_retains_receipt() {
+            for bad_value in ["{malformed", "null", r#""bad-id""#] {
+                let clock = Arc::new(FixedClock::at(T0));
+                let store = store(&clock);
+                let cmd = command(0x41, "link.handoff.load");
+                let bad_value_owned = bad_value.to_owned();
+                store
+                    .transact(move |tx, now_ms, _| {
+                        record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
+                        tx.execute(
+                            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                            ("handoff.load.player-1", bad_value_owned),
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+
+                clock.set(T0 + RECEIPT_LIFE_MS + 1);
+                let swept = store.prune_receipts();
+                assert!(
+                    matches!(swept, Err(Error::Corrupt(_))),
+                    "{bad_value}: {swept:?}"
+                );
+                assert!(store.stored_result(cmd).unwrap().is_some(), "{bad_value}");
+            }
+        }
+
+        #[test]
+        fn invalid_handoff_load_does_not_wedge_amortized_receipt_sweep() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let expired = command(0x42, "link.handoff.load");
+            store
+                .transact(move |tx, now_ms, _| {
+                    record_receipt(tx, &expired, "link.handoff.load", "null", now_ms)?;
+                    tx.execute(
+                        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                        ("handoff.load.player-1", "{malformed"),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            clock.set(T0 + RECEIPT_LIFE_MS + 1);
+            // Reach receipt rowid 256 (amortized sweep boundary) without failing the caller.
+            store
+                .transact(|tx, now_ms, _| {
+                    for index in 2u16..=256 {
+                        let mut bytes = [0u8; 16];
+                        bytes[..2].copy_from_slice(&index.to_be_bytes());
+                        let cmd = Command {
+                            id: Id::from_bytes(bytes),
+                            fingerprint: Fingerprint::of("test.cmd", &bytes),
+                        };
+                        record_receipt(tx, &cmd, "test.cmd", "null", now_ms)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.stored_result(expired).unwrap().is_some());
+        }
+    }
+
+    mod automatic_jobs {
+        use super::*;
+
+        #[test]
+        fn malformed_params_returns_error() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let mut job = scan("main");
+            job.params_json = "{malformed".to_owned();
+            store
+                .start_job(command(0x51, "bad"), "scan.start", job)
+                .unwrap();
+
+            let found = store.last_automatic_job("scan", "main");
+            assert!(matches!(found, Err(Error::Corrupt(_))), "{found:?}");
+        }
+
+        #[test]
+        fn duplicate_trigger_key_uses_first_value() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let mut older = scan("main");
+            older.params_json = r#"{"trigger":"watch"}"#.to_owned();
+            let (older_job, _) = store
+                .start_job(command(0x52, "old"), "scan.start", older)
+                .unwrap();
+            store
+                .finish_job(older_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            // First `"trigger"` key is null, matching SQLite json_extract's first-key lookup.
+            let mut newer = scan("main");
+            newer.params_json = r#"{"trigger":null,"trigger":"timer"}"#.to_owned();
+            let (newer_job, _) = store
+                .start_job(command(0x53, "new"), "scan.start", newer)
+                .unwrap();
+            store
+                .finish_job(newer_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            let found = store.last_automatic_job("scan", "main").unwrap().unwrap();
+            assert_eq!(found.id, older_job.id);
+        }
+
+        #[test]
+        fn large_non_object_number_skips_to_older_automatic_job() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let mut older = scan("main");
+            older.params_json = r#"{"trigger":"watch"}"#.to_owned();
+            let (older_job, _) = store
+                .start_job(command(0x54, "old"), "scan.start", older)
+                .unwrap();
+            store
+                .finish_job(older_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            let mut newer = scan("main");
+            newer.params_json = "1e999".to_owned();
+            let (newer_job, _) = store
+                .start_job(command(0x55, "num"), "scan.start", newer)
+                .unwrap();
+            store
+                .finish_job(newer_job.id, JobState::Succeeded, None)
+                .unwrap();
+
+            let found = store.last_automatic_job("scan", "main").unwrap().unwrap();
+            assert_eq!(found.id, older_job.id);
+        }
     }
 }
