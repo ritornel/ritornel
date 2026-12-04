@@ -529,16 +529,26 @@ impl Core {
                 return Err(off());
             }
             let question = catalogue.disc(disc);
-            let reply = catalogue.ask(&question).await.and_then(|reply| {
-                // Only what reads as a reply about this disc is one.
-                if reads_as_disc_reply(disc, reply.status, &reply.body) {
-                    Ok(reply)
-                } else {
-                    Err(ritornel_source::Error::source(
-                        "MusicBrainz's reply could not be read",
-                    ))
+            let reply = match catalogue.ask(&question).await {
+                Ok(reply) => {
+                    // MusicBrainz replies can be up to 16 MiB of JSON; validate
+                    // off async workers so parsing never stalls unrelated tasks.
+                    let disc_id = disc.clone();
+                    Self::blocking_rpc(move || {
+                        Ok(
+                            if reads_as_disc_reply(&disc_id, reply.status, &reply.body) {
+                                Ok(reply)
+                            } else {
+                                Err(ritornel_source::Error::source(
+                                    "MusicBrainz's reply could not be read",
+                                ))
+                            },
+                        )
+                    })
+                    .await?
                 }
-            });
+                Err(error) => Err(error),
+            };
             match reply {
                 Ok(reply) => {
                     let outcome = if reply.status == 404 {

@@ -92,9 +92,11 @@ impl Drop for DetachedSet {
 /// closes.
 ///
 /// Frame size checks and JSON decoding ([`Core::receive`]) run on this task
-/// before spawning blocking work, matching `Frame::encode` on send. Requests
-/// are answered on the runtime's blocking threads so disk, device or database
-/// waits never stall async workers.
+/// before dispatching each request, matching `Frame::encode` on send. Requests
+/// run through [`Core::dispatch_request_async`], which awaits native-async
+/// outbound HTTP and session-turn methods on the Tokio runtime and runs
+/// blocking disk, device or database work on Tokio's blocking pool so async
+/// workers never stall.
 ///
 /// Ordinary requests on one session run one at a time in arrival order among
 /// themselves, while outbound replies, pushed events and outbound pings keep

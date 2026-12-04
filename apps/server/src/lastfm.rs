@@ -73,11 +73,9 @@ pub(crate) struct Lastfm {
     /// Why there is no client, when the credentials could not be read.
     #[cfg(feature = "lastfm")]
     problem: Option<String>,
-    /// Sign-ins in progress, by the ID handed out for each.
+    /// Sign-ins in progress or finished, by the ID handed out for each.
     #[cfg(feature = "lastfm")]
-    sign_ins: std::sync::Mutex<
-        std::collections::HashMap<ritornel_contract::Id, Arc<tokio::sync::Mutex<SignIn>>>,
-    >,
+    sign_ins: std::sync::Mutex<std::collections::HashMap<ritornel_contract::Id, SignInSlot>>,
     /// One pending track per player, in the order their starts were reported.
     #[cfg(feature = "lastfm")]
     playing: Slots,
@@ -87,18 +85,26 @@ pub(crate) struct Lastfm {
     state: ScrobbleState,
 }
 
-/// Where a sign-in has got to.
+/// A sign-in slot in [`Lastfm::sign_ins`]: pending entries serialize concurrent
+/// finishes via their mutex, while completed entries stay lock-free so cleanup
+/// never drops them.
 #[cfg(feature = "lastfm")]
 #[derive(Debug, Clone)]
-enum SignIn {
+enum SignInSlot {
+    Pending(Arc<tokio::sync::Mutex<PendingSignIn>>),
+    Done(String),
+}
+
+/// Where an unfinished sign-in has got to.
+#[cfg(feature = "lastfm")]
+#[derive(Debug, Clone)]
+enum PendingSignIn {
     /// Waiting for the listener to approve the token.
     Waiting(ritornel_lastfm::AuthToken),
     /// Approved by Last.fm (which consumes the one-shot token), waiting to be
     /// saved in the stores. Kept in memory across a failed write so retrying
     /// `lastfm.signInFinish` does not re-exchange a spent token.
     Approved(ritornel_lastfm::Account),
-    /// Approved, and the session kept, for this account.
-    Done(String),
 }
 
 impl Lastfm {
@@ -278,7 +284,7 @@ mod enabled {
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, Lastfm, SERVICE, SignIn};
+    use super::{IMPORT_EVERY, IMPORT_ON_OPEN_AFTER, Lastfm, PendingSignIn, SERVICE, SignInSlot};
     use crate::dispatch::Core;
 
     /// What may start an import on its own.
@@ -898,7 +904,9 @@ mod enabled {
                 .map_err(|error| unavailable(&error.to_string()))?;
             lock(&self.sign_ins).insert(
                 id,
-                Arc::new(tokio::sync::Mutex::new(SignIn::Waiting(started.token))),
+                SignInSlot::Pending(Arc::new(tokio::sync::Mutex::new(PendingSignIn::Waiting(
+                    started.token,
+                )))),
             );
             Ok(started.approval_url)
         }
@@ -906,8 +914,9 @@ mod enabled {
         /// Finishes a sign-in: serializes concurrent finish calls for `id`,
         /// exchanges the token with Last.fm without holding local store locks,
         /// retains the approved account across persistence errors so retrying
-        /// never re-exchanges Last.fm's one-shot token, and hands the approved
-        /// account to `keep`.
+        /// never re-exchanges Last.fm's one-shot token, and persists it under
+        /// the session turn only if this sign-in has not been invalidated by a
+        /// concurrent sign-out or newer sign-in.
         pub(crate) async fn finish_sign_in<F, Fut>(
             &self,
             id: Id,
@@ -917,17 +926,28 @@ mod enabled {
             F: FnOnce(ritornel_lastfm::Account) -> Fut,
             Fut: Future<Output = Result<(), RpcError>>,
         {
-            let entry = lock(&self.sign_ins).get(&id).cloned().ok_or_else(|| {
+            let not_found = || {
                 RpcError::new(
                     ErrorCode::NotFound,
                     "no such sign-in on this server: start another",
                 )
-            })?;
+            };
+            let entry = match lock(&self.sign_ins).get(&id).cloned() {
+                Some(SignInSlot::Done(account)) => return Ok(Some(account)),
+                Some(SignInSlot::Pending(entry)) => entry,
+                None => return Err(not_found()),
+            };
             let mut state = entry.lock().await;
+            // Re-check after acquiring the per-sign-in lock in case another
+            // finish completed or a sign-out invalidated this slot meanwhile.
+            match lock(&self.sign_ins).get(&id) {
+                Some(SignInSlot::Done(account)) => return Ok(Some(account.clone())),
+                Some(SignInSlot::Pending(current)) if Arc::ptr_eq(current, &entry) => {}
+                _ => return Err(not_found()),
+            }
             let account = match &*state {
-                SignIn::Done(account) => return Ok(Some(account.clone())),
-                SignIn::Approved(account) => account.clone(),
-                SignIn::Waiting(token) => {
+                PendingSignIn::Approved(account) => account.clone(),
+                PendingSignIn::Waiting(token) => {
                     let token = token.clone();
                     let Some(account) = self
                         .client()?
@@ -937,29 +957,39 @@ mod enabled {
                     else {
                         return Ok(None);
                     };
-                    *state = SignIn::Approved(account.clone());
+                    *state = PendingSignIn::Approved(account.clone());
                     account
                 }
             };
+            let _change = self.hold().await;
+            // Re-validate under the session turn so an in-flight HTTP reply
+            // cannot undo a sign-out or overwrite a newer sign-in that
+            // committed while this call waited.
+            let still_current = matches!(
+                lock(&self.sign_ins).get(&id),
+                Some(SignInSlot::Pending(current)) if Arc::ptr_eq(current, &entry)
+            );
+            if !still_current {
+                return Err(not_found());
+            }
             let name = account.name.clone();
             keep(account).await?;
+            self.forget_now_playing();
             info!(account = %name, "signed in to Last.fm");
-            *state = SignIn::Done(name.clone());
-            drop(state);
-            self.clear_pending_sign_ins(Some(id));
+            {
+                let mut map = lock(&self.sign_ins);
+                map.insert(id, SignInSlot::Done(name.clone()));
+                map.retain(|_, slot| matches!(slot, SignInSlot::Done(_)));
+            }
             Ok(Some(name))
         }
 
-        /// Removes unfinished (`Waiting` or `Approved`) sign-in entries so an
-        /// abandoned live session key cannot remain in memory or overwrite a
-        /// newer sign-in or sign-out.
-        pub(crate) fn clear_pending_sign_ins(&self, keep: Option<Id>) {
-            lock(&self.sign_ins).retain(|id, entry| {
-                keep == Some(*id)
-                    || entry
-                        .try_lock()
-                        .is_ok_and(|state| matches!(*state, SignIn::Done(_)))
-            });
+        /// Removes unfinished (`Pending`) sign-in entries while leaving
+        /// completed (`Done`) entries intact for replay. Callers hold the
+        /// session turn so in-flight finishes re-check under the same turn
+        /// before persisting.
+        pub(crate) fn clear_pending_sign_ins(&self) {
+            lock(&self.sign_ins).retain(|_, slot| matches!(slot, SignInSlot::Done(_)));
         }
     }
 

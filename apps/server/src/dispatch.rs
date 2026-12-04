@@ -132,7 +132,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// What became of a frame a transport handed over.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Received {
-    /// A request to answer on a blocking thread with [`Core::dispatch_request`].
+    /// A request to answer with [`Core::dispatch_request_async`].
     Request(Request),
     /// Handled already: a reply to a hub call, a notification, or a
     /// malformed frame whose error response was queued.
@@ -1207,8 +1207,8 @@ impl Core {
     /// it on its own codec, so an oversized message is never buffered.
     ///
     /// Malformed frames, notifications and replies to hub calls are handled
-    /// immediately; requests are returned to be answered on a blocking thread
-    /// with [`Self::dispatch_request`].
+    /// immediately; requests are returned to be answered with
+    /// [`Self::dispatch_request_async`].
     pub(crate) fn receive(&self, session: &Session, text: &str) -> Received {
         if text.len() > MAX_MESSAGE_BYTES {
             debug!(
@@ -1239,6 +1239,19 @@ impl Core {
         Self::finish_request(session, request.id, outcome)
     }
 
+    /// Maps a [`MethodId`] to the subset of RPC methods dispatched natively
+    /// async in [`Core::dispatch_request_async`].
+    fn async_method(method: MethodId) -> Option<AsyncMethod> {
+        match method {
+            MethodId::CorrectionsLookup => Some(AsyncMethod::CorrectionsLookup),
+            MethodId::LastfmSignInStart => Some(AsyncMethod::LastfmSignInStart),
+            MethodId::LastfmSignInFinish => Some(AsyncMethod::LastfmSignInFinish),
+            MethodId::LastfmSignOut => Some(AsyncMethod::LastfmSignOut),
+            MethodId::LastfmSetScrobbling => Some(AsyncMethod::LastfmSetScrobbling),
+            _ => None,
+        }
+    }
+
     /// Answers one decoded request asynchronously.
     ///
     /// Outbound HTTP and session-turn methods (`corrections.lookup` and the
@@ -1251,18 +1264,11 @@ impl Core {
         session: Arc<Session>,
         request: Request,
     ) -> Frame {
-        if matches!(
-            MethodId::from_name(&request.method),
-            Some(
-                MethodId::CorrectionsLookup
-                    | MethodId::LastfmSignInStart
-                    | MethodId::LastfmSignInFinish
-                    | MethodId::LastfmSignOut
-                    | MethodId::LastfmSetScrobbling
-            )
-        ) {
+        if let Some(async_method) =
+            MethodId::from_name(&request.method).and_then(Self::async_method)
+        {
             let outcome = core
-                .dispatch_async_method(&session, &request.method, request.params)
+                .dispatch_async_method(&session, &request.method, async_method, request.params)
                 .await;
             return Self::finish_request(&session, request.id, outcome);
         }
@@ -1280,8 +1286,9 @@ impl Core {
         }
     }
 
-    /// Runs a short blocking store/disk closure off async workers, propagating
-    /// any panic so the transport ends the caller's session as required.
+    /// Runs a blocking store, parsing, or satellite-forwarding closure off
+    /// async workers, propagating any panic so the transport ends the caller's
+    /// session as required.
     pub(super) async fn blocking_rpc<T: Send + 'static>(
         work: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
     ) -> Result<T, RpcError> {
@@ -1315,6 +1322,7 @@ impl Core {
         self: &Arc<Core>,
         session: &Arc<Session>,
         method: &str,
+        async_method: AsyncMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
         let method_id = self.check_call(session, method, params.as_ref())?;
@@ -1337,41 +1345,37 @@ impl Core {
                 }
             }
         }
-        match method_id {
-            MethodId::CorrectionsLookup => {
+        match async_method {
+            AsyncMethod::CorrectionsLookup => {
                 run_async::<methods::CorrectionsLookup, _>(params, |params| {
                     self.corrections_lookup_async(session, params)
                 })
                 .await
             }
-            MethodId::LastfmSignInStart => {
+            AsyncMethod::LastfmSignInStart => {
                 run_async::<methods::LastfmSignInStart, _>(params, |_| {
                     self.lastfm_sign_in_start_async()
                 })
                 .await
             }
-            MethodId::LastfmSignInFinish => {
+            AsyncMethod::LastfmSignInFinish => {
                 run_async::<methods::LastfmSignInFinish, _>(params, |params| {
                     self.lastfm_sign_in_finish_async(session, params)
                 })
                 .await
             }
-            MethodId::LastfmSignOut => {
+            AsyncMethod::LastfmSignOut => {
                 run_async::<methods::LastfmSignOut, _>(params, |params| {
                     self.lastfm_sign_out_async(params)
                 })
                 .await
             }
-            MethodId::LastfmSetScrobbling => {
+            AsyncMethod::LastfmSetScrobbling => {
                 run_async::<methods::LastfmSetScrobbling, _>(params, |params| {
                     self.lastfm_set_scrobbling_async(params)
                 })
                 .await
             }
-            _ => Err(RpcError::new(
-                ErrorCode::Internal,
-                "unexpected async method dispatch",
-            )),
         }
     }
 
@@ -1555,8 +1559,7 @@ impl Core {
             None => Ok(Arc::clone(&self.own)),
         };
         match method_id {
-            // Calls that do not acquire the stores lock (network/disk walks,
-            // session subscriptions, or cross-player coordination).
+            // Calls handled natively async in `dispatch_request_async`.
             MethodId::CorrectionsLookup
             | MethodId::LastfmSignInStart
             | MethodId::LastfmSignInFinish
@@ -2564,6 +2567,15 @@ fn run<M: Method>(
             format!("the result of {} could not be written: {error}", M::NAME),
         )
     })
+}
+
+#[derive(Clone, Copy)]
+enum AsyncMethod {
+    CorrectionsLookup,
+    LastfmSignInStart,
+    LastfmSignInFinish,
+    LastfmSignOut,
+    LastfmSetScrobbling,
 }
 
 async fn run_async<M: Method, Fut>(

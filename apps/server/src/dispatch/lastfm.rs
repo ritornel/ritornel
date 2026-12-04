@@ -492,7 +492,6 @@ mod enabled {
             let client = session.client();
             let account = lastfm
                 .finish_sign_in(params.sign_in, |account| async move {
-                    let _change = lastfm.hold().await;
                     self.blocking_stores(move |_, stores| {
                         Self::library(stores, |library| {
                             keep_session(stores.server(), library, &account, client)
@@ -500,7 +499,6 @@ mod enabled {
                         })
                     })
                     .await?;
-                    lastfm.forget_now_playing();
                     Ok(())
                 })
                 .await?;
@@ -553,7 +551,7 @@ mod enabled {
                 && let Some(lastfm) = self.lastfm()
             {
                 lastfm.forget_now_playing();
-                lastfm.clear_pending_sign_ins(None);
+                lastfm.clear_pending_sign_ins();
             }
             drop(change);
             Ok(SignedOut {
@@ -1810,6 +1808,84 @@ mod tests {
         assert_eq!(
             call_async(&core, &cli, "lastfm.signInFinish", stale).await,
             Err(ErrorCode::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_sign_in_finish_cannot_undo_a_completed_sign_out() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use ritornel_lastfm::fake::{SESSION_KEY, TOKEN};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            // Request 1: auth.getToken -> immediate token reply.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            let token_body = format!(r#"{{"token":"{TOKEN}"}}"#);
+            let _ = write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{token_body}",
+                token_body.len()
+            );
+            let _ = s1.flush();
+
+            // Request 2: auth.getSession -> hold reply until sign-out commits.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut buf);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let session_body = format!(
+                r#"{{"session":{{"name":"someone","key":"{SESSION_KEY}","subscriber":0}}}}"#
+            );
+            let _ = write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{session_body}",
+                session_body.len()
+            );
+            let _ = s2.flush();
+        });
+
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch) = server_at(&clock, format!("http://{addr}/2.0/"));
+        let core = Arc::new(core);
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0x94)).unwrap();
+        // Server starts signed in as an existing account; a second sign-in is
+        // in flight when sign-out commits.
+        sign_in(&core);
+
+        let started = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        let mut finish = key(0x95);
+        finish["signIn"] = started["signIn"].clone();
+        let in_flight = tokio::spawn({
+            let (core, cli) = (Arc::clone(&core), Arc::clone(&cli));
+            async move { call_async(&core, &cli, "lastfm.signInFinish", finish).await }
+        });
+        entered_rx.await.unwrap();
+
+        // Sign out while the old sign-in HTTP exchange is still in flight.
+        let signed_out = call_async(&core, &cli, "lastfm.signOut", key(0x96))
+            .await
+            .unwrap();
+        assert_eq!(signed_out["wasSignedIn"], true);
+
+        // Release the delayed HTTP approval: the stale finish must be refused
+        // and leave the server signed out.
+        let _ = release_tx.send(());
+        assert_eq!(in_flight.await.unwrap(), Err(ErrorCode::NotFound));
+        responder.join().unwrap();
+        assert!(
+            core.with_stores(|stores| stores.server().service_session(SERVICE).unwrap())
+                .unwrap()
+                .is_none()
         );
     }
 
