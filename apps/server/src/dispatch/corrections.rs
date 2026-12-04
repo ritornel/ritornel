@@ -616,7 +616,7 @@ mod tests {
     use crate::Bounds;
     use crate::data_dir::DataDir;
     use crate::session::{Session, SessionGrant};
-    use crate::testing::Scratch;
+    use crate::testing::{Scratch, SetClock};
 
     /// The engine's invented disc: three tracks of 75, 120 and 90 sectors.
     const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
@@ -801,11 +801,17 @@ mod tests {
     /// A hub with a library of one folder: the invented disc and its log,
     /// scanned. The catalogue is recorded, so nothing is sent anywhere.
     fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
+        hub_with_clock(catalogue, Arc::new(SystemClock))
+    }
+
+    fn hub_with_clock(
+        catalogue: Option<Arc<Recorded>>,
+        clock: Arc<dyn ritornel_engine::Clock>,
+    ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let scratch = Scratch::new();
         write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
 
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-        let clock = Arc::new(SystemClock);
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
@@ -1213,6 +1219,121 @@ mod tests {
             .expect("lookup starved the single blocking thread needed for DNS")
             .unwrap();
             assert_eq!(done["discs"][0]["outcome"], "replied");
+        });
+    }
+
+    #[tokio::test]
+    async fn linked_lookup_records_peer_activity_and_keeps_hub_awake() {
+        let catalogue = Arc::new(Recorded::default());
+        catalogue
+            .replies
+            .lock()
+            .unwrap()
+            .insert(DISC.to_owned(), (200, REPLY.to_owned()));
+        let t0 = 1_700_000_000_000;
+        let t1 = t0 + 10_000;
+        let clock = Arc::new(SetClock::at(t0));
+        let (core, _scratch, owner) = hub_with_clock(Some(catalogue), clock.clone());
+        switch(&core, &owner, 2, true);
+
+        let peer = ritornel_contract::Id::from_bytes([0x6a; 16]);
+        let link = core.open_link(peer, SessionGrant::OWNER).unwrap();
+        let hello = json!({
+            "name": "satellite",
+            "kind": "server",
+            "version": "1",
+            "contractVersion": CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+        });
+        call(&core, &link, "server.hello", hello).unwrap();
+
+        clock.set(t1);
+        assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t0));
+        let awake_before = {
+            let awake = super::super::lock(&core.awake);
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+        };
+        assert!(!awake_before);
+
+        let done = lookup(&core, &link, 3, false).await.unwrap();
+        assert_eq!(done["discs"][0]["outcome"], "replied");
+        assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t1));
+        let awake_after = {
+            let awake = super::super::lock(&core.awake);
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+        };
+        assert!(awake_after);
+    }
+
+    #[test]
+    fn revoking_a_linked_session_while_lookup_is_queued_refuses_without_activity_or_catalogue_call()
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let catalogue = Arc::new(Recorded::default());
+            catalogue
+                .replies
+                .lock()
+                .unwrap()
+                .insert(DISC.to_owned(), (200, REPLY.to_owned()));
+            let t0 = 1_700_000_000_000;
+            let t1 = t0 + 10_000;
+            let clock = Arc::new(SetClock::at(t0));
+            let (core, _scratch, owner) =
+                hub_with_clock(Some(Arc::clone(&catalogue)), clock.clone());
+            switch(&core, &owner, 2, true);
+
+            let peer = ritornel_contract::Id::from_bytes([0x6b; 16]);
+            let link = core.open_link(peer, SessionGrant::OWNER).unwrap();
+            let hello = json!({
+                "name": "satellite",
+                "kind": "server",
+                "version": "1",
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+            });
+            call(&core, &link, "server.hello", hello).unwrap();
+
+            clock.set(t1);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            let fut = lookup(&core, &link, 3, false);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("lookup should wait behind the occupied blocking pool"),
+                _ = tokio::task::yield_now() => {}
+            }
+
+            link.close();
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+                .await
+                .expect("lookup should finish once blocking thread is released")
+                .unwrap_err();
+            assert_eq!(err.0, ErrorCode::Unavailable);
+            assert!(catalogue.asked.lock().unwrap().is_empty());
+            assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t0));
+            let awake_after = {
+                let awake = super::super::lock(&core.awake);
+                crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+            };
+            assert!(!awake_after);
+            let summary = call(&core, &owner, "corrections.summary", json!({})).unwrap();
+            assert_eq!(summary["open"].as_u64(), Some(0));
         });
     }
 

@@ -1030,8 +1030,11 @@ impl Watcher {
     /// import to finish.
     pub(crate) async fn stop(mut self) {
         self.signal();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+            && error.is_panic()
+        {
+            warn!(%error, "the folder watcher task panicked");
         }
     }
 
@@ -1254,14 +1257,30 @@ async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::
             Arc::clone(&epoch),
             std::mem::take(&mut finished_imports),
         );
-        let Ok(result) =
-            tokio::task::spawn_blocking(move || run_pass(&pass_core, pass, pass_done, &pass_epoch))
-                .await
-        else {
-            if let Some(active) = active_import {
-                let _ = active.handle.await;
+        let result = match tokio::task::spawn_blocking(move || {
+            run_pass(&pass_core, pass, pass_done, &pass_epoch)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if error.is_panic() {
+                    if let Some(watching) = core.watching() {
+                        watching.show(
+                            Some("the folder watcher stopped unexpectedly".to_owned()),
+                            Vec::new(),
+                        );
+                    }
+                    warn!(%error, "the folder watcher pass panicked");
+                }
+                if let Some(active) = active_import {
+                    let _ = active.handle.await;
+                }
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                return;
             }
-            return;
         };
         pass = result.pass;
         if *stop.borrow() {

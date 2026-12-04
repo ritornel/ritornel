@@ -1325,16 +1325,21 @@ impl Core {
         async_method: AsyncMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        let method_id = self.check_call(session, method, params.as_ref())?;
-        if let Some(peer) = session.peer() {
-            let core = Arc::clone(self);
-            let name = method_id.info().name;
+        // For linked callers, authorize and record activity in the same
+        // blocking closure so a link revoked while queued cannot record
+        // activity or proceed to outbound work.
+        let (method_id, params) = if let Some(peer) = session.peer() {
+            let (core, session, method) =
+                (Arc::clone(self), Arc::clone(session), method.to_owned());
             Self::blocking_rpc(move || {
-                core.note_peer_call(peer, name);
-                Ok(())
+                let method_id = core.check_call(&session, &method, params.as_ref())?;
+                core.note_peer_call(peer, method_id.info().name);
+                Ok((method_id, params))
             })
-            .await?;
-        }
+            .await?
+        } else {
+            (self.check_call(session, method, params.as_ref())?, params)
+        };
         if let Some(uplink) = self.uplink() {
             match method_id.info().on_satellite {
                 OnSatellite::Local => {}

@@ -654,7 +654,16 @@ mod enabled {
             work: impl FnOnce(&Core) -> T + Send + 'static,
         ) -> Option<T> {
             let core = Arc::clone(&self.0);
-            tokio::task::spawn_blocking(move || work(&core)).await.ok()
+            match tokio::task::spawn_blocking(move || work(&core)).await {
+                Ok(value) => Some(value),
+                // Fail safe for outbound sends: returning `None` prevents
+                // taking plays and keeps any unsettled answers for retry.
+                Err(error) if error.is_panic() => {
+                    error!(%error, "a Last.fm store task panicked");
+                    None
+                }
+                Err(_) => None,
+            }
         }
 
         async fn library<T: Send + 'static>(
@@ -975,12 +984,13 @@ mod enabled {
             let name = account.name.clone();
             keep(account).await?;
             self.forget_now_playing();
-            info!(account = %name, "signed in to Last.fm");
             {
                 let mut map = lock(&self.sign_ins);
                 map.insert(id, SignInSlot::Done(name.clone()));
                 map.retain(|_, slot| matches!(slot, SignInSlot::Done(_)));
             }
+            drop(_change);
+            info!(account = %name, "signed in to Last.fm");
             Ok(Some(name))
         }
 
@@ -2499,8 +2509,11 @@ impl Scrobbler {
     /// sending.
     pub(crate) async fn stop(mut self) {
         self.signal();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+            && error.is_panic()
+        {
+            tracing::error!(%error, "the Last.fm scrobbler task panicked");
         }
     }
 
@@ -2538,12 +2551,16 @@ async fn scrobble(core: Arc<Core>, stop: Arc<AtomicBool>) {
             break;
         }
         let core_for_import = Arc::clone(&core);
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
             if let Some(lastfm) = core_for_import.lastfm() {
                 import_tick(&core_for_import, lastfm, first);
             }
         })
-        .await;
+        .await
+            && error.is_panic()
+        {
+            tracing::error!(%error, "a Last.fm auto-import check panicked");
+        }
         if stop.load(Ordering::SeqCst) {
             break;
         }
