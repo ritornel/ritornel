@@ -13,10 +13,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use ritornel_client::contract::methods::{
+    ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, ServersList,
+};
 use ritornel_client::contract::{
     AlbumTile, CONTRACT_VERSION, ClientKind, ErrorCode, Event, FILTER_VERSION, Filter, HelloParams,
-    ListKind, ListLocateParams, ListOpenParams, ListOpened, MEDIA_TOKEN_PARAM, Predicate, Query,
-    Replaces, Row, Sort, SortKey, Topic, Window, route,
+    ListKind, ListLocateParams, ListOpenParams, ListOpened, ListWindowParams, MEDIA_TOKEN_PARAM,
+    NoParams, Predicate, Query, Replaces, Row, Sort, SortKey, Topic, ViewParams, Window, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::invent::{ChurnKind, Churned};
@@ -99,7 +102,11 @@ async fn all_rows(client: &Client, opened: &ListOpened) -> Vec<Row> {
     let mut rows = Vec::new();
     while (rows.len() as u64) < opened.total {
         let window = client
-            .list_window(&opened.view, rows.len() as u64, 500)
+            .call::<ListWindowCall>(&ListWindowParams {
+                view: opened.view.clone(),
+                offset: rows.len() as u64,
+                limit: 500,
+            })
             .await
             .unwrap();
         assert_eq!(window.offset, rows.len() as u64);
@@ -133,7 +140,7 @@ async fn a_list_opens_with_an_exact_total_and_the_window_asked_for(via: Via) {
         (ListKind::Songs, "song"),
     ] {
         let opened = client
-            .list_open(&open(kind, None, Some((0, 10))))
+            .call::<ListOpen>(&open(kind, None, Some((0, 10))))
             .await
             .unwrap();
         assert!(opened.total > 10, "{kind:?}");
@@ -145,27 +152,50 @@ async fn a_list_opens_with_an_exact_total_and_the_window_asked_for(via: Via) {
         }
         // The last window is short, and one past the end is empty.
         let last = client
-            .list_window(&opened.view, opened.total - 3, 10)
+            .call::<ListWindowCall>(&ListWindowParams {
+                view: opened.view.clone(),
+                offset: opened.total - 3,
+                limit: 10,
+            })
             .await
             .unwrap();
         assert_eq!(last.rows.len(), 3);
         let past = client
-            .list_window(&opened.view, opened.total + 5, 10)
+            .call::<ListWindowCall>(&ListWindowParams {
+                view: opened.view.clone(),
+                offset: opened.total + 5,
+                limit: 10,
+            })
             .await
             .unwrap();
         assert_eq!((past.offset, past.rows.len()), (opened.total, 0));
         // The same rows, read again, are the same.
-        let again = client.list_window(&opened.view, 0, 10).await.unwrap();
+        let again = client
+            .call::<ListWindowCall>(&ListWindowParams {
+                view: opened.view.clone(),
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
         assert_eq!(again.rows, opened.rows);
         // More than the limit is refused.
         assert_eq!(
-            refused(client.list_window(&opened.view, 0, 501).await),
+            refused(
+                client
+                    .call::<ListWindowCall>(&ListWindowParams {
+                        view: opened.view.clone(),
+                        offset: 0,
+                        limit: 501
+                    })
+                    .await
+            ),
             ErrorCode::Invalid
         );
     }
     // A view with no window asked for sends no rows.
     let opened = client
-        .list_open(&open(ListKind::Albums, None, None))
+        .call::<ListOpen>(&open(ListKind::Albums, None, None))
         .await
         .unwrap();
     assert!(opened.rows.is_empty());
@@ -180,7 +210,7 @@ async fn a_list_opens_with_an_exact_total_and_the_window_asked_for(via: Via) {
     assert_eq!(
         refused(
             client
-                .list_open(&open(ListKind::Artists, Some(SortKey::Year), None))
+                .call::<ListOpen>(&open(ListKind::Artists, Some(SortKey::Year), None))
                 .await
         ),
         ErrorCode::Invalid
@@ -198,10 +228,16 @@ async fn sections_are_letters_years_or_stretches_of_time(via: Via) {
         (ListKind::Songs, SortKey::Album),
     ] {
         let opened = client
-            .list_open(&open(kind, Some(sort), None))
+            .call::<ListOpen>(&open(kind, Some(sort), None))
             .await
             .unwrap();
-        let sections = client.list_sections(&opened.view).await.unwrap().sections;
+        let sections = client
+            .call::<ListSectionsCall>(&ViewParams {
+                view: opened.view.clone(),
+            })
+            .await
+            .unwrap()
+            .sections;
         let labels: Vec<&str> = sections
             .iter()
             .map(|section| section.label.as_str())
@@ -226,10 +262,16 @@ async fn sections_are_letters_years_or_stretches_of_time(via: Via) {
     }
     // By year: years, newest first.
     let opened = client
-        .list_open(&open(ListKind::Albums, Some(SortKey::Year), Some((0, 500))))
+        .call::<ListOpen>(&open(ListKind::Albums, Some(SortKey::Year), Some((0, 500))))
         .await
         .unwrap();
-    let sections = client.list_sections(&opened.view).await.unwrap().sections;
+    let sections = client
+        .call::<ListSectionsCall>(&ViewParams {
+            view: opened.view.clone(),
+        })
+        .await
+        .unwrap()
+        .sections;
     let years: Vec<i64> = sections
         .iter()
         .map(|section| section.label.parse().unwrap())
@@ -241,10 +283,16 @@ async fn sections_are_letters_years_or_stretches_of_time(via: Via) {
     }
     // By when they came in: stretches of time, the newest first.
     let opened = client
-        .list_open(&open(ListKind::Albums, Some(SortKey::Added), None))
+        .call::<ListOpen>(&open(ListKind::Albums, Some(SortKey::Added), None))
         .await
         .unwrap();
-    let sections = client.list_sections(&opened.view).await.unwrap().sections;
+    let sections = client
+        .call::<ListSectionsCall>(&ViewParams {
+            view: opened.view.clone(),
+        })
+        .await
+        .unwrap()
+        .sections;
     assert!(!sections.is_empty());
     let first = sections[0].label.as_str();
     assert!(
@@ -261,7 +309,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
     let running = start(60).await;
     let client = running.greeted(via).await;
     let opened = client
-        .list_open(&open(
+        .call::<ListOpen>(&open(
             ListKind::Albums,
             Some(SortKey::Title),
             Some((0, 500)),
@@ -270,7 +318,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
         .unwrap();
     let tile = album(&opened.rows[17]);
     let located = client
-        .list_locate(&ListLocateParams {
+        .call::<ListLocate>(&ListLocateParams {
             view: opened.view.clone(),
             id: Some(tile.album.id().to_string()),
             prefix: None,
@@ -280,7 +328,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
     assert_eq!(located.index, Some(17));
     // An ID the view does not hold.
     let located = client
-        .list_locate(&ListLocateParams {
+        .call::<ListLocate>(&ListLocateParams {
             view: opened.view.clone(),
             id: Some(ritornel_client::contract::Id::from_bytes([9; 16]).to_string()),
             prefix: None,
@@ -297,7 +345,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
         .collect::<String>()
         .to_lowercase();
     let located = client
-        .list_locate(&ListLocateParams {
+        .call::<ListLocate>(&ListLocateParams {
             view: opened.view.clone(),
             id: None,
             prefix: Some(typed.clone()),
@@ -323,7 +371,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
             prefix,
         };
         assert_eq!(
-            refused(client.list_locate(&params).await),
+            refused(client.call::<ListLocate>(&params).await),
             ErrorCode::Invalid
         );
     }
@@ -349,7 +397,7 @@ async fn text_matches_ignoring_case_and_accents_and_short_text_a_word_start(via:
     let client = running.greeted(via).await;
     // An artist with an accent in their name.
     let artists = client
-        .list_open(&open(ListKind::Artists, None, Some((0, 500))))
+        .call::<ListOpen>(&open(ListKind::Artists, None, Some((0, 500))))
         .await
         .unwrap();
     let accented = artists
@@ -380,7 +428,7 @@ async fn text_matches_ignoring_case_and_accents_and_short_text_a_word_start(via:
         }),
         replaces: None,
     };
-    let found = client.list_open(&query(&typed)).await.unwrap();
+    let found = client.call::<ListOpen>(&query(&typed)).await.unwrap();
     assert!(found.total > 0, "{typed}");
     for row in &found.rows {
         let Row::Song(song) = row else { panic!() };
@@ -396,7 +444,7 @@ async fn text_matches_ignoring_case_and_accents_and_short_text_a_word_start(via:
     }
     // One and two characters match the start of a word, and nothing else.
     for typed in ["s", "Ro"] {
-        let found = client.list_open(&query(typed)).await.unwrap();
+        let found = client.call::<ListOpen>(&query(typed)).await.unwrap();
         assert!(found.total > 0, "{typed}");
         let needle = typed.to_lowercase();
         for row in &found.rows {
@@ -418,7 +466,7 @@ async fn text_matches_ignoring_case_and_accents_and_short_text_a_word_start(via:
         }
     }
     // Text that matches nothing is an empty view, not an error.
-    let none = client.list_open(&query("zzqqxxzz")).await.unwrap();
+    let none = client.call::<ListOpen>(&query("zzqqxxzz")).await.unwrap();
     assert_eq!(none.total, 0);
 }
 
@@ -426,7 +474,7 @@ async fn a_filter_by_artist_gives_their_records(via: Via) {
     let running = start(80).await;
     let client = running.greeted(via).await;
     let artists = client
-        .list_open(&open(ListKind::Artists, None, Some((0, 500))))
+        .call::<ListOpen>(&open(ListKind::Artists, None, Some((0, 500))))
         .await
         .unwrap();
     let busiest = artists
@@ -455,7 +503,7 @@ async fn a_filter_by_artist_gives_their_records(via: Via) {
         }),
         replaces: None,
     };
-    let theirs = client.list_open(&params).await.unwrap();
+    let theirs = client.call::<ListOpen>(&params).await.unwrap();
     assert_eq!(theirs.total, busiest.album_count);
     for row in &theirs.rows {
         assert!(
@@ -471,11 +519,14 @@ async fn a_filter_by_artist_gives_their_records(via: Via) {
     // version of the language.
     let mut wrong = params.clone();
     wrong.kind = ListKind::Artists;
-    assert_eq!(refused(client.list_open(&wrong).await), ErrorCode::Invalid);
+    assert_eq!(
+        refused(client.call::<ListOpen>(&wrong).await),
+        ErrorCode::Invalid
+    );
     let mut later = params.clone();
     later.query.filter.as_mut().unwrap().version = FILTER_VERSION + 1;
     assert_eq!(
-        refused(client.list_open(&later).await),
+        refused(client.call::<ListOpen>(&later).await),
         ErrorCode::Unsupported
     );
 }
@@ -485,7 +536,7 @@ async fn a_write_tells_each_view_and_each_subscriber_once_for_what_was_not_yet_r
     let mut client = running.greeted(via).await;
     client.subscribe(&[Topic::Library]).await.unwrap();
     let opened = client
-        .list_open(&open(ListKind::Albums, None, None))
+        .call::<ListOpen>(&open(ListKind::Albums, None, None))
         .await
         .unwrap();
     // Two writes with nothing sent between them: the test's runtime has one
@@ -523,13 +574,13 @@ async fn a_write_tells_each_view_and_each_subscriber_once_for_what_was_not_yet_r
         ritornel_client::contract::LibraryChange::ALL
     );
     // Nothing else is waiting.
-    client.servers().await.unwrap();
+    client.call::<ServersList>(&NoParams {}).await.unwrap();
     assert!(client.try_next_event().is_none());
 
     // A session that holds no view and is not subscribed is told nothing.
     let mut quiet = running.greeted(via).await;
     step(&running, ChurnKind::Change);
-    quiet.servers().await.unwrap();
+    quiet.call::<ServersList>(&NoParams {}).await.unwrap();
     assert!(quiet.try_next_event().is_none());
 }
 
@@ -537,7 +588,7 @@ async fn a_view_replaced_with_an_anchor_says_where_the_anchor_is_now(via: Via) {
     let running = start(40).await;
     let client = running.greeted(via).await;
     let opened = client
-        .list_open(&open(
+        .call::<ListOpen>(&open(
             ListKind::Albums,
             Some(SortKey::Title),
             Some((0, 100)),
@@ -554,14 +605,22 @@ async fn a_view_replaced_with_an_anchor_says_where_the_anchor_is_now(via: Via) {
         view: opened.view.clone(),
         anchor: Some(anchor.clone()),
     });
-    let successor = client.list_open(&replaced).await.unwrap();
+    let successor = client.call::<ListOpen>(&replaced).await.unwrap();
     assert!(successor.total > opened.total);
     assert!(successor.library_revision > opened.library_revision);
     let at = successor.anchor_index.unwrap() as usize;
     assert_eq!(album(&successor.rows[at]).album.id().to_string(), anchor);
     // The view it replaced has ended.
     assert_eq!(
-        refused(client.list_window(&opened.view, 0, 10).await),
+        refused(
+            client
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: opened.view.clone(),
+                    offset: 0,
+                    limit: 10
+                })
+                .await
+        ),
         ErrorCode::ViewExpired
     );
     // An anchor the new view does not hold is left out.
@@ -570,14 +629,17 @@ async fn a_view_replaced_with_an_anchor_says_where_the_anchor_is_now(via: Via) {
         view: successor.view.clone(),
         anchor: Some(ritornel_client::contract::Id::from_bytes([3; 16]).to_string()),
     });
-    assert_eq!(client.list_open(&gone).await.unwrap().anchor_index, None);
+    assert_eq!(
+        client.call::<ListOpen>(&gone).await.unwrap().anchor_index,
+        None
+    );
 }
 
 async fn a_row_gone_since_the_view_opened_is_gone_at_its_index(via: Via) {
     let running = start(40).await;
     let client = running.greeted(via).await;
     let opened = client
-        .list_open(&open(ListKind::Songs, None, None))
+        .call::<ListOpen>(&open(ListKind::Songs, None, None))
         .await
         .unwrap();
     assert_eq!(step(&running, ChurnKind::Merge), Churned::Merged);
@@ -598,7 +660,7 @@ async fn a_row_gone_since_the_view_opened_is_gone_at_its_index(via: Via) {
     // have: when the version a record showed is merged away, another
     // version's songs show in its place.)
     let now = client
-        .list_open(&open(ListKind::Songs, None, None))
+        .call::<ListOpen>(&open(ListKind::Songs, None, None))
         .await
         .unwrap();
     assert!(now.total <= opened.total);
@@ -626,7 +688,7 @@ async fn a_session_holds_at_most_its_limit_of_views(via: Via) {
     for _ in 0..limit {
         views.push(
             client
-                .list_open(&open(ListKind::Artists, None, None))
+                .call::<ListOpen>(&open(ListKind::Artists, None, None))
                 .await
                 .unwrap()
                 .view,
@@ -639,27 +701,71 @@ async fn a_session_holds_at_most_its_limit_of_views(via: Via) {
             view: views[0].clone(),
             anchor: None,
         });
-        assert!(client.list_open(&bad).await.is_err());
+        assert!(client.call::<ListOpen>(&bad).await.is_err());
         for view in &views {
-            client.list_window(view, 0, 1).await.unwrap();
+            client
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: view.to_owned(),
+                    offset: 0,
+                    limit: 1,
+                })
+                .await
+                .unwrap();
         }
     }
     // The first is used, so the second is the least recently used.
-    client.list_window(&views[0], 0, 1).await.unwrap();
     client
-        .list_open(&open(ListKind::Artists, None, None))
+        .call::<ListWindowCall>(&ListWindowParams {
+            view: views[0].clone(),
+            offset: 0,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    client
+        .call::<ListOpen>(&open(ListKind::Artists, None, None))
         .await
         .unwrap();
     assert_eq!(
-        refused(client.list_window(&views[1], 0, 1).await),
+        refused(
+            client
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: views[1].clone(),
+                    offset: 0,
+                    limit: 1
+                })
+                .await
+        ),
         ErrorCode::ViewExpired
     );
-    client.list_window(&views[0], 0, 1).await.unwrap();
-    client.list_window(&views[2], 0, 1).await.unwrap();
+    client
+        .call::<ListWindowCall>(&ListWindowParams {
+            view: views[0].clone(),
+            offset: 0,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    client
+        .call::<ListWindowCall>(&ListWindowParams {
+            view: views[2].clone(),
+            offset: 0,
+            limit: 1,
+        })
+        .await
+        .unwrap();
     // Another session's views are its own.
     let other = running.greeted(via).await;
     assert_eq!(
-        refused(other.list_window(&views[0], 0, 1).await),
+        refused(
+            other
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: views[0].clone(),
+                    offset: 0,
+                    limit: 1
+                })
+                .await
+        ),
         ErrorCode::ViewExpired
     );
 }
@@ -668,18 +774,48 @@ async fn a_view_that_was_closed_or_never_opened_has_expired(via: Via) {
     let running = start(10).await;
     let client = running.greeted(via).await;
     let opened = client
-        .list_open(&open(ListKind::Artists, None, None))
+        .call::<ListOpen>(&open(ListKind::Artists, None, None))
         .await
         .unwrap();
-    assert!(client.list_close(&opened.view).await.unwrap().closed);
-    assert!(!client.list_close(&opened.view).await.unwrap().closed);
+    assert!(
+        client
+            .call::<ListClose>(&ViewParams {
+                view: opened.view.clone()
+            })
+            .await
+            .unwrap()
+            .closed
+    );
+    assert!(
+        !client
+            .call::<ListClose>(&ViewParams {
+                view: opened.view.clone()
+            })
+            .await
+            .unwrap()
+            .closed
+    );
     for view in [opened.view.as_str(), "never"] {
         assert_eq!(
-            refused(client.list_window(view, 0, 1).await),
+            refused(
+                client
+                    .call::<ListWindowCall>(&ListWindowParams {
+                        view: view.to_owned(),
+                        offset: 0,
+                        limit: 1
+                    })
+                    .await
+            ),
             ErrorCode::ViewExpired
         );
         assert_eq!(
-            refused(client.list_sections(view).await),
+            refused(
+                client
+                    .call::<ListSectionsCall>(&ViewParams {
+                        view: view.to_owned()
+                    })
+                    .await
+            ),
             ErrorCode::ViewExpired
         );
         let locate = ListLocateParams {
@@ -688,7 +824,7 @@ async fn a_view_that_was_closed_or_never_opened_has_expired(via: Via) {
             prefix: Some("a".to_owned()),
         };
         assert_eq!(
-            refused(client.list_locate(&locate).await),
+            refused(client.call::<ListLocate>(&locate).await),
             ErrorCode::ViewExpired
         );
     }
@@ -697,7 +833,10 @@ async fn a_view_that_was_closed_or_never_opened_has_expired(via: Via) {
 async fn a_server_with_no_library_has_no_lists(via: Via) {
     let running = start(0).await;
     let client = running.greeted(via).await;
-    match client.list_open(&open(ListKind::Artists, None, None)).await {
+    match client
+        .call::<ListOpen>(&open(ListKind::Artists, None, None))
+        .await
+    {
         Err(ritornel_client::Error::Call(error)) => {
             assert_eq!(error.data.code, ErrorCode::Unavailable);
             assert_eq!(error.data.details["reason"], "no_library");
@@ -709,11 +848,29 @@ async fn a_server_with_no_library_has_no_lists(via: Via) {
 async fn the_media_token_is_the_same_for_the_session(via: Via) {
     let running = start(5).await;
     let client = running.greeted(via).await;
-    let token = client.media_token().await.unwrap().token;
+    let token = client
+        .call::<MediaTokenCall>(&NoParams {})
+        .await
+        .unwrap()
+        .token;
     assert_eq!(token.expose().len(), 64);
-    assert_eq!(client.media_token().await.unwrap().token, token);
+    assert_eq!(
+        client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token,
+        token
+    );
     let other = running.greeted(via).await;
-    assert_ne!(other.media_token().await.unwrap().token, token);
+    assert_ne!(
+        other
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token,
+        token
+    );
 }
 
 // ---------------------------------------------------------------- covers
@@ -763,7 +920,7 @@ async fn get(endpoint: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answ
 /// The art IDs of the first album tiles that have one.
 async fn arts(client: &Client) -> Vec<String> {
     let opened = client
-        .list_open(&open(ListKind::Albums, None, Some((0, 100))))
+        .call::<ListOpen>(&open(ListKind::Albums, None, Some((0, 100))))
         .await
         .unwrap();
     opened
@@ -785,7 +942,12 @@ async fn a_cover_is_served_at_a_size_with_immutable_headers_and_kept_for_next_ti
     bounded(async {
         let running = start(10).await;
         let client = running.greeted(Via::Socket).await;
-        let token = client.media_token().await.unwrap().token.into_inner();
+        let token = client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token
+            .into_inner();
         let arts = arts(&client).await;
         let first = &arts[0];
 
@@ -881,7 +1043,12 @@ async fn a_cover_needs_the_media_token_and_the_token_opens_nothing_else() {
     bounded(async {
         let running = start(5).await;
         let client = running.greeted(Via::Socket).await;
-        let token = client.media_token().await.unwrap().token.into_inner();
+        let token = client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token
+            .into_inner();
         let first = arts(&client).await.remove(0);
         let endpoint = running.endpoint();
         // No token, a wrong one, and the session token in its place.
@@ -982,7 +1149,12 @@ async fn neither_the_media_token_nor_a_cover_url_is_in_the_log_at_its_most_verbo
             })
             .await
             .unwrap();
-        let media = client.media_token().await.unwrap().token.into_inner();
+        let media = client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token
+            .into_inner();
         let arts = arts(&client).await;
         for (index, id) in arts.iter().enumerate() {
             // Made, then from the cache, and one refused.

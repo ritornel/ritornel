@@ -5,6 +5,7 @@ use std::path::Path;
 
 #[test]
 fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
+    use ritornel_client::contract::methods::ListOpen;
     use ritornel_client::contract::{
         CONTRACT_VERSION, ClientKind, HelloParams, ListKind, ListOpenParams, MIN_CONTRACT_VERSION,
         Row,
@@ -56,7 +57,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
             .await
             .unwrap();
             let songs = c
-                .list_open(&ListOpenParams {
+                .call::<ListOpen>(&ListOpenParams {
                     kind: ListKind::Songs,
                     query: Default::default(),
                     window: Some(ritornel_client::contract::Window {

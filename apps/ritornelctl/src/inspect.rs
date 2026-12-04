@@ -5,7 +5,7 @@
 use std::io::Write;
 
 use ritornel_client::Client;
-use ritornel_client::contract::methods::{InspectRuntime, LinkStatusCall};
+use ritornel_client::contract::methods::{InspectRuntime, LinkStatusCall, ServerStatus};
 use ritornel_client::contract::{
     Id, InspectRuntimeParams, NoParams, RuntimeCounter, RuntimeSnapshot, StorageStatus,
 };
@@ -14,8 +14,30 @@ use ritornel_client::local;
 use crate::cli::{Error, InspectCommand, ServerArgs};
 use crate::server;
 
-/// Resolves `--on <name or UUID>` against the running server (`server.status`)
-/// and its linked satellites (`link.status`).
+/// Matches a server name against the known server candidates (ASCII
+/// case-insensitively with an exact-case tie-break) and returns `None` for
+/// `local_id` or `Some(id)` for a reachable satellite.
+fn match_server(
+    local_id: Id,
+    candidates: &[(Id, String, bool)],
+    target: &str,
+) -> Result<Option<Id>, Error> {
+    match server::match_name(candidates, target, |(_, name, _)| name.as_str()) {
+        server::NameMatch::NotFound => Err(Error::Nothing("no server has that name")),
+        server::NameMatch::Ambiguous => Err(Error::Nothing(
+            "more than one server has that name: use its ID",
+        )),
+        server::NameMatch::One(&(_, _, false)) => Err(Error::Nothing("the named server is away")),
+        server::NameMatch::One(&(server_id, _, true)) => {
+            Ok((server_id != local_id).then_some(server_id))
+        }
+    }
+}
+
+/// Resolves `--on <name|id>` for diagnostic commands: a UUID is passed straight
+/// through to the server (which routes to that satellite or answers locally for
+/// its own ID); otherwise the name is resolved against `server.status` and
+/// `link.status`.
 pub(crate) async fn resolve_server(
     client: &Client,
     on: Option<&str>,
@@ -26,24 +48,14 @@ pub(crate) async fn resolve_server(
     if let Ok(id) = name.parse::<Id>() {
         return Ok(Ok(Some(id)));
     }
-    let local = client.status().await?;
+    let local = client.call::<ServerStatus>(&NoParams {}).await?;
     let link = client.call::<LinkStatusCall>(&NoParams {}).await?;
     let mut candidates = Vec::with_capacity(1 + link.satellites.len());
     candidates.push((local.server_id, local.name, true));
     for sat in link.satellites {
         candidates.push((sat.server_id, sat.name, sat.reachable));
     }
-    let mut matches = candidates.iter().filter(|(_, s_name, _)| s_name == name);
-    let Some(&(server_id, _, reachable)) = matches.next() else {
-        return Ok(Err(Error::Nothing("no server has that name")));
-    };
-    if matches.next().is_some() {
-        return Ok(Err(Error::Nothing("more than one server has that name")));
-    }
-    if !reachable {
-        return Ok(Err(Error::Nothing("the named server is away")));
-    }
-    Ok(Ok((server_id != local.server_id).then_some(server_id)))
+    Ok(match_server(local.server_id, &candidates, name))
 }
 
 pub(crate) fn inspect(
@@ -73,13 +85,7 @@ fn runtime(
             .await?;
         Ok(Ok(snap))
     })??;
-    server::print(
-        args,
-        out,
-        &snapshot,
-        serde_json::to_string_pretty,
-        render_runtime,
-    )
+    server::print(args, out, &snapshot, render_runtime)
 }
 
 fn format_uptime(ms: u64) -> String {
@@ -394,5 +400,41 @@ mod tests {
         assert!(!rendered.contains('\u{202e}'), "{rendered}");
         assert!(rendered.contains("(truncated)"), "{rendered}");
         assert!(rendered.contains("unplugged\\u{1b}[2J\\r\\n"), "{rendered}");
+    }
+
+    #[test]
+    fn match_server_resolves_case_insensitively_with_exact_tie_break() {
+        let local = Id::from_bytes([1; 16]);
+        let sat_desk = Id::from_bytes([2; 16]);
+        let sat_away = Id::from_bytes([3; 16]);
+        let sat_lower = Id::from_bytes([4; 16]);
+        let candidates = vec![
+            (local, "Hub".to_owned(), true),
+            (sat_desk, "Desk".to_owned(), true),
+            (sat_away, "Porch".to_owned(), false),
+            (sat_lower, "desk".to_owned(), true),
+        ];
+
+        assert!(matches!(match_server(local, &candidates, "hub"), Ok(None)));
+        assert!(matches!(
+            match_server(local, &candidates, "Desk"),
+            Ok(Some(id)) if id == sat_desk
+        ));
+        assert!(matches!(
+            match_server(local, &candidates, "desk"),
+            Ok(Some(id)) if id == sat_lower
+        ));
+        assert!(matches!(
+            match_server(local, &candidates, "DESK"),
+            Err(Error::Nothing(msg)) if msg.contains("more than one server")
+        ));
+        assert!(matches!(
+            match_server(local, &candidates, "porch"),
+            Err(Error::Nothing("the named server is away"))
+        ));
+        assert!(matches!(
+            match_server(local, &candidates, "Attic"),
+            Err(Error::Nothing("no server has that name"))
+        ));
     }
 }

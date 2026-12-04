@@ -2,7 +2,7 @@
 //! server. Every Rust program that talks to a server does it through this
 //! crate: `ritornelctl`, the desktop's shell, and the contract tests.
 //!
-//! - [`Client`] is a connection: a typed method for each call, and the
+//! - [`Client`] is a connection: typed RPC calls via [`Client::call`], and the
 //!   events the server sends. It runs over a real socket
 //!   ([`Client::connect`]) or over a pair of channels in memory
 //!   ([`Client::over_memory`]), and encodes every frame as JSON on both.

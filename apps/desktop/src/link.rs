@@ -24,8 +24,9 @@ use gpui::{AppContext, Context, EventEmitter, Task};
 use ritornel_client::launch::{Launcher, Program};
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Error, EventError, EventReceiver, NotRunning, local};
-use ritornel_contract::Event;
 use ritornel_contract::local::Preparing;
+use ritornel_contract::methods::ServerStatus;
+use ritornel_contract::{Event, NoParams};
 
 use crate::logs;
 use crate::net::{Net, rt};
@@ -431,7 +432,7 @@ impl Link {
         let asked = self.restating;
         let read = {
             let client = Arc::clone(&client);
-            rt().spawn(async move { client.status().await })
+            rt().spawn(async move { client.call::<ServerStatus>(&NoParams {}).await })
         };
         cx.spawn(async move |link, cx| {
             let Ok(Ok(status)) = read.await else { return };

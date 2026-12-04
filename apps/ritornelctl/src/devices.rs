@@ -345,20 +345,20 @@ fn not_found(message: &str) -> ritornel_client::Error {
     ritornel_client::Error::Call(RpcError::new(ErrorCode::NotFound, message))
 }
 
-/// The device with this ID, or the only one with this name.
+/// Resolves a device argument: a UUID is passed straight through to the server;
+/// otherwise the name is resolved against `devices.list` using ASCII
+/// case-insensitive matching with an exact-case tie-break.
 async fn find(client: &Client, named: &str) -> Result<Id, ritornel_client::Error> {
     if let Ok(id) = named.parse() {
         return Ok(id);
     }
     let list = client.call::<DevicesList>(&NoParams {}).await?;
-    let mut found = list
-        .devices
-        .iter()
-        .filter(|device| device.name.eq_ignore_ascii_case(named));
-    match (found.next(), found.next()) {
-        (Some(only), None) => Ok(only.device_id),
-        (Some(_), Some(_)) => Err(not_found("more than one device has that name: use its ID")),
-        (None, _) => Err(not_found("no device has that name")),
+    match server::match_name(&list.devices, named, |device| &device.name) {
+        server::NameMatch::One(only) => Ok(only.device_id),
+        server::NameMatch::Ambiguous => {
+            Err(not_found("more than one device has that name: use its ID"))
+        }
+        server::NameMatch::NotFound => Err(not_found("no device has that name")),
     }
 }
 
@@ -372,7 +372,7 @@ pub(crate) fn run(
             let list = server::ask(&args, env, async |client| {
                 client.call::<DevicesList>(&NoParams {}).await
             })?;
-            server::print(&args, out, &list, serde_json::to_string_pretty, render_list)
+            server::print(&args, out, &list, render_list)
         }
         DevicesCommand::Get(args) => {
             let detail = server::ask(&args.server, env, async |client| {
@@ -381,13 +381,7 @@ pub(crate) fn run(
                     .call::<DevicesGet>(&SyncDeviceParams { device_id })
                     .await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &detail,
-                serde_json::to_string_pretty,
-                render,
-            )
+            server::print(&args.server, out, &detail, render)
         }
         DevicesCommand::Formats(args) => {
             let formats = server::ask(&args.server, env, async |client| {
@@ -396,13 +390,7 @@ pub(crate) fn run(
                     .call::<DevicesFormats>(&SyncDeviceParams { device_id })
                     .await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &formats,
-                serde_json::to_string_pretty,
-                render_formats,
-            )
+            server::print(&args.server, out, &formats, render_formats)
         }
         DevicesCommand::Actions(args) => actions(&args, env, out),
         DevicesCommand::Plays(args) => {
@@ -410,26 +398,14 @@ pub(crate) fn run(
                 let page = page(client, &args).await?;
                 client.call::<DevicesPlays>(&page).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &plays,
-                serde_json::to_string_pretty,
-                render_plays,
-            )
+            server::print(&args.server, out, &plays, render_plays)
         }
         DevicesCommand::Unmanaged(args) => {
             let files = server::ask(&args.server, env, async |client| {
                 let page = page(client, &args).await?;
                 client.call::<DevicesUnmanaged>(&page).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &files,
-                serde_json::to_string_pretty,
-                render_unmanaged,
-            )
+            server::print(&args.server, out, &files, render_unmanaged)
         }
         DevicesCommand::AddFolder(args) => add_folder(&args, env, out),
         DevicesCommand::Set(args) => set(&args, env, out),
@@ -484,9 +460,7 @@ fn print_done(
     done: &SyncDeviceDone,
     text: &str,
 ) -> Result<(), Error> {
-    server::print(args, out, done, serde_json::to_string_pretty, |_| {
-        text.to_owned()
-    })
+    server::print(args, out, done, |_| text.to_owned())
 }
 
 fn print_changed(
@@ -494,13 +468,7 @@ fn print_changed(
     out: &mut dyn Write,
     changed: &SyncDeviceUpdated,
 ) -> Result<(), Error> {
-    server::print(
-        args,
-        out,
-        changed,
-        serde_json::to_string_pretty,
-        |changed| line(&changed.device),
-    )
+    server::print(args, out, changed, |changed| line(&changed.device))
 }
 
 fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
@@ -561,13 +529,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &found,
-        serde_json::to_string_pretty,
-        render_actions,
-    )
+    server::print(&args.server, out, &found, render_actions)
 }
 
 fn purpose(text: &str) -> Result<SyncDevicePurpose, Error> {
@@ -930,21 +892,11 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
         },
     )?;
     let Some((detail, job, outcome)) = done else {
-        return server::print(
-            &args.server,
-            out,
-            &started,
-            serde_json::to_string_pretty,
-            |started| format!("A sync has begun. Its job is {}.\n", started.job.job_id),
-        );
+        return server::print(&args.server, out, &started, |started| {
+            format!("A sync has begun. Its job is {}.\n", started.job.job_id)
+        });
     };
-    server::print(
-        &args.server,
-        out,
-        &detail,
-        serde_json::to_string_pretty,
-        render,
-    )?;
+    server::print(&args.server, out, &detail, render)?;
     if job.state != JobState::Succeeded {
         return Err(Error::Job(job.state.as_str()));
     }

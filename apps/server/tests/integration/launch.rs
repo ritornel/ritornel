@@ -13,10 +13,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use ritornel_client::contract::methods::{PlaybackGet, PlaybackPlay, SourcesTracks};
+use ritornel_client::contract::methods::{
+    LibraryCreate, PlaybackGet, PlaybackPlay, ScanStart, SourcesAdd, SourcesTracks,
+};
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, Event, HelloParams, PlaySource, PlaybackGetParams,
-    PlaybackPlayParams, PlaybackStatus, SourcesTracksParams, Topic,
+    CONTRACT_VERSION, ClientKind, Event, HelloParams, LibraryCreateParams, PlaySource,
+    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, ScanStartParams, SourcesAddParams,
+    SourcesTracksParams, Topic,
 };
 use ritornel_client::launch::{Launcher, Program, STOP_WAIT, Stopped};
 use ritornel_client::local::LocalServer;
@@ -243,15 +246,27 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
             .unwrap();
         hello(&client).await;
         let key = || ritornel_client::idempotency_key().unwrap();
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let source = client
-            .add_source(key(), "music", scratch.0.join("music").to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "music".to_owned(),
+                path: (scratch.0.join("music").to_str().unwrap()).to_owned(),
+            })
             .await
             .unwrap()
             .source;
         client.subscribe(&[Topic::Jobs]).await.unwrap();
         let job = client
-            .start_scan(key(), source.source_id)
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id: source.source_id,
+            })
             .await
             .unwrap()
             .job;

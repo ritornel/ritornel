@@ -13,23 +13,23 @@ use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
     DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
-    DevicesUnmanaged,
+    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, ScanStart, SourcesAdd,
 };
 use ritornel_client::contract::{
-    AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, JobState,
-    LibraryChange, ListKind, NoParams, Patch, Permission, PermissionSet, Query,
-    ResolveSyncDeviceParams, SetSyncDeviceParams, Sort, SortKey, SyncDevice,
-    SyncDeviceActionErrorCode, SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState,
-    SyncDeviceActionsParams, SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode,
-    SyncDeviceAttentionLevel, SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice,
-    SyncDeviceCommandParams, SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFamily,
-    SyncDeviceGroupBy, SyncDeviceKind, SyncDeviceLogClock, SyncDeviceMode, SyncDeviceMusicParams,
-    SyncDeviceMusicRow, SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange,
-    SyncDeviceOutcome, SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange,
-    SyncDeviceProblemReason, SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec,
-    SyncDeviceRunErrorCode, SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStarted,
-    SyncDeviceStepName, SyncDeviceStepState, SyncDeviceSyncParams, SyncDeviceTrackRow,
-    SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
+    AddSyncFolderParams, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id,
+    JobCancelParams, JobGetParams, JobState, LibraryChange, LibraryCreateParams, ListKind,
+    NoParams, Patch, Permission, PermissionSet, Query, ResolveSyncDeviceParams, ScanStartParams,
+    SetSyncDeviceParams, Sort, SortKey, SourcesAddParams, SyncDevice, SyncDeviceActionErrorCode,
+    SyncDeviceActionKind, SyncDeviceActionReason, SyncDeviceActionState, SyncDeviceActionsParams,
+    SyncDeviceActivity, SyncDeviceAmount, SyncDeviceAttentionCode, SyncDeviceAttentionLevel,
+    SyncDeviceBasis, SyncDeviceChange, SyncDeviceChoice, SyncDeviceCommandParams,
+    SyncDeviceDelivery, SyncDeviceDetail, SyncDeviceFamily, SyncDeviceGroupBy, SyncDeviceKind,
+    SyncDeviceLogClock, SyncDeviceMode, SyncDeviceMusicParams, SyncDeviceMusicRow,
+    SyncDeviceNotSent, SyncDeviceOnConnect, SyncDeviceOnLibraryChange, SyncDeviceOutcome,
+    SyncDevicePageParams, SyncDeviceParams, SyncDevicePendingChange, SyncDeviceProblemReason,
+    SyncDevicePurpose, SyncDeviceRole, SyncDeviceRow, SyncDeviceRuleSpec, SyncDeviceRunErrorCode,
+    SyncDeviceSetup, SyncDeviceSpeed, SyncDeviceStarted, SyncDeviceStepName, SyncDeviceStepState,
+    SyncDeviceSyncParams, SyncDeviceTrackRow, SyncDeviceUnit, SyncDeviceWhenFull, TokenRole, Topic,
 };
 use ritornel_device::{Volume, VolumeIdentity};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -323,9 +323,18 @@ impl Rig {
         let server = start(&scratch, Self::run(run, &machine, hook)).await;
         let client = owner(&server).await;
         write_music(&scratch.0.join("music"));
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let source = client
-            .add_source(key(), "music", scratch.0.join("music").to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "music".to_owned(),
+                path: (scratch.0.join("music").to_str().unwrap()).to_owned(),
+            })
             .await
             .unwrap()
             .source
@@ -391,7 +400,14 @@ impl Rig {
 
     async fn try_source(&self, path: &Path, name: &str) -> Result<Id, ritornel_client::Error> {
         let path = path.to_str().unwrap();
-        let added = self.client.add_source(key(), name, path).await?;
+        let added = self
+            .client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: name.to_owned(),
+                path: path.to_owned(),
+            })
+            .await?;
         Ok(added.source.source_id)
     }
 
@@ -406,7 +422,10 @@ impl Rig {
     async fn scan(&self) {
         let job = self
             .client
-            .start_scan(key(), self.source)
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id: self.source,
+            })
             .await
             .unwrap()
             .job
@@ -416,7 +435,12 @@ impl Rig {
 
     async fn ended(&self, job: Id) -> (JobState, Option<String>) {
         loop {
-            let found = self.client.job(job).await.unwrap().job;
+            let found = self
+                .client
+                .call::<JobsGet>(&JobGetParams { job_id: job })
+                .await
+                .unwrap()
+                .job;
             if found.state.ended() {
                 return (found.state, found.error);
             }
@@ -1466,7 +1490,14 @@ async fn a_crash_in_the_middle_leaves_a_window_in_doubt_and_the_device_settles_i
             .await;
         rig.restart().await;
         // Its job was ended before anything could be asked of this one.
-        let left = rig.client.job(started.job.job_id).await.unwrap().job;
+        let left = rig
+            .client
+            .call::<JobsGet>(&JobGetParams {
+                job_id: started.job.job_id,
+            })
+            .await
+            .unwrap()
+            .job;
         assert_eq!(left.state, JobState::Failed);
         let found = rig.ready(device).await;
         assert_eq!(found.run.unwrap().outcome, Some(SyncDeviceOutcome::CutOff));
@@ -1799,7 +1830,10 @@ async fn a_sync_cancelled_before_it_begins_lets_its_device_go() {
                 break;
             };
             rig.client
-                .cancel_job(key(), started.job.job_id)
+                .call::<JobsCancel>(&JobCancelParams {
+                    idempotency_key: key(),
+                    job_id: started.job.job_id,
+                })
                 .await
                 .unwrap();
             let (state, _) = rig.ended(started.job.job_id).await;
@@ -1901,7 +1935,10 @@ async fn a_run_that_is_stopped_leaves_nothing_half_written_and_holds_its_device_
             .unwrap_err();
         assert_eq!(refusal(forget), busy);
         rig.client
-            .cancel_job(key(), started.job.job_id)
+            .call::<JobsCancel>(&JobCancelParams {
+                idempotency_key: key(),
+                job_id: started.job.job_id,
+            })
             .await
             .unwrap();
         // Asked to stop, it is held still.
@@ -2029,7 +2066,12 @@ async fn a_sync_that_an_earlier_server_left_is_failed_and_stands_in_for_none() {
         };
         rig.begin(None).await;
         // It is failed as the server starts: nothing ever ran it.
-        let found = rig.client.job(left).await.unwrap().job;
+        let found = rig
+            .client
+            .call::<JobsGet>(&JobGetParams { job_id: left })
+            .await
+            .unwrap()
+            .job;
         assert_eq!((found.state, found.started_at), (JobState::Failed, None));
         let started = rig.sync(device, |_| {}).await.unwrap();
         assert_ne!(started.job.job_id, left);
@@ -2072,7 +2114,13 @@ async fn a_sync_that_fails_before_it_is_its_devices_lets_the_device_go() {
             set_soon(&queued).await;
             // Another job wakes the worker.
             let other = owner(rig.server()).await;
-            other.start_scan(key(), rig.source).await.unwrap();
+            other
+                .call::<ScanStart>(&ScanStartParams {
+                    idempotency_key: key(),
+                    source_id: rig.source,
+                })
+                .await
+                .unwrap();
         };
         let (started, ()) = tokio::join!(started, woken);
         let job = started.unwrap().job.job_id;
@@ -2099,7 +2147,10 @@ async fn a_run_stopped_between_two_files_leaves_nothing_of_its_window_in_doubt()
             .unwrap();
         set_soon(&reached).await;
         rig.client
-            .cancel_job(key(), started.job.job_id)
+            .call::<JobsCancel>(&JobCancelParams {
+                idempotency_key: key(),
+                job_id: started.job.job_id,
+            })
             .await
             .unwrap();
         go.store(true, Ordering::SeqCst);

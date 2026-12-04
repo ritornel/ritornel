@@ -52,13 +52,7 @@ pub(crate) fn logs(
             .await?;
         Ok(Ok(logs))
     })??;
-    server::print(
-        &args.server,
-        out,
-        &result,
-        serde_json::to_string_pretty,
-        render_logs,
-    )
+    server::print(&args.server, out, &result, render_logs)
 }
 
 fn render_logs(logs: &ServerLogs) -> String {

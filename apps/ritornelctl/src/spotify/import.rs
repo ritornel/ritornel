@@ -86,11 +86,11 @@ pub(crate) fn import(
         Ok((job, run))
     })?;
     let (job, run) = run;
-    print(
+    server::print(
         &args.server,
         out,
         &json!({ "read": to_json(&tally), "run": run, "job": job }),
-        || rendered(&tally, &run, &job, args.samples),
+        |_| rendered(&tally, &run, &job, args.samples),
     )?;
     match job.state {
         JobState::Succeeded => Ok(()),
@@ -116,26 +116,6 @@ fn run_id(args: &SpotifyRunArgs) -> Result<Id, Error> {
     args.run
         .parse::<Id>()
         .map_err(|_| Error::Usage("that is not a run's ID"))
-}
-
-/// Writes `text`, or `json` when asked for JSON.
-fn print(
-    args: &ServerArgs,
-    out: &mut dyn Write,
-    json: &serde_json::Value,
-    text: impl FnOnce() -> String,
-) -> Result<(), Error> {
-    let text = if args.json {
-        let mut text =
-            serde_json::to_string_pretty(json).map_err(|error| Error::Output(error.into()))?;
-        text.push('\n');
-        text
-    } else {
-        text()
-    };
-    out.write_all(text.as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(Error::Output)
 }
 
 /// `spotify apply <run>`.
@@ -164,11 +144,11 @@ pub(crate) fn apply(
         };
         Ok((job, run, applied))
     })?;
-    print(
+    server::print(
         &args.server,
         out,
         &json!({ "run": run, "applied": applied, "job": job }),
-        || {
+        |_| {
             let mut text = String::new();
             match (&job.state, &applied) {
                 (JobState::Succeeded, Some(applied)) => {
@@ -223,11 +203,11 @@ pub(crate) fn undo(
         Ok((job, runs))
     })?;
     let run = runs.runs.into_iter().find(|run| run.run_id == run_id);
-    print(
+    server::print(
         &args.server,
         out,
         &json!({ "run": run, "job": job }),
-        || match (&job.state, &run) {
+        |_| match (&job.state, &run) {
             (JobState::Succeeded, Some(run)) => format!(
                 "Run {} is out of force. Its {} streams stay stored, and any that a run in \
                  force holds too stay in force.\n",
@@ -269,7 +249,7 @@ pub(crate) fn runs(
     let runs = server::ask(args, env, async |client| {
         client.call::<ImportsList>(&NoParams {}).await
     })?;
-    print(args, out, &json!(runs), || {
+    server::print(args, out, &runs, |runs| {
         if runs.runs.is_empty() {
             return "No Spotify history has been applied to this library.\n".to_owned();
         }

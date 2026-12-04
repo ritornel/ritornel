@@ -1,5 +1,5 @@
-use ritornel_client::contract::methods::PlaybackResume;
-use ritornel_client::contract::{MEDIA_TOKEN_PARAM, PlaybackState};
+use ritornel_client::contract::methods::{LibraryCreate, ListOpen, MediaTokenCall, PlaybackResume};
+use ritornel_client::contract::{LibraryCreateParams, MEDIA_TOKEN_PARAM, NoParams, PlaybackState};
 
 use super::*;
 
@@ -159,7 +159,7 @@ async fn a_restarted_satellite_says_what_it_is_paused_on() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         play(&desk_client, &ids).await;
         heard(&desk_client, ids[0]).await;
         pause(&desk_client).await;
@@ -202,7 +202,7 @@ async fn a_restarted_satellite_with_nothing_kept_asks_its_hub_what_it_is_paused_
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, _hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         play(&desk_client, &ids).await;
         heard(&desk_client, ids[0]).await;
         pause(&desk_client).await;
@@ -253,7 +253,12 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
         }
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         scan_folder(&mut hub_client, &music).await;
         let relay = Relay::to(&scratch, "hub", &hub).await;
         let desk = start(&scratch, "desk").await;
@@ -268,7 +273,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             .link;
         join(&desk_client, link.expose()).await.unwrap();
         let albums = desk_client
-            .list_open(&ListOpenParams {
+            .call::<ListOpen>(&ListOpenParams {
                 kind: ListKind::Albums,
                 ..songs()
             })
@@ -283,7 +288,12 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             })
             .collect();
         assert_eq!(arts.len(), 2, "{albums:?}");
-        let token = desk_client.media_token().await.unwrap().token.into_inner();
+        let token = desk_client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token
+            .into_inner();
         let cover = async |art: Id, size: u32| {
             let path = format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::ART);
             let answer = ritornel_client::get_media(desk.endpoint(), &path, None, 1 << 20)
@@ -320,7 +330,7 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         let first = || PlaySource::Tracks { ids: vec![ids[0]] };
         play_to_the_end(&mut desk_client, first()).await;
         let pulled = kept_whole(&scratch, 1).await;
@@ -381,7 +391,12 @@ async fn the_master_playing_outlasts_a_pull_that_trims_the_cache() {
         }
         let hub = start(&scratch, "hub").await;
         let mut hub_client = client(&scratch, "hub", &hub).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         scan_folder(&mut hub_client, &music).await;
         // Room for two.
         let room = Some(2_500_000);
@@ -390,7 +405,7 @@ async fn the_master_playing_outlasts_a_pull_that_trims_the_cache() {
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let ids = song_ids(&desk_client.list_open(&songs()).await.unwrap().rows);
+        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
         assert_eq!(ids.len(), 3);
         play(&desk_client, &ids[..1]).await;
         heard(&desk_client, ids[0]).await;

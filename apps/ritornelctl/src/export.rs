@@ -33,13 +33,7 @@ pub(crate) fn export(
             })
             .await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &exported,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &exported, render)
 }
 
 fn render(exported: &HistoryExported) -> String {

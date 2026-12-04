@@ -10,14 +10,14 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{
     HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryOnThisDay, HistoryRebuild,
-    HistoryRecent, HistorySetZones, HistoryZones,
+    HistoryRecent, HistorySetZones, HistoryZones, ListClose, ListOpen, ListWindowCall,
 };
 use ritornel_client::contract::{
     AlbumRef, ErrorCode, Heard, HeardAlbums, HeardArtists, HeardListParams, HeardOrder,
     HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams, HistoryRebuilt,
-    HistoryRecentParams, Id, ListKind, ListOpenParams, NoParams, OnThisDay, OnThisDayParams, Play,
-    PlayOutcome, Query, RecentPlays, Row, SetZonesParams, Window, ZonePeriod, ZonePeriods,
-    ZonesSet,
+    HistoryRecentParams, Id, ListKind, ListOpenParams, ListWindowParams, NoParams, OnThisDay,
+    OnThisDayParams, Play, PlayOutcome, Query, RecentPlays, Row, SetZonesParams, ViewParams,
+    Window, ZonePeriod, ZonePeriods,
 };
 use ritornel_client::{Client, local};
 
@@ -246,7 +246,7 @@ async fn named(
         return Ok(Named::One(id));
     }
     let opened = client
-        .list_open(&ListOpenParams {
+        .call::<ListOpen>(&ListOpenParams {
             kind,
             query: Query {
                 text: Some(name.to_owned()),
@@ -269,7 +269,13 @@ async fn named(
             if offset >= opened.total {
                 break;
             }
-            let window = client.list_window(&opened.view, offset, LOOKUP).await?;
+            let window = client
+                .call::<ListWindowCall>(&ListWindowParams {
+                    view: opened.view.clone(),
+                    offset,
+                    limit: LOOKUP,
+                })
+                .await?;
             if window.offset != offset || window.rows.is_empty() {
                 return Err(ritornel_client::Error::Protocol(
                     "incomplete name search results".into(),
@@ -280,7 +286,11 @@ async fn named(
         Ok(found)
     }
     .await;
-    let _ = client.list_close(&opened.view).await;
+    let _ = client
+        .call::<ListClose>(&ViewParams {
+            view: opened.view.clone(),
+        })
+        .await;
     let found = found?;
     let wanted = name.to_lowercase();
     let exact: Vec<_> = found
@@ -457,26 +467,17 @@ fn history_of(
         }
     })?;
     match answer {
-        Ok(of) => server::print(
-            &args.server,
-            out,
-            &of,
-            serde_json::to_string_pretty,
-            render_of,
-        ),
+        Ok(of) => server::print(&args.server, out, &of, render_of),
         Err(choices) => {
+            let rows: Vec<_> = choices
+                .iter()
+                .map(|(id, label)| serde_json::json!({"id": id, "label": label}))
+                .collect();
             server::print(
                 &args.server,
                 out,
-                &choices,
-                |choices| {
-                    let rows: Vec<_> = choices
-                        .iter()
-                        .map(|(id, label)| serde_json::json!({"id": id, "label": label}))
-                        .collect();
-                    serde_json::to_string_pretty(&serde_json::json!({"choices": rows}))
-                },
-                |choices| {
+                &serde_json::json!({"choices": rows}),
+                |_| {
                     choices
                         .iter()
                         .map(|(id, label)| format!("{id}  {label}\n"))
@@ -510,19 +511,13 @@ fn set_zones(
             .await?;
         Ok((set, client.call::<HistoryZones>(&NoParams {}).await?))
     })?;
-    server::print(
-        args,
-        out,
-        &(set, zones),
-        |(set, _)| serde_json::to_string_pretty(set),
-        |(set, zones): &(ZonesSet, ZonePeriods)| {
-            format!(
-                "{}{} plays dated again.\n",
-                render_zones(zones),
-                set.changed
-            )
-        },
-    )
+    server::print(args, out, &set, |set| {
+        format!(
+            "{}{} plays dated again.\n",
+            render_zones(&zones),
+            set.changed
+        )
+    })
 }
 
 pub(crate) fn history(
@@ -539,13 +534,7 @@ pub(crate) fn history(
             let recent = server::ask(&args.server, env, async |client| {
                 client.call::<HistoryRecent>(&params).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &recent,
-                serde_json::to_string_pretty,
-                render_recent,
-            )
+            server::print(&args.server, out, &recent, render_recent)
         }
         Some(HistoryCommand::Artist(of)) => history_of(of, env, out, false),
         Some(HistoryCommand::Album(of)) => history_of(of, env, out, true),
@@ -554,26 +543,14 @@ pub(crate) fn history(
             let found = server::ask(&args.server, env, async |client| {
                 client.call::<HistoryArtists>(&params).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &found,
-                serde_json::to_string_pretty,
-                render_artists,
-            )
+            server::print(&args.server, out, &found, render_artists)
         }
         Some(HistoryCommand::Albums(args)) => {
             let params = heard_params(args);
             let found = server::ask(&args.server, env, async |client| {
                 client.call::<HistoryAlbums>(&params).await
             })?;
-            server::print(
-                &args.server,
-                out,
-                &found,
-                serde_json::to_string_pretty,
-                render_albums,
-            )
+            server::print(&args.server, out, &found, render_albums)
         }
         Some(HistoryCommand::OnThisDay(day)) => {
             let params = OnThisDayParams {
@@ -582,25 +559,13 @@ pub(crate) fn history(
             let found = server::ask(&day.server, env, async |client| {
                 client.call::<HistoryOnThisDay>(&params).await
             })?;
-            server::print(
-                &day.server,
-                out,
-                &found,
-                serde_json::to_string_pretty,
-                render_day,
-            )
+            server::print(&day.server, out, &found, render_day)
         }
         Some(HistoryCommand::Zones(zones)) => {
             let found = server::ask(zones, env, async |client| {
                 client.call::<HistoryZones>(&NoParams {}).await
             })?;
-            server::print(
-                zones,
-                out,
-                &found,
-                serde_json::to_string_pretty,
-                render_zones,
-            )
+            server::print(zones, out, &found, render_zones)
         }
         Some(HistoryCommand::Zone(ZoneCommand::Add(add))) => {
             let period = ZonePeriod {
@@ -626,13 +591,7 @@ pub(crate) fn history(
                     })
                     .await
             })?;
-            server::print(
-                &rebuild.server,
-                out,
-                &rebuilt,
-                serde_json::to_string_pretty,
-                render_rebuilt,
-            )
+            server::print(&rebuild.server, out, &rebuilt, render_rebuilt)
         }
     }
 }

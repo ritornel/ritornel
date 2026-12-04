@@ -11,18 +11,10 @@ use std::task::Poll;
 use std::time::Duration;
 
 use crate::Stream;
-use ritornel_contract::methods::{
-    EventsSubscribe, EventsUnsubscribe, JobsCancel, JobsGet, JobsList, LibraryCreate, LibraryStats,
-    ListClose, ListLocate, ListOpen, ListSectionsCall, ListWindowCall, MediaTokenCall, Method,
-    ScanStart, ServerHello, ServerStatus, ServersList, SourcesAdd, SourcesList,
-};
+use ritornel_contract::methods::{EventsSubscribe, EventsUnsubscribe, Method, ServerHello};
 use ritornel_contract::{
-    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Id,
-    JobCancelParams, JobCancelled, JobDetail, JobGetParams, LibraryCreateParams, LibraryCreated,
-    ListClosed, ListLocateParams, ListLocated, ListOpenParams, ListOpened, ListSections,
-    ListWindow, ListWindowParams, MediaToken, NoParams, Request, RequestId, Response,
-    ScanStartParams, ScanStarted, SourceAdded, SourcesAddParams, Subscriptions, Topic,
-    TopicsParams, ViewParams,
+    Capability, ContractRange, Descriptor, EVENT_METHOD, Event, Frame, HelloParams, Request,
+    RequestId, Response, Subscriptions, Topic, TopicsParams,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -522,16 +514,6 @@ impl Client {
             .is_some_and(|descriptor| descriptor.can_feature(capability))
     }
 
-    /// `server.status`: the health of the server.
-    pub async fn status(&self) -> Result<ritornel_contract::ServerStatus, Error> {
-        self.call::<ServerStatus>(&NoParams {}).await
-    }
-
-    /// `servers.list`: every server this one knows, itself included.
-    pub async fn servers(&self) -> Result<ritornel_contract::ServersList, Error> {
-        self.call::<ServersList>(&NoParams {}).await
-    }
-
     /// `events.subscribe`: asks to be sent events on these topics, and
     /// returns every topic the session then has.
     pub async fn subscribe(&self, topics: &[Topic]) -> Result<Subscriptions, Error> {
@@ -553,118 +535,6 @@ impl Client {
             topics,
         })
         .await
-    }
-
-    /// `library.create`: creates a library on the server and makes the
-    /// server its hub. The key is the command's: sent again with the same
-    /// key, the call returns what it returned the first time.
-    pub async fn create_library(&self, idempotency_key: Id) -> Result<LibraryCreated, Error> {
-        self.call::<LibraryCreate>(&LibraryCreateParams { idempotency_key })
-            .await
-    }
-
-    /// `sources.list`: every source of the library, with where its root is
-    /// on the server.
-    pub async fn sources(&self) -> Result<ritornel_contract::SourcesList, Error> {
-        self.call::<SourcesList>(&NoParams {}).await
-    }
-
-    /// `sources.add`: adds a folder on the server as a named root. The
-    /// server only ever reads it.
-    pub async fn add_source(
-        &self,
-        idempotency_key: Id,
-        name: &str,
-        path: &str,
-    ) -> Result<SourceAdded, Error> {
-        self.call::<SourcesAdd>(&SourcesAddParams {
-            idempotency_key,
-            name: name.to_owned(),
-            path: path.to_owned(),
-        })
-        .await
-    }
-
-    /// `scan.start`: starts a scan of a source as a job. A source that is
-    /// being scanned answers with the job that is running.
-    pub async fn start_scan(
-        &self,
-        idempotency_key: Id,
-        source_id: Id,
-    ) -> Result<ScanStarted, Error> {
-        self.call::<ScanStart>(&ScanStartParams {
-            idempotency_key,
-            source_id,
-        })
-        .await
-    }
-
-    /// `jobs.list`: the newest jobs, newest first.
-    pub async fn jobs(&self) -> Result<ritornel_contract::JobsList, Error> {
-        self.call::<JobsList>(&NoParams {}).await
-    }
-
-    /// `jobs.get`: one job, with the first of its items that failed.
-    pub async fn job(&self, job_id: Id) -> Result<JobDetail, Error> {
-        self.call::<JobsGet>(&JobGetParams { job_id }).await
-    }
-
-    /// `jobs.cancel`: asks a job to stop.
-    pub async fn cancel_job(&self, idempotency_key: Id, job_id: Id) -> Result<JobCancelled, Error> {
-        self.call::<JobsCancel>(&JobCancelParams {
-            idempotency_key,
-            job_id,
-        })
-        .await
-    }
-
-    /// `library.stats`: what the library holds and what the scans made of
-    /// it.
-    pub async fn library_stats(&self) -> Result<ritornel_contract::LibraryStats, Error> {
-        self.call::<LibraryStats>(&NoParams {}).await
-    }
-
-    /// `list.open`: resolves a query into a view, and answers with its ID,
-    /// its total and the window asked for.
-    pub async fn list_open(&self, params: &ListOpenParams) -> Result<ListOpened, Error> {
-        self.call::<ListOpen>(params).await
-    }
-
-    /// `list.window`: rows of a view, read as the library has them now.
-    pub async fn list_window(
-        &self,
-        view: &str,
-        offset: u64,
-        limit: u64,
-    ) -> Result<ListWindow, Error> {
-        let params = ListWindowParams {
-            view: view.to_owned(),
-            offset,
-            limit,
-        };
-        self.call::<ListWindowCall>(&params).await
-    }
-
-    /// `list.sections`: where each letter, year or stretch of time begins.
-    pub async fn list_sections(&self, view: &str) -> Result<ListSections, Error> {
-        let view = view.to_owned();
-        self.call::<ListSectionsCall>(&ViewParams { view }).await
-    }
-
-    /// `list.locate`: a row's index, by its ID or the start of its name.
-    pub async fn list_locate(&self, params: &ListLocateParams) -> Result<ListLocated, Error> {
-        self.call::<ListLocate>(params).await
-    }
-
-    /// `list.close`: ends a view.
-    pub async fn list_close(&self, view: &str) -> Result<ListClosed, Error> {
-        let view = view.to_owned();
-        self.call::<ListClose>(&ViewParams { view }).await
-    }
-
-    /// `media.token`: the token that reads covers from the query string.
-    pub async fn media_token(&self) -> Result<MediaToken, Error> {
-        self.call::<MediaTokenCall>(&NoParams {}).await
     }
 
     /// The next event or event-stream error, waiting until there is one. `None`
@@ -995,7 +865,8 @@ async fn read_out(mut read: Pin<&mut impl Future<Output = ReadEnd>>) -> Option<R
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
-    use ritornel_contract::{ClientKind, ErrorCode, Id, RpcError};
+    use ritornel_contract::methods::{JobsList, LibraryStats, ServerStatus, ServersList};
+    use ritornel_contract::{ClientKind, ErrorCode, Id, NoParams, RpcError};
     use serde_json::json;
     use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -1515,7 +1386,8 @@ mod tests {
     #[tokio::test]
     async fn an_error_from_the_server_is_a_call_error_with_its_code() {
         let (client, mut from_client, to_client) = pair();
-        let call = tokio::spawn(async move { (client.status().await, client) });
+        let call =
+            tokio::spawn(async move { (client.call::<ServerStatus>(&NoParams {}).await, client) });
         let (id, _, _) = sent(&mut from_client).await;
         let refused = Frame::Response(Response {
             id: Some(RequestId::Number(id)),

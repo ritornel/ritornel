@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use ritornel_client::contract::{ErrorCode, JobState};
+use ritornel_client::contract::{
+    ErrorCode, JobGetParams, JobState, LibraryCreateParams, NoParams, SourcesAddParams,
+    methods::{JobsGet, LibraryCreate, SourcesAdd, SourcesList},
+};
 use ritornel_engine::{Command, Fingerprint, NewJob, OsEntropy, ServerStore, SystemClock};
 use ritornel_server::Bounds;
 use rusqlite::Connection;
@@ -12,7 +15,12 @@ use super::support::{Running, Scratch, Via, bounded, key};
 async fn stopped_hub() -> Scratch {
     let hub = Running::start("ritornel-no-devices-").await;
     let client = hub.greeted(Via::Memory).await;
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     hub.server.stop().await.unwrap();
     hub.scratch
 }
@@ -39,13 +47,27 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
         let command = key();
         let hub = Running::on_scratch(scratch, Bounds::default()).await;
         let client = hub.greeted(Via::Memory).await;
-        let error = client.add_source(command, "music", path).await.unwrap_err();
+        let error = client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: command,
+                name: "music".to_owned(),
+                path: path.to_owned(),
+            })
+            .await
+            .unwrap_err();
         let ritornel_client::Error::Call(error) = error else {
             panic!("expected a sources.add refusal, got {error}");
         };
         assert_eq!(error.kind(), ErrorCode::Unsupported);
         assert_eq!(error.data.details["reason"], "no_devices");
-        assert!(client.sources().await.unwrap().sources.is_empty());
+        assert!(
+            client
+                .call::<SourcesList>(&NoParams {})
+                .await
+                .unwrap()
+                .sources
+                .is_empty()
+        );
         hub.server.stop().await.unwrap();
 
         Connection::open(&library)
@@ -54,7 +76,14 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
             .unwrap();
         let hub = Running::on_scratch(hub.scratch, Bounds::default()).await;
         let client = hub.greeted(Via::Memory).await;
-        client.add_source(command, "music", path).await.unwrap();
+        client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: command,
+                name: "music".to_owned(),
+                path: path.to_owned(),
+            })
+            .await
+            .unwrap();
     })
     .await;
 }
@@ -90,7 +119,13 @@ async fn startup_fails_a_portable_sync_job_left_by_a_previous_build() {
                 .public_id
         };
         let hub = Running::on_scratch(scratch, Bounds::default()).await;
-        let job = hub.greeted(Via::Memory).await.job(id).await.unwrap().job;
+        let job = hub
+            .greeted(Via::Memory)
+            .await
+            .call::<JobsGet>(&JobGetParams { job_id: id })
+            .await
+            .unwrap()
+            .job;
         assert_eq!((job.state, job.started_at), (JobState::Failed, None));
         assert_eq!(
             job.error.as_deref(),

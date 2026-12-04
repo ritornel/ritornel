@@ -125,13 +125,13 @@ impl From<ritornel_client::Error> for Error {
 struct Cli {
     // Accept the prefix form in scripts, e.g. ritornelctl --on Desk play.
     /// Select the target for a playback or diagnostic command.
-    #[arg(long, hide = true, value_name = "name")]
+    #[arg(long, hide = true, value_name = "name|id")]
     on: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
-const PLAYER_TARGET: &str = "Select the player by name.";
+const PLAYER_TARGET: &str = "Select the player by name or ID.";
 const SERVER_TARGET: &str = "Select the server by name or ID.";
 const ON_NEEDS_TARGET: &str = "--on needs a playback, queue, inspect, or logs command";
 
@@ -140,7 +140,7 @@ const ON_NEEDS_TARGET: &str = "--on needs a playback, queue, inspect, or logs co
 fn on_arg(help: &'static str) -> clap::Arg {
     clap::Arg::new("on")
         .long("on")
-        .value_name("name")
+        .value_name("name|id")
         .help(help)
         .global(true)
 }
@@ -1680,6 +1680,21 @@ mod tests {
                     "{path} {id}"
                 );
                 offers_on |= id == "on" && !arg.is_hide_set();
+                if id == "on" && !arg.is_hide_set() {
+                    let help = arg.get_help().unwrap().to_string();
+                    assert!(
+                        help.contains("name or ID"),
+                        "{path} --on help should advertise name or ID: {help}"
+                    );
+                    assert_eq!(
+                        arg.get_value_names().map(|names| names
+                            .iter()
+                            .map(|name| name.as_str())
+                            .collect::<Vec<_>>()),
+                        Some(vec!["name|id"]),
+                        "{path} --on value_name"
+                    );
+                }
                 if !arg.get_action().takes_values() {
                     continue;
                 }

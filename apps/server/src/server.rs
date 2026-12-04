@@ -843,7 +843,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn repeat_one_reports_each_start_on_the_satellites_presence_connection() {
         use ritornel_client::Client;
-        use ritornel_contract::{Event, LinkPlayerEvent, Topic};
+        use ritornel_contract::methods::{LibraryCreate, ScanStart, SourcesAdd};
+        use ritornel_contract::{
+            Event, LibraryCreateParams, LinkPlayerEvent, ScanStartParams, SourcesAddParams, Topic,
+        };
         let exercise = async {
             let scratch = Scratch::new();
             let hub = start(&scratch).await;
@@ -883,7 +886,11 @@ mod tests {
             let key = || ritornel_client::idempotency_key().unwrap();
             let mut h = controller(&hub).await;
             let d = controller(&desk).await;
-            h.create_library(key()).await.unwrap();
+            h.call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
             let music = scratch.path().join("album");
             std::fs::create_dir(&music).unwrap();
             std::fs::copy(
@@ -893,12 +900,23 @@ mod tests {
             )
             .unwrap();
             let source = h
-                .add_source(key(), "album", music.to_str().unwrap())
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    idempotency_key: key(),
+                    name: "album".to_owned(),
+                    path: music.to_str().unwrap().to_owned(),
+                })
                 .await
                 .unwrap()
                 .source;
             h.subscribe(&[Topic::Jobs, Topic::Players]).await.unwrap();
-            let scan = h.start_scan(key(), source.source_id).await.unwrap().job;
+            let scan = h
+                .call::<ScanStart>(&ScanStartParams {
+                    idempotency_key: key(),
+                    source_id: source.source_id,
+                })
+                .await
+                .unwrap()
+                .job;
             loop {
                 if let Some(Ok(Event::Jobs(e))) = h.next_event().await
                     && e.job.job_id == scan.job_id

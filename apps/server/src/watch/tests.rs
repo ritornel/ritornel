@@ -1246,14 +1246,16 @@ mod running {
 
     use ritornel_client::Client;
     use ritornel_client::contract::methods::{
-        ArtistsImportPictures, HistoryRecent, PlaybackGet, PlaybackPause, PlaybackPlay,
-        PlaybackResume, QueueWindow, ServerStatus, SourcesTracks,
+        ArtistsImportPictures, HistoryRecent, LibraryCreate, PlaybackGet, PlaybackPause,
+        PlaybackPlay, PlaybackResume, QueueWindow, ScanStart, ServerStatus, SourcesAdd,
+        SourcesTracks,
     };
     use ritornel_client::contract::{
         AutoTrigger, CONTRACT_VERSION, ClientKind, Event, HelloParams, HistoryRecentParams, Id,
-        ImportPicturesParams, NoParams, PlaySource, PlaybackCommandParams, PlaybackGetParams,
-        PlaybackPlayParams, PlaybackStatus, QueueWindowParams, SourcesTracksParams, TokenRole,
-        Topic, WatchState, WatchedFolder, WatchedKind,
+        ImportPicturesParams, LibraryCreateParams, NoParams, PlaySource, PlaybackCommandParams,
+        PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, QueueWindowParams, ScanStartParams,
+        SourcesAddParams, SourcesTracksParams, TokenRole, Topic, WatchState, WatchedFolder,
+        WatchedKind,
     };
     use ritornel_engine::playback::Output;
     use ritornel_engine::{OsEntropy, SystemClock};
@@ -1331,15 +1333,27 @@ mod running {
             std::fs::copy(fixture("b.flac"), folder.join("Tin Weather/01.flac")).unwrap();
             std::fs::copy(fixture("a.retagged.mp3"), folder.join("Tin Weather/02.mp3")).unwrap();
             let folder = folder.canonicalize().unwrap();
-            client.create_library(key()).await.unwrap();
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    idempotency_key: key(),
+                })
+                .await
+                .unwrap();
             let source = client
-                .add_source(key(), "music", folder.to_str().unwrap())
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    idempotency_key: key(),
+                    name: "music".to_owned(),
+                    path: folder.to_str().unwrap().to_owned(),
+                })
                 .await
                 .unwrap()
                 .source;
             client.subscribe(&[Topic::Jobs]).await.unwrap();
             let job = client
-                .start_scan(key(), source.source_id)
+                .call::<ScanStart>(&ScanStartParams {
+                    idempotency_key: key(),
+                    source_id: source.source_id,
+                })
                 .await
                 .unwrap()
                 .job;
@@ -1503,7 +1517,12 @@ mod running {
         tokio::time::timeout(WAIT, async {
             let scratch = Scratch::new();
             let (server, client) = hub(&scratch, PlaybackRun::default()).await;
-            client.create_library(key()).await.unwrap();
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    idempotency_key: key(),
+                })
+                .await
+                .unwrap();
             let pictures = scratch.path().join("pictures");
             std::fs::create_dir_all(&pictures).unwrap();
             std::fs::write(

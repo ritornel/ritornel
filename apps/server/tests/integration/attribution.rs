@@ -10,14 +10,15 @@ use std::sync::Arc;
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     CorrectionsKeepApart, CorrectionsUndo, HistorySetZones, HistoryZones, ImportsApply,
-    ImportsDryRun, ImportsStage, ImportsUndo, LinkInvite, LinkManage, Method, QueueAdd, RatingsSet,
-    ScanStart,
+    ImportsDryRun, ImportsStage, ImportsUndo, JobsGet, LibraryCreate, LinkInvite, LinkManage,
+    Method, QueueAdd, RatingsSet, ScanStart, SourcesAdd, SourcesList,
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, Id, ImportsRunParams, ImportsStageParams,
-    JobGetParams, JobState, KeepApartParams, LinkInviteParams, LinkManageParams, NoParams,
-    PermissionSet, PlaySource, QueueAddParams, QueuePlace, RatingSetParams, SetZonesParams,
-    SourcesList, SpotifyStream, TokenRole, UndoParams, ZonePeriod,
+    JobGetParams, JobState, KeepApartParams, LibraryCreateParams, LinkInviteParams,
+    LinkManageParams, NoParams, PermissionSet, PlaySource, QueueAddParams, QueuePlace,
+    RatingSetParams, ScanStartParams, SetZonesParams, SourcesAddParams, SpotifyStream, TokenRole,
+    UndoParams, ZonePeriod,
 };
 use ritornel_engine::{OsEntropy, SubjectKind, SystemClock};
 use ritornel_server::{Bounds, HeldDir, Listen, Output, PlaybackRun, Run, Server};
@@ -125,14 +126,26 @@ async fn scanned(scratch: &Scratch, client: &Client) {
     std::fs::create_dir_all(other.parent().unwrap()).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
     std::fs::copy(fixtures.join("b.no-artist.flac"), other).unwrap();
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     let source = client
-        .add_source(key(), "music", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "music".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     let job = client
-        .start_scan(key(), source.source_id)
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
         .await
         .unwrap()
         .job;
@@ -175,7 +188,7 @@ fn two_releases(data_dir: &Path) -> Vec<Id> {
 async fn until_ended(client: &Client, job: Id) {
     loop {
         let found = client
-            .call::<ritornel_client::contract::methods::JobsGet>(&JobGetParams { job_id: job })
+            .call::<JobsGet>(&JobGetParams { job_id: job })
             .await
             .unwrap()
             .job;
@@ -402,12 +415,9 @@ async fn what_a_satellite_sends_is_attributed_to_the_satellite_by_its_link_sessi
 
         // A scan the satellite asks for is a job of its session; what the
         // scan writes is the server's own work.
-        let sources: SourcesList = hub_client
-            .call::<ritornel_client::contract::methods::SourcesList>(&NoParams {})
-            .await
-            .unwrap();
+        let sources = hub_client.call::<SourcesList>(&NoParams {}).await.unwrap();
         let job = desk_client
-            .call::<ScanStart>(&ritornel_client::contract::ScanStartParams {
+            .call::<ScanStart>(&ScanStartParams {
                 idempotency_key: key(),
                 source_id: sources.sources[0].source_id,
             })
@@ -437,7 +447,12 @@ async fn zones_decided_on_a_revision_they_have_moved_past_are_refused_and_the_cu
     bounded(async {
         let running = Running::start("ritornel-attribution-").await;
         let client = running.greeted(Via::Socket).await;
-        client.create_library(key()).await.unwrap();
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let set = |idempotency_key: Id, zone: &str, expected_revision: Option<u64>| {
             let params = SetZonesParams {
                 idempotency_key,

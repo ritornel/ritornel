@@ -20,16 +20,18 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use ritornel_client::contract::methods::{
     EventsSubscribe, IdentityDryRun, IdentityReview, InspectConflicts, InspectDbCall,
-    InspectEntity, InspectPlay, InspectTable, LibraryRevisions, LibrarySetWatching, Method,
-    ServerHello,
+    InspectEntity, InspectPlay, InspectTable, JobsCancel, JobsGet, JobsList, LibraryCreate,
+    LibraryRevisions, LibrarySetWatching, LibraryStats, ListOpen, Method, ScanStart, ServerHello,
+    ServerStatus, ServersList, SourcesAdd, SourcesList,
 };
 use ritornel_client::contract::{
     ART_SIZES, CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, Id,
     InspectConflictsParams, InspectDb, InspectEntityKind, InspectEntityParams, InspectOrder,
-    InspectPlayParams, InspectTableParams, JobState, JobTarget, LibraryRevisionsParams,
-    LibraryStatus, Limits, ListKind, ListOpenParams, ListSupport, NoParams, Permission,
-    PermissionSet, PublicDescriptor, Query, Receipt, ReceiptStatus, Row, ServerInfo, ServerRole,
-    SourceKind, TokenRole, Topic, WatchingParams, Window, capability, descriptor_proof, hex, route,
+    InspectPlayParams, InspectTableParams, JobCancelParams, JobGetParams, JobState, JobTarget,
+    LibraryCreateParams, LibraryRevisionsParams, LibraryStatus, Limits, ListKind, ListOpenParams,
+    ListSupport, NoParams, Permission, PermissionSet, PublicDescriptor, Query, Receipt,
+    ReceiptStatus, Row, ScanStartParams, ServerInfo, ServerRole, SourceKind, SourcesAddParams,
+    TokenRole, Topic, WatchingParams, Window, capability, descriptor_proof, hex, route,
 };
 use ritornel_client::{Client, Credential, NotRunning, local};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -169,11 +171,18 @@ async fn watching_is_turned_off_and_on_and_the_status_says_so(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
     client
-        .create_library(Id::from_bytes([1; 16]))
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: Id::from_bytes([1; 16]),
+        })
         .await
         .unwrap();
     // On until turned off, though this run of the server watches nothing.
-    let before = client.status().await.unwrap().watch.unwrap();
+    let before = client
+        .call::<ServerStatus>(&NoParams {})
+        .await
+        .unwrap()
+        .watch
+        .unwrap();
     assert!(before.enabled && !before.on);
     let set = |key: u8, on: bool| WatchingParams {
         idempotency_key: Id::from_bytes([key; 16]),
@@ -192,7 +201,15 @@ async fn watching_is_turned_off_and_on_and_the_status_says_so(via: Via) {
         }
     );
     assert!(!off.watch.enabled && !off.watch.on);
-    assert_eq!(client.status().await.unwrap().watch.unwrap(), off.watch);
+    assert_eq!(
+        client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .watch
+            .unwrap(),
+        off.watch
+    );
     // Sent again, it answers the same.
     assert_eq!(
         client
@@ -269,7 +286,7 @@ async fn hello_answers_with_the_descriptor(via: Via) {
 async fn the_status_reports_versions_role_and_server_id(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
-    let status = client.status().await.unwrap();
+    let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
     assert_eq!(status.server_id, running.server.server_id());
     assert_eq!(status.name, "Ritornel server");
     assert_eq!(status.role, ServerRole::Unassigned);
@@ -296,7 +313,12 @@ async fn creating_a_library_makes_the_server_its_hub(via: Via) {
     client.subscribe(&[Topic::Servers]).await.unwrap();
 
     let key = ritornel_client::idempotency_key().unwrap();
-    let created = client.create_library(key).await.unwrap();
+    let created = client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         created.receipt,
         Receipt {
@@ -309,7 +331,7 @@ async fn creating_a_library_makes_the_server_its_hub(via: Via) {
 
     // The status says what now exists, and everything that names the
     // server's role says hub: the event, the list and the descriptor.
-    let status = client.status().await.unwrap();
+    let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
     assert_eq!(status.role, ServerRole::Hub);
     assert_eq!(
         status.versions.library_schema,
@@ -330,7 +352,14 @@ async fn creating_a_library_makes_the_server_its_hub(via: Via) {
         panic!("the server's new status was not sent");
     };
     assert_eq!(event.server, hub);
-    assert_eq!(client.servers().await.unwrap().servers, [hub]);
+    assert_eq!(
+        client
+            .call::<ServersList>(&NoParams {})
+            .await
+            .unwrap()
+            .servers,
+        [hub]
+    );
     assert_eq!(
         ritornel_client::descriptor(running.endpoint())
             .await
@@ -341,17 +370,38 @@ async fn creating_a_library_makes_the_server_its_hub(via: Via) {
 
     // The same command again is answered as it was. Another is refused: a
     // server holds one library.
-    assert_eq!(client.create_library(key).await.unwrap(), created);
+    assert_eq!(
+        client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key
+            })
+            .await
+            .unwrap(),
+        created
+    );
     let another = ritornel_client::idempotency_key().unwrap();
     assert_eq!(
-        refused(client.create_library(another).await),
+        refused(
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    idempotency_key: another
+                })
+                .await
+        ),
         (
             ErrorCode::Conflict,
             false,
             json!({ "libraryId": created.library_id.to_string() })
         )
     );
-    assert_eq!(client.status().await.unwrap().library, status.library);
+    assert_eq!(
+        client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library,
+        status.library
+    );
     assert!(client.try_next_event().is_none());
 }
 
@@ -384,14 +434,34 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
     let path = folder.to_str().unwrap();
 
     // With no library there is nothing to add it to, or to count.
-    let (code, ..) = refused(client.sources().await);
+    let (code, ..) = refused(client.call::<SourcesList>(&NoParams {}).await);
     assert_eq!(code, ErrorCode::Unavailable);
-    let (code, ..) = refused(client.add_source(key(), "main", path).await);
+    let (code, ..) = refused(
+        client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "main".to_owned(),
+                path: path.to_owned(),
+            })
+            .await,
+    );
     assert_eq!(code, ErrorCode::Unavailable);
-    let (code, ..) = refused(client.library_stats().await);
+    let (code, ..) = refused(client.call::<LibraryStats>(&NoParams {}).await);
     assert_eq!(code, ErrorCode::Unavailable);
-    client.create_library(key()).await.unwrap();
-    assert_eq!(client.sources().await.unwrap().sources, []);
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .call::<SourcesList>(&NoParams {})
+            .await
+            .unwrap()
+            .sources,
+        []
+    );
 
     for (name, at, field) in [
         ("", path, "name"),
@@ -400,7 +470,15 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
         ("main", "/there/is/no/such/folder", "path"),
         ("main", folder.join("loose.ogg").to_str().unwrap(), "path"),
     ] {
-        let (code, _, details) = refused(client.add_source(key(), name, at).await);
+        let (code, _, details) = refused(
+            client
+                .call::<SourcesAdd>(&SourcesAddParams {
+                    idempotency_key: key(),
+                    name: name.to_owned(),
+                    path: at.to_owned(),
+                })
+                .await,
+        );
         assert_eq!(
             (code, details),
             (ErrorCode::Invalid, json!({ "field": field })),
@@ -409,7 +487,14 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
     }
 
     let first = key();
-    let added = client.add_source(first, "main", path).await.unwrap();
+    let added = client
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: first,
+            name: "main".to_owned(),
+            path: path.to_owned(),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         added.receipt,
         Receipt {
@@ -427,16 +512,46 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
         ("main", SourceKind::Folder, Some(path))
     );
     assert_eq!(
-        client.sources().await.unwrap().sources,
+        client
+            .call::<SourcesList>(&NoParams {})
+            .await
+            .unwrap()
+            .sources,
         std::slice::from_ref(&added.source)
     );
     // The command sent again is answered as it was, and adds nothing. With
     // other params its key is refused, and another command for the same
     // name is told which source is in its way.
-    assert_eq!(client.add_source(first, "main", path).await.unwrap(), added);
-    let (code, ..) = refused(client.add_source(first, "other", path).await);
+    assert_eq!(
+        client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: first,
+                name: "main".to_owned(),
+                path: path.to_owned()
+            })
+            .await
+            .unwrap(),
+        added
+    );
+    let (code, ..) = refused(
+        client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: first,
+                name: "other".to_owned(),
+                path: path.to_owned(),
+            })
+            .await,
+    );
     assert_eq!(code, ErrorCode::IdempotencyMismatch);
-    let (code, _, details) = refused(client.add_source(key(), "main", path).await);
+    let (code, _, details) = refused(
+        client
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "main".to_owned(),
+                path: path.to_owned(),
+            })
+            .await,
+    );
     assert_eq!(
         (code, details),
         (
@@ -444,8 +559,25 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
             json!({ "sourceId": added.source.source_id.to_string() })
         )
     );
-    assert_eq!(client.sources().await.unwrap().sources.len(), 1);
-    assert_eq!(client.status().await.unwrap().library.unwrap().revision, 2);
+    assert_eq!(
+        client
+            .call::<SourcesList>(&NoParams {})
+            .await
+            .unwrap()
+            .sources
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library
+            .unwrap()
+            .revision,
+        2
+    );
     // Nothing was written under the folder.
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
 }
@@ -481,9 +613,18 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     let running = start().await;
     let mut client = running.greeted(via).await;
     let folder = music(&running);
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     let source = client
-        .add_source(key(), "main", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "main".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
@@ -492,10 +633,23 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
         .await
         .unwrap();
 
-    let (code, ..) = refused(client.start_scan(key(), Id::from_bytes([9; 16])).await);
+    let (code, ..) = refused(
+        client
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id: Id::from_bytes([9; 16]),
+            })
+            .await,
+    );
     assert_eq!(code, ErrorCode::NotFound);
     let first = key();
-    let started = client.start_scan(first, source.source_id).await.unwrap();
+    let started = client
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: first,
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         started.receipt,
         Receipt {
@@ -514,7 +668,10 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     // The command sent again names the same job, whatever has become of it.
     assert_eq!(
         client
-            .start_scan(first, source.source_id)
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: first,
+                source_id: source.source_id
+            })
             .await
             .unwrap()
             .job
@@ -537,20 +694,32 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     // The files were recorded at revision 3 and resolved at 4, and the
     // library topic said so.
     assert_eq!(said(&mut client, revisions, 4).await.last(), Some(&4));
-    assert_eq!(client.status().await.unwrap().library.unwrap().revision, 4);
+    assert_eq!(
+        client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library
+            .unwrap()
+            .revision,
+        4
+    );
 
     // The job is a durable resource: it is listed and can be read after it
     // has ended, with what could not be read.
-    let listed = client.jobs().await.unwrap().jobs;
+    let listed = client.call::<JobsList>(&NoParams {}).await.unwrap().jobs;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0], job);
-    let detail = client.job(job.job_id).await.unwrap();
+    let detail = client
+        .call::<JobsGet>(&JobGetParams { job_id: job.job_id })
+        .await
+        .unwrap();
     assert_eq!(detail.job, job);
     assert_eq!(detail.failed_items.len(), 1);
     assert_eq!(detail.failed_items[0].item, "broken.flac");
     assert!(detail.failed_items[0].detail.contains("unsupported"));
 
-    let stats = client.library_stats().await.unwrap();
+    let stats = client.call::<LibraryStats>(&NoParams {}).await.unwrap();
     assert_eq!(
         (stats.files, stats.files_unreadable, stats.library_revision),
         (4, 1, 4)
@@ -578,7 +747,13 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
 
     // A second scan finds nothing changed, writes nothing, and leaves the
     // library at the revision it was at.
-    let again = client.start_scan(key(), source.source_id).await.unwrap();
+    let again = client
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap();
     assert_ne!(again.job.job_id, job.job_id);
     let (quiet, revisions) = ended(&mut client, again.job.job_id).await;
     let scan = quiet.scan.unwrap();
@@ -587,34 +762,88 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
         (JobState::Succeeded, 4, 4, 0)
     );
     assert_eq!(revisions, [] as [u64; 0]);
-    assert_eq!(client.status().await.unwrap().library.unwrap().revision, 4);
-    assert_eq!(client.library_stats().await.unwrap(), stats);
-    assert_eq!(client.jobs().await.unwrap().jobs.len(), 2);
+    assert_eq!(
+        client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .library
+            .unwrap()
+            .revision,
+        4
+    );
+    assert_eq!(
+        client.call::<LibraryStats>(&NoParams {}).await.unwrap(),
+        stats
+    );
+    assert_eq!(
+        client
+            .call::<JobsList>(&NoParams {})
+            .await
+            .unwrap()
+            .jobs
+            .len(),
+        2
+    );
 }
 
 async fn a_job_can_be_asked_to_stop_and_one_there_is_not_is_not_found(via: Via) {
     let running = start().await;
     let mut client = running.greeted(via).await;
     let folder = music(&running);
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     let source = client
-        .add_source(key(), "main", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "main".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     client.subscribe(&[Topic::Jobs]).await.unwrap();
 
-    let (code, ..) = refused(client.job(Id::from_bytes([9; 16])).await);
+    let (code, ..) = refused(
+        client
+            .call::<JobsGet>(&JobGetParams {
+                job_id: Id::from_bytes([9; 16]),
+            })
+            .await,
+    );
     assert_eq!(code, ErrorCode::NotFound);
-    let (code, ..) = refused(client.cancel_job(key(), Id::from_bytes([9; 16])).await);
+    let (code, ..) = refused(
+        client
+            .call::<JobsCancel>(&JobCancelParams {
+                idempotency_key: key(),
+                job_id: Id::from_bytes([9; 16]),
+            })
+            .await,
+    );
     assert_eq!(code, ErrorCode::NotFound);
 
     // The scan is asked to stop the moment it is started. It may have
     // ended by then, or stop at its next step: either way it ends, and
     // what it committed stays.
-    let started = client.start_scan(key(), source.source_id).await.unwrap();
+    let started = client
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap();
     let cancel = key();
-    let asked = client.cancel_job(cancel, started.job.job_id).await.unwrap();
+    let asked = client
+        .call::<JobsCancel>(&JobCancelParams {
+            idempotency_key: cancel,
+            job_id: started.job.job_id,
+        })
+        .await
+        .unwrap();
     assert_eq!(asked.receipt.command_id, cancel);
     let (job, _) = ended(&mut client, started.job.job_id).await;
     assert!(
@@ -623,16 +852,35 @@ async fn a_job_can_be_asked_to_stop_and_one_there_is_not_is_not_found(via: Via) 
         job.state
     );
     // Asking again changes nothing.
-    let again = client.cancel_job(cancel, job.job_id).await.unwrap();
+    let again = client
+        .call::<JobsCancel>(&JobCancelParams {
+            idempotency_key: cancel,
+            job_id: job.job_id,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         (again.job.state, again.receipt.status),
         (job.state, ReceiptStatus::Done)
     );
     // Whatever was left, the next scan finishes.
-    let next = client.start_scan(key(), source.source_id).await.unwrap();
+    let next = client
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap();
     let (job, _) = ended(&mut client, next.job.job_id).await;
     assert_eq!(job.state, JobState::Succeeded);
-    assert_eq!(client.library_stats().await.unwrap().files, 4);
+    assert_eq!(
+        client
+            .call::<LibraryStats>(&NoParams {})
+            .await
+            .unwrap()
+            .files,
+        4
+    );
 }
 
 async fn the_dry_run_and_the_review_read_the_library_and_check_what_they_are_asked(via: Via) {
@@ -640,15 +888,30 @@ async fn the_dry_run_and_the_review_read_the_library_and_check_what_they_are_ask
     let mut client = running.greeted(via).await;
     let (code, ..) = refused(client.call_raw(IdentityDryRun::NAME, json!({})).await);
     assert_eq!(code, ErrorCode::Unavailable);
-    client.create_library(key()).await.unwrap();
+    client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     let folder = music(&running);
     let source = client
-        .add_source(key(), "main", folder.to_str().unwrap())
+        .call::<SourcesAdd>(&SourcesAddParams {
+            idempotency_key: key(),
+            name: "main".to_owned(),
+            path: folder.to_str().unwrap().to_owned(),
+        })
         .await
         .unwrap()
         .source;
     client.subscribe(&[Topic::Jobs]).await.unwrap();
-    let started = client.start_scan(key(), source.source_id).await.unwrap();
+    let started = client
+        .call::<ScanStart>(&ScanStartParams {
+            idempotency_key: key(),
+            source_id: source.source_id,
+        })
+        .await
+        .unwrap();
     let (job, _) = ended(&mut client, started.job.job_id).await;
     assert_eq!(job.state, JobState::Succeeded);
 
@@ -691,7 +954,11 @@ async fn the_list_of_servers_is_this_server(via: Via) {
     let running = start().await;
     let client = running.greeted(via).await;
     assert_eq!(
-        client.servers().await.unwrap().servers,
+        client
+            .call::<ServersList>(&NoParams {})
+            .await
+            .unwrap()
+            .servers,
         [info(&running, "Ritornel server", 1)]
     );
 }
@@ -718,14 +985,25 @@ async fn a_subscriber_is_sent_a_servers_event_and_after_unsubscribing_none(via: 
     assert_eq!(event.server, info(&running, "attic", 2));
     // What a call reads afterwards agrees with it.
     assert_eq!(
-        subscriber.servers().await.unwrap().servers,
+        subscriber
+            .call::<ServersList>(&NoParams {})
+            .await
+            .unwrap()
+            .servers,
         std::slice::from_ref(&event.server)
     );
     assert_eq!(subscriber.try_next_event(), None);
 
     // A session that did not subscribe is sent nothing. Frames arrive in
     // order, so an event would have been here before this answer.
-    assert_eq!(other.servers().await.unwrap().servers, [event.server]);
+    assert_eq!(
+        other
+            .call::<ServersList>(&NoParams {})
+            .await
+            .unwrap()
+            .servers,
+        [event.server]
+    );
     assert_eq!(other.try_next_event(), None);
 
     assert_eq!(
@@ -738,7 +1016,11 @@ async fn a_subscriber_is_sent_a_servers_event_and_after_unsubscribing_none(via: 
     );
     running.server.rename("cellar").unwrap();
     assert_eq!(
-        subscriber.servers().await.unwrap().servers,
+        subscriber
+            .call::<ServersList>(&NoParams {})
+            .await
+            .unwrap()
+            .servers,
         [info(&running, "cellar", 3)]
     );
     assert_eq!(subscriber.try_next_event(), None);
@@ -758,7 +1040,7 @@ async fn changes_a_client_has_not_read_yet_reach_it_as_one_event(via: Via) {
         panic!("the connection closed");
     };
     assert_eq!(event.server, info(&running, "cellar", 3));
-    subscriber.servers().await.unwrap();
+    subscriber.call::<ServersList>(&NoParams {}).await.unwrap();
     assert_eq!(subscriber.try_next_event(), None);
 }
 
@@ -770,7 +1052,7 @@ async fn a_method_the_server_does_not_have_is_unsupported(via: Via) {
         (ErrorCode::Unsupported, false, json!({}))
     );
     // The connection is as good as it was.
-    client.servers().await.unwrap();
+    client.call::<ServersList>(&NoParams {}).await.unwrap();
 }
 
 async fn params_of_the_wrong_shape_are_invalid(via: Via) {
@@ -790,14 +1072,14 @@ async fn params_of_the_wrong_shape_are_invalid(via: Via) {
             "{method} {params}"
         );
     }
-    client.servers().await.unwrap();
+    client.call::<ServersList>(&NoParams {}).await.unwrap();
 }
 
 async fn a_call_before_hello_is_refused(via: Via) {
     let running = start().await;
     let client = running.connect(via).await;
     assert_eq!(
-        refused(client.servers().await),
+        refused(client.call::<ServersList>(&NoParams {}).await),
         (
             ErrorCode::Invalid,
             false,
@@ -810,7 +1092,7 @@ async fn a_call_before_hello_is_refused(via: Via) {
     );
     // After hello the same connection takes the same call.
     client.hello(&hello()).await.unwrap();
-    client.servers().await.unwrap();
+    client.call::<ServersList>(&NoParams {}).await.unwrap();
 }
 
 async fn a_client_built_for_another_contract_version_is_refused(via: Via) {
@@ -832,7 +1114,10 @@ async fn a_client_built_for_another_contract_version_is_refused(via: Via) {
             })
         )
     );
-    assert_eq!(refused(client.servers().await).0, ErrorCode::Invalid);
+    assert_eq!(
+        refused(client.call::<ServersList>(&NoParams {}).await).0,
+        ErrorCode::Invalid
+    );
 
     // An overlapping range is accepted and updates the client's descriptor cache.
     let compatible = HelloParams {
@@ -953,7 +1238,7 @@ async fn stopping_the_server_closes_its_connections_and_then_its_database(via: V
 
     // The connection was closed from the server's side.
     assert_eq!(client.next_event().await, None);
-    let after = client.servers().await;
+    let after = client.call::<ServersList>(&NoParams {}).await;
     assert!(
         matches!(after, Err(ritornel_client::Error::Transport(_))),
         "{after:?}"
@@ -993,7 +1278,7 @@ async fn a_message_over_the_limit_closes_the_connection_and_no_other(via: Via) {
     raw.send_if_open(&frame(limit + 1)).await;
     assert_eq!(raw.receive().await, None);
 
-    bystander.servers().await.unwrap();
+    bystander.call::<ServersList>(&NoParams {}).await.unwrap();
 }
 
 /// Tries to open the socket with these headers. `Err` is the HTTP status
@@ -1032,7 +1317,12 @@ async fn a_job_is_cancelled_only_by_a_session_that_could_start_it() {
         let (outgoing, incoming) = running.server.connect_in_memory(TokenRole::Owner);
         let owner = Client::over_memory(outgoing, incoming);
         owner.hello(&hello()).await.unwrap();
-        owner.create_library(key()).await.unwrap();
+        owner
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let job = owner
             .call::<TranscodePrune>(&TranscodePruneParams {
                 idempotency_key: key(),
@@ -1045,9 +1335,22 @@ async fn a_job_is_cancelled_only_by_a_session_that_could_start_it() {
         let (outgoing, incoming) = running.server.connect_in_memory(TokenRole::Personal);
         let personal = Client::over_memory(outgoing, incoming);
         personal.hello(&hello()).await.unwrap();
-        let (code, _, _) = refused(personal.cancel_job(key(), job.job_id).await);
+        let (code, _, _) = refused(
+            personal
+                .call::<JobsCancel>(&JobCancelParams {
+                    idempotency_key: key(),
+                    job_id: job.job_id,
+                })
+                .await,
+        );
         assert_eq!(code, ErrorCode::Forbidden);
-        owner.cancel_job(key(), job.job_id).await.unwrap();
+        owner
+            .call::<JobsCancel>(&JobCancelParams {
+                idempotency_key: key(),
+                job_id: job.job_id,
+            })
+            .await
+            .unwrap();
     })
     .await;
 }
@@ -1064,19 +1367,51 @@ async fn a_limited_session_may_not_ask_for_the_status_or_change_anything() {
             descriptor.permissions,
             TokenRole::Guest.permissions().to_vec()
         );
-        let (code, retryable, _) = refused(client.status().await);
+        let (code, retryable, _) = refused(client.call::<ServerStatus>(&NoParams {}).await);
         assert_eq!((code, retryable), (ErrorCode::Forbidden, false));
-        let (code, retryable, _) = refused(client.create_library(key()).await);
+        let (code, retryable, _) = refused(
+            client
+                .call::<LibraryCreate>(&LibraryCreateParams {
+                    idempotency_key: key(),
+                })
+                .await,
+        );
         assert_eq!((code, retryable), (ErrorCode::Forbidden, false));
         assert!(!running.data_dir().join("library.db").exists());
         for forbidden in [
-            refused(client.sources().await),
-            refused(client.add_source(key(), "main", "/srv/invented").await),
-            refused(client.start_scan(key(), key()).await),
-            refused(client.jobs().await),
+            refused(client.call::<SourcesList>(&NoParams {}).await),
+            refused(
+                client
+                    .call::<SourcesAdd>(&SourcesAddParams {
+                        idempotency_key: key(),
+                        name: "main".to_owned(),
+                        path: "/srv/invented".to_owned(),
+                    })
+                    .await,
+            ),
+            refused(
+                client
+                    .call::<ScanStart>(&ScanStartParams {
+                        idempotency_key: key(),
+                        source_id: key(),
+                    })
+                    .await,
+            ),
+            refused(client.call::<JobsList>(&NoParams {}).await),
             refused(client.subscribe(&[Topic::Servers, Topic::Jobs]).await),
-            refused(client.job(key()).await),
-            refused(client.cancel_job(key(), key()).await),
+            refused(
+                client
+                    .call::<JobsGet>(&JobGetParams { job_id: key() })
+                    .await,
+            ),
+            refused(
+                client
+                    .call::<JobsCancel>(&JobCancelParams {
+                        idempotency_key: key(),
+                        job_id: key(),
+                    })
+                    .await,
+            ),
             refused(client.call::<IdentityDryRun>(&Default::default()).await),
             refused(client.call::<IdentityReview>(&Default::default()).await),
         ] {
@@ -1084,12 +1419,12 @@ async fn a_limited_session_may_not_ask_for_the_status_or_change_anything() {
         }
         // Everything else so far is open to any session: reading the
         // library is, though there is none here to read.
-        client.servers().await.unwrap();
+        client.call::<ServersList>(&NoParams {}).await.unwrap();
         client
             .subscribe(&[Topic::Servers, Topic::Library])
             .await
             .unwrap();
-        let (code, ..) = refused(client.library_stats().await);
+        let (code, ..) = refused(client.call::<LibraryStats>(&NoParams {}).await);
         assert_eq!(code, ErrorCode::Unavailable);
     })
     .await;
@@ -1500,7 +1835,7 @@ async fn with_every_place_taken_a_connection_waits_for_one_and_is_then_served() 
             assert_eq!(read_until_closed(connection).await, "");
         }
         let client = running.greeted(Via::Socket).await;
-        client.servers().await.unwrap();
+        client.call::<ServersList>(&NoParams {}).await.unwrap();
     })
     .await;
 }
@@ -1532,8 +1867,8 @@ async fn no_more_sessions_open_than_the_server_takes() {
             matches!(refused, Err(ritornel_client::Error::Transport(_))),
             "{refused:?}"
         );
-        first.servers().await.unwrap();
-        second.servers().await.unwrap();
+        first.call::<ServersList>(&NoParams {}).await.unwrap();
+        second.call::<ServersList>(&NoParams {}).await.unwrap();
         // The routes are not sessions, and are answered all the same.
         ritornel_client::health(running.endpoint(), &running.credential())
             .await
@@ -1651,7 +1986,11 @@ async fn a_local_client_finds_the_server_through_its_data_directory() {
             Some(TokenRole::Owner)
         );
         assert_eq!(
-            client.status().await.unwrap().server_id,
+            client
+                .call::<ServerStatus>(&NoParams {})
+                .await
+                .unwrap()
+                .server_id,
             running.server.server_id()
         );
         // The credential it read is the local one, and it is not printed.
@@ -2012,18 +2351,27 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
     bounded(async {
         let running = start().await;
         let owner = running.greeted(Via::Memory).await;
-        owner.create_library(key()).await.unwrap();
+        owner
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let music = running.scratch.0.join("music");
         std::fs::create_dir_all(&music).unwrap();
         owner
-            .add_source(key(), "Music", music.to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "Music".to_owned(),
+                path: music.to_str().unwrap().to_owned(),
+            })
             .await
             .unwrap();
 
         // Owner sees paths in status, settings, and sources.
-        let owner_status = owner.status().await.unwrap();
+        let owner_status = owner.call::<ServerStatus>(&NoParams {}).await.unwrap();
         assert!(owner_status.log_path.is_some());
-        let owner_sources = owner.sources().await.unwrap();
+        let owner_sources = owner.call::<SourcesList>(&NoParams {}).await.unwrap();
         assert_eq!(owner_sources.sources[0].path.as_deref(), music.to_str());
 
         // Monitor sees status, jobs, and sources (without paths), but cannot read library catalog.
@@ -2033,12 +2381,12 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
         assert_eq!(desc.token_role, Some(TokenRole::Monitor));
         assert_eq!(desc.permissions, vec![Permission::StatusRead]);
 
-        let status = monitor.status().await.unwrap();
+        let status = monitor.call::<ServerStatus>(&NoParams {}).await.unwrap();
         assert_eq!(status.log_path, None);
         if let Some(backup) = &status.backup {
             assert_eq!(backup.place, None);
         }
-        let sources = monitor.sources().await.unwrap();
+        let sources = monitor.call::<SourcesList>(&NoParams {}).await.unwrap();
         assert_eq!(sources.sources.len(), 1);
         assert_eq!(sources.sources[0].name, "Music");
         assert_eq!(sources.sources[0].path, None);
@@ -2046,13 +2394,13 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
             refused(monitor.call_raw("server.settings", json!({})).await).0,
             ErrorCode::Forbidden
         );
-        monitor.jobs().await.unwrap();
+        monitor.call::<JobsList>(&NoParams {}).await.unwrap();
         monitor
             .subscribe(&[Topic::Servers, Topic::Jobs])
             .await
             .unwrap();
         assert_eq!(
-            refused(monitor.library_stats().await).0,
+            refused(monitor.call::<LibraryStats>(&NoParams {}).await).0,
             ErrorCode::Forbidden
         );
         assert_eq!(
@@ -2066,12 +2414,31 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
         let personal = Client::over_memory(tx, rx);
         let desc = personal.hello(&hello()).await.unwrap();
         assert_eq!(desc.token_role, Some(TokenRole::Personal));
-        assert_eq!(personal.status().await.unwrap().log_path, None);
-        assert_eq!(personal.sources().await.unwrap().sources[0].path, None);
+        assert_eq!(
+            personal
+                .call::<ServerStatus>(&NoParams {})
+                .await
+                .unwrap()
+                .log_path,
+            None
+        );
+        assert_eq!(
+            personal
+                .call::<SourcesList>(&NoParams {})
+                .await
+                .unwrap()
+                .sources[0]
+                .path,
+            None
+        );
         assert_eq!(
             refused(
                 personal
-                    .add_source(key(), "More", music.to_str().unwrap())
+                    .call::<SourcesAdd>(&SourcesAddParams {
+                        idempotency_key: key(),
+                        name: "More".to_owned(),
+                        path: music.to_str().unwrap().to_owned()
+                    })
                     .await
             )
             .0,
@@ -2089,8 +2456,8 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
         let desc = custom.hello(&hello()).await.unwrap();
         assert_eq!(desc.token_role, None);
         assert_eq!(desc.permissions, custom_perms.to_vec());
-        custom.status().await.unwrap();
-        custom.library_stats().await.unwrap();
+        custom.call::<ServerStatus>(&NoParams {}).await.unwrap();
+        custom.call::<LibraryStats>(&NoParams {}).await.unwrap();
         assert_eq!(
             refused(custom.subscribe(&[Topic::Queue]).await).0,
             ErrorCode::Forbidden
@@ -2104,7 +2471,12 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
     bounded(async {
         let running = start().await;
         let mut owner = running.greeted(Via::Memory).await;
-        owner.create_library(key()).await.unwrap();
+        owner
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
 
         let music = running.scratch.0.join("music");
         std::fs::create_dir_all(&music).unwrap();
@@ -2112,12 +2484,23 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
         std::fs::copy(&fixture, music.join("a.flac")).unwrap();
 
         let source = owner
-            .add_source(key(), "Music", music.to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "Music".to_owned(),
+                path: music.to_str().unwrap().to_owned(),
+            })
             .await
             .unwrap()
             .source;
         owner.subscribe(&[Topic::Jobs]).await.unwrap();
-        let scan = owner.start_scan(key(), source.source_id).await.unwrap().job;
+        let scan = owner
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id: source.source_id,
+            })
+            .await
+            .unwrap()
+            .job;
         loop {
             if let Some(Ok(Event::Jobs(e))) = owner.next_event().await
                 && e.job.job_id == scan.job_id
@@ -2212,7 +2595,7 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
 
         // inspect.entity returns full provenance with abs_path for Owner.
         let songs = owner
-            .list_open(&ListOpenParams {
+            .call::<ListOpen>(&ListOpenParams {
                 kind: ListKind::Songs,
                 query: Query::default(),
                 window: Some(Window {

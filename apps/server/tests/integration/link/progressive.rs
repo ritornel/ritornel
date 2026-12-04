@@ -1,5 +1,7 @@
-use ritornel_client::contract::PlaybackSeekParams;
-use ritornel_client::contract::methods::{PlaybackSeek, PlaybackStop};
+use ritornel_client::contract::methods::{
+    LibraryCreate, ListOpen, PlaybackSeek, PlaybackStop, ServerStatus,
+};
+use ritornel_client::contract::{LibraryCreateParams, NoParams, PlaybackSeekParams};
 
 use super::cache::{heard, kept, play, resume, state, until, write_track};
 use super::*;
@@ -40,7 +42,12 @@ async fn hub_of_one_track(
     .await
     .unwrap();
     let mut hub_client = client(scratch, "hub", &hub).await;
-    hub_client.create_library(key()).await.unwrap();
+    hub_client
+        .call::<LibraryCreate>(&LibraryCreateParams {
+            idempotency_key: key(),
+        })
+        .await
+        .unwrap();
     scan_folder(&mut hub_client, &music).await;
     let desk = start_playing_with(scratch, "desk", speed, None).await;
     let desk_client = client(scratch, "desk", &desk).await;
@@ -49,7 +56,7 @@ async fn hub_of_one_track(
 
 /// The one track there is.
 async fn track(client: &Client) -> ritornel_client::contract::Id {
-    song_ids(&client.list_open(&songs()).await.unwrap().rows)[0]
+    song_ids(&client.call::<ListOpen>(&songs()).await.unwrap().rows)[0]
 }
 
 async fn stop(client: &Client) {
@@ -196,7 +203,15 @@ async fn a_hub_that_goes_as_a_master_comes_pauses_it_where_it_got_to() {
 
         // All it sends from now on comes at once.
         let _hub = restart_hub(&scratch, port).await;
-        while desk_client.status().await.unwrap().hub.unwrap().answers != Some(true) {
+        while desk_client
+            .call::<ServerStatus>(&NoParams {})
+            .await
+            .unwrap()
+            .hub
+            .unwrap()
+            .answers
+            != Some(true)
+        {
             // sleep: between looks; the test's WAIT bounds them.
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -236,7 +251,7 @@ async fn a_track_left_as_it_comes_is_not_pulled_any_further() {
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let listed = desk_client.list_open(&songs()).await.unwrap();
+        let listed = desk_client.call::<ListOpen>(&songs()).await.unwrap();
         let of_seconds = |wanted: u32| {
             listed
                 .rows

@@ -48,13 +48,7 @@ pub(crate) fn pictures(
     let imported = server::ask_for(&args.server, env, Some(IMPORT_WAIT), async |client| {
         client.call::<ArtistsImportPictures>(&params).await
     })?;
-    server::print(
-        &args.server,
-        out,
-        &imported,
-        serde_json::to_string_pretty,
-        render,
-    )
+    server::print(&args.server, out, &imported, render)
 }
 
 fn render(imported: &PicturesImported) -> String {

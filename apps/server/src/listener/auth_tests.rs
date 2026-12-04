@@ -6,11 +6,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::get;
 use ritornel_client::Client;
-use ritornel_contract::methods::LinkInvite as LinkInviteMethod;
+use ritornel_contract::methods::{LibraryCreate, LinkInvite as LinkInviteMethod, MediaTokenCall};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, HelloParams, Id, InviteLink, LinkGranted, LinkInviteParams,
-    LinkRequest, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, PublicDescriptor, SecretString,
-    SocketTicket, TICKET_PARAM, hex, link_request_proof, route,
+    CONTRACT_VERSION, ClientKind, HelloParams, Id, InviteLink, LibraryCreateParams, LinkGranted,
+    LinkInviteParams, LinkRequest, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams,
+    PublicDescriptor, SecretString, SocketTicket, TICKET_PARAM, hex, link_request_proof, route,
 };
 use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
 use tempfile::TempDir;
@@ -107,10 +107,17 @@ impl Fixture {
             .await
             .unwrap();
         client
-            .create_library(ritornel_client::idempotency_key().unwrap())
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: ritornel_client::idempotency_key().unwrap(),
+            })
             .await
             .unwrap();
-        let media_token = client.media_token().await.unwrap().token.into_inner();
+        let media_token = client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await
+            .unwrap()
+            .token
+            .into_inner();
 
         let art_id = Id::from_bytes([7; 16]);
         let cover_path = core.cover_path(art_id, 128);

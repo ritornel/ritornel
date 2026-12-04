@@ -2,9 +2,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use ritornel_client::Client;
+use ritornel_contract::methods::{LibraryCreate, ScanStart, SourcesAdd};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, HelloParams, LinkPlayerEvent, MediaTarget, OutputInfo,
-    OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat, Response, TrackSummary,
+    CONTRACT_VERSION, ClientKind, HelloParams, LibraryCreateParams, LinkPlayerEvent, MediaTarget,
+    OutputInfo, OutputMode, PlaybackEvent, PlayerSummary, PresenceHello, Repeat, Response,
+    ScanStartParams, SourcesAddParams, TrackSummary,
 };
 use ritornel_engine::playback::{PlayerState, Status};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -824,13 +826,22 @@ impl Pair {
         let (desk, desk_system) = play_server(&scratch, "desk").await;
         let mut hub_client = client_of(&hub).await;
         let desk_client = client_of(&desk).await;
-        hub_client.create_library(key()).await.unwrap();
+        hub_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                idempotency_key: key(),
+            })
+            .await
+            .unwrap();
         let music = scratch.path().join("music");
         std::fs::create_dir(&music).unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
         std::fs::copy(fixtures.join("a.flac"), music.join("a.flac")).unwrap();
         let source = hub_client
-            .add_source(key(), "music", music.to_str().unwrap())
+            .call::<SourcesAdd>(&SourcesAddParams {
+                idempotency_key: key(),
+                name: "music".to_owned(),
+                path: music.to_str().unwrap().to_owned(),
+            })
             .await
             .unwrap()
             .source;
@@ -839,7 +850,10 @@ impl Pair {
             .await
             .unwrap();
         let scan = hub_client
-            .start_scan(key(), source.source_id)
+            .call::<ScanStart>(&ScanStartParams {
+                idempotency_key: key(),
+                source_id: source.source_id,
+            })
             .await
             .unwrap()
             .job;

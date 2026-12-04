@@ -292,21 +292,29 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         .rt()
                         .spawn(async move {
                             let opened = client
-                                .list_open(&ritornel_contract::ListOpenParams {
-                                    kind: ritornel_contract::ListKind::Artists,
-                                    query: ritornel_contract::Query {
-                                        text: Some(text.clone()),
-                                        ..ritornel_contract::Query::default()
+                                .call::<ritornel_contract::methods::ListOpen>(
+                                    &ritornel_contract::ListOpenParams {
+                                        kind: ritornel_contract::ListKind::Artists,
+                                        query: ritornel_contract::Query {
+                                            text: Some(text.clone()),
+                                            ..ritornel_contract::Query::default()
+                                        },
+                                        window: Some(ritornel_contract::Window {
+                                            offset: 0,
+                                            limit: 50,
+                                        }),
+                                        replaces: None,
                                     },
-                                    window: Some(ritornel_contract::Window {
-                                        offset: 0,
-                                        limit: 50,
-                                    }),
-                                    replaces: None,
-                                })
+                                )
                                 .await
                                 .ok()?;
-                            let _ = client.list_close(&opened.view).await;
+                            let _ = client
+                                .call::<ritornel_contract::methods::ListClose>(
+                                    &ritornel_contract::ViewParams {
+                                        view: opened.view.clone(),
+                                    },
+                                )
+                                .await;
                             opened.rows.into_iter().find_map(|row| match row {
                                 ritornel_contract::Row::Artist(artist)
                                     if artist.name.as_deref() == Some(text.as_str()) =>
@@ -348,21 +356,29 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         .rt()
                         .spawn(async move {
                             let opened = client
-                                .list_open(&ritornel_contract::ListOpenParams {
-                                    kind: ritornel_contract::ListKind::Albums,
-                                    query: ritornel_contract::Query {
-                                        text: Some(text.clone()),
-                                        ..ritornel_contract::Query::default()
+                                .call::<ritornel_contract::methods::ListOpen>(
+                                    &ritornel_contract::ListOpenParams {
+                                        kind: ritornel_contract::ListKind::Albums,
+                                        query: ritornel_contract::Query {
+                                            text: Some(text.clone()),
+                                            ..ritornel_contract::Query::default()
+                                        },
+                                        window: Some(ritornel_contract::Window {
+                                            offset: 0,
+                                            limit: 50,
+                                        }),
+                                        replaces: None,
                                     },
-                                    window: Some(ritornel_contract::Window {
-                                        offset: 0,
-                                        limit: 50,
-                                    }),
-                                    replaces: None,
-                                })
+                                )
                                 .await
                                 .ok()?;
-                            let _ = client.list_close(&opened.view).await;
+                            let _ = client
+                                .call::<ritornel_contract::methods::ListClose>(
+                                    &ritornel_contract::ViewParams {
+                                        view: opened.view.clone(),
+                                    },
+                                )
+                                .await;
                             opened.rows.into_iter().find_map(|row| match row {
                                 ritornel_contract::Row::Album(tile)
                                     if tile.title.as_deref() == Some(text.as_str()) =>

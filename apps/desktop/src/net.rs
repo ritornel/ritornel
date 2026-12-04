@@ -17,9 +17,11 @@ use hyper::header::HOST;
 use hyper_util::rt::TokioIo;
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Client, EventReceiver};
+use ritornel_contract::methods::{MediaTokenCall, ServerStatus as ServerStatusCall};
 use ritornel_contract::{
     CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, HelloParams, Id, MEDIA_TOKEN_PARAM,
-    MIN_CONTRACT_VERSION, Permission, ServerRole, ServerStatus, Topic, Versions, capability, route,
+    MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic, Versions,
+    capability, route,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Runtime};
@@ -142,9 +144,13 @@ impl Net {
         // A folder is this server's own: the link has nothing to do with it.
         let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
         client.subscribe(&topics).await?;
-        let token = client.media_token().await?.token.into_inner();
+        let token = client
+            .call::<MediaTokenCall>(&NoParams {})
+            .await?
+            .token
+            .into_inner();
         // A session of the local owner is `full`, and may read the status.
-        let status = client.status().await.ok();
+        let status = client.call::<ServerStatusCall>(&NoParams {}).await.ok();
         let art = Arc::new(ArtHttp {
             endpoint: server.endpoint,
             token,
