@@ -444,9 +444,9 @@ impl Core {
     /// and the receipt are kept in one write: a call sent again with its
     /// key is answered from the receipt and asks nothing.
     ///
-    /// Awaits the catalogue natively on the Tokio runtime and offloads only
-    /// brief SQLite steps to the blocking pool, so a lookup never occupies a
-    /// blocking thread while awaiting HTTP or DNS resolution.
+    /// Awaits the catalogue natively on the Tokio runtime and offloads SQLite
+    /// steps and JSON reply validation to the blocking pool, so a lookup never
+    /// occupies a blocking thread while awaiting HTTP or DNS resolution.
     pub(super) async fn corrections_lookup_async(
         self: &Arc<Self>,
         session: &Session,
@@ -534,18 +534,18 @@ impl Core {
                     // MusicBrainz replies can be up to 16 MiB of JSON; validate
                     // off async workers so parsing never stalls unrelated tasks.
                     let disc_id = disc.clone();
-                    Self::blocking_rpc(move || {
-                        Ok(
-                            if reads_as_disc_reply(&disc_id, reply.status, &reply.body) {
-                                Ok(reply)
-                            } else {
-                                Err(ritornel_source::Error::source(
-                                    "MusicBrainz's reply could not be read",
-                                ))
-                            },
-                        )
+                    let (valid, reply) = Self::blocking_rpc(move || {
+                        let valid = reads_as_disc_reply(&disc_id, reply.status, &reply.body);
+                        Ok((valid, reply))
                     })
-                    .await?
+                    .await?;
+                    if valid {
+                        Ok(reply)
+                    } else {
+                        Err(ritornel_source::Error::source(
+                            "MusicBrainz's reply could not be read",
+                        ))
+                    }
                 }
                 Err(error) => Err(error),
             };

@@ -1254,11 +1254,11 @@ impl Core {
 
     /// Answers one decoded request asynchronously.
     ///
-    /// Outbound HTTP and session-turn methods (`corrections.lookup` and the
-    /// session-mutating Last.fm calls) run natively async so they wait on
-    /// network I/O, DNS resolution, and the scrobbler's turn lock without
-    /// occupying a blocking pool thread; every other method runs on Tokio's
-    /// blocking pool via [`Self::dispatch_request`].
+    /// Local hub execution of outbound HTTP and session-turn methods
+    /// (`corrections.lookup` and the session-mutating Last.fm calls) runs
+    /// natively async so network I/O, DNS resolution, and the scrobbler's turn
+    /// lock do not occupy a blocking pool thread; satellite `Forward` routes
+    /// and every other method run on Tokio's blocking pool.
     pub(crate) async fn dispatch_request_async(
         core: Arc<Core>,
         session: Arc<Session>,
@@ -1326,6 +1326,15 @@ impl Core {
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
         let method_id = self.check_call(session, method, params.as_ref())?;
+        if let Some(peer) = session.peer() {
+            let core = Arc::clone(self);
+            let name = method_id.info().name;
+            Self::blocking_rpc(move || {
+                core.note_peer_call(peer, name);
+                Ok(())
+            })
+            .await?;
+        }
         if let Some(uplink) = self.uplink() {
             match method_id.info().on_satellite {
                 OnSatellite::Local => {}
@@ -1432,14 +1441,17 @@ impl Core {
                 format!("{} is not a call a satellite's link carries", row.name),
             ));
         }
-        // What a linked server asks keeps this hub awake for a while.
-        if let Some(peer) = session.peer() {
-            self.peer_seen(peer);
-            if crate::awake::is_activity(row.name) {
-                self.linked_server_called(peer);
-            }
-        }
         Ok(method_id)
+    }
+
+    /// Records linked-peer activity and keeps the hub awake when the call
+    /// counts as activity. Must run off async workers because the `awake`
+    /// mutex can spawn the OS wake helper or wait behind a SQLite read.
+    fn note_peer_call(&self, peer: Id, method_name: &str) {
+        self.peer_seen(peer);
+        if crate::awake::is_activity(method_name) {
+            self.linked_server_called(peer);
+        }
     }
 
     /// Answers one decoded frame from a session.
@@ -1483,6 +1495,9 @@ impl Core {
     ) -> Result<Value, RpcError> {
         let method_id = self.check_call(session, method, params.as_ref())?;
         let row = method_id.info();
+        if let Some(peer) = session.peer() {
+            self.note_peer_call(peer, row.name);
+        }
         // Route diagnostic calls targeting a linked satellite before taking the stores.
         if matches!(
             method_id,
