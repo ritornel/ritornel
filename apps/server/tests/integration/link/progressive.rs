@@ -372,7 +372,7 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
             .unwrap()
             .query_row("SELECT token FROM hub_link", [], |row| row.get(0))
             .unwrap();
-        let credential = Credential::new(token);
+        let credential = Credential::new(&token);
         let mut connection = ritornel_client::Connection::over(tls(&hub).await, hub.endpoint())
             .await
             .unwrap();
@@ -409,6 +409,40 @@ async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
         .unwrap();
         assert_eq!(answer.status, 200);
         assert!(answer.body == sent);
+
+        // HEAD matches GET status and range/length headers with an empty body.
+        for (range, expected_status, expected_len) in [
+            (None, "200", sent.len()),
+            (Some("bytes=0-9"), "206", 10),
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tls(&hub).await;
+            let mut req = format!(
+                "HEAD {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n",
+                hub.endpoint()
+            );
+            if let Some(range) = range {
+                req.push_str(&format!("Range: {range}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8(raw).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with(&format!("HTTP/1.1 {expected_status}")),
+                "{head}"
+            );
+            assert!(body.is_empty(), "{head}");
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains("content-type: application/octet-stream"), "{lower}");
+            assert!(lower.contains("accept-ranges: bytes"), "{lower}");
+            assert!(
+                lower.contains(&format!("content-length: {expected_len}")),
+                "{lower}"
+            );
+        }
     })
     .await;
 }

@@ -91,7 +91,7 @@ impl Tickets {
     }
 
     fn redeem_at(&self, presented: &str, now: Instant) -> Option<Caller> {
-        let presented = secret_of(presented)?;
+        let presented = crate::media::secret_of(presented)?;
         let mut waiting = self.lock();
         self.forget_expired(&mut waiting, now);
         // Every waiting ticket is compared, and each comparison takes the
@@ -133,30 +133,6 @@ impl fmt::Debug for Tickets {
     }
 }
 
-/// The bytes a ticket's text stands for, if it is written as the server
-/// writes one: 64 hex digits, in lower case.
-fn secret_of(text: &str) -> Option<Secret> {
-    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
-        return None;
-    };
-    let mut secret = [0; 32];
-    if pairs.len() != secret.len() {
-        return None;
-    }
-    for (byte, [high, low]) in secret.iter_mut().zip(pairs) {
-        *byte = (hex(*high)? << 4) | hex(*low)?;
-    }
-    Some(secret)
-}
-
-fn hex(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use ritornel_contract::Id;
@@ -188,13 +164,7 @@ mod tests {
     fn a_ticket_is_64_hex_digits_and_says_how_long_it_works_for() {
         let issued = tickets().issue(OWNER).unwrap();
         assert_eq!(issued.ticket.expose().len(), 64);
-        assert!(
-            issued
-                .ticket
-                .expose()
-                .bytes()
-                .all(|digit| hex(digit).is_some())
-        );
+        assert!(crate::media::secret_of(issued.ticket.expose()).is_some());
         assert_eq!(issued.expires_in_ms, 10_000);
     }
 

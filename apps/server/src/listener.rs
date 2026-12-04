@@ -4,15 +4,19 @@
 //! lifecycle" in docs/internals/server.md.
 //!
 //! ```text
-//! GET  /v1/descriptor            the public descriptor. The one route with no credential
-//! GET  /v1/health                whether the server is up
-//! POST /v1/ticket                trades the credential for a ticket that opens one socket
-//! GET  /v1/ws                    the socket that carries calls and events
-//! GET  /v1/art/{artId}/{size}    a cover, with the credential or a media token
-//! POST /v1/link                  a satellite joining, with an invite's secret
-//! GET  /v1/audio/{appearanceId}/{sourceItemId}/{revision}
-//!                                a master, for a satellite, with its link session
-//! GET  /v1/stream/{token}/{name} a track or cover under a renderer grant
+//! GET, HEAD  /v1/descriptor      the public descriptor. The one route with no credential
+//! GET, HEAD  /v1/health          whether the server is up
+//! POST       /v1/ticket          trades the credential for a ticket that opens one socket
+//! GET        /v1/ws              the socket that carries calls and events
+//! GET, HEAD  /v1/art/{artId}/{size}
+//!                                a cover, with the credential or a media token
+//! POST       /v1/link            a satellite joining, with an invite's secret (TLS only)
+//! GET, HEAD  /v1/audio/{appearanceId}/{sourceItemId}/{revision}
+//!                                a master, for a satellite, with its link session (TLS only)
+//! GET, HEAD  /v1/cache/derivative/{key}
+//!                                encoded audio, for a satellite, with its link session (TLS only)
+//! GET, HEAD  /v1/stream/{token}/{name}
+//!                                a track or cover under a renderer grant
 //! ```
 //!
 //! A connection is one of at most `Bounds::max_connections` being served,
@@ -39,9 +43,14 @@
 //! dispatcher, and each frame queued on the session goes out as one text
 //! message.
 
+mod auth;
+#[cfg(test)]
+mod auth_tests;
 mod cache;
 mod writes;
 
+pub(crate) use auth::Transport;
+use auth::{Authenticated, Presented};
 pub(crate) use writes::RendererAudio;
 use writes::WritePolicy;
 
@@ -61,10 +70,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ritornel_contract::route::{self, Health, HealthStatus};
-use ritornel_contract::{
-    Id, MEDIA_TOKEN_PARAM, NONCE_PARAM, Permission, PermissionSet, TICKET_PARAM, hex,
-};
-use ritornel_engine::SessionToken;
+use ritornel_contract::{Id, NONCE_PARAM, Permission, hex};
 use ritornel_engine::playback::FileFacts;
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
@@ -74,8 +80,6 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 use crate::dispatch::{Core, MAX_MESSAGE_BYTES, NoCover};
-use crate::link::Peer;
-use crate::session::{Caller, SessionGrant};
 use crate::ticket::Tickets;
 use crate::transport::{self, Wire};
 use crate::{Bounds, Error, Listen};
@@ -99,16 +103,8 @@ const DESKTOP_ORIGIN: &str = "tauri://localhost";
 const MIN_NONCE_BYTES: usize = 16;
 const MAX_NONCE_BYTES: usize = 64;
 
-/// Where a request carried what let it in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Presented {
-    /// The credential, in an `Authorization` header.
-    Header,
-    /// A ticket, in the query string of the socket's route.
-    Ticket,
-    /// A media token, in the query string of a media route.
-    MediaToken,
-}
+/// Path suffix registered under [`route::ART`] and matched by [`auth::enforce`].
+const ART_ROUTE_SUFFIX: &str = "/{art}/{size}";
 
 /// Binds the listener. Nobody having chosen a port, a taken default port
 /// means a port the system picks.
@@ -270,20 +266,15 @@ async fn accept(
     }
 }
 
-/// Whether a connection is TLS: what [`require_credential`] asks before
-/// it takes a link session's token or a satellite joining.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Secure(bool);
-
 /// Serves one connection until it ends, holding its place among the
 /// admitted connections until then.
 ///
-/// Its first byte says what it is: a TLS handshake, which a satellite
-/// opens with to reach its hub, or plain HTTP, which this machine's
-/// clients and the private network's speak. The connection has until
-/// `deadline`, `header_wait` from being accepted, to send a whole first
-/// request, its handshake included, and Hyper's own `header_wait` for each
-/// request after that.
+/// Its first byte says what it is: a TLS handshake, which satellites and
+/// off-loopback credentialed clients open with, or plain HTTP, which loopback
+/// clients, public descriptor probes, scoped media-token fetches, and LAN
+/// renderers speak. The connection has until `deadline`, `header_wait` from
+/// being accepted, to send a whole first request, its handshake included, and
+/// Hyper's own `header_wait` for each request after that.
 async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
@@ -313,12 +304,11 @@ async fn serve(
         opened = tokio::time::timeout_at(deadline, opened) => opened,
     };
     let Ok(Some(opened)) = opened else { return };
-    let router = router.layer(Extension(peer));
     match opened {
         Opened::Tls(session) => {
             serve_http(
                 *session,
-                Secure(true),
+                Transport::new(peer, true),
                 router,
                 deadline,
                 stopping,
@@ -329,7 +319,7 @@ async fn serve(
         Opened::Plain(stream) => {
             serve_http(
                 stream,
-                Secure(false),
+                Transport::new(peer, false),
                 router,
                 deadline,
                 stopping,
@@ -350,7 +340,7 @@ enum Opened {
 /// reaches the routes, it is cut off at `deadline`.
 async fn serve_http<S>(
     stream: S,
-    secure: Secure,
+    transport: Transport,
     router: Router,
     deadline: tokio::time::Instant,
     mut stopping: watch::Receiver<bool>,
@@ -384,14 +374,32 @@ async fn serve_http<S>(
                 response
             }
         }))
-        .layer(Extension(secure));
+        .layer(Extension(transport));
     let mut http = http1::Builder::new();
     // The deadline needs the timer: without one it would never fire.
     http.timer(TokioTimer::new())
         .header_read_timeout(header_wait)
         .max_buf_size(MAX_HEAD_BYTES);
+    // Axum's `MethodRouter` attaches `Allow` to its method-fallback response
+    // after router middleware returns. Strip `Allow` on auth refusals so an
+    // unauthenticated unsupported method cannot distinguish registered routes
+    // from unknown paths, while preserving `Allow` on authenticated `405`s.
+    let inner = TowerToHyperService::new(router);
+    let service = hyper::service::service_fn(move |request| {
+        let inner = inner.clone();
+        async move {
+            let mut response = hyper::service::Service::call(&inner, request).await?;
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                response.headers_mut().remove(header::ALLOW);
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
     let connection = http
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
     tokio::pin!(connection);
     let mut waiting_for_first = true;
@@ -430,7 +438,7 @@ fn router(core: Arc<Core>, tickets: Arc<Tickets>) -> Router {
             &format!("{}/{{key}}", route::CACHE_DERIVATIVE),
             get(cache::cached),
         )
-        .route(&format!("{}/{{art}}/{{size}}", route::ART), get(art))
+        .route(&format!("{}{ART_ROUTE_SUFFIX}", route::ART), get(art))
         .route(
             &format!("{}/{{appearance}}/{{item}}/{{revision}}", route::AUDIO),
             get(audio),
@@ -440,140 +448,11 @@ fn router(core: Arc<Core>, tickets: Arc<Tickets>) -> Router {
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(
             Arc::clone(&core),
-            require_credential,
+            auth::enforce,
         ))
         // Outside the check, so that the check can see it.
         .layer(Extension(tickets))
         .with_state(core)
-}
-
-/// Lets a request through if it is for the public descriptor, carries a
-/// credential the server issued, or is opening the socket with a ticket
-/// the server issued. It says what kind of session that holds, and which
-/// of the two it was.
-///
-/// The places a credential may ride are tried in order: the header, then
-/// the query string. A ticket that is tried is spent, whatever becomes of
-/// the request.
-async fn require_credential(
-    State(core): State<Arc<Core>>,
-    Extension(tickets): Extension<Arc<Tickets>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let secure = request
-        .extensions()
-        .get::<Secure>()
-        .is_some_and(|secure| secure.0);
-    let authenticated = bearer(request.headers()).and_then(|token| core.authenticate(&token));
-    // A link session's token is taken over TLS alone. One that came in the
-    // open, on any route and wherever a credential may ride, may have been
-    // read on its way: it is revoked before anything is answered, and the
-    // request goes on without it.
-    let exposed: Vec<Peer> = if secure {
-        Vec::new()
-    } else {
-        let in_query = request
-            .uri()
-            .query()
-            .into_iter()
-            .flat_map(|query| query.split('&'))
-            .filter_map(|pair| pair.split_once('='))
-            .filter(|(name, _)| [TICKET_PARAM, MEDIA_TOKEN_PARAM].contains(name))
-            .filter_map(|(_, token)| core.authenticate(&SessionToken::new(token)));
-        authenticated
-            .into_iter()
-            .chain(in_query)
-            .filter_map(|(_, peer)| peer)
-            .collect()
-    };
-    if !exposed.is_empty() {
-        let core = Arc::clone(&core);
-        // It writes `server.db`.
-        let _ = tokio::task::spawn_blocking(move || {
-            for peer in exposed {
-                core.revoke_exposed(peer);
-            }
-        })
-        .await;
-        // A join is refused where it is read, with the invite it names.
-        if !(request.method() == Method::POST && request.uri().path() == route::LINK) {
-            return unauthorized();
-        }
-    }
-    // The stream handler checks the capability and the connection's source address.
-    if matches!(*request.method(), Method::GET | Method::HEAD)
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str() == STREAM_ROUTE)
-    {
-        return next.run(request).await;
-    }
-    // The descriptor is public.
-    if request.method() == Method::GET && request.uri().path() == route::DESCRIPTOR {
-        return next.run(request).await;
-    }
-    // A satellite joining presents the invite's secret in its body, which
-    // is checked there ([`join`]).
-    if request.method() == Method::POST && request.uri().path() == route::LINK {
-        return next.run(request).await;
-    }
-    // Each check is a comparison in memory. It reads no file and no
-    // database, so a request costs an async worker nothing it could wait on.
-    let by_header = authenticated.map(|(caller, peer)| (caller, peer, Presented::Header));
-    let admitted = by_header
-        .or_else(|| {
-            socket_ticket(&request)
-                .and_then(|ticket| tickets.redeem(ticket))
-                .map(|caller| (caller, None, Presented::Ticket))
-        })
-        .or_else(|| {
-            // A media token reads artwork and nothing else: it cannot open
-            // a WebSocket session or exchange for a ticket.
-            media_token(&request)
-                .filter(|token| core.media_accepts(token))
-                .map(|_| {
-                    (
-                        Caller {
-                            client: None,
-                            grant: SessionGrant::custom(
-                                None,
-                                PermissionSet::from_slice(&[Permission::LibraryRead]),
-                            ),
-                        },
-                        None,
-                        Presented::MediaToken,
-                    )
-                })
-        });
-    let Some((caller, peer, presented)) = admitted else {
-        return unauthorized();
-    };
-    request.extensions_mut().insert(caller);
-    request.extensions_mut().insert(peer);
-    request.extensions_mut().insert(presented);
-    let Some(peer) = peer else {
-        return next.run(request).await;
-    };
-    // A request of a link session ends with it, however much of its answer
-    // is still to send.
-    let Some(mut ended) = core.link_session_ended(peer.session) else {
-        return unauthorized();
-    };
-    tokio::select! {
-        response = next.run(request) => until(response, ended),
-        _ = ended.changed() => unauthorized(),
-    }
-}
-
-fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
-        "a credential is needed\n",
-    )
-        .into_response()
 }
 
 /// `response`, whose body is cut off, as a failure, once `ended` closes. A
@@ -603,50 +482,6 @@ fn until(response: Response, ended: watch::Receiver<()>) -> Response {
     })
 }
 
-/// The token of an `Authorization: Bearer` header. It is wrapped at once,
-/// so it cannot be printed.
-fn bearer(headers: &HeaderMap) -> Option<SessionToken> {
-    let (scheme, token) = headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then(|| SessionToken::new(token.trim()))
-}
-
-/// The ticket in the query string of a request to open the socket. No
-/// other route takes one. It is handed on as it came and never printed.
-fn socket_ticket(request: &Request) -> Option<&str> {
-    if request.method() != Method::GET || request.uri().path() != route::WS {
-        return None;
-    }
-    request
-        .uri()
-        .query()?
-        .split('&')
-        .find_map(|pair| pair.strip_prefix(TICKET_PARAM)?.strip_prefix('='))
-}
-
-/// The media token in the query string of a request for media. No other
-/// route takes one. It is handed on as it came and never printed.
-fn media_token(request: &Request) -> Option<&str> {
-    let path = request.uri().path();
-    if request.method() != Method::GET
-        || !path
-            .strip_prefix(route::ART)
-            .is_some_and(|rest| rest.starts_with('/'))
-    {
-        return None;
-    }
-    request
-        .uri()
-        .query()?
-        .split('&')
-        .find_map(|pair| pair.strip_prefix(MEDIA_TOKEN_PARAM)?.strip_prefix('='))
-}
-
 fn json<T: Serialize>(body: &T) -> Response {
     match serde_json::to_string(body) {
         Ok(text) => ([(header::CONTENT_TYPE, "application/json")], text).into_response(),
@@ -674,8 +509,8 @@ async fn descriptor(State(core): State<Arc<Core>>, request: Request) -> Response
     }
 }
 
-async fn health(Extension(Caller { grant, .. }): Extension<Caller>) -> Response {
-    if !grant.permissions.contains(Permission::StatusRead) {
+async fn health(auth: Authenticated) -> Response {
+    if !auth.has(Permission::StatusRead) {
         return (StatusCode::FORBIDDEN, "health requires status:read\n").into_response();
     }
     json(&Health {
@@ -687,13 +522,12 @@ async fn health(Extension(Caller { grant, .. }): Extension<Caller>) -> Response 
 /// permissions the credential holds.
 async fn ticket(
     Extension(tickets): Extension<Arc<Tickets>>,
-    Extension(caller): Extension<Caller>,
-    Extension(peer): Extension<Option<Peer>>,
+    auth: Authenticated,
     headers: HeaderMap,
 ) -> Response {
     // A satellite opens its socket with its link session in the header,
     // and a ticket would lose which satellite it is.
-    if peer.is_some() {
+    if auth.peer().is_some() {
         return (
             StatusCode::FORBIDDEN,
             "a link session opens its socket itself\n",
@@ -707,7 +541,7 @@ async fn ticket(
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "a page may not ask for a ticket\n").into_response();
     }
-    match tickets.issue(caller) {
+    match tickets.issue(auth.caller()) {
         Ok(issued) => {
             let mut response = json(&issued);
             response.headers_mut().insert(
@@ -734,13 +568,12 @@ const AUDIO_CHUNK: usize = 256 * 1024;
 /// changed, or a later scan has read it again.
 async fn audio(
     State(core): State<Arc<Core>>,
-    Extension(Caller { grant, .. }): Extension<Caller>,
-    Extension(peer): Extension<Option<Peer>>,
+    auth: Authenticated,
     Path((appearance, item, revision)): Path<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if peer.is_none() || !grant.permissions.contains(Permission::LibraryRead) {
+    if auth.peer().is_none() || !auth.has(Permission::LibraryRead) {
         return (
             StatusCode::FORBIDDEN,
             "only a satellite with library:read reads masters\n",
@@ -775,9 +608,12 @@ async fn audio(
             .into_response();
     }
     let response = Response::builder().header(header::CONTENT_TYPE, "application/octet-stream");
+    let is_head = method == Method::HEAD;
     let file = async { Ok((tokio::fs::File::from_std(file), ())) };
     let response = cache::ranged(response, size, None, method, &headers, file).await;
-    let Some(pace) = pace else { return response };
+    let Some(pace) = pace.filter(|_| !is_head) else {
+        return response;
+    };
     response.map(|body| {
         let paced =
             futures_util::StreamExt::then(body.into_data_stream(), move |chunk| async move {
@@ -803,13 +639,12 @@ const LINK_BODY_WAIT: Duration = Duration::from_secs(5);
 /// anyone between could read it: the invite it names is withdrawn, so that
 /// whoever read the secret cannot join with it, and the satellite is told
 /// to update and join with a new one.
-async fn join(
-    State(core): State<Arc<Core>>,
-    Extension(secure): Extension<Secure>,
-    request: Request,
-) -> Response {
-    // A server names no origin, and a page in a browser is not let try.
-    if request.headers().contains_key(header::ORIGIN) {
+async fn join(State(core): State<Arc<Core>>, transport: Transport, request: Request) -> Response {
+    let has_origin = request.headers().contains_key(header::ORIGIN);
+    // A server names no origin, and a page in a browser is not let try. Over
+    // TLS, refuse before reading the body; over plain HTTP, still read a
+    // bounded body first so any exposed invite secret is withdrawn.
+    if transport.is_tls() && has_origin {
         return (StatusCode::FORBIDDEN, "a page may not link a server\n").into_response();
     }
     // The route takes no credential, so a body that never ends must not
@@ -820,13 +655,16 @@ async fn join(
     )
     .await;
     let Ok(Ok(body)) = body else {
+        if has_origin {
+            return (StatusCode::FORBIDDEN, "a page may not link a server\n").into_response();
+        }
         return (
             StatusCode::BAD_REQUEST,
             "the request was too long or too slow\n",
         )
             .into_response();
     };
-    if !secure.0 {
+    if !transport.is_tls() {
         // Only the secret is looked for, so a body that is otherwise not a
         // join still has its invite withdrawn.
         #[derive(serde::Deserialize)]
@@ -841,6 +679,9 @@ async fn join(
             withdrawn,
             "a satellite of an older release sent its join without TLS"
         );
+        if has_origin {
+            return (StatusCode::FORBIDDEN, "a page may not link a server\n").into_response();
+        }
         let why = if withdrawn {
             "this hub takes a join over TLS alone, and runs a newer release than this \
              server. The invite was sent where others could read it, so it no longer \
@@ -884,7 +725,7 @@ const STREAM_ROUTE: &str = "/v1/stream/{token}/{name}";
 /// renderer may fetch audio. A companion on the same LAN may display the cover.
 pub(crate) async fn stream_file(
     State(core): State<Arc<Core>>,
-    Extension(peer): Extension<SocketAddr>,
+    transport: Transport,
     Path((token, name)): Path<(String, String)>,
     method: Method,
     headers: HeaderMap,
@@ -908,7 +749,7 @@ pub(crate) async fn stream_file(
         if !name.starts_with("track.") {
             return StatusCode::NOT_FOUND.into_response();
         }
-        if peer.ip().to_canonical() != entry.allowed_audio_ip.to_canonical() {
+        if transport.peer().ip().to_canonical() != entry.allowed_audio_ip.to_canonical() {
             return StatusCode::FORBIDDEN.into_response();
         }
         let Ok(file) = tokio::fs::File::open(&entry.path).await else {
@@ -960,10 +801,10 @@ pub(crate) async fn stream_file(
 /// art ID that is not one, is 404.
 async fn art(
     State(core): State<Arc<Core>>,
-    Extension(Caller { grant, .. }): Extension<Caller>,
+    auth: Authenticated,
     Path((art, size)): Path<(String, String)>,
 ) -> Response {
-    if !grant.permissions.contains(Permission::LibraryRead) {
+    if !auth.has(Permission::LibraryRead) {
         return (StatusCode::FORBIDDEN, "artwork requires library:read\n").into_response();
     }
     let (Ok(art), Ok(size)) = (art.parse::<Id>(), size.parse::<u32>()) else {
@@ -1007,13 +848,11 @@ fn origin_may_open_a_socket(headers: &HeaderMap, presented: Presented) -> bool {
 
 async fn socket(
     State(core): State<Arc<Core>>,
-    Extension(caller): Extension<Caller>,
-    Extension(peer): Extension<Option<Peer>>,
-    Extension(presented): Extension<Presented>,
+    auth: Authenticated,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if !origin_may_open_a_socket(&headers, presented) {
+    if !origin_may_open_a_socket(&headers, auth.presented()) {
         return (StatusCode::FORBIDDEN, "this origin may not open a socket\n").into_response();
     }
     // Refused here, before the upgrade, so the client is told why. A
@@ -1026,6 +865,8 @@ async fn socket(
         )
             .into_response();
     }
+    let caller = auth.caller();
+    let peer = auth.peer();
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
@@ -1087,7 +928,10 @@ mod tests {
         let header_wait = WRITE_IDLE * 8;
         let served = tokio::spawn(serve_http(
             stream,
-            Secure(false),
+            Transport::new(
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 40_000)),
+                false,
+            ),
             router,
             tokio::time::Instant::now() + header_wait,
             stopping,

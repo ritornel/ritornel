@@ -6,13 +6,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub(super) async fn cached(
     State(core): State<Arc<Core>>,
-    Extension(Caller { grant, .. }): Extension<Caller>,
-    Extension(peer): Extension<Option<Peer>>,
+    auth: Authenticated,
     Path(key): Path<String>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if peer.is_none() || !grant.permissions.contains(Permission::LibraryRead) {
+    if auth.peer().is_none() || !auth.has(Permission::LibraryRead) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(key) = hex::decode_array::<32>(&key) else {
