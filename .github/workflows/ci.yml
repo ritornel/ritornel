@@ -212,7 +212,8 @@ jobs:
     # The single check for branch protection to require: passes only when
     # `checks` succeeded and either all three OS jobs individually succeeded or
     # the PR was strictly docs-only. Skipped on cancelled runs so a superseded
-    # push does not mark a commit failed.
+    # push does not mark a commit failed. Matched by display name in
+    # retry-runner-wait.yml.
     name: CI passed
     if: ${{ !cancelled() }}
     needs: [checks, linux, macos, windows]
