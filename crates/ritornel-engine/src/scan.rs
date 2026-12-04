@@ -1176,7 +1176,7 @@ impl ScanRun {
         }
         let (model, _) = library.load()?;
         let index: HashMap<i64, usize> = (model.items.iter().enumerate())
-            .map(|(index, item)| (item.id, index))
+            .map(|(index, item)| (item.id.raw(), index))
             .collect();
         let mut replacements = Vec::with_capacity(unjudged.len());
         for (item, payload) in &unjudged {
@@ -1189,7 +1189,7 @@ impl ScanRun {
             };
             replacements.push(Replacement {
                 index,
-                audio,
+                audio: audio.map(ritornel_domain::AudioAssetKey::from_raw),
                 facts: Facts::from_claims(&extract(payload)),
             });
         }

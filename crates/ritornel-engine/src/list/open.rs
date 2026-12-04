@@ -153,13 +153,7 @@ pub(super) fn resolve(connection: &Connection, plan: &Plan, now_ms: i64) -> Resu
 
 /// The canonical key of the artist with this public ID, if there is one.
 fn artist_key(connection: &Connection, artist: Id) -> Result<Option<i64>, Error> {
-    Ok(connection
-        .query_row(
-            "SELECT canonical_id FROM artist WHERE public_id = ?1",
-            [artist.as_bytes()],
-            |row| row.get(0),
-        )
-        .optional()?)
+    super::canonical_id(connection, "artist", artist)
 }
 
 /// Sections from a list in order: a new one wherever the label changes.
@@ -192,13 +186,13 @@ fn artists(connection: &Connection, plan: &Plan) -> Result<(Vec<i64>, Vec<Sectio
     let mut statement = connection.prepare(concat!(
         "SELECT a.id, a.display_name, a.display_sort_name
          FROM artist a
-         WHERE a.redirect_to_id IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
            AND a.id IN (
-             SELECT ca.canonical_id
+             SELECT coalesce(sca.successor_id, acn.artist_id)
              FROM release r
              CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-             CROSS JOIN artist ca ON ca.id = acn.artist_id
-             WHERE r.redirect_to_id IS NULL AND ",
+             LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
         reached_release!("r"),
         ")"
     ))?;
@@ -278,14 +272,15 @@ const RELEASES: &str = concat!(
         (SELECT count(*) FROM artist_credit_name acn
           WHERE acn.artist_credit_id = r.display_artist_credit_id),
         ?1 IS NULL OR EXISTS (
-          SELECT 1 FROM artist_credit_name acn JOIN artist a ON a.id = acn.artist_id
+          SELECT 1 FROM artist_credit_name acn
+          LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
            WHERE acn.artist_credit_id = r.display_artist_credit_id
-             AND a.canonical_id = ?1),
+             AND coalesce(sa.successor_id, acn.artist_id) = ?1),
         rg.display_primary_type, rg.display_secondary_types_json
  FROM release r
  JOIN release_group rg ON rg.id = r.release_group_id
  LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
- WHERE r.redirect_to_id IS NULL AND ",
+ WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
     reached_release!("r")
 );
 
@@ -385,11 +380,12 @@ fn release(row: &rusqlite::Row<'_>) -> Result<Release, Error> {
 fn releases_by(connection: &Connection, artist: i64) -> Result<Vec<i64>, Error> {
     let mut statement = connection.prepare(concat!(
         "SELECT r.id FROM release r
-         WHERE r.redirect_to_id IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
            AND r.display_artist_credit_id IN (
              SELECT acn.artist_credit_id
-             FROM artist_credit_name acn JOIN artist a ON a.id = acn.artist_id
-             WHERE a.canonical_id = ?1)
+             FROM artist_credit_name acn
+             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)
            AND ",
         reached_release!("r")
     ))?;
@@ -407,11 +403,13 @@ fn releases_by(connection: &Connection, artist: i64) -> Result<Vec<i64>, Error> 
 fn releases_crediting(connection: &Connection, artist: i64) -> Result<HashSet<i64>, Error> {
     let mut statement = connection.prepare(concat!(
         "SELECT DISTINCT ta.release_id FROM track_appearance ta
-         WHERE ta.redirect_to_id IS NULL AND ta.release_id IS NOT NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+           AND ta.release_id IS NOT NULL
            AND ta.display_artist_credit_id IN (
              SELECT acn.artist_credit_id
-             FROM artist_credit_name acn JOIN artist a ON a.id = acn.artist_id
-             WHERE a.canonical_id = ?1)
+             FROM artist_credit_name acn
+             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+             WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)
            AND ",
         reached!("ta")
     ))?;
@@ -508,7 +506,9 @@ fn shown_of(releases: &[Release], members: &[usize], display: Option<i64>) -> us
 fn added(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
     let mut statement = connection.prepare(concat!(
         "SELECT release_id, min(display_added_at_ms) FROM track_appearance
-         WHERE redirect_to_id IS NULL AND release_id IS NOT NULL AND ",
+         WHERE NOT EXISTS (
+           SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+         ) AND release_id IS NOT NULL AND ",
         reached!("track_appearance"),
         " GROUP BY release_id"
     ))?;
@@ -866,14 +866,16 @@ fn songs(
         });
     }
     let all = concat!(
-        "SELECT ta.id, ta.release_id, rc.canonical_id, ta.display_title,
+        "SELECT ta.id, ta.release_id, coalesce(sr.successor_id, ta.recording_id), ta.display_title,
                       ta.display_disc_number, ta.display_track_number,
                       ?1 IS NULL OR EXISTS (
-                        SELECT 1 FROM artist_credit_name acn JOIN artist a ON a.id = acn.artist_id
+                        SELECT 1 FROM artist_credit_name acn
+                        LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
                          WHERE acn.artist_credit_id = ta.display_artist_credit_id
-                           AND a.canonical_id = ?1)
-               FROM track_appearance ta JOIN recording rc ON rc.id = ta.recording_id
-               WHERE ta.redirect_to_id IS NULL AND ",
+                           AND coalesce(sa.successor_id, acn.artist_id) = ?1)
+               FROM track_appearance ta
+               LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+               WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta")
     );
     // Songs on no record are found by `track_appearance_release`.
@@ -1032,43 +1034,14 @@ pub(super) fn key_of(
     kind: ListKind,
     id: Id,
 ) -> Result<Option<i64>, Error> {
-    let bytes = id.as_bytes();
-    let found = match kind {
-        ListKind::Artists => connection
-            .query_row(
-                "SELECT canonical_id FROM artist WHERE public_id = ?1",
-                [bytes],
-                |row| row.get(0),
-            )
-            .optional()?,
-        ListKind::Albums => {
-            let group: Option<i64> = connection
-                .query_row(
-                    "SELECT id FROM release_group WHERE public_id = ?1",
-                    [bytes],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match group {
-                Some(group) => Some(group),
-                None => connection
-                    .query_row(
-                        "SELECT -id FROM release WHERE public_id = ?1",
-                        [bytes],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-            }
-        }
-        ListKind::Songs => connection
-            .query_row(
-                "SELECT id FROM track_appearance WHERE public_id = ?1",
-                [bytes],
-                |row| row.get(0),
-            )
-            .optional()?,
-    };
-    Ok(found)
+    match kind {
+        ListKind::Artists => super::canonical_id(connection, "artist", id),
+        ListKind::Albums => match super::canonical_id(connection, "release_group", id)? {
+            Some(group) => Ok(Some(group)),
+            None => Ok(super::canonical_id(connection, "release", id)?.map(|r| -r)),
+        },
+        ListKind::Songs => super::canonical_id(connection, "track_appearance", id),
+    }
 }
 
 enum Filed {
@@ -1118,12 +1091,14 @@ fn filed_under(connection: &Connection, resolved: &View, key: i64) -> Result<Fil
         (ListKind::Albums, _) => concat!(
             "SELECT coalesce(
                (SELECT r.id FROM release r JOIN release_group rg ON rg.id = r.release_group_id
-                 WHERE rg.id = ?1 AND r.id = rg.display_release_id AND r.redirect_to_id IS NULL
+                 WHERE rg.id = ?1 AND r.id = rg.display_release_id
+                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
                    AND ",
             reached_release!("r"),
             "),
                (SELECT min(r.id) FROM release r
-                 WHERE r.release_group_id = ?1 AND r.redirect_to_id IS NULL AND ",
+                 WHERE r.release_group_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
             reached_release!("r"),
             "))"
         ),

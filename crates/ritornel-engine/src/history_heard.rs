@@ -42,20 +42,24 @@ pub(crate) struct ToLink {
 pub(crate) fn library_artists(connection: &Connection) -> Result<HashMap<String, Vec<i64>>, Error> {
     let mut statement = connection.prepare_cached(&format!(
         "SELECT a.id, a.display_name FROM artist a
-         WHERE a.redirect_to_id IS NULL AND a.display_name IS NOT NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
+           AND a.display_name IS NOT NULL
            AND (a.id IN (
-                  SELECT ca.canonical_id FROM release r
+                  SELECT coalesce(sca.successor_id, acn.artist_id) FROM release r
                   JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-                  JOIN artist ca ON ca.id = acn.artist_id
-                  WHERE r.redirect_to_id IS NULL AND {REACHED_RELEASE_R})
+                  LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
+                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+                    AND {REACHED_RELEASE_R})
                 OR a.id IN (
-                  SELECT x.canonical_id FROM heard_artist h JOIN artist x ON x.id = h.artist_id)
+                  SELECT coalesce(sx.successor_id, h.artist_id) FROM heard_artist h
+                  LEFT JOIN entity_successor sx ON sx.entity_id = h.artist_id
+                  WHERE h.artist_id IS NOT NULL)
                 OR a.id IN (
-                  SELECT ca.canonical_id FROM heard_album h
+                  SELECT coalesce(sca.successor_id, acn.artist_id) FROM heard_album h
                   JOIN release r ON r.release_group_id = h.release_group_id
                   JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-                  JOIN artist ca ON ca.id = acn.artist_id
-                  WHERE r.redirect_to_id IS NULL))"
+                  LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
+                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)))"
     ))?;
     let mut by_key: HashMap<String, Vec<i64>> = HashMap::new();
     let mut rows = statement.query([])?;
@@ -86,8 +90,9 @@ pub(crate) fn records_of(
     let mut statement = connection.prepare_cached(&format!(
         "SELECT DISTINCT r.release_group_id, r.display_title FROM release r
          JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-         JOIN artist ca ON ca.id = acn.artist_id
-         WHERE ca.canonical_id = ?1 AND r.redirect_to_id IS NULL
+         LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
+         WHERE coalesce(sca.successor_id, acn.artist_id) = ?1
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
            AND r.display_title IS NOT NULL
            AND ({REACHED_RELEASE_R} OR r.release_group_id IN (
                   SELECT release_group_id FROM heard_album WHERE release_group_id IS NOT NULL))"
@@ -295,10 +300,10 @@ impl<'c> Linker<'c> {
         let artists: Vec<i64> = self
             .connection
             .prepare_cached(
-                "SELECT ca.canonical_id FROM artist_credit_name acn
-                 JOIN artist ca ON ca.id = acn.artist_id
+                "SELECT coalesce(sca.successor_id, acn.artist_id) FROM artist_credit_name acn
+                 LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
                  WHERE acn.artist_credit_id = ?1
-                 GROUP BY ca.canonical_id ORDER BY min(acn.position)",
+                 GROUP BY coalesce(sca.successor_id, acn.artist_id) ORDER BY min(acn.position)",
             )?
             .query_map([credit], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
@@ -332,8 +337,8 @@ impl<'c> Linker<'c> {
             .connection
             .prepare_cached(
                 "SELECT ta.display_artist_credit_id, rc.release_group_id FROM track_appearance ta
-                 LEFT JOIN release r ON r.id = ta.release_id
-                 LEFT JOIN release rc ON rc.id = r.canonical_id
+                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.release_id
+                 LEFT JOIN release rc ON rc.id = coalesce(sr.successor_id, ta.release_id)
                  WHERE ta.id = ?1",
             )?
             .query_row([appearance], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -857,8 +862,9 @@ fn artists(
     let mut statement = connection.prepare(
         "SELECT h.id, ca.id, ca.public_id, ca.display_name, h.name_key, h.name
          FROM heard_artist h
-         LEFT JOIN artist a ON a.id = coalesce(h.artist_id, h.library_artist_id)
-         LEFT JOIN artist ca ON ca.id = a.canonical_id",
+         LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id)
+         LEFT JOIN artist ca
+           ON ca.id = coalesce(sa.successor_id, h.artist_id, h.library_artist_id)",
     )?;
     let mut rows = statement.query([])?;
     let mut library: BTreeMap<i64, Listed<HeardArtist>> = BTreeMap::new();
@@ -940,8 +946,8 @@ fn albums(
                 ha.name_key, ha.name, ca.display_name
          FROM heard_album h
          LEFT JOIN heard_artist ha ON ha.id = h.heard_artist_id
-         LEFT JOIN artist a ON a.id = ha.library_artist_id
-         LEFT JOIN artist ca ON ca.id = a.canonical_id",
+         LEFT JOIN entity_successor sa ON sa.entity_id = ha.library_artist_id
+         LEFT JOIN artist ca ON ca.id = coalesce(sa.successor_id, ha.library_artist_id)",
     )?;
     let mut rows = statement.query([])?;
     let mut records: BTreeMap<i64, Tally> = BTreeMap::new();
@@ -981,10 +987,12 @@ fn albums(
          FROM release_group rg
          LEFT JOIN release shown ON shown.id = coalesce(rg.display_release_id,
            (SELECT r.id FROM release r WHERE r.release_group_id = rg.id
-              AND r.redirect_to_id IS NULL ORDER BY r.id LIMIT 1))
+              AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+            ORDER BY r.id LIMIT 1))
          LEFT JOIN artist_credit credit ON credit.id = shown.display_artist_credit_id
          LEFT JOIN artist first ON first.id = (
-           SELECT a.canonical_id FROM artist_credit_name acn JOIN artist a ON a.id = acn.artist_id
+           SELECT coalesce(sa.successor_id, acn.artist_id) FROM artist_credit_name acn
+           LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
            WHERE acn.artist_credit_id = shown.display_artist_credit_id
            ORDER BY acn.position LIMIT 1)
          WHERE rg.id = ?1",

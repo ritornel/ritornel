@@ -22,14 +22,7 @@ pub(super) fn artist(
     connection: &Connection,
     artist: Id,
 ) -> Result<Option<(ArtistRow, u64)>, Error> {
-    let key: Option<i64> = connection
-        .query_row(
-            "SELECT canonical_id FROM artist WHERE public_id = ?1",
-            [artist.as_bytes()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(key) = key else {
+    let Some(key) = super::canonical_id(connection, "artist", artist)? else {
         return Ok(None);
     };
     let revision = revision(connection)?;
@@ -78,7 +71,8 @@ type Version = (i64, Id, Option<String>, Option<i64>);
 fn versions(connection: &Connection, group: i64) -> Result<Vec<Version>, Error> {
     let mut statement = connection.prepare(concat!(
         "SELECT id, public_id, display_title, display_year FROM release
-         WHERE release_group_id = ?1 AND redirect_to_id IS NULL AND ",
+         WHERE release_group_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id) AND ",
         reached_release!("release"),
         " ORDER BY display_year IS NULL, display_year, id"
     ))?;
@@ -102,14 +96,9 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     // The group, and the release shown.
     let (group_key, release_key) = match album {
         AlbumRef::ReleaseGroup { id } => {
-            let key: Option<i64> = connection
-                .query_row(
-                    "SELECT id FROM release_group WHERE public_id = ?1",
-                    [id.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(key) = key else { return Ok(None) };
+            let Some(key) = super::canonical_id(connection, "release_group", id)? else {
+                return Ok(None);
+            };
             let Some(group) = group(connection, key)? else {
                 return Ok(None);
             };
@@ -128,7 +117,8 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
             let found: Option<(i64, i64)> = connection
                 .query_row(
                     "SELECT c.id, c.release_group_id FROM release r
-                     JOIN release c ON c.id = r.canonical_id
+                     LEFT JOIN entity_successor s ON s.entity_id = r.id
+                     JOIN release c ON c.id = coalesce(s.successor_id, r.id)
                      WHERE r.public_id = ?1",
                     [id.as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -168,7 +158,10 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     // those with one.
     let mut statement = connection.prepare(concat!(
         "SELECT id FROM track_appearance
-         WHERE release_id = ?1 AND redirect_to_id IS NULL AND ",
+         WHERE release_id = ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+           ) AND ",
         reached!("track_appearance"),
         " ORDER BY display_disc_number IS NULL, display_disc_number,
                     display_track_number IS NULL, display_track_number, id"
@@ -199,7 +192,9 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         connection,
         concat!(
             "SELECT id, release_id FROM track_appearance
-             WHERE redirect_to_id IS NULL AND release_id IN ({}) AND ",
+             WHERE NOT EXISTS (
+               SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id
+             ) AND release_id IN ({}) AND ",
             reached!("track_appearance")
         ),
         &others,

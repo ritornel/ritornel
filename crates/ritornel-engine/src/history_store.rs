@@ -17,6 +17,9 @@ use ritornel_domain::history::{
     EndReason, Import, Inputs, Listen, Play, PlayRule, Received, RecordingOverride, StartReason,
     Verb, Window, ZonePeriod,
 };
+use ritornel_domain::key::{
+    EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
+};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -343,11 +346,11 @@ const LISTEN_COLUMNS: &str = "o.id, o.endpoint_id, o.source_key, o.listener_id, 
 fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
     let text = |column: usize| -> rusqlite::Result<String> { row.get(column) };
     Ok(Listen {
-        observation: row.get(0)?,
-        endpoint: row.get(1)?,
+        observation: ObservationKey::from_raw(row.get(0)?),
+        endpoint: EndpointKey::from_raw(row.get(1)?),
         source_key: row.get(2)?,
-        listener: row.get(3)?,
-        source_item: row.get(4)?,
+        listener: ListenerKey::from_raw(row.get(3)?),
+        source_item: SourceItemKey::from_raw(row.get(4)?),
         received: Received {
             received_at_ms: row.get(5)?,
             sent_mono_ms: row.get(6)?,
@@ -450,10 +453,10 @@ fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
     let host_clock_ms: Option<i64> = row.get(10)?;
     let log_clock: String = row.get(11)?;
     Ok(DeviceLine {
-        observation: row.get(0)?,
-        endpoint: row.get(1)?,
-        listener: row.get(2)?,
-        source_item: row.get(3)?,
+        observation: ObservationKey::from_raw(row.get(0)?),
+        endpoint: EndpointKey::from_raw(row.get(1)?),
+        listener: ListenerKey::from_raw(row.get(2)?),
+        source_item: SourceItemKey::from_raw(row.get(3)?),
         ended_wall_s: row.get(4)?,
         position_ms: row.get(5)?,
         length_ms: row.get(6)?,
@@ -494,10 +497,10 @@ const COUNTER_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item
 
 fn device_counter(row: &Row<'_>) -> rusqlite::Result<DeviceCounter> {
     Ok(DeviceCounter {
-        observation: row.get(0)?,
-        endpoint: row.get(1)?,
-        listener: row.get(2)?,
-        source_item: row.get(3)?,
+        observation: ObservationKey::from_raw(row.get(0)?),
+        endpoint: EndpointKey::from_raw(row.get(1)?),
+        listener: ListenerKey::from_raw(row.get(2)?),
+        source_item: SourceItemKey::from_raw(row.get(3)?),
         not_before_ms: row.get(4)?,
         not_after_ms: row.get(5)?,
     })
@@ -550,20 +553,25 @@ pub enum CorrectionTargets {
 pub(crate) fn bindings(
     connection: &Connection,
     only: Option<&BTreeSet<i64>>,
-) -> Result<HashMap<i64, Binding>, Error> {
-    const BINDING: &str = "SELECT a.source_item_id, r.canonical_id,
-                CASE WHEN r_ta.canonical_id = r.canonical_id THEN ta.canonical_id END
-         FROM assignment a JOIN recording r ON r.id = a.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
-         LEFT JOIN track_appearance ta_canon ON ta_canon.id = ta.canonical_id
-         LEFT JOIN recording r_ta ON r_ta.id = ta_canon.recording_id
+) -> Result<HashMap<SourceItemKey, Binding>, Error> {
+    const BINDING: &str = "SELECT a.source_item_id,
+                coalesce(sr.successor_id, a.recording_id),
+                CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
+                          = coalesce(sr.successor_id, a.recording_id)
+                     THEN coalesce(sta.successor_id, a.appearance_id) END
+         FROM assignment a
+         LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+         LEFT JOIN track_appearance ta_canon
+           ON ta_canon.id = coalesce(sta.successor_id, a.appearance_id)
+         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          WHERE a.superseded_at_ms IS NULL";
-    let binding = |row: &Row<'_>| -> rusqlite::Result<(i64, Binding)> {
+    let binding = |row: &Row<'_>| -> rusqlite::Result<(SourceItemKey, Binding)> {
         Ok((
-            row.get(0)?,
+            SourceItemKey::from_raw(row.get(0)?),
             Binding {
-                recording: row.get(1)?,
-                appearance: row.get(2)?,
+                recording: RecordingKey::from_raw(row.get(1)?),
+                appearance: row.get::<_, Option<i64>>(2)?.map(TrackKey::from_raw),
             },
         ))
     };
@@ -586,15 +594,19 @@ pub(crate) fn bindings(
 pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT c.observation_id, c.verb, c.target_endpoint_id, c.target_from_utc_ms,
-                c.target_to_utc_ms, cr.correction_id IS NOT NULL, r.canonical_id,
-                CASE WHEN r_ta.canonical_id = r.canonical_id THEN ta_canon.id ELSE NULL END,
+                c.target_to_utc_ms, cr.correction_id IS NOT NULL,
+                coalesce(sr.successor_id, cr.recording_id),
+                CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
+                          = coalesce(sr.successor_id, cr.recording_id)
+                     THEN ta_canon.id ELSE NULL END,
                 cr.source_item_id, t.target_observation_id
          FROM observation_correction c
          LEFT JOIN correction_recording cr ON cr.correction_id = c.observation_id
-         LEFT JOIN recording r ON r.id = cr.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = cr.appearance_id
-         LEFT JOIN track_appearance ta_canon ON ta_canon.id = ta.canonical_id
-         LEFT JOIN recording r_ta ON r_ta.id = ta_canon.recording_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = cr.recording_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = cr.appearance_id
+         LEFT JOIN track_appearance ta_canon
+           ON ta_canon.id = coalesce(sta.successor_id, cr.appearance_id)
+         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          LEFT JOIN correction_target t ON t.correction_id = c.observation_id
          ORDER BY c.observation_id, t.target_observation_id",
     )?;
@@ -628,25 +640,27 @@ pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Er
         ) = row?;
         let verb = Verb::parse(&verb).ok_or(Error::Corrupt("a correction's verb"))?;
         let window = endpoint.map(|endpoint| Window {
-            endpoint,
+            endpoint: EndpointKey::from_raw(endpoint),
             from_ms,
             to_ms,
-            source_item,
+            source_item: source_item.map(SourceItemKey::from_raw),
         });
         let recording = has_recording.then(|| RecordingOverride {
             binding: recording.map(|recording| Binding {
-                recording,
-                appearance,
+                recording: RecordingKey::from_raw(recording),
+                appearance: appearance.map(TrackKey::from_raw),
             }),
         });
         let correction = by_id.entry(observation).or_insert_with(|| Correction {
-            observation,
+            observation: ObservationKey::from_raw(observation),
             verb,
             targets: Vec::new(),
             window,
             recording,
         });
-        correction.targets.extend(target);
+        correction
+            .targets
+            .extend(target.map(ObservationKey::from_raw));
     }
     Ok(by_id.into_values().collect())
 }
@@ -658,7 +672,7 @@ pub(crate) fn zone_periods(connection: &Connection) -> Result<Vec<ZonePeriod>, E
     )?;
     let rows = statement.query_map([], |row| {
         Ok(ZonePeriod {
-            listener: row.get(0)?,
+            listener: ListenerKey::from_raw(row.get(0)?),
             zone: row.get(1)?,
             from_ms: row.get(2)?,
             to_ms: row.get(3)?,
@@ -812,10 +826,13 @@ fn shifted_read_excluded(connection: &Connection) -> Result<BTreeSet<i64>, Error
     let relevant: Vec<Correction> = corrections(connection)?
         .into_iter()
         .filter(|correction| {
-            correction.verb == Verb::Revoke || shifted_ids.contains(&correction.observation)
+            correction.verb == Verb::Revoke || shifted_ids.contains(&correction.observation.raw())
         })
         .collect();
-    Ok(derive::excluded(&relevant))
+    Ok(derive::excluded(&relevant)
+        .into_iter()
+        .map(ObservationKey::raw)
+        .collect())
 }
 
 /// The imports with these observation IDs, or every import, each with the
@@ -873,12 +890,12 @@ fn imports(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<
                     echo_candidates(connection, endpoint, played_at_ms, &artist, &title)?
                 };
                 Ok(Import {
-                    observation,
-                    endpoint,
-                    listener,
-                    source_item,
+                    observation: ObservationKey::from_raw(observation),
+                    endpoint: EndpointKey::from_raw(endpoint),
+                    listener: ListenerKey::from_raw(listener),
+                    source_item: SourceItemKey::from_raw(source_item),
                     played_at_ms,
-                    echo_of,
+                    echo_of: echo_of.into_iter().map(ObservationKey::from_raw).collect(),
                     key,
                     artist,
                     title,
@@ -1043,7 +1060,7 @@ fn link_plays(
         let Some(&(head, _)) = play.observations.first() else {
             continue;
         };
-        let (endpoint, key) = keys(connection, head)?;
+        let (endpoint, key) = keys(connection, head.raw())?;
         let time = &play.time;
         let local = time.local;
         connection
@@ -1061,10 +1078,10 @@ fn link_plays(
             )?
             .execute(rusqlite::params![
                 play_id(&endpoint, &key),
-                play.listener,
-                play.recording,
-                play.appearance,
-                play.source_item,
+                play.listener.raw(),
+                play.recording.map(RecordingKey::raw),
+                play.appearance.map(TrackKey::raw),
+                play.source_item.raw(),
                 time.event_at_ms,
                 time.anchor.as_str(),
                 time.clock_basis.as_str(),
@@ -1095,15 +1112,15 @@ fn link_plays(
         let event = connection.last_insert_rowid();
         heard.link(&crate::history_heard::ToLink {
             event,
-            listener: play.listener,
-            recording: play.recording,
-            appearance: play.appearance,
-            primary: head,
+            listener: play.listener.raw(),
+            recording: play.recording.map(RecordingKey::raw),
+            appearance: play.appearance.map(TrackKey::raw),
+            primary: head.raw(),
             counted: play.counts && !play.excluded,
             local_date: local.map(|local| local.date),
             at_ms: time.event_at_ms,
         })?;
-        let joined: HashMap<i64, derive::Joined> = play.joined.iter().copied().collect();
+        let joined: HashMap<ObservationKey, derive::Joined> = play.joined.iter().copied().collect();
         for (observation, role) in &play.observations {
             connection
                 .prepare_cached(
@@ -1113,7 +1130,7 @@ fn link_plays(
                 )?
                 .execute((
                     event,
-                    observation,
+                    observation.raw(),
                     role.as_str(),
                     joined.get(observation).map(|joined| joined.as_str()),
                     write.rev(),
@@ -1229,13 +1246,16 @@ pub(crate) fn rederive(
     let streams = crate::history_streams::streams(connection, Some(&around))?;
     let items: BTreeSet<i64> = listens
         .iter()
-        .map(|listen| listen.source_item)
-        .chain(imports.iter().map(|import| import.source_item))
-        .chain(lines.iter().map(|line| line.source_item))
-        .chain(counters.iter().map(|counter| counter.source_item))
-        .chain(streams.iter().map(|stream| stream.source_item))
+        .map(|listen| listen.source_item.raw())
+        .chain(imports.iter().map(|import| import.source_item.raw()))
+        .chain(lines.iter().map(|line| line.source_item.raw()))
+        .chain(counters.iter().map(|counter| counter.source_item.raw()))
+        .chain(streams.iter().map(|stream| stream.source_item.raw()))
         .collect();
-    let tracks: BTreeSet<i64> = streams.iter().map(|stream| stream.source_item).collect();
+    let tracks: BTreeSet<i64> = streams
+        .iter()
+        .map(|stream| stream.source_item.raw())
+        .collect();
     let plays = derive::derive(&Inputs {
         listens: &listens,
         imports: &imports,
@@ -1334,10 +1354,10 @@ fn derived(connection: &Connection) -> Result<Vec<String>, Error> {
 fn window_where(window: Window, time_column: &str) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     let mut clauses = vec!["o.endpoint_id = ?".to_owned()];
-    let mut params = vec![Value::Integer(window.endpoint)];
+    let mut params = vec![Value::Integer(window.endpoint.raw())];
     if let Some(item) = window.source_item {
         clauses.push("o.source_item_id = ?".to_owned());
-        params.push(Value::Integer(item));
+        params.push(Value::Integer(item.raw()));
     }
     if let Some(from) = window.from_ms {
         clauses.push(format!("{time_column} >= ?"));
@@ -1547,8 +1567,10 @@ fn correction_affected_observations(
     correction: i64,
 ) -> Result<BTreeSet<i64>, Error> {
     let all = corrections(connection)?;
-    let by_id: HashMap<i64, &Correction> =
-        all.iter().map(|entry| (entry.observation, entry)).collect();
+    let by_id: HashMap<i64, &Correction> = all
+        .iter()
+        .map(|entry| (entry.observation.raw(), entry))
+        .collect();
     let mut seen_corrections = BTreeSet::new();
     let mut todo = vec![correction];
     let mut affected = BTreeSet::new();
@@ -1560,10 +1582,10 @@ fn correction_affected_observations(
             continue;
         };
         if entry.verb == Verb::Revoke {
-            todo.extend(entry.targets.iter().copied());
+            todo.extend(entry.targets.iter().map(|t| t.raw()));
             continue;
         }
-        affected.extend(entry.targets.iter().copied());
+        affected.extend(entry.targets.iter().map(|t| t.raw()));
         if let Some(window) = entry.window {
             affected.extend(window_observations(connection, window)?);
         }
@@ -1587,9 +1609,11 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
             .filter_map(|entry| {
                 let chosen = entry.recording?;
                 Some((
-                    entry.observation,
-                    chosen.binding.map(|binding| binding.recording),
-                    chosen.binding.and_then(|binding| binding.appearance),
+                    entry.observation.raw(),
+                    chosen.binding.map(|binding| binding.recording.raw()),
+                    chosen
+                        .binding
+                        .and_then(|binding| binding.appearance.map(TrackKey::raw)),
                 ))
             })
             .collect()
@@ -1602,13 +1626,16 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
              JOIN play_event_observation peo ON peo.play_event_id = pe.id
              LEFT JOIN assignment a ON a.source_item_id = pe.source_item_id
                                    AND a.superseded_at_ms IS NULL
-             LEFT JOIN recording r ON r.id = a.recording_id
-             LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
-             LEFT JOIN track_appearance ta_canon ON ta_canon.id = ta.canonical_id
-             LEFT JOIN recording r_ta ON r_ta.id = ta_canon.recording_id
-             WHERE pe.recording_id IS NOT r.canonical_id
+             LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+             LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+             LEFT JOIN track_appearance ta_canon
+               ON ta_canon.id = coalesce(sta.successor_id, a.appearance_id)
+             LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
+             WHERE pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
                 OR pe.appearance_id IS NOT
-                   (CASE WHEN r_ta.canonical_id = r.canonical_id THEN ta.canonical_id END)",
+                   (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
+                              = coalesce(sr.successor_id, a.recording_id)
+                         THEN coalesce(sta.successor_id, a.appearance_id) END)",
         )?;
         let rows = statement.query_map([], |row| row.get(0))?;
         return Ok(rows.collect::<Result<_, _>>()?);
@@ -1698,17 +1725,20 @@ fn stale_bindings(connection: &Connection) -> Result<BTreeSet<i64>, Error> {
          LEFT JOIN winner w ON w.play_event_id = pe.id AND w.rn = 1
          LEFT JOIN assignment a ON a.source_item_id = pe.source_item_id
                                AND a.superseded_at_ms IS NULL
-         LEFT JOIN recording r ON r.id = a.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
-         LEFT JOIN track_appearance ta_canon ON ta_canon.id = ta.canonical_id
-         LEFT JOIN recording r_ta ON r_ta.id = ta_canon.recording_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
+         LEFT JOIN track_appearance ta_canon
+           ON ta_canon.id = coalesce(sta.successor_id, a.appearance_id)
+         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
          JOIN play_event_observation peo ON peo.play_event_id = pe.id
          WHERE (w.play_event_id IS NOT NULL
                 AND (pe.recording_id IS NOT w.want_rec OR pe.appearance_id IS NOT w.want_app))
             OR (w.play_event_id IS NULL
-                AND (pe.recording_id IS NOT r.canonical_id
+                AND (pe.recording_id IS NOT coalesce(sr.successor_id, a.recording_id)
                      OR pe.appearance_id IS NOT
-                        (CASE WHEN r_ta.canonical_id = r.canonical_id THEN ta.canonical_id END)))",
+                        (CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
+                                   = coalesce(sr.successor_id, a.recording_id)
+                              THEN coalesce(sta.successor_id, a.appearance_id) END)))",
     )?;
     let rows = statement.query_map([encoded], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -2517,10 +2547,15 @@ impl LibraryStore {
                    AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date IS NOT NULL
                    AND pe.recording_id IN (
                      SELECT r.id FROM artist a
+                     LEFT JOIN entity_successor sa ON sa.entity_id = a.id
                      JOIN artist_credit_name acn ON acn.artist_id = a.id
                      JOIN recording r ON r.display_artist_credit_id = acn.artist_credit_id
-                     WHERE a.canonical_id = (SELECT canonical_id FROM artist WHERE public_id = ?2)
-                       AND r.redirect_to_id IS NULL)
+                     WHERE coalesce(sa.successor_id, a.id) = (
+                       SELECT coalesce(sa2.successor_id, a2.id) FROM artist a2
+                       LEFT JOIN entity_successor sa2 ON sa2.entity_id = a2.id
+                       WHERE a2.public_id = ?2
+                     )
+                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id))
                  GROUP BY year ORDER BY year",
             )?;
             let rows = statement.query_map((listener.as_bytes(), artist.as_bytes()), |row| {
@@ -2609,7 +2644,9 @@ impl LibraryStore {
                 Some(id) => Some(
                     connection
                         .query_row(
-                            "SELECT id, canonical_id FROM recording WHERE public_id = ?1",
+                            "SELECT r.id, coalesce(s.successor_id, r.id) FROM recording r
+                             LEFT JOIN entity_successor s ON s.entity_id = r.id
+                             WHERE r.public_id = ?1",
                             [id.as_bytes()],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
@@ -2623,9 +2660,10 @@ impl LibraryStore {
                     (Some((_, rec_canonical)), Some(app_id)) => {
                         let found: Option<(i64, i64, i64)> = connection
                             .query_row(
-                                "SELECT ta.id, ta.recording_id, r.canonical_id
+                                "SELECT ta.id, ta.recording_id,
+                                        coalesce(s.successor_id, ta.recording_id)
                                  FROM track_appearance ta
-                                 JOIN recording r ON r.id = ta.recording_id
+                                 LEFT JOIN entity_successor s ON s.entity_id = ta.recording_id
                                  WHERE ta.public_id = ?1",
                                 [app_id.as_bytes()],
                                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -2641,7 +2679,7 @@ impl LibraryStore {
                         }
                         // Like an assignment, an appearance keeps its own
                         // recording_id (satisfying the composite FK), and reads
-                        // follow recording.canonical_id.
+                        // follow `entity_successor`.
                         (Some(app_rec), Some(app_row))
                     }
                     (Some((rec_row, _)), None) => (Some(rec_row), None),
@@ -2707,10 +2745,10 @@ impl LibraryStore {
                     (
                         Vec::new(),
                         Some(Window {
-                            endpoint: endpoint_row,
+                            endpoint: EndpointKey::from_raw(endpoint_row),
                             from_ms,
                             to_ms,
-                            source_item: source_item_row,
+                            source_item: source_item_row.map(SourceItemKey::from_raw),
                         }),
                     )
                 }
@@ -2746,7 +2784,7 @@ impl LibraryStore {
                  VALUES (?1, 'set_recording', ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     correction_obs,
-                    window_row.map(|window| window.endpoint),
+                    window_row.map(|window| window.endpoint.raw()),
                     window_row.and_then(|window| window.from_ms),
                     window_row.and_then(|window| window.to_ms),
                     note,
@@ -2762,7 +2800,7 @@ impl LibraryStore {
                     correction_obs,
                     recording_row,
                     appearance_row,
-                    window_row.and_then(|window| window.source_item),
+                    window_row.and_then(|window| window.source_item.map(SourceItemKey::raw)),
                     write.rev(),
                 ],
             )?;

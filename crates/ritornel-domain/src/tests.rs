@@ -5,14 +5,18 @@
 //! asks for a key and records each new assignment, so a test can resolve
 //! the same library again and see that nothing changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use proptest::prelude::*;
 
 use crate::extract::Facts;
+use crate::key::{
+    ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EntityKey, ImageKey, Key, KeyTag,
+    RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey,
+};
 use crate::library::{
     AcrossAlbums, ArtistKeyKind, Current, Decision, ExistingArtistKey, ExistingCredit,
-    ExistingRelease, Item, Kind, Library, Method, Ref, Resolution, WithheldCause,
+    ExistingRelease, Item, Kind, Library, MetadataEdit, Method, Ref, Resolution, WithheldCause,
 };
 use crate::normalize::NORMALIZER_VERSION;
 use crate::resolve::{Policy, Replacement, judge_replacements, markers_of};
@@ -60,12 +64,18 @@ impl File {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct World {
     pub(crate) library: Library,
     next: i64,
+    rev: i64,
+    next_decision: i64,
+    /// Live membership as of the end of the previous settle, so retiring a
+    /// file between settles still records its departed entity in
+    /// `emptied_memory`.
+    last_live: HashMap<(Kind, EntityKey), Vec<SourceItemKey>>,
     /// What each row shows, as the projector last wrote it.
-    shown: BTreeMap<(Kind, i64), String>,
+    shown: BTreeMap<(Kind, EntityKey), String>,
     /// The policy it settles by: the one scans use unless a test says
     /// otherwise.
     policy: Policy,
@@ -80,13 +90,14 @@ impl World {
         }
     }
 
-    pub(crate) fn add(&mut self, file: File) -> i64 {
+    pub(crate) fn add(&mut self, file: File) -> SourceItemKey {
         self.next += 1;
+        let id = SourceItemKey::from_raw(self.next);
         let (folder, _) = file.path.rsplit_once('/').unwrap_or(("", file.path));
         self.library.items.push(Item {
-            id: self.next,
+            id,
             folder: format!("main/{folder}"),
-            audio: Some(file.audio),
+            audio: Some(AudioAssetKey::from_raw(file.audio)),
             lossless: true,
             retired: false,
             first_seen_ms: self.next,
@@ -94,31 +105,87 @@ impl World {
             facts: file.facts,
             held: Vec::new(),
             current: None,
-            prior: None,
-            prior_recording: None,
         });
-        self.next
+        id
     }
 
-    fn row(&mut self, r: Ref) -> i64 {
+    fn edit(&mut self, kind: Kind, entity: impl Into<EntityKey>, field: &str, value: &str) {
+        self.next_decision += 1;
+        let entity = entity.into();
+        self.library
+            .edits
+            .retain(|e| !(e.kind == kind && e.entity == entity && e.field == field));
+        self.library.edits.push(MetadataEdit {
+            decision_id: DecisionKey::from_raw(self.next_decision),
+            kind,
+            entity,
+            field: field.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+
+    fn row<T: KeyTag>(&mut self, r: Ref<Key<T>>) -> Key<T> {
         match r {
             Ref::Row(row) => row,
             Ref::New(_) => {
                 self.next += 1;
-                self.next
+                Key::from_raw(self.next)
             }
         }
     }
 
+    fn live_members(&self) -> HashMap<(Kind, EntityKey), Vec<SourceItemKey>> {
+        let mut out: HashMap<(Kind, EntityKey), Vec<SourceItemKey>> = HashMap::new();
+        for item in &self.library.items {
+            if item.retired {
+                continue;
+            }
+            let Some(current) = item.current else {
+                continue;
+            };
+            out.entry((Kind::Recording, current.recording.into()))
+                .or_default()
+                .push(item.id);
+            if let Some(app) = current.appearance {
+                out.entry((Kind::TrackAppearance, app.into()))
+                    .or_default()
+                    .push(item.id);
+                if let Some((_, Some(rel))) = self.library.appearances.get(&app) {
+                    out.entry((Kind::Release, (*rel).into()))
+                        .or_default()
+                        .push(item.id);
+                    if let Some(existing) = self.library.releases.get(rel) {
+                        out.entry((Kind::ReleaseGroup, existing.group.into()))
+                            .or_default()
+                            .push(item.id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Resolves, and writes what the resolution asks for.
     pub(crate) fn settle(&mut self) -> Resolution {
+        self.rev += 1;
+        let mut before = self.live_members();
+        for (key, items) in &self.last_live {
+            before.entry(*key).or_insert_with(|| items.clone());
+        }
         let resolution = catalog::resolve(&self.library, &self.policy);
-        let recordings: Vec<i64> = resolution
+        let mut created: HashSet<(Kind, EntityKey)> = HashSet::new();
+        let recordings: Vec<RecordingKey> = resolution
             .recordings
             .iter()
-            .map(|out| self.row(out.r))
+            .map(|out| {
+                let key = self.row(out.r);
+                if matches!(out.r, Ref::New(_)) {
+                    created.insert((Kind::Recording, key.into()));
+                }
+                key
+            })
             .collect();
-        let artists: Vec<i64> = resolution
+        let artists: Vec<ArtistIdKey> = resolution
             .artists
             .iter()
             .map(|out| self.row(out.r))
@@ -149,9 +216,10 @@ impl World {
                     });
                 }
             }
-            self.shown.insert((Kind::Artist, *row), out.name.clone());
+            self.shown
+                .insert((Kind::Artist, (*row).into()), out.name.clone());
         }
-        let credits: Vec<i64> = resolution
+        let credits: Vec<CreditKey> = resolution
             .credits
             .iter()
             .map(|out| self.row(out.r))
@@ -169,25 +237,37 @@ impl World {
                 });
             }
         }
-        let groups: Vec<i64> = resolution
+        let groups: Vec<ReleaseGroupKey> = resolution
             .groups
             .iter()
-            .map(|out| self.row(out.r))
+            .map(|out| {
+                let key = self.row(out.r);
+                if matches!(out.r, Ref::New(_)) {
+                    created.insert((Kind::ReleaseGroup, key.into()));
+                }
+                key
+            })
             .collect();
         for (out, row) in resolution.groups.iter().zip(&groups) {
             self.library.groups.entry(*row).or_default();
             self.shown.insert(
-                (Kind::ReleaseGroup, *row),
+                (Kind::ReleaseGroup, (*row).into()),
                 format!(
                     "{:?} {:?} {:?} shows {:?}",
                     out.primary_type, out.secondary_types, out.first_date, out.display_release
                 ),
             );
         }
-        let releases: Vec<i64> = resolution
+        let releases: Vec<ReleaseKey> = resolution
             .releases
             .iter()
-            .map(|out| self.row(out.r))
+            .map(|out| {
+                let key = self.row(out.r);
+                if matches!(out.r, Ref::New(_)) {
+                    created.insert((Kind::Release, key.into()));
+                }
+                key
+            })
             .collect();
         for (out, row) in resolution.releases.iter().zip(&releases) {
             let chosen_group = self
@@ -198,13 +278,12 @@ impl World {
             self.library.releases.insert(
                 *row,
                 ExistingRelease {
-                    canonical: *row,
                     chosen_group,
                     group: groups[out.group],
                 },
             );
             self.shown.insert(
-                (Kind::Release, *row),
+                (Kind::Release, (*row).into()),
                 format!(
                     "{:?} by {:?} {:?}",
                     out.title,
@@ -213,14 +292,20 @@ impl World {
                 ),
             );
         }
-        let recording = |r: Ref| match r {
+        let recording = |r: Ref<RecordingKey>| match r {
             Ref::Row(row) => row,
             Ref::New(at) => recordings[at],
         };
-        let appearances: Vec<i64> = resolution
+        let appearances: Vec<TrackKey> = resolution
             .appearances
             .iter()
-            .map(|out| self.row(out.r))
+            .map(|out| {
+                let key = self.row(out.r);
+                if matches!(out.r, Ref::New(_)) {
+                    created.insert((Kind::TrackAppearance, key.into()));
+                }
+                key
+            })
             .collect();
         for (out, row) in resolution.appearances.iter().zip(&appearances) {
             self.library.appearances.insert(
@@ -228,7 +313,7 @@ impl World {
                 (recording(out.recording), out.release.map(|at| releases[at])),
             );
             self.shown.insert(
-                (Kind::TrackAppearance, *row),
+                (Kind::TrackAppearance, (*row).into()),
                 format!("{:?} {:?}.{:?}", out.title, out.disc, out.track),
             );
         }
@@ -254,6 +339,26 @@ impl World {
                     .is_some(),
             });
         }
+        let after = self.live_members();
+        for key in created {
+            if let Some(items) = after.get(&key) {
+                self.library
+                    .origin_memory
+                    .entry(key)
+                    .or_insert_with(|| items.clone());
+            }
+        }
+        for key in after.keys() {
+            self.library.emptied_memory.remove(key);
+        }
+        for (key, departed) in before {
+            if !after.contains_key(&key) && !departed.is_empty() {
+                self.library
+                    .emptied_memory
+                    .insert(key, (self.rev, departed));
+            }
+        }
+        self.last_live = after;
         resolution
     }
 
@@ -267,17 +372,19 @@ impl World {
             "{:#?}",
             again.items
         );
-        let new = |r: &Ref| matches!(r, Ref::New(_));
-        assert!(again.recordings.iter().all(|out| !new(&out.r)));
-        assert!(again.releases.iter().all(|out| !new(&out.r)));
-        assert!(again.groups.iter().all(|out| !new(&out.r)));
-        assert!(again.appearances.iter().all(|out| !new(&out.r)));
-        assert!(again.artists.iter().all(|out| !new(&out.r)));
-        assert!(again.credits.iter().all(|out| !new(&out.r)));
+        fn is_new<T>(r: &Ref<T>) -> bool {
+            matches!(r, Ref::New(_))
+        }
+        assert!(again.recordings.iter().all(|out| !is_new(&out.r)));
+        assert!(again.releases.iter().all(|out| !is_new(&out.r)));
+        assert!(again.groups.iter().all(|out| !is_new(&out.r)));
+        assert!(again.appearances.iter().all(|out| !is_new(&out.r)));
+        assert!(again.artists.iter().all(|out| !is_new(&out.r)));
+        assert!(again.credits.iter().all(|out| !is_new(&out.r)));
         assert_eq!(self.shown, shown);
     }
 
-    fn item(&self, id: i64) -> &Item {
+    fn item(&self, id: SourceItemKey) -> &Item {
         self.library
             .items
             .iter()
@@ -285,20 +392,20 @@ impl World {
             .unwrap()
     }
 
-    fn recording(&self, id: i64) -> i64 {
+    fn recording(&self, id: SourceItemKey) -> RecordingKey {
         self.item(id).current.unwrap().recording
     }
 
-    fn release(&self, id: i64) -> Option<i64> {
+    fn release(&self, id: SourceItemKey) -> Option<ReleaseKey> {
         self.library.appearances[&self.item(id).current.unwrap().appearance.unwrap()].1
     }
 
-    fn group(&self, id: i64) -> i64 {
+    fn group(&self, id: SourceItemKey) -> ReleaseGroupKey {
         self.library.releases[&self.release(id).unwrap()].group
     }
 }
 
-fn decision(resolution: &Resolution, id: i64) -> &crate::library::Decision {
+fn decision(resolution: &Resolution, id: SourceItemKey) -> &crate::library::Decision {
     resolution
         .items
         .iter()
@@ -316,7 +423,7 @@ fn album(
     artist: &str,
     title: &str,
     audio: i64,
-) -> Vec<i64> {
+) -> Vec<SourceItemKey> {
     let names = ["Paper Kites", "Low Tide", "Harbour Lights"];
     names
         .iter()
@@ -422,21 +529,23 @@ fn an_untagged_remaster_binds_by_tags_and_duration_and_joins_its_originals_group
 #[test]
 fn two_self_titled_albums_stay_apart() {
     let mut world = World::under(Policy::v1());
-    let add = |world: &mut World, folder: &'static str, songs: [&str; 2], audio| -> Vec<i64> {
-        songs
-            .iter()
-            .enumerate()
-            .map(|(n, song)| {
-                let path: &'static str = Box::leak(format!("{folder}/{n}.flac").into_boxed_str());
-                world.add(
-                    file(path, audio + n as i64)
-                        .song(song, "Ninefold", 180)
-                        .on("Ninefold", None, n as i64 + 1)
-                        .by("Ninefold"),
-                )
-            })
-            .collect()
-    };
+    let add =
+        |world: &mut World, folder: &'static str, songs: [&str; 2], audio| -> Vec<SourceItemKey> {
+            songs
+                .iter()
+                .enumerate()
+                .map(|(n, song)| {
+                    let path: &'static str =
+                        Box::leak(format!("{folder}/{n}.flac").into_boxed_str());
+                    world.add(
+                        file(path, audio + n as i64)
+                            .song(song, "Ninefold", 180)
+                            .on("Ninefold", None, n as i64 + 1)
+                            .by("Ninefold"),
+                    )
+                })
+                .collect()
+        };
     let blue = add(
         &mut world,
         "Ninefold/Ninefold (1994)",
@@ -522,7 +631,7 @@ fn under_policy_1_a_song_on_an_album_and_on_a_compilation_is_one_recording() {
 #[test]
 fn an_album_of_many_artists_with_no_album_artist_is_one_release_by_various_artists() {
     let mut world = World::default();
-    let ids: Vec<i64> = [
+    let ids: Vec<SourceItemKey> = [
         ("Glass Pier", "Ada Wren"),
         ("Salt Road", "Ninefold"),
         ("Third Rail", "Moss Arcade"),
@@ -633,7 +742,7 @@ fn albums_whose_files_name_no_artist_are_one_unknown_artists() {
 /// grouped as it was when it was shown as Various Artists'.
 #[test]
 fn an_album_shown_as_unknown_artists_is_formed_and_grouped_as_before() {
-    let credit_of = |resolution: &Resolution, world: &World, id: i64| {
+    let credit_of = |resolution: &Resolution, world: &World, id: SourceItemKey| {
         let row = world.release(id).unwrap();
         let release = resolution
             .releases
@@ -1125,7 +1234,7 @@ fn artists_bind_by_id_then_by_exact_normalised_name_and_strings_are_not_parsed()
     world.assert_settled();
 }
 
-fn name_key(artist: i64, value: &str, version: i64) -> ExistingArtistKey {
+fn name_key(artist: ArtistIdKey, value: &str, version: i64) -> ExistingArtistKey {
     ExistingArtistKey {
         kind: ArtistKeyKind::Name,
         value: value.to_owned(),
@@ -1140,7 +1249,7 @@ fn after_a_change_of_normaliser_an_artist_takes_its_own_row_before_another_s() {
     world.add(file("A/1.flac", 1).song("Lanterns", "Tin-Harbour", 200));
     world.add(file("B/1.flac", 2).song("Salt Road", "Tin & Harbour", 200));
     world.settle();
-    let rows: Vec<i64> = world
+    let rows: Vec<ArtistIdKey> = world
         .library
         .artist_keys
         .iter()
@@ -1154,7 +1263,7 @@ fn after_a_change_of_normaliser_an_artist_takes_its_own_row_before_another_s() {
     ];
     world.library.artist_keys_by = Some(1);
     let resolution = world.settle();
-    let found: Vec<(Ref, &str)> = resolution
+    let found: Vec<(Ref<ArtistIdKey>, &str)> = resolution
         .artists
         .iter()
         .map(|out| (out.r, out.name.as_str()))
@@ -1176,11 +1285,15 @@ fn after_a_change_of_normaliser_no_artist_takes_a_row_by_today_s_key() {
     world.add(file("A/3.flac", 3).song("Three", "Tin & Harbour", 200));
     // As normaliser 1 left them: the first two one artist, "tinharbour",
     // and the third another, "tin harbour".
-    world.library.artist_keys = vec![name_key(1, "tinharbour", 1), name_key(2, "tin harbour", 1)];
+    let (a1, a2) = (ArtistIdKey::from_raw(1), ArtistIdKey::from_raw(2));
+    world.library.artist_keys = vec![
+        name_key(a1, "tinharbour", 1),
+        name_key(a2, "tin harbour", 1),
+    ];
     world.next = 10;
     world.library.artist_keys_by = Some(1);
     let resolution = world.settle();
-    let found: Vec<(Ref, &str)> = resolution
+    let found: Vec<(Ref<ArtistIdKey>, &str)> = resolution
         .artists
         .iter()
         .map(|out| (out.r, out.name.as_str()))
@@ -1190,9 +1303,9 @@ fn after_a_change_of_normaliser_no_artist_takes_a_row_by_today_s_key() {
     assert_eq!(
         found,
         [
-            (Ref::Row(1), "Tin'Harbour"),
+            (Ref::Row(a1), "Tin'Harbour"),
             (Ref::New(1), "Tin-Harbour"),
-            (Ref::Row(2), "Tin & Harbour")
+            (Ref::Row(a2), "Tin & Harbour")
         ]
     );
 }
@@ -1205,18 +1318,19 @@ fn after_a_change_of_normaliser_an_artist_first_takes_the_row_of_its_unchanged_s
     world.add(file("A/3.flac", 3).song("Three", "Here'There", 200));
     // Normaliser 1 made the first and third one artist, "herethere", and
     // the second another, "here there". Today the first two are one.
-    world.library.artist_keys = vec![name_key(1, "herethere", 1), name_key(2, "here there", 1)];
+    let (a1, a2) = (ArtistIdKey::from_raw(1), ArtistIdKey::from_raw(2));
+    world.library.artist_keys = vec![name_key(a1, "herethere", 1), name_key(a2, "here there", 1)];
     world.next = 10;
     world.library.artist_keys_by = Some(1);
     let resolution = world.settle();
-    let found: Vec<(Ref, &str)> = resolution
+    let found: Vec<(Ref<ArtistIdKey>, &str)> = resolution
         .artists
         .iter()
         .map(|out| (out.r, out.match_name.as_str()))
         .collect();
     assert_eq!(
         found,
-        [(Ref::Row(2), "here there"), (Ref::Row(1), "herethere")]
+        [(Ref::Row(a2), "here there"), (Ref::Row(a1), "herethere")]
     );
 }
 
@@ -1235,10 +1349,7 @@ fn an_artist_with_no_id_keeps_its_row_across_a_change_of_normaliser() {
         world.library.artist_keys = vec![name_key(row, "tinharbour", 1)];
         world.library.artist_keys_by = Some(1);
         if edited {
-            world.library.edits.insert(
-                (Kind::Artist, row, "name".to_owned()),
-                "Harbour of Tin".to_owned(),
-            );
+            world.edit(Kind::Artist, row, "name", "Harbour of Tin");
         }
         let resolution = world.settle();
         assert_eq!(resolution.artists[0].r, Ref::Row(row), "edited: {edited}");
@@ -1373,7 +1484,7 @@ fn an_artist_read_through_its_sort_name_keeps_its_row_and_its_name() {
     world.add(file("B/1.flac", 2).song("Two", "Vane, Iris", 200));
     world.add(file("B/2.flac", 3).song("Three", "Vane, Iris", 200));
     let resolution = world.settle();
-    let found: Vec<(Ref, &str)> = resolution
+    let found: Vec<(Ref<ArtistIdKey>, &str)> = resolution
         .artists
         .iter()
         .map(|out| (out.r, out.name.as_str()))
@@ -1478,7 +1589,7 @@ fn a_file_never_keeps_the_recording_made_for_it_once_it_is_never_linked_to_it() 
     // The same when that recording has since been merged into another.
     let merged = world.recording(first);
     let into = world.recording(other);
-    world.library.recording_canonical.insert(merged, into);
+    world.library.recording_merges.insert(merged, into);
     world.library.exclusions.insert((first, into));
     world.settle();
     assert!(![merged, into].contains(&world.recording(first)));
@@ -1493,7 +1604,7 @@ fn a_merge_leaves_assignments_alone_and_the_merged_recording_is_no_candidate() {
     world.settle();
     let (kept, merged) = (world.recording(first), world.recording(second));
     assert_ne!(kept, merged);
-    world.library.recording_canonical.insert(merged, kept);
+    world.library.recording_merges.insert(merged, kept);
     let resolution = world.settle();
     assert!(resolution.items.iter().all(|item| !item.changed));
     assert_eq!(world.recording(second), merged);
@@ -1565,7 +1676,7 @@ fn replaced_audio_keeps_its_item_only_if_it_lands_on_the_same_recording() {
             // A different song saved over the old name.
             replacement(facts("Third Rail", 200), None),
             // The other file's audio, copied over this one.
-            replacement(facts("Salt Road", 210), Some(2)),
+            replacement(facts("Salt Road", 210), Some(AudioAssetKey::from_raw(2))),
             // Untagged audio.
             replacement(Facts::default(), None),
         ],
@@ -1693,7 +1804,7 @@ fn a_resolution_names_what_the_owner_pinned_and_what_an_exclusion_blocked() {
     // Asked again, nothing changes, and each is named.
     let again = catalog::resolve(&world.library, &Policy::v1());
     assert!(again.items.iter().all(|item| !item.changed));
-    let flags = |id: i64| {
+    let flags = |id: SourceItemKey| {
         let out = again.items.iter().find(|out| out.item == id).unwrap();
         (out.pinned, out.blocked)
     };
@@ -1764,7 +1875,7 @@ fn a_merged_artist_keeps_its_row_across_rescan_and_projects_its_canonical_target
         .artist;
 
     // Merge B into A: B redirects to A, keeping its durable key in `artist_keys`.
-    world.library.artist_canonical.insert(row_b, row_a);
+    world.library.artist_merges.insert(row_b, row_a);
     let again = world.settle();
     assert_eq!(
         again.artists.iter().map(|out| out.r).collect::<Vec<_>>(),
@@ -1786,7 +1897,7 @@ fn a_merged_artist_keeps_its_row_across_rescan_and_projects_its_canonical_target
     assert_eq!(canon_out.name, "Moss");
 
     // Undo the merge and bring A's file back: both rows come back intact.
-    world.library.artist_canonical.remove(&row_b);
+    world.library.artist_merges.remove(&row_b);
     world.library.items[0].retired = false;
     let unmerged = world.settle();
     assert_eq!(
@@ -1890,10 +2001,7 @@ fn undoing_an_artist_merge_keeps_the_restored_artists_credits_even_if_target_sha
 
     // Merge Source into Target, and suppose Target also gets a file credited
     // as "Source" under art-target.
-    world
-        .library
-        .artist_canonical
-        .insert(row_source, row_target);
+    world.library.artist_merges.insert(row_source, row_target);
     world.add(
         file("C/1.flac", 3)
             .song("Three", "Source", 200)
@@ -1903,7 +2011,7 @@ fn undoing_an_artist_merge_keeps_the_restored_artists_credits_even_if_target_sha
 
     // Undo the merge: Source's durable name key still owns row_source, so its
     // credits stay on row_source on subsequent resolves.
-    world.library.artist_canonical.remove(&row_source);
+    world.library.artist_merges.remove(&row_source);
     let after = world.settle();
     assert!(
         after
@@ -1964,10 +2072,7 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
     let g1 = world.library.releases[&rel_l1].group;
 
     // Owner edits G1's original_date.
-    world.library.edits.insert(
-        (Kind::ReleaseGroup, g1, "original_date".to_owned()),
-        "2018".to_owned(),
-    );
+    world.edit(Kind::ReleaseGroup, g1, "original_date", "2018");
 
     // Now L1 gets tagged with `rg-shared` too: automatic regrouping combines
     // [L1, L2, L3]. Even though G2 has 2 releases to G1's 1, G1 MUST survive
@@ -1997,20 +2102,17 @@ fn automatic_regrouping_keeps_edited_groups_and_never_collapses_two_edited_group
             .with(|facts| facts.release_mbid = Some("rel-b".to_owned())),
     );
     world2.settle();
-    let mut group_ids: Vec<i64> = world2.library.groups.keys().copied().collect();
+    let mut group_ids: Vec<ReleaseGroupKey> = world2.library.groups.keys().copied().collect();
     group_ids.sort_unstable();
     let (ga, gb) = (group_ids[0], group_ids[1]);
-    world2.library.edits.insert(
-        (Kind::ReleaseGroup, ga, "original_date".to_owned()),
-        "2018".to_owned(),
-    );
-    world2.library.groups.get_mut(&gb).unwrap().has_presentation = true;
+    world2.edit(Kind::ReleaseGroup, ga, "original_date", "2018");
+    world2.library.groups.get_mut(&gb).unwrap().presentation = Some("expanded".to_owned());
 
     world2.library.items[0].facts.release_group_mbid = Some("rg-both".to_owned());
     world2.library.items[1].facts.release_group_mbid = Some("rg-both".to_owned());
     let kept = world2.settle();
     assert_eq!(kept.groups.len(), 2);
-    let kept_ids: Vec<Ref> = kept.groups.iter().map(|g| g.r).collect();
+    let kept_ids: Vec<Ref<ReleaseGroupKey>> = kept.groups.iter().map(|g| g.r).collect();
     assert!(kept_ids.contains(&Ref::Row(ga)));
     assert!(kept_ids.contains(&Ref::Row(gb)));
     world2.assert_settled();
@@ -2048,10 +2150,7 @@ fn a_release_edit_is_kept_when_an_unedited_release_joins_it() {
         .unwrap()
         .1
         .unwrap();
-    world
-        .library
-        .edits
-        .insert((Kind::Release, rel1, "date".to_owned()), "1999".to_owned());
+    world.edit(Kind::Release, rel1, "date", "1999");
     world.library.items[0].facts.release_mbid = Some("rel-2".to_owned());
     let combined = world.settle();
     assert_eq!(combined.releases.len(), 1);
@@ -2094,14 +2193,8 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
         .unwrap()
         .1
         .unwrap();
-    world
-        .library
-        .edits
-        .insert((Kind::Release, rel1, "date".to_owned()), "1999".to_owned());
-    world
-        .library
-        .edits
-        .insert((Kind::Release, rel2, "date".to_owned()), "2001".to_owned());
+    world.edit(Kind::Release, rel1, "date", "1999");
+    world.edit(Kind::Release, rel2, "date", "2001");
     world.library.items[0].facts.release_mbid = Some("rel-2".to_owned());
     let both = world.settle();
     assert_eq!(both.releases.len(), 2);
@@ -2166,19 +2259,13 @@ fn two_owner_edited_releases_and_two_same_group_releases_with_shared_mbid_stay_i
     let ga = world2.library.releases[&rel_a].group;
     let gb = world2.library.releases[&rel_b1].group;
     assert_ne!(ga, gb);
-    world2.library.edits.insert(
-        (Kind::ReleaseGroup, ga, "original_date".to_owned()),
-        "2018".to_owned(),
-    );
-    world2.library.edits.insert(
-        (Kind::ReleaseGroup, gb, "original_date".to_owned()),
-        "2020".to_owned(),
-    );
+    world2.edit(Kind::ReleaseGroup, ga, "original_date", "2018");
+    world2.edit(Kind::ReleaseGroup, gb, "original_date", "2020");
     // Now A also claims `rg-b`: A stays in ga, and B1+B2 remain together in gb.
     world2.library.items[0].facts.release_group_mbid = Some("rg-b".to_owned());
     let settled = world2.settle();
     assert_eq!(settled.groups.len(), 2);
-    let grp_of = |rel: i64| {
+    let grp_of = |rel: ReleaseKey| {
         settled.groups[settled
             .releases
             .iter()
@@ -2236,7 +2323,7 @@ fn preferred_release_breaks_ties_on_group_split_without_overriding_majority() {
     world.library.items[0].facts.release_group_mbid = Some("rg-solo".to_owned());
     let split = world.settle();
     assert_eq!(split.groups.len(), 2);
-    let grp_of = |rel: i64| {
+    let grp_of = |rel: ReleaseKey| {
         split.groups[split
             .releases
             .iter()
@@ -2297,7 +2384,7 @@ fn a_merged_release_stays_one_release_whatever_the_tags_say() {
     );
     assert_ne!(kept, merged);
     // The owner merges the deluxe edition into the album.
-    world.library.releases.get_mut(&merged).unwrap().canonical = kept;
+    world.library.release_merges.insert(merged, kept);
     let resolution = world.settle();
     assert!(
         resolution.items.iter().all(|item| !item.changed),
@@ -2454,7 +2541,12 @@ fn a_wider_free_duration_band_binds_lengths_policy_1_keeps_apart() {
 }
 
 /// An album in two folders, with two songs each and no disc number.
-fn two_folders(world: &mut World, folders: [&str; 2], albums: [&str; 2], shared: bool) -> Vec<i64> {
+fn two_folders(
+    world: &mut World,
+    folders: [&str; 2],
+    albums: [&str; 2],
+    shared: bool,
+) -> Vec<SourceItemKey> {
     let mut ids = Vec::new();
     for (at, (folder, album)) in folders.iter().zip(albums).enumerate() {
         for track in 1..=2_i64 {
@@ -2575,7 +2667,7 @@ fn tied_release_fields_follow_first_seen_order_across_folders_and_pins() {
                 .on(title, None, track)
                 .with(|facts| facts.date = Some(year.into())),
         );
-        world.library.items[index].cover = Some(track);
+        world.library.items[index].cover = Some(ImageKey::from_raw(track));
     }
     for pinned in [false, true] {
         if pinned {
@@ -2588,7 +2680,7 @@ fn tied_release_fields_follow_first_seen_order_across_folders_and_pins() {
         let release = &resolution.releases[0];
         assert_eq!(
             (release.title.as_deref(), release.year, release.picture),
-            (Some("Long Field"), Some(2001), Some(1)),
+            (Some("Long Field"), Some(2001), Some(ImageKey::from_raw(1))),
             "pinned={pinned}"
         );
     }
@@ -2727,7 +2819,11 @@ fn the_named_policies_keep_their_versions_and_settings() {
 
 /// What `second` is decided as when `first` was there before it, under a
 /// policy: the two settled in a world of their own.
-fn after_first(first: File, second: File, policy: Policy) -> (World, i64, i64, Decision) {
+fn after_first(
+    first: File,
+    second: File,
+    policy: Policy,
+) -> (World, SourceItemKey, SourceItemKey, Decision) {
     let mut world = World::under(policy);
     let first = world.add(first);
     let second = world.add(second);
@@ -3015,7 +3111,7 @@ fn two_copies_of_one_album_are_two_releases_and_bind_track_to_track_in_any_order
     );
     // A reissue in another folder, its tracks in another order.
     let names = ["Paper Kites", "Low Tide", "Harbour Lights"];
-    let reissue: Vec<i64> = [3_i64, 1, 2]
+    let reissue: Vec<SourceItemKey> = [3_i64, 1, 2]
         .iter()
         .enumerate()
         .map(|(at, number)| {
@@ -3365,7 +3461,7 @@ fn policy_2_folds_accents_and_takes_discs_from_titles_and_folders() {
 /// For each item a policy would decide otherwise than its assignment: the
 /// item, whether its recording would change, and the method and review
 /// mark of the new decision.
-fn differences(world: &World, policy: &Policy) -> Vec<(i64, bool, Method, bool)> {
+fn differences(world: &World, policy: &Policy) -> Vec<(SourceItemKey, bool, Method, bool)> {
     catalog::resolve(&world.library, policy)
         .items
         .iter()
@@ -3409,7 +3505,7 @@ fn from_policy_1_to_policy_2_exactly_the_four_choices_change_a_library() {
     );
     // Audio of their own.
     for item in &mut world.library.items {
-        item.audio = Some(100 + item.id);
+        item.audio = Some(AudioAssetKey::from_raw(100 + item.id.raw()));
     }
     // By another artist, so that no song of one album matches the other's.
     for item in &mut world.library.items[8..] {
@@ -3549,17 +3645,18 @@ fn a_stale_normalizer_name_key_is_protected_from_credited_under_in_one_pass() {
     let with_mbid = world.add(tagged);
     // Pre-populate durable keys as migration 0003 does on a v1-normalised
     // database: row 1 owns the v1 name key; row 2 owns the MBID key.
+    let (a1, a2) = (ArtistIdKey::from_raw(1), ArtistIdKey::from_raw(2));
     world.library.artist_keys = vec![
         ExistingArtistKey {
             kind: ArtistKeyKind::Name,
             value: "ninefold".to_owned(),
-            artist: 1,
+            artist: a1,
             normalizer_version: Some(1),
         },
         ExistingArtistKey {
             kind: ArtistKeyKind::Mbid,
             value: "mbid-ninefold".to_owned(),
-            artist: 2,
+            artist: a2,
             normalizer_version: None,
         },
     ];
@@ -3581,8 +3678,8 @@ fn a_stale_normalizer_name_key_is_protected_from_credited_under_in_one_pass() {
         .and_then(|c| c.names.first())
         .map(|(a, _, _)| res.artists[*a].r);
     let _ = (plain, with_mbid);
-    assert_eq!(plain_artist, Some(Ref::Row(1)));
-    assert_eq!(mbid_artist, Some(Ref::Row(2)));
+    assert_eq!(plain_artist, Some(Ref::Row(a1)));
+    assert_eq!(mbid_artist, Some(Ref::Row(a2)));
     world.assert_settled();
 }
 
@@ -3671,10 +3768,13 @@ proptest! {
             items
                 .iter()
                 .map(|item| {
-                    let same = |of: &dyn Fn(i64) -> Option<i64>| -> Vec<bool> {
+                    let same = |of: &dyn Fn(SourceItemKey) -> Option<EntityKey>| -> Vec<bool> {
                         items.iter().map(|other| of(other.id) == of(item.id)).collect()
                     };
-                    (same(&|id| Some(world.recording(id))), same(&|id| world.release(id)))
+                    (
+                        same(&|id| Some(world.recording(id).into())),
+                        same(&|id| world.release(id).map(EntityKey::from)),
+                    )
                 })
                 .collect()
         };
@@ -3699,16 +3799,17 @@ fn an_artist_named_with_a_symbol_keeps_its_row_from_normaliser_2_or_1() {
         let mut world = World::default();
         world.add(file("A/1.flac", 1).song("Lanterns", "Harbour Lights +", 200));
         // The row the earlier normaliser keyed the name to.
+        let a7 = ArtistIdKey::from_raw(7);
         world.library.artist_keys = vec![ExistingArtistKey {
             kind: ArtistKeyKind::Name,
             value: old.to_owned(),
-            artist: 7,
+            artist: a7,
             normalizer_version: Some(version),
         }];
         world.next = 10;
         world.library.artist_keys_by = Some(version);
         let resolution = world.settle();
-        assert_eq!(resolution.artists[0].r, Ref::Row(7), "from {version}");
+        assert_eq!(resolution.artists[0].r, Ref::Row(a7), "from {version}");
         assert_eq!(resolution.artists[0].match_name, "harbour lights +");
     }
     // Two names normaliser 2 made one artist part, and the row stays with
@@ -3716,28 +3817,29 @@ fn an_artist_named_with_a_symbol_keeps_its_row_from_normaliser_2_or_1() {
     let mut world = World::default();
     world.add(file("A/1.flac", 1).song("One", "Harbour Lights", 200));
     world.add(file("B/2.flac", 2).song("Two", "Harbour Lights +", 200));
+    let a7 = ArtistIdKey::from_raw(7);
     world.library.artist_keys = vec![ExistingArtistKey {
         kind: ArtistKeyKind::Name,
         value: "harbour lights".to_owned(),
-        artist: 7,
+        artist: a7,
         normalizer_version: Some(2),
     }];
     world.next = 10;
     world.library.artist_keys_by = Some(2);
     let resolution = world.settle();
-    let found: Vec<(Ref, &str)> = resolution
+    let found: Vec<(Ref<ArtistIdKey>, &str)> = resolution
         .artists
         .iter()
         .map(|out| (out.r, out.match_name.as_str()))
         .collect();
     assert!(
-        found.contains(&(Ref::Row(7), "harbour lights")),
+        found.contains(&(Ref::Row(a7), "harbour lights")),
         "{found:?}"
     );
     assert!(
         found
             .iter()
-            .any(|(r, key)| *key == "harbour lights +" && *r != Ref::Row(7)),
+            .any(|(r, key)| *key == "harbour lights +" && *r != Ref::Row(a7)),
         "{found:?}"
     );
 }
@@ -3877,10 +3979,10 @@ fn a_merged_appearance_shows_the_same_title_whichever_copy_held_its_parts() {
     world.settle();
     // The two appearances on Long Field were merged into one no file
     // is on.
-    let merged = 1_000;
+    let merged = TrackKey::from_raw(1_000);
     for id in [demo, newer] {
         let part = world.item(id).current.unwrap().appearance.unwrap();
-        world.library.appearance_canonical.insert(part, merged);
+        world.library.track_merges.insert(part, merged);
     }
     world.settle();
     // The older copy joins the newer one's part, which it holds the next
@@ -3937,8 +4039,10 @@ fn a_song_an_undo_parts_again_takes_back_the_recording_it_had() {
     world.settle();
     assert_eq!(world.recording(second), world.recording(first));
 
-    // Its undo: the tags again, and the recording it had handed over.
-    let undo = |world: &mut World, hint: bool| {
+    // Its undo: restoring the original tags re-identifies `had` from
+    // member memory without any stored hint. Clearing member memory yields
+    // a new recording instead.
+    let undo = |world: &mut World, forget_memory: bool| {
         let item = world
             .library
             .items
@@ -3947,18 +4051,20 @@ fn a_song_an_undo_parts_again_takes_back_the_recording_it_had() {
             .unwrap();
         item.facts = tagged.clone();
         item.held.clear();
-        item.prior_recording = hint.then_some(had);
+        if forget_memory {
+            world.library.origin_memory.clear();
+            world.library.emptied_memory.clear();
+        }
         world.settle();
         world.recording(second)
     };
-    let mut without = World {
-        library: world.library.clone(),
-        next: world.next,
-        shown: world.shown.clone(),
-        policy: world.policy.clone(),
-    };
-    assert_ne!(undo(&mut without, false), had, "a new recording without it");
-    assert_eq!(undo(&mut world, true), had);
+    let mut without = world.clone();
+    assert_ne!(
+        undo(&mut without, true),
+        had,
+        "a new recording without memory"
+    );
+    assert_eq!(undo(&mut world, false), had);
 }
 
 #[test]
@@ -3989,12 +4095,7 @@ fn a_release_an_answer_gives_another_group_joins_it_though_both_carry_input() {
     assert_ne!(world.group(main[0]), world.group(bonus[0]));
     // Each group carries input of its own: a presentation set on it.
     for group in [world.group(main[0]), world.group(bonus[0])] {
-        world
-            .library
-            .groups
-            .get_mut(&group)
-            .unwrap()
-            .has_presentation = true;
+        world.library.groups.get_mut(&group).unwrap().presentation = Some("expanded".to_owned());
     }
     let group = "00000000-0000-4000-8000-0000000000b1";
     // Both discs' own tags come to name the album's ID: still two albums,
@@ -4048,12 +4149,7 @@ fn a_release_an_answer_gives_another_group_joins_it_though_both_carry_input() {
     );
     world.settle();
     let lantern = world.group(other[0]);
-    world
-        .library
-        .groups
-        .get_mut(&lantern)
-        .unwrap()
-        .has_presentation = true;
+    world.library.groups.get_mut(&lantern).unwrap().presentation = Some("expanded".to_owned());
     for item in &mut world.library.items {
         if other.contains(&item.id) {
             item.facts.release_group_mbid = Some(group.to_owned());
@@ -4065,18 +4161,13 @@ fn a_release_an_answer_gives_another_group_joins_it_though_both_carry_input() {
     world.library.items.retain(|item| !other.contains(&item.id));
     world.settle();
 
-    // Its undo, with both discs tagged with the album's ID: each
-    // release is handed the group it was in, which still carries its input,
-    // and is not joined again.
-    let handed: std::collections::HashMap<i64, i64> = [(main[0], groups.0), (bonus[0], groups.1)]
-        .into_iter()
-        .map(|(item, group)| (world.release(item).unwrap(), group))
-        .collect();
+    // Its undo, with both discs tagged with the album's ID: member memory
+    // restores each release to its original owner-input group without any
+    // stored hint, and they stay apart.
     for (item, facts) in world.library.items.iter_mut().zip(tagged) {
         item.facts = facts;
         item.held.clear();
     }
-    world.library.prior_groups = handed;
     world.library.answer_joins.clear();
     world.settle();
     assert_eq!((world.group(main[0]), world.group(bonus[0])), groups);
@@ -4092,7 +4183,7 @@ fn a_join_an_answer_gave_holds_two_edited_releases_and_a_later_retag_does_not() 
         "Tin Weather",
         10,
     );
-    let bonus: Vec<i64> = ["Glass Harbour", "Far Lights"]
+    let bonus: Vec<SourceItemKey> = ["Glass Harbour", "Far Lights"]
         .into_iter()
         .zip(1..)
         .map(|(name, n)| {
@@ -4108,12 +4199,9 @@ fn a_join_an_answer_gave_holds_two_edited_releases_and_a_later_retag_does_not() 
         .collect();
     world.settle();
     // Each release carries an edit of its own.
-    let edit = |world: &mut World, item: i64| {
+    let edit = |world: &mut World, item: SourceItemKey| {
         let release = world.release(item).unwrap();
-        world.library.edits.insert(
-            (Kind::Release, release, "date".to_owned()),
-            "2004".to_owned(),
-        );
+        world.edit(Kind::Release, release, "date", "2004");
         release
     };
     let (main_release, bonus_release) = (edit(&mut world, main[0]), edit(&mut world, bonus[0]));
@@ -4243,7 +4331,7 @@ fn a_yes_joins_the_group_of_a_release_only_when_every_file_of_it_is_the_album() 
 #[test]
 fn two_copies_of_one_edition_an_answer_gave_its_release_id_stay_two() {
     let mut world = World::default();
-    let copies: Vec<i64> = ["Moss Arcade/Tin Weather", "Moss Arcade/Tin Weather (FLAC)"]
+    let copies: Vec<SourceItemKey> = ["Moss Arcade/Tin Weather", "Moss Arcade/Tin Weather (FLAC)"]
         .into_iter()
         .zip([10, 20])
         .map(|(folder, audio)| {
@@ -4369,4 +4457,235 @@ fn songs_of_two_albums_kept_apart_are_bound_as_songs_of_different_albums() {
     for (one, other) in one.iter().zip(&other) {
         assert_ne!(world.recording(*one), world.recording(*other));
     }
+}
+
+#[test]
+fn edit_before_emptying_survives_birth_member_churn_via_emptied_memory() {
+    let mut world = World::default();
+    let birth = world.add(
+        file("Moss Arcade/Tin Weather/01.flac", 1)
+            .song("Paper Kites", "Moss Arcade", 200)
+            .on("Tin Weather", Some(1), 1)
+            .by("Moss Arcade")
+            .with(|f| f.release_mbid = Some("rel-orig".to_owned())),
+    );
+    world.settle();
+    let rel = world.release(birth).unwrap();
+    let group = world.group(birth);
+
+    // A later track arrives on the same release, then the birth track retires,
+    // so live membership is completely disjoint from `origin_memory`.
+    let replacement = world.add(
+        file("Moss Arcade/Tin Weather/02.flac", 2)
+            .song("Low Tide", "Moss Arcade", 210)
+            .on("Tin Weather", Some(1), 2)
+            .by("Moss Arcade")
+            .with(|f| f.release_mbid = Some("rel-orig".to_owned())),
+    );
+    world.settle();
+    assert_eq!(world.release(replacement), Some(rel));
+    world.library.items[0].retired = true;
+    world.settle();
+    assert_eq!(world.release(replacement), Some(rel));
+
+    // Owner edits the release and its group, then the remaining track moves
+    // away so both entities empty with `replacement` in `emptied_memory`.
+    world.edit(Kind::Release, rel, "date", "1998");
+    world.edit(Kind::ReleaseGroup, group, "original_date", "1997");
+    world.library.items[1].retired = true;
+    world.settle();
+    assert!(
+        world
+            .library
+            .emptied_memory
+            .contains_key(&(Kind::Release, rel.into()))
+    );
+    assert!(
+        world
+            .library
+            .emptied_memory
+            .contains_key(&(Kind::ReleaseGroup, group.into()))
+    );
+
+    // When `replacement` returns (even though `birth` is still gone), both
+    // the edited release and the edited group are reclaimed from `emptied_memory`.
+    world.library.items[1].retired = false;
+    let back = world.settle();
+    assert_eq!(world.release(replacement), Some(rel));
+    assert_eq!(world.group(replacement), group);
+    let rel_out = back
+        .releases
+        .iter()
+        .find(|out| out.r == Ref::Row(rel))
+        .unwrap();
+    assert_eq!(rel_out.date.as_deref(), Some("1998"));
+    let grp_out = back
+        .groups
+        .iter()
+        .find(|out| out.r == Ref::Row(group))
+        .unwrap();
+    assert_eq!(grp_out.first_date.as_deref(), Some("1997"));
+    world.assert_settled();
+}
+
+#[test]
+fn edited_winner_returns_to_its_native_members_on_undo_even_after_birth_churn() {
+    let mut world = World::default();
+    // Side A: 1 birth track later replaced by 1 churned track, then edited.
+    let birth_a = world.add(
+        file("Moss Arcade/SideA/01.flac", 1)
+            .song("Paper Kites", "Moss Arcade", 200)
+            .on("Alpha", Some(1), 1)
+            .by("Moss Arcade")
+            .with(|f| f.release_mbid = Some("rel-a".to_owned())),
+    );
+    // Side B: 3 unedited tracks.
+    let side_b = album(&mut world, "Moss Arcade/SideB", "Moss Arcade", "Beta", 20);
+    for item in &mut world.library.items {
+        if side_b.contains(&item.id) {
+            item.facts.release_mbid = Some("rel-b".to_owned());
+        }
+    }
+    world.settle();
+    let rel_a = world.release(birth_a).unwrap();
+    let rel_b = world.release(side_b[0]).unwrap();
+    assert_ne!(rel_a, rel_b);
+
+    // Churn side A's birth track out after adding track 2 so `origin_memory`
+    // of `rel_a` no longer overlaps live members of `rel_a`.
+    let live_a = world.add(
+        file("Moss Arcade/SideA/02.flac", 2)
+            .song("Harbour Lights", "Moss Arcade", 205)
+            .on("Alpha", Some(1), 2)
+            .by("Moss Arcade")
+            .with(|f| f.release_mbid = Some("rel-a".to_owned())),
+    );
+    world.settle();
+    world.library.items[0].retired = true;
+    world.settle();
+    assert_eq!(world.release(live_a), Some(rel_a));
+
+    // Owner edits `rel_a`, then side A joins side B (e.g. a temporary MBID
+    // edit that puts all 4 tracks on one release). `rel_a` wins because it
+    // carries owner input, so `rel_b` empties remembering `side_b`.
+    world.edit(Kind::Release, rel_a, "date", "2001");
+    for item in &mut world.library.items {
+        if item.id == live_a {
+            item.facts.release_mbid = Some("rel-b".to_owned());
+            item.facts.track = Some(4);
+        }
+    }
+    let joined = world.settle();
+    assert_eq!(joined.releases.len(), 1);
+    assert_eq!(world.release(live_a), Some(rel_a));
+    assert_eq!(world.release(side_b[0]), Some(rel_a));
+    assert!(joined.successors.iter().any(|s| {
+        s.kind == Kind::Release && s.entity == rel_b.into() && s.successor == Ref::Row(rel_a.into())
+    }));
+
+    // Undo: `live_a` reverts to `rel-a`. Even though `side_b` has 3 live tracks
+    // on `rel_a` vs 1 live track on `live_a`, `side_b` are guests remembered in
+    // `rel_b`'s `emptied_memory` while `live_a` is native to `rel_a`!
+    // Therefore `live_a` keeps `rel_a` (with its edit) and `side_b` reclaims `rel_b`.
+    for item in &mut world.library.items {
+        if item.id == live_a {
+            item.facts.release_mbid = Some("rel-a".to_owned());
+            item.facts.track = Some(2);
+        }
+    }
+    let undone = world.settle();
+    assert_eq!(undone.releases.len(), 2);
+    assert_eq!(world.release(live_a), Some(rel_a));
+    assert_eq!(world.release(side_b[0]), Some(rel_b));
+    assert!(
+        !undone
+            .successors
+            .iter()
+            .any(|s| s.kind == Kind::Release && s.entity == rel_b.into())
+    );
+    world.assert_settled();
+}
+
+#[test]
+fn derived_successors_flatten_merge_chains_and_latest_edit_wins_across_predecessors() {
+    let mut world = World::default();
+    let a = world.add(file("A/1.flac", 1).song("One", "Ninefold", 200));
+    let b = world.add(file("B/1.flac", 2).song("One", "Ninefold", 230));
+    let c = world.add(file("C/1.flac", 3).song("One", "Ninefold", 260));
+    world.settle();
+    let (ra, rb, rc) = (world.recording(a), world.recording(b), world.recording(c));
+    assert!(ra != rb && rb != rc && ra != rc);
+
+    // Earlier edit on target `rc`, later edit on superseded `ra`.
+    world.edit(Kind::Recording, rc, "title", "Older Target Title");
+    world.edit(Kind::Recording, ra, "title", "Newer Predecessor Title");
+    // Merge chain: ra -> rb -> rc.
+    world.library.recording_merges.insert(ra, rb);
+    world.library.recording_merges.insert(rb, rc);
+
+    let res = world.settle();
+    // Both `ra` and `rb` have 1-hop successors directly to `rc`.
+    assert!(res.successors.iter().any(|s| {
+        s.kind == Kind::Recording && s.entity == ra.into() && s.successor == Ref::Row(rc.into())
+    }));
+    assert!(res.successors.iter().any(|s| {
+        s.kind == Kind::Recording && s.entity == rb.into() && s.successor == Ref::Row(rc.into())
+    }));
+    assert!(
+        !res.successors
+            .iter()
+            .any(|s| s.kind == Kind::Recording && s.entity == rc.into())
+    );
+    // Chronological latest edit wins on the surviving entity `rc`.
+    let rc_out = res
+        .recordings
+        .iter()
+        .find(|out| out.r == Ref::Row(rc))
+        .unwrap();
+    assert_eq!(rc_out.title.as_deref(), Some("Newer Predecessor Title"));
+}
+
+#[test]
+fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
+    let mut world = World::default();
+    let ids = album(
+        &mut world,
+        "Moss Arcade/Tin Weather",
+        "Moss Arcade",
+        "Tin Weather",
+        10,
+    );
+    let item = ids[0];
+    world.settle();
+    let original_rel = world.release(item).unwrap();
+    let original_app = world.item(item).current.unwrap().appearance.unwrap();
+
+    // Temporarily move track 1 onto another album while tracks 2 and 3 keep
+    // `original_rel`, creating a new appearance and emptying `original_app`.
+    world.library.items[0].facts.album = Some("Other Album".to_owned());
+    let moved = world.settle();
+    assert_eq!(world.release(ids[1]), Some(original_rel));
+    let temp_app = world.item(item).current.unwrap().appearance.unwrap();
+    assert_ne!(temp_app, original_app);
+    assert!(moved.successors.iter().any(|s| {
+        s.kind == Kind::TrackAppearance
+            && s.entity == original_app.into()
+            && matches!(s.successor, Ref::New(_))
+    }));
+
+    // Move back to Tin Weather: `original_app` is reclaimed from member memory.
+    world.library.items[0].facts.album = Some("Tin Weather".to_owned());
+    let back = world.settle();
+    assert_eq!(world.release(item), Some(original_rel));
+    assert_eq!(
+        world.item(item).current.unwrap().appearance,
+        Some(original_app)
+    );
+    assert!(
+        !back
+            .successors
+            .iter()
+            .any(|s| s.kind == Kind::TrackAppearance && s.entity == original_app.into())
+    );
+    world.assert_settled();
 }

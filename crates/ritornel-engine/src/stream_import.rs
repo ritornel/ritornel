@@ -9,6 +9,7 @@ use ritornel_contract::{DeviceKind, ImportReport, Platform, PlayedVia, SpotifySt
 use ritornel_domain::history::{Correction, StreamImport};
 use ritornel_domain::stream_report::{DryRunInput, OtherListener, dry_run, keyed};
 use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
+use ritornel_domain::{ListenerKey, ObservationKey};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -23,11 +24,11 @@ struct Read {
     excluded: u64,
     echoes: u64,
     plays_by_year: BTreeMap<i32, (u64, u64)>,
-    listener: i64,
+    listener: ListenerKey,
     zone_periods: Vec<ritornel_domain::history::ZonePeriod>,
     stored: HashMap<Vec<u8>, SpotifyStream>,
-    observations: HashMap<Vec<u8>, i64>,
-    owners: HashMap<Vec<u8>, i64>,
+    observations: HashMap<Vec<u8>, ObservationKey>,
+    owners: HashMap<Vec<u8>, ListenerKey>,
     corrections: Vec<Correction>,
     in_force: Vec<Stream>,
     others: Vec<OtherListener>,
@@ -40,9 +41,9 @@ struct Stored {
     /// As it was stored.
     records: HashMap<Vec<u8>, SpotifyStream>,
     /// Its observation.
-    observations: HashMap<Vec<u8>, i64>,
+    observations: HashMap<Vec<u8>, ObservationKey>,
     /// Whose it is.
-    owners: HashMap<Vec<u8>, i64>,
+    owners: HashMap<Vec<u8>, ListenerKey>,
 }
 
 fn stored_streams(connection: &Connection) -> Result<Stored, Error> {
@@ -54,8 +55,12 @@ fn stored_streams(connection: &Connection) -> Result<Stored, Error> {
     let mut stored = Stored::default();
     while let Some(row) = rows.next()? {
         let key: Vec<u8> = row.get(2)?;
-        stored.observations.insert(key.clone(), row.get(0)?);
-        stored.owners.insert(key.clone(), row.get(1)?);
+        stored
+            .observations
+            .insert(key.clone(), ObservationKey::from_raw(row.get(0)?));
+        stored
+            .owners
+            .insert(key.clone(), ListenerKey::from_raw(row.get(1)?));
         stored.records.insert(key, stored_stream(row, 3)?);
     }
     Ok(stored)
@@ -118,8 +123,8 @@ fn in_force(connection: &Connection) -> Result<i64, Error> {
 /// `set_aside`, those a correction that stands excludes.
 fn offered(
     connection: &Connection,
-    set_aside: &BTreeSet<i64>,
-    listener: i64,
+    set_aside: &BTreeSet<ObservationKey>,
+    listener: ListenerKey,
 ) -> Result<(Vec<Scrobble>, u64, u64), Error> {
     let mut statement = connection.prepare(
         "SELECT o.id, o.source_key, i.played_at_utc_ms, i.artist, i.title, o.endpoint_id
@@ -128,10 +133,10 @@ fn offered(
            JOIN service_account a ON a.endpoint_id = o.endpoint_id
           WHERE o.listener_id = ?1",
     )?;
-    let mut rows = statement.query([listener])?;
+    let mut rows = statement.query([listener.raw()])?;
     let (mut offered, mut excluded, mut echoes) = (Vec::new(), 0, 0);
     while let Some(row) = rows.next()? {
-        let observation: i64 = row.get(0)?;
+        let observation = ObservationKey::from_raw(row.get(0)?);
         let (at_ms, artist, title): (i64, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
         if !echo_candidates(connection, row.get(5)?, at_ms, &artist, &title)?.is_empty() {
             echoes += 1;
@@ -194,11 +199,11 @@ impl LibraryStore {
 fn read(connection: &Connection) -> Result<Read, Error> {
     // The run's streams are the first listener's, as applying
     // stores them, and they are matched with that listener's own.
-    let listener = connection.query_row(
+    let listener = ListenerKey::from_raw(connection.query_row(
         "SELECT coalesce((SELECT id FROM listener ORDER BY id LIMIT 1), 0)",
         [],
         |row| row.get(0),
-    )?;
+    )?);
     let corrections = crate::history_store::corrections(connection)?;
     // Set aside as derivation has it: by the corrections that stand, and
     // never by what a play of a record shows, which another record can
@@ -219,7 +224,7 @@ fn read(connection: &Connection) -> Result<Read, Error> {
         .into_iter()
         .partition(|stream| stream.listener == listener);
     // Every other listener with a stream stored, in force or not.
-    let mut by_listener: BTreeMap<i64, Vec<StreamImport>> = owners
+    let mut by_listener: BTreeMap<ListenerKey, Vec<StreamImport>> = owners
         .values()
         .filter(|owner| **owner != listener)
         .map(|owner| (*owner, Vec::new()))

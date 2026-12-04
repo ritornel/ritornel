@@ -674,7 +674,11 @@ fn love_lineage_items(
     items.insert(live.source_item_id);
 
     let canonical_appearance: Option<i64> = connection
-        .prepare_cached("SELECT canonical_id FROM track_appearance WHERE id = ?1")?
+        .prepare_cached(
+            "SELECT coalesce(s.successor_id, ta.id) FROM track_appearance ta
+             LEFT JOIN entity_successor s ON s.entity_id = ta.id
+             WHERE ta.id = ?1",
+        )?
         .query_row([live.appearance_id], |row| row.get(0))
         .optional()?;
     let Some(canonical_appearance) = canonical_appearance else {
@@ -689,10 +693,10 @@ fn love_lineage_items(
                    AND dcs.kind = 'written'
                  ORDER BY dcs.id ASC LIMIT 1) AS written_rating
          FROM sync_object so
-         JOIN track_appearance ta ON ta.id = so.appearance_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = so.appearance_id
          WHERE so.target_id = ?1
            AND so.epoch_id = ?2
-           AND ta.canonical_id = ?3
+           AND coalesce(sta.successor_id, so.appearance_id) = ?3
            AND so.id <= ?5
          ORDER BY so.id DESC",
     )?;

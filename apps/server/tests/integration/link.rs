@@ -3265,12 +3265,17 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
     tx.execute(
         "CREATE TEMP TABLE added AS
          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
-         SELECT n + max((SELECT max(id) FROM source_item), (SELECT max(id) FROM track_appearance)) AS id FROM seq",
+         SELECT n + max((SELECT max(id) FROM source_item), (SELECT max(id) FROM entity)) AS id
+         FROM seq",
         [i64::try_from(count).unwrap()],
-    ).unwrap();
+    )
+    .unwrap();
     tx.execute_batch(
-        "INSERT INTO track_appearance(id, public_id, recording_id, canonical_id, display_title, rev)
-           SELECT id, randomblob(16), (SELECT min(id) FROM recording), id, 'A fixture ' || id, 1 FROM added;
+        "INSERT INTO entity(id, kind, public_uuid, rev)
+           SELECT id, 'track', randomblob(16), 1 FROM added;
+         INSERT INTO track_appearance(id, public_id, recording_id, display_title, rev)
+           SELECT e.id, e.public_uuid, (SELECT min(id) FROM recording), 'A fixture ' || e.id, 1
+           FROM entity e JOIN added a ON a.id = e.id;
          INSERT INTO source_item(id, public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
            SELECT id, randomblob(16), (SELECT min(source_instance_id) FROM source_item), 'file', 'row-' || id, 1, 1 FROM added;
          INSERT INTO assignment(source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)

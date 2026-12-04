@@ -510,6 +510,12 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
     assert_eq!((summary.missing, summary.unchanged), (1, 4));
     // The old item is missing and keeps its rows. The new one is the same
     // recording, by the same audio, and the asset is one.
+    let moved_recording = rig.one(
+        "SELECT a.recording_id FROM source_item si
+         JOIN source_instance src ON src.id = si.source_instance_id
+         JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
+         WHERE src.name = 'main' AND si.provider_key LIKE '%02%.flac'",
+    );
     assert_eq!(
         rig.rows(
             "SELECT src.name, si.missing_since_ms IS NOT NULL, d.method, a.recording_id, sr.audio_asset_id
@@ -519,7 +525,10 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
              JOIN source_item_revision sr ON sr.id = si.current_revision_id
              WHERE si.provider_key LIKE '%02%.flac' ORDER BY si.id"
         ),
-        ["main|1|new|2|2", "other|0|same_audio|2|2"]
+        [
+            format!("main|1|new|{moved_recording}|2"),
+            format!("other|0|same_audio|{moved_recording}|2"),
+        ]
     );
 }
 

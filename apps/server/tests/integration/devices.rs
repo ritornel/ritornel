@@ -5566,7 +5566,12 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             db.execute(
                 "INSERT INTO artist_picture (artist_id, kind, picture_id, folder_id, path, matched_by, rev)
                  SELECT id, 'portrait', 900, 1, 'moss/portrait.jpg', 'name', 1
-                 FROM artist WHERE display_name = 'Moss Arcade' AND redirect_to_id IS NULL",
+                 FROM artist
+                 WHERE display_name = 'Moss Arcade'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM entity_successor s
+                     WHERE s.entity_id = artist.id AND s.kind = 'artist'
+                   )",
                 [],
             )
             .unwrap();
@@ -5576,7 +5581,11 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                      FROM release r
                      JOIN picture p ON p.id = r.display_picture_id
                      JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
-                     WHERE ac.display_text = 'Cinder Loop' AND r.redirect_to_id IS NULL",
+                     WHERE ac.display_text = 'Cinder Loop'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM entity_successor s
+                         WHERE s.entity_id = r.id AND s.kind = 'release'
+                       )",
                     [],
                     |row| row.get(0),
                 )

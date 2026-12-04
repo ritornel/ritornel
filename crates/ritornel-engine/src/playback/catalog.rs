@@ -9,6 +9,7 @@
 
 use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::{self, Candidate};
+use ritornel_domain::{AudioAssetKey, SourceItemKey};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
@@ -331,7 +332,8 @@ const DISPLAY_COLUMNS: &str = "ta.public_id, r.public_id, rel.public_id, ta.disp
     ta.display_duration_ms, pic.public_id, r.id";
 
 const DISPLAY_JOINS: &str = "FROM track_appearance ta
-    JOIN recording r ON r.id = (SELECT canonical_id FROM recording WHERE id = ta.recording_id)
+    LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+    JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
     LEFT JOIN release rel ON rel.id = ta.release_id
     LEFT JOIN picture pic ON pic.id = rel.display_picture_id
     LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id";
@@ -385,7 +387,9 @@ fn track(connection: &Connection, appearance: Id) -> Result<Option<TrackDisplay>
         .query_row(
             &format!(
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.id = (SELECT canonical_id FROM track_appearance WHERE public_id = ?1)"
+                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                                LEFT JOIN entity_successor s ON s.entity_id = x.id
+                                WHERE x.public_id = ?1)"
             ),
             [appearance.as_bytes()],
             display,
@@ -427,7 +431,9 @@ impl LibraryStore {
                     "SELECT p.public_id FROM track_appearance ta
                      JOIN release r ON r.id = ta.release_id
                      JOIN picture p ON p.id = r.display_picture_id
-                     WHERE ta.id = (SELECT canonical_id FROM track_appearance WHERE public_id = ?1)",
+                     WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                                    LEFT JOIN entity_successor s ON s.entity_id = x.id
+                                    WHERE x.public_id = ?1)",
                     [appearance.as_bytes()],
                     |row| row.get::<_, [u8; 16]>(0),
                 )
@@ -442,7 +448,9 @@ impl LibraryStore {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(&format!(
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.id = (SELECT canonical_id FROM track_appearance WHERE public_id = ?1)"
+                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track_appearance x
+                                LEFT JOIN entity_successor s ON s.entity_id = x.id
+                                WHERE x.public_id = ?1)"
             ))?;
             let mut found = appearances
                 .iter()
@@ -462,7 +470,9 @@ impl LibraryStore {
     pub(crate) fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT 1 FROM track_appearance x JOIN track_appearance ta ON ta.id = x.canonical_id
+                "SELECT 1 FROM track_appearance x
+                 LEFT JOIN entity_successor sx ON sx.entity_id = x.id
+                 JOIN track_appearance ta ON ta.id = coalesce(sx.successor_id, x.id)
                  WHERE x.public_id = ?1 AND {}",
                 crate::list::REACHED_TA
             ))?;
@@ -515,6 +525,7 @@ impl LibraryStore {
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
                         si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
                  FROM assignment a
+                 LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
                  JOIN source_item si ON si.id = a.source_item_id
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -526,14 +537,16 @@ impl LibraryStore {
                    AND si.item_kind = 'file'
                    AND lr.kind = 'master'
                    AND s.public_id = ?2
-                   AND a.appearance_id IN (
-                     SELECT id FROM track_appearance WHERE canonical_id =
-                       (SELECT canonical_id FROM track_appearance WHERE public_id = ?1))",
+                   AND a.appearance_id IS NOT NULL
+                   AND coalesce(sta.successor_id, a.appearance_id) = (
+                     SELECT coalesce(sx.successor_id, x.id) FROM track_appearance x
+                     LEFT JOIN entity_successor sx ON sx.entity_id = x.id
+                     WHERE x.public_id = ?1)",
             )?;
             let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
                 let candidate = Candidate {
-                    source_item: row.get(0)?,
-                    asset: row.get(3)?,
+                    source_item: SourceItemKey::from_raw(row.get(0)?),
+                    asset: AudioAssetKey::from_raw(row.get(3)?),
                     // By the codec as well: an asset scanned under an earlier
                     // rule keeps what that said of it.
                     lossless: row.get::<_, bool>(5)? && lossless(&row.get::<_, String>(16)?),
@@ -597,7 +610,9 @@ impl LibraryStore {
         self.read(|connection| {
             let canonical: Option<i64> = connection
                 .query_row(
-                    "SELECT canonical_id FROM release WHERE public_id = ?1",
+                    "SELECT coalesce(s.successor_id, r.id) FROM release r
+                     LEFT JOIN entity_successor s ON s.entity_id = r.id
+                     WHERE r.public_id = ?1",
                     [release.as_bytes()],
                     |row| row.get(0),
                 )
@@ -608,8 +623,9 @@ impl LibraryStore {
             // Only the tracks a file reaches, as the album's page lists.
             let mut statement = connection.prepare(&format!(
                 "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-                 WHERE ta.redirect_to_id IS NULL
-                   AND ta.release_id IN (SELECT id FROM release WHERE canonical_id = ?1)
+                 LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+                   AND coalesce(srel.successor_id, ta.release_id) = ?1
                    AND {}",
                 crate::list::REACHED_TA
             ))?;
@@ -656,9 +672,10 @@ impl LibraryStore {
                                     AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
                  JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
-                 JOIN track_appearance queued ON queued.id = a.appearance_id
-                 JOIN track_appearance ta ON ta.id = queued.canonical_id
-                 JOIN recording r ON r.id = (SELECT canonical_id FROM recording WHERE id = ta.recording_id)
+                 LEFT JOIN entity_successor sq ON sq.entity_id = a.appearance_id
+                 JOIN track_appearance ta ON ta.id = coalesce(sq.successor_id, a.appearance_id)
+                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                 JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                  LEFT JOIN release rel ON rel.id = ta.release_id
                  LEFT JOIN picture pic ON pic.id = rel.display_picture_id
                  LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
@@ -675,7 +692,9 @@ impl LibraryStore {
             let mut first_path: std::collections::HashMap<Option<Id>, String> =
                 std::collections::HashMap::new();
             for (track, path) in &rows {
-                let slot = first_path.entry(track.release).or_insert_with(|| path.clone());
+                let slot = first_path
+                    .entry(track.release)
+                    .or_insert_with(|| path.clone());
                 if path < slot {
                     slot.clone_from(path);
                 }
@@ -699,7 +718,9 @@ impl LibraryStore {
                 let release = tracks.get(at).and_then(|(track, _)| track.release);
                 let mut end = at + 1;
                 while release.is_some()
-                    && tracks.get(end).is_some_and(|(track, _)| track.release == release)
+                    && tracks
+                        .get(end)
+                        .is_some_and(|(track, _)| track.release == release)
                 {
                     end += 1;
                 }

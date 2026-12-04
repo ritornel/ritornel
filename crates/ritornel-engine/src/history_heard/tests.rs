@@ -136,13 +136,6 @@ impl Rig {
             .write(request("test.record"), move |write| {
                 let (c, rev) = (write.connection(), write.rev());
                 let new = || write.new_id().map(|id| id.as_bytes().to_vec());
-                let next = |table: &str| -> rusqlite::Result<i64> {
-                    c.query_row(
-                        &format!("SELECT coalesce(max(id), 0) + 1 FROM {table}"),
-                        [],
-                        |row| row.get(0),
-                    )
-                };
                 let source: Option<i64> = rusqlite::OptionalExtension::optional(c.query_row(
                     "SELECT id FROM source_instance WHERE kind = 'folder'",
                     [],
@@ -173,11 +166,16 @@ impl Rig {
                 )?;
                 let credit = c.last_insert_rowid();
                 for (position, name) in artists.iter().enumerate() {
-                    let artist = next("artist")?;
+                    let artist_pid = new()?;
                     c.execute(
-                        "INSERT INTO artist (id, public_id, canonical_id, display_name, rev)
-                         VALUES (?1, ?2, ?1, ?3, ?4)",
-                        (artist, new()?, name, rev),
+                        "INSERT INTO entity (kind, public_uuid, rev) VALUES ('artist', ?1, ?2)",
+                        (&artist_pid, rev),
+                    )?;
+                    let artist = c.last_insert_rowid();
+                    c.execute(
+                        "INSERT INTO artist (id, public_id, display_name, rev)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        (artist, &artist_pid, name, rev),
                     )?;
                     c.execute(
                         "INSERT INTO artist_credit_name (artist_credit_id, position, artist_id,
@@ -186,40 +184,60 @@ impl Rig {
                         (credit, i64::try_from(position).unwrap_or(0), artist, name, rev),
                     )?;
                 }
+                let group_pid = new()?;
                 c.execute(
-                    "INSERT INTO release_group (public_id, rev) VALUES (?1, ?2)",
-                    (new()?, rev),
+                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('release_group', ?1, ?2)",
+                    (&group_pid, rev),
                 )?;
                 let group = c.last_insert_rowid();
-                let release = next("release")?;
                 c.execute(
-                    "INSERT INTO release (id, public_id, release_group_id, canonical_id,
+                    "INSERT INTO release_group (id, public_id, rev) VALUES (?1, ?2, ?3)",
+                    (group, &group_pid, rev),
+                )?;
+                let release_pid = new()?;
+                c.execute(
+                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('release', ?1, ?2)",
+                    (&release_pid, rev),
+                )?;
+                let release = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO release (id, public_id, release_group_id,
                                           display_title, display_artist_credit_id, rev)
-                     VALUES (?1, ?2, ?3, ?1, ?4, ?5, ?6)",
-                    (release, new()?, group, &title, credit, rev),
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (release, &release_pid, group, &title, credit, rev),
                 )?;
                 c.execute(
                     "UPDATE release_group SET display_release_id = ?2 WHERE id = ?1",
                     (group, release),
                 )?;
                 for (number, song) in songs.iter().enumerate() {
-                    let recording = next("recording")?;
+                    let rec_pid = new()?;
                     c.execute(
-                        "INSERT INTO recording (id, public_id, canonical_id, display_title,
-                                                display_artist_credit_id, rev)
-                         VALUES (?1, ?2, ?1, ?3, ?4, ?5)",
-                        (recording, new()?, song, credit, rev),
+                        "INSERT INTO entity (kind, public_uuid, rev) VALUES ('recording', ?1, ?2)",
+                        (&rec_pid, rev),
                     )?;
-                    let appearance = next("track_appearance")?;
+                    let recording = c.last_insert_rowid();
+                    c.execute(
+                        "INSERT INTO recording (id, public_id, display_title,
+                                                display_artist_credit_id, rev)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        (recording, &rec_pid, song, credit, rev),
+                    )?;
+                    let app_pid = new()?;
+                    c.execute(
+                        "INSERT INTO entity (kind, public_uuid, rev) VALUES ('track', ?1, ?2)",
+                        (&app_pid, rev),
+                    )?;
+                    let appearance = c.last_insert_rowid();
                     c.execute(
                         "INSERT INTO track_appearance
-                           (id, public_id, recording_id, release_id, canonical_id, display_title,
+                           (id, public_id, recording_id, release_id, display_title,
                             display_artist_credit_id, display_disc_number, display_track_number,
                             display_duration_ms, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, 1, ?7, 200000, ?8)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 200000, ?8)",
                         (
                             appearance,
-                            new()?,
+                            &app_pid,
                             recording,
                             release,
                             song,
@@ -317,14 +335,16 @@ impl Rig {
         self.library
             .write(request("test.credit"), |write| {
                 let (c, rev) = (write.connection(), write.rev());
-                let artist: i64 =
-                    c.query_row("SELECT coalesce(max(id), 0) + 1 FROM artist", [], |row| {
-                        row.get(0)
-                    })?;
+                let artist_pid = write.new_id()?.as_bytes().to_vec();
                 c.execute(
-                    "INSERT INTO artist (id, public_id, canonical_id, display_name, rev)
-                     VALUES (?1, ?2, ?1, 'Odile Castellan', ?3)",
-                    (artist, write.new_id()?.as_bytes().to_vec(), rev),
+                    "INSERT INTO entity (kind, public_uuid, rev) VALUES ('artist', ?1, ?2)",
+                    (&artist_pid, rev),
+                )?;
+                let artist = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO artist (id, public_id, display_name, rev)
+                     VALUES (?1, ?2, 'Odile Castellan', ?3)",
+                    (artist, &artist_pid, rev),
                 )?;
                 c.execute(
                     "INSERT INTO artist_credit (display_text, rev)
@@ -808,22 +828,24 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
     rig.library
         .write(request("test.merge"), |write| {
             let (c, rev) = (write.connection(), write.rev());
-            let merged: i64 = c.query_row(
-                "SELECT coalesce(max(id), 0) + 1 FROM recording",
-                [],
-                |row| row.get(0),
-            )?;
+            let merged_pid = write.new_id()?.as_bytes().to_vec();
             c.execute(
-                "INSERT INTO recording (id, public_id, canonical_id, display_title,
+                "INSERT INTO entity (kind, public_uuid, rev) VALUES ('recording', ?1, ?2)",
+                (&merged_pid, rev),
+            )?;
+            let merged = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO recording (id, public_id, display_title,
                                         display_artist_credit_id, rev)
-                 SELECT ?1, ?2, ?1, display_title, display_artist_credit_id, ?3
+                 SELECT ?1, ?2, display_title, display_artist_credit_id, ?3
                  FROM recording WHERE display_title = 'Low Tide'",
-                (merged, write.new_id()?.as_bytes().to_vec(), rev),
+                (merged, &merged_pid, rev),
             )?;
             c.execute(
-                "UPDATE recording SET redirect_to_id = ?1, canonical_id = ?1
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 SELECT id, 'recording', ?1, ?2 FROM recording
                  WHERE display_title = 'Low Tide' AND id <> ?1",
-                [merged],
+                (merged, rev),
             )?;
             crate::history_store::catalog_changed(write)?;
             Ok(String::new())
@@ -834,7 +856,8 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
         .read(|connection| {
             Ok(connection.query_row(
                 "SELECT count(*) FROM play_event pe JOIN recording r ON r.id = pe.recording_id
-                 WHERE r.redirect_to_id IS NULL AND r.display_title = 'Low Tide'
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+                   AND r.display_title = 'Low Tide'
                    AND pe.appearance_id IS NOT NULL",
                 [],
                 |row| row.get(0),

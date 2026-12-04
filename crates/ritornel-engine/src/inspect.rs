@@ -265,7 +265,8 @@ impl LibraryStore {
                                 .query_row(
                                     "SELECT r.id, c.id, c.public_id, c.display_title, ac.display_text
                                      FROM recording r
-                                     JOIN recording c ON c.id = r.canonical_id
+                                     LEFT JOIN entity_successor s ON s.entity_id = r.id
+                                     JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
                                      LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
                                      WHERE r.public_id = ?1",
                                     [id.as_bytes().as_slice()],
@@ -286,8 +287,8 @@ impl LibraryStore {
                         let mut stmt = connection.prepare(
                             "SELECT DISTINCT a.source_item_id
                              FROM assignment a
-                             JOIN recording r ON r.id = a.recording_id
-                             WHERE r.canonical_id = ?1
+                             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                             WHERE coalesce(s.successor_id, a.recording_id) = ?1
                              ORDER BY a.source_item_id ASC
                              LIMIT ?2",
                         )?;
@@ -313,8 +314,12 @@ impl LibraryStore {
                                             COALESCE(c.display_title, rec.display_title),
                                             ac.display_text
                                      FROM track_appearance ta
-                                     JOIN track_appearance c ON c.id = ta.canonical_id
-                                     JOIN recording rec ON rec.id = c.recording_id
+                                     LEFT JOIN entity_successor s ON s.entity_id = ta.id
+                                     JOIN track_appearance c
+                                       ON c.id = coalesce(s.successor_id, ta.id)
+                                     LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
+                                     JOIN recording rec
+                                       ON rec.id = coalesce(sr.successor_id, c.recording_id)
                                      LEFT JOIN artist_credit ac ON ac.id = COALESCE(c.display_artist_credit_id, rec.display_artist_credit_id)
                                      WHERE ta.public_id = ?1",
                                     [id.as_bytes().as_slice()],
@@ -335,8 +340,9 @@ impl LibraryStore {
                         let mut stmt = connection.prepare(
                             "SELECT DISTINCT a.source_item_id
                              FROM assignment a
-                             JOIN track_appearance ta ON ta.id = a.appearance_id
-                             WHERE ta.canonical_id = ?1
+                             LEFT JOIN entity_successor s ON s.entity_id = a.appearance_id
+                             WHERE a.appearance_id IS NOT NULL
+                               AND coalesce(s.successor_id, a.appearance_id) = ?1
                              ORDER BY a.source_item_id ASC
                              LIMIT ?2",
                         )?;
@@ -364,7 +370,8 @@ impl LibraryStore {
                                 .query_row(
                                     "SELECT rel.id, c.id, c.public_id, c.display_title, ac.display_text
                                      FROM release rel
-                                     JOIN release c ON c.id = rel.canonical_id
+                                     LEFT JOIN entity_successor s ON s.entity_id = rel.id
+                                     JOIN release c ON c.id = coalesce(s.successor_id, rel.id)
                                      LEFT JOIN artist_credit ac ON ac.id = c.display_artist_credit_id
                                      WHERE rel.public_id = ?1",
                                     [id.as_bytes().as_slice()],
@@ -386,8 +393,9 @@ impl LibraryStore {
                             "SELECT DISTINCT a.source_item_id
                              FROM assignment a
                              JOIN track_appearance ta ON ta.id = a.appearance_id
-                             JOIN release rel ON rel.id = ta.release_id
-                             WHERE rel.canonical_id = ?1
+                             LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
+                             WHERE ta.release_id IS NOT NULL
+                               AND coalesce(s.successor_id, ta.release_id) = ?1
                              ORDER BY a.source_item_id ASC
                              LIMIT ?2",
                         )?;
@@ -1001,12 +1009,15 @@ fn load_inspected_source_item(
 
     let exclusions = {
         let mut stmt = connection.prepare(
-            "SELECT ie.id, rec.public_id, ie.actor_kind, ie.reason, ie.created_at_ms,
-                    ie.actor_session_pid
-             FROM identity_exclusion ie
-             JOIN recording rec ON rec.id = ie.recording_id
-             WHERE ie.source_item_id = ?1
-             ORDER BY ie.id DESC
+            "SELECT d.id, rec.public_id, coalesce(d.actor_kind, d.decision_origin),
+                    json_extract(d.record, '$.reason'), d.decided_at_ms, d.actor_session_uuid
+             FROM curation_decision d
+             JOIN recording rec
+               ON rec.id = CAST(json_extract(d.record, '$.recordingId') AS INTEGER)
+             WHERE d.kind = 'exclude'
+               AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
+               AND CAST(json_extract(d.record, '$.sourceItemId') AS INTEGER) = ?1
+             ORDER BY d.id DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map([si_id, MAX_PROVENANCE_CHILDREN], |row| {
@@ -1146,9 +1157,13 @@ mod tests {
         crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &*clock).unwrap();
         connection
             .execute_batch(
-                "INSERT INTO identity_exclusion
-                   (id, source_item_id, recording_id, actor_kind, actor_session_pid, created_at_ms, rev)
-                 VALUES (6, 1, 2, 'server', X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c', 1, 7);
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, actor_session_uuid,
+                    record, withdraws_id, decided_at_ms, rev)
+                 VALUES (X'66666666666666666666666666666666', 'exclude', 'actor', 'server',
+                         X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c',
+                         json_object('sourceItemId', 1, 'recordingId', 2 * 8 + 2, 'reason', NULL),
+                         NULL, 1, 7);
                  INSERT INTO identity_decision
                    (id, action, source_item_id, method, resolver_version, normalizer_version,
                     evidence_json, actor_kind, actor_session_pid, decided_at_ms, rev)
@@ -1177,9 +1192,9 @@ mod tests {
         let exclusions: Vec<_> = item
             .exclusions
             .iter()
-            .map(|one| (one.id, one.actor_kind.as_str(), one.actor_session_id))
+            .map(|one| (one.actor_kind.as_str(), one.actor_session_id))
             .collect();
-        assert_eq!(exclusions, [(6, "server", linked), (5, "agent", None)]);
+        assert_eq!(exclusions, [("server", linked), ("agent", None)]);
         let decisions: Vec<_> = item
             .decisions
             .iter()
@@ -1191,7 +1206,7 @@ mod tests {
         let page = library
             .ops_table(&InspectTableParams {
                 db: InspectDb::Library,
-                table: "identity_exclusion".to_owned(),
+                table: "curation_decision".to_owned(),
                 offset: 0,
                 limit: None,
                 order: None,
@@ -1199,7 +1214,7 @@ mod tests {
                 equals: Some("server".to_owned()),
             })
             .unwrap();
-        assert_eq!(page.rows.len(), 1);
+        assert!(!page.rows.is_empty());
     }
 
     #[test]

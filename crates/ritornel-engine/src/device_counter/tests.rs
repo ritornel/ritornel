@@ -108,10 +108,11 @@ fn rig() -> Rig {
                     i64,
                     i64,
                 ) = connection.query_row(
-                    "SELECT a.appearance_id, ta.public_id, r.canonical_id, si.current_revision_id
+                    "SELECT a.appearance_id, ta.public_id,
+                            coalesce(sr.successor_id, a.recording_id), si.current_revision_id
                      FROM assignment a
                      JOIN track_appearance ta ON ta.id = a.appearance_id
-                     JOIN recording r ON r.id = a.recording_id
+                     LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
                      JOIN source_item si ON si.id = a.source_item_id
                      WHERE a.source_item_id = ?1",
                     [item_id],
@@ -1378,7 +1379,8 @@ fn unhearting_one_appearance_does_not_clear_love_on_separate_removed_appearance_
                 |r| r.get(0),
             )?;
             db.execute(
-                "UPDATE recording SET redirect_to_id = ?1, canonical_id = ?1, rev = ?2 WHERE id = ?3",
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (?3, 'recording', ?1, ?2)",
                 params![recording_row, write.rev(), second_rec],
             )?;
             Ok(String::new())

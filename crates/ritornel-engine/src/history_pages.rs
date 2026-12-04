@@ -441,25 +441,25 @@ fn played_most(connection: &Connection, facts: &Facts) -> Result<Vec<RecordPlaye
 /// as a play holds them, narrow the read to the index on counted plays.
 const ARTIST_PLAYS: &str = "
 WITH credits AS MATERIALIZED (
-  SELECT acn.artist_credit_id FROM artist a
-  JOIN artist_credit_name acn ON acn.artist_id = a.id
-  WHERE a.canonical_id = ?2)
+  SELECT acn.artist_credit_id FROM artist_credit_name acn
+  LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+  WHERE coalesce(sa.successor_id, acn.artist_id) = ?2)
 SELECT pe.event_at_utc_ms, pe.local_date, rel.release_group_id
 FROM play_event pe
 JOIN recording song ON song.id = pe.recording_id
 LEFT JOIN track_appearance ta ON ta.id = pe.appearance_id
-LEFT JOIN release heard ON heard.id = ta.release_id
-LEFT JOIN release rel ON rel.id = heard.canonical_id
+LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
   AND pe.recording_id IN (
     SELECT r.id FROM recording r
     WHERE r.display_artist_credit_id IN (SELECT artist_credit_id FROM credits)
-      AND r.redirect_to_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
     UNION
-    SELECT yr.canonical_id FROM track_appearance y
-    JOIN recording yr ON yr.id = y.recording_id
+    SELECT coalesce(syr.successor_id, y.recording_id) FROM track_appearance y
+    LEFT JOIN entity_successor syr ON syr.entity_id = y.recording_id
     WHERE y.display_artist_credit_id IN (SELECT artist_credit_id FROM credits))
-  AND song.redirect_to_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = song.id)
   AND coalesce(ta.display_artist_credit_id, song.display_artist_credit_id)
       IN (SELECT artist_credit_id FROM credits)";
 
@@ -478,7 +478,8 @@ SELECT pe.event_at_utc_ms, pe.local_date, NULL, pe.recording_id, pe.local_hour,
 FROM play_event pe
 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
   AND pe.recording_id IN (
-    SELECT r.canonical_id FROM heard JOIN recording r ON r.id = heard.recording_id)
+    SELECT coalesce(sr.successor_id, heard.recording_id) FROM heard
+    LEFT JOIN entity_successor sr ON sr.entity_id = heard.recording_id)
   AND pe.appearance_id IN (SELECT id FROM heard)";
 
 /// The plays of an artist heard by name: those linked to their row. `?2`
@@ -509,7 +510,9 @@ impl LibraryStore {
         self.read_snapshot(move |connection| {
             let key: Option<i64> = connection
                 .query_row(
-                    "SELECT canonical_id FROM artist WHERE public_id = ?1",
+                    "SELECT coalesce(s.successor_id, a.id) FROM artist a
+                     LEFT JOIN entity_successor s ON s.entity_id = a.id
+                     WHERE a.public_id = ?1",
                     [artist.as_bytes()],
                     |row| row.get(0),
                 )
@@ -532,7 +535,9 @@ impl LibraryStore {
             let group: Option<i64> = match album {
                 AlbumRef::ReleaseGroup { id } => connection
                     .query_row(
-                        "SELECT id FROM release_group WHERE public_id = ?1",
+                        "SELECT coalesce(s.successor_id, g.id) FROM release_group g
+                         LEFT JOIN entity_successor s ON s.entity_id = g.id
+                         WHERE g.public_id = ?1",
                         [id.as_bytes()],
                         |row| row.get(0),
                     )
@@ -540,7 +545,9 @@ impl LibraryStore {
                 AlbumRef::Release { id } => connection
                     .query_row(
                         "SELECT c.release_group_id FROM release r
-                         JOIN release c ON c.id = r.canonical_id WHERE r.public_id = ?1",
+                         LEFT JOIN entity_successor s ON s.entity_id = r.id
+                         JOIN release c ON c.id = coalesce(s.successor_id, r.id)
+                         WHERE r.public_id = ?1",
                         [id.as_bytes()],
                         |row| row.get(0),
                     )

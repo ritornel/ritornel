@@ -39,6 +39,7 @@ pub mod extract;
 pub mod history;
 #[cfg(test)]
 mod history_tests;
+pub mod key;
 pub mod layout;
 pub mod library;
 pub mod normalize;
@@ -56,6 +57,11 @@ pub mod values;
 
 pub use catalog::{CATALOG_VERSION, resolve};
 pub use extract::{Claim, EXTRACTOR_VERSION, Facts, Scope, Source, extract};
+pub use key::{
+    ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EndpointKey, EntityKey, ImageKey, Key,
+    ListenerKey, LookupReplyKey, ObservationKey, RecordingKey, ReleaseGroupKey, ReleaseKey,
+    SidecarRevisionKey, SourceItemKey, TrackKey,
+};
 pub use library::{Library, Resolution};
 pub use normalize::NORMALIZER_VERSION;
 pub use resolve::{Policy, RESOLVER_VERSION, Replacement, judge_replacements};

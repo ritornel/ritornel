@@ -7,6 +7,26 @@ use std::collections::HashMap;
 use proptest::prelude::*;
 
 use crate::history::*;
+use crate::key::{EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey};
+
+fn obs(id: i64) -> ObservationKey {
+    ObservationKey::from_raw(id)
+}
+fn ep(id: i64) -> EndpointKey {
+    EndpointKey::from_raw(id)
+}
+fn lis(id: i64) -> ListenerKey {
+    ListenerKey::from_raw(id)
+}
+fn si(id: i64) -> SourceItemKey {
+    SourceItemKey::from_raw(id)
+}
+fn rec(id: i64) -> RecordingKey {
+    RecordingKey::from_raw(id)
+}
+fn app(id: i64) -> TrackKey {
+    TrackKey::from_raw(id)
+}
 
 /// 2026-11-15 21:00:00 UTC, a Sunday: 16:00 in New York.
 const T0: i64 = 1_794_776_400_000;
@@ -19,11 +39,11 @@ fn listen(observation: i64, key: u8, ms_played: i64) -> Listen {
     let started_at_ms = T0 + observation * 10 * MINUTE;
     let ended_at_ms = started_at_ms + ms_played;
     Listen {
-        observation,
-        endpoint: 1,
+        observation: obs(observation),
+        endpoint: ep(1),
         source_key: vec![key; 16],
-        listener: 1,
-        source_item: 100,
+        listener: lis(1),
+        source_item: si(100),
         received: Received {
             received_at_ms: ended_at_ms,
             sent_mono_ms: Some(5_000_000 + (ended_at_ms - T0)),
@@ -47,12 +67,12 @@ fn listen(observation: i64, key: u8, ms_played: i64) -> Listen {
     }
 }
 
-fn bound() -> HashMap<i64, Binding> {
+fn bound() -> HashMap<SourceItemKey, Binding> {
     HashMap::from([(
-        100,
+        si(100),
         Binding {
-            recording: 7,
-            appearance: Some(70),
+            recording: rec(7),
+            appearance: Some(app(70)),
         },
     )])
 }
@@ -97,8 +117,8 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
     );
     for play in &derived {
         assert_eq!(play.play_rule_version, 1);
-        assert_eq!(play.recording, Some(7));
-        assert_eq!(play.appearance, Some(70));
+        assert_eq!(play.recording, Some(rec(7)));
+        assert_eq!(play.appearance, Some(app(70)));
     }
 }
 
@@ -193,7 +213,7 @@ fn the_crash_example_is_one_play_that_counts_dated_at_the_first_listens_start() 
     assert_eq!((play.counts, play.outcome), (true, Outcome::Listened));
     assert_eq!(
         play.observations,
-        [(1, Role::Primary), (2, Role::Corroborating)]
+        [(obs(1), Role::Primary), (obs(2), Role::Corroborating)]
     );
     assert_eq!(play.time.event_at_ms, Some(first.started_at_ms));
     assert_eq!(play.time.clock_basis, ClockBasis::ServerWall);
@@ -251,7 +271,7 @@ fn listens_that_continue_one_another_round_a_loop_are_cut_before_the_earliest() 
     let [play] = plays(&[second.clone(), first.clone()]).try_into().unwrap();
     assert_eq!(
         play.observations,
-        [(1, Role::Primary), (2, Role::Corroborating)]
+        [(obs(1), Role::Primary), (obs(2), Role::Corroborating)]
     );
     assert_eq!(plays(&[first, second]), [play]);
 }
@@ -292,7 +312,7 @@ fn a_resume_stays_in_the_window_when_its_senders_wall_clock_jumped_two_days_ahea
 fn a_move_joins_across_endpoints_and_a_missing_predecessor_stands_alone() {
     let first = listen(1, 1, 100_000);
     let mut elsewhere = listen(2, 2, 100_000);
-    elsewhere.endpoint = 2;
+    elsewhere.endpoint = ep(2);
     elsewhere.continues = Some(first.source_key.clone());
     let mut orphan = listen(3, 3, 100_000);
     orphan.continues = Some(vec![0xee; 16]);
@@ -303,7 +323,7 @@ fn a_move_joins_across_endpoints_and_a_missing_predecessor_stands_alone() {
 fn a_move_uses_dates_across_players_and_requires_an_unambiguous_predecessor() {
     let source = listen(1, 1, 100_000);
     let mut dest = listen(2, 2, 100_000);
-    dest.endpoint = 2;
+    dest.endpoint = ep(2);
     dest.continues = Some(source.source_key.clone());
     let gap = dest.started_at_ms - source.ended_at_ms;
     for (offset, count) in [
@@ -316,10 +336,10 @@ fn a_move_uses_dates_across_players_and_requires_an_unambiguous_predecessor() {
         assert_eq!(chains(&[source.clone(), moved]).len(), count);
     }
     let mut same_key = source.clone();
-    same_key.endpoint = 3;
-    same_key.observation = 3;
+    same_key.endpoint = ep(3);
+    same_key.observation = obs(3);
     assert_eq!(chains(&[source.clone(), same_key, dest.clone()]).len(), 3);
-    dest.listener += 1;
+    dest.listener = lis(dest.listener.raw() + 1);
     assert_eq!(chains(&[source, dest]).len(), 2);
 }
 
@@ -335,9 +355,9 @@ fn of_two_listens_that_continue_the_same_one_the_earlier_joins() {
     assert_eq!(derived.len(), 2);
     assert_eq!(
         derived[0].observations,
-        [(1, Role::Primary), (2, Role::Corroborating)]
+        [(obs(1), Role::Primary), (obs(2), Role::Corroborating)]
     );
-    assert_eq!(derived[1].observations, [(3, Role::Primary)]);
+    assert_eq!(derived[1].observations, [(obs(3), Role::Primary)]);
     assert_eq!(derived, plays(&[earlier, first, later]));
 }
 
@@ -354,10 +374,10 @@ fn three_passes_by_hand_are_three_listens_and_three_plays() {
 #[test]
 fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play() {
     let mut loose = listen(1, 1, 200_000);
-    loose.source_item = 999;
+    loose.source_item = si(999);
     let [play] = plays(&[loose]).try_into().unwrap();
     assert_eq!((play.recording, play.appearance), (None, None));
-    assert_eq!(play.source_item, 999);
+    assert_eq!(play.source_item, si(999));
     // It still counts, and still has a date.
     assert!(play.counts);
     assert!(play.time.event_at_ms.is_some());
@@ -455,13 +475,13 @@ fn a_zone_that_says_nothing_gives_way_to_the_listeners_zone_for_that_date() {
     no_zone.zone = None;
     let periods = [
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "Europe/Lisbon".to_owned(),
             from_ms: None,
             to_ms: Some(T0 + 15 * MINUTE),
         },
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "Asia/Tokyo".to_owned(),
             from_ms: Some(T0 + 15 * MINUTE),
             to_ms: None,
@@ -496,23 +516,23 @@ fn an_exclude_marks_its_play_excluded_and_a_revoke_undoes_it_and_can_be_undone()
     let other = listen(3, 3, 200_000);
     let listens = [first, second, other];
     let exclude = Correction {
-        observation: 10,
+        observation: obs(10),
         verb: Verb::Exclude,
-        targets: vec![2],
+        targets: vec![obs(2)],
         window: None,
         recording: None,
     };
     let revoke = Correction {
-        observation: 11,
+        observation: obs(11),
         verb: Verb::Revoke,
-        targets: vec![10],
+        targets: vec![obs(10)],
         window: None,
         recording: None,
     };
     let revoke_the_revoke = Correction {
-        observation: 12,
+        observation: obs(12),
         verb: Verb::Revoke,
-        targets: vec![11],
+        targets: vec![obs(11)],
         window: None,
         recording: None,
     };
@@ -574,7 +594,7 @@ fn arbitrary_listens() -> impl Strategy<Value = Vec<Listen>> {
             .map(|(at, (played, continues, item, crashed))| {
                 let n = i64::try_from(at).unwrap() + 1;
                 let mut made = listen(n, u8::try_from(n).unwrap(), played);
-                made.source_item = 100 + item;
+                made.source_item = si(100 + item);
                 made.continues = continues.map(|key| vec![key; 16]);
                 if crashed {
                     made.end_reason = EndReason::Crash;
@@ -602,12 +622,15 @@ proptest! {
     #[test]
     fn every_listen_is_in_exactly_one_play(listens in arbitrary_listens()) {
         let derived = plays(&listens);
-        let mut seen: Vec<i64> = derived
+        let mut seen: Vec<ObservationKey> = derived
             .iter()
             .flat_map(|play| play.observations.iter().map(|(observation, _)| *observation))
             .collect();
         seen.sort_unstable();
-        let mut all: Vec<i64> = listens.iter().map(|listen| listen.observation).collect();
+        let mut all: Vec<ObservationKey> = listens
+            .iter()
+            .map(|listen| listen.observation)
+            .collect();
         all.sort_unstable();
         prop_assert_eq!(seen, all);
         for play in &derived {
@@ -634,10 +657,10 @@ proptest! {
 /// A scrobble of item 9, which is not bound, at `at_ms`.
 fn import(observation: i64, at_ms: i64) -> Import {
     Import {
-        observation,
-        endpoint: 2,
-        listener: 1,
-        source_item: 9,
+        observation: obs(observation),
+        endpoint: ep(2),
+        listener: lis(1),
+        source_item: si(9),
         played_at_ms: at_ms,
         echo_of: Vec::new(),
         key: observation.to_be_bytes().to_vec(),
@@ -673,13 +696,13 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
     let at = 1_246_404_600_000;
     let periods = [
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "America/New_York".to_owned(),
             from_ms: None,
             to_ms: None,
         },
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "Europe/Helsinki".to_owned(),
             from_ms: Some(1_243_814_400_000),
             to_ms: Some(1_249_084_800_000),
@@ -691,7 +714,7 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
     assert!(play.counts);
     assert_eq!(play.count_basis, CountBasis::SourceVerdict);
     assert_eq!((play.outcome, play.ms_played), (Outcome::Listened, None));
-    assert_eq!((play.recording, play.source_item), (None, 9));
+    assert_eq!((play.recording, play.source_item), (None, si(9)));
     assert_eq!(play.time.clock_basis, ClockBasis::SourceUtc);
     assert_eq!(play.time.zone.as_deref(), Some("Europe/Helsinki"));
     assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
@@ -716,9 +739,9 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
 fn our_own_scrobble_coming_back_joins_its_listen_and_counts_once() {
     let heard = listen(1, 1, 200_000);
     let mut echo = import(7, heard.started_at_ms);
-    echo.echo_of = vec![1];
+    echo.echo_of = vec![obs(1)];
     let mut again = import(8, heard.started_at_ms);
-    again.echo_of = vec![1];
+    again.echo_of = vec![obs(1)];
     let plays = derive_all(
         std::slice::from_ref(&heard),
         &[again, echo.clone()],
@@ -728,22 +751,22 @@ fn our_own_scrobble_coming_back_joins_its_listen_and_counts_once() {
     assert_eq!(plays.len(), 2);
     assert_eq!(
         plays[0].observations,
-        vec![(1, Role::Primary), (7, Role::Corroborating)]
+        vec![(obs(1), Role::Primary), (obs(7), Role::Corroborating)]
     );
     assert_eq!(plays[0].count_basis, CountBasis::PlayRule);
     // The second echo of the same listen, which only a repeated scrobble
     // makes, is a play of its own.
-    assert_eq!(plays[1].observations, vec![(8, Role::Primary)]);
+    assert_eq!(plays[1].observations, vec![(obs(8), Role::Primary)]);
 
     // Without its listen the echo is a play of its own too.
     let alone = derive_all(&[], &[echo.clone()], &[], &[]);
-    assert_eq!(alone[0].observations, vec![(7, Role::Primary)]);
+    assert_eq!(alone[0].observations, vec![(obs(7), Role::Primary)]);
 
     // Excluding the echo excludes the play it joined.
     let exclude = Correction {
-        observation: 20,
+        observation: obs(20),
         verb: Verb::Exclude,
-        targets: vec![7],
+        targets: vec![obs(7)],
         window: None,
         recording: None,
     };
@@ -784,7 +807,7 @@ fn played_time_stays_within_the_range_of_a_play() {
 #[test]
 fn an_unrecognised_captured_zone_leaves_room_for_the_listeners_zone() {
     let period = ZonePeriod {
-        listener: 1,
+        listener: lis(1),
         zone: "Asia/Tokyo".to_owned(),
         from_ms: None,
         to_ms: None,
@@ -810,19 +833,19 @@ fn an_unrecognised_captured_zone_leaves_room_for_the_listeners_zone() {
 fn a_recording_correction_moves_one_observation_above_its_items_binding_and_can_be_revoked() {
     // Two scrobbles share source item 100, which is bound to recording 7.
     let mut first = import(1, T0);
-    first.source_item = 100;
+    first.source_item = si(100);
     let mut second = import(2, T0 + 10 * MINUTE);
-    second.source_item = 100;
+    second.source_item = si(100);
 
     let move_first = Correction {
-        observation: 10,
+        observation: obs(10),
         verb: Verb::SetRecording,
-        targets: vec![1],
+        targets: vec![obs(1)],
         window: None,
         recording: Some(RecordingOverride {
             binding: Some(Binding {
-                recording: 9,
-                appearance: Some(90),
+                recording: rec(9),
+                appearance: Some(app(90)),
             }),
         }),
     };
@@ -835,19 +858,19 @@ fn a_recording_correction_moves_one_observation_above_its_items_binding_and_can_
     assert_eq!(plays.len(), 2);
     assert_eq!(
         (plays[0].recording, plays[0].appearance),
-        (Some(9), Some(90))
+        (Some(rec(9)), Some(app(90)))
     );
     assert_eq!(
         (plays[1].recording, plays[1].appearance),
-        (Some(7), Some(70))
+        (Some(rec(7)), Some(app(70)))
     );
 
     // A newer correction on the same observation unbinds it; revoking that
     // restores the first correction; revoking both restores the item's binding.
     let unbind_first = Correction {
-        observation: 11,
+        observation: obs(11),
         verb: Verb::SetRecording,
-        targets: vec![1],
+        targets: vec![obs(1)],
         window: None,
         recording: Some(RecordingOverride { binding: None }),
     };
@@ -860,13 +883,13 @@ fn a_recording_correction_moves_one_observation_above_its_items_binding_and_can_
     assert_eq!((plays[0].recording, plays[0].appearance), (None, None));
     assert_eq!(
         (plays[1].recording, plays[1].appearance),
-        (Some(7), Some(70))
+        (Some(rec(7)), Some(app(70)))
     );
 
     let revoke_unbind = Correction {
-        observation: 12,
+        observation: obs(12),
         verb: Verb::Revoke,
-        targets: vec![11],
+        targets: vec![obs(11)],
         window: None,
         recording: None,
     };
@@ -882,13 +905,13 @@ fn a_recording_correction_moves_one_observation_above_its_items_binding_and_can_
     );
     assert_eq!(
         (plays[0].recording, plays[0].appearance),
-        (Some(9), Some(90))
+        (Some(rec(9)), Some(app(90)))
     );
 
     let revoke_move = Correction {
-        observation: 13,
+        observation: obs(13),
         verb: Verb::Revoke,
-        targets: vec![10],
+        targets: vec![obs(10)],
         window: None,
         recording: None,
     };
@@ -900,46 +923,46 @@ fn a_recording_correction_moves_one_observation_above_its_items_binding_and_can_
     );
     assert_eq!(
         (plays[0].recording, plays[0].appearance),
-        (Some(7), Some(70))
+        (Some(rec(7)), Some(app(70)))
     );
     assert_eq!(
         (plays[1].recording, plays[1].appearance),
-        (Some(7), Some(70))
+        (Some(rec(7)), Some(app(70)))
     );
 }
 
 #[test]
 fn a_recording_correction_by_date_range_moves_only_matching_observations() {
     let mut early = import(1, T0);
-    early.source_item = 100;
+    early.source_item = si(100);
     let mut in_range = import(2, T0 + 10 * MINUTE);
-    in_range.source_item = 100;
+    in_range.source_item = si(100);
     let mut other_item = import(3, T0 + 15 * MINUTE);
-    other_item.source_item = 101;
+    other_item.source_item = si(101);
     let mut at_end = import(4, T0 + 20 * MINUTE);
-    at_end.source_item = 100;
+    at_end.source_item = si(100);
 
     let mut bindings = bound();
     bindings.insert(
-        101,
+        si(101),
         Binding {
-            recording: 8,
-            appearance: Some(80),
+            recording: rec(8),
+            appearance: Some(app(80)),
         },
     );
     let range = Correction {
-        observation: 20,
+        observation: obs(20),
         verb: Verb::SetRecording,
         targets: Vec::new(),
         window: Some(Window {
-            endpoint: 2,
+            endpoint: ep(2),
             from_ms: Some(T0 + 10 * MINUTE),
             to_ms: Some(T0 + 20 * MINUTE),
-            source_item: Some(100),
+            source_item: Some(si(100)),
         }),
         recording: Some(RecordingOverride {
             binding: Some(Binding {
-                recording: 9,
+                recording: rec(9),
                 appearance: None,
             }),
         }),
@@ -962,10 +985,10 @@ fn a_recording_correction_by_date_range_moves_only_matching_observations() {
             .map(|play| (play.recording, play.appearance))
             .collect::<Vec<_>>(),
         [
-            (Some(7), Some(70)),
-            (Some(9), None),
-            (Some(8), Some(80)),
-            (Some(7), Some(70)),
+            (Some(rec(7)), Some(app(70))),
+            (Some(rec(9)), None),
+            (Some(rec(8)), Some(app(80))),
+            (Some(rec(7)), Some(app(70))),
         ]
     );
 }
@@ -977,17 +1000,17 @@ fn a_recording_correction_moves_a_listen_chain_and_its_echo() {
     let mut second = listen(2, 2, 100_000);
     second.continues = Some(first.source_key.clone());
     let mut echo = import(3, first.started_at_ms);
-    echo.echo_of = vec![1];
+    echo.echo_of = vec![obs(1)];
 
     let on_chain = Correction {
-        observation: 30,
+        observation: obs(30),
         verb: Verb::SetRecording,
-        targets: vec![2],
+        targets: vec![obs(2)],
         window: None,
         recording: Some(RecordingOverride {
             binding: Some(Binding {
-                recording: 12,
-                appearance: Some(120),
+                recording: rec(12),
+                appearance: Some(app(120)),
             }),
         }),
     };
@@ -1000,35 +1023,38 @@ fn a_recording_correction_moves_a_listen_chain_and_its_echo() {
     assert_eq!(plays.len(), 1);
     assert_eq!(
         (plays[0].recording, plays[0].appearance),
-        (Some(12), Some(120))
+        (Some(rec(12)), Some(app(120)))
     );
 
     // A newer correction targeting the corroborating echo overrides the earlier one.
     let on_echo = Correction {
-        observation: 31,
+        observation: obs(31),
         verb: Verb::SetRecording,
-        targets: vec![3],
+        targets: vec![obs(3)],
         window: None,
         recording: Some(RecordingOverride {
             binding: Some(Binding {
-                recording: 15,
+                recording: rec(15),
                 appearance: None,
             }),
         }),
     };
     let plays = derive_all(&[first, second], &[echo], &[on_chain, on_echo], &[]);
     assert_eq!(plays.len(), 1);
-    assert_eq!((plays[0].recording, plays[0].appearance), (Some(15), None));
+    assert_eq!(
+        (plays[0].recording, plays[0].appearance),
+        (Some(rec(15)), None)
+    );
 }
 
 #[test]
 fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
     let (played, ended_at) = (221_000, T0 + 221_000);
     let stream = StreamImport {
-        observation: 30,
-        endpoint: 3,
-        listener: 1,
-        source_item: 9,
+        observation: obs(30),
+        endpoint: ep(3),
+        listener: lis(1),
+        source_item: si(9),
         key: b"sp1:low-tide".to_vec(),
         record: ritornel_contract::SpotifyStream {
             ended_at,
@@ -1052,7 +1078,7 @@ fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
     // Scrobbled as the stream began, which tier A would join, but by
     // another listener.
     let theirs = Import {
-        listener: 2,
+        listener: lis(2),
         ..import(5, T0)
     };
     let derive_one = |imports: &[Import]| {
@@ -1088,9 +1114,9 @@ fn equal_second_returning_echoes_pair_one_to_one_deterministically() {
     // Two returning echoes that both match both equal-second deliveries:
     // they pair 1-to-1 regardless of input order, leaving two plays total.
     let mut echo_a = import(10, first.started_at_ms);
-    echo_a.echo_of = vec![2, 1];
+    echo_a.echo_of = vec![obs(2), obs(1)];
     let mut echo_b = import(11, first.started_at_ms);
-    echo_b.echo_of = vec![1, 2];
+    echo_b.echo_of = vec![obs(1), obs(2)];
 
     let forward = derive_all(
         &[first.clone(), second.clone()],
@@ -1108,17 +1134,17 @@ fn equal_second_returning_echoes_pair_one_to_one_deterministically() {
     assert_eq!(forward.len(), 2);
     assert_eq!(
         forward[0].observations,
-        vec![(1, Role::Primary), (10, Role::Corroborating)]
+        vec![(obs(1), Role::Primary), (obs(10), Role::Corroborating)]
     );
     assert_eq!(
         forward[1].observations,
-        vec![(2, Role::Primary), (11, Role::Corroborating)]
+        vec![(obs(2), Role::Primary), (obs(11), Role::Corroborating)]
     );
 
     // A third import in the same second exceeds the two delivered listens
     // and stands as a play of its own.
     let mut extra = import(12, first.started_at_ms);
-    extra.echo_of = vec![1, 2];
+    extra.echo_of = vec![obs(1), obs(2)];
     let three = derive_all(
         &[first.clone(), second.clone()],
         &[echo_a.clone(), echo_b.clone(), extra],
@@ -1126,42 +1152,42 @@ fn equal_second_returning_echoes_pair_one_to_one_deterministically() {
         &[],
     );
     assert_eq!(three.len(), 3);
-    assert_eq!(three[2].observations, vec![(12, Role::Primary)]);
+    assert_eq!(three[2].observations, vec![(obs(12), Role::Primary)]);
 
     // Asymmetric match (e.g. Last.fm corrected one delivery's title so echo_b
     // matches only listen 1 while echo_a matches both 1 and 2): augmenting
     // paths still pair both listens without dropping either to a third play.
     let mut broad = import(20, first.started_at_ms);
-    broad.echo_of = vec![1, 2];
+    broad.echo_of = vec![obs(1), obs(2)];
     let mut narrow = import(21, first.started_at_ms);
-    narrow.echo_of = vec![1];
+    narrow.echo_of = vec![obs(1)];
     let asymmetric = derive_all(&[first.clone(), second.clone()], &[broad, narrow], &[], &[]);
     assert_eq!(asymmetric.len(), 2);
     assert_eq!(
         asymmetric[0].observations,
-        vec![(1, Role::Primary), (21, Role::Corroborating)]
+        vec![(obs(1), Role::Primary), (obs(21), Role::Corroborating)]
     );
     assert_eq!(
         asymmetric[1].observations,
-        vec![(2, Role::Primary), (20, Role::Corroborating)]
+        vec![(obs(2), Role::Primary), (obs(20), Role::Corroborating)]
     );
 
     // One listen echoed on two different service endpoints receives both
     // echoes without creating a duplicate play.
     let mut from_a = import(30, first.started_at_ms);
-    from_a.endpoint = 2;
-    from_a.echo_of = vec![1];
+    from_a.endpoint = ep(2);
+    from_a.echo_of = vec![obs(1)];
     let mut from_b = import(31, first.started_at_ms);
-    from_b.endpoint = 3;
-    from_b.echo_of = vec![1];
+    from_b.endpoint = ep(3);
+    from_b.echo_of = vec![obs(1)];
     let both_accounts = derive_all(std::slice::from_ref(&first), &[from_a, from_b], &[], &[]);
     assert_eq!(both_accounts.len(), 1);
     assert_eq!(
         both_accounts[0].observations,
         vec![
-            (1, Role::Primary),
-            (30, Role::Corroborating),
-            (31, Role::Corroborating)
+            (obs(1), Role::Primary),
+            (obs(30), Role::Corroborating),
+            (obs(31), Role::Corroborating)
         ]
     );
 
@@ -1170,13 +1196,13 @@ fn equal_second_returning_echoes_pair_one_to_one_deterministically() {
     // active scrobble wins the echo pairing so the duplicate does not exclude
     // the listen's play.
     let mut dup = import(40, first.started_at_ms);
-    dup.echo_of = vec![1];
+    dup.echo_of = vec![obs(1)];
     let mut live = import(41, first.started_at_ms);
-    live.echo_of = vec![1];
+    live.echo_of = vec![obs(1)];
     let exclude_dup = Correction {
-        observation: 50,
+        observation: obs(50),
         verb: Verb::Exclude,
-        targets: vec![40],
+        targets: vec![obs(40)],
         window: None,
         recording: None,
     };
@@ -1184,10 +1210,10 @@ fn equal_second_returning_echoes_pair_one_to_one_deterministically() {
     assert_eq!(with_dup.len(), 2);
     assert_eq!(
         with_dup[0].observations,
-        vec![(1, Role::Primary), (41, Role::Corroborating)]
+        vec![(obs(1), Role::Primary), (obs(41), Role::Corroborating)]
     );
     assert!(!with_dup[0].excluded);
-    assert_eq!(with_dup[1].observations, vec![(40, Role::Primary)]);
+    assert_eq!(with_dup[1].observations, vec![(obs(40), Role::Primary)]);
     assert!(with_dup[1].excluded);
 }
 
@@ -1200,7 +1226,7 @@ fn a_move_and_a_local_restart_use_different_ends_of_a_listen_held_through_shutdo
     source.ended_at_ms += 2 * CHAIN_WINDOW_MS;
     let mut next = listen(2, 2, 100_000);
     next.continues = Some(source.source_key.clone());
-    next.endpoint = 2;
+    next.endpoint = ep(2);
     assert_eq!(chains(&[source.clone(), next.clone()]).len(), 1);
     let delay = source.ended_at_ms - next.started_at_ms;
     let mut after_shutdown = later(&next, delay + 1_000);
@@ -1216,10 +1242,10 @@ const WALL: i64 = 1_780_315_200;
 /// which was read an hour after.
 fn line(observation: i64) -> DeviceLine {
     DeviceLine {
-        observation,
-        endpoint: 70,
-        listener: 1,
-        source_item: 100,
+        observation: obs(observation),
+        endpoint: ep(70),
+        listener: lis(1),
+        source_item: si(100),
         ended_wall_s: Some(WALL),
         position_ms: Some(200_000),
         length_ms: Some(200_000),
@@ -1262,7 +1288,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
     // Five hours behind, the same wall clock is five hours later, which is
     // after a read an hour on: it is not believed.
     let chicago = [ZonePeriod {
-        listener: 1,
+        listener: lis(1),
         zone: "America/Chicago".to_owned(),
         from_ms: None,
         to_ms: None,
@@ -1298,7 +1324,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
 #[test]
 fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
     let chicago = [ZonePeriod {
-        listener: 1,
+        listener: lis(1),
         zone: "America/Chicago".to_owned(),
         from_ms: None,
         to_ms: None,
@@ -1350,7 +1376,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
 
     // Checked clock skew & agreement under both local and UTC.
     let chicago = [ZonePeriod {
-        listener: 1,
+        listener: lis(1),
         zone: "America/Chicago".to_owned(),
         from_ms: None,
         to_ms: None,
@@ -1358,7 +1384,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     // Local 12:00:00 CDT == 17:00:00 UTC -> 0 ms skew against 17:00:00 UTC host.
     assert_eq!(
         device_clock_skew_ms(
-            1,
+            lis(1),
             LogClock::Local,
             WALL * 1000,
             (WALL + 5 * 3_600) * 1000,
@@ -1369,7 +1395,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     );
     assert_eq!(
         clock_agrees(
-            1,
+            lis(1),
             LogClock::Local,
             WALL * 1000,
             (WALL + 5 * 3_600) * 1000,
@@ -1381,7 +1407,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     // Same pair interpreted as UTC is 5 hours behind -> disagrees.
     assert_eq!(
         device_clock_skew_ms(
-            1,
+            lis(1),
             LogClock::Utc,
             WALL * 1000,
             (WALL + 5 * 3_600) * 1000,
@@ -1392,7 +1418,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     );
     assert_eq!(
         clock_agrees(
-            1,
+            lis(1),
             LogClock::Utc,
             WALL * 1000,
             (WALL + 5 * 3_600) * 1000,
@@ -1403,7 +1429,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     );
     // Local with no zone cannot be resolved.
     assert_eq!(
-        clock_agrees(1, LogClock::Local, WALL * 1000, WALL * 1000, None, &[]),
+        clock_agrees(lis(1), LogClock::Local, WALL * 1000, WALL * 1000, None, &[]),
         None
     );
 }
@@ -1484,16 +1510,16 @@ fn a_line_is_judged_by_its_position_and_a_possible_repeat_by_nothing() {
 #[test]
 fn the_same_line_in_another_log_joins_the_first_and_one_in_the_same_log_does_not() {
     let elsewhere = DeviceLine {
-        endpoint: 71,
+        endpoint: ep(71),
         ..line(2)
     };
     let plays = derive_lines_of(&[elsewhere.clone(), line(1)], &[]);
     assert_eq!(plays.len(), 1);
     assert_eq!(
         plays[0].observations,
-        [(1, Role::Primary), (2, Role::Corroborating)]
+        [(obs(1), Role::Primary), (obs(2), Role::Corroborating)]
     );
-    assert_eq!(plays[0].joined, [(2, Joined::Repeat)]);
+    assert_eq!(plays[0].joined, [(obs(2), Joined::Repeat)]);
     for other in [
         line(2),
         DeviceLine {
@@ -1505,7 +1531,7 @@ fn the_same_line_in_another_log_joins_the_first_and_one_in_the_same_log_does_not
             ..elsewhere.clone()
         },
         DeviceLine {
-            listener: 2,
+            listener: lis(2),
             ..elsewhere.clone()
         },
         // One with no time that can be trusted is compared with nothing.
@@ -1526,7 +1552,7 @@ fn the_same_line_in_another_log_joins_the_first_and_one_in_the_same_log_does_not
 fn lines_are_alike_by_their_instant_and_joined_one_to_one() {
     // The same wall clock in two zones is two instants, hours apart.
     let in_zone = |observation, endpoint, zone: &str, wall_s| DeviceLine {
-        endpoint,
+        endpoint: ep(endpoint),
         ended_wall_s: Some(wall_s),
         host_zone: Some(zone.to_owned()),
         read_at_ms: (WALL + 10 * 3_600) * 1000,
@@ -1549,7 +1575,7 @@ fn lines_are_alike_by_their_instant_and_joined_one_to_one() {
         let lines: Vec<DeviceLine> = (1..)
             .zip(order)
             .map(|(observation, endpoint)| DeviceLine {
-                endpoint,
+                endpoint: ep(endpoint),
                 ..line(observation)
             })
             .collect();
@@ -1560,7 +1586,7 @@ fn lines_are_alike_by_their_instant_and_joined_one_to_one() {
     // A third in one log is a play of its own.
     let mut lines = vec![line(1), line(2), line(3)];
     lines.push(DeviceLine {
-        endpoint: 71,
+        endpoint: ep(71),
         ..line(4)
     });
     assert_eq!(derive_lines_of(&lines, &[]).len(), 3);
@@ -1570,11 +1596,11 @@ fn lines_are_alike_by_their_instant_and_joined_one_to_one() {
 fn a_window_takes_a_line_by_its_instant_and_an_undated_one_only_if_it_is_open() {
     let window = |from_ms, to_ms| {
         let correction = Correction {
-            observation: 50,
+            observation: obs(50),
             verb: Verb::SetRecording,
             targets: Vec::new(),
             window: Some(Window {
-                endpoint: 70,
+                endpoint: ep(70),
                 from_ms,
                 to_ms,
                 source_item: None,
@@ -1617,7 +1643,7 @@ fn a_window_takes_a_line_by_its_instant_and_an_undated_one_only_if_it_is_open() 
 #[test]
 fn the_echo_of_a_scrobbled_line_joins_its_play() {
     let mut echo = import(5, WALL * 1000);
-    echo.echo_of = vec![1];
+    echo.echo_of = vec![obs(1)];
     let plays = derive(&Inputs {
         listens: &[],
         imports: &[echo],
@@ -1631,7 +1657,7 @@ fn the_echo_of_a_scrobbled_line_joins_its_play() {
         lengths: &HashMap::new(),
     });
     assert_eq!(plays.len(), 1);
-    assert_eq!(plays[0].joined, [(5, Joined::Echo)]);
+    assert_eq!(plays[0].joined, [(obs(5), Joined::Echo)]);
 }
 
 #[test]
@@ -1644,20 +1670,20 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     let wall_1330_s = 1_794_749_400; // 2026-11-15T13:30:00 as wall seconds
     let periods = vec![
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "America/Los_Angeles".to_owned(),
             from_ms: None,
             to_ms: Some(boundary_ms),
         },
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "America/New_York".to_owned(),
             from_ms: Some(boundary_ms),
             to_ms: None,
         },
     ];
     let (instant_ms, zone_name) =
-        device_instant(1, LogClock::Local, wall_1330_s, None, &periods).unwrap();
+        device_instant(lis(1), LogClock::Local, wall_1330_s, None, &periods).unwrap();
     assert_eq!(instant_ms, boundary_ms + 30 * 60 * 1000); // 18:30Z
     assert_eq!(zone_name.as_deref(), Some("America/New_York"));
 
@@ -1668,7 +1694,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     let second_0130_utc = 1_793_514_600_000; // 2026-11-01T06:30:00Z
     assert_eq!(
         clock_agrees(
-            1,
+            lis(1),
             LogClock::Local,
             wall_0130_ms,
             first_0130_utc,
@@ -1679,7 +1705,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     );
     assert_eq!(
         clock_agrees(
-            1,
+            lis(1),
             LogClock::Local,
             wall_0130_ms,
             second_0130_utc,
@@ -1690,7 +1716,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     );
     assert_eq!(
         device_clock_skew_ms(
-            1,
+            lis(1),
             LogClock::Local,
             wall_0130_ms,
             second_0130_utc + 15_000,
@@ -1704,13 +1730,19 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     // the second occurrence (06:30Z) instead of discarding the period after
     // testing only 05:30Z.
     let fold_periods = vec![ZonePeriod {
-        listener: 1,
+        listener: lis(1),
         zone: "America/New_York".to_owned(),
         from_ms: Some(1_793_512_800_000), // 2026-11-01T06:00:00Z
         to_ms: None,
     }];
-    let (fold_at, fold_zone) =
-        device_instant(1, LogClock::Local, wall_0130_ms / 1000, None, &fold_periods).unwrap();
+    let (fold_at, fold_zone) = device_instant(
+        lis(1),
+        LogClock::Local,
+        wall_0130_ms / 1000,
+        None,
+        &fold_periods,
+    )
+    .unwrap();
     assert_eq!(fold_at, second_0130_utc);
     assert_eq!(fold_zone.as_deref(), Some("America/New_York"));
 
@@ -1723,7 +1755,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     let host_0330_edt = 1_772_955_000_000; // 2026-03-08T07:30:00Z (03:30 EDT)
     assert_eq!(
         clock_agrees(
-            1,
+            lis(1),
             LogClock::Local,
             gap_0230_ms,
             host_0130_est,
@@ -1734,7 +1766,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     );
     assert_eq!(
         clock_agrees(
-            1,
+            lis(1),
             LogClock::Local,
             gap_0230_ms,
             host_0330_edt,
@@ -1752,13 +1784,13 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
     let boundary_ms = WALL * 1000 - 120_000;
     let periods = vec![
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "America/Los_Angeles".to_owned(),
             from_ms: None,
             to_ms: Some(boundary_ms),
         },
         ZonePeriod {
-            listener: 1,
+            listener: lis(1),
             zone: "America/New_York".to_owned(),
             from_ms: Some(boundary_ms),
             to_ms: None,
@@ -1797,10 +1829,10 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
 #[test]
 fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
     let counter = DeviceCounter {
-        observation: 101,
-        endpoint: 80,
-        listener: 1,
-        source_item: 100,
+        observation: obs(101),
+        endpoint: ep(80),
+        listener: lis(1),
+        source_item: si(100),
         not_before_ms: 1_700_000_000_000,
         not_after_ms: 1_700_003_600_000,
     };
@@ -1818,9 +1850,9 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
     });
     assert_eq!(plays.len(), 1);
     let play = &plays[0];
-    assert_eq!(play.observations, [(101, Role::Primary)]);
-    assert_eq!(play.recording, Some(7));
-    assert_eq!(play.appearance, Some(70));
+    assert_eq!(play.observations, [(obs(101), Role::Primary)]);
+    assert_eq!(play.recording, Some(rec(7)));
+    assert_eq!(play.appearance, Some(app(70)));
     assert_eq!(play.time.event_at_ms, None);
     assert_eq!(play.time.anchor, TimeAnchor::None);
     assert_eq!(play.time.clock_basis, ClockBasis::None);
@@ -1837,11 +1869,11 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
 
     // Open-window set_recording and direct exclude both apply; bounded windows do not.
     let bounded_window = Correction {
-        observation: 200,
+        observation: obs(200),
         verb: Verb::SetRecording,
         targets: Vec::new(),
         window: Some(Window {
-            endpoint: 80,
+            endpoint: ep(80),
             from_ms: Some(1_700_000_000_000),
             to_ms: None,
             source_item: None,
@@ -1849,26 +1881,26 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
         recording: Some(RecordingOverride { binding: None }),
     };
     let open_window = Correction {
-        observation: 201,
+        observation: obs(201),
         verb: Verb::SetRecording,
         targets: Vec::new(),
         window: Some(Window {
-            endpoint: 80,
+            endpoint: ep(80),
             from_ms: None,
             to_ms: None,
-            source_item: Some(100),
+            source_item: Some(si(100)),
         }),
         recording: Some(RecordingOverride {
             binding: Some(Binding {
-                recording: 555,
+                recording: rec(555),
                 appearance: None,
             }),
         }),
     };
     let exclude = Correction {
-        observation: 202,
+        observation: obs(202),
         verb: Verb::Exclude,
-        targets: vec![101],
+        targets: vec![obs(101)],
         window: None,
         recording: None,
     };
@@ -1884,7 +1916,7 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
         streams: &[],
         lengths: &HashMap::new(),
     });
-    assert_eq!(plays[0].recording, Some(7));
+    assert_eq!(plays[0].recording, Some(rec(7)));
 
     let plays = derive(&Inputs {
         listens: &[],
@@ -1898,7 +1930,7 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
         streams: &[],
         lengths: &HashMap::new(),
     });
-    assert_eq!(plays[0].recording, Some(555));
+    assert_eq!(plays[0].recording, Some(rec(555)));
     assert_eq!(plays[0].appearance, None);
     assert!(plays[0].excluded);
 }

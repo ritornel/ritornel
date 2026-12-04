@@ -100,6 +100,7 @@ impl Deref for LibraryStore {
 
 impl LibraryStore {
     fn wrap(inner: ritornel_store::LibraryStore) -> Self {
+        inner.on_history_input_change(Arc::new(crate::history_store::catalog_changed));
         Self { inner }
     }
 

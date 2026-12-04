@@ -1122,27 +1122,59 @@ mod tests {
         // before rolling back library.db so failed upgrade retries leave
         // server.db unchanged until the test explicitly modifies it.
         start().await.unwrap().stop().await.unwrap();
-        // Build a library database one migration behind current so startup
-        // exercises pre-migration snapshots, retry reuse, and state invalidation.
+        // Build a library database one migration behind current (schema 14)
+        // with the same hub identity so startup exercises pre-migration
+        // snapshots, retry reuse, state invalidation, and a real migration 15.
         let old = scratch.path().join("previous-library.db");
-        std::fs::copy(dir.library_db(), &old).unwrap();
-        rusqlite::Connection::open(&old)
-            .unwrap()
-            .execute_batch(
-                "DROP TABLE device_skip_choice;
-                 ALTER TABLE sync_target DROP COLUMN ejected_at_ms;
-                 DROP TRIGGER sync_object_ends_once;
-                 ALTER TABLE sync_object DROP COLUMN last_observed_at_ms;
-                 CREATE TRIGGER sync_object_ends_once BEFORE UPDATE ON sync_object
-                 BEGIN SELECT 1; END;
-                 CREATE TABLE device_counter_observed (
-                   sync_object_id INTEGER PRIMARY KEY REFERENCES sync_object(id),
-                   observed_at_ms INTEGER NOT NULL,
-                   rev            INTEGER NOT NULL
-                 ) STRICT;
-                 DELETE FROM schema_migration WHERE version = 14;",
+        {
+            let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/ritornel-engine/migrations/library");
+            let mut entries: Vec<_> = std::fs::read_dir(&migrations_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.split('_').next())
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .is_some_and(|v| v <= 14)
+                })
+                .collect();
+            entries.sort();
+            let conn = rusqlite::Connection::open(&old).unwrap();
+            conn.create_scalar_function(
+                "search_fold",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                |ctx| ctx.get::<Option<String>>(0),
             )
             .unwrap();
+            for path in entries {
+                let sql = std::fs::read_to_string(&path).unwrap();
+                conn.execute_batch(&sql).unwrap();
+            }
+            conn.execute(
+                "ATTACH DATABASE ?1 AS cur",
+                [dir.library_db().to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO schema_migration
+                   SELECT version, name, checksum, applied_at_ms
+                   FROM cur.schema_migration WHERE version <= 14;
+                 INSERT INTO server SELECT * FROM cur.server;
+                 INSERT INTO library_meta
+                   (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms)
+                   SELECT id, library_id, hub_server_id, hub_epoch, rev, created_at_ms
+                   FROM cur.library_meta;
+                 INSERT INTO library_revision SELECT * FROM cur.library_revision;
+                 INSERT INTO listener SELECT * FROM cur.listener;
+                 INSERT INTO history_endpoint SELECT * FROM cur.history_endpoint;
+                 INSERT INTO metadata_source SELECT * FROM cur.metadata_source;
+                 DETACH DATABASE cur;",
+            )
+            .unwrap();
+        }
         std::fs::copy(&old, dir.library_db()).unwrap();
         rusqlite::Connection::open(dir.server_db())
             .unwrap()

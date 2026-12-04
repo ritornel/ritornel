@@ -234,13 +234,13 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
     let mut statement = connection.prepare(concat!(
         "SELECT a.id, a.display_name, a.display_sort_name
          FROM artist a
-         WHERE a.redirect_to_id IS NULL
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
            AND a.id IN (
-             SELECT ca.canonical_id
+             SELECT coalesce(sca.successor_id, acn.artist_id)
              FROM release r
              CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-             CROSS JOIN artist ca ON ca.id = acn.artist_id
-             WHERE r.redirect_to_id IS NULL AND ",
+             LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
+             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
         reached_release!("r"),
         ")"
     ))?;
@@ -278,14 +278,16 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
         // In this order, by `release_display_artist_credit` and
         // `track_appearance_release`: left to itself SQLite reads every song.
         concat!(
-            "SELECT a.canonical_id, rc.canonical_id
+            "SELECT coalesce(sa.successor_id, acn.artist_id),
+                    coalesce(srec.successor_id, ta.recording_id)
              FROM artist_credit_name acn
-             CROSS JOIN artist a ON a.id = acn.artist_id
+             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
              CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
              CROSS JOIN track_appearance ta ON ta.release_id = r.id
-             JOIN recording rc ON rc.id = ta.recording_id
-             WHERE a.canonical_id IN ({})
-               AND r.redirect_to_id IS NULL AND ta.redirect_to_id IS NULL AND ",
+             LEFT JOIN entity_successor srec ON srec.entity_id = ta.recording_id
+             WHERE coalesce(sa.successor_id, acn.artist_id) IN ({})
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
             reached!("ta")
         ),
         &keys,
@@ -327,9 +329,11 @@ fn albums(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked
     for_each_in(
         connection,
         concat!(
-            "SELECT ta.release_id, rc.canonical_id FROM track_appearance ta
-             JOIN recording rc ON rc.id = ta.recording_id
-             WHERE ta.release_id IN ({}) AND ta.redirect_to_id IS NULL AND ",
+            "SELECT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
+             FROM track_appearance ta
+             LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+             WHERE ta.release_id IN ({})
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
             reached!("ta")
         ),
         &release_keys,
@@ -365,8 +369,10 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
     // Match the display title: punctuation or spaces can split a typed word
     // anywhere in the stored title. Check liveness only for matching tiers.
     let mut titled = Vec::new();
-    let mut statement = connection
-        .prepare("SELECT id, display_title FROM track_appearance WHERE redirect_to_id IS NULL")?;
+    let mut statement = connection.prepare(
+        "SELECT id, display_title FROM track_appearance
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = track_appearance.id)",
+    )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let title = text(row.get_ref(1)?);
@@ -437,9 +443,10 @@ fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64
         Ok(())
     };
     let columns = concat!(
-        "SELECT ta.id, rc.canonical_id, ta.release_id IS NULL FROM track_appearance ta
-         JOIN recording rc ON rc.id = ta.recording_id
-         WHERE ta.redirect_to_id IS NULL AND ",
+        "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
+         FROM track_appearance ta
+         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta")
     );
     // A long list is most of the table, which one pass reads faster.
@@ -594,12 +601,25 @@ mod tests {
         rig.put("B/1.flac", "a.retagged.flac");
         rig.put("Loose/Other Song.wav", "a.wav");
         rig.scan();
-        rig.library.write(crate::WriteRequest { method: "test.write", command: None, client: None }, |write| {
-            write.connection().execute_batch("UPDATE recording SET canonical_id = (SELECT min(id) FROM recording), redirect_to_id = (SELECT min(id) FROM recording) WHERE id <> (SELECT min(id) FROM recording);
+        rig.library
+            .write(
+                crate::WriteRequest {
+                    method: "test.write",
+                    command: None,
+                    client: None,
+                },
+                |write| {
+                    write.connection().execute_batch(
+                        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+              SELECT id, 'recording', (SELECT min(id) FROM recording), 1 FROM recording
+              WHERE id <> (SELECT min(id) FROM recording);
               UPDATE track_appearance SET display_title = 'Tin-Field';
-              UPDATE search_text SET title = 'tin-field';")?;
-            Ok(String::new())
-        }).unwrap();
+              UPDATE search_text SET title = 'tin-field';",
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
         for typed in ["ti", "field", "tinfield"] {
             assert_eq!(
                 rig.library.search(typed, 10).unwrap().songs.len(),

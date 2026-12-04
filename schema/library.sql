@@ -18,6 +18,7 @@
 --   0012_portable_sync  3d914927a3e61868c895fc77280cb30330795a6bacd6486894293a23172b979e
 --   0013_mtp_zune_sync  4be2faa3b9c1f8af4efb93e2e07378c2a0326483b5f98d3b93d4452eec086969
 --   0014_device_skip_choice  f824811452ddb57e76ac61bd134b6c3e7cb5153807917a128daa386ce1c7d539
+--   0015_member_anchored_identity_and_curation_decision  9ac0b66fef7b2b73f6e8126f5cb761f73503355119cd8d94e536f30bc8ceaa18
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -41,7 +42,7 @@ CREATE TABLE library_meta (
   hub_epoch         INTEGER NOT NULL,                -- raised by every release and adopt
   rev               INTEGER NOT NULL,                -- the revision counter itself: this row changes in every write transaction
   created_at_ms     INTEGER NOT NULL
-) STRICT;
+, history_input_revision INTEGER NOT NULL DEFAULT 0) STRICT;
 
 CREATE TABLE library_revision (
   rev                INTEGER PRIMARY KEY,
@@ -69,18 +70,6 @@ CREATE TABLE library_setting (
   rev               INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE artist (
-  id                 INTEGER PRIMARY KEY,
-  public_id          BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  redirect_to_id     INTEGER REFERENCES artist(id) CHECK (redirect_to_id <> id),   -- set by a merge, cleared by its undo
-  canonical_id       INTEGER NOT NULL REFERENCES artist(id),                       -- cached end of the redirect chain; equals id when not merged
-  display_name       TEXT,
-  display_sort_name  TEXT,
-  match_name         TEXT,                                                         -- mechanically normalised name, for exact binding; never unique
-  rev                INTEGER NOT NULL,
-  CHECK ((redirect_to_id IS NULL) = (canonical_id = id))
-) STRICT;
-
 CREATE TABLE artist_credit (
   id                INTEGER PRIMARY KEY,
   display_text      TEXT NOT NULL,   -- the whole credit as one string
@@ -97,70 +86,6 @@ CREATE TABLE artist_credit_name (
   rev               INTEGER NOT NULL,
   UNIQUE (artist_credit_id, position)
 ) STRICT;
-
-CREATE TABLE recording (
-  id                        INTEGER PRIMARY KEY,
-  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  redirect_to_id            INTEGER REFERENCES recording(id) CHECK (redirect_to_id <> id),
-  canonical_id              INTEGER NOT NULL REFERENCES recording(id),   -- a redirected recording is never a resolver candidate
-  display_title             TEXT,
-  display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
-  rev                       INTEGER NOT NULL,
-  CHECK ((redirect_to_id IS NULL) = (canonical_id = id))
-) STRICT;
-
-CREATE TABLE release_group (
-  id                            INTEGER PRIMARY KEY,
-  public_id                     BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  presentation                  TEXT CHECK (presentation IN ('collapsed', 'expanded')),   -- durable, the owner's; NULL follows the library default
-  preferred_release_id          INTEGER REFERENCES release(id),                           -- durable, the owner's; NULL means automatic
-  display_release_id            INTEGER REFERENCES release(id),                           -- derived cache: the release a collapsed tile shows, after the automatic rule
-  display_primary_type          TEXT CHECK (display_primary_type IN ('album', 'single', 'ep', 'broadcast', 'other')),   -- what kind of record it is, as MusicBrainz's primary type and as a release-type tag writes it; NULL is unknown, which the interface files with the albums
-  display_secondary_types_json  TEXT NOT NULL DEFAULT '[]',                               -- the marks beside the kind: a sorted JSON array of none or more of MusicBrainz's secondary types, 'compilation', 'live', 'soundtrack', 'remix', 'dj-mix', 'mixtape/street', 'demo', 'spokenword', 'interview', 'audiobook', 'audio drama', 'field recording'
-  display_first_date            TEXT,                                                     -- when the record first came out, whichever version that was: 'YYYY', 'YYYY-MM' or 'YYYY-MM-DD', as precise as it is known. An original-date claim or the owner's edit, else the earliest date among the group's releases
-  display_first_year            INTEGER,                                                  -- the year of display_first_date; NULL when no version has a date
-  rev                           INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE release (
-  id                        INTEGER PRIMARY KEY,
-  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  chosen_release_group_id   INTEGER REFERENCES release_group(id),            -- durable, the owner's choice of group; NULL means automatic
-  release_group_id          INTEGER NOT NULL REFERENCES release_group(id),   -- derived cache: the group in effect. The choice if set, else a shared release-group MBID, else shared recordings
-  redirect_to_id            INTEGER REFERENCES release(id) CHECK (redirect_to_id <> id),
-  canonical_id              INTEGER NOT NULL REFERENCES release(id),
-  display_title             TEXT,
-  display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
-  display_date              TEXT,                                            -- 'YYYY', 'YYYY-MM' or 'YYYY-MM-DD', as precise as the claims are
-  display_year              INTEGER,
-  display_picture_id        INTEGER REFERENCES picture(id),                  -- the cover; its public ID is the contract's artId
-  rev                       INTEGER NOT NULL,
-  CHECK ((redirect_to_id IS NULL) = (canonical_id = id))
-) STRICT;
-
-CREATE INDEX release_release_group ON release (release_group_id);
-
-CREATE INDEX release_display_artist_credit ON release (display_artist_credit_id);
-
-CREATE TABLE track_appearance (
-  id                        INTEGER PRIMARY KEY,
-  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  recording_id              INTEGER NOT NULL REFERENCES recording(id),   -- fixed at creation; read through recording.canonical_id
-  release_id                INTEGER REFERENCES release(id),
-  redirect_to_id            INTEGER REFERENCES track_appearance(id) CHECK (redirect_to_id <> id),   -- playback.md follows this at prepare time
-  canonical_id              INTEGER NOT NULL REFERENCES track_appearance(id),
-  display_title             TEXT,
-  display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
-  display_disc_number       INTEGER,
-  display_track_number      INTEGER,
-  display_duration_ms       INTEGER,
-  display_added_at_ms       INTEGER,                                     -- first seen time of its oldest source item
-  rev                       INTEGER NOT NULL,
-  UNIQUE (id, recording_id),                                             -- the target of assignment's composite foreign key
-  CHECK ((redirect_to_id IS NULL) = (canonical_id = id))
-) STRICT;
-
-CREATE INDEX track_appearance_release ON track_appearance (release_id);
 
 CREATE TABLE picture_folder (
   id                INTEGER PRIMARY KEY,
@@ -318,19 +243,6 @@ CREATE UNIQUE INDEX assignment_current
 CREATE INDEX assignment_current_appearance
   ON assignment (appearance_id)
   WHERE superseded_at_ms IS NULL;
-
-CREATE TRIGGER assignment_no_rebind
-BEFORE UPDATE ON assignment
-WHEN NEW.source_item_id IS NOT OLD.source_item_id
-  OR NEW.recording_id IS NOT OLD.recording_id
-  OR NEW.appearance_id IS NOT OLD.appearance_id
-  OR NEW.decision_id IS NOT OLD.decision_id
-  OR NEW.effective_from_ms IS NOT OLD.effective_from_ms
-  OR (OLD.superseded_at_ms IS NOT NULL AND NEW.superseded_at_ms IS NOT OLD.superseded_at_ms)
-  OR (OLD.superseded_by_id IS NOT NULL AND NEW.superseded_by_id IS NOT OLD.superseded_by_id)
-BEGIN
-  SELECT RAISE(ABORT, 'assignment is insert-only: supersede the row, never update the binding');
-END;
 
 CREATE TRIGGER assignment_no_delete
 BEFORE DELETE ON assignment
@@ -565,12 +477,6 @@ BEGIN
   SELECT RAISE(ABORT, 'history_observation is immutable: nothing is deleted');
 END;
 
-CREATE TRIGGER observation_listen_no_update
-BEFORE UPDATE ON observation_listen
-BEGIN
-  SELECT RAISE(ABORT, 'observation_listen is immutable: record a correction instead');
-END;
-
 CREATE TRIGGER observation_listen_no_delete
 BEFORE DELETE ON observation_listen
 BEGIN
@@ -797,12 +703,6 @@ BEGIN
   SELECT RAISE(ABORT, 'correction_recording.source_item_id requires a window target');
 END;
 
-CREATE TRIGGER correction_recording_no_update
-BEFORE UPDATE ON correction_recording
-BEGIN
-  SELECT RAISE(ABORT, 'correction_recording is immutable: revoke the correction instead');
-END;
-
 CREATE TRIGGER correction_recording_no_delete
 BEFORE DELETE ON correction_recording
 BEGIN
@@ -822,22 +722,6 @@ CREATE TABLE artist_key (
 ) STRICT;
 
 CREATE INDEX artist_key_artist ON artist_key (artist_id);
-
-CREATE TABLE "alias_observation" (
-  id                  INTEGER PRIMARY KEY,
-  scope               TEXT NOT NULL CHECK (scope IN ('artist', 'title', 'release')),
-  name_a              TEXT NOT NULL,   -- normalised; the pair is unordered, stored with name_a < name_b
-  name_b              TEXT NOT NULL,
-  spelling_a          TEXT,            -- raw spelling that produced name_a; NULL only for rows created before migration 6
-  spelling_b          TEXT,            -- raw spelling that produced name_b
-  normalizer_version  INTEGER NOT NULL,
-  decision_id         INTEGER NOT NULL REFERENCES identity_decision(id),   -- the same-audio, identifier or user decision that linked them
-  observed_at_ms      INTEGER NOT NULL,
-  rev                 INTEGER NOT NULL,
-  CHECK (name_a < name_b),
-  CHECK ((spelling_a IS NULL) = (spelling_b IS NULL)),
-  CHECK (spelling_a IS NULL OR (octet_length(spelling_a) > 0 AND octet_length(spelling_b) > 0))
-) STRICT;
 
 CREATE TABLE observation_import_stream (
   observation_id     INTEGER PRIMARY KEY REFERENCES observation_import(observation_id),
@@ -1013,8 +897,6 @@ CREATE TABLE play_event_album (
 CREATE INDEX play_event_album_heard ON play_event_album (heard_album_id, counted);
 
 CREATE INDEX play_event_album_listed ON play_event_album (listener_id, counted, heard_album_id, local_date, event_at_utc_ms);
-
-CREATE INDEX track_appearance_display_artist_credit ON track_appearance (display_artist_credit_id);
 
 CREATE TABLE sidecar (
   id                    INTEGER PRIMARY KEY,
@@ -1193,259 +1075,6 @@ CREATE TABLE proposal_evidence (
   UNIQUE (proposal_id, role, disc_id, lookup_response_id)
 ) STRICT;
 
-CREATE TABLE answer_value (
-  id                        INTEGER PRIMARY KEY,
-  answer_id                 INTEGER NOT NULL REFERENCES answer(id),
-  source_item_id            INTEGER NOT NULL REFERENCES source_item(id),
-  field                     TEXT NOT NULL CHECK (length(field) > 0),            -- a field values::FIELDS names
-  ordinal                   INTEGER NOT NULL CHECK (ordinal >= 0),
-  value                     TEXT,                                               -- NULL clears the field
-  origin                    TEXT NOT NULL CHECK (length(origin) > 0),           -- 'catalogue', MusicBrainz's reply, or 'library', another of the library's files
-  withdrawn_by_answer_id    INTEGER REFERENCES answer(id),
-  rev                       INTEGER NOT NULL,
-  UNIQUE (answer_id, source_item_id, field, ordinal)
-) STRICT;
-
-CREATE INDEX answer_value_item ON answer_value (source_item_id, field);
-
-CREATE TRIGGER answer_value_withdrawn_once
-BEFORE UPDATE ON answer_value
-WHEN OLD.withdrawn_by_answer_id IS NOT NULL
-  OR NEW.withdrawn_by_answer_id IS NULL
-  OR NOT EXISTS (SELECT 1 FROM answer u
-                 WHERE u.id = NEW.withdrawn_by_answer_id AND u.undoes_answer_id = OLD.answer_id)
-  OR NEW.id IS NOT OLD.id
-  OR NEW.answer_id IS NOT OLD.answer_id
-  OR NEW.source_item_id IS NOT OLD.source_item_id
-  OR NEW.field IS NOT OLD.field
-  OR NEW.ordinal IS NOT OLD.ordinal
-  OR NEW.value IS NOT OLD.value
-  OR NEW.origin IS NOT OLD.origin
-BEGIN
-  SELECT RAISE(ABORT, 'answer_value changes only by being withdrawn, once');
-END;
-
-CREATE TRIGGER answer_value_written_in_force
-BEFORE INSERT ON answer_value
-WHEN NEW.withdrawn_by_answer_id IS NOT NULL
-  OR NOT EXISTS (SELECT 1 FROM answer a
-                 WHERE a.id = NEW.answer_id AND a.verb = 'confirm'
-                   AND NOT EXISTS (SELECT 1 FROM answer u WHERE u.undoes_answer_id = a.id))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_value is written in force, by an answer standing');
-END;
-
-CREATE TRIGGER answer_value_no_delete
-BEFORE DELETE ON answer_value
-BEGIN
-  SELECT RAISE(ABORT, 'answer_value is never removed');
-END;
-
-CREATE TRIGGER answer_value_no_replace
-BEFORE INSERT ON answer_value
-WHEN EXISTS (SELECT 1 FROM answer_value
-             WHERE id = NEW.id
-                OR (answer_id = NEW.answer_id AND source_item_id = NEW.source_item_id
-                    AND field = NEW.field AND ordinal = NEW.ordinal))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_value is never removed');
-END;
-
-CREATE TABLE answer_redirect (
-  id           INTEGER PRIMARY KEY,
-  answer_id    INTEGER NOT NULL REFERENCES answer(id),
-  entity       TEXT NOT NULL CHECK (length(entity) > 0),   -- 'recording', 'track_appearance' or 'release'
-  row_id       INTEGER NOT NULL,
-  to_id        INTEGER NOT NULL,
-  rev          INTEGER NOT NULL,
-  UNIQUE (answer_id, entity, row_id)
-) STRICT;
-
-CREATE INDEX answer_redirect_row ON answer_redirect (entity, row_id);
-
-CREATE TRIGGER answer_redirect_no_update
-BEFORE UPDATE ON answer_redirect
-BEGIN
-  SELECT RAISE(ABORT, 'answer_redirect is immutable');
-END;
-
-CREATE TRIGGER answer_redirect_no_delete
-BEFORE DELETE ON answer_redirect
-BEGIN
-  SELECT RAISE(ABORT, 'answer_redirect is immutable');
-END;
-
-CREATE TRIGGER answer_redirect_no_replace
-BEFORE INSERT ON answer_redirect
-WHEN EXISTS (SELECT 1 FROM answer_redirect
-             WHERE id = NEW.id
-                OR (answer_id = NEW.answer_id AND entity = NEW.entity AND row_id = NEW.row_id))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_redirect is immutable');
-END;
-
-CREATE TABLE answer_join (
-  id           INTEGER PRIMARY KEY,
-  answer_id    INTEGER NOT NULL REFERENCES answer(id),
-  entity       TEXT NOT NULL CHECK (length(entity) > 0),   -- 'release' or 'release_group'
-  row_id       INTEGER NOT NULL,
-  album_mbid   TEXT NOT NULL,                     -- the album the yes said its files are, by its release group
-  rev          INTEGER NOT NULL,
-  UNIQUE (answer_id, entity, row_id)
-) STRICT;
-
-CREATE TRIGGER answer_join_no_update
-BEFORE UPDATE ON answer_join
-BEGIN
-  SELECT RAISE(ABORT, 'answer_join is immutable');
-END;
-
-CREATE TRIGGER answer_join_no_delete
-BEFORE DELETE ON answer_join
-BEGIN
-  SELECT RAISE(ABORT, 'answer_join is immutable');
-END;
-
-CREATE TRIGGER answer_join_no_replace
-BEFORE INSERT ON answer_join
-WHEN EXISTS (SELECT 1 FROM answer_join
-             WHERE id = NEW.id
-                OR (answer_id = NEW.answer_id AND entity = NEW.entity AND row_id = NEW.row_id))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_join is immutable');
-END;
-
-CREATE TABLE answer_dependency (
-  id                      INTEGER PRIMARY KEY,
-  answer_id               INTEGER NOT NULL REFERENCES answer(id),
-  depends_on_answer_id    INTEGER NOT NULL REFERENCES answer(id),
-  rev                     INTEGER NOT NULL,
-  CHECK (answer_id <> depends_on_answer_id),
-  UNIQUE (answer_id, depends_on_answer_id)
-) STRICT;
-
-CREATE INDEX answer_dependency_on ON answer_dependency (depends_on_answer_id);
-
-CREATE TRIGGER answer_dependency_no_update
-BEFORE UPDATE ON answer_dependency
-BEGIN
-  SELECT RAISE(ABORT, 'answer_dependency is immutable');
-END;
-
-CREATE TRIGGER answer_dependency_no_delete
-BEFORE DELETE ON answer_dependency
-BEGIN
-  SELECT RAISE(ABORT, 'answer_dependency is immutable');
-END;
-
-CREATE TRIGGER answer_dependency_no_replace
-BEFORE INSERT ON answer_dependency
-WHEN EXISTS (SELECT 1 FROM answer_dependency
-             WHERE id = NEW.id
-                OR (answer_id = NEW.answer_id AND depends_on_answer_id = NEW.depends_on_answer_id))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_dependency is immutable');
-END;
-
-CREATE TABLE answer_rule (
-  id                        INTEGER PRIMARY KEY,
-  answer_id                 INTEGER NOT NULL UNIQUE REFERENCES answer(id),
-  kind                      TEXT NOT NULL CHECK (kind IN ('not_candidate', 'stop_asking', 'apart')),
-  candidate                 TEXT,                     -- for not_candidate: the release group or release
-  about                     TEXT,                     -- stop_asking: the kind of proposal, 'album' or 'edition' (NULL for any); apart: what the sides are kept apart as, 'album'
-  withdrawn_by_answer_id    INTEGER REFERENCES answer(id),
-  rev                       INTEGER NOT NULL,
-  CHECK ((kind = 'not_candidate') = (candidate IS NOT NULL)),
-  CHECK (kind <> 'not_candidate' OR about IS NULL)
-) STRICT;
-
-CREATE TRIGGER answer_rule_withdrawn_once
-BEFORE UPDATE ON answer_rule
-WHEN OLD.withdrawn_by_answer_id IS NOT NULL
-  OR NEW.withdrawn_by_answer_id IS NULL
-  OR NOT EXISTS (SELECT 1 FROM answer u
-                 WHERE u.id = NEW.withdrawn_by_answer_id AND u.undoes_answer_id = OLD.answer_id)
-  OR NEW.id IS NOT OLD.id
-  OR NEW.answer_id IS NOT OLD.answer_id
-  OR NEW.kind IS NOT OLD.kind
-  OR NEW.candidate IS NOT OLD.candidate
-  OR NEW.about IS NOT OLD.about
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule changes only by being withdrawn, once');
-END;
-
-CREATE TRIGGER answer_rule_written_in_force
-BEFORE INSERT ON answer_rule
-WHEN NEW.withdrawn_by_answer_id IS NOT NULL
-  OR NOT EXISTS (SELECT 1 FROM answer a
-                 WHERE a.id = NEW.answer_id AND a.verb IN ('decline', 'stop_asking', 'apart')
-                   AND NOT EXISTS (SELECT 1 FROM answer u WHERE u.undoes_answer_id = a.id))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule is written in force, by a no standing');
-END;
-
-CREATE TRIGGER answer_rule_no_delete
-BEFORE DELETE ON answer_rule
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule is never removed');
-END;
-
-CREATE TRIGGER answer_rule_no_replace
-BEFORE INSERT ON answer_rule
-WHEN EXISTS (SELECT 1 FROM answer_rule WHERE id = NEW.id OR answer_id = NEW.answer_id)
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule is never removed');
-END;
-
-CREATE TABLE answer_rule_item (
-  id                INTEGER PRIMARY KEY,
-  rule_id           INTEGER NOT NULL REFERENCES answer_rule(id),
-  source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
-  side              INTEGER NOT NULL CHECK (side IN (0, 1)),
-  rev               INTEGER NOT NULL,
-  UNIQUE (rule_id, source_item_id)
-) STRICT;
-
-CREATE INDEX answer_rule_item_item ON answer_rule_item (source_item_id);
-
-CREATE TRIGGER answer_rule_item_no_update
-BEFORE UPDATE ON answer_rule_item
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule_item is immutable');
-END;
-
-CREATE TRIGGER answer_rule_item_no_delete
-BEFORE DELETE ON answer_rule_item
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule_item is immutable');
-END;
-
-CREATE TRIGGER answer_rule_item_no_replace
-BEFORE INSERT ON answer_rule_item
-WHEN EXISTS (SELECT 1 FROM answer_rule_item
-             WHERE id = NEW.id OR (rule_id = NEW.rule_id AND source_item_id = NEW.source_item_id))
-BEGIN
-  SELECT RAISE(ABORT, 'answer_rule_item is immutable');
-END;
-
-CREATE TABLE metadata_edit (
-  id                 INTEGER PRIMARY KEY,
-  entity_kind        TEXT NOT NULL CHECK (entity_kind IN ('recording', 'track_appearance', 'release', 'release_group', 'artist')),   -- a release group's kind and first year are edited on the group
-  entity_id          INTEGER NOT NULL,                              -- the row of that kind; read through its canonical_id after a merge, where the kind has one
-  field              TEXT NOT NULL,                                 -- the same names as metadata_claim.field
-  value              TEXT NOT NULL,
-  ordinal            INTEGER NOT NULL DEFAULT 0,
-  actor_kind         TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'server')),
-  actor_session_pid  BLOB CHECK (length(actor_session_pid) = 16),
-  edited_at_ms       INTEGER NOT NULL,
-  withdrawn_at_ms    INTEGER,                                       -- NULL while the edit is in force
-  rev                INTEGER NOT NULL
-) STRICT;
-
-CREATE UNIQUE INDEX metadata_edit_in_force
-  ON metadata_edit (entity_kind, entity_id, field, ordinal)
-  WHERE withdrawn_at_ms IS NULL;
-
 CREATE TABLE identity_decision (
   id                   INTEGER PRIMARY KEY,
   action               TEXT NOT NULL CHECK (action IN ('bind', 'unbind', 'merge', 'unmerge')),
@@ -1472,28 +1101,11 @@ CREATE TABLE identity_decision (
   CHECK (action <> 'unbind' OR score IS NULL)
 ) STRICT;
 
-CREATE TRIGGER identity_decision_no_update
-BEFORE UPDATE ON identity_decision
-BEGIN
-  SELECT RAISE(ABORT, 'identity_decision is immutable');
-END;
-
 CREATE TRIGGER identity_decision_no_delete
 BEFORE DELETE ON identity_decision
 BEGIN
   SELECT RAISE(ABORT, 'identity_decision is immutable');
 END;
-
-CREATE TABLE identity_exclusion (
-  id                INTEGER PRIMARY KEY,
-  source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
-  recording_id      INTEGER NOT NULL REFERENCES recording(id),
-  actor_kind        TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'server')),
-  actor_session_pid BLOB CHECK (length(actor_session_pid) = 16),
-  reason            TEXT,
-  created_at_ms     INTEGER NOT NULL,
-  rev               INTEGER NOT NULL
-) STRICT;
 
 CREATE TABLE listener_rating (
   id                 INTEGER PRIMARY KEY,
@@ -1515,12 +1127,6 @@ CREATE TABLE listener_rating (
   CHECK (actor_session_pid IS NULL OR actor_kind IS NOT NULL)
 ) STRICT;
 
-CREATE TRIGGER listener_rating_no_update
-BEFORE UPDATE ON listener_rating
-BEGIN
-  SELECT RAISE(ABORT, 'listener_rating is append-only: a changed rating is a new row');
-END;
-
 CREATE TRIGGER listener_rating_no_delete
 BEFORE DELETE ON listener_rating
 BEGIN
@@ -1528,62 +1134,6 @@ BEGIN
 END;
 
 CREATE INDEX listener_rating_reported ON listener_rating (endpoint_id, kind, source_item_id);
-
-CREATE TABLE answer (
-  id                      INTEGER PRIMARY KEY,
-  public_id               BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
-  verb                    TEXT NOT NULL CHECK (length(verb) > 0),               -- 'confirm', 'decline', 'stop_asking', 'apart' or 'undo'
-  kind                    TEXT CHECK (length(kind) > 0),                        -- what a yes or a no was about: 'album' or 'edition'; NULL otherwise
-  proposal_public_id      BLOB CHECK (proposal_public_id IS NULL OR length(proposal_public_id) = 16),
-  proposal_fingerprint    TEXT,                                                 -- the proposal as it was shown
-  candidate               TEXT,                                                 -- what a yes or a no named: a release group, or for an edition a release
-  undoes_answer_id        INTEGER REFERENCES answer(id),
-  actor_kind              TEXT NOT NULL CHECK (actor_kind IN ('person', 'agent', 'server', 'rule')),
-  actor_session_pid       BLOB CHECK (actor_session_pid IS NULL OR length(actor_session_pid) = 16),
-  answered_at_ms          INTEGER NOT NULL,
-  layout_version          INTEGER NOT NULL,
-  reader_version          INTEGER NOT NULL,
-  proposer_version        INTEGER NOT NULL,
-  evidence_json           TEXT NOT NULL,                                        -- what it rested on, by value
-  before_json             TEXT NOT NULL,                                        -- each file's assignment before it
-  rev                     INTEGER NOT NULL,
-  CHECK (verb <> 'confirm' OR (kind IS NOT NULL AND proposal_public_id IS NOT NULL
-                                AND proposal_fingerprint IS NOT NULL AND candidate IS NOT NULL
-                                AND undoes_answer_id IS NULL)),
-  CHECK ((verb = 'undo') = (undoes_answer_id IS NOT NULL)),
-  CHECK (verb <> 'undo' OR (kind IS NULL AND proposal_public_id IS NULL
-                             AND proposal_fingerprint IS NULL AND candidate IS NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX answer_undone ON answer (undoes_answer_id) WHERE undoes_answer_id IS NOT NULL;
-
-CREATE TRIGGER answer_no_update
-BEFORE UPDATE ON answer
-BEGIN
-  SELECT RAISE(ABORT, 'answer is immutable');
-END;
-
-CREATE TRIGGER answer_no_delete
-BEFORE DELETE ON answer
-BEGIN
-  SELECT RAISE(ABORT, 'answer is immutable');
-END;
-
-CREATE TRIGGER answer_undoes_an_answer
-BEFORE INSERT ON answer
-WHEN NEW.undoes_answer_id IS NOT NULL
- AND NOT EXISTS (SELECT 1 FROM answer WHERE id = NEW.undoes_answer_id AND verb <> 'undo')
-BEGIN
-  SELECT RAISE(ABORT, 'an undo names an answer that is not an undo');
-END;
-
-CREATE TRIGGER answer_no_replace
-BEFORE INSERT ON answer
-WHEN EXISTS (SELECT 1 FROM answer
-             WHERE id = NEW.id OR public_id = NEW.public_id OR undoes_answer_id = NEW.undoes_answer_id)
-BEGIN
-  SELECT RAISE(ABORT, 'answer is immutable');
-END;
 
 CREATE UNIQUE INDEX history_endpoint_player ON history_endpoint (player_pid) WHERE kind = 'player';
 
@@ -2230,6 +1780,226 @@ CREATE TABLE device_skip_choice (
 
 CREATE INDEX device_skip_choice_target ON device_skip_choice (target_id, updated_at_ms, action_uuid);
 
+CREATE TABLE entity (
+  id           INTEGER PRIMARY KEY,
+  kind         TEXT NOT NULL CHECK (kind IN ('artist', 'recording', 'release_group', 'release', 'track')),
+  public_uuid  BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
+  rev          INTEGER NOT NULL,
+  UNIQUE (id, kind)
+) STRICT;
+
+CREATE TRIGGER entity_no_update
+BEFORE UPDATE ON entity
+BEGIN
+  SELECT RAISE(ABORT, 'entity is immutable');
+END;
+
+CREATE TRIGGER entity_no_delete
+BEFORE DELETE ON entity
+BEGIN
+  SELECT RAISE(ABORT, 'entity is immutable');
+END;
+
+CREATE TABLE entity_origin_memory (
+  entity_id       INTEGER NOT NULL REFERENCES entity(id),
+  source_item_id  INTEGER NOT NULL REFERENCES source_item(id),
+  rev             INTEGER NOT NULL,
+  PRIMARY KEY (entity_id, source_item_id)
+) STRICT;
+
+CREATE TRIGGER entity_origin_memory_no_update
+BEFORE UPDATE ON entity_origin_memory
+BEGIN
+  SELECT RAISE(ABORT, 'entity_origin_memory is immutable');
+END;
+
+CREATE TRIGGER entity_origin_memory_no_delete
+BEFORE DELETE ON entity_origin_memory
+BEGIN
+  SELECT RAISE(ABORT, 'entity_origin_memory is immutable');
+END;
+
+CREATE TABLE entity_emptied_memory (
+  entity_id       INTEGER NOT NULL REFERENCES entity(id),
+  source_item_id  INTEGER NOT NULL REFERENCES source_item(id),
+  rev             INTEGER NOT NULL,
+  PRIMARY KEY (entity_id, source_item_id)
+) STRICT;
+
+CREATE TABLE entity_successor (
+  entity_id     INTEGER PRIMARY KEY,
+  kind          TEXT NOT NULL CHECK (kind IN ('artist', 'recording', 'release_group', 'release', 'track')),
+  successor_id  INTEGER NOT NULL CHECK (successor_id <> entity_id),
+  rev           INTEGER NOT NULL,
+  FOREIGN KEY (entity_id, kind) REFERENCES entity (id, kind),
+  FOREIGN KEY (successor_id, kind) REFERENCES entity (id, kind)
+) STRICT;
+
+CREATE TABLE curation_decision (
+  id                  INTEGER PRIMARY KEY,
+  public_uuid         BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
+  kind                TEXT NOT NULL CHECK (kind IN (
+                        'confirm',
+                        'decline',
+                        'stop_asking',
+                        'keep_apart',
+                        'metadata_edit',
+                        'exclude',
+                        'alias',
+                        'entity_merge',
+                        'release_group_choice',
+                        'group_presentation',
+                        'group_preferred_release',
+                        'withdraw'
+                      )),
+  decision_origin     TEXT NOT NULL CHECK (decision_origin IN ('actor', 'resolver', 'rule')),
+  actor_kind          TEXT CHECK (actor_kind IN ('person', 'agent', 'server')),
+  actor_session_uuid  BLOB CHECK (actor_session_uuid IS NULL OR length(actor_session_uuid) = 16),
+  record              TEXT NOT NULL CHECK (json_valid(record)),
+  withdraws_id        INTEGER REFERENCES curation_decision(id),
+  decided_at_ms       INTEGER NOT NULL,
+  rev                 INTEGER NOT NULL,
+  CHECK ((decision_origin = 'actor') = (actor_kind IS NOT NULL)),
+  CHECK (actor_session_uuid IS NULL OR decision_origin = 'actor'),
+  CHECK ((kind = 'withdraw') = (withdraws_id IS NOT NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX curation_decision_withdrawn
+  ON curation_decision (withdraws_id)
+  WHERE withdraws_id IS NOT NULL;
+
+CREATE INDEX curation_decision_kind ON curation_decision (kind, id);
+
+CREATE TRIGGER curation_decision_withdraws_decision
+BEFORE INSERT ON curation_decision
+WHEN NEW.withdraws_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM curation_decision
+    WHERE id = NEW.withdraws_id AND kind <> 'withdraw'
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'a withdrawal must target a non-withdraw curation_decision');
+END;
+
+CREATE TRIGGER curation_decision_no_update
+BEFORE UPDATE ON curation_decision
+BEGIN
+  SELECT RAISE(ABORT, 'curation_decision is immutable');
+END;
+
+CREATE TRIGGER curation_decision_no_delete
+BEFORE DELETE ON curation_decision
+BEGIN
+  SELECT RAISE(ABORT, 'curation_decision is immutable');
+END;
+
+CREATE TRIGGER curation_decision_no_replace
+BEFORE INSERT ON curation_decision
+WHEN EXISTS (
+  SELECT 1 FROM curation_decision
+  WHERE id = NEW.id
+     OR public_uuid = NEW.public_uuid
+     OR (NEW.withdraws_id IS NOT NULL AND withdraws_id = NEW.withdraws_id)
+)
+BEGIN
+  SELECT RAISE(ABORT, 'curation_decision is immutable');
+END;
+
+CREATE TABLE "artist" (
+  id                 INTEGER PRIMARY KEY REFERENCES entity(id),
+  public_id          BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  display_name       TEXT,
+  display_sort_name  TEXT,
+  match_name         TEXT,
+  rev                INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE "recording" (
+  id                        INTEGER PRIMARY KEY REFERENCES entity(id),
+  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  display_title             TEXT,
+  display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
+  rev                       INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE "release_group" (
+  id                            INTEGER PRIMARY KEY REFERENCES entity(id),
+  public_id                     BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  presentation                  TEXT CHECK (presentation IN ('collapsed', 'expanded')),
+  display_release_id            INTEGER REFERENCES release(id),
+  display_primary_type          TEXT CHECK (display_primary_type IN ('album', 'single', 'ep', 'broadcast', 'other')),
+  display_secondary_types_json  TEXT NOT NULL DEFAULT '[]',
+  display_first_date            TEXT,
+  display_first_year            INTEGER,
+  rev                           INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE "release" (
+  id                        INTEGER PRIMARY KEY REFERENCES entity(id),
+  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  release_group_id          INTEGER NOT NULL REFERENCES release_group(id),
+  display_title             TEXT,
+  display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
+  display_date              TEXT,
+  display_year              INTEGER,
+  display_picture_id        INTEGER REFERENCES picture(id),
+  rev                       INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX release_release_group ON release (release_group_id);
+
+CREATE INDEX release_display_artist_credit ON release (display_artist_credit_id);
+
+CREATE TABLE "track_appearance" (
+  id                        INTEGER PRIMARY KEY REFERENCES entity(id),
+  public_id                 BLOB NOT NULL UNIQUE CHECK (length(public_id) = 16),
+  recording_id              INTEGER NOT NULL REFERENCES recording(id),
+  release_id                INTEGER REFERENCES release(id),
+  display_title             TEXT,
+  display_artist_credit_id  INTEGER REFERENCES artist_credit(id),
+  display_disc_number       INTEGER,
+  display_track_number      INTEGER,
+  display_duration_ms       INTEGER,
+  display_added_at_ms       INTEGER,
+  rev                       INTEGER NOT NULL,
+  UNIQUE (id, recording_id)
+) STRICT;
+
+CREATE INDEX track_appearance_release ON track_appearance (release_id);
+
+CREATE INDEX track_appearance_display_artist_credit ON track_appearance (display_artist_credit_id);
+
+CREATE TRIGGER assignment_no_rebind
+BEFORE UPDATE ON assignment
+WHEN NEW.source_item_id IS NOT OLD.source_item_id
+  OR NEW.recording_id IS NOT OLD.recording_id
+  OR NEW.appearance_id IS NOT OLD.appearance_id
+  OR NEW.decision_id IS NOT OLD.decision_id
+  OR NEW.effective_from_ms IS NOT OLD.effective_from_ms
+  OR (OLD.superseded_at_ms IS NOT NULL AND NEW.superseded_at_ms IS NOT OLD.superseded_at_ms)
+  OR (OLD.superseded_by_id IS NOT NULL AND NEW.superseded_by_id IS NOT OLD.superseded_by_id)
+BEGIN
+  SELECT RAISE(ABORT, 'assignment is insert-only: supersede the row, never update the binding');
+END;
+
+CREATE TRIGGER observation_listen_no_update
+BEFORE UPDATE ON observation_listen
+BEGIN
+  SELECT RAISE(ABORT, 'observation_listen is immutable: record a correction instead');
+END;
+
+CREATE TRIGGER correction_recording_no_update
+BEFORE UPDATE ON correction_recording
+BEGIN
+  SELECT RAISE(ABORT, 'correction_recording is immutable: revoke the correction instead');
+END;
+
+CREATE TRIGGER listener_rating_no_update
+BEFORE UPDATE ON listener_rating
+BEGIN
+  SELECT RAISE(ABORT, 'listener_rating is append-only: a changed rating is a new row');
+END;
+
 CREATE TRIGGER sync_object_ends_once
 BEFORE UPDATE ON sync_object
 WHEN OLD.ended_at_ms IS NOT NULL
@@ -2252,4 +2022,10 @@ WHEN OLD.ended_at_ms IS NOT NULL
                AND NEW.last_observed_at_ms < OLD.last_observed_at_ms)))
 BEGIN
   SELECT RAISE(ABORT, 'a sync_object changes only by ending once or advancing last_observed_at_ms');
+END;
+
+CREATE TRIGGER identity_decision_no_update
+BEFORE UPDATE ON identity_decision
+BEGIN
+  SELECT RAISE(ABORT, 'identity_decision is immutable');
 END;

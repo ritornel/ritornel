@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::library::{Item, Join, Library, Ref, Resolution};
+use crate::key::{RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey};
+use crate::library::{Item, Join, Library, Ref, Resolution, follow_merge};
 
 /// The fields a value may set, named as claims are.
 pub const FIELDS: [&str; 9] = [
@@ -62,7 +63,7 @@ impl Origin {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Value {
     /// The source item.
-    pub item: i64,
+    pub item: SourceItemKey,
     /// The field, one of [`FIELDS`].
     pub field: &'static str,
     /// Its position among the field's values, from 0.
@@ -79,7 +80,7 @@ pub struct Value {
 pub fn apply(library: &mut Library, values: &[Value]) {
     /// Each field's values, with their positions.
     type Fields<'a> = BTreeMap<&'static str, Vec<(u32, Option<&'a str>)>>;
-    let mut by_item: BTreeMap<i64, Fields<'_>> = BTreeMap::new();
+    let mut by_item: BTreeMap<SourceItemKey, Fields<'_>> = BTreeMap::new();
     for value in values {
         by_item
             .entry(value.item)
@@ -202,7 +203,7 @@ pub fn preview(
     let mut changed = library.clone();
     apply(&mut changed, values);
     changed.answer_joins.extend_from_slice(joins);
-    let touched: BTreeSet<i64> = values.iter().map(|value| value.item).collect();
+    let touched: BTreeSet<SourceItemKey> = values.iter().map(|value| value.item).collect();
     preview_between(library, &changed, &touched, policy)
 }
 
@@ -212,7 +213,7 @@ pub fn preview(
 pub fn preview_between(
     now: &Library,
     after: &Library,
-    touched: &BTreeSet<i64>,
+    touched: &BTreeSet<SourceItemKey>,
     policy: &crate::Policy,
 ) -> Preview {
     let before = crate::resolve(now, policy);
@@ -246,7 +247,7 @@ pub fn preview_between(
 /// How many songs of `from` are one with another in `to`: for each song of
 /// `to`, the songs of `from` its files were on, but one.
 fn songs_merged(from: &Resolution, to: &Resolution) -> u32 {
-    let song_of = |resolution: &Resolution| -> HashMap<i64, Ref> {
+    let song_of = |resolution: &Resolution| -> HashMap<SourceItemKey, Ref<RecordingKey>> {
         resolution
             .items
             .iter()
@@ -254,7 +255,7 @@ fn songs_merged(from: &Resolution, to: &Resolution) -> u32 {
             .collect()
     };
     let was = song_of(from);
-    let mut sources: HashMap<Ref, HashSet<Ref>> = HashMap::new();
+    let mut sources: HashMap<Ref<RecordingKey>, HashSet<Ref<RecordingKey>>> = HashMap::new();
     for (item, is) in song_of(to) {
         if let Some(had) = was.get(&item) {
             sources.entry(is).or_default().insert(*had);
@@ -268,9 +269,9 @@ fn songs_merged(from: &Resolution, to: &Resolution) -> u32 {
 }
 
 /// The release each file's claims put it on, as the catalog forms releases
-/// for files the resolver places, by the file's row.
+/// for files the resolver places, by the file's key.
 #[must_use]
-pub fn release_keys(library: &Library) -> HashMap<i64, String> {
+pub fn release_keys(library: &Library) -> HashMap<SourceItemKey, String> {
     crate::catalog::release_keys(library)
 }
 
@@ -280,24 +281,22 @@ pub fn release_keys(library: &Library) -> HashMap<i64, String> {
 /// (`release_group`) now by its files' own tags, every file of it saying
 /// so. A release another answer made that album is not counted: its yes
 /// joins the album while it stands. `library` holds the values in force.
-pub fn join_of(library: &Library, items: &[i64], joins: &[i64], release_group: &str) -> Join {
-    let release_of = |item: &Item| -> Option<i64> {
+pub fn join_of(
+    library: &Library,
+    items: &[SourceItemKey],
+    joins: &[SourceItemKey],
+    release_group: &str,
+) -> Join {
+    let release_of = |item: &Item| -> Option<ReleaseKey> {
         let appearance = item.current.as_ref()?.appearance?;
-        let appearance = library
-            .appearance_canonical
-            .get(&appearance)
-            .copied()
-            .unwrap_or(appearance);
+        let appearance = follow_merge(&library.track_merges, appearance);
         let release = library.appearances.get(&appearance)?.1?;
-        library
-            .releases
-            .get(&release)
-            .map(|existing| existing.canonical)
+        Some(follow_merge(&library.release_merges, release))
     };
-    let wanted: BTreeSet<i64> = items.iter().chain(joins).copied().collect();
+    let wanted: BTreeSet<SourceItemKey> = items.iter().chain(joins).copied().collect();
     let mut releases = BTreeSet::new();
     // Each release's files, and how many of them say they are the album.
-    let mut of_album: HashMap<i64, (usize, usize)> = HashMap::new();
+    let mut of_album: HashMap<ReleaseKey, (usize, usize)> = HashMap::new();
     for item in library.items.iter().filter(|item| !item.retired) {
         let Some(release) = release_of(item) else {
             continue;
@@ -313,7 +312,7 @@ pub fn join_of(library: &Library, items: &[i64], joins: &[i64], release_group: &
             *saying += 1;
         }
     }
-    let groups: BTreeSet<i64> = of_album
+    let groups: BTreeSet<ReleaseGroupKey> = of_album
         .iter()
         .filter(|(release, (files, saying))| releases.contains(*release) || files == saying)
         .filter_map(|(release, _)| library.releases.get(release).map(|existing| existing.group))
@@ -327,7 +326,7 @@ pub fn join_of(library: &Library, items: &[i64], joins: &[i64], release_group: &
 
 /// Where each appearance is, by its row or new index: its release and
 /// that release's group, as indexes into the resolution.
-type Placed = HashMap<Ref, (usize, usize)>;
+type Placed = HashMap<Ref<TrackKey>, (usize, usize)>;
 
 fn placed(resolution: &Resolution) -> Placed {
     resolution
@@ -342,7 +341,11 @@ fn placed(resolution: &Resolution) -> Placed {
 }
 
 /// The release groups the files are on.
-fn groups_of(resolution: &Resolution, placed: &Placed, items: &BTreeSet<i64>) -> BTreeSet<usize> {
+fn groups_of(
+    resolution: &Resolution,
+    placed: &Placed,
+    items: &BTreeSet<SourceItemKey>,
+) -> BTreeSet<usize> {
     resolution
         .items
         .iter()
@@ -354,7 +357,7 @@ fn groups_of(resolution: &Resolution, placed: &Placed, items: &BTreeSet<i64>) ->
 /// Each album the files are on, in the order of their groups: its title,
 /// credit, kind and year, and its releases, discs and songs, counted in one
 /// pass over the appearances.
-fn shapes(resolution: &Resolution, files: &BTreeSet<i64>) -> Vec<AlbumShape> {
+fn shapes(resolution: &Resolution, files: &BTreeSet<SourceItemKey>) -> Vec<AlbumShape> {
     let placed = placed(resolution);
     let wanted = groups_of(resolution, &placed, files);
     // Each release of a wanted group: its discs and songs.

@@ -50,22 +50,17 @@ fn kind_name(kind: RecordType) -> &'static str {
     }
 }
 
-/// The keys of the rows of `table` with these public IDs, as a JSON array
-/// for `json_each`: `column` of each.
+/// The canonical keys of the rows of `table` with these public IDs, as a JSON
+/// array for `json_each`, following `entity_successor`.
 fn keys_json(
     connection: &Connection,
     table: &str,
-    column: &str,
     ids: impl Iterator<Item = Id>,
 ) -> Result<String, Error> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT {column} FROM {table} WHERE public_id = ?1"
-    ))?;
     let mut keys: Vec<i64> = Vec::new();
     for id in ids {
-        let mut rows = statement.query([id.as_bytes()])?;
-        if let Some(row) = rows.next()? {
-            keys.push(row.get(0)?);
+        if let Some(key) = super::canonical_id(connection, table, id)? {
+            keys.push(key);
         }
     }
     Ok(serde_json::to_string(&keys)?)
@@ -82,15 +77,15 @@ fn album_keys(connection: &Connection, albums: &[AlbumRef]) -> Result<(String, S
         AlbumRef::ReleaseGroup { .. } => None,
     });
     Ok((
-        keys_json(connection, "release_group", "id", groups)?,
-        keys_json(connection, "release", "canonical_id", releases)?,
+        keys_json(connection, "release_group", groups)?,
+        keys_json(connection, "release", releases)?,
     ))
 }
 
 /// The credits that name any of the artists in the JSON array `?1`.
 const CREDITS: &str = "SELECT acn.artist_credit_id FROM artist_credit_name acn
-     JOIN artist a ON a.id = acn.artist_id
-     WHERE a.canonical_id IN (SELECT value FROM json_each(?1))";
+     LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+     WHERE coalesce(sa.successor_id, acn.artist_id) IN (SELECT value FROM json_each(?1))";
 
 /// A song by its key, with the release it is on.
 type Found = (i64, Option<i64>);
@@ -113,9 +108,12 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
                 connection,
                 concat!(
                     "SELECT ta.id, ta.release_id FROM track_appearance ta
-                     JOIN recording rc ON rc.id = ta.recording_id
-                     WHERE rc.canonical_id IN (SELECT value FROM json_each(?1))
-                       AND ta.redirect_to_id IS NULL AND ",
+                     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                     WHERE coalesce(sr.successor_id, ta.recording_id)
+                           IN (SELECT value FROM json_each(?1))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM entity_successor WHERE entity_id = ta.id
+                       ) AND ",
                     reached!("ta")
                 ),
                 &[&keys],
@@ -130,12 +128,12 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             connection,
             concat!(
                 "SELECT ta.id, ta.release_id FROM track_appearance ta
-                 JOIN recording rc ON rc.id = ta.recording_id
-                 WHERE rc.canonical_id IN (
+                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+                 WHERE coalesce(sr.successor_id, ta.recording_id) IN (
                    SELECT recording_id FROM play_event
                    WHERE listener_id = (SELECT min(id) FROM listener) AND counts = 1
                      AND excluded = 0 AND event_at_utc_ms >= ?1)
-                   AND ta.redirect_to_id IS NULL AND ",
+                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
                 reached!("ta")
             ),
             &[&since(now_ms, *days)],
@@ -149,12 +147,7 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             &[&kind_name(*kind)],
         ),
         Predicate::Artists { artist_ids } => {
-            let keys = keys_json(
-                connection,
-                "artist",
-                "canonical_id",
-                artist_ids.iter().copied(),
-            )?;
+            let keys = keys_json(connection, "artist", artist_ids.iter().copied())?;
             found(
                 connection,
                 &format!(
@@ -172,8 +165,9 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
                 connection,
                 "SELECT ta.id, ta.release_id FROM track_appearance ta
                  JOIN release r ON r.id = ta.release_id
+                 LEFT JOIN entity_successor srel ON srel.entity_id = r.id
                  WHERE r.release_group_id IN (SELECT value FROM json_each(?1))
-                    OR r.canonical_id IN (SELECT value FROM json_each(?2))",
+                    OR coalesce(srel.successor_id, r.id) IN (SELECT value FROM json_each(?2))",
                 &[&groups, &releases],
             )
         }
@@ -181,7 +175,6 @@ fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<
             let keys = keys_json(
                 connection,
                 "track_appearance",
-                "canonical_id",
                 appearance_ids.iter().copied(),
             )?;
             found(
@@ -263,12 +256,7 @@ impl Records {
                 )
             }
             Predicate::Artists { artist_ids } => {
-                let keys = keys_json(
-                    connection,
-                    "artist",
-                    "canonical_id",
-                    artist_ids.iter().copied(),
-                )?;
+                let keys = keys_json(connection, "artist", artist_ids.iter().copied())?;
                 let mut statement = connection.prepare(&format!(
                     "SELECT id FROM release WHERE display_artist_credit_id IN ({CREDITS})"
                 ))?;
@@ -322,9 +310,11 @@ pub(super) fn played_on(
 ) -> Result<HashMap<i64, Vec<i64>>, Error> {
     let mut on: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut statement = connection.prepare(concat!(
-        "SELECT DISTINCT ta.release_id, rc.canonical_id FROM track_appearance ta
-         JOIN recording rc ON rc.id = ta.recording_id
-         WHERE ta.release_id IS NOT NULL AND ta.redirect_to_id IS NULL AND ",
+        "SELECT DISTINCT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
+         FROM track_appearance ta
+         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+         WHERE ta.release_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
         reached!("ta")
     ))?;
     let mut rows = statement.query([])?;

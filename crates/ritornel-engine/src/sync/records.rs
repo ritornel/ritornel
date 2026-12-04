@@ -606,10 +606,10 @@ impl Bare {
             "SELECT count(DISTINCT now.id), count(DISTINCT rel.id)
              FROM sync_object so
              JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
-             JOIN track_appearance ta ON ta.id = so.appearance_id
-             JOIN track_appearance now ON now.id = ta.canonical_id
-             LEFT JOIN release own ON own.id = now.release_id
-             LEFT JOIN release rel ON rel.id = own.canonical_id
+             LEFT JOIN entity_successor sta ON sta.entity_id = so.appearance_id
+             JOIN track_appearance now ON now.id = coalesce(sta.successor_id, so.appearance_id)
+             LEFT JOIN entity_successor srel ON srel.entity_id = now.release_id
+             LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, now.release_id)
              WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL",
             [row],
             |counts| {
@@ -1161,7 +1161,7 @@ impl LibraryStore {
             };
             let periods = crate::history_store::zone_periods(connection)?;
             Ok(ritornel_domain::history::device_clock_skew_ms(
-                listener,
+                ritornel_domain::ListenerKey::from_raw(listener),
                 clock,
                 device_ms,
                 host_ms,
@@ -1730,10 +1730,15 @@ impl LibraryStore {
                                             WHERE sr.id = earlier.run_id)
                                 AND NOT EXISTS (
                                     SELECT 1 FROM sync_action own
-                                    JOIN track_appearance own_ta ON own_ta.id = own.appearance_id
-                                    JOIN track_appearance earlier_ta ON earlier_ta.id = earlier.appearance_id
+                                    LEFT JOIN entity_successor s_own
+                                      ON s_own.entity_id = own.appearance_id
+                                    LEFT JOIN entity_successor s_earlier
+                                      ON s_earlier.entity_id = earlier.appearance_id
                                     WHERE own.run_id = ?2
-                                      AND own_ta.canonical_id = earlier_ta.canonical_id
+                                      AND own.appearance_id IS NOT NULL
+                                      AND earlier.appearance_id IS NOT NULL
+                                      AND coalesce(s_own.successor_id, own.appearance_id)
+                                        = coalesce(s_earlier.successor_id, earlier.appearance_id)
                                       AND own.kind IN ('add', 'replace', 'remove')
                                       AND (own.state = 'done'
                                            OR (own.kind = 'add'
@@ -1868,20 +1873,23 @@ impl LibraryStore {
             let row = target_row(connection, target)?;
             let album_counts: HashMap<i64, u64> = if with_album_counts {
                 let mut count_stmt = connection.prepare_cached(
-                    "SELECT rel.canonical_id, count(*)
+                    "SELECT coalesce(srel.successor_id, ta.release_id), count(*)
                      FROM track_appearance ta
-                     JOIN release rel ON rel.id = ta.release_id
-                     WHERE ta.redirect_to_id IS NULL
-                       AND rel.canonical_id IN (
-                           SELECT DISTINCT own.canonical_id
+                     LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+                     WHERE ta.release_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+                       AND coalesce(srel.successor_id, ta.release_id) IN (
+                           SELECT DISTINCT coalesce(s_own.successor_id, snow.release_id)
                            FROM sync_object so
                            JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
-                           JOIN track_appearance sta ON sta.id = so.appearance_id
-                           JOIN track_appearance snow ON snow.id = sta.canonical_id
-                           JOIN release own ON own.id = snow.release_id
+                           LEFT JOIN entity_successor s_sta ON s_sta.entity_id = so.appearance_id
+                           JOIN track_appearance snow
+                             ON snow.id = coalesce(s_sta.successor_id, so.appearance_id)
+                           LEFT JOIN entity_successor s_own ON s_own.entity_id = snow.release_id
                            WHERE so.target_id = ?1 AND so.ended_at_ms IS NULL
+                             AND snow.release_id IS NOT NULL
                        )
-                     GROUP BY rel.canonical_id",
+                     GROUP BY coalesce(srel.successor_id, ta.release_id)",
                 )?;
                 let rows = count_stmt.query_map([row], |r| {
                     Ok((r.get::<_, i64>(0)?, unsigned(r.get(1)?).unwrap_or(0)))
@@ -1903,12 +1911,12 @@ impl LibraryStore {
                         max(so.written_at_ms)
                  FROM sync_object so
                  JOIN sync_target_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
-                 JOIN track_appearance ta ON ta.id = so.appearance_id
-                 JOIN track_appearance now ON now.id = ta.canonical_id
-                 JOIN recording rec
-                   ON rec.id = (SELECT canonical_id FROM recording WHERE id = now.recording_id)
-                 LEFT JOIN release own ON own.id = now.release_id
-                 LEFT JOIN release rel ON rel.id = own.canonical_id
+                 LEFT JOIN entity_successor sta ON sta.entity_id = so.appearance_id
+                 JOIN track_appearance now ON now.id = coalesce(sta.successor_id, so.appearance_id)
+                 LEFT JOIN entity_successor sr ON sr.entity_id = now.recording_id
+                 JOIN recording rec ON rec.id = coalesce(sr.successor_id, now.recording_id)
+                 LEFT JOIN entity_successor srel ON srel.entity_id = now.release_id
+                 LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, now.release_id)
                  LEFT JOIN artist_credit ac
                    ON ac.id = coalesce(now.display_artist_credit_id, rec.display_artist_credit_id)
                  LEFT JOIN artist_credit rac ON rac.id = rel.display_artist_credit_id
@@ -2162,10 +2170,10 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
                 a.detail_json, r.ended_at_ms IS NOT NULL, a.ordinal
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
-         LEFT JOIN track_appearance first ON first.id = a.appearance_id
-         LEFT JOIN track_appearance ta ON ta.id = first.canonical_id
-         LEFT JOIN release own ON own.id = ta.release_id
-         LEFT JOIN release rel ON rel.id = own.canonical_id
+         LEFT JOIN entity_successor s_first ON s_first.entity_id = a.appearance_id
+         LEFT JOIN track_appearance ta ON ta.id = coalesce(s_first.successor_id, a.appearance_id)
+         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+         LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
          WHERE a.run_id = ?1 ORDER BY a.ordinal",
     )?;
     let rows = statement.query_map([run], |row| -> rusqlite::Result<Read> {

@@ -381,7 +381,7 @@ impl Reading<'_> {
             .ended_wall_s
             .and_then(|wall_s| {
                 derive::device_instant(
-                    self.listener,
+                    ritornel_domain::key::ListenerKey::from_raw(self.listener),
                     self.log_clock,
                     wall_s,
                     self.host_zone,
@@ -939,11 +939,13 @@ const PLAYS: &str = "FROM sync_target t
     LEFT JOIN device_log_read pr ON pr.id = pd.read_id
     LEFT JOIN sync_target pt
       ON pt.endpoint_id = po.endpoint_id AND pt.setup <> 'forgotten'
-    LEFT JOIN track_appearance heard ON heard.id = coalesce(pe.appearance_id, held.appearance_id)
-    LEFT JOIN track_appearance ta ON ta.id = heard.canonical_id
+    LEFT JOIN entity_successor s_heard
+      ON s_heard.entity_id = coalesce(pe.appearance_id, held.appearance_id)
+    LEFT JOIN track_appearance ta
+      ON ta.id = coalesce(s_heard.successor_id, pe.appearance_id, held.appearance_id)
     LEFT JOIN recording rec ON rec.id = coalesce(pe.recording_id, ta.recording_id)
-    LEFT JOIN release own ON own.id = ta.release_id
-    LEFT JOIN release rel ON rel.id = own.canonical_id
+    LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+    LEFT JOIN release rel ON rel.id = coalesce(srel.successor_id, ta.release_id)
     LEFT JOIN picture pic ON pic.id = rel.display_picture_id
     LEFT JOIN artist_credit ac
       ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
@@ -1010,7 +1012,7 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[ZonePeriod]) -> rusqlite:
     let clock_state = match device_ms.zip(host_ms) {
         None => ClockState::Ok,
         Some((device_ms, host_ms)) => match derive::clock_agrees(
-            listener,
+            ritornel_domain::key::ListenerKey::from_raw(listener),
             log_clock,
             device_ms,
             host_ms,

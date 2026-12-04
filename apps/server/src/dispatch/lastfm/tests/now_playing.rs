@@ -327,8 +327,10 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     // An old queue still names the redirected appearance. The canonical
     // appearance in turn takes its display names from a redirected recording.
     db.execute(
-        "UPDATE track_appearance SET (redirect_to_id,canonical_id) =
-        (SELECT id,id FROM track_appearance WHERE public_id = ?1) WHERE public_id = ?2",
+        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT b.id, 'track', a.id, 1
+         FROM track_appearance a, track_appearance b
+         WHERE a.public_id = ?1 AND b.public_id = ?2",
         (
             id(0, "appearanceId").as_bytes(),
             id(1, "appearanceId").as_bytes(),
@@ -336,8 +338,10 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     )
     .unwrap();
     db.execute(
-        "UPDATE recording SET (redirect_to_id,canonical_id) =
-        (SELECT id,id FROM recording WHERE public_id = ?1) WHERE public_id = ?2",
+        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT b.id, 'recording', a.id, 1
+         FROM recording a, recording b
+         WHERE a.public_id = ?1 AND b.public_id = ?2",
         (
             id(1, "recordingId").as_bytes(),
             id(0, "recordingId").as_bytes(),

@@ -575,9 +575,11 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
         format!(
             "(SELECT pe.id FROM play_event pe
               JOIN track_appearance ta ON ta.public_id = x'{hex}'
-              JOIN track_appearance cta ON cta.id = ta.canonical_id
-              JOIN recording r ON r.id = cta.recording_id
-              WHERE pe.recording_id = r.canonical_id AND pe.counts = 1 AND pe.excluded = 0
+              LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
+              JOIN track_appearance cta ON cta.id = coalesce(sta.successor_id, ta.id)
+              LEFT JOIN entity_successor sr ON sr.entity_id = cta.recording_id
+              WHERE pe.recording_id = coalesce(sr.successor_id, cta.recording_id)
+                AND pe.counts = 1 AND pe.excluded = 0
               ORDER BY pe.id LIMIT 1 OFFSET {offset})"
         )
     };

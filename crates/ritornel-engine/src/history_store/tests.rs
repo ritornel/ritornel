@@ -1755,11 +1755,11 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
                     [write.rev()],
                 )?;
                 connection.execute(
-                    "UPDATE recording SET
-                       redirect_to_id = (SELECT id FROM recording WHERE public_id = ?2),
-                       canonical_id = (SELECT id FROM recording WHERE public_id = ?2)
-                     WHERE public_id = ?1",
-                    (recording.as_slice(), second.as_slice()),
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'recording', b.id, ?3
+                     FROM recording a, recording b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (recording.as_slice(), second.as_slice(), write.rev()),
                 )?;
                 Ok(String::new())
             },
@@ -2219,11 +2219,10 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
             move |write| {
                 let conn = write.connection();
                 conn.execute(
-                    "UPDATE recording SET
-                       redirect_to_id = (SELECT id FROM recording WHERE public_id = ?2),
-                       canonical_id = (SELECT id FROM recording WHERE public_id = ?2),
-                       rev = ?3
-                     WHERE public_id = ?1",
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'recording', b.id, ?3
+                     FROM recording a, recording b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
                     (rec_b.as_bytes(), rec_c.as_bytes(), write.rev()),
                 )?;
                 rebind(write)?;
@@ -2267,9 +2266,10 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
             move |write| {
                 let conn = write.connection();
                 conn.execute(
-                    "UPDATE recording SET redirect_to_id = NULL, canonical_id = id, rev = ?2
-                     WHERE public_id = ?1",
-                    (rec_b.as_bytes(), write.rev()),
+                    "DELETE FROM entity_successor
+                     WHERE kind = 'recording'
+                       AND entity_id = (SELECT id FROM recording WHERE public_id = ?1)",
+                    [rec_b.as_bytes()],
                 )?;
                 rebind(write)?;
                 Ok(String::new())
@@ -2565,11 +2565,15 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
             },
             move |write| {
                 write.connection().execute(
-                    "UPDATE recording
-                     SET redirect_to_id = (SELECT id FROM recording WHERE public_id = ?2),
-                         canonical_id = (SELECT id FROM recording WHERE public_id = ?2)
-                     WHERE public_id = ?1",
-                    (rec_1.as_bytes().as_slice(), rec_2.as_bytes().as_slice()),
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'recording', b.id, ?3
+                     FROM recording a, recording b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (
+                        rec_1.as_bytes().as_slice(),
+                        rec_2.as_bytes().as_slice(),
+                        write.rev(),
+                    ),
                 )?;
                 Ok(String::new())
             },
@@ -2605,11 +2609,15 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
             },
             move |write| {
                 write.connection().execute(
-                    "UPDATE track_appearance
-                     SET redirect_to_id = (SELECT id FROM track_appearance WHERE public_id = ?2),
-                         canonical_id = (SELECT id FROM track_appearance WHERE public_id = ?2)
-                     WHERE public_id = ?1",
-                    (app_1.as_bytes().as_slice(), app_2.as_bytes().as_slice()),
+                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                     SELECT a.id, 'track', b.id, ?3
+                     FROM track_appearance a, track_appearance b
+                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                    (
+                        app_1.as_bytes().as_slice(),
+                        app_2.as_bytes().as_slice(),
+                        write.rev(),
+                    ),
                 )?;
                 Ok(String::new())
             },

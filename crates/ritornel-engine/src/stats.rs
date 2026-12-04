@@ -19,10 +19,15 @@ WITH live AS (
   FROM assignment a JOIN source_item si ON si.id = a.source_item_id
   WHERE a.superseded_at_ms IS NULL AND si.retired_at_ms IS NULL AND si.item_kind = 'file'),
 apps AS (
-  SELECT DISTINCT ta.canonical_id AS id FROM live JOIN track_appearance ta ON ta.id = live.appearance),
+  SELECT DISTINCT coalesce(sta.successor_id, live.appearance) AS id
+  FROM live
+  LEFT JOIN entity_successor sta ON sta.entity_id = live.appearance
+  WHERE live.appearance IS NOT NULL),
 rels AS (
-  SELECT DISTINCT rel.canonical_id AS id FROM apps
-  JOIN track_appearance ta ON ta.id = apps.id JOIN release rel ON rel.id = ta.release_id),
+  SELECT DISTINCT coalesce(srel.successor_id, ta.release_id) AS id FROM apps
+  JOIN track_appearance ta ON ta.id = apps.id
+  LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+  WHERE ta.release_id IS NOT NULL),
 grps AS (
   SELECT DISTINCT rel.release_group_id AS id FROM rels JOIN release rel ON rel.id = rels.id)";
 
@@ -93,16 +98,20 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
             "SELECT count(*) {READABLE} AND sr.audio_asset_id IS NOT NULL AND si.current_recording_id IS NULL"
         ))?,
         artists: live(
-            "SELECT count(DISTINCT a.canonical_id)
+            "SELECT count(DISTINCT coalesce(sa.successor_id, n.artist_id))
              FROM artist_credit_name n
-             JOIN artist a ON a.id = n.artist_id
+             LEFT JOIN entity_successor sa ON sa.entity_id = n.artist_id
              WHERE n.artist_credit_id IN (
                SELECT ta.display_artist_credit_id FROM apps JOIN track_appearance ta ON ta.id = apps.id
                UNION SELECT rel.display_artist_credit_id FROM rels JOIN release rel ON rel.id = rels.id)",
         )?,
         release_groups: live("SELECT count(*) FROM grps")?,
         releases: live("SELECT count(*) FROM rels")?,
-        recordings: live("SELECT count(DISTINCT r.canonical_id) FROM live JOIN recording r ON r.id = live.recording")?,
+        recordings: live(
+            "SELECT count(DISTINCT coalesce(sr.successor_id, live.recording))
+             FROM live
+             LEFT JOIN entity_successor sr ON sr.entity_id = live.recording",
+        )?,
         appearances: live("SELECT count(*) FROM apps")?,
         loose_tracks: live(
             "SELECT count(*) FROM apps JOIN track_appearance ta ON ta.id = apps.id WHERE ta.release_id IS NULL",

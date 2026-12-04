@@ -200,6 +200,11 @@ pub struct Committed {
 /// write waits for it.
 pub type CommitHook = Arc<dyn Fn(Committed) + Send + Sync>;
 
+/// Runs inside the write transaction whenever a write marks history inputs as
+/// changed via [`Write::advance_history_input_revision`], right after
+/// `library_meta.history_input_revision` advances.
+pub type HistoryInputHook = Arc<dyn Fn(&Write<'_>) -> Result<(), Error> + Send + Sync>;
+
 /// What `library_meta` says: which library this is, which server may write
 /// it, and how far it has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +233,8 @@ pub struct Write<'a> {
     /// (fails safe to [`InvalidationSet::ALL_VISIBLE`] unless `nothing_shown`
     /// is set).
     touched: Cell<Option<InvalidationSet>>,
+    /// Set when catalog or identity inputs to history derivation changed.
+    history_input_changed: Cell<bool>,
 }
 
 impl fmt::Debug for Write<'_> {
@@ -282,6 +289,16 @@ impl Write<'_> {
             self.touched.get().unwrap_or(InvalidationSet::ALL_VISIBLE)
         }
     }
+
+    /// Marks that this write changed catalog or identity inputs to history
+    /// derivation (bindings, display projection, or entity successors):
+    /// advances `library_meta.history_input_revision` to `rev` and invokes
+    /// the store's [`HistoryInputHook`] inside the same transaction.
+    /// Ratings, history corrections, and listener time zones still update
+    /// derived history directly until the batched history projector lands.
+    pub fn advance_history_input_revision(&self) {
+        self.history_input_changed.set(true);
+    }
 }
 
 sql_row! {
@@ -318,16 +335,39 @@ pub struct LibraryStore {
     /// opened. Every write checks that it still does.
     hub: Id,
     /// Told of each write once it has committed.
-    on_commit: OnCommit,
+    on_commit: HookSlot<CommitHook>,
+    /// Run inside a write transaction when `history_input_revision` advances.
+    on_history_input_change: HookSlot<HistoryInputHook>,
 }
 
-/// The hook a store tells of each commit, if it has one.
-#[derive(Default)]
-struct OnCommit(RwLock<Option<CommitHook>>);
+struct HookSlot<H>(RwLock<Option<H>>);
 
-impl fmt::Debug for OnCommit {
+impl<H> Default for HookSlot<H> {
+    fn default() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+
+impl<H> fmt::Debug for HookSlot<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("OnCommit")
+        f.write_str("HookSlot")
+    }
+}
+
+impl<H: Clone> HookSlot<H> {
+    fn get(&self, poisoned: &'static str) -> Result<Option<H>, Error> {
+        Ok(self.0.read().map_err(|_| Error::Corrupt(poisoned))?.clone())
+    }
+
+    fn set(&self, hook: H, name: &str) {
+        let previous = match self.0.write() {
+            Ok(mut guard) => guard.replace(hook),
+            Err(_) => {
+                tracing::error!(hook = name, "hook lock poisoned; refusing to install hook");
+                return;
+            }
+        };
+        drop(previous);
     }
 }
 
@@ -426,15 +466,16 @@ impl LibraryStore {
                      VALUES (1, ?1, ?2, 1, 0, ?3)",
                     (library_id.as_bytes(), hub_row, now_ms),
                 )?;
-                let (written, _) = write_in(&transaction, hub, &request, now_ms, &*entropy, |write| {
-                    first_rows(write, hub_row)?;
-                    Ok(receipt(&LibraryMeta {
-                        library_id,
-                        hub: Some(hub),
-                        hub_epoch: 1,
-                        revision: write.rev(),
-                    }))
-                })?;
+                let (written, _) =
+                    write_in(&transaction, hub, &request, now_ms, &*entropy, None, |write| {
+                        first_rows(write, hub_row)?;
+                        Ok(receipt(&LibraryMeta {
+                            library_id,
+                            hub: Some(hub),
+                            hub_epoch: 1,
+                            revision: write.rev(),
+                        }))
+                    })?;
                 transaction.commit()?;
                 Ok((migrated, library_id, written))
             })?
@@ -450,7 +491,8 @@ impl LibraryStore {
             migrated,
             library_id,
             hub,
-            on_commit: OnCommit::default(),
+            on_commit: HookSlot::default(),
+            on_history_input_change: HookSlot::default(),
         };
         Ok((store, written))
     }
@@ -495,7 +537,8 @@ impl LibraryStore {
             migrated,
             library_id,
             hub: server_id,
-            on_commit: OnCommit::default(),
+            on_commit: HookSlot::default(),
+            on_history_input_change: HookSlot::default(),
         })
     }
 
@@ -587,20 +630,25 @@ impl LibraryStore {
             cancel.check()?;
         }
         let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
-        let on_commit = self
-            .on_commit
-            .0
-            .read()
-            .map_err(|_| Error::Corrupt("commit hook lock poisoned"))?
-            .clone();
+        let on_commit = self.on_commit.get("commit hook lock poisoned")?;
+        let on_history_input_change = self
+            .on_history_input_change
+            .get("history input hook lock poisoned")?;
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            let (written, shown) =
-                write_in(&transaction, hub, &request, clock.now_ms(), &*entropy, work)?;
+            let (written, shown) = write_in(
+                &transaction,
+                hub,
+                &request,
+                clock.now_ms(),
+                &*entropy,
+                on_history_input_change.as_ref(),
+                work,
+            )?;
             transaction.commit()?;
             // The one place a write is known to have committed. A replayed
             // command wrote nothing, so there is nothing to tell. Catch any
@@ -642,21 +690,7 @@ impl LibraryStore {
         self.writer.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let rev: Option<i64> = transaction
-                .query_row(
-                    "UPDATE library_meta SET rev = rev + 1
-                     WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_id = ?1)
-                     RETURNING rev",
-                    [hub.as_bytes()],
-                    sql_row::scalar,
-                )
-                .optional()?;
-            let Some(rev) = rev else {
-                return Err(match read_meta(&transaction)? {
-                    Some(meta) => not_the_hub(&meta, hub),
-                    None => Error::NoLibrary,
-                });
-            };
+            let rev = take_revision(&transaction, hub)?;
             let result = {
                 let write = Write {
                     transaction: &transaction,
@@ -665,6 +699,7 @@ impl LibraryStore {
                     entropy: &*entropy,
                     nothing_shown: Cell::new(false),
                     touched: Cell::new(None),
+                    history_input_changed: Cell::new(false),
                 };
                 work(&write)
             };
@@ -676,14 +711,13 @@ impl LibraryStore {
     /// Tells `hook` of every write from now on, after it commits. A second
     /// hook replaces the first.
     pub fn on_commit(&self, hook: CommitHook) {
-        let previous = match self.on_commit.0.write() {
-            Ok(mut guard) => guard.replace(hook),
-            Err(_) => {
-                tracing::error!("commit hook lock poisoned; refusing to install commit hook");
-                return;
-            }
-        };
-        drop(previous);
+        self.on_commit.set(hook, "commit");
+    }
+
+    /// Installs `hook` to run inside a write transaction whenever a write
+    /// advances `history_input_revision`. A second hook replaces the first.
+    pub fn on_history_input_change(&self, hook: HistoryInputHook) {
+        self.on_history_input_change.set(hook, "history_input");
     }
 
     /// Whether adding a music folder needs to check it against portable devices.
@@ -797,20 +831,7 @@ fn stored_receipt(connection: &Connection, command: &Command) -> Result<Option<W
     }
 }
 
-fn write_in(
-    transaction: &Transaction<'_>,
-    hub: Id,
-    request: &WriteRequest,
-    now_ms: i64,
-    entropy: &dyn Entropy,
-    work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
-) -> Result<(Written, bool), Error> {
-    if let Some(command) = &request.command
-        && let Some(written) = stored_receipt(transaction, command)?
-    {
-        return Ok((written, false));
-    }
-
+fn take_revision(transaction: &Transaction<'_>, hub: Id) -> Result<i64, Error> {
     // The counter moves only while the pointer names this server, so no
     // write gets as far as a row in a library that is not this server's.
     let rev: Option<i64> = transaction
@@ -822,13 +843,48 @@ fn write_in(
             sql_row::scalar,
         )
         .optional()?;
-    let Some(rev) = rev else {
-        return Err(match read_meta(transaction)? {
+    match rev {
+        Some(rev) => Ok(rev),
+        None => Err(match read_meta(transaction)? {
             Some(meta) => not_the_hub(&meta, hub),
             None => Error::NoLibrary,
-        });
-    };
+        }),
+    }
+}
 
+fn flush_history_input(
+    write: &Write<'_>,
+    on_history_input_change: Option<&HistoryInputHook>,
+) -> Result<(), Error> {
+    if !write.history_input_changed.get() {
+        return Ok(());
+    }
+    write.connection().execute(
+        "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
+        [write.rev()],
+    )?;
+    if let Some(hook) = on_history_input_change {
+        hook(write)?;
+    }
+    Ok(())
+}
+
+fn write_in(
+    transaction: &Transaction<'_>,
+    hub: Id,
+    request: &WriteRequest,
+    now_ms: i64,
+    entropy: &dyn Entropy,
+    on_history_input_change: Option<&HistoryInputHook>,
+    work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
+) -> Result<(Written, bool), Error> {
+    if let Some(command) = &request.command
+        && let Some(written) = stored_receipt(transaction, command)?
+    {
+        return Ok((written, false));
+    }
+
+    let rev = take_revision(transaction, hub)?;
     let write = Write {
         transaction,
         rev,
@@ -836,8 +892,10 @@ fn write_in(
         entropy,
         nothing_shown: Cell::new(false),
         touched: Cell::new(None),
+        history_input_changed: Cell::new(false),
     };
     let result_json = work(&write)?;
+    flush_history_input(&write, on_history_input_change)?;
     let touched = write.touched();
     let shown = !touched.is_empty();
 
@@ -1544,7 +1602,7 @@ mod tests {
                     )?)
                 })
                 .unwrap();
-            assert_eq!(key, 7);
+            assert_eq!(key, 7 * 8 + 5);
         }
     }
 
@@ -1888,6 +1946,87 @@ mod tests {
             assert_eq!(next.revision, 2);
             assert_eq!(settings(&store), ["kept|2"]);
             assert_eq!(observed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn history_input_revision_advances_and_runs_hook_only_when_marked() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            let hook_revs: Arc<Mutex<Vec<i64>>> = Arc::default();
+            let sink = Arc::clone(&hook_revs);
+            store.on_history_input_change(Arc::new(move |write| {
+                let stored: i64 = write.connection().query_row(
+                    "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                    [],
+                    sql_row::scalar,
+                )?;
+                assert_eq!(stored, write.rev());
+                write.touch(InvalidationSet::STATS);
+                sink.lock().unwrap().push(write.rev());
+                Ok(())
+            }));
+
+            let history_rev = || -> i64 {
+                store
+                    .read(|c| {
+                        Ok(c.query_row(
+                            "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                            [],
+                            sql_row::scalar,
+                        )?)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(history_rev(), 0);
+
+            // An unrelated write does not advance `history_input_revision` or invoke the hook.
+            let plain = store
+                .write(request("test.plain", None), |write| {
+                    write.touch(InvalidationSet::RATINGS);
+                    set("plain")(write)
+                })
+                .unwrap();
+            assert_eq!(plain.revision, 2);
+            assert_eq!(plain.touched, InvalidationSet::RATINGS);
+            assert_eq!(history_rev(), 0);
+            assert!(hook_revs.lock().unwrap().is_empty());
+
+            // A rehearsed write rolls back and does not advance persisted `history_input_revision`.
+            let rehearsed = store
+                .rehearse(|write| {
+                    write.advance_history_input_revision();
+                    Ok(write.rev())
+                })
+                .unwrap();
+            assert_eq!(rehearsed, 3);
+            assert_eq!(history_rev(), 0);
+            assert!(hook_revs.lock().unwrap().is_empty());
+
+            // A write that marks history inputs advances `history_input_revision`, runs the
+            // hook inside the transaction, and merges any domains the hook touches.
+            let changed = store
+                .write(request("test.catalog", None), |write| {
+                    write.touch(InvalidationSet::METADATA);
+                    write.advance_history_input_revision();
+                    set("catalog")(write)
+                })
+                .unwrap();
+            assert_eq!(changed.revision, 3);
+            assert_eq!(
+                changed.touched,
+                InvalidationSet::METADATA | InvalidationSet::STATS
+            );
+            assert_eq!(history_rev(), 3);
+            assert_eq!(*hook_revs.lock().unwrap(), vec![3]);
+
+            // If the hook fails, the whole write rolls back cleanly.
+            store.on_history_input_change(Arc::new(|_| Err(Error::Invalid("hook failed"))));
+            let failed = store.write(request("test.fail", None), |write| {
+                write.advance_history_input_revision();
+                set("rolled_back")(write)
+            });
+            assert!(matches!(failed, Err(Error::Invalid("hook failed"))));
+            assert_eq!(store.meta().unwrap().revision, 3);
+            assert_eq!(history_rev(), 3);
         }
     }
 }

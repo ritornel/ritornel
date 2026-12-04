@@ -137,7 +137,8 @@ fn library_records(
              FROM release_group g
              JOIN release rel ON rel.id = coalesce(g.display_release_id,
                (SELECT min(id) FROM release WHERE release_group_id = g.id))
-             JOIN track_appearance ta ON ta.release_id = rel.id AND ta.redirect_to_id IS NULL
+             JOIN track_appearance ta ON ta.release_id = rel.id
+               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
              JOIN artist_credit ac ON ac.id = coalesce(ta.display_artist_credit_id,
                                                        rel.display_artist_credit_id)
              WHERE rel.display_title IS NOT NULL AND ta.display_title IS NOT NULL

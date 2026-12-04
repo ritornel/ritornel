@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use sha1::{Digest, Sha1};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::key::{SidecarRevisionKey, SourceItemKey};
+
 /// The version of how sidecars are read into layouts.
 pub const LAYOUT_VERSION: u32 = 1;
 
@@ -234,7 +236,7 @@ pub fn sectors(duration_ms: u64, sample_rate: u32, channels: u32, lossless: bool
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioFile {
     /// The caller's key for it.
-    pub item: i64,
+    pub item: SourceItemKey,
     /// Its name, without its folder.
     pub name: String,
     /// Its track number, as its tags give it.
@@ -259,7 +261,7 @@ pub struct Folder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sidecar {
     /// The caller's key for the revision it was read from.
-    pub revision: i64,
+    pub revision: SidecarRevisionKey,
     /// Its name, without its folder.
     pub name: String,
     /// Its bytes.
@@ -306,16 +308,16 @@ pub struct Layout {
     pub toc: Toc,
     /// Each way it was found, with the sidecar revision it was read from,
     /// in the order found.
-    pub found: Vec<(Method, i64)>,
+    pub found: Vec<(Method, SidecarRevisionKey)>,
     /// A CUE sheet that disagrees with the CDDB ID printed in it: the
     /// layout may not be the disc's.
     pub provisional: bool,
     /// The file at each position, if every position has exactly one file
     /// of its length and track number. Empty if not.
-    pub tracks: Vec<i64>,
+    pub tracks: Vec<SourceItemKey>,
     /// The one file that holds the whole disc, if the folder holds one
     /// file and it is the disc's length.
-    pub whole_file: Option<i64>,
+    pub whole_file: Option<SourceItemKey>,
 }
 
 /// The layouts of one folder's files.
@@ -401,7 +403,7 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
             found.record(toc, Method::Log, *revision);
         }
     }
-    let cddb: Vec<(String, i64)> = cues
+    let cddb: Vec<(String, SidecarRevisionKey)> = cues
         .iter()
         .flat_map(|(revision, text)| printed_cddb(text).into_iter().map(|id| (id, *revision)))
         .collect();
@@ -534,11 +536,11 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
 #[derive(Default)]
 struct Found {
     layouts: Vec<Layout>,
-    provisional: Vec<(Toc, i64)>,
+    provisional: Vec<(Toc, SidecarRevisionKey)>,
 }
 
 impl Found {
-    fn record(&mut self, toc: Toc, method: Method, revision: i64) {
+    fn record(&mut self, toc: Toc, method: Method, revision: SidecarRevisionKey) {
         let Some(disc_id) = toc.disc_id() else {
             return;
         };
@@ -562,7 +564,7 @@ impl Found {
         });
     }
 
-    fn provisional(&mut self, toc: Toc, revision: i64) {
+    fn provisional(&mut self, toc: Toc, revision: SidecarRevisionKey) {
         if toc.disc_id().is_some() && !self.provisional.iter().any(|(had, _)| *had == toc) {
             self.provisional.push((toc, revision));
         }
@@ -581,8 +583,8 @@ fn leading_digits(text: &str) -> Option<u64> {
 
 /// The files at each position of a layout, if every position has exactly
 /// one file of its length, and of its number when the file has one.
-fn sector_files(files: &[AudioFile], toc: &Toc) -> Vec<i64> {
-    let mut aligned: Vec<i64> = Vec::with_capacity(toc.starts.len());
+fn sector_files(files: &[AudioFile], toc: &Toc) -> Vec<SourceItemKey> {
+    let mut aligned: Vec<SourceItemKey> = Vec::with_capacity(toc.starts.len());
     let ends = toc
         .starts
         .iter()

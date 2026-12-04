@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use ritornel_contract::{LONGEST_STREAM_MS, SpotifyStream};
 use ritornel_domain::history::StreamImport;
+use ritornel_domain::key::{EndpointKey, ListenerKey, ObservationKey, SourceItemKey};
 use ritornel_domain::streams::{
     PARTNER_WITHIN_MS, Stream, WITHIN_MS, events, lengths as track_lengths, name_key,
 };
@@ -45,10 +46,10 @@ const HELD: &str = concat!(
 /// [`columns`] and [`STORED_STREAM_JOINS`].
 fn stream_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamImport> {
     Ok(StreamImport {
-        observation: row.get(0)?,
-        endpoint: row.get(1)?,
-        listener: row.get(2)?,
-        source_item: row.get(3)?,
+        observation: ObservationKey::from_raw(row.get(0)?),
+        endpoint: EndpointKey::from_raw(row.get(1)?),
+        listener: ListenerKey::from_raw(row.get(2)?),
+        source_item: SourceItemKey::from_raw(row.get(3)?),
         key: row.get(4)?,
         record: stored_stream(row, 5)?,
     })

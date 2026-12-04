@@ -3,8 +3,8 @@
 //! projection and displayed metadata" in docs/internals/identity.md.
 //!
 //! Everything here is recomputed from the claims on every run and mapped
-//! back onto the rows that exist, so that a run over an unchanged library
-//! asks for no change.
+//! back onto the rows that exist via member-anchored identity, so that a
+//! run over an unchanged library asks for no change.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
@@ -25,9 +25,13 @@ use std::hash::Hash;
 pub const CATALOG_VERSION: i64 = 6;
 
 use crate::extract::{Facts, parse_date};
+use crate::key::{
+    ArtistIdKey, CreditKey, DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey,
+    ReleaseKey, SourceItemKey, TrackKey,
+};
 use crate::library::{
     AppearanceOut, ArtistKeyKind, ArtistOut, CreditOut, GroupOut, Item, ItemOut, Kind, Library,
-    RecordingOut, Ref, ReleaseOut, Resolution,
+    MetadataEdit, RecordingOut, Ref, ReleaseOut, Resolution, Successor, follow_merge,
 };
 use crate::normalize::{NORMALIZER_VERSION, core, normalize, normalize_by};
 use crate::resolve::{Policy, RecKey, fold};
@@ -102,8 +106,6 @@ fn credit(
         [one] => one.clone(),
         several => several.join(", "),
     };
-    // The names the IDs belong to: a list of the same length, or the one
-    // string for one ID.
     let named: Option<&[String]> = if mbids.is_empty() {
         None
     } else if list.len() == mbids.len() {
@@ -115,7 +117,6 @@ fn credit(
     };
     let names: Vec<(ArtistKey, String, String)> = match named {
         Some(names) => {
-            // The join phrases are what is written between the names.
             let mut rest = text.as_str();
             let mut joins: Vec<String> = Vec::new();
             let mut found = values.len() == 1;
@@ -131,8 +132,6 @@ fn credit(
                 }
             }
             if found && !rest.is_empty() {
-                // Something follows the last name, so the string is not
-                // these names and their joins.
                 found = false;
             }
             names
@@ -179,6 +178,384 @@ fn credit(
     })
 }
 
+/// Indexed origin and emptied member memory for one entity kind.
+pub(crate) struct MemoryIndex<K: Copy + Eq + Hash + Ord> {
+    origin_set: HashSet<(K, SourceItemKey)>,
+    origin_by_item: HashMap<SourceItemKey, Vec<K>>,
+    emptied_by_item: HashMap<SourceItemKey, Vec<(K, i64)>>,
+    emptied_rev: HashMap<K, i64>,
+}
+
+impl<T: KeyTag> MemoryIndex<Key<T>> {
+    pub(crate) fn new(library: &Library, kind: Kind) -> Self {
+        let mut origin_set = HashSet::new();
+        let mut origin_by_item: HashMap<SourceItemKey, Vec<Key<T>>> = HashMap::new();
+        for ((k, entity), items) in &library.origin_memory {
+            if *k == kind {
+                let key = Key::from_raw(entity.raw());
+                for &item in items {
+                    if origin_set.insert((key, item)) {
+                        origin_by_item.entry(item).or_default().push(key);
+                    }
+                }
+            }
+        }
+        let mut emptied_by_item: HashMap<SourceItemKey, Vec<(Key<T>, i64)>> = HashMap::new();
+        let mut emptied_rev: HashMap<Key<T>, i64> = HashMap::new();
+        for ((k, entity), (rev, items)) in &library.emptied_memory {
+            if *k == kind {
+                let key = Key::from_raw(entity.raw());
+                emptied_rev.insert(key, *rev);
+                let mut seen = HashSet::new();
+                for &item in items {
+                    if seen.insert(item) {
+                        emptied_by_item.entry(item).or_default().push((key, *rev));
+                    }
+                }
+            }
+        }
+        Self {
+            origin_set,
+            origin_by_item,
+            emptied_by_item,
+            emptied_rev,
+        }
+    }
+
+    /// Best eligible remembered entity for a single `item`, preferring entities
+    /// carrying owner input, then emptied memory (newest revision first), then
+    /// origin memory, breaking ties by lowest key.
+    pub(crate) fn best_remembered(
+        &self,
+        item: SourceItemKey,
+        owners: &HashSet<Key<T>>,
+        allow: impl Fn(Key<T>) -> bool,
+    ) -> Option<Key<T>> {
+        let mut candidates: BTreeMap<Key<T>, (bool, i64, bool)> = BTreeMap::new();
+        for &(row, rev) in self.emptied_by_item.get(&item).into_iter().flatten() {
+            if allow(row) {
+                let entry = candidates.entry(row).or_insert((true, rev, false));
+                entry.0 = true;
+                entry.1 = entry.1.max(rev);
+            }
+        }
+        for &row in self.origin_by_item.get(&item).into_iter().flatten() {
+            if allow(row) {
+                candidates.entry(row).or_insert((false, 0, true)).2 = true;
+            }
+        }
+        candidates
+            .into_iter()
+            .max_by(|a, b| {
+                let rank = |(r, (e, rev, o)): &(Key<T>, (bool, i64, bool))| {
+                    (owners.contains(r), *e, *rev, *o)
+                };
+                rank(a).cmp(&rank(b)).then(b.0.cmp(&a.0))
+            })
+            .map(|(row, _)| row)
+    }
+
+    /// Whether `item` is a native member of live `entity` rather than a guest
+    /// remembered in some other currently-empty entity's `emptied_memory`.
+    fn is_native(
+        &self,
+        entity: Key<T>,
+        item: SourceItemKey,
+        live: &HashSet<Key<T>>,
+        merges: &HashMap<Key<T>, Key<T>>,
+    ) -> bool {
+        self.origin_set.contains(&(entity, item))
+            || !self.emptied_by_item.get(&item).is_some_and(|others| {
+                others.iter().any(|(other, _)| {
+                    *other != entity
+                        && !live.contains(other)
+                        && follow_merge(merges, *other) == *other
+                })
+            })
+    }
+
+    /// The highest-revision empty owner entity remembering `item`, when `item`
+    /// is not in `current`'s origin memory.
+    fn emptied_owner_for(
+        &self,
+        current: Key<T>,
+        item: SourceItemKey,
+        live: &HashSet<Key<T>>,
+        merges: &HashMap<Key<T>, Key<T>>,
+        owners: &HashSet<Key<T>>,
+    ) -> Option<Key<T>> {
+        if self.origin_set.contains(&(current, item)) {
+            return None;
+        }
+        self.emptied_by_item
+            .get(&item)?
+            .iter()
+            .copied()
+            .filter(|(other, _)| {
+                *other != current
+                    && !live.contains(other)
+                    && follow_merge(merges, *other) == *other
+                    && owners.contains(other)
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|(other, _)| other)
+    }
+}
+
+/// Entities of `kind` carrying a standing owner merge target or metadata edit.
+pub(crate) fn owner_entities<T: KeyTag>(
+    edits: &[MetadataEdit],
+    kind: Kind,
+    merges: &HashMap<Key<T>, Key<T>>,
+) -> HashSet<Key<T>> {
+    let mut owners: HashSet<Key<T>> = merges
+        .keys()
+        .map(|&row| follow_merge(merges, row))
+        .collect();
+    for edit in edits {
+        if edit.kind == kind {
+            owners.insert(follow_merge(merges, Key::from_raw(edit.entity.raw())));
+        }
+    }
+    owners
+}
+
+/// One cluster's live votes and source-item membership for [`keep_rows`].
+struct ClusterVotes<K> {
+    key: String,
+    /// `(entity, native)` for each voting unit currently on a live entity.
+    live_votes: Vec<(K, bool)>,
+    /// All non-retired source items in this cluster.
+    members: Vec<SourceItemKey>,
+}
+
+/// Ballot rank for [`keep_rows`]; field declaration order is the derived `Ord`
+/// tie-breaking order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct KeepRank {
+    live: bool,
+    owner: bool,
+    has_native: bool,
+    primary_votes: usize,
+    secondary_votes: usize,
+    preferred: bool,
+    origin_votes: usize,
+    emptied_rev: i64,
+}
+
+/// Gives each cluster the row that best preserves its identity: first live
+/// rows its members sit on now (protecting owner-input rows and native
+/// members ahead of guests from emptied rows), then currently-empty rows
+/// remembered by its members' origin or emptied memory. Each row goes to at
+/// most one cluster.
+fn keep_rows<K: Copy + Eq + Hash + Ord>(
+    clusters: &[ClusterVotes<K>],
+    live: &HashSet<K>,
+    merges: &HashMap<K, K>,
+    memory: &MemoryIndex<K>,
+    owner_rows: &HashSet<K>,
+    preferred: &HashSet<(K, usize)>,
+    allow_empty: impl Fn(K, usize) -> bool,
+) -> Vec<Option<K>> {
+    let mut ballots: Vec<(KeepRank, K, usize)> = Vec::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        let mut live_counts: BTreeMap<K, (usize, usize)> = BTreeMap::new();
+        for &(row, native) in &cluster.live_votes {
+            let entry = live_counts.entry(row).or_default();
+            entry.0 += 1;
+            entry.1 += usize::from(native);
+        }
+        for (row, (total, native)) in live_counts {
+            let has_native = native > 0;
+            let rank = KeepRank {
+                live: true,
+                owner: owner_rows.contains(&row),
+                has_native,
+                primary_votes: if has_native { native } else { total },
+                secondary_votes: total,
+                preferred: preferred.contains(&(row, index)),
+                origin_votes: 0,
+                emptied_rev: 0,
+            };
+            ballots.push((rank, row, index));
+        }
+        let mut mem_counts: BTreeMap<K, (usize, usize)> = BTreeMap::new();
+        let mut unique_members = cluster.members.clone();
+        unique_members.sort_unstable();
+        unique_members.dedup();
+        let eligible = |row: K| {
+            !live.contains(&row) && follow_merge(merges, row) == row && allow_empty(row, index)
+        };
+        for item in unique_members {
+            if let Some(entries) = memory.emptied_by_item.get(&item) {
+                for &(row, _) in entries {
+                    if eligible(row) {
+                        mem_counts.entry(row).or_default().0 += 1;
+                    }
+                }
+            }
+            if let Some(entries) = memory.origin_by_item.get(&item) {
+                for &row in entries {
+                    if eligible(row) {
+                        mem_counts.entry(row).or_default().1 += 1;
+                    }
+                }
+            }
+        }
+        for (row, (emptied_votes, origin_votes)) in mem_counts {
+            let rank = KeepRank {
+                live: false,
+                owner: owner_rows.contains(&row),
+                has_native: true,
+                primary_votes: emptied_votes.max(origin_votes),
+                secondary_votes: emptied_votes,
+                preferred: preferred.contains(&(row, index)),
+                origin_votes,
+                emptied_rev: memory.emptied_rev.get(&row).copied().unwrap_or(0),
+            };
+            ballots.push((rank, row, index));
+        }
+    }
+    ballots.sort_by(|a, b| {
+        let key = |index: usize| clusters.get(index).map(|c| c.key.as_str());
+        b.0.cmp(&a.0)
+            .then_with(|| key(a.2).cmp(&key(b.2)))
+            .then(a.1.cmp(&b.1))
+    });
+    let mut kept: Vec<Option<K>> = vec![None; clusters.len()];
+    let mut taken: HashSet<K> = HashSet::new();
+    for (_, row, index) in ballots {
+        if let Some(slot) = kept.get_mut(index)
+            && slot.is_none()
+            && taken.insert(row)
+        {
+            *slot = Some(row);
+        }
+    }
+    kept
+}
+
+/// Derives flat 1-hop `entity_successor` mappings for one entity kind from
+/// standing owner merges and currently-empty entities' remembered members.
+fn derive_successors<T>(
+    kind: Kind,
+    existing_keys: impl IntoIterator<Item = Key<T>>,
+    merges: &HashMap<Key<T>, Key<T>>,
+    before_members: &HashMap<Key<T>, Vec<SourceItemKey>>,
+    after_of_item: &HashMap<SourceItemKey, Ref<Key<T>>>,
+    library: &Library,
+) -> HashMap<Key<T>, Ref<Key<T>>>
+where
+    T: KeyTag,
+    Key<T>: Into<EntityKey>,
+{
+    let live_after: HashSet<Key<T>> = after_of_item.values().filter_map(|r| r.row()).collect();
+    let mut all_entities: BTreeSet<Key<T>> = existing_keys
+        .into_iter()
+        .chain(merges.keys().copied())
+        .chain(before_members.keys().copied())
+        .chain(
+            library
+                .origin_memory
+                .keys()
+                .chain(library.emptied_memory.keys())
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, e)| Key::from_raw(e.raw())),
+        )
+        .collect();
+    all_entities.retain(|e| follow_merge(merges, *e) == *e && !live_after.contains(e));
+
+    let mut empty_succ: HashMap<Key<T>, Ref<Key<T>>> = HashMap::new();
+    for entity in all_entities {
+        let ek = (kind, entity.into());
+        let remembered = [
+            before_members.get(&entity).map(Vec::as_slice),
+            library.emptied_memory.get(&ek).map(|(_, v)| v.as_slice()),
+            library.origin_memory.get(&ek).map(Vec::as_slice),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|items| !items.is_empty());
+        let Some(items) = remembered else {
+            continue;
+        };
+        let mut counts: BTreeMap<Ref<Key<T>>, usize> = BTreeMap::new();
+        for item in items {
+            if let Some(&raw_target) = after_of_item.get(item) {
+                let target = match raw_target {
+                    Ref::Row(row) => Ref::Row(follow_merge(merges, row)),
+                    Ref::New(idx) => Ref::New(idx),
+                };
+                if target != Ref::Row(entity) {
+                    *counts.entry(target).or_default() += 1;
+                }
+            }
+        }
+        if let Some((target, _)) = counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        {
+            empty_succ.insert(entity, target);
+        }
+    }
+
+    let merged: Vec<(Key<T>, Ref<Key<T>>)> = merges
+        .keys()
+        .filter_map(|&src| {
+            let root = follow_merge(merges, src);
+            if root == src {
+                return None;
+            }
+            let target = empty_succ.get(&root).copied().unwrap_or(Ref::Row(root));
+            (target != Ref::Row(src)).then_some((src, target))
+        })
+        .collect();
+    empty_succ.extend(merged);
+    empty_succ
+}
+
+/// Resolves active owner metadata edits for `kind` through `successors`, with
+/// higher `decision_id` winning when a live entity inherits edits from a
+/// superseded entity.
+fn resolve_edits<'a, T: KeyTag>(
+    kind: Kind,
+    edits: &'a [MetadataEdit],
+    successors: &HashMap<Key<T>, Ref<Key<T>>>,
+) -> HashMap<(Ref<Key<T>>, &'a str), String> {
+    type Slot<'a, T> = (Ref<Key<T>>, &'a str);
+    let mut best: HashMap<Slot<'a, T>, (DecisionKey, &'a str)> = HashMap::new();
+    for edit in edits.iter().filter(|e| e.kind == kind) {
+        let entity = Key::from_raw(edit.entity.raw());
+        let target = successors.get(&entity).copied().unwrap_or(Ref::Row(entity));
+        best.entry((target, edit.field.as_str()))
+            .and_modify(|(id, value)| {
+                if edit.decision_id >= *id {
+                    *id = edit.decision_id;
+                    *value = edit.value.as_str();
+                }
+            })
+            .or_insert((edit.decision_id, edit.value.as_str()));
+    }
+    best.into_iter()
+        .map(|(k, (_, value))| (k, value.to_owned()))
+        .collect()
+}
+
+fn push_successors<K: Into<EntityKey>>(
+    out: &mut Vec<Successor>,
+    kind: Kind,
+    map: HashMap<K, Ref<K>>,
+) {
+    out.extend(map.into_iter().map(|(entity, successor)| Successor {
+        kind,
+        entity: entity.into(),
+        successor: match successor {
+            Ref::Row(key) => Ref::Row(key.into()),
+            Ref::New(index) => Ref::New(index),
+        },
+    }));
+}
+
 /// One item the resolver may place: bound, and not held where it is.
 struct Active<'a> {
     seq: usize,
@@ -186,7 +563,7 @@ struct Active<'a> {
     /// The index of its recording in the resolution.
     rec: usize,
     /// The recording its assignment names.
-    assign: Ref,
+    assign: Ref<RecordingKey>,
     track_credit: Option<CreditSpec>,
     /// The album artist credit its claims give, which forms and groups
     /// releases.
@@ -207,7 +584,7 @@ struct Active<'a> {
 struct Forming {
     key: String,
     members: Vec<usize>,
-    r: Ref,
+    r: Ref<ReleaseKey>,
 }
 
 fn common_parts(a: &str, b: &str) -> usize {
@@ -223,7 +600,6 @@ fn common_parts(a: &str, b: &str) -> usize {
 /// folder that collides with nothing stays with the nearest one it fits.
 fn split_by_folder(members: &[(usize, &Item)]) -> Vec<Vec<usize>> {
     type Position = (i64, i64);
-    /// The folders of one release, the positions taken and the files.
     type Cluster<'a> = (Vec<&'a str>, HashSet<Position>, Vec<usize>);
     let mut folders: BTreeMap<&str, Vec<(usize, Position)>> = BTreeMap::new();
     for (index, item) in members {
@@ -269,61 +645,14 @@ fn split_by_folder(members: &[(usize, &Item)]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Gives each thing being formed the row most of its members are on now,
-/// each row to at most one. Rows in `owner_rows` (rows carrying owner edits,
-/// merges, or settings) always win over unedited rows so automatic regrouping
-/// never discards owner input. `preferred` gives `(row, index)` pairs that
-/// break ties in vote count when a group splits.
-fn keep_rows(
-    votes: Vec<(String, Vec<i64>)>,
-    owner_rows: &HashSet<i64>,
-    preferred: &HashSet<(i64, usize)>,
-) -> Vec<Option<i64>> {
-    let mut ballots: Vec<(bool, usize, bool, i64, usize)> = Vec::new();
-    for (index, (_, rows)) in votes.iter().enumerate() {
-        let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
-        for row in rows {
-            *counts.entry(*row).or_default() += 1;
-        }
-        ballots.extend(counts.into_iter().map(|(row, count)| {
-            (
-                owner_rows.contains(&row),
-                count,
-                preferred.contains(&(row, index)),
-                row,
-                index,
-            )
-        }));
-    }
-    ballots.sort_by(|a, b| {
-        let key = |index: usize| votes.get(index).map(|(key, _)| key.as_str());
-        b.0.cmp(&a.0)
-            .then(b.1.cmp(&a.1))
-            .then(b.2.cmp(&a.2))
-            .then_with(|| key(a.4).cmp(&key(b.4)))
-            .then(a.3.cmp(&b.3))
-    });
-    let mut kept: Vec<Option<i64>> = vec![None; votes.len()];
-    let mut taken: HashSet<i64> = HashSet::new();
-    for (_, _, _, row, index) in ballots {
-        if let Some(slot) = kept.get_mut(index)
-            && slot.is_none()
-            && taken.insert(row)
-        {
-            *slot = Some(row);
-        }
-    }
-    kept
-}
-
 /// A part of a release split for files kept apart: its members, and the
 /// sides of the pairs they are on.
 type Part = (Vec<usize>, BTreeSet<(usize, bool)>);
 
 /// The sides of the pairs a person kept apart that each file is on, by
 /// the file: the pair's index, and which side.
-pub(crate) fn apart_sides(library: &Library) -> HashMap<i64, Vec<(usize, bool)>> {
-    let mut sides: HashMap<i64, Vec<(usize, bool)>> = HashMap::new();
+pub(crate) fn apart_sides(library: &Library) -> HashMap<SourceItemKey, Vec<(usize, bool)>> {
+    let mut sides: HashMap<SourceItemKey, Vec<(usize, bool)>> = HashMap::new();
     for (pair, (one, other)) in library.noes.apart.iter().enumerate() {
         for (side, items) in [(false, one), (true, other)] {
             for item in items {
@@ -335,7 +664,11 @@ pub(crate) fn apart_sides(library: &Library) -> HashMap<i64, Vec<(usize, bool)>>
 }
 
 /// Whether two files are on opposite sides of a pair a person kept apart.
-pub(crate) fn kept_apart(sides: &HashMap<i64, Vec<(usize, bool)>>, one: i64, other: i64) -> bool {
+pub(crate) fn kept_apart(
+    sides: &HashMap<SourceItemKey, Vec<(usize, bool)>>,
+    one: SourceItemKey,
+    other: SourceItemKey,
+) -> bool {
     let (Some(one), Some(other)) = (sides.get(&one), sides.get(&other)) else {
         return false;
     };
@@ -380,8 +713,10 @@ fn apart_key(key: &str, part: usize) -> String {
 
 /// Each row any of `sets` holds, to the least row joined with it through
 /// them, by one set or a chain of them.
-fn joined<'a>(sets: impl Iterator<Item = &'a Vec<i64>>) -> HashMap<i64, i64> {
-    fn root(parent: &HashMap<i64, i64>, mut row: i64) -> i64 {
+fn joined<'a, K: Copy + Eq + Hash + Ord + 'a>(
+    sets: impl Iterator<Item = &'a Vec<K>>,
+) -> HashMap<K, K> {
+    fn root<K: Copy + Eq + Hash>(parent: &HashMap<K, K>, mut row: K) -> K {
         while let Some(&up) = parent.get(&row) {
             if up == row {
                 break;
@@ -390,7 +725,7 @@ fn joined<'a>(sets: impl Iterator<Item = &'a Vec<i64>>) -> HashMap<i64, i64> {
         }
         row
     }
-    let mut parent: HashMap<i64, i64> = HashMap::new();
+    let mut parent: HashMap<K, K> = HashMap::new();
     for set in sets {
         for row in set {
             parent.entry(*row).or_insert(*row);
@@ -474,9 +809,8 @@ fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
 /// MBID picks the release, and otherwise album artist and album title do,
 /// split by folder where two folders claim the same disc and track. A
 /// release MBID an answer gave is split so too, so two copies of one
-/// edition said yes to stay two. Gives
-/// each release's key and the indexes of its members. An item with no
-/// album is on none.
+/// edition said yes to stay two. Gives each release's key and the indexes of
+/// its members. An item with no album is on none.
 fn form_releases(items: &[(usize, &Item, Option<&CreditSpec>)]) -> Vec<(String, Vec<usize>)> {
     let mut keyed: BTreeMap<String, Vec<(usize, &Item)>> = BTreeMap::new();
     for (index, item, spec) in items {
@@ -510,10 +844,10 @@ fn form_releases(items: &[(usize, &Item, Option<&CreditSpec>)]) -> Vec<(String, 
 }
 
 /// The release each item's claims put it on, as the catalog forms releases
-/// for files the resolver places, by the source item's row. The resolver
+/// for files the resolver places, by the source item's key. The resolver
 /// reads it to tell two tracks of one release apart before anything is
 /// bound. An item with no album, or no audio, is on none.
-pub(crate) fn release_keys(library: &Library) -> HashMap<i64, String> {
+pub(crate) fn release_keys(library: &Library) -> HashMap<SourceItemKey, String> {
     let items: Vec<&Item> = library
         .items
         .iter()
@@ -526,8 +860,6 @@ pub(crate) fn release_keys(library: &Library) -> HashMap<i64, String> {
         .enumerate()
         .map(|(index, (item, spec))| (index, *item, spec.as_ref()))
         .collect();
-    // Files a person kept apart are on two releases, as the catalog forms
-    // them.
     let sides = apart_sides(library);
     let mut keys = HashMap::new();
     for (key, members) in form_releases(&listed) {
@@ -555,22 +887,60 @@ fn dated(value: Option<String>) -> (Option<String>, Option<i64>) {
 }
 
 /// Resolves a library: binds every item to a recording by the policy, forms
-/// the catalog its claims describe, and projects what each entity shows.
+/// the catalog its claims describe, derives `entity_successor`, and projects
+/// what each entity shows.
 ///
-/// It is pure, and it reads the current assignments only to keep what need
-/// not change. Run on a library it has just resolved, it reports no change:
-/// that is what `re-resolve --dry-run` checks.
+/// It is pure, and it reads the current assignments and member memory only
+/// to preserve identity across changes. Run on a library it has just
+/// resolved, it reports no change: that is what `re-resolve --dry-run`
+/// checks.
 pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
-    // The disc numbers the policy's release rules imply, when one is on.
     let implied = crate::discs::apply(library, policy);
     let library = implied.as_ref().unwrap_or(library);
     let folded = fold(library, policy);
-    let edit = |kind: Kind, r: Ref, field: &str| -> Option<String> {
-        match r {
-            Ref::Row(row) => library.edits.get(&(kind, row, field.to_owned())).cloned(),
-            Ref::New(_) => None,
+
+    let rec_canon = |row: RecordingKey| follow_merge(&library.recording_merges, row);
+    let track_canon = |row: TrackKey| follow_merge(&library.track_merges, row);
+    let release_canon = |row: ReleaseKey| follow_merge(&library.release_merges, row);
+    let artist_canon = |row: ArtistIdKey| follow_merge(&library.artist_merges, row);
+
+    // Live file membership before this resolve (non-retired items only), used
+    // to detect newly-emptied entities and derive their immediate successors.
+    let mut before_rec_members: HashMap<RecordingKey, Vec<SourceItemKey>> = HashMap::new();
+    let mut before_track_members: HashMap<TrackKey, Vec<SourceItemKey>> = HashMap::new();
+    let mut before_release_members: HashMap<ReleaseKey, Vec<SourceItemKey>> = HashMap::new();
+    let mut before_group_members: HashMap<ReleaseGroupKey, Vec<SourceItemKey>> = HashMap::new();
+    let mut existing_recordings: HashSet<RecordingKey> = HashSet::new();
+    for item in &library.items {
+        let Some(current) = item.current else {
+            continue;
+        };
+        existing_recordings.insert(current.recording);
+        existing_recordings.insert(rec_canon(current.recording));
+        if item.retired {
+            continue;
         }
-    };
+        before_rec_members
+            .entry(current.recording)
+            .or_default()
+            .push(item.id);
+        if let Some(app) = current.appearance {
+            before_track_members.entry(app).or_default().push(item.id);
+            if let Some((_, Some(rel))) = library.appearances.get(&app) {
+                let rel_c = release_canon(*rel);
+                before_release_members
+                    .entry(rel_c)
+                    .or_default()
+                    .push(item.id);
+                if let Some(existing) = library.releases.get(&rel_c) {
+                    before_group_members
+                        .entry(existing.group)
+                        .or_default()
+                        .push(item.id);
+                }
+            }
+        }
+    }
 
     // Recordings: one for each the fold bound an item to.
     let mut recordings: Vec<RecordingOut> = folded
@@ -588,8 +958,24 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         })
         .collect();
 
+    let mut after_rec_of_item: HashMap<SourceItemKey, Ref<RecordingKey>> = HashMap::new();
+    let mut frozen_items: Vec<&Item> = Vec::new();
     let mut actives: Vec<Active<'_>> = Vec::new();
     for (seq, (item, bound)) in library.items.iter().zip(&folded.items).enumerate() {
+        let final_rec = match bound.rec.and_then(|rec| recordings.get(rec)) {
+            Some(recording) => Some(recording.r),
+            None => item
+                .current
+                .map(|current| Ref::Row(rec_canon(current.recording))),
+        };
+        if !item.retired
+            && let Some(rec_ref) = final_rec
+        {
+            after_rec_of_item.insert(item.id, rec_ref);
+        }
+        if !item.retired && bound.frozen && !bound.pinned {
+            frozen_items.push(item);
+        }
         let Some(rec) = bound.rec.filter(|_| !bound.frozen || bound.pinned) else {
             continue;
         };
@@ -616,12 +1002,20 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         });
     }
 
+    let rec_successors = derive_successors(
+        Kind::Recording,
+        existing_recordings,
+        &library.recording_merges,
+        &before_rec_members,
+        &after_rec_of_item,
+        library,
+    );
+    let rec_edits = resolve_edits(Kind::Recording, &library.edits, &rec_successors);
+
     let credits = release_credits(&actives.iter().map(|active| active.item).collect::<Vec<_>>());
     for (active, spec) in actives.iter_mut().zip(credits) {
         active.release_credit = spec;
     }
-    // A pinned file stays on the release it is on, which is found once the
-    // others have their rows.
     let unpinned: Vec<(usize, &Item, Option<&CreditSpec>)> = actives
         .iter()
         .enumerate()
@@ -636,38 +1030,25 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             r: Ref::New(0),
         })
         .collect();
-    // An item votes for the rows it is on, or for those it is to be kept
-    // on (an undo's).
-    let release_of = |item: &Item| -> Option<i64> {
-        // A file pinned by hand stays where it is.
-        let prior = item
-            .prior
-            .filter(|_| !item.current.is_some_and(|current| current.by_user));
-        let appearance = prior.or_else(|| item.current.and_then(|current| current.appearance))?;
+
+    let release_of = |item: &Item| -> Option<ReleaseKey> {
+        let appearance = item.current.and_then(|current| current.appearance)?;
         let release = library.appearances.get(&appearance)?.1?;
-        Some(
-            library
-                .releases
-                .get(&release)
-                .map_or(release, |release| release.canonical),
-        )
+        Some(release_canon(release))
     };
-    // A merge of releases is the owner's and lasts: files on a release that
-    // a merge was made into stay one release, whatever their tags say. The
-    // formations that hold files on such a release are joined before rows
-    // are given out. A release an answer led on to where its files went is
-    // the answer's, and no merge.
-    let merged: HashSet<i64> = library
-        .releases
-        .iter()
-        .filter(|(row, release)| {
-            **row != release.canonical && !library.answer_redirects.contains(*row)
+
+    // Standing owner release merges keep merged formations together.
+    let merged: HashSet<ReleaseKey> = library
+        .release_merges
+        .keys()
+        .filter_map(|&row| {
+            let canon = release_canon(row);
+            (canon != row).then_some(canon)
         })
-        .map(|(_, release)| release.canonical)
         .collect();
     if !merged.is_empty() {
         let mut parents: Vec<usize> = (0..forming.len()).collect();
-        let mut holder: HashMap<i64, usize> = HashMap::new();
+        let mut holder: HashMap<ReleaseKey, usize> = HashMap::new();
         for (at, release) in forming.iter().enumerate() {
             for member in &release.members {
                 let Some(canonical) = actives
@@ -698,73 +1079,86 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         forming = joined.into_values().collect();
     }
-    let mut owner_groups: HashSet<i64> = library
-        .groups
-        .iter()
-        .filter(|(_, group)| group.has_presentation || group.preferred_release.is_some())
-        .map(|(row, _)| *row)
-        .collect();
-    for (kind, row, _) in library.edits.keys() {
-        if *kind == Kind::ReleaseGroup {
-            owner_groups.insert(*row);
-        }
-    }
-    let mut owner_releases: HashSet<i64> = merged.clone();
-    for (kind, row, _) in library.edits.keys() {
-        if *kind == Kind::Release {
-            owner_releases.insert(*row);
-        }
-    }
-    for existing in library.releases.values() {
-        if existing.chosen_group.is_some() || owner_groups.contains(&existing.group) {
-            owner_releases.insert(existing.canonical);
-        }
-    }
+
+    let mut owner_groups = owner_entities(&library.edits, Kind::ReleaseGroup, &HashMap::new());
+    owner_groups.extend(
+        library
+            .groups
+            .iter()
+            .filter(|(_, g)| g.presentation.is_some() || g.preferred_release.is_some())
+            .map(|(row, _)| *row),
+    );
+    let mut owner_releases = owner_entities(&library.edits, Kind::Release, &library.release_merges);
+    owner_releases.extend(
+        library
+            .releases
+            .iter()
+            .filter(|(_, ex)| ex.chosen_group.is_some() || owner_groups.contains(&ex.group))
+            .map(|(&rel_row, _)| release_canon(rel_row)),
+    );
+
+    let live_releases_before: HashSet<ReleaseKey> =
+        before_release_members.keys().copied().collect();
+    let release_memory: MemoryIndex<ReleaseKey> = MemoryIndex::new(library, Kind::Release);
+
     // Automatic release formation never silently collapses two distinct
-    // canonical releases that BOTH carry owner input (edits, merges, a chosen
-    // group, or membership in an owner-edited group). Releases a standing
-    // answer put together count as one: a person said yes to that join.
+    // releases that BOTH carry owner input. Releases a standing answer put
+    // together count as one.
     let joined_releases = joined(library.answer_joins.iter().map(|join| &join.releases));
-    let owner_of = |rel: i64| joined_releases.get(&rel).copied().unwrap_or(rel);
+    let owner_of = |rel: ReleaseKey| {
+        let rel = release_canon(rel);
+        joined_releases.get(&rel).copied().unwrap_or(rel)
+    };
+    let effective_owner_release = |item: &Item| -> Option<ReleaseKey> {
+        let rel = release_of(item)?;
+        if let Some(emptied_owner) = release_memory.emptied_owner_for(
+            rel,
+            item.id,
+            &live_releases_before,
+            &library.release_merges,
+            &owner_releases,
+        ) {
+            return Some(owner_of(emptied_owner));
+        }
+        owner_releases.contains(&rel).then(|| owner_of(rel))
+    };
     let mut split_forming: Vec<Forming> = Vec::with_capacity(forming.len());
     for release in forming {
-        let mut distinct_owners: BTreeSet<i64> = BTreeSet::new();
-        for &member in &release.members {
-            if let Some(rel) = actives
-                .get(member)
-                .and_then(|active| release_of(active.item))
-                && owner_releases.contains(&rel)
-            {
-                distinct_owners.insert(owner_of(rel));
+        let tagged: Vec<(usize, Option<ReleaseKey>)> = release
+            .members
+            .iter()
+            .map(|&m| {
+                (
+                    m,
+                    actives.get(m).and_then(|a| effective_owner_release(a.item)),
+                )
+            })
+            .collect();
+        let distinct_owners: BTreeSet<ReleaseKey> = tagged.iter().filter_map(|(_, o)| *o).collect();
+        if let Some(&first_owner) = (distinct_owners.len() > 1)
+            .then(|| distinct_owners.iter().next())
+            .flatten()
+        {
+            let mut buckets: BTreeMap<ReleaseKey, Vec<usize>> = BTreeMap::new();
+            for (member, owner) in tagged {
+                buckets
+                    .entry(owner.unwrap_or(first_owner))
+                    .or_default()
+                    .push(member);
             }
-        }
-        if distinct_owners.len() <= 1 {
+            for (owner_rel, members) in buckets {
+                split_forming.push(Forming {
+                    key: format!("{}\u{1f}o{owner_rel}", release.key),
+                    members,
+                    r: Ref::New(0),
+                });
+            }
+        } else {
             split_forming.push(release);
-            continue;
-        }
-        let first_owner = *distinct_owners.iter().next().unwrap_or(&0);
-        let mut buckets: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-        for member in release.members {
-            let bucket = actives
-                .get(member)
-                .and_then(|active| release_of(active.item))
-                .map(owner_of)
-                .filter(|owner| distinct_owners.contains(owner))
-                .unwrap_or(first_owner);
-            buckets.entry(bucket).or_default().push(member);
-        }
-        for (owner_rel, members) in buckets {
-            split_forming.push(Forming {
-                key: format!("{}\u{1f}o{owner_rel}", release.key),
-                members,
-                r: Ref::New(0),
-            });
         }
     }
     forming = split_forming;
-    // Files a person kept apart are never on one release: a release that
-    // would hold both sides of a pair is split, each file going with the
-    // first part it is not kept apart from.
+
     let sides = apart_sides(library);
     if !sides.is_empty() {
         let mut kept: Vec<Forming> = Vec::with_capacity(forming.len());
@@ -785,23 +1179,43 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         forming = kept;
     }
 
-    let no_preferred: HashSet<(i64, usize)> = HashSet::new();
-    let votes = forming
+    let no_preferred_rel: HashSet<(ReleaseKey, usize)> = HashSet::new();
+    let release_votes: Vec<ClusterVotes<ReleaseKey>> = forming
         .iter()
         .map(|release| {
-            let rows = release
-                .members
-                .iter()
-                .filter_map(|index| actives.get(*index))
-                .filter_map(|active| release_of(active.item))
-                .collect();
-            (release.key.clone(), rows)
+            let mut live_votes = Vec::new();
+            let mut members = Vec::new();
+            for &index in &release.members {
+                let Some(active) = actives.get(index) else {
+                    continue;
+                };
+                members.push(active.item.id);
+                if let Some(rel) = release_of(active.item) {
+                    let native = release_memory.is_native(
+                        rel,
+                        active.item.id,
+                        &live_releases_before,
+                        &library.release_merges,
+                    );
+                    live_votes.push((rel, native));
+                }
+            }
+            ClusterVotes {
+                key: release.key.clone(),
+                live_votes,
+                members,
+            }
         })
         .collect();
-    for (release, row) in forming
-        .iter_mut()
-        .zip(keep_rows(votes, &owner_releases, &no_preferred))
-    {
+    for (release, row) in forming.iter_mut().zip(keep_rows(
+        &release_votes,
+        &live_releases_before,
+        &library.release_merges,
+        &release_memory,
+        &owner_releases,
+        &no_preferred_rel,
+        |_, _| true,
+    )) {
         release.r = row.map_or(Ref::New(usize::MAX), Ref::Row);
     }
     // Each pinned file joins the release it is on, or holds it alone.
@@ -826,8 +1240,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     }
     let unknown = credit(&[UNKNOWN.to_owned()], &[], &[], None);
     for (index, release) in forming.iter_mut().enumerate() {
-        // Folder clustering and pinned joins can both reorder the files.
-        // Projection breaks ties by their original, first-seen order.
         release.members.sort_unstable();
         if release.r == Ref::New(usize::MAX) {
             release.r = Ref::New(index);
@@ -849,13 +1261,34 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
 
-    // Appearances. An item keeps the one it has while that one's recording
-    // and release are still its own. Otherwise it shares one that has its
-    // recording, release, disc and track, or gets a new one.
-    type Slot = (Ref, Option<usize>, Option<i64>, Option<i64>);
-    let mut appearance_rows: Vec<(Ref, Vec<usize>)> = Vec::new();
+    // Derive release successors before projecting release display edits.
+    let mut after_release_of_item: HashMap<SourceItemKey, Ref<ReleaseKey>> = actives
+        .iter()
+        .filter_map(|a| Some((a.item.id, forming.get(a.release?)?.r)))
+        .collect();
+    after_release_of_item.extend(
+        frozen_items
+            .iter()
+            .filter_map(|item| Some((item.id, Ref::Row(release_of(item)?)))),
+    );
+    let release_successors = derive_successors(
+        Kind::Release,
+        library.releases.keys().copied(),
+        &library.release_merges,
+        &before_release_members,
+        &after_release_of_item,
+        library,
+    );
+    let release_edits = resolve_edits(Kind::Release, &library.edits, &release_successors);
+
+    // Appearances: keep current appearance if it fits, otherwise reclaim a
+    // remembered appearance matching `(recording, release)`, or allocate one.
+    let track_memory: MemoryIndex<TrackKey> = MemoryIndex::new(library, Kind::TrackAppearance);
+    let owner_tracks = owner_entities(&library.edits, Kind::TrackAppearance, &library.track_merges);
+    type Slot = (Ref<RecordingKey>, Option<usize>, Option<i64>, Option<i64>);
+    let mut appearance_rows: Vec<(Ref<TrackKey>, Vec<usize>)> = Vec::new();
     let mut by_slot: HashMap<Slot, usize> = HashMap::new();
-    let mut by_row: HashMap<i64, usize> = HashMap::new();
+    let mut by_row: HashMap<TrackKey, usize> = HashMap::new();
     let slot_of = |active: &Active<'_>| -> Slot {
         (
             active.assign,
@@ -874,46 +1307,28 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .release
                 .and_then(|at| forming.get(at))
                 .map(|release| release.r);
-            // The appearance it is to be kept on: an undo's, if it fits and
-            // does not lead on to another, else its current one if that fits.
-            let fits = |row: &i64| {
+            let fits = |row: &TrackKey| {
                 library
                     .appearances
                     .get(row)
                     .is_some_and(|(recording, release)| {
-                        let release = release
-                            .map(|row| {
-                                library
-                                    .releases
-                                    .get(&row)
-                                    .map_or(row, |release| release.canonical)
-                            })
-                            .map(Ref::Row);
+                        let release = release.map(release_canon).map(Ref::Row);
                         Ref::Row(*recording) == active.assign && release == wanted_release
                     })
             };
-            let led_on = |row: &i64| {
-                library
-                    .appearance_canonical
-                    .get(row)
-                    .is_some_and(|canonical| canonical != row)
-            };
-            let held = active
-                .item
-                .prior
-                .filter(|row| !led_on(row) && fits(row))
-                .or_else(|| {
-                    active
-                        .item
-                        .current
-                        .and_then(|current| current.appearance)
-                        .filter(&fits)
-                });
-            // A pinned file keeps its appearance, whatever its tags say.
             let held = if active.pinned {
                 active.item.current.and_then(|current| current.appearance)
             } else {
-                held
+                active
+                    .item
+                    .current
+                    .and_then(|current| current.appearance)
+                    .filter(&fits)
+                    .or_else(|| {
+                        track_memory.best_remembered(active.item.id, &owner_tracks, |row| {
+                            track_canon(row) == row && fits(&row)
+                        })
+                    })
             };
             let at = match (pass, held) {
                 (true, Some(row)) => *by_row.entry(row).or_insert_with(|| {
@@ -936,23 +1351,54 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             active.appearance = Some(at);
         }
     }
-    // What an appearance shows is picked from its members in order, so they
-    // are in first-seen order, not the order the passes placed them in: a
-    // file that joins a row this time holds it the next.
     for (_, members) in &mut appearance_rows {
         members.sort_unstable();
     }
 
+    // Derive track appearance successors before projecting display edits.
+    let mut after_track_of_item: HashMap<SourceItemKey, Ref<TrackKey>> = actives
+        .iter()
+        .filter_map(|a| {
+            let (r, _) = appearance_rows.get(a.appearance?)?;
+            let target = match *r {
+                Ref::Row(row) => Ref::Row(track_canon(row)),
+                Ref::New(idx) => Ref::New(idx),
+            };
+            Some((a.item.id, target))
+        })
+        .collect();
+    after_track_of_item.extend(
+        frozen_items
+            .iter()
+            .filter_map(|item| Some((item.id, Ref::Row(track_canon(item.current?.appearance?))))),
+    );
+    let track_successors = derive_successors(
+        Kind::TrackAppearance,
+        library.appearances.keys().copied(),
+        &library.track_merges,
+        &before_track_members,
+        &after_track_of_item,
+        library,
+    );
+    let track_edits = resolve_edits(Kind::TrackAppearance, &library.edits, &track_successors);
+
     // Artists: each MusicBrainz ID is one, and a name with no ID is the
     // artist of that exact normalised name.
+    let mut artist_successors: HashMap<ArtistIdKey, Ref<ArtistIdKey>> = HashMap::new();
+    for &src in library.artist_merges.keys() {
+        let dst = artist_canon(src);
+        if dst != src {
+            artist_successors.insert(src, Ref::Row(dst));
+        }
+    }
+    let artist_edits = resolve_edits(Kind::Artist, &library.edits, &artist_successors);
+
     struct Seen {
         names: Vec<String>,
         sorts: Vec<String>,
         first: usize,
     }
     let mut seen: HashMap<ArtistKey, Seen> = HashMap::new();
-    // The keys a track's own credit names, as opposed to an album credit
-    // made of its tracks' artists.
     let mut on_tracks: HashSet<ArtistKey> = HashSet::new();
     for active in &actives {
         on_tracks.extend(
@@ -961,8 +1407,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .iter()
                 .flat_map(|spec| spec.names.iter().map(|(key, _, _)| key.clone())),
         );
-        // Every artist the claims name, as before there was Unknown Artist,
-        // and Unknown Artist where a release shows it instead.
         let shown = Some(&active.shown_credit).filter(|shown| **shown != active.release_credit);
         for spec in [
             Some(&active.track_credit),
@@ -984,11 +1428,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    // Build lookups from durable `artist_key` ownership rows, including rows
-    // whose artist currently redirects to another after a merge.
-    let mut mbid_owner: HashMap<&str, i64> = HashMap::new();
-    let mut name_owner_current: HashMap<&str, i64> = HashMap::new();
-    let mut old_name_owners: BTreeMap<i64, HashMap<&str, VecDeque<i64>>> = BTreeMap::new();
+    let mut mbid_owner: HashMap<&str, ArtistIdKey> = HashMap::new();
+    let mut name_owner_current: HashMap<&str, ArtistIdKey> = HashMap::new();
+    let mut old_name_owners: BTreeMap<i64, HashMap<&str, VecDeque<ArtistIdKey>>> = BTreeMap::new();
     for entry in &library.artist_keys {
         match entry.kind {
             ArtistKeyKind::Mbid => {
@@ -1020,11 +1462,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
 
-    // A name that already has a durable owner in `artist_key` keeps that owner
-    // across rescans, merges, unmerges, and retags rather than being folded
-    // into another artist by `credited_under` or `by_sort` (unless
-    // `credited_under` maps to an MBID owned by that exact same artist row).
-    let mut protected_owners: HashMap<&ArtistKey, i64> = HashMap::new();
+    let mut protected_owners: HashMap<&ArtistKey, ArtistIdKey> = HashMap::new();
     for (key, entry) in &seen {
         let ArtistKey::Name(name) = key else {
             continue;
@@ -1047,10 +1485,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    let protected_owner = |key: &ArtistKey| -> Option<i64> { protected_owners.get(key).copied() };
+    let protected_owner =
+        |key: &ArtistKey| -> Option<ArtistIdKey> { protected_owners.get(key).copied() };
 
-    // A name with no ID is the artist an ID is credited under that name:
-    // the most credited of them, when there are several.
     let mut under: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
     for (key, entry) in &seen {
         if let ArtistKey::Mbid(mbid) = key {
@@ -1077,13 +1514,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         None
     };
-    // A name with no ID that is written as one artist's sort name, and as
-    // no other's, is that artist: "Vane, Iris" where Iris Vane's files claim
-    // that sort name. A sort name that is the artist's own name, as for most
-    // bands, says nothing, and so does one that is not the name's own words
-    // reordered, such as "Dream" for The Dream. The artists that claim it
-    // are counted once each, whether their files name them by ID or by name
-    // alone.
     let words = |key: &str| -> Vec<String> {
         let mut words: Vec<String> = key.split(' ').map(str::to_owned).collect();
         words.sort();
@@ -1101,9 +1531,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    // Only a name a track is credited to, whose own files claim no sort
-    // name, is read as another artist's sort name: one whose files say how
-    // it sorts speaks for itself.
     let by_sort = |key: &ArtistKey| -> Option<ArtistKey> {
         let ArtistKey::Name(name) = key else {
             return None;
@@ -1124,19 +1551,18 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .or_else(|| by_sort(key))
             .unwrap_or_else(|| key.clone())
     };
-    let mut merged: HashMap<ArtistKey, Seen> = HashMap::new();
+    let mut merged_artists: HashMap<ArtistKey, Seen> = HashMap::new();
     let mut ordered: Vec<(&ArtistKey, &Seen)> = seen.iter().collect();
     ordered.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.cmp(b.0)));
     for (key, entry) in ordered {
-        let merged = merged.entry(stands_for(key)).or_insert_with(|| Seen {
-            names: Vec::new(),
-            sorts: Vec::new(),
-            first: entry.first,
-        });
+        let merged = merged_artists
+            .entry(stands_for(key))
+            .or_insert_with(|| Seen {
+                names: Vec::new(),
+                sorts: Vec::new(),
+                first: entry.first,
+            });
         merged.first = merged.first.min(entry.first);
-        // The names an ID is credited under come first: they are how its
-        // own tags spell it. A sort name written as a name is credited as
-        // written, and is not a name the artist is shown by.
         let sort_written = credited_under(key).is_none() && by_sort(key).is_some();
         if matches!(key, ArtistKey::Mbid(_)) {
             merged.names.splice(0..0, entry.names.iter().cloned());
@@ -1145,15 +1571,10 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         merged.sorts.extend(entry.sorts.iter().cloned());
     }
-    let mut artist_keys: Vec<(&ArtistKey, &Seen)> = merged.iter().collect();
+    let mut artist_keys: Vec<(&ArtistKey, &Seen)> = merged_artists.iter().collect();
     artist_keys.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.cmp(b.0)));
 
-    // After the normaliser changed, stored name keys hold what the earlier
-    // version made of their files' names, and an artist with no ID is found
-    // by those alone: today's key of one artist may be another's old one.
-    // First each takes the row of a spelling whose key did not change, then
-    // the others take rows by the old key most of their files give.
-    let mut migrated: HashMap<&ArtistKey, i64> = HashMap::new();
+    let mut migrated: HashMap<&ArtistKey, ArtistIdKey> = HashMap::new();
     if !old_name_owners.is_empty() {
         let unnamed: Vec<(&ArtistKey, &Seen)> = artist_keys
             .iter()
@@ -1204,14 +1625,12 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
 
     let mut artists: Vec<ArtistOut> = Vec::new();
     let mut artist_index: HashMap<ArtistKey, usize> = HashMap::new();
-    let mut row_to_index: HashMap<i64, usize> = HashMap::new();
-    let mut redirected_claims: BTreeMap<i64, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut row_to_index: HashMap<ArtistIdKey, usize> = HashMap::new();
+    let mut redirected_claims: BTreeMap<ArtistIdKey, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for (key, entry) in artist_keys {
         let Some(name) = pick(entry.names.iter().cloned()) else {
             continue;
         };
-        // An artist with no ID is found by its own key, whichever of its
-        // names is shown.
         let match_name = match key {
             ArtistKey::Name(own) => own.clone(),
             ArtistKey::Mbid(_) => normalize(&name),
@@ -1230,12 +1649,13 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 (row, None, (ArtistKeyKind::Name, own.clone()))
             }
         };
-        if let Some(row_id) = row
-            && let Some(&canon) = library.artist_canonical.get(&row_id)
-        {
-            let claims = redirected_claims.entry(canon).or_default();
-            claims.0.extend(entry.names.iter().cloned());
-            claims.1.extend(entry.sorts.iter().cloned());
+        if let Some(row_id) = row {
+            let canon = artist_canon(row_id);
+            if canon != row_id {
+                let claims = redirected_claims.entry(canon).or_default();
+                claims.0.extend(entry.names.iter().cloned());
+                claims.1.extend(entry.sorts.iter().cloned());
+            }
         }
         if let Some(row_id) = row
             && let Some(&existing_at) = row_to_index.get(&row_id)
@@ -1244,7 +1664,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             continue;
         }
         let r = row.map_or(Ref::New(artists.len()), Ref::Row);
-        let name = edit(Kind::Artist, r, "name").unwrap_or(name);
+        let name = artist_edits.get(&(r, "name")).cloned().unwrap_or(name);
         let at = artists.len();
         artist_index.insert(key.clone(), at);
         if let Some(row_id) = row {
@@ -1259,15 +1679,16 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             key: Some(durable_key),
         });
     }
-    // If a canonical merge target has no direct files of its own, still
-    // project its display from its edit or the claims of rows redirecting to
-    // it so a display rebuild never leaves it blank.
     for (canon, (names, sorts)) in redirected_claims {
         if row_to_index.contains_key(&canon) {
             continue;
         }
         let r = Ref::Row(canon);
-        let Some(name) = edit(Kind::Artist, r, "name").or_else(|| pick(names)) else {
+        let Some(name) = artist_edits
+            .get(&(r, "name"))
+            .cloned()
+            .or_else(|| pick(names))
+        else {
             continue;
         };
         let sort_name = pick(sorts).unwrap_or_else(|| name.clone());
@@ -1284,8 +1705,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
 
     // Credits: values, the same wherever the same artists are credited the
     // same way.
-    type Written<'a> = (&'a str, Vec<(i64, &'a str, &'a str)>);
-    let mut existing: HashMap<Written<'_>, i64> = HashMap::new();
+    type Written<'a> = (&'a str, Vec<(ArtistIdKey, &'a str, &'a str)>);
+    let mut existing: HashMap<Written<'_>, CreditKey> = HashMap::new();
     for credit in library.credits.iter().rev() {
         let names = credit
             .names
@@ -1308,7 +1729,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             })
             .collect();
         let at = names.map(|names| {
-            let rows: Option<Vec<(i64, &str, &str)>> = names
+            let rows: Option<Vec<(ArtistIdKey, &str, &str)>> = names
                 .iter()
                 .map(|(at, name, join)| match artists.get(*at)?.r {
                     Ref::Row(row) => Some((row, name.as_str(), join.as_str())),
@@ -1316,8 +1737,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 })
                 .collect();
             let row = rows.and_then(|rows| existing.get(&(spec.text.as_str(), rows)).copied());
-            // The sort name is the artist's, so two specs that differ only
-            // in it are one credit.
             let same = credits
                 .iter()
                 .position(|credit: &CreditOut| credit.text == spec.text && credit.names == names);
@@ -1334,8 +1753,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         at
     };
 
-    // What each entity shows: the most common value among its items'
-    // highest-ranked claims, then the one from the oldest item.
     let title_of = |facts: &Facts| facts.title.clone().or_else(|| facts.title_inferred.clone());
     let from_tags = |members: &[&Active<'_>]| -> Vec<String> {
         let tagged: Vec<String> = members
@@ -1363,88 +1780,63 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         )
         .and_then(|spec| credit_of(&spec));
         if let Some(recording) = recordings.get_mut(*rec) {
-            recording.title =
-                edit(Kind::Recording, recording.r, "title").or_else(|| pick(from_tags(members)));
+            recording.title = rec_edits
+                .get(&(recording.r, "title"))
+                .cloned()
+                .or_else(|| pick(from_tags(members)));
             recording.credit = credit;
             recording.projected = true;
         }
     }
 
     let mut appearances: Vec<AppearanceOut> = Vec::new();
-    let mut emitted_appearances: HashSet<i64> = HashSet::new();
-    let mut redirected_appearances: BTreeMap<i64, Vec<&Active<'_>>> = BTreeMap::new();
+    let mut emitted_appearances: HashSet<TrackKey> = HashSet::new();
+    let mut redirected_appearances: BTreeMap<TrackKey, Vec<&Active<'_>>> = BTreeMap::new();
+    let mut make_appearance =
+        |r: Ref<TrackKey>, members: &[&Active<'_>]| -> Option<AppearanceOut> {
+            let first = members.first()?;
+            let credit = pick(members.iter().filter_map(|a| a.track_credit.clone()))
+                .and_then(|spec| credit_of(&spec));
+            Some(AppearanceOut {
+                r,
+                recording: first.assign,
+                release: first.release,
+                title: track_edits
+                    .get(&(r, "title"))
+                    .cloned()
+                    .or_else(|| pick(from_tags(members))),
+                credit,
+                disc: pick(members.iter().filter_map(|a| a.item.facts.disc)),
+                track: pick(members.iter().filter_map(|a| a.item.facts.track)),
+                duration_ms: pick(members.iter().filter_map(|a| a.item.facts.duration_ms)),
+                added_at_ms: members.iter().map(|a| a.item.first_seen_ms).min(),
+            })
+        };
     for (r, members) in &appearance_rows {
-        let members: Vec<&Active<'_>> = members
-            .iter()
-            .filter_map(|index| actives.get(*index))
-            .collect();
-        let Some(first) = members.first() else {
+        let members: Vec<&Active<'_>> = members.iter().filter_map(|i| actives.get(*i)).collect();
+        let Some(out) = make_appearance(*r, &members) else {
             continue;
         };
         if let Ref::Row(row) = *r {
             emitted_appearances.insert(row);
-            if let Some(&canon) = library.appearance_canonical.get(&row) {
+            let canon = track_canon(row);
+            if canon != row {
                 redirected_appearances
                     .entry(canon)
                     .or_default()
-                    .extend(members.iter().copied());
+                    .extend(members);
             }
         }
-        let credit = pick(
-            members
-                .iter()
-                .filter_map(|active| active.track_credit.clone()),
-        )
-        .and_then(|spec| credit_of(&spec));
-        appearances.push(AppearanceOut {
-            r: *r,
-            recording: first.assign,
-            release: first.release,
-            title: edit(Kind::TrackAppearance, *r, "title").or_else(|| pick(from_tags(&members))),
-            credit,
-            disc: pick(members.iter().filter_map(|active| active.item.facts.disc)),
-            track: pick(members.iter().filter_map(|active| active.item.facts.track)),
-            duration_ms: pick(
-                members
-                    .iter()
-                    .filter_map(|active| active.item.facts.duration_ms),
-            ),
-            added_at_ms: members.iter().map(|active| active.item.first_seen_ms).min(),
-        });
+        appearances.push(out);
     }
-    // If a canonical merged track appearance has no direct live assignment of
-    // its own, still project its display from its edits and the claims of
-    // appearances redirecting into it so playback and lists stay up to date.
     for (canon, mut members) in redirected_appearances {
         if emitted_appearances.contains(&canon) {
             continue;
         }
         members.sort_unstable_by_key(|active| active.seq);
-        let Some(first) = members.first() else {
-            continue;
-        };
-        let credit = pick(
-            members
-                .iter()
-                .filter_map(|active| active.track_credit.clone()),
-        )
-        .and_then(|spec| credit_of(&spec));
-        let r = Ref::Row(canon);
-        appearances.push(AppearanceOut {
-            r,
-            recording: first.assign,
-            release: first.release,
-            title: edit(Kind::TrackAppearance, r, "title").or_else(|| pick(from_tags(&members))),
-            credit,
-            disc: pick(members.iter().filter_map(|active| active.item.facts.disc)),
-            track: pick(members.iter().filter_map(|active| active.item.facts.track)),
-            duration_ms: pick(
-                members
-                    .iter()
-                    .filter_map(|active| active.item.facts.duration_ms),
-            ),
-            added_at_ms: members.iter().map(|active| active.item.first_seen_ms).min(),
-        });
+        if let Some(out) = make_appearance(Ref::Row(canon), &members) {
+            appearances.push(out);
+        }
     }
 
     struct Formed<'a> {
@@ -1452,7 +1844,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         recordings: HashSet<usize>,
         group_mbid: Option<String>,
         family: (String, String),
-        /// The credit its claims give, while it shows Unknown Artist.
         claimed: Option<CreditSpec>,
         lossless: bool,
         tracks: usize,
@@ -1476,24 +1867,32 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .iter()
                 .filter_map(|active| active.shown_credit.clone()),
         );
-        let title = edit(Kind::Release, release.r, "album").or_else(|| {
-            pick(
-                members
-                    .iter()
-                    .filter_map(|active| active.item.facts.album.clone()),
-            )
-        });
-        let (date, year) = dated(edit(Kind::Release, release.r, "date").or_else(|| {
-            pick(members.iter().filter_map(|active| {
-                active
-                    .item
-                    .facts
-                    .date
-                    .as_deref()
-                    .and_then(parse_date)
-                    .map(|(date, _)| date)
-            }))
-        }));
+        let title = release_edits
+            .get(&(release.r, "album"))
+            .cloned()
+            .or_else(|| {
+                pick(
+                    members
+                        .iter()
+                        .filter_map(|active| active.item.facts.album.clone()),
+                )
+            });
+        let (date, year) = dated(
+            release_edits
+                .get(&(release.r, "date"))
+                .cloned()
+                .or_else(|| {
+                    pick(members.iter().filter_map(|active| {
+                        active
+                            .item
+                            .facts
+                            .date
+                            .as_deref()
+                            .and_then(parse_date)
+                            .map(|(date, _)| date)
+                    }))
+                }),
+        );
         formed.push(Formed {
             recordings: members.iter().map(|active| active.rec).collect(),
             group_mbid: pick(
@@ -1532,11 +1931,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         });
     }
 
-    // Release groups: the owner's choice, then a shared release-group
-    // MBID, then the same album artist and title with at least half of the
-    // smaller release's recordings shared. Automatic regrouping never
-    // collapses two distinct groups that both carry owner input (an active
-    // edit, an explicit presentation, or a preferred release).
+    // Release groups: owner choice, then shared release-group MBID, then same
+    // album artist & title sharing >= half of the smaller release's recordings.
     let chosen = |release: &ReleaseOut| match release.r {
         Ref::Row(row) => library
             .releases
@@ -1545,11 +1941,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         Ref::New(_) => None,
     };
     let mut parents: Vec<usize> = (0..releases.len()).collect();
-    // A release is protected by the group it is in, or by the one an undo
-    // gives it back to. Groups a standing answer put together are one
-    // owner's.
-    // The groups of all the standing yeses to one album count as one too.
-    let mut by_album: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    let mut by_album: BTreeMap<&str, Vec<ReleaseGroupKey>> = BTreeMap::new();
     for join in &library.answer_joins {
         by_album
             .entry(join.album.as_str())
@@ -1563,27 +1955,48 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .map(|join| &join.groups)
             .chain(by_album.values()),
     );
-    let group_owner = |group: i64| joined_groups.get(&group).copied().unwrap_or(group);
-    let mut comp_owner_group: Vec<Option<i64>> = releases
+    let group_owner = |group: ReleaseGroupKey| joined_groups.get(&group).copied().unwrap_or(group);
+    let live_groups_before: HashSet<ReleaseGroupKey> =
+        before_group_members.keys().copied().collect();
+    let no_group_merges: HashMap<ReleaseGroupKey, ReleaseGroupKey> = HashMap::new();
+    let group_memory: MemoryIndex<ReleaseGroupKey> = MemoryIndex::new(library, Kind::ReleaseGroup);
+    let mut comp_owner_group: Vec<Option<ReleaseGroupKey>> = releases
         .iter()
-        .map(|release| match release.r {
-            Ref::Row(row) => library
-                .releases
-                .get(&row)
-                .map(|existing| {
-                    library
-                        .prior_groups
-                        .get(&row)
-                        .copied()
-                        .unwrap_or(existing.group)
+        .zip(&formed)
+        .map(|(release, formed)| {
+            let Ref::Row(row) = release.r else {
+                return None;
+            };
+            let existing = library.releases.get(&row)?;
+            let current_group = existing.group;
+            // If every member of this release came from an emptied owner-input
+            // group, protect that owner group unless a standing answer joins it.
+            let emptied_owner = formed
+                .members
+                .iter()
+                .try_fold(None, |acc, active| {
+                    let other = group_memory.emptied_owner_for(
+                        current_group,
+                        active.item.id,
+                        &live_groups_before,
+                        &no_group_merges,
+                        &owner_groups,
+                    )?;
+                    match acc {
+                        None => Some(Some(other)),
+                        Some(prev) if prev == other => Some(Some(prev)),
+                        Some(_) => None,
+                    }
                 })
-                .filter(|group| owner_groups.contains(group))
-                .map(group_owner),
-            Ref::New(_) => None,
+                .flatten();
+            if let Some(other) = emptied_owner {
+                return Some(group_owner(other));
+            }
+            owner_groups
+                .contains(&current_group)
+                .then(|| group_owner(current_group))
         })
         .collect();
-    // The sides of pairs kept apart each group would hold, by its root:
-    // two groups that would hold both sides of one pair are never joined.
     let comp_sides: std::cell::RefCell<Vec<BTreeSet<(usize, bool)>>> = std::cell::RefCell::new(
         formed
             .iter()
@@ -1598,41 +2011,42 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             })
             .collect(),
     );
-    let safe_union = |parents: &mut [usize], comp_owner: &mut [Option<i64>], a: usize, b: usize| {
-        let (ra, rb) = (find(parents, a), find(parents, b));
-        if ra == rb {
-            return;
-        }
-        let (oa, ob) = (
-            comp_owner.get(ra).copied().flatten(),
-            comp_owner.get(rb).copied().flatten(),
-        );
-        if let (Some(g1), Some(g2)) = (oa, ob)
-            && g1 != g2
-        {
-            return;
-        }
-        let mut comp_sides = comp_sides.borrow_mut();
-        let both = comp_sides
-            .get(ra)
-            .zip(comp_sides.get(rb))
-            .is_some_and(|(left, right)| {
-                left.iter()
-                    .any(|(pair, side)| right.contains(&(*pair, !side)))
-            });
-        if both {
-            return;
-        }
-        let root = ra.min(rb);
-        union(parents, ra, rb);
-        if let Some(slot) = comp_owner.get_mut(root) {
-            *slot = oa.or(ob);
-        }
-        let other = comp_sides.get(ra.max(rb)).cloned().unwrap_or_default();
-        if let Some(slot) = comp_sides.get_mut(root) {
-            slot.extend(other);
-        }
-    };
+    let safe_union =
+        |parents: &mut [usize], comp_owner: &mut [Option<ReleaseGroupKey>], a: usize, b: usize| {
+            let (ra, rb) = (find(parents, a), find(parents, b));
+            if ra == rb {
+                return;
+            }
+            let (oa, ob) = (
+                comp_owner.get(ra).copied().flatten(),
+                comp_owner.get(rb).copied().flatten(),
+            );
+            if let (Some(g1), Some(g2)) = (oa, ob)
+                && g1 != g2
+            {
+                return;
+            }
+            let mut comp_sides = comp_sides.borrow_mut();
+            let both = comp_sides
+                .get(ra)
+                .zip(comp_sides.get(rb))
+                .is_some_and(|(left, right)| {
+                    left.iter()
+                        .any(|(pair, side)| right.contains(&(*pair, !side)))
+                });
+            if both {
+                return;
+            }
+            let root = ra.min(rb);
+            union(parents, ra, rb);
+            if let Some(slot) = comp_owner.get_mut(root) {
+                *slot = oa.or(ob);
+            }
+            let other = comp_sides.get(ra.max(rb)).cloned().unwrap_or_default();
+            if let Some(slot) = comp_sides.get_mut(root) {
+                slot.extend(other);
+            }
+        };
     let mut by_mbid: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut families: BTreeMap<&(String, String), Vec<usize>> = BTreeMap::new();
     for (index, (release, formed)) in releases.iter().zip(&formed).enumerate() {
@@ -1644,62 +2058,47 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         families.entry(&formed.family).or_default().push(index);
     }
-    // Then unite releases sharing an MBID that already belong to the same
-    // owner-edited group, then the remaining pairs in deterministic order.
-    for members in by_mbid.values() {
-        for (at, a) in members.iter().enumerate() {
-            for b in members.iter().skip(at + 1) {
-                let oa = comp_owner_group
-                    .get(find(&mut parents, *a))
-                    .copied()
-                    .flatten();
-                let ob = comp_owner_group
-                    .get(find(&mut parents, *b))
-                    .copied()
-                    .flatten();
-                if oa.is_some() && oa == ob {
-                    safe_union(&mut parents, &mut comp_owner_group, *a, *b);
-                }
+    let union_pair = |parents: &mut [usize],
+                      comp_owner: &mut [Option<ReleaseGroupKey>],
+                      a: usize,
+                      b: usize,
+                      same_owner_only: bool| {
+        if same_owner_only {
+            let oa = comp_owner.get(find(parents, a)).copied().flatten();
+            let ob = comp_owner.get(find(parents, b)).copied().flatten();
+            if oa.is_none() || oa != ob {
+                return;
             }
         }
-        for (at, a) in members.iter().enumerate() {
-            for b in members.iter().skip(at + 1) {
-                safe_union(&mut parents, &mut comp_owner_group, *a, *b);
+        safe_union(parents, comp_owner, a, b);
+    };
+    for members in by_mbid.values() {
+        for same_owner in [true, false] {
+            for (at, &a) in members.iter().enumerate() {
+                for &b in members.iter().skip(at + 1) {
+                    union_pair(&mut parents, &mut comp_owner_group, a, b, same_owner);
+                }
             }
         }
     }
     for family in families.values() {
-        for pass in [true, false] {
-            for (at, a) in family.iter().enumerate() {
-                for b in family.iter().skip(at + 1) {
-                    let (Some(mine), Some(theirs)) = (formed.get(*a), formed.get(*b)) else {
+        for same_owner in [true, false] {
+            for (at, &a) in family.iter().enumerate() {
+                for &b in family.iter().skip(at + 1) {
+                    let (Some(mine), Some(theirs)) = (formed.get(a), formed.get(b)) else {
                         continue;
                     };
                     let both = mine.recordings.intersection(&theirs.recordings).count();
                     let smaller = mine.recordings.len().min(theirs.recordings.len());
                     if smaller > 0 && both * 2 >= smaller {
-                        if pass {
-                            let oa = comp_owner_group
-                                .get(find(&mut parents, *a))
-                                .copied()
-                                .flatten();
-                            let ob = comp_owner_group
-                                .get(find(&mut parents, *b))
-                                .copied()
-                                .flatten();
-                            if oa.is_some() && oa == ob {
-                                safe_union(&mut parents, &mut comp_owner_group, *a, *b);
-                            }
-                        } else {
-                            safe_union(&mut parents, &mut comp_owner_group, *a, *b);
-                        }
+                        union_pair(&mut parents, &mut comp_owner_group, a, b, same_owner);
                     }
                 }
             }
         }
     }
     let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut fixed: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    let mut fixed: BTreeMap<ReleaseGroupKey, Vec<usize>> = BTreeMap::new();
     for (index, release) in releases.iter().enumerate() {
         match chosen(release) {
             Some(group) => fixed.entry(group).or_default().push(index),
@@ -1710,7 +2109,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
     let components: Vec<Vec<usize>> = components.into_values().collect();
-    // The sides of pairs kept apart that releases hold.
     let sides_of = |members: &[usize]| -> BTreeSet<(usize, bool)> {
         let comp_sides = comp_sides.borrow();
         members
@@ -1720,12 +2118,22 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .copied()
             .collect()
     };
-    let fixed_sides: HashMap<i64, BTreeSet<(usize, bool)>> = fixed
+    let fixed_sides: HashMap<ReleaseGroupKey, BTreeSet<(usize, bool)>> = fixed
         .iter()
         .map(|(group, members)| (*group, sides_of(members)))
         .collect();
-    let mut preferred_group_hits: HashSet<(i64, usize)> = HashSet::new();
-    let votes = components
+    let comp_mine: Vec<BTreeSet<(usize, bool)>> = components.iter().map(|m| sides_of(m)).collect();
+    let group_conflicts_fixed = |group: ReleaseGroupKey, comp_idx: usize| {
+        let Some(mine) = comp_mine.get(comp_idx) else {
+            return false;
+        };
+        fixed_sides.get(&group).is_some_and(|theirs| {
+            mine.iter()
+                .any(|(pair, side)| theirs.contains(&(*pair, !side)))
+        })
+    };
+    let mut preferred_group_hits: HashSet<(ReleaseGroupKey, usize)> = HashSet::new();
+    let group_votes: Vec<ClusterVotes<ReleaseGroupKey>> = components
         .iter()
         .enumerate()
         .map(|(comp_idx, members)| {
@@ -1736,43 +2144,54 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .min()
                 .unwrap_or("")
                 .to_owned();
-            let mut rows = Vec::new();
-            let mine = sides_of(members);
-            for index in members {
-                if let Some(Ref::Row(rel_row)) = releases.get(*index).map(|release| release.r)
+            let mut live_votes = Vec::new();
+            let mut item_members = Vec::new();
+            for &index in members {
+                let rel_items: Vec<SourceItemKey> = formed
+                    .get(index)
+                    .map(|f| f.members.iter().map(|a| a.item.id).collect())
+                    .unwrap_or_default();
+                item_members.extend(&rel_items);
+                if let Some(Ref::Row(rel_row)) = releases.get(index).map(|release| release.r)
                     && let Some(existing) = library.releases.get(&rel_row)
                 {
-                    // The group it was in before an undone answer, if any.
-                    let group = library
-                        .prior_groups
-                        .get(&rel_row)
-                        .copied()
-                        .unwrap_or(existing.group);
-                    // A group chosen for a release kept apart from these is
-                    // not theirs to keep.
-                    if fixed_sides.get(&group).is_some_and(|theirs| {
-                        mine.iter()
-                            .any(|(pair, side)| theirs.contains(&(*pair, !side)))
-                    }) {
+                    let group = existing.group;
+                    if group_conflicts_fixed(group, comp_idx) {
                         continue;
                     }
                     if library.groups.get(&group).and_then(|g| g.preferred_release) == Some(rel_row)
                     {
                         preferred_group_hits.insert((group, comp_idx));
                     }
-                    rows.push(group);
+                    let native = rel_items.iter().any(|item_id| {
+                        group_memory.is_native(
+                            group,
+                            *item_id,
+                            &live_groups_before,
+                            &no_group_merges,
+                        )
+                    });
+                    live_votes.push((group, native));
                 }
             }
-            (key, rows)
+            ClusterVotes {
+                key,
+                live_votes,
+                members: item_members,
+            }
         })
         .collect();
-    let mut grouped: Vec<(Ref, Vec<usize>)> = Vec::new();
-    let mut group_at: HashMap<i64, usize> = HashMap::new();
-    for (members, row) in
-        components
-            .into_iter()
-            .zip(keep_rows(votes, &owner_groups, &preferred_group_hits))
-    {
+    let mut grouped: Vec<(Ref<ReleaseGroupKey>, Vec<usize>)> = Vec::new();
+    let mut group_at: HashMap<ReleaseGroupKey, usize> = HashMap::new();
+    for (members, row) in components.into_iter().zip(keep_rows(
+        &group_votes,
+        &live_groups_before,
+        &no_group_merges,
+        &group_memory,
+        &owner_groups,
+        &preferred_group_hits,
+        |group, comp_idx| !group_conflicts_fixed(group, comp_idx),
+    )) {
         match row {
             Some(row) => {
                 group_at.insert(row, grouped.len());
@@ -1787,6 +2206,32 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             None => grouped.push((Ref::Row(row), members)),
         }
     }
+
+    // Derive release group successors before projecting group display edits.
+    let mut after_group_of_item: HashMap<SourceItemKey, Ref<ReleaseGroupKey>> = HashMap::new();
+    for (r, members) in &grouped {
+        for &rel_idx in members {
+            if let Some(f) = formed.get(rel_idx) {
+                for active in &f.members {
+                    after_group_of_item.insert(active.item.id, *r);
+                }
+            }
+        }
+    }
+    after_group_of_item.extend(frozen_items.iter().filter_map(|item| {
+        let rel = release_of(item)?;
+        Some((item.id, Ref::Row(library.releases.get(&rel)?.group)))
+    }));
+    let group_successors = derive_successors(
+        Kind::ReleaseGroup,
+        library.groups.keys().copied(),
+        &no_group_merges,
+        &before_group_members,
+        &after_group_of_item,
+        library,
+    );
+    let group_edits = resolve_edits(Kind::ReleaseGroup, &library.edits, &group_successors);
+
     let mut groups: Vec<GroupOut> = Vec::new();
     for (at, (r, members)) in grouped.iter().enumerate() {
         let mut ordered: Vec<usize> = members.clone();
@@ -1802,30 +2247,35 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             files()
                 .filter(|facts| facts.primary_type.is_some() || !facts.secondary_types.is_empty())
         };
-        let primary_type = edit(Kind::ReleaseGroup, *r, "primary_type")
+        let primary_type = group_edits
+            .get(&(*r, "primary_type"))
+            .cloned()
             .or_else(|| pick(files().filter_map(|facts| facts.primary_type.clone())));
         let secondary_types =
             pick(typed().map(|facts| facts.secondary_types.clone())).unwrap_or_default();
-        // The year it first came out: an original-date claim, or else the
-        // earliest date among its releases.
-        let original = edit(Kind::ReleaseGroup, *r, "original_date").or_else(|| {
-            pick(files().filter_map(|facts| {
-                facts
-                    .original_date
-                    .as_deref()
-                    .and_then(parse_date)
-                    .map(|(date, _)| date)
-            }))
-        });
+        let original = group_edits
+            .get(&(*r, "original_date"))
+            .cloned()
+            .or_else(|| {
+                pick(files().filter_map(|facts| {
+                    facts
+                        .original_date
+                        .as_deref()
+                        .and_then(parse_date)
+                        .map(|(date, _)| date)
+                }))
+            });
         let earliest = ordered
             .iter()
             .filter_map(|index| releases.get(*index)?.date.clone())
             .min();
         let (first_date, first_year) = dated(original.or(earliest));
-        // The release a collapsed tile shows: the owner's, or else lossless
-        // before lossy, then the most tracks, then the earliest date.
         let preferred = match r {
             Ref::Row(row) => library.groups.get(row).and_then(|g| g.preferred_release),
+            Ref::New(_) => None,
+        };
+        let presentation = match r {
+            Ref::Row(row) => library.groups.get(row).and_then(|g| g.presentation.clone()),
             Ref::New(_) => None,
         };
         let display_release = ordered
@@ -1858,6 +2308,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         groups.push(GroupOut {
             r: *r,
             display_release,
+            presentation,
             primary_type,
             secondary_types,
             first_date,
@@ -1865,9 +2316,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         });
     }
 
-    // A record shows one artist on every version of it: a version that
-    // names no artist shows Unknown Artist only when no other version of
-    // its group names one, and otherwise what its claims give.
     let named: HashSet<usize> = releases
         .iter()
         .zip(&formed)
@@ -1882,7 +2330,14 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     }
 
-    // Each item's outcome, beside what it has now.
+    let mut successors: Vec<Successor> = Vec::new();
+    push_successors(&mut successors, Kind::Artist, artist_successors);
+    push_successors(&mut successors, Kind::Recording, rec_successors);
+    push_successors(&mut successors, Kind::ReleaseGroup, group_successors);
+    push_successors(&mut successors, Kind::Release, release_successors);
+    push_successors(&mut successors, Kind::TrackAppearance, track_successors);
+    successors.sort();
+
     let mut placed: HashMap<usize, &Active<'_>> = HashMap::new();
     for active in &actives {
         placed.insert(active.seq, active);
@@ -1898,16 +2353,11 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                     .map(|(r, _)| *r);
                 (Some(active.assign), appearance)
             }
-            // Held where it is, whatever that is.
             None => (
                 current.map(|current| Ref::Row(current.recording)),
                 current.and_then(|current| current.appearance).map(Ref::Row),
             ),
         };
-        // A decision that would mark the item for review otherwise than
-        // the one in force is written, even where the binding stays.
-        // So is one whose binding across albums by an all but equal length
-        // the one in force does not mark, or marks wrongly.
         let review_changed = match (&bound.decision, current) {
             (Some(decision), Some(current)) => {
                 decision.needs_review != current.needs_review
@@ -1943,5 +2393,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         groups,
         releases,
         appearances,
+        successors,
     }
 }

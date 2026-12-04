@@ -40,6 +40,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use jiff::Timestamp;
 use jiff::tz::{TimeZone, TimeZoneDatabase};
 
+use crate::key::{EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey};
+
 /// The grouper's version. Grouper 1 joins `continues` chains and groups
 /// nothing across sources. Version 2 uses known zones and the full clock
 /// difference when dating a chain, and bounds its accumulated play time.
@@ -393,16 +395,16 @@ pub struct Received {
 /// One listen, as derivation reads it: its envelope and its detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listen {
-    /// The observation's row.
-    pub observation: i64,
+    /// The observation's key.
+    pub observation: ObservationKey,
     /// The endpoint that reported it.
-    pub endpoint: i64,
+    pub endpoint: EndpointKey,
     /// Its key at that endpoint: the listen's ID.
     pub source_key: Vec<u8>,
     /// Whose listen it is, as claimed at ingest.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The source item of the file that was heard.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// How it was sent and taken in.
     pub received: Received,
     /// The zone the sender captured at the start, by its IANA name.
@@ -439,21 +441,21 @@ pub struct Listen {
 /// reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
-    /// The observation's row.
-    pub observation: i64,
+    /// The observation's key.
+    pub observation: ObservationKey,
     /// The endpoint that reported it.
-    pub endpoint: i64,
+    pub endpoint: EndpointKey,
     /// Whose play it is, as claimed at ingest.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The text-only source item that stands for what it was of.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// When the source dates it, in UTC.
     pub played_at_ms: i64,
     /// The listens whose play this may be the echo of: deliveries this
     /// library sent to the source, recorded before they were sent, and
     /// matched exactly on their time and names, ordered by listen
     /// observation. Empty for a play of the source's own.
-    pub echo_of: Vec<i64>,
+    pub echo_of: Vec<ObservationKey>,
     /// Its key at its endpoint, which orders it among ties.
     pub key: Vec<u8>,
     /// The artist and the title, as the source spelled them.
@@ -465,14 +467,14 @@ pub struct Import {
 /// One of Spotify's streams in force, as derivation reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamImport {
-    /// The observation's row.
-    pub observation: i64,
+    /// The observation's key.
+    pub observation: ObservationKey,
     /// The endpoint that reported it.
-    pub endpoint: i64,
+    pub endpoint: EndpointKey,
     /// Whose play it is.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The source item of its track.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// Its key at its endpoint.
     pub key: Vec<u8>,
     /// The stream as it was kept.
@@ -513,14 +515,14 @@ impl LogClock {
 /// and makes no play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceLine {
-    /// The observation's row.
-    pub observation: i64,
+    /// The observation's key.
+    pub observation: ObservationKey,
     /// The endpoint of the log.
-    pub endpoint: i64,
+    pub endpoint: EndpointKey,
     /// Whose play it is.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The source item of the master the file was made from.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// When the play ended: the device's clock, written as if it were Unix
     /// seconds.
     pub ended_wall_s: Option<i64>,
@@ -548,14 +550,14 @@ pub struct DeviceLine {
 /// One play counted by a device's play counter, as derivation reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceCounter {
-    /// The observation's row.
-    pub observation: i64,
+    /// The observation's key.
+    pub observation: ObservationKey,
     /// The endpoint of the device.
-    pub endpoint: i64,
+    pub endpoint: EndpointKey,
     /// Whose play it is.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The source item of the master the file was made from.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// Earliest instant the play could have happened, in UTC milliseconds.
     pub not_before_ms: i64,
     /// Latest instant the play could have happened, in UTC milliseconds.
@@ -567,16 +569,16 @@ pub struct DeviceCounter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
     /// The canonical recording.
-    pub recording: i64,
+    pub recording: RecordingKey,
     /// The appearance the assignment names.
-    pub appearance: Option<i64>,
+    pub appearance: Option<TrackKey>,
 }
 
 /// The zone a listener was in over a range of time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZonePeriod {
     /// Whose.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The zone, by its IANA name.
     pub zone: String,
     /// From when, as Unix milliseconds. `None` is open.
@@ -591,13 +593,13 @@ pub struct ZonePeriod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
     /// The endpoint whose observations the window covers.
-    pub endpoint: i64,
+    pub endpoint: EndpointKey,
     /// Earliest reported instant, inclusive. `None` is open.
     pub from_ms: Option<i64>,
     /// Latest reported instant, exclusive. `None` is open.
     pub to_ms: Option<i64>,
     /// Narrow to observations of this source item, when set.
-    pub source_item: Option<i64>,
+    pub source_item: Option<SourceItemKey>,
 }
 
 impl Window {
@@ -606,8 +608,8 @@ impl Window {
     /// in a window that is open at both ends.
     pub fn matches(
         &self,
-        endpoint: i64,
-        source_item: i64,
+        endpoint: EndpointKey,
+        source_item: SourceItemKey,
         reported_at_ms: impl Into<Option<i64>>,
     ) -> bool {
         let at = reported_at_ms.into();
@@ -633,12 +635,12 @@ pub struct RecordingOverride {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Correction {
     /// The correction's observation.
-    pub observation: i64,
+    pub observation: ObservationKey,
     /// What it does.
     pub verb: Verb,
     /// The observations it targets: for `revoke`, the corrections it
     /// undoes.
-    pub targets: Vec<i64>,
+    pub targets: Vec<ObservationKey>,
     /// A target by endpoint and time range, when not listed in `targets`.
     pub window: Option<Window>,
     /// For `set_recording`, the recording override it applies.
@@ -661,7 +663,7 @@ pub struct Inputs<'a> {
     /// bounded by `[not_before_ms, not_after_ms]`.
     pub device_counters: &'a [DeviceCounter],
     /// The current binding of each source item that has one.
-    pub bindings: &'a HashMap<i64, Binding>,
+    pub bindings: &'a HashMap<SourceItemKey, Binding>,
     /// Every correction.
     pub corrections: &'a [Correction],
     /// The zones listeners were in.
@@ -719,16 +721,16 @@ pub struct PlayTime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Play {
     /// The observations that support it, the primary first.
-    pub observations: Vec<(i64, Role)>,
+    pub observations: Vec<(ObservationKey, Role)>,
     /// Whose play it is.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The recording, when the source item is bound.
-    pub recording: Option<i64>,
+    pub recording: Option<RecordingKey>,
     /// The appearance, when the binding names one.
-    pub appearance: Option<i64>,
+    pub appearance: Option<TrackKey>,
     /// The source item of the file that was heard first, or of what an
     /// import names.
-    pub source_item: i64,
+    pub source_item: SourceItemKey,
     /// When.
     pub time: PlayTime,
     /// Audio rendered, over the whole chain. Unknown for an import.
@@ -754,7 +756,7 @@ pub struct Play {
     /// Whether it was played in a shuffled order. Unknown for a scrobble.
     pub shuffle: Option<bool>,
     /// How each observation that is not the primary joined it.
-    pub joined: Vec<(i64, Joined)>,
+    pub joined: Vec<(ObservationKey, Joined)>,
 }
 
 /// The zone database every local date is read from.
@@ -868,7 +870,11 @@ pub fn date_listen(listen: &Listen) -> (i64, ClockBasis, i64) {
 
 /// The zone `listener` was in at `at_ms`, by their zone periods: of those
 /// that hold then, the one that began last, which is the most particular.
-pub fn assumed_zone(listener: i64, at_ms: i64, periods: &[ZonePeriod]) -> Option<&ZonePeriod> {
+pub fn assumed_zone(
+    listener: ListenerKey,
+    at_ms: i64,
+    periods: &[ZonePeriod],
+) -> Option<&ZonePeriod> {
     periods
         .iter()
         .filter(|period| {
@@ -1007,7 +1013,7 @@ fn wall_instants(wall_s: i64, name: &str) -> Option<(i64, Option<i64>)> {
 /// listener period matches. Under [`LogClock::Utc`], `wall_s` is already Unix
 /// seconds and the zone is used only for local calendar fields.
 pub fn device_instant(
-    listener: i64,
+    listener: ListenerKey,
     clock: LogClock,
     wall_s: i64,
     host_zone: Option<&str>,
@@ -1059,7 +1065,7 @@ pub fn device_instant(
 /// Returns `None` when `clock` is [`LogClock::Local`] and no time zone is
 /// known to interpret `device_ms`, or on integer overflow.
 pub fn device_clock_skew_ms(
-    listener: i64,
+    listener: ListenerKey,
     clock: LogClock,
     device_ms: i64,
     host_ms: i64,
@@ -1121,7 +1127,7 @@ pub fn device_clock_skew_ms(
 /// Returns `None` when the reading cannot be interpreted (such as a `local`
 /// clock with no known time zone).
 pub fn clock_agrees(
-    listener: i64,
+    listener: ListenerKey,
     clock: LogClock,
     device_ms: i64,
     host_ms: i64,
@@ -1231,7 +1237,7 @@ fn line_time(line: &DeviceLine, periods: &[ZonePeriod]) -> PlayTime {
 /// `revoke` targets it, so revoking a revoke restores what it revoked. A
 /// revoke can only name a correction that exists before it, so going from
 /// the newest down settles each one before anything it could undo.
-pub fn active_corrections(corrections: &[Correction]) -> BTreeSet<i64> {
+pub fn active_corrections(corrections: &[Correction]) -> BTreeSet<ObservationKey> {
     let mut by_newest: Vec<&Correction> = corrections.iter().collect();
     by_newest.sort_by_key(|correction| std::cmp::Reverse(correction.observation));
     let mut revoked = BTreeSet::new();
@@ -1249,7 +1255,7 @@ pub fn active_corrections(corrections: &[Correction]) -> BTreeSet<i64> {
 }
 
 /// The observations that active `exclude` corrections target.
-pub fn excluded(corrections: &[Correction]) -> BTreeSet<i64> {
+pub fn excluded(corrections: &[Correction]) -> BTreeSet<ObservationKey> {
     let active = active_corrections(corrections);
     corrections
         .iter()
@@ -1279,7 +1285,7 @@ pub fn active_recording_overrides(corrections: &[Correction]) -> Vec<&Correction
 /// observation targets, plus active window corrections newest first.
 #[derive(Debug)]
 pub struct RecordingOverrides<'a> {
-    by_target: HashMap<i64, (i64, RecordingOverride)>,
+    by_target: HashMap<ObservationKey, (ObservationKey, RecordingOverride)>,
     windows: Vec<&'a Correction>,
 }
 
@@ -1287,7 +1293,8 @@ impl<'a> RecordingOverrides<'a> {
     /// Builds the lookup index once from all corrections.
     pub fn build(corrections: &'a [Correction]) -> Self {
         let overrides = active_recording_overrides(corrections);
-        let mut by_target: HashMap<i64, (i64, RecordingOverride)> = HashMap::new();
+        let mut by_target: HashMap<ObservationKey, (ObservationKey, RecordingOverride)> =
+            HashMap::new();
         let mut windows = Vec::new();
         for correction in overrides {
             let Some(chosen) = correction.recording else {
@@ -1311,11 +1318,11 @@ impl<'a> RecordingOverrides<'a> {
     /// observation, returning `(correction_observation_id, override)`.
     pub fn for_observation(
         &self,
-        observation: i64,
-        endpoint: i64,
-        source_item: i64,
+        observation: ObservationKey,
+        endpoint: EndpointKey,
+        source_item: SourceItemKey,
         reported_at_ms: impl Into<Option<i64>>,
-    ) -> Option<(i64, RecordingOverride)> {
+    ) -> Option<(ObservationKey, RecordingOverride)> {
         let reported_at_ms = reported_at_ms.into();
         let mut best = self.by_target.get(&observation).copied();
         for correction in &self.windows {
@@ -1394,7 +1401,7 @@ fn order(listen: &Listen) -> (i64, &[u8]) {
 /// them. Every rule looks only at the listens, never at the order they
 /// arrived in.
 pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
-    let by_key: HashMap<(i64, &[u8]), usize> = listens
+    let by_key: HashMap<(EndpointKey, &[u8]), usize> = listens
         .iter()
         .enumerate()
         .map(|(index, listen)| ((listen.endpoint, listen.source_key.as_slice()), index))
@@ -1526,13 +1533,13 @@ pub fn judge(rule: &PlayRule, ms_played: i64, track_ms: i64, ended: EndReason) -
 /// achieve a maximum pairing.
 fn pair_echoes(
     imports: &[&Import],
-    by_listen: &HashMap<i64, usize>,
-    excluded: &BTreeSet<i64>,
-) -> HashMap<i64, usize> {
-    let candidates: Vec<Vec<(i64, i64)>> = imports
+    by_listen: &HashMap<ObservationKey, usize>,
+    excluded: &BTreeSet<ObservationKey>,
+) -> HashMap<ObservationKey, usize> {
+    let candidates: Vec<Vec<(EndpointKey, ObservationKey)>> = imports
         .iter()
         .map(|import| {
-            let mut list: Vec<(i64, i64)> = import
+            let mut list: Vec<(EndpointKey, ObservationKey)> = import
                 .echo_of
                 .iter()
                 .copied()
@@ -1545,13 +1552,13 @@ fn pair_echoes(
         })
         .collect();
 
-    let mut matched_left: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut matched_left: HashMap<(EndpointKey, ObservationKey), usize> = HashMap::new();
 
     fn augment(
         u: usize,
-        candidates: &[Vec<(i64, i64)>],
-        seen: &mut BTreeSet<(i64, i64)>,
-        matched_left: &mut HashMap<(i64, i64), usize>,
+        candidates: &[Vec<(EndpointKey, ObservationKey)>],
+        seen: &mut BTreeSet<(EndpointKey, ObservationKey)>,
+        matched_left: &mut HashMap<(EndpointKey, ObservationKey), usize>,
     ) -> bool {
         let Some(adj) = candidates.get(u) else {
             return false;
@@ -1617,7 +1624,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
     let (mut plays, mut override_ids) = derive_listens(inputs, &excluded, &overrides);
     derive_lines(inputs, &excluded, &overrides, &mut plays, &mut override_ids);
     derive_counters(inputs, &excluded, &overrides, &mut plays, &mut override_ids);
-    let by_listen: HashMap<i64, usize> = plays
+    let by_listen: HashMap<ObservationKey, usize> = plays
         .iter()
         .enumerate()
         .flat_map(|(at, play)| play.observations.iter().map(move |(obs, _)| (*obs, at)))
@@ -1725,11 +1732,11 @@ fn stream_time(stream: &StreamImport, periods: &[ZonePeriod]) -> PlayTime {
 /// that listener's scrobbles alone. Returns the scrobbles joined.
 fn derive_streams(
     inputs: &Inputs<'_>,
-    excluded: &BTreeSet<i64>,
+    excluded: &BTreeSet<ObservationKey>,
     overrides: &RecordingOverrides<'_>,
     plays: &mut Vec<Play>,
-) -> BTreeSet<i64> {
-    let listeners: BTreeSet<i64> = inputs
+) -> BTreeSet<ObservationKey> {
+    let listeners: BTreeSet<ListenerKey> = inputs
         .streams
         .iter()
         .map(|stream| stream.listener)
@@ -1766,10 +1773,10 @@ fn derive_streams_of(
     theirs: &[&StreamImport],
     offered: &[&Import],
     inputs: &Inputs<'_>,
-    excluded: &BTreeSet<i64>,
+    excluded: &BTreeSet<ObservationKey>,
     overrides: &RecordingOverrides<'_>,
     plays: &mut Vec<Play>,
-) -> BTreeSet<i64> {
+) -> BTreeSet<ObservationKey> {
     use crate::streams::{Scrobble, Stream, Tier, Tiers, judge_alone, match_streams, pins};
     let streams: Vec<Stream> = theirs
         .iter()
@@ -1914,16 +1921,16 @@ fn derive_streams_of(
 /// alike are joined one to one, each log's first to the first, and so on.
 fn derive_lines(
     inputs: &Inputs<'_>,
-    excluded: &BTreeSet<i64>,
+    excluded: &BTreeSet<ObservationKey>,
     overrides: &RecordingOverrides<'_>,
     plays: &mut Vec<Play>,
-    override_ids: &mut Vec<Option<i64>>,
+    override_ids: &mut Vec<Option<ObservationKey>>,
 ) {
     /// What two lines are alike by, and which of a log's own that are.
-    type Alike = (i64, i64, i64, Option<i64>, Option<i64>);
+    type Alike = (ListenerKey, RecordingKey, i64, Option<i64>, Option<i64>);
     let mut lines: Vec<&DeviceLine> = inputs.device_lines.iter().collect();
     lines.sort_by_key(|line| line.observation);
-    let mut seen: HashMap<(Alike, i64), usize> = HashMap::new();
+    let mut seen: HashMap<(Alike, EndpointKey), usize> = HashMap::new();
     let mut first: HashMap<(Alike, usize), usize> = HashMap::new();
     for line in lines {
         let time = line_time(line, inputs.zone_periods);
@@ -2007,10 +2014,10 @@ fn derive_lines(
 /// verdict.
 fn derive_counters(
     inputs: &Inputs<'_>,
-    excluded: &BTreeSet<i64>,
+    excluded: &BTreeSet<ObservationKey>,
     overrides: &RecordingOverrides<'_>,
     plays: &mut Vec<Play>,
-    override_ids: &mut Vec<Option<i64>>,
+    override_ids: &mut Vec<Option<ObservationKey>>,
 ) {
     let mut counters: Vec<&DeviceCounter> = inputs.device_counters.iter().collect();
     counters.sort_by_key(|counter| counter.observation);
@@ -2064,9 +2071,9 @@ fn derive_counters(
 /// `set_recording` correction ID that applied to each play, if any.
 fn derive_listens(
     inputs: &Inputs<'_>,
-    excluded: &BTreeSet<i64>,
+    excluded: &BTreeSet<ObservationKey>,
     overrides: &RecordingOverrides<'_>,
-) -> (Vec<Play>, Vec<Option<i64>>) {
+) -> (Vec<Play>, Vec<Option<ObservationKey>>) {
     let mut plays = Vec::new();
     let mut override_ids = Vec::new();
     for chain in chains(inputs.listens) {

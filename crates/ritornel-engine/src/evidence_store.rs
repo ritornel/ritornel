@@ -204,7 +204,7 @@ fn derive(connection: &Connection) -> Result<BTreeMap<DiscKey, DiscRow>, Error> 
         };
         let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
         let file = AudioFile {
-            item,
+            item: ritornel_domain::key::SourceItemKey::from_raw(item),
             name,
             track: tag(item, "track_number").and_then(|value| value.parse().ok()),
             title: tag(item, "title"),
@@ -243,7 +243,7 @@ fn derive(connection: &Connection) -> Result<BTreeMap<DiscKey, DiscRow>, Error> 
             .entry(folder_of(&path).to_owned())
             .or_default()
             .push(Sidecar {
-                revision,
+                revision: ritornel_domain::key::SidecarRevisionKey::from_raw(revision),
                 name,
                 bytes,
             });
@@ -264,12 +264,14 @@ fn derive(connection: &Connection) -> Result<BTreeMap<DiscKey, DiscRow>, Error> 
                     .iter()
                     .map(|(method, revision)| Found {
                         method: method.as_str().to_owned(),
-                        sidecar_revision_id: *revision,
+                        sidecar_revision_id: revision.raw(),
                     })
                     .collect();
                 let items = match found.whole_file {
-                    Some(item) => vec![(0, item)],
-                    None => (1..).zip(found.tracks.iter().copied()).collect(),
+                    Some(item) => vec![(0, item.raw())],
+                    None => (1..)
+                        .zip(found.tracks.iter().map(|item| item.raw()))
+                        .collect(),
                 };
                 derived.insert(
                     (source, folder.folder.clone(), found.disc_id),

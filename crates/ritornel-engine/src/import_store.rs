@@ -15,10 +15,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ritornel_domain::NORMALIZER_VERSION;
 use ritornel_domain::scrobble::{
     Appearance, Catalog, MATCHER_VERSION, Recording, Rule, Scrobbled, Verdict,
 };
+use ritornel_domain::{NORMALIZER_VERSION, ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -154,15 +154,15 @@ fn catalog(connection: &Connection) -> Result<Catalog, Error> {
 
 /// The recordings of [`catalog`].
 pub(crate) fn catalog_recordings(connection: &Connection) -> Result<Vec<Recording>, Error> {
-    let mut recordings: BTreeMap<i64, Recording> = BTreeMap::new();
+    let mut recordings: BTreeMap<RecordingKey, Recording> = BTreeMap::new();
     let mut statement = connection.prepare(
         "SELECT r.id, r.display_title, ac.display_text FROM recording r
          LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
-         WHERE r.redirect_to_id IS NULL",
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
     )?;
     let rows = statement.query_map([], |row| {
         Ok(Recording {
-            recording: row.get(0)?,
+            recording: RecordingKey::from_raw(row.get(0)?),
             title: row.get(1)?,
             artist: row.get(2)?,
             appearances: Vec::new(),
@@ -175,21 +175,21 @@ pub(crate) fn catalog_recordings(connection: &Connection) -> Result<Vec<Recordin
     // Only what a file reaches: a song or a record whose files were all
     // retagged onto another keeps its rows, and a play is not bound to it.
     let mut statement = connection.prepare(&format!(
-        "SELECT ta.id, ta.recording_id, r.canonical_id, ta.display_title, ac.display_text,
-                rel.display_title
+        "SELECT ta.id, ta.recording_id, coalesce(sr.successor_id, ta.recording_id),
+                ta.display_title, ac.display_text, rel.display_title
          FROM track_appearance ta
-         JOIN recording r ON r.id = ta.recording_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
-         WHERE ta.redirect_to_id IS NULL AND {}",
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND {}",
         crate::list::REACHED_TA
     ))?;
     let rows = statement.query_map([], |row| {
         Ok((
-            row.get::<_, i64>(2)?,
+            RecordingKey::from_raw(row.get::<_, i64>(2)?),
             Appearance {
-                appearance: row.get(0)?,
-                recording: row.get(1)?,
+                appearance: TrackKey::from_raw(row.get(0)?),
+                recording: RecordingKey::from_raw(row.get(1)?),
                 title: row.get(3)?,
                 artist: row.get(4)?,
                 album: row.get(5)?,
@@ -230,7 +230,7 @@ struct UnbindReason {
 /// leaves the item unbound.
 fn wanted(
     catalog: &Catalog,
-    except: &HashSet<i64>,
+    except: &HashSet<RecordingKey>,
     artist: &str,
     album: Option<&str>,
     title: &str,
@@ -249,8 +249,8 @@ fn wanted(
             candidates,
             rule,
         } => Ok(Wanted {
-            recording,
-            appearance,
+            recording: recording.raw(),
+            appearance: appearance.map(TrackKey::raw),
             candidates,
             rule,
         }),
@@ -275,10 +275,14 @@ type Current = Option<(i64, i64, Option<i64>)>;
 fn current(connection: &Connection, item: i64) -> Result<Result<Current, ()>, Error> {
     let found: Option<(i64, i64, Option<i64>, String)> = connection
         .prepare_cached(
-            "SELECT a.id, r.canonical_id, ta.canonical_id, d.actor_kind FROM assignment a
+            "SELECT a.id, coalesce(sr.successor_id, a.recording_id),
+                    CASE WHEN a.appearance_id IS NOT NULL
+                         THEN coalesce(sta.successor_id, a.appearance_id) END,
+                    d.actor_kind
+             FROM assignment a
              JOIN identity_decision d ON d.id = a.decision_id
-             JOIN recording r ON r.id = a.recording_id
-             LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+             LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+             LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
              WHERE a.source_item_id = ?1 AND a.superseded_at_ms IS NULL",
         )?
         .query_row([item], |row| {
@@ -295,19 +299,15 @@ fn current(connection: &Connection, item: i64) -> Result<Result<Current, ()>, Er
 /// The recordings the owner said each item is not, as the canonical
 /// recordings they end at, so that a merge cannot carry a binding past
 /// one.
-type Exclusions = HashMap<i64, HashSet<i64>>;
+type Exclusions = HashMap<i64, HashSet<RecordingKey>>;
 
 fn exclusions(connection: &Connection) -> Result<Exclusions, Error> {
-    let mut statement = connection.prepare(
-        "SELECT e.source_item_id, x.canonical_id FROM identity_exclusion e
-         JOIN recording x ON x.id = e.recording_id
-         JOIN source_item si ON si.id = e.source_item_id
-         WHERE si.item_kind IN ('scrobble_subject', 'spotify_track')",
-    )?;
     let mut found: Exclusions = HashMap::new();
-    for row in statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
-        let (item, recording): (i64, i64) = row?;
-        found.entry(item).or_default().insert(recording);
+    for (item, recording) in crate::curation_store::active_exclusions(connection)? {
+        found
+            .entry(item)
+            .or_default()
+            .insert(RecordingKey::from_raw(recording));
     }
     Ok(found)
 }
@@ -326,7 +326,12 @@ fn holds(
         (None, None) => true,
         (Some((recording, appearance)), Some(wanted)) => {
             let canonical: i64 = connection
-                .prepare_cached("SELECT canonical_id FROM recording WHERE id = ?1")?
+                .prepare_cached(
+                    "SELECT coalesce(
+                       (SELECT successor_id FROM entity_successor WHERE entity_id = ?1),
+                       ?1
+                     )",
+                )?
                 .query_row([wanted.recording], |row| row.get(0))?;
             recording == canonical && appearance == wanted.appearance
         }
@@ -396,6 +401,7 @@ fn settle(
                     "UPDATE source_item SET current_recording_id = NULL, rev = ?2 WHERE id = ?1",
                 )?
                 .execute((item, write.rev()))?;
+            write.advance_history_input_revision();
             return Ok(true);
         }
     };
@@ -446,10 +452,12 @@ fn settle(
     connection
         .prepare_cached(
             "UPDATE source_item SET current_recording_id =
-               (SELECT canonical_id FROM recording WHERE id = ?2), rev = ?3
+               coalesce((SELECT successor_id FROM entity_successor WHERE entity_id = ?2), ?2),
+               rev = ?3
              WHERE id = ?1",
         )?
         .execute((item, wanted.recording, write.rev()))?;
+    write.advance_history_input_revision();
     Ok(true)
 }
 
@@ -698,7 +706,7 @@ fn relisted(
     for import in unlisted {
         if import
             .set_aside_by
-            .is_none_or(|correction| !active.contains(&correction))
+            .is_none_or(|correction| !active.contains(&ObservationKey::from_raw(correction)))
         {
             by_name.entry(import.named).or_default().push(import.album);
         }
@@ -858,7 +866,7 @@ fn recheck(connection: &Connection, endpoint: i64, batch: &Batch) -> Result<Rech
                 .iter()
                 .filter(|import| import.listed)
                 .filter_map(|import| import.set_aside_by)
-                .filter(|correction| active.contains(correction)),
+                .filter(|correction| active.contains(&ObservationKey::from_raw(*correction))),
         );
         let Some(listed) = listed.get(second) else {
             continue;
@@ -1560,11 +1568,16 @@ fn judged_subjects(
     instance: i64,
 ) -> Result<Vec<(Subject, Option<Bound>)>, Error> {
     let mut statement = connection.prepare(
-        "SELECT si.id, si.provider_key, r.canonical_id, ta.canonical_id FROM source_item si
+        "SELECT si.id, si.provider_key,
+                CASE WHEN a.recording_id IS NOT NULL
+                     THEN coalesce(sr.successor_id, a.recording_id) END,
+                CASE WHEN a.appearance_id IS NOT NULL
+                     THEN coalesce(sta.successor_id, a.appearance_id) END
+         FROM source_item si
          LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
          LEFT JOIN identity_decision d ON d.id = a.decision_id
-         LEFT JOIN recording r ON r.id = a.recording_id
-         LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+         LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
          WHERE si.source_instance_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
            AND (a.id IS NULL OR d.actor_kind = 'resolver')",
     )?;
@@ -1605,15 +1618,18 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
              JOIN history_observation o ON o.id = f.observation_id
              JOIN observation_import_stream s ON s.observation_id = o.id
              JOIN observation_import i ON i.observation_id = o.id)
-         SELECT si.source_instance_id, si.id, i.artist, i.album, i.title, r.canonical_id,
-                ta.canonical_id
+         SELECT si.source_instance_id, si.id, i.artist, i.album, i.title,
+                CASE WHEN a.recording_id IS NOT NULL
+                     THEN coalesce(sr.successor_id, a.recording_id) END,
+                CASE WHEN a.appearance_id IS NOT NULL
+                     THEN coalesce(sta.successor_id, a.appearance_id) END
            FROM newest n
            JOIN observation_import i ON i.observation_id = n.observation
            JOIN source_item si ON si.id = n.item
            LEFT JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
            LEFT JOIN identity_decision d ON d.id = a.decision_id
-           LEFT JOIN recording r ON r.id = a.recording_id
-           LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+           LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+           LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
           WHERE n.rank = 1 AND si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
             AND (a.id IS NULL OR d.actor_kind = 'resolver')"
     ))?;
@@ -1638,12 +1654,15 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
 /// instance and the binding the matcher gave it, if any.
 fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64, Option<Bound>)>, Error> {
     let mut statement = connection.prepare(&format!(
-        "SELECT si.source_instance_id, si.id, r.canonical_id, ta.canonical_id
+        "SELECT si.source_instance_id, si.id,
+                coalesce(sr.successor_id, a.recording_id),
+                CASE WHEN a.appearance_id IS NOT NULL
+                     THEN coalesce(sta.successor_id, a.appearance_id) END
            FROM source_item si
            JOIN assignment a ON a.source_item_id = si.id AND a.superseded_at_ms IS NULL
            JOIN identity_decision d ON d.id = a.decision_id AND d.actor_kind = 'resolver'
-           JOIN recording r ON r.id = a.recording_id
-           LEFT JOIN track_appearance ta ON ta.id = a.appearance_id
+           LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
+           LEFT JOIN entity_successor sta ON sta.entity_id = a.appearance_id
           WHERE si.item_kind = 'spotify_track' AND si.retired_at_ms IS NULL
             AND si.id NOT IN (SELECT o.source_item_id FROM ({IN_FORCE}) f
                               JOIN history_observation o ON o.id = f.observation_id)"
@@ -1739,11 +1758,11 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
     let catalog = catalog(connection)?;
     let except = exclusions(connection)?;
     let none = HashSet::new();
-    let shows = |recording: i64| -> Result<(Option<String>, Option<String>), Error> {
+    let shows = |recording: RecordingKey| -> Result<(Option<String>, Option<String>), Error> {
         Ok(connection.query_row(
             "SELECT r.display_title, ac.display_text FROM recording r
              LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id WHERE r.id = ?1",
-            [recording],
+            [recording.raw()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     };
@@ -1801,16 +1820,16 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
 fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackDetail>, Error> {
     let found: Option<Shown> = connection
         .query_row(
-            "SELECT r.canonical_id, rc.public_id,
-                        coalesce(ta.display_title, rc.display_title), ac.display_text,
-                        rel.display_title
-                 FROM track_appearance ta
-                 JOIN recording r ON r.id = ta.recording_id
-                 JOIN recording rc ON rc.id = r.canonical_id
-                 LEFT JOIN artist_credit ac
-                   ON ac.id = coalesce(ta.display_artist_credit_id, rc.display_artist_credit_id)
-                 LEFT JOIN release rel ON rel.id = ta.release_id
-                 WHERE ta.public_id = ?1",
+            "SELECT rc.id, rc.public_id,
+                    coalesce(ta.display_title, rc.display_title), ac.display_text,
+                    rel.display_title
+             FROM track_appearance ta
+             LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
+             JOIN recording rc ON rc.id = coalesce(sr.successor_id, ta.recording_id)
+             LEFT JOIN artist_credit ac
+               ON ac.id = coalesce(ta.display_artist_credit_id, rc.display_artist_credit_id)
+             LEFT JOIN release rel ON rel.id = ta.release_id
+             WHERE ta.public_id = ?1",
             [appearance.as_bytes()],
             |row| {
                 Ok((
@@ -1843,10 +1862,11 @@ fn track_detail(connection: &Connection, appearance: Id) -> Result<Option<TrackD
          FROM listener_rating lr
          LEFT JOIN assignment a ON a.source_item_id = lr.source_item_id
                                AND a.superseded_at_ms IS NULL
-         LEFT JOIN recording ra ON ra.id = a.recording_id
-         LEFT JOIN recording rr ON rr.id = lr.recording_id
+         LEFT JOIN entity_successor sra ON sra.entity_id = a.recording_id
+         LEFT JOIN entity_successor srr ON srr.entity_id = lr.recording_id
          LEFT JOIN service_account sa ON sa.endpoint_id = lr.endpoint_id
-         WHERE lr.kind = 'love' AND coalesce(ra.canonical_id, rr.canonical_id) = ?1
+         WHERE lr.kind = 'love'
+           AND coalesce(sra.successor_id, a.recording_id, srr.successor_id, lr.recording_id) = ?1
          ORDER BY lr.id",
     )?;
     let mut newest: BTreeMap<(i64, i64), (String, bool, i64)> = BTreeMap::new();

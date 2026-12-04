@@ -11,6 +11,7 @@ use ritornel_contract::{
 };
 
 use crate::history::{Correction, Outcome, ZonePeriod, assumed_zone};
+use crate::key::{ListenerKey, ObservationKey};
 use crate::streams::{
     Event, Matched, Scrobble, Stream, Tier, Tiers, judge_alone, kept, lengths, match_streams,
     name_key, repeat_order,
@@ -46,7 +47,7 @@ pub struct DryRunInput<'a> {
     /// their start in UTC.
     pub plays_by_year: &'a BTreeMap<i32, (u64, u64)>,
     /// Whose streams these are.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// The zones listeners were in.
     pub zone_periods: &'a [ZonePeriod],
     /// Every correction, of which the `join` and `split` corrections that
@@ -54,12 +55,12 @@ pub struct DryRunInput<'a> {
     pub corrections: &'a [Correction],
     /// The stored streams' observations, by key, which a correction names
     /// a stream by.
-    pub observations: &'a HashMap<Vec<u8>, i64>,
+    pub observations: &'a HashMap<Vec<u8>, ObservationKey>,
     /// The streams stored already, by key, as they were stored.
     pub stored: &'a HashMap<Vec<u8>, SpotifyStream>,
     /// Whose each stored stream is, by key: a stream stays the listener's
     /// it was stored for.
-    pub owners: &'a HashMap<Vec<u8>, i64>,
+    pub owners: &'a HashMap<Vec<u8>, ListenerKey>,
     /// The keys of the streams a correction that stands sets aside: a play
     /// of one is excluded, with the scrobbles joined to it.
     pub set_aside: &'a HashSet<Vec<u8>>,
@@ -68,10 +69,10 @@ pub struct DryRunInput<'a> {
 }
 
 /// Another listener's streams in force and the scrobbles offered to them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OtherListener {
     /// Who they are.
-    pub listener: i64,
+    pub listener: ListenerKey,
     /// Their streams in force, with their keys.
     pub streams: Vec<Stream>,
     /// Their scrobbles that may be offered to a stream.
@@ -333,7 +334,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
             .unwrap_or(&stream.record)
             .clone(),
     };
-    let mut back: BTreeMap<i64, Vec<Stream>> = BTreeMap::new();
+    let mut back: BTreeMap<ListenerKey, Vec<Stream>> = BTreeMap::new();
     let mut union: Vec<Stream> = input.in_force.to_vec();
     for stream in run
         .iter()
@@ -741,9 +742,17 @@ mod tests {
         }
     }
 
+    fn obs(id: i64) -> ObservationKey {
+        ObservationKey::from_raw(id)
+    }
+
+    fn listener(id: i64) -> ListenerKey {
+        ListenerKey::from_raw(id)
+    }
+
     fn scrobble(at_s: i64, title: &str) -> Scrobble {
         Scrobble {
-            observation: at_s,
+            observation: obs(at_s),
             key: format!("{at_s}:{title}").into_bytes(),
             at_ms: EVENING + at_s * 1000,
             artist: "Calla Brandt".to_owned(),
@@ -851,7 +860,11 @@ mod tests {
         std::sync::LazyLock::new(HashMap::new);
 
     /// No stream with an observation.
-    static UNOBSERVED: std::sync::LazyLock<HashMap<Vec<u8>, i64>> =
+    static UNOBSERVED: std::sync::LazyLock<HashMap<Vec<u8>, ObservationKey>> =
+        std::sync::LazyLock::new(HashMap::new);
+
+    /// No stored stream owners.
+    static UNOWNED: std::sync::LazyLock<HashMap<Vec<u8>, ListenerKey>> =
         std::sync::LazyLock::new(HashMap::new);
 
     fn input<'a>(
@@ -867,12 +880,12 @@ mod tests {
             excluded: 0,
             echoes: 0,
             plays_by_year: plays,
-            listener: 1,
+            listener: listener(1),
             zone_periods: &[],
             corrections: &[],
             observations: &UNOBSERVED,
             stored: &EMPTY,
-            owners: &UNOBSERVED,
+            owners: &UNOWNED,
             set_aside: &NONE,
             made_at: 7,
         }
@@ -929,11 +942,11 @@ mod tests {
         // An hour on: no tier would join it.
         let scrobbles = [scrobble(3600, "Low Tide")];
         // The stream is stored, as observation 10.
-        let observations = HashMap::from([(streams[0].key.clone(), 10)]);
+        let observations = HashMap::from([(streams[0].key.clone(), obs(10))]);
         let corrections = [Correction {
-            observation: 20,
+            observation: obs(20),
             verb: crate::history::Verb::Join,
-            targets: vec![10, 3600],
+            targets: vec![obs(10), obs(3600)],
             window: None,
             recording: None,
         }];
@@ -1023,14 +1036,16 @@ mod tests {
             .iter()
             .map(|stream| (stream.key.clone(), stream.record.clone()))
             .collect();
-        let observations =
-            HashMap::from([(streams[0].key.clone(), 10), (streams[1].key.clone(), 11)]);
+        let observations = HashMap::from([
+            (streams[0].key.clone(), obs(10)),
+            (streams[1].key.clone(), obs(11)),
+        ]);
         // Tier A would join the first; the second's scrobble is an hour on.
         let scrobbles = [scrobble(1, "Low Tide"), scrobble(5000, "Night Ferry")];
         let correction = |observation, verb, targets: Vec<i64>| Correction {
-            observation,
+            observation: obs(observation),
             verb,
-            targets,
+            targets: targets.into_iter().map(obs).collect(),
             window: None,
             recording: None,
         };
@@ -1076,7 +1091,7 @@ mod tests {
         assert_eq!(alone(&[]), (0, 1));
         // Over half its length: it counts, as derivation counts it.
         let others = [OtherListener {
-            listener: 2,
+            listener: listener(2),
             streams: theirs,
             scrobbles: Vec::new(),
         }];
@@ -1089,7 +1104,7 @@ mod tests {
         // and stopped: with no length for it, it does not count.
         let theirs = fresh(vec![record(221, 90, "Low Tide", "endplay")]);
         let others = [OtherListener {
-            listener: 2,
+            listener: listener(2),
             streams: theirs.clone(),
             scrobbles: Vec::new(),
         }];
@@ -1121,9 +1136,9 @@ mod tests {
             .iter()
             .map(|stream| (stream.key.clone(), stream.record.clone()))
             .collect();
-        let owners = HashMap::from([(streams[0].key.clone(), 2)]);
+        let owners = HashMap::from([(streams[0].key.clone(), listener(2))]);
         let others = [OtherListener {
-            listener: 2,
+            listener: listener(2),
             streams: Vec::new(),
             scrobbles: vec![scrobble(1, "Low Tide")],
         }];
@@ -1156,7 +1171,7 @@ mod tests {
             "trackdone",
         )]);
         let others = [OtherListener {
-            listener: 2,
+            listener: listener(2),
             streams: renamed,
             scrobbles: vec![scrobble(NEW_YEAR + 3, "Low Tide")],
         }];
@@ -1168,7 +1183,7 @@ mod tests {
             .iter()
             .map(|stream| (stream.key.clone(), stream.record.clone()))
             .collect();
-        let owners = HashMap::from([(back[0].key.clone(), 2)]);
+        let owners = HashMap::from([(back[0].key.clone(), listener(2))]);
         let plays = BTreeMap::from([(2019, (1, 1))]);
         let report = dry_run(&DryRunInput {
             others: &others,
@@ -1212,7 +1227,7 @@ mod tests {
             excluded: 3,
             echoes: 2,
             plays_by_year: &plays,
-            listener: 1,
+            listener: listener(1),
             zone_periods: &[],
             corrections: &[],
             observations: &UNOBSERVED,
@@ -1250,7 +1265,7 @@ mod tests {
 
         // With a zone for the listener, nothing is without a date.
         let zones = [ZonePeriod {
-            listener: 1,
+            listener: listener(1),
             zone: "Europe/London".to_owned(),
             from_ms: None,
             to_ms: None,
@@ -1263,7 +1278,7 @@ mod tests {
             excluded: 0,
             echoes: 0,
             plays_by_year: &plays,
-            listener: 1,
+            listener: listener(1),
             zone_periods: &zones,
             corrections: &[],
             observations: &UNOBSERVED,

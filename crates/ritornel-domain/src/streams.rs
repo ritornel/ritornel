@@ -14,6 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::history::{Correction, Outcome, Verb, active_corrections};
+use crate::key::ObservationKey;
 
 /// How far a scrobble's stamp may be from a stream's worked-out start, or
 /// past its end, for the two to be one listen.
@@ -100,7 +101,7 @@ pub struct Stream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scrobble {
     /// Its observation, which a correction names it by.
-    pub observation: i64,
+    pub observation: ObservationKey,
     /// What it is told apart by, and ordered by where all else is equal.
     pub key: Vec<u8>,
     /// When the scrobbler stamped it, in UTC.
@@ -118,10 +119,10 @@ pub struct Scrobble {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pins {
     /// Never joined.
-    pub apart: HashSet<(Vec<u8>, i64)>,
+    pub apart: HashSet<(Vec<u8>, ObservationKey)>,
     /// Joined before any tier runs, each scrobble to the event of its
     /// stream, in order: of two that join one scrobble, the first takes it.
-    pub together: Vec<(Vec<u8>, i64)>,
+    pub together: Vec<(Vec<u8>, ObservationKey)>,
 }
 
 /// The pins that the `join` and `split` corrections standing now make,
@@ -133,7 +134,7 @@ pub struct Pins {
 /// newer is read first and takes it.
 pub fn pins<'a>(
     corrections: &[Correction],
-    streams: impl IntoIterator<Item = (i64, &'a Stream)>,
+    streams: impl IntoIterator<Item = (ObservationKey, &'a Stream)>,
 ) -> Pins {
     let active = active_corrections(corrections);
     let mut in_order: Vec<&Correction> = corrections
@@ -147,9 +148,10 @@ pub fn pins<'a>(
         return Pins::default();
     }
     in_order.sort_by_key(|correction| correction.observation);
-    let streams: HashMap<i64, &Stream> = streams.into_iter().collect();
+    let streams: HashMap<ObservationKey, &Stream> = streams.into_iter().collect();
     type Listen = (i64, i64, String);
-    let mut newest: HashMap<(Listen, i64), (i64, bool, &[u8])> = HashMap::new();
+    let mut newest: HashMap<(Listen, ObservationKey), (ObservationKey, bool, &[u8])> =
+        HashMap::new();
     for correction in in_order {
         for target in &correction.targets {
             let Some(stream) = streams.get(target) else {
@@ -174,7 +176,7 @@ pub fn pins<'a>(
         }
     }
     let mut pins = Pins::default();
-    let mut together: Vec<(i64, &[u8], i64)> = Vec::new();
+    let mut together: Vec<(ObservationKey, &[u8], ObservationKey)> = Vec::new();
     for ((_, scrobble), (by, join, stream)) in newest {
         if join {
             together.push((by, stream, scrobble));
@@ -448,7 +450,7 @@ pub fn match_streams(
     // A pin names a stream; it stands for the stream's event. Streams of
     // one key are one listen, so any of them stands for it. With no pins,
     // nothing is looked up.
-    let (event_by_key, scrobble_at): (HashMap<&[u8], usize>, HashMap<i64, usize>) =
+    let (event_by_key, scrobble_at): (HashMap<&[u8], usize>, HashMap<ObservationKey, usize>) =
         if pins.apart.is_empty() && pins.together.is_empty() {
             (HashMap::new(), HashMap::new())
         } else {
@@ -471,7 +473,7 @@ pub fn match_streams(
                     .collect(),
             )
         };
-    let pinned = |stream: &Vec<u8>, scrobble: &i64| {
+    let pinned = |stream: &Vec<u8>, scrobble: &ObservationKey| {
         Some((
             *event_by_key.get(stream.as_slice())?,
             *scrobble_at.get(scrobble)?,
@@ -858,9 +860,13 @@ mod tests {
         }
     }
 
+    fn obs(id: i64) -> ObservationKey {
+        ObservationKey::from_raw(id)
+    }
+
     fn scrobble(title: &str, at_s: i64) -> Scrobble {
         Scrobble {
-            observation: at_s,
+            observation: obs(at_s),
             key: format!("{at_s:012}:{title}").into_bytes(),
             at_ms: 1_552_680_000_000 + at_s * 1000,
             artist: "Calla Brandt".to_owned(),
@@ -1154,7 +1160,7 @@ mod tests {
         let scrobbles = [scrobble("Low Tide", 0)];
         let key = streams[0].key.clone();
         let apart = Pins {
-            apart: HashSet::from([(key.clone(), 0)]),
+            apart: HashSet::from([(key.clone(), obs(0))]),
             together: Vec::new(),
         };
         assert!(
@@ -1164,7 +1170,7 @@ mod tests {
         );
         let together = Pins {
             apart: HashSet::new(),
-            together: vec![(key, 5000)],
+            together: vec![(key, obs(5000))],
         };
         let far = [scrobble("Paper Lanterns", 5000)];
         let matched = match_streams(&streams, &far, Tiers::ALL, &together);
@@ -1178,9 +1184,9 @@ mod tests {
         let lanterns = stream("Paper Lanterns", 900, 210);
         let (near, far) = (scrobble("Low Tide", 0), scrobble("Paper Lanterns", 5000));
         let correction = |observation, verb, targets: Vec<i64>| Correction {
-            observation,
+            observation: obs(observation),
             verb,
-            targets,
+            targets: targets.into_iter().map(obs).collect(),
             window: None,
             recording: None,
         };
@@ -1190,7 +1196,7 @@ mod tests {
             correction(200, Verb::Split, vec![101, 0]),
             correction(201, Verb::Join, vec![102, 5000]),
         ];
-        let pinned = pins(&corrections, [(101, &low), (102, &lanterns)]);
+        let pinned = pins(&corrections, [(obs(101), &low), (obs(102), &lanterns)]);
         for streams in [
             vec![low.clone(), lanterns.clone()],
             vec![
@@ -1209,7 +1215,7 @@ mod tests {
         // A newer split of the same pair undoes the join, and the older
         // split still keeps its own pair apart, which joins without it.
         corrections.push(correction(202, Verb::Split, vec![102, 5000]));
-        let pinned = pins(&corrections, [(101, &low), (102, &lanterns)]);
+        let pinned = pins(&corrections, [(obs(101), &low), (obs(102), &lanterns)]);
         assert!(
             match_streams(&[lanterns], &[far], Tiers::ALL, &pinned)
                 .joins

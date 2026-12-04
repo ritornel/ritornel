@@ -312,8 +312,8 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
          JOIN listener l ON l.id = o.listener_id
          LEFT JOIN source_item si ON si.id = o.source_item_id
          LEFT JOIN source_instance src ON src.id = si.source_instance_id
-         LEFT JOIN recording bound ON bound.id = si.current_recording_id
-         LEFT JOIN recording rec ON rec.id = bound.canonical_id
+         LEFT JOIN entity_successor s_bound ON s_bound.entity_id = si.current_recording_id
+         LEFT JOIN recording rec ON rec.id = coalesce(s_bound.successor_id, si.current_recording_id)
          LEFT JOIN artist_credit credit ON credit.id = rec.display_artist_credit_id
          ORDER BY o.id",
     )?;
@@ -523,7 +523,7 @@ fn device_log(
                 .unwrap_or(ritornel_domain::history::LogClock::Local);
             let agreed = device_ms.zip(host_ms).and_then(|(device_ms, host_ms)| {
                 ritornel_domain::history::clock_agrees(
-                    listener,
+                    ritornel_domain::key::ListenerKey::from_raw(listener),
                     log_clock,
                     device_ms,
                     host_ms,
@@ -612,16 +612,19 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
                 c.clock_offset_ms, c.note, c.actor_session_pid,
                 cr.correction_id IS NOT NULL, rec.public_id, now.public_id, ta.public_id,
                 si.public_id,
-                CASE WHEN r_ta.canonical_id = rec.canonical_id THEN ta_now.public_id ELSE NULL END
+                CASE WHEN coalesce(sr_ta.successor_id, ta_now.recording_id) = now.id
+                     THEN ta_now.public_id ELSE NULL END
          FROM observation_correction c
          LEFT JOIN listener l ON l.id = c.set_listener_id
          LEFT JOIN history_endpoint e ON e.id = c.target_endpoint_id
          LEFT JOIN correction_recording cr ON cr.correction_id = c.observation_id
          LEFT JOIN recording rec ON rec.id = cr.recording_id
-         LEFT JOIN recording now ON now.id = rec.canonical_id
+         LEFT JOIN entity_successor s_rec ON s_rec.entity_id = rec.id
+         LEFT JOIN recording now ON now.id = coalesce(s_rec.successor_id, rec.id)
          LEFT JOIN track_appearance ta ON ta.id = cr.appearance_id
-         LEFT JOIN track_appearance ta_now ON ta_now.id = ta.canonical_id
-         LEFT JOIN recording r_ta ON r_ta.id = ta_now.recording_id
+         LEFT JOIN entity_successor s_ta ON s_ta.entity_id = ta.id
+         LEFT JOIN track_appearance ta_now ON ta_now.id = coalesce(s_ta.successor_id, ta.id)
+         LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_now.recording_id
          LEFT JOIN source_item si ON si.id = cr.source_item_id
          WHERE c.observation_id = ?1",
     )?;
@@ -695,8 +698,10 @@ fn ratings(connection: &Connection, path: &Path) -> Result<u64, Error> {
          LEFT JOIN history_endpoint e ON e.id = r.endpoint_id
          -- What it is of now: the recording it named, or its item's, as
          -- merges have left it.
-         LEFT JOIN recording bound ON bound.id = coalesce(r.recording_id, si.current_recording_id)
-         LEFT JOIN recording now ON now.id = bound.canonical_id
+         LEFT JOIN entity_successor s_bound
+           ON s_bound.entity_id = coalesce(r.recording_id, si.current_recording_id)
+         LEFT JOIN recording now
+           ON now.id = coalesce(s_bound.successor_id, r.recording_id, si.current_recording_id)
          LEFT JOIN artist_credit now_credit ON now_credit.id = now.display_artist_credit_id
          ORDER BY r.id",
     )?;
